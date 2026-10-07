@@ -2,6 +2,7 @@
 /// @brief File commands: open, export, load template/keys, search and filters.
 
 #include "detail/app_state.h"
+#include "detail/content_links.h"
 
 #include "castlemist/core/text.h"
 
@@ -38,6 +39,7 @@ bool load_dat_path(HWND hwnd, const wchar_t* path) {
         g_app->dat_loaded = true;
 
         castlemist::mft::set_source(g_app->hwnd_list, g_app->data_gw2);
+        castlemist::mft::set_name_provider(g_app->hwnd_list, name_for_files);
         castlemist::hex::set_data(g_app->hwnd_hex_before, nullptr, 0);
         castlemist::hex::set_data(g_app->hwnd_hex_after, nullptr, 0);
         castlemist::structtree::clear(g_app->hwnd_struct_tree);
@@ -249,6 +251,8 @@ void on_index_build_done(HWND hwnd, bool ok) {
     SetWindowTextW(g_app->hwnd_status_label, L"Index build finished.");
     if (MessageBoxW(hwnd, L"Index built. Open it now?", L"castlemist", MB_ICONQUESTION | MB_YESNO) == IDYES)
         load_index_path(hwnd, g_index_out_path.c_str());
+    // Then the game names for the Name column and name search (content map first, if it isn't built yet).
+    download_all_names(hwnd, true);
 }
 
 void do_load_template(HWND hwnd) {
@@ -417,7 +421,7 @@ void do_export_gltf_model(HWND hwnd) {
     // background writer thread below.
     auto model = std::make_shared<ModelPreview>(*g_app->current_entry.model);
 
-    std::string glbPath = castlemist::core::to_ansi(path);
+    std::string glbPath = wide_to_utf8(path);
     SetWindowTextW(g_app->hwnd_status_label, L"Exporting glTF...");
 
     std::thread([hwnd, model, glbPath]() {
@@ -468,7 +472,7 @@ void do_export_gltf_model_atlas(HWND hwnd) {
         SetCursor(old_cursor);
     }
 
-    std::string glbPath = castlemist::core::to_ansi(path);
+    std::string glbPath = wide_to_utf8(path);
     SetWindowTextW(g_app->hwnd_status_label, L"Exporting glTF...");
 
     std::thread([hwnd, model, glbPath]() {
@@ -487,7 +491,7 @@ void do_export_gltf_map(HWND hwnd) {
     if (!prompt_gltf_save_path(hwnd, path)) return;
 
     std::shared_ptr<MapScene> scene = g_app->current_entry.map;
-    std::string glbPath = castlemist::core::to_ansi(path);
+    std::string glbPath = wide_to_utf8(path);
     SetWindowTextW(g_app->hwnd_status_label, L"Exporting glTF (map)... this can take a while for a large area.");
 
     std::thread([hwnd, scene, glbPath]() {
@@ -499,7 +503,7 @@ void do_export_gltf_map(HWND hwnd) {
 void on_gltf_export_done(HWND hwnd) {
     if (!g_gltf_export_result.ok) {
         SetWindowTextW(g_app->hwnd_status_label, L"glTF export failed.");
-        MessageBoxA(hwnd, g_gltf_export_result.error.c_str(), "glTF export failed", MB_ICONERROR);
+        MessageBoxW(hwnd, utf8_to_wide(g_gltf_export_result.error).c_str(), L"glTF export failed", MB_ICONERROR);
         return;
     }
     SetWindowTextW(g_app->hwnd_status_label, L"glTF export finished.");
@@ -511,7 +515,7 @@ void on_gltf_export_done(HWND hwnd) {
         msg += "\n\nThis model also carries baked particle effects, described in:\n" +
                g_gltf_export_result.particlesJsonPath;
     }
-    MessageBoxA(hwnd, msg.c_str(), "glTF export finished", MB_ICONINFORMATION);
+    MessageBoxW(hwnd, utf8_to_wide(msg).c_str(), L"glTF export finished", MB_ICONINFORMATION);
 }
 
 // "Save Texture As..." from the texture panel's right-click menu. The panel
@@ -572,9 +576,24 @@ std::string combo_sel(HWND combo) {
 void apply_filters() {
     if (!g_app->dat_loaded && !g_app->index_loaded) return;
 
-    wchar_t buf[32] = L"";
-    GetWindowTextW(g_app->hwnd_search_edit, buf, 32);
-    bool id_active = buf[0] != L'\0';
+    wchar_t buf[256] = L"";
+    GetWindowTextW(g_app->hwnd_search_edit, buf, 256);
+
+    // Text that isn't a number searches by game name (see content_names.cpp).
+    const bool by_name = is_name_query(buf);
+    std::vector<uint32_t> name_ids;
+    size_t names_cached = 0;
+    if (by_name) name_ids = base_ids_matching_name(name_query_key(buf), &names_cached);
+    auto show_name_results = [&](std::vector<uint32_t> ids) {
+        wchar_t st[256];
+        swprintf(st, 256, L"Name search -> %zu entries%ls", ids.size(),
+                 names_cached == 0 ? L"  (no names yet: Tools > Download all game names)" : L"");
+        if (ids.empty()) ids.push_back(UINT32_MAX);  // no such base id: an empty list, not "show all"
+        castlemist::mft::set_filter(g_app->hwnd_list, std::move(ids));
+        SetWindowTextW(g_app->hwnd_status_label, st);
+    };
+
+    bool id_active = !by_name && buf[0] != L'\0';
     uint32_t id_val = id_active ? static_cast<uint32_t>(wcstoul(buf, nullptr, 10)) : 0;
     bool by_file_id = SendMessageW(g_app->hwnd_search_fileid_check, BM_GETCHECK, 0, 0) == BST_CHECKED;
 
@@ -599,6 +618,17 @@ void apply_filters() {
             content.exclude_chunk = c.exclude_chunk;
         }
 
+        if (by_name) {
+            // Narrowed further by whichever type / container / content filters are set.
+            if (!(type.empty() && cont.empty() && content.empty())) {
+                std::vector<uint32_t> allowed =
+                    castlemist::db::query_base_ids(type, cont, content, 0, false, false, 1000000);
+                std::sort(allowed.begin(), allowed.end());
+                std::erase_if(name_ids, [&](uint32_t b) { return !std::binary_search(allowed.begin(), allowed.end(), b); });
+            }
+            show_name_results(std::move(name_ids));
+            return;
+        }
         if (!id_active && type.empty() && cont.empty() && content.empty()) {
             castlemist::mft::set_filter(g_app->hwnd_list, {});  // no filter -> show every asset
             SetWindowTextW(g_app->hwnd_status_label, L"Index: showing all entries");
@@ -613,7 +643,11 @@ void apply_filters() {
         return;
     }
 
-    // Parse mode: id search only (no type/container without an index).
+    // Parse mode: id or name search only (no type/container without an index).
+    if (by_name) {
+        show_name_results(std::move(name_ids));
+        return;
+    }
     if (!id_active) { castlemist::mft::set_filter(g_app->hwnd_list, {}); return; }
     std::vector<uint32_t> base_ids;
     if (by_file_id) {
