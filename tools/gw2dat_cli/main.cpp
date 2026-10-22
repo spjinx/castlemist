@@ -64,6 +64,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <deque>
 #include <filesystem>
 #include <fstream>
 #include <functional>
@@ -72,9 +73,12 @@
 #include <optional>
 #include <stdexcept>
 #include <span>
+#include <iostream>
+#include <set>
 #include <sstream>
 #include <string>
 #include <thread>
+#include <tuple>
 #include <unordered_map>
 #include <vector>
 
@@ -99,7 +103,9 @@
 #include "castlemist/npc/export.h"
 #include "castlemist/npc/look.h"
 #include "castlemist/npc/tokens.h"
+#include "castlemist/format/cntc_pack.h"
 #include "castlemist/extract/entry_extractor.h"
+#include "castlemist/exportgltf/vrchat_export.h"
 #include "castlemist/exportgltf/gltf_export.h"
 #include "castlemist/exportgltf/sky_export.h"
 #include "castlemist/exportgltf/world_export.h"
@@ -838,6 +844,70 @@ void cmd_scananim(const Args& a) {
     j["ok"] = true; j["scanned"] = scanned; j["modl"] = modl;
     j["withClips"] = withClips; j["animationOnly"] = animOnly; j["withImports"] = withImports;
     j["hits"] = std::move(hits);
+    emit(j);
+}
+
+/// amatscan --dat --template --ids <file of MODL base ids, one per line> --amats <a,b,...>:
+/// one archive load, then each model's materials; prints one JSON line per material whose
+/// AMAT (materialFile) is listed: {"fileId", "baseId", "amat", "material", "triangles"}.
+/// Finds test models for a GW2 shader port.
+void cmd_amatscan(const Args& a) {
+    std::ifstream tin(need(a, "template"), std::ios::binary);
+    if (!tin) fail("cannot open template");
+    json tpl;
+    tin >> tpl;
+    std::set<uint32_t> amats;
+    {
+        std::stringstream ss(need(a, "amats"));
+        std::string tok;
+        while (std::getline(ss, tok, ',')) if (!tok.empty()) amats.insert(static_cast<uint32_t>(std::stoul(tok)));
+    }
+    std::ifstream ids(need(a, "ids"));
+    if (!ids) fail("cannot open --ids");
+    Gw2Dat dat;
+    load_dat_file(dat, need(a, "dat"));
+    uint32_t base = 0;
+    size_t scanned = 0, failed = 0;
+    while (ids >> base) {
+        if (base == 0 || base - 1 >= dat.mft_data_list.size()) continue;
+        ++scanned;
+        try {
+            const MftData& e = dat.mft_data_list[base - 1];
+            std::vector<uint8_t> data = decompress_entry(read_entry_bytes(dat.file_info.file_path, e), e.compression_flag);
+            castlemist::model::Model model = castlemist::model::Extractor(data, tpl).extract();
+            std::vector<uint32_t> fids = get_by_file_id(dat, base);
+            for (const auto& mt : model.materials) {
+                if (!amats.count(mt.materialFile)) continue;
+                size_t tris = 0;
+                for (const auto& m : model.meshes)
+                    if (m.materialIndex == mt.index) tris += m.indices.size() / 3;
+                json j{{"fileId", fids.empty() ? 0u : fids.front()}, {"baseId", base}, {"amat", mt.materialFile},
+                       {"material", mt.index}, {"triangles", tris}};
+                std::cout << j.dump() << "\n";
+            }
+        } catch (const std::exception&) {
+            ++failed;
+        }
+    }
+    std::cout << json{{"ok", true}, {"scanned", scanned}, {"failed", failed}}.dump() << std::endl;
+}
+
+/// model-export --dat --file-id <model> --out-dir <dir>: one model's VRChat folder (glb +
+/// materials.json, textures beside it), as the world export writes it per model but self-
+/// contained: GW2 UV1 copied to UV4, vertex colours, DDS cubemaps. For checking shader ports.
+void cmd_model_export(const Args& a) {
+    Gw2Dat dat;
+    load_dat_file(dat, need(a, "dat"));
+    const uint32_t fileId = static_cast<uint32_t>(to_u64(need(a, "file-id")));
+    std::shared_ptr<ModelPreview> m = load_model_by_fileid(dat, fileId, true);
+    if (!m) fail("model " + std::to_string(fileId) + " has no usable geometry");
+    castlemist::exportgltf::VrchatFolderOptions vo;
+    vo.gltf.uv1CopyToUv4 = true;
+    vo.gltf.vertexColors = true;
+    const std::string id = std::to_string(fileId);
+    const castlemist::exportgltf::VrchatFolderResult r =
+        castlemist::exportgltf::write_vrchat_folder(*m, need(a, "out-dir"), id, fileId, vo);
+    json j{{"ok", r.ok}, {"error", r.error}, {"warnings", r.warnings}};
     emit(j);
 }
 
@@ -2269,6 +2339,234 @@ void cmd_cntc_dump(const Args& a) {
     emit({{"ok", true}, {"packs", packs}});
 }
 
+// Research aid: the content graph around one object. From --content-type T --content-id N
+// (dataId) it follows every local/external pointer breadth-first to --depth D (default 3),
+// printing each object reached with its string slots and its file slots (fileId + container).
+// --reverse also lists the objects that point AT the root; --prefix P lists a codename namespace instead.
+void cmd_cgraph(const Args& a) {
+    namespace nd = castlemist::cntc;
+    open_index(a);
+    if (!castlemist::db::is_open()) fail("no index DB (build it in castlemist, or pass --index)");
+    Gw2Dat dat;
+    load_dat_file(dat, need(a, "dat"));
+    const uint32_t root_type = has(a, "prefix") || has(a, "files") || has(a, "find") || has(a, "hex-of") ? 0 : static_cast<uint32_t>(to_u64(need(a, "content-type")));
+    const uint32_t root_id = has(a, "prefix") || has(a, "files") || has(a, "find") || has(a, "hex-of") ? 0 : static_cast<uint32_t>(to_u64(need(a, "content-id")));
+    const int max_depth = has(a, "depth") ? static_cast<int>(to_u64(a.at("depth"))) : 3;
+    const size_t max_nodes = has(a, "max") ? to_u64(a.at("max")) : 300;
+
+    nd::PackSet set;
+    for (uint32_t b : castlemist::db::query_base_ids("", "cntc", 0, false, false, 100000)) {
+        if (b == 0 || b - 1 >= dat.mft_data_list.size()) continue;
+        const MftData& e = dat.mft_data_list[b - 1];
+        std::vector<uint8_t> raw = read_entry_bytes(dat.file_info.file_path, e);
+        std::vector<uint8_t> bytes = nd::decompress_cntc(raw, e.compression_flag != 0);
+        std::vector<uint32_t> f = get_by_file_id(dat, b);
+        const uint32_t fid = f.empty() ? 0 : *std::min_element(f.begin(), f.end());
+        std::optional<nd::Pack> p = bytes.empty() ? std::nullopt : nd::parse_pack(bytes, b, fid);
+        if (!p) {
+            if (!fid) continue;
+            nd::Pack placeholder;  // keep the slot: external refs count packs in fileId order
+            placeholder.base_id = b;
+            placeholder.file_id = fid;
+            p = std::move(placeholder);
+        }
+        set.packs.push_back(std::move(*p));
+    }
+    set.finish();
+    const std::vector<uint32_t>& refs = set.shared_file_refs();
+
+    auto container = [&](uint32_t fid) {
+        const uint32_t b = get_by_base_id(dat, fid);
+        return b ? castlemist::db::lookup(b).container : std::string();
+    };
+    auto node_json = [&](size_t pi, const nd::Object& o) {
+        json files = json::array();
+        for (const auto& [field, idx] : o.files) {
+            const uint32_t fid = idx < refs.size() ? refs[idx] : 0;
+            files.push_back({{"field", field}, {"fileId", fid}, {"container", fid ? container(fid) : ""}});
+        }
+        json strings = json::array();
+        for (const auto& [field, s] : o.strings) strings.push_back({{"field", field}, {"s", s}});
+        return json{{"pack", set.packs[pi].base_id}, {"offset", o.begin}, {"type", o.type},
+                    {"dataId", o.data_id}, {"uid", set.packs[pi].u32(o, 20)}, {"size", o.end - o.begin},
+                    {"files", files}, {"strings", strings}};
+    };
+    auto pack_index = [&](const nd::Pack* p) { return static_cast<size_t>(p - set.packs.data()); };
+
+    // --find HEX: every object whose bytes contain that byte string (e.g. an object's
+    // uid or GUID, little-endian hex), with the field offset of each hit.
+    // --hex-of CODENAME: the first 64 bytes of the object carrying that string.
+    if (has(a, "hex-of")) {
+        const std::string want = a.at("hex-of");
+        json found = json::array();
+        for (size_t pi = 0; pi < set.packs.size(); ++pi)
+            for (const nd::Object& o : set.packs[pi].objects)
+                for (const auto& [field, s] : o.strings)
+                    if (s == want) {
+                        std::string hex;
+                        char b[4];
+                        for (uint32_t i = o.begin; i < o.end && i < o.begin + 64; ++i) {
+                            std::snprintf(b, sizeof b, "%02x", set.packs[pi].content[i]);
+                            hex += b;
+                        }
+                        json j = node_json(pi, o);
+                        j["hex"] = hex;
+                        found.push_back(std::move(j));
+                        break;
+                    }
+        emit({{"ok", true}, {"objects", found}});
+        return;
+    }
+    if (has(a, "find")) {
+        const std::string h = a.at("find");
+        std::vector<uint8_t> needle;
+        for (size_t i = 0; i + 1 < h.size(); i += 2) needle.push_back(static_cast<uint8_t>(std::stoul(h.substr(i, 2), nullptr, 16)));
+        if (needle.empty()) fail("--find needs hex bytes");
+        json found = json::array();
+        for (size_t pi = 0; pi < set.packs.size(); ++pi) {
+            const std::vector<uint8_t>& c = set.packs[pi].content;
+            for (auto it = std::search(c.begin(), c.end(), needle.begin(), needle.end()); it != c.end();
+                 it = std::search(it + 1, c.end(), needle.begin(), needle.end())) {
+                const uint32_t at = static_cast<uint32_t>(it - c.begin());
+                const auto& objs = set.packs[pi].objects;
+                auto o = std::upper_bound(objs.begin(), objs.end(), at,
+                                          [](uint32_t v, const nd::Object& x) { return v < x.begin; });
+                if (o == objs.begin()) continue;
+                --o;
+                json j = node_json(pi, *o);
+                j["hitField"] = at - o->begin;
+                j.erase("files");
+                found.push_back(std::move(j));
+                if (found.size() >= 200) break;
+            }
+        }
+        emit({{"ok", true}, {"hits", found}});
+        return;
+    }
+
+    // --files A,B,...: every object with one of those fileIds in a file slot. Unlike
+    // `users` (the content map, keyed by type+dataId) this also sees type-183 effect
+    // objects, whose dataIds repeat.
+    if (has(a, "files")) {
+        std::set<uint32_t> want;
+        std::stringstream ss(a.at("files"));
+        for (std::string t; std::getline(ss, t, ',');)
+            if (!t.empty()) want.insert(static_cast<uint32_t>(to_u64(t)));
+        json found = json::array();
+        for (size_t pi = 0; pi < set.packs.size(); ++pi)
+            for (const nd::Object& o : set.packs[pi].objects)
+                for (const auto& [field, idx] : o.files)
+                    if (idx < refs.size() && want.count(refs[idx])) {
+                        found.push_back(node_json(pi, o));
+                        break;
+                    }
+        emit({{"ok", true}, {"objects", found}});
+        return;
+    }
+
+    // --prefix P: every object with a string slot starting with P (a codename
+    // namespace, e.g. "Bp5rI."), each with the objects its refs land on directly.
+    if (has(a, "prefix")) {
+        const std::string prefix = a.at("prefix");
+        // target -> {pack, source, field}, built once for --reverse.
+        std::unordered_map<const nd::Object*, std::vector<std::tuple<size_t, const nd::Object*, uint32_t>>> pointed_at;
+        if (has(a, "reverse"))
+            for (size_t qi = 0; qi < set.packs.size(); ++qi)
+                for (const nd::Object& q : set.packs[qi].objects)
+                    for (const nd::Ref& r : q.refs)
+                        if (const nd::Object* to = set.resolve(qi, r).second) pointed_at[to].emplace_back(qi, &q, r.field);
+        json found = json::array();
+        for (size_t pi = 0; pi < set.packs.size(); ++pi)
+            for (const nd::Object& o : set.packs[pi].objects) {
+                bool match = false;
+                for (const auto& [field, s] : o.strings) match = match || s.rfind(prefix, 0) == 0;
+                if (!match) continue;
+                json j = node_json(pi, o);
+                json out_refs = json::array();
+                for (const nd::Ref& r : o.refs) {
+                    auto [tp, to] = set.resolve(pi, r);
+                    if (!tp || !to) continue;
+                    json t = node_json(pack_index(tp), *to);
+                    t["field"] = r.field;
+                    out_refs.push_back(std::move(t));
+                }
+                j["refs"] = out_refs;
+                if (has(a, "reverse")) {  // objects pointing at this one
+                    json users = json::array();
+                    auto it = pointed_at.find(&o);
+                    if (it != pointed_at.end())
+                        for (const auto& [qi, q, field] : it->second) {
+                            json u = node_json(qi, *q);
+                            u["field"] = field;
+                            u.erase("files");
+                            users.push_back(std::move(u));
+                        }
+                    j["users"] = users;
+                }
+                found.push_back(std::move(j));
+            }
+        emit({{"ok", true}, {"packs", set.packs.size()}, {"objects", found}});
+        return;
+    }
+
+    // Root: first object of the type with that dataId.
+    size_t root_pack = SIZE_MAX;
+    const nd::Object* root = nullptr;
+    for (size_t pi = 0; pi < set.packs.size() && !root; ++pi)
+        for (const nd::Object& o : set.packs[pi].objects)
+            if (o.type == root_type && o.data_id == root_id) {
+                root_pack = pi;
+                root = &o;
+                break;
+            }
+    if (!root) fail("no object of type " + std::to_string(root_type) + " with dataId " + std::to_string(root_id));
+
+    struct Item {
+        size_t pack;
+        const nd::Object* obj;
+        int depth;
+        json via;
+    };
+    std::set<std::pair<size_t, uint32_t>> seen{{root_pack, root->begin}};
+    std::deque<Item> queue{{root_pack, root, 0, nullptr}};
+    json nodes = json::array();
+    while (!queue.empty() && nodes.size() < max_nodes) {
+        Item it = std::move(queue.front());
+        queue.pop_front();
+        json j = node_json(it.pack, *it.obj);
+        j["depth"] = it.depth;
+        if (!it.via.is_null()) j["via"] = it.via;
+        nodes.push_back(std::move(j));
+        if (it.depth >= max_depth) continue;
+        for (const nd::Ref& r : it.obj->refs) {
+            auto [tp, to] = set.resolve(it.pack, r);
+            if (!tp || !to) continue;
+            const size_t tpi = pack_index(tp);
+            if (!seen.insert({tpi, to->begin}).second) continue;
+            queue.push_back({tpi, to, it.depth + 1,
+                             json{{"fromType", it.obj->type}, {"fromDataId", it.obj->data_id}, {"field", r.field},
+                                  {"external", r.external}}});
+        }
+    }
+    json out{{"ok", true}, {"packs", set.packs.size()}, {"nodes", nodes}};
+    if (has(a, "reverse")) {
+        json users = json::array();
+        for (size_t pi = 0; pi < set.packs.size(); ++pi)
+            for (const nd::Object& o : set.packs[pi].objects)
+                for (const nd::Ref& r : o.refs) {
+                    auto [tp, to] = set.resolve(pi, r);
+                    if (to == root) {
+                        json j = node_json(pi, o);
+                        j["field"] = r.field;
+                        users.push_back(std::move(j));
+                        break;
+                    }
+                }
+        out["users"] = users;
+    }
+    emit(out);
+}
+
 void cmd_character(const Args& a) {
     namespace ch = castlemist::character;
     std::string key;
@@ -3005,6 +3303,8 @@ int main(int argc, char** argv) {
         else if (cmd == "sniff") cmd_sniff(a);
         else if (cmd == "resolve") cmd_resolve(a);
         else if (cmd == "model") cmd_model(a);
+        else if (cmd == "amatscan") cmd_amatscan(a);
+        else if (cmd == "model-export") cmd_model_export(a);
         else if (cmd == "skel") cmd_skel(a);
         else if (cmd == "map") cmd_map(a);
         else if (cmd == "skybox") cmd_skybox(a);
@@ -3022,6 +3322,7 @@ int main(int argc, char** argv) {
         else if (cmd == "decompress") cmd_decompress(a);
         else if (cmd == "encode-texture") cmd_encode_texture(a);
         else if (cmd == "cntc-dump") cmd_cntc_dump(a);
+        else if (cmd == "cgraph") cmd_cgraph(a);
         else if (cmd == "palette") cmd_palette(a);
         else if (cmd == "users") cmd_users(a);
         else if (cmd == "npc-list") cmd_npc_list(a);
