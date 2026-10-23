@@ -88,6 +88,7 @@ private:
 
 /// @brief Tunables for one export call.
 struct GltfExportOptions {
+
     /// @brief Fixed sample rate used to bake every animation clip's keyframes.
     ///
     /// GW2's Granny curves come in a dozen native formats (constant, spline,
