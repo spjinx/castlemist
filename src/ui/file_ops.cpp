@@ -66,7 +66,7 @@ bool load_dat_path(HWND hwnd, const wchar_t* path) {
         load_dat_file(fresh, castlemist::core::to_ansi(path));
 
         // Invalidate any extraction still in flight from the previous archive.
-        ++g_app->request_generation;
+        g_app->preview_request.invalidate();
         show_loading(false, 0);
 
         stop_video();
@@ -1140,7 +1140,8 @@ std::string combo_sel(HWND combo) {
 
 // Reads the id box + Type/Container combos and refilters the list. In INDEX
 // mode the filter is a fast SQL query (covers type/container); in PARSE mode
-// only the id box applies (type/container need an index).
+// only the id box applies (type/container need an index). No row is selected after it:
+// a search opens nothing until a row is clicked (app_state.h).
 void apply_filters() {
     if (!g_app->dat_loaded && !g_app->index_loaded) return;
 

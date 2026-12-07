@@ -138,10 +138,20 @@ int lod_level();
 /// Whether submesh @p i is drawn at the shown level (false: a stand-in at LOD k, an
 /// ordinary mesh at a stand-in level, or out of range).
 bool submesh_visible(int i);
+/// Triangles level @p i draws (0 out of range or before a model).
+int lod_level_triangles(int i);
+/// Whether level @p i draws exactly what level i - 1 does (false for level 0).
+bool lod_level_same_as_previous(int i);
+/// Two levels or more, every one drawing what the one before does: side by side would
+/// show identical copies (extract::lod_view_levels_identical).
+bool lod_levels_identical();
 /// Side by side: draws every level at once in a row along the screen's x axis, left
-/// to right in lod_level_label order, a bounding diameter and a margin apart -- the
-/// diameter as drawn, through the object transform's scale -- with the camera fitted
-/// so the whole row is in the frame at the default zoom. Kept across model loads.
+/// to right in lod_level_label order (LOD 0, the most detailed, on the left), each
+/// copy's width as drawn plus a quarter of it apart -- the width of the model's box
+/// through the object transform and the orbit, so the row re-spaces as the model
+/// turns -- with the camera fitted so the whole row is in the frame at the default
+/// zoom. The skeleton overlay is drawn on every copy. Off again for every model
+/// set_model loads.
 void set_lod_side_by_side(bool on);
 bool lod_side_by_side();
 

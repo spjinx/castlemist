@@ -774,7 +774,7 @@ castlemist_add_test(ui
     SOURCES test_ui_layout.cpp test_ui_content_map_service.cpp test_ui_character_state.cpp
             test_ui_content_links.cpp test_ui_data_status.cpp
             test_ui_map_window.cpp test_ui_texture_gallery.cpp test_ui_particle_browser.cpp
-            test_ui_name_guesses.cpp
+            test_ui_name_guesses.cpp test_ui_mft_listview.cpp
     DEPS    castlemist::ui
     PRIVATE_HEADERS "${PROJECT_SOURCE_DIR}/src/ui")
 

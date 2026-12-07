@@ -651,6 +651,20 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) 
                              reinterpret_cast<HMENU>(ID_LOD_SIDE_BY_SIDE), g_hinstance, nullptr);
         SendMessageW(g_app->hwnd_lod_side, BM_SETCHECK,
                      castlemist::render::lod_side_by_side() ? BST_CHECKED : BST_UNCHECKED, 0);
+        // Hover help for the main window's buttons (only "Side by side" has any yet).
+        g_app->hwnd_tooltip = CreateWindowExW(WS_EX_TOPMOST, TOOLTIPS_CLASSW, nullptr,
+                                              WS_POPUP | TTS_ALWAYSTIP | TTS_NOPREFIX, CW_USEDEFAULT, CW_USEDEFAULT,
+                                              CW_USEDEFAULT, CW_USEDEFAULT, hwnd, nullptr, g_hinstance, nullptr);
+        if (g_app->hwnd_tooltip) {
+            SendMessageW(g_app->hwnd_tooltip, TTM_SETMAXTIPWIDTH, 0, 360);
+            SendMessageW(g_app->hwnd_tooltip, TTM_SETDELAYTIME, TTDT_AUTOPOP, 20000);
+        }
+        add_tooltip(g_app->hwnd_lod_side,
+                    L"Side by side: shows every LOD level of this model at once, in a row - the most detailed "
+                    L"(LOD 0) on the left, then each lower level, then any far stand-in. Compare them to see "
+                    L"what each level drops. The status bar names the copies left to right.\n"
+                    L"Off for a model with one level, or whose levels all draw the same triangles; "
+                    L"off again when you open another model.");
         // Opens a popup showing the UV0 wireframe of whichever submesh the combo
         // above has selected -- for cross-referencing against Blender's UV editor
         // when an export's textures don't look like castlemist's own preview.
@@ -1159,13 +1173,16 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) 
         return 0;
     case WM_APP_EXTRACT_DONE: {
         std::unique_ptr<ExtractResult> result(reinterpret_cast<ExtractResult*>(lparam));
-        if (g_app == nullptr || result->generation != g_app->request_generation) {
+        if (g_app == nullptr || !g_app->preview_request.finish(result->generation)) {
             return 0; // superseded by a newer selection (or a newly opened archive) -- discard
         }
         show_loading(false, 0);
+        // Before the entry is applied, which may put something more specific there.
+        navigate_preview_done(result->generation, result->success, result->error_message);
         if (result->success) {
             apply_extracted_entry(result->mft_index, std::move(result->entry));
         } else {
+            // No longer in flight (finish above), so opening this row again retries it.
             stop_video();
             g_app->current_entry = ExtractedEntry{};
             g_app->has_loaded_entry = false;
@@ -1313,12 +1330,18 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) 
                 InvalidateRect(g_app->hwnd_model, nullptr, FALSE);
             }
             return 0;
-        case ID_LOD_SIDE_BY_SIDE:
-            castlemist::render::set_lod_side_by_side(
-                SendMessageW(g_app->hwnd_lod_side, BM_GETCHECK, 0, 0) == BST_CHECKED);
+        case ID_LOD_SIDE_BY_SIDE: {
+            const bool on = SendMessageW(g_app->hwnd_lod_side, BM_GETCHECK, 0, 0) == BST_CHECKED;
+            castlemist::render::set_lod_side_by_side(on);
             update_lod_control_state();   // the LOD combo is off while the row is up
+            // The view has no text overlay: the status bar names the copies left to right,
+            // and loses that line again when they go (other text is left alone).
+            std::wstring cur(static_cast<size_t>(GetWindowTextLengthW(g_app->hwnd_status_label)) + 1, L'\0');
+            cur.resize(static_cast<size_t>(GetWindowTextW(g_app->hwnd_status_label, cur.data(), static_cast<int>(cur.size()))));
+            SetWindowTextW(g_app->hwnd_status_label, lod_side_by_side_status(on, cur, lod_row_levels()).c_str());
             InvalidateRect(g_app->hwnd_model, nullptr, FALSE);
             return 0;
+        }
         case ID_TEX_REDUCED: {
             bool on = SendMessageW(g_app->hwnd_tex_reduced, BM_GETCHECK, 0, 0) == BST_CHECKED;
             castlemist::render::set_submesh_tex_reduced(lod_target_submesh(), on);

@@ -411,6 +411,37 @@ inline HINSTANCE g_hinstance = nullptr;
 inline HMENU g_file_menu = nullptr;
 inline HMENU g_theme_menu = nullptr;  // View > Theme, for the radio mark
 
+/// The preview extraction the list asked for last (on_entry_selected): its generation,
+/// which a worker's result must match to be shown, its row, and whether its worker is still
+/// running. That last is its own flag: it used to be read as "has_loaded_entry is false",
+/// which a FAILED extraction leaves false too, so after a failure the row counted as in
+/// flight for good and opening it again (a click, "Open model") did nothing.
+struct PreviewRequest {
+    uint64_t generation = 0;
+    uint32_t mft_index = 0;
+    bool in_flight = false;
+    /// A request for @p mft_index: false, and nothing changes, when that row is in flight.
+    bool start(uint32_t mft_index_) {
+        if (in_flight && mft_index_ == mft_index) return false;
+        ++generation;
+        mft_index = mft_index_;
+        in_flight = true;
+        return true;
+    }
+    /// The worker for @p gen finished, whether or not it extracted the entry: true when that
+    /// is the current request, which is then no longer in flight.
+    bool finish(uint64_t gen) {
+        if (gen != generation) return false;
+        in_flight = false;
+        return true;
+    }
+    /// Drops the request in flight (a newly opened archive): its result will be discarded.
+    void invalidate() {
+        ++generation;
+        in_flight = false;
+    }
+};
+
 struct AppState {
     Gw2Dat data_gw2;
     ExtractedEntry current_entry;
@@ -447,11 +478,11 @@ struct AppState {
     std::vector<uint64_t> index_usize;
     bool has_loaded_entry = false; // current_entry reflects a *completed* extraction, safe to export
 
-    // Bumped on every new selection (and on opening a new archive); a
-    // background result is only applied if its snapshot still matches this
-    // when it comes back -- anything older is silently discarded, which is
-    // what makes "select something else before the old one finishes" work.
-    uint64_t request_generation = 0;
+    // Its generation is bumped on every new selection (and on opening a new archive);
+    // a background result is only applied if its snapshot still matches it when it
+    // comes back -- anything older is silently discarded, which is what makes
+    // "select something else before the old one finishes" work.
+    PreviewRequest preview_request;
 
     HWND hwnd_main = nullptr;
     HWND hwnd_status_label = nullptr;
@@ -558,6 +589,7 @@ struct AppState {
     HWND hwnd_lod_combo = nullptr;     // LOD level selector
     HWND hwnd_tex_reduced = nullptr;   // reduced (half-res) texture toggle
     HWND hwnd_lod_side = nullptr;      // "Side by side": every LOD level in a row
+    HWND hwnd_tooltip = nullptr;       // hover help for the main window's buttons (add_tooltip)
     HWND hwnd_uv_map_btn = nullptr;    // opens the UV map viewer popup
     HWND hwnd_audio_play = nullptr;
     HWND hwnd_audio_stop = nullptr;
@@ -687,16 +719,59 @@ void set_export_enabled(bool enabled);
 /// Which model LOD controls do anything right now. Neither does on the "Game 1:1"
 /// surface: they drive the Direct3D 11 view hidden behind it. While "Side by side" draws
 /// every level, the LOD combo's pick (a level, or one submesh's index set) is not what
-/// the row shows, so it is off until the row is.
+/// the row shows, so it is off until the row is. "Side by side" itself is off for a model
+/// whose row would show nothing new (@p rowUseful false: one level, or levels that all
+/// draw the same triangles), unless it is on, so it can still be switched off.
 struct LodControlState {
     bool combo = true;
     bool sideBySide = true;
 };
-inline LodControlState lod_control_state(bool gameView, bool sideBySide) {
+inline LodControlState lod_control_state(bool gameView, bool sideBySide, bool rowUseful = true) {
     LodControlState st;
-    st.sideBySide = !gameView;
+    st.sideBySide = !gameView && (rowUseful || sideBySide);
     st.combo = !gameView && !sideBySide;
     return st;
+}
+
+/// One level of the side-by-side row, for lod_row_status.
+struct LodRowLevel {
+    std::wstring label;            ///< "LOD 0", "Far stand-in", ...
+    int triangles = 0;             ///< Triangles it draws.
+    bool sameAsPrevious = false;   ///< It draws exactly what the level before it does.
+};
+
+/// The status-bar line that names the side-by-side copies, left to right, with each
+/// one's triangle count (the view itself has no text overlay). A level that draws what
+/// the one before does says so. Fewer than two levels, or all the same: why the row
+/// shows nothing new.
+inline constexpr wchar_t kLodRowStatusPrefix[] = L"Side by side, left to right: ";
+
+inline std::wstring lod_row_status(const std::vector<LodRowLevel>& levels) {
+    if (levels.size() < 2) return L"Side by side needs a model with two LOD levels or more; this one has one.";
+    bool allSame = true;
+    for (size_t i = 1; i < levels.size(); ++i) allSame = allSame && levels[i].sameAsPrevious;
+    if (allSame)
+        return L"All " + std::to_wstring(levels.size()) +
+               L" LOD levels of this model draw the same triangles: side by side would show identical copies.";
+    std::wstring s = kLodRowStatusPrefix;
+    for (size_t i = 0; i < levels.size(); ++i) {
+        if (i) s += L"  |  ";
+        s += levels[i].label;
+        if (levels[i].sameAsPrevious)
+            s += L" (same as " + levels[i - 1].label + L")";
+        else
+            s += L" (" + std::to_wstring(levels[i].triangles) + L" tris)";
+    }
+    return s;
+}
+
+/// The status-bar text after "Side by side" is switched @p on (or off) with @p current
+/// showing: on, the row's summary (lod_row_status of @p levels); off, nothing in place of
+/// that summary -- the copies it names are gone -- and any other text left as it is.
+inline std::wstring lod_side_by_side_status(bool on, const std::wstring& current,
+                                            const std::vector<LodRowLevel>& levels) {
+    if (on) return lod_row_status(levels);
+    return current.rfind(kLodRowStatusPrefix, 0) == 0 ? std::wstring() : current;
 }
 
 void show_loading(bool loading, uint32_t mft_index);
@@ -713,6 +788,10 @@ void refresh_lod_controls();
 /// toggle as they are now (layout_children, the toggle, refresh_lod_controls).
 void update_lod_control_state();
 void populate_lod_controls();
+/// The loaded model's levels for lod_row_status.
+std::vector<LodRowLevel> lod_row_levels();
+/// Hover help for @p control (a child of the main window), from g_app->hwnd_tooltip.
+void add_tooltip(HWND control, const wchar_t* text);
 
 // ---- audio_ui.cpp -- the audio transport and the strs table
 ExtractedEntry& active_audio_entry();
@@ -798,6 +877,8 @@ bool run_sky_ground_preview(HWND owner, const castlemist::exportgltf::sky::SkyIn
                             castlemist::exportgltf::sky::GroundOptions& ground);
 void do_save_model_texture(HWND hwnd, uint32_t fileId);
 std::string combo_sel(HWND combo);
+/// Refilters the list from the search box and the Type / Container / Content combos. Selects
+/// no row and opens nothing (mft::set_filter): only a click loads an entry.
 void apply_filters();
 void do_open_loose_file(HWND hwnd);
 void do_build_index(HWND hwnd);
@@ -928,8 +1009,48 @@ void stop_name_guesses();
 /// is not a model or has a real (or pending) game name.
 std::wstring name_guess_text(uint32_t mft_index);
 
-/// Point the main browser at a dat fileId (file-id search) and bring it forward.
+/// Opens a dat fileId in the main window as a click on its row would: brings the window
+/// forward, clears the Type / Container / Content filters (they could hide it), searches
+/// the id as a file id, then selects, focuses and scrolls to its row and loads its
+/// preview. The status bar says what happened (navigate_status): "Opening..." while the
+/// preview loads, then navigate_preview_done's outcome. Shared by the Character Ripper's
+/// "Open model", the chat-link dialog, the NPC dialog and the map window.
 void navigate_to_file_id(uint32_t fid);
+/// The preview extraction of @p generation finished (@p ok, else @p error): when it is the
+/// one navigate_to_file_id started, the status bar says whether the entry opened.
+void navigate_preview_done(uint64_t generation, bool ok, const std::string& error);
+
+/// What navigate_to_file_id could do with a fileId.
+enum class NavigateResult {
+    NoFileId,    ///< 0: nothing to open.
+    NeedDat,     ///< No .dat is open, so there is no list to show it in.
+    NotInDat,    ///< The open .dat has no entry for it.
+    PastArchive, ///< The .dat maps it to a base id past its last MFT row: no entry to open.
+    NotInList,   ///< It has an entry, but the filtered list does not show it.
+    Opening,     ///< Its row is selected and its preview is loading.
+    Opened,      ///< Its preview loaded (WM_APP_EXTRACT_DONE).
+    Failed,      ///< Its preview could not be extracted (the error is given).
+};
+
+/// The status-bar line for @p r: the fileId and, once it was found, its base id; for Failed,
+/// @p error.
+inline std::wstring navigate_status(NavigateResult r, uint32_t fid, uint32_t baseId, const std::wstring& error = {}) {
+    const std::wstring f = std::to_wstring(fid), b = std::to_wstring(baseId);
+    switch (r) {
+        case NavigateResult::NoFileId: return L"No file id to open.";
+        case NavigateResult::NeedDat: return L"Open the Gw2.dat first (File > Open) to show file id " + f + L".";
+        case NavigateResult::NotInDat: return L"File id " + f + L" is not in the open Gw2.dat.";
+        case NavigateResult::PastArchive:
+            return L"File id " + f + L" maps to base id " + b + L", past the end of the open Gw2.dat.";
+        case NavigateResult::NotInList:
+            return L"File id " + f + L" (base id " + b + L") is in the dat but not in the file list.";
+        case NavigateResult::Opening: return L"Opening file id " + f + L" (base id " + b + L")...";
+        case NavigateResult::Opened: return L"Opened file id " + f + L" (base id " + b + L").";
+        case NavigateResult::Failed:
+            return L"Could not open file id " + f + L" (base id " + b + L"): " + (error.empty() ? L"extraction failed" : error);
+    }
+    return {};
+}
 
 // ---- data_status_ui.cpp -- is every export input current? (badge + window)
 /// What would make a row current again; the window's fix button runs it.

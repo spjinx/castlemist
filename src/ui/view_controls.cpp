@@ -176,9 +176,34 @@ void refresh_lod_controls() {
     update_lod_control_state();
 }
 
+std::vector<LodRowLevel> lod_row_levels() {
+    std::vector<LodRowLevel> out;
+    for (int i = 0; i < castlemist::render::lod_level_count(); ++i) {
+        LodRowLevel l;
+        l.label = castlemist::core::utf8_label(castlemist::render::lod_level_label(i), 40, L"level");
+        l.triangles = castlemist::render::lod_level_triangles(i);
+        l.sameAsPrevious = castlemist::render::lod_level_same_as_previous(i);
+        out.push_back(std::move(l));
+    }
+    return out;
+}
+
+void add_tooltip(HWND control, const wchar_t* text) {
+    if (g_app == nullptr || g_app->hwnd_tooltip == nullptr || control == nullptr) return;
+    TOOLINFOW ti{};
+    ti.cbSize = TTTOOLINFOW_V2_SIZE;   // accepted by comctl32 5 and 6 alike
+    ti.uFlags = TTF_IDISHWND | TTF_SUBCLASS;
+    ti.hwnd = GetParent(control);
+    ti.uId = reinterpret_cast<UINT_PTR>(control);
+    ti.lpszText = const_cast<wchar_t*>(text);
+    SendMessageW(g_app->hwnd_tooltip, TTM_ADDTOOLW, 0, reinterpret_cast<LPARAM>(&ti));
+}
+
 void update_lod_control_state() {
     if (g_app == nullptr) return;
-    const LodControlState st = lod_control_state(g_app->bgfx_view_active, castlemist::render::lod_side_by_side());
+    const bool rowUseful = castlemist::render::lod_level_count() >= 2 && !castlemist::render::lod_levels_identical();
+    const LodControlState st =
+        lod_control_state(g_app->bgfx_view_active, castlemist::render::lod_side_by_side(), rowUseful);
     if (g_app->hwnd_lod_combo) EnableWindow(g_app->hwnd_lod_combo, st.combo ? TRUE : FALSE);
     if (g_app->hwnd_lod_side) EnableWindow(g_app->hwnd_lod_side, st.sideBySide ? TRUE : FALSE);
 }
@@ -195,6 +220,14 @@ void populate_lod_controls() {
         SendMessageW(g_app->hwnd_submesh_combo, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(w));
     }
     SendMessageW(g_app->hwnd_submesh_combo, CB_SETCURSEL, 0, 0);
+    // render::set_model turned side by side off for the new model; the button follows.
+    if (g_app->hwnd_lod_side)
+        SendMessageW(g_app->hwnd_lod_side, BM_SETCHECK,
+                     castlemist::render::lod_side_by_side() ? BST_CHECKED : BST_UNCHECKED, 0);
+    // A model whose levels all draw the same triangles gets "Side by side" greyed out
+    // (update_lod_control_state); the status bar says why.
+    if (castlemist::render::lod_levels_identical() && g_app->hwnd_status_label)
+        SetWindowTextW(g_app->hwnd_status_label, lod_row_status(lod_row_levels()).c_str());
     refresh_lod_controls();
     uv_map_notify_changed();
 }

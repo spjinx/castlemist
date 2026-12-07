@@ -331,8 +331,9 @@ void render() {
     // the model additionally with its editable object transform on top.
     Mat4 vt = mul(translate({-g_center.x, -g_center.y, -g_center.z}), mul(g_rot, translate(g_center)));
     Mat4 gizMVP = mul(vt, mul(view, proj));
-    // `model` is the copy the single-copy overlays (skeleton, particles, cloth proxy)
-    // belong to: side by side the first level's, otherwise the model's own. Each
+    // `model` is the copy the single-copy overlays (particles, cloth proxy) belong to:
+    // side by side the middle copy's (lod_primary_copy), otherwise the model's own. The skeleton is drawn
+    // on every copy. Each
     // level's mesh draw takes its own (for_each_lod_copy, model_matrix).
     g_copy_offset_x = lod_primary_offset();
     Mat4 model = model_matrix();
@@ -416,7 +417,8 @@ void render() {
     };
     int passes = textured ? 2 : 1;
     // Side by side: the passes below once per level, each at its offset (one copy otherwise).
-    for_each_lod_copy([&](int) {
+    const int clothCopy = lod_primary_copy();
+    for_each_lod_copy([&](int copy) {
         const Mat4 model = model_matrix();
         const Mat4 mvp = mul(model, mul(view, proj));
         for (int pass = 0; pass < passes; ++pass) {
@@ -429,8 +431,9 @@ void render() {
             for (const auto& s : g_subs) {
                 if (!s.visible) continue;   // not at the LOD view's level
                 // File-driven cloth: hide the static submesh a cloth piece replaces
-                // (its animated proxy is drawn by render_cloth_proxy instead).
-                if (g_cloth_file_active && s.matIndex < g_cloth_hide_mat.size() && g_cloth_hide_mat[s.matIndex]) continue;
+                // (its animated proxy is drawn by render_cloth_proxy instead) -- on the copy the
+                // proxy is drawn on; side by side, the other copies keep their static piece.
+                if (g_cloth_file_active && copy == clothCopy && s.matIndex < g_cloth_hide_mat.size() && g_cloth_hide_mat[s.matIndex]) continue;
                 const MaterialGPU* mat = (s.matIndex < g_mats.size()) ? &g_mats[s.matIndex] : nullptr;
                 bool isEffect = mat && mat->isEffect;
                 if (textured && isEffect != effectPass) continue;
@@ -568,7 +571,8 @@ void render() {
 
     // Skeleton overlay: bind-pose bones as green lines, drawn over the mesh with
     // depth test off so the rig stays visible regardless of orientation. Reuses
-    // g_cb (uMVP is its leading field, already holding the current mvp).
+    // g_cb (uMVP is its leading field). Side by side, on every copy: every level
+    // shares the one rig, and on the first copy alone it read as if only LOD 0 had one.
     if (g_show_skeleton && g_has_skeleton && g_skelVb && g_lineVs && g_linePs && g_lineIl) {
         g_ctx->OMSetBlendState(g_blendOpaque.Get(), bf, 0xffffffff);
         g_ctx->OMSetDepthStencilState(g_dssNoDepth.Get(), 0);
@@ -582,15 +586,16 @@ void render() {
         g_ctx->PSSetShader(g_linePs.Get(), nullptr, 0);
         ID3D11Buffer* lcbs[] = {g_cb.Get()};
         g_ctx->VSSetConstantBuffers(0, 1, lcbs);
-        // g_cb still holds the last submesh's CB; its mvp is the shared model mvp.
-        D3D11_MAPPED_SUBRESOURCE ms;
-        if (SUCCEEDED(g_ctx->Map(g_cb.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &ms))) {
-            CB cb{}; cb.exposure = g_light_intensity;
-            cb.mvp = mvp;
-            std::memcpy(ms.pData, &cb, sizeof cb);
-            g_ctx->Unmap(g_cb.Get(), 0);
-        }
-        g_ctx->Draw(g_skel_vert_count, 0);
+        for_each_lod_copy([&](int) {
+            D3D11_MAPPED_SUBRESOURCE ms;
+            if (SUCCEEDED(g_ctx->Map(g_cb.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &ms))) {
+                CB cb{}; cb.exposure = g_light_intensity;
+                cb.mvp = mul(model_matrix(), mul(view, proj));   // this copy's (the model's alone: mvp)
+                std::memcpy(ms.pData, &cb, sizeof cb);
+                g_ctx->Unmap(g_cb.Get(), 0);
+            }
+            g_ctx->Draw(g_skel_vert_count, 0);
+        });
     }
 
     // Baked particle effects (fire/glow/infusion) + effect lights, drawn on top

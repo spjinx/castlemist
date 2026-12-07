@@ -357,6 +357,25 @@ void select_row(HWND listview, int row) {
     ListView_EnsureVisible(listview, row, FALSE);
 }
 
+int display_row_of(const std::vector<size_t>& display_order, size_t base_index) {
+    const auto it = std::find(display_order.begin(), display_order.end(), base_index);
+    return it == display_order.end() ? -1 : static_cast<int>(it - display_order.begin());
+}
+
+bool select_base_id(HWND listview, uint32_t base_id) {
+    MftListState* state = get_state(listview);
+    if (state == nullptr || state->data_gw2 == nullptr) return false;
+    const auto it = state->base_id_to_index.find(base_id);
+    if (it == state->base_id_to_index.end()) return false;
+    const int row = display_row_of(state->display_order, it->second);
+    if (row < 0 || row >= ListView_GetItemCount(listview)) return false;
+    // Clear the selection first, so selecting the row is a change and raises LVN_ITEMCHANGED
+    // even when it was the selected row (on_entry_selected drops a duplicate still in flight).
+    ListView_SetItemState(listview, -1, 0, LVIS_SELECTED);
+    select_row(listview, row);
+    return true;
+}
+
 void set_filter(HWND listview, std::vector<uint32_t> base_ids) {
     MftListState* state = get_state(listview);
     if (state == nullptr || state->data_gw2 == nullptr) {
@@ -383,10 +402,10 @@ void set_filter(HWND listview, std::vector<uint32_t> base_ids) {
     ListView_SetItemCountEx(listview, static_cast<int>(row_count(*state)), LVSICF_NOSCROLL);
     InvalidateRect(listview, nullptr, TRUE);
     // The rows underneath just changed, so whatever was selected now points at a
-    // different entry (or at nothing, when the filter shrank the list). Land on the
-    // first row so a search always leaves exactly one highlighted row, and it is the
-    // one being previewed.
-    select_row(listview, 0);
+    // different entry (or at nothing, when the filter shrank the list): clear it. A search
+    // never opens an entry by itself (owner's call: only a click loads one), so no row is
+    // selected for it; a deselection opens nothing. navigate_to_file_id selects its own row.
+    ListView_SetItemState(listview, -1, 0, LVIS_SELECTED);
 }
 
 void set_selection_callback(HWND listview, SelectionCallback callback) {

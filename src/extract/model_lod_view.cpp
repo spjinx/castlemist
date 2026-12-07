@@ -76,10 +76,28 @@ std::vector<bool> lod_view_default_shown(const std::vector<uint32_t>& meshFlags)
     return out;
 }
 
-float lod_view_offset(int i, int count, float radius) {
+float lod_view_offset(int i, int count, float halfWidth) {
     if (count <= 1) return 0.0f;
-    const float step = 2.0f * radius * (1.0f + kLodViewMargin);
+    const float step = 2.0f * halfWidth * (1.0f + kLodViewMargin);
     return (static_cast<float>(i) - 0.5f * static_cast<float>(count - 1)) * step;
+}
+
+int lod_view_primary_copy(int count) { return count <= 1 ? 0 : (count - 1) / 2; }
+
+void lod_view_drawn_half_extents(const float half[3], const float m[9], float out[3]) {
+    // Row vectors: p'_j = sum_i p_i m_ij. Over p_i in [-half_i, half_i] the extreme of p'_j is
+    // reached at the corner with p_i = sign(m_ij) half_i.
+    for (int j = 0; j < 3; ++j)
+        out[j] = std::fabs(m[j]) * half[0] + std::fabs(m[3 + j]) * half[1] + std::fabs(m[6 + j]) * half[2];
+}
+
+float lod_view_row_half_width(const float half[3], float radius, float halfFovY, float aspect) {
+    // A box at lateral x and centre depth Z, whose corners all satisfy |X| <= Z' tan h at their
+    // own depth Z', has its near outer edge at (|x| + hx) / (Z - hz) <= (|x| + w) / Z exactly
+    // when w >= (hx Z + |x| hz) / (Z - hz); with |x| + hx <= (Z - hz) tan h that is at most
+    // hx + hz tan h. Its inner edges lie inside the same flat segment too.
+    const float w = half[0] + half[2] * std::tan(halfFovY) * aspect;
+    return std::max(w, kLodViewMinHalfWidth * radius);
 }
 
 float lod_view_scaled_radius(float radius, const float m[9]) {
@@ -96,27 +114,73 @@ float lod_view_scaled_radius(float radius, const float m[9]) {
     return radius * std::sqrt(worst);
 }
 
-LodViewCamera lod_view_row_camera(int count, float radius, float cx, float cy, float cz, float halfFovY, float aspect,
-                                  float zoom, float gridRadius) {
+LodViewCamera lod_view_row_camera(int count, const float half[3], float radius, float cx, float cy, float cz,
+                                  float halfFovY, float aspect, float zoom, float gridRadius) {
     count = std::max(count, 1);
     const float halfFovX = std::atan(std::tan(halfFovY) * aspect);
-    const float sh = std::sin(halfFovX), ch = std::cos(halfFovX);
-    const float sv = std::sin(halfFovY), cv = std::cos(halfFovY);
-    // The outermost spheres decide: (|x| cos h + r) / sin h grows with |x|.
+    const float cotH = 1.0f / std::tan(halfFovX), cotV = 1.0f / std::tan(halfFovY);
+    const float spacing = lod_view_row_half_width(half, radius, halfFovY, aspect);
+    const float nearFloor = 0.05f * radius;
+    // The outermost copies decide: (|x| + hx) cot h grows with |x|.
     float fit = 0.0f;
     for (int i : {0, count - 1}) {
-        const float x = std::fabs(cx + lod_view_offset(i, count, radius));
-        fit = std::max(fit, (x * ch + radius) / sh - cz);
+        const float x = std::fabs(cx + lod_view_offset(i, count, spacing));
+        fit = std::max(fit, (x + half[0]) * cotH + half[2] - cz);
     }
-    fit = std::max(fit, (std::fabs(cy) * cv + radius) / sv - cz);
+    fit = std::max(fit, (std::fabs(cy) + half[1]) * cotV + half[2] - cz);
+    // A copy pushed away along the view sits far behind the look-at point, but its front face
+    // must still be past the near plane, which never comes closer than nearFloor: a thin
+    // copy 20 deep moved 9.85 back had its front face at 0.35 with the plane at 0.50.
+    fit = std::max(fit, half[2] - cz + 1.1f * nearFloor);
     LodViewCamera c;
-    c.distance = std::max(fit * kLodViewPadding, 0.05f * radius) * zoom;
+    c.distance = std::max(fit * kLodViewPadding, nearFloor) * zoom;
     // The ground grid turns with the model about the look-at point and reaches 3 sqrt 2 (about
     // 4.3) of its radii from it, so the near plane must clear that as well as the copies.
     c.zNear = std::max(std::min(c.distance + cz - 1.5f * radius, c.distance - kLodViewGridReach * gridRadius),
-                       0.05f * radius);
+                       nearFloor);
     c.zFar = c.distance + std::max(cz, 0.0f) + 6.0f * std::max(radius, gridRadius);
     return c;
+}
+
+std::vector<LodViewLevelStats> lod_view_level_stats(const ModelPreview& m) {
+    // Each drawn mesh's index sets in lod_view_meshes' order: LOD0, then each non-empty lods[].
+    std::vector<std::vector<const std::vector<uint32_t>*>> sets;
+    for (const ModelMeshCPU& mesh : m.meshes) {
+        if (mesh.indices.empty()) continue;
+        sets.emplace_back();
+        sets.back().push_back(&mesh.indices);
+        for (const auto& set : mesh.lodIndices)
+            if (!set.empty()) sets.back().push_back(&set);
+    }
+    const std::vector<LodViewMesh> views = lod_view_meshes(m);
+    const std::vector<LodViewLevel> levels = lod_view_levels(views);
+    std::vector<LodViewLevelStats> out;
+    out.reserve(levels.size());
+    std::vector<int> prev;
+    for (const LodViewLevel& level : levels) {
+        const std::vector<int> pick = lod_view_select(views, level);
+        LodViewLevelStats st;
+        for (size_t i = 0; i < pick.size(); ++i)
+            if (pick[i] >= 0) st.triangles += static_cast<int>(sets[i][static_cast<size_t>(pick[i])]->size() / 3);
+        if (!prev.empty()) {
+            st.sameAsPrevious = true;
+            for (size_t i = 0; i < pick.size() && st.sameAsPrevious; ++i) {
+                if ((pick[i] < 0) != (prev[i] < 0)) st.sameAsPrevious = false;
+                else if (pick[i] >= 0 && pick[i] != prev[i])
+                    st.sameAsPrevious = *sets[i][static_cast<size_t>(pick[i])] == *sets[i][static_cast<size_t>(prev[i])];
+            }
+        }
+        out.push_back(st);
+        prev = pick;
+    }
+    return out;
+}
+
+bool lod_view_levels_identical(const std::vector<LodViewLevelStats>& stats) {
+    if (stats.size() < 2) return false;
+    for (size_t i = 1; i < stats.size(); ++i)
+        if (!stats[i].sameAsPrevious) return false;
+    return true;
 }
 
 } // namespace castlemist::extract

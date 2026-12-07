@@ -24,12 +24,27 @@ HWND create(HWND parent, HINSTANCE instance, int control_id);
 void set_source(HWND listview, Gw2Dat& data_gw2);
 
 /// Restricts the displayed rows to this set of base_ids (e.g. search results).
-/// Pass an empty vector to go back to showing every asset.
+/// Pass an empty vector to go back to showing every asset. Leaves no row selected and
+/// opens nothing: a search never loads an entry by itself, only a click (or a caller's
+/// select_base_id / select_row) does.
 void set_filter(HWND listview, std::vector<uint32_t> base_ids);
 
 /// Selects and focuses one row, replacing the current selection. Raises the same
-/// notification a mouse click would, so the preview follows. No-op if out of range.
+/// notification a mouse click would, so the preview follows -- but only when the row
+/// was not selected already (a list view reports changes, not requests). No-op if out
+/// of range.
 void select_row(HWND listview, int row);
+
+/// The row that shows @p base_index (an index into mft_base_id_data_list) in
+/// @p display_order (row -> base index, as filtered and sorted), or -1.
+int display_row_of(const std::vector<size_t>& display_order, size_t base_index);
+
+/// Selects, focuses and scrolls to the row showing @p base_id, and opens it as a click
+/// does: the selection callback runs even when that row was selected already (set_filter
+/// lands on row 0, and re-selecting a selected row raises no notification -- why "Open
+/// model" used to leave the old preview up). False when the list, as filtered, does not
+/// show @p base_id.
+bool select_base_id(HWND listview, uint32_t base_id);
 
 void set_selection_callback(HWND listview, SelectionCallback callback);
 

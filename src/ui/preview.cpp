@@ -542,14 +542,14 @@ void on_entry_selected(uint32_t mft_index) {
 
     // A fresh mouse click on a new row emits both LVN_ITEMCHANGED and NM_CLICK
     // for it; skip the duplicate while that exact row's extraction is still in
-    // flight (has_loaded_entry flips true only once it completes). Re-clicking a
-    // row that has already finished loading still reloads it, which is the point
-    // of also listening to NM_CLICK/NM_DBLCLK.
-    if (g_app->request_generation != 0 && mft_index == g_app->current_mft_index && !g_app->has_loaded_entry) {
+    // flight (until its worker reports, success or failure). Re-clicking a row
+    // that has already finished loading -- or failed to -- reloads it, which is
+    // the point of also listening to NM_CLICK/NM_DBLCLK.
+    if (!g_app->preview_request.start(mft_index)) {
         return;
     }
 
-    uint64_t generation = ++g_app->request_generation;
+    uint64_t generation = g_app->preview_request.generation;
     g_app->current_mft_index = mft_index;
 
     // Immediately wipe the previous entry's data from all three content panels

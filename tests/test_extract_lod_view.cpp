@@ -6,6 +6,7 @@
 
 #include "castlemist/extract/model_lod_view.h"
 
+#include <algorithm>
 #include <cmath>
 #include <string>
 #include <vector>
@@ -181,7 +182,8 @@ CM_TEST(lod_view, default_shown_from_built_draws) {
     }
 }
 
-// Side by side: centred on 0, 2r(1 + margin) apart, so two bounding spheres never touch.
+// Side by side: centred on 0, 2w(1 + margin) apart for copies w either side of their centre,
+// so the gap between two neighbours is the margin times a copy's width.
 CM_TEST(lod_view, side_by_side_offsets) {
     CHECK_NEAR(lod_view_offset(0, 0, 2.0f), 0.0f, 0.0f);
     CHECK_NEAR(lod_view_offset(0, 1, 2.0f), 0.0f, 0.0f);
@@ -189,11 +191,72 @@ CM_TEST(lod_view, side_by_side_offsets) {
     CHECK_NEAR(lod_view_offset(0, 2, 2.0f), -0.5f * step, 1e-5f);
     CHECK_NEAR(lod_view_offset(1, 2, 2.0f), 0.5f * step, 1e-5f);
     for (int i = 1; i < 4; ++i) {
-        const float gap = lod_view_offset(i, 4, 2.0f) - lod_view_offset(i - 1, 4, 2.0f);
-        CHECK_NEAR(gap, step, 1e-5f);
-        CHECK(gap > 2.0f * 2.0f);   // spheres of radius 2 do not touch
+        const float between = lod_view_offset(i, 4, 2.0f) - lod_view_offset(i - 1, 4, 2.0f);
+        CHECK_NEAR(between, step, 1e-5f);
+        CHECK_NEAR(between - 2.0f * 2.0f, kLodViewMargin * 2.0f * 2.0f, 1e-5f);   // the gap: a quarter width
     }
     CHECK_NEAR(lod_view_offset(0, 4, 2.0f) + lod_view_offset(3, 4, 2.0f), 0.0f, 1e-5f);
+}
+
+// The owner's skiff (3223849, measured 2026-12-06: box 342.3 x 677.7 x 334.7 about its
+// centre, bounding radius 414.86), seen from the default view (no orbit: model x across the
+// screen). Spaced by the radius, the gap between two copies was 695, twice a copy's width;
+// spaced by the drawn width it is a quarter of it.
+CM_TEST(lod_view, side_by_side_gap_is_a_quarter_of_the_drawn_width) {
+    const float half[3] = {171.144f, 338.851f, 167.334f};
+    const float radius = 414.862f;
+    const float id[9] = {1, 0, 0, 0, 1, 0, 0, 0, 1};
+    float drawn[3];
+    lod_view_drawn_half_extents(half, id, drawn);
+    const float width = 2.0f * drawn[0];
+    CHECK_NEAR(width, 342.288f, 1e-2f);
+    const float gap = lod_view_offset(1, 3, drawn[0]) - lod_view_offset(0, 3, drawn[0]) - width;
+    CHECK_NEAR(gap / width, kLodViewMargin, 1e-5f);
+    // What the radius gave: 2r(1.25) - 342 = 695, 2.03 widths.
+    const float oldGap = lod_view_offset(1, 3, radius) - lod_view_offset(0, 3, radius) - width;
+    CHECK(oldGap / width > 2.0f);
+    // Turned a quarter about z, its length runs across the screen: the row re-spaces to it.
+    const float qz[9] = {0, 1, 0, -1, 0, 0, 0, 0, 1};
+    lod_view_drawn_half_extents(half, qz, drawn);
+    CHECK_NEAR(drawn[0], half[1], 1e-3f);
+    CHECK_NEAR(drawn[1], half[0], 1e-3f);
+    CHECK_NEAR(drawn[2], half[2], 1e-3f);
+}
+
+// The box's extent through the object transform and orbit: exact along each view axis, so
+// copies spaced by it never overlap -- every corner of the turned box lies within +- out and
+// some corner reaches each bound.
+CM_TEST(lod_view, drawn_half_extents) {
+    const float half[3] = {1.0f, 0.25f, 0.5f};
+    const float id[9] = {1, 0, 0, 0, 1, 0, 0, 0, 1};
+    float out[3];
+    lod_view_drawn_half_extents(half, id, out);
+    CHECK_NEAR(out[0], 1.0f, 1e-6f);
+    CHECK_NEAR(out[1], 0.25f, 1e-6f);
+    CHECK_NEAR(out[2], 0.5f, 1e-6f);
+    for (const float a : {0.3f, 1.1f, 2.7f}) {
+        const float c = std::cos(a), s = std::sin(a), c2 = std::cos(0.6f), s2 = std::sin(0.6f);
+        // Yaw about y, then pitch about x, then a gizmo scale of 2 along x first.
+        const float yaw[9] = {c, 0, -s, 0, 1, 0, s, 0, c};
+        const float pitch[9] = {1, 0, 0, 0, c2, s2, 0, -s2, c2};
+        float m[9] = {};
+        for (int i = 0; i < 3; ++i)
+            for (int j = 0; j < 3; ++j)
+                for (int k = 0; k < 3; ++k) m[i * 3 + j] += yaw[i * 3 + k] * pitch[k * 3 + j];
+        for (int j = 0; j < 3; ++j) m[j] *= 2.0f;   // row 0: scale x by 2 before the turn
+        lod_view_drawn_half_extents(half, m, out);
+        float reach[3] = {0, 0, 0};
+        for (int corner = 0; corner < 8; ++corner) {
+            const float p[3] = {(corner & 1) ? half[0] : -half[0], (corner & 2) ? half[1] : -half[1],
+                                (corner & 4) ? half[2] : -half[2]};
+            for (int j = 0; j < 3; ++j) {
+                const float q = p[0] * m[j] + p[1] * m[3 + j] + p[2] * m[6 + j];
+                CHECK(std::fabs(q) <= out[j] + 1e-5f);
+                reach[j] = std::max(reach[j], std::fabs(q));
+            }
+        }
+        for (int j = 0; j < 3; ++j) CHECK_NEAR(reach[j], out[j], 1e-5f);
+    }
 }
 
 // The copy's radius through the object transform: rotation keeps it, the largest per-axis
@@ -216,13 +279,15 @@ CM_TEST(lod_view, scaled_radius) {
 
 namespace {
 
-/// True when a sphere at (x, y, z) of radius r, relative to the look-at point, lies inside the
-/// frustum of a camera @p cam.distance back along -z with half-FOVs @p hy and atan(tan hy * a).
-bool in_frustum(const LodViewCamera& cam, float x, float y, float z, float r, float hy, float a) {
+/// True when a box at (x, y, z) of half-extents @p h, relative to the look-at point, lies
+/// inside the frustum of a camera @p cam.distance back along -z with half-FOVs @p hy and
+/// atan(tan hy * a), and its bounding sphere of @p r between the near and far planes.
+bool in_frustum(const LodViewCamera& cam, float x, float y, float z, const float h[3], float r, float hy, float a) {
     const float hx = std::atan(std::tan(hy) * a);
     const float d = cam.distance + z;
-    return d * std::sin(hx) - std::fabs(x) * std::cos(hx) >= r - 1e-4f &&
-           d * std::sin(hy) - std::fabs(y) * std::cos(hy) >= r - 1e-4f && cam.zNear <= d - r && cam.zFar >= d + r;
+    return (d - h[2]) * std::sin(hx) - (std::fabs(x) + h[0]) * std::cos(hx) >= -1e-4f &&
+           (d - h[2]) * std::sin(hy) - (std::fabs(y) + h[1]) * std::cos(hy) >= -1e-4f && cam.zNear <= d - r &&
+           cam.zFar >= d + r;
 }
 
 /// The ground grid (6 x 6 grid radii, turned about the look-at point) lies between the planes,
@@ -234,46 +299,181 @@ bool grid_in_depth(const LodViewCamera& cam, float radius, float gridRadius) {
 
 } // namespace
 
-// The row camera at the default zoom keeps every copy's sphere inside the horizontal and
-// vertical frustum planes and between the near and far planes.
+// The row camera at the default zoom keeps every copy's box inside the horizontal and
+// vertical frustum planes and its bounding sphere between the near and far planes.
 CM_TEST(lod_view, row_camera_frames_every_copy) {
     const float hy = 0.45f;
-    // The review's case: two copies, aspect 1.25. The old framing put the camera at 3.825r
-    // (1.7 x the frame radius 2.25r); a rotated slender mesh then reached x = 2.106r where the
-    // frustum allowed 1.997r. Each sphere now fits, so every point of each mesh does.
-    const float r = 1.0f;
-    const LodViewCamera two = lod_view_row_camera(2, r, 0, 0, 0, hy, 1.25f, 1.0f, r);
-    CHECK(two.distance > 3.825f);
-    for (int i = 0; i < 2; ++i) CHECK(in_frustum(two, lod_view_offset(i, 2, r), 0, 0, r, hy, 1.25f));
-    // The point (0.856r, 0, -0.517r) from the right copy's centre projects inside the frame.
+    // A cube's box (half 1 / sqrt 3, so its sphere is radius 1), two copies, aspect 1.25.
     {
-        const float x = lod_view_offset(1, 2, r) + 0.856f, z = -0.517f;
-        const float hx = std::atan(std::tan(hy) * 1.25f);
-        CHECK(x / (two.distance + z) < std::tan(hx));
+        const float r = 1.0f, k = 1.0f / std::sqrt(3.0f);
+        const float cube[3] = {k, k, k};
+        const LodViewCamera two = lod_view_row_camera(2, cube, r, 0, 0, 0, hy, 1.25f, 1.0f, r);
+        const float w = lod_view_row_half_width(cube, r, hy, 1.25f);
+        for (int i = 0; i < 2; ++i) CHECK(in_frustum(two, lod_view_offset(i, 2, w), 0, 0, cube, r, hy, 1.25f));
     }
     // Rows of 2..5, a narrow and a wide pane, a copy pushed off centre by the gizmo (x, y and
-    // toward the camera), and a scaled radius.
+    // toward the camera), slender boxes each way and a scaled one.
+    const float boxes[4][3] = {{1.0f, 1.0f, 1.0f}, {0.3f, 1.2f, 0.5f}, {1.5f, 0.2f, 0.3f}, {2.5f, 2.5f, 0.1f}};
     for (int n = 2; n <= 5; ++n)
         for (float a : {0.5f, 1.0f, 1.25f, 2.5f})
             for (const float c : {0.0f, 0.8f, -1.5f})
-                for (const float rad : {1.0f, 2.5f}) {
-                    const LodViewCamera cam = lod_view_row_camera(n, rad, c, 0.5f * c, c, hy, a, 1.0f, 1.0f);
+                for (const auto& box : boxes) {
+                    const float rad = std::sqrt(box[0] * box[0] + box[1] * box[1] + box[2] * box[2]);
+                    const LodViewCamera cam = lod_view_row_camera(n, box, rad, c, 0.5f * c, c, hy, a, 1.0f, 1.0f);
+                    const float w = lod_view_row_half_width(box, rad, hy, a);
                     for (int i = 0; i < n; ++i)
-                        CHECK(in_frustum(cam, c + lod_view_offset(i, n, rad), 0.5f * c, c, rad, hy, a));
+                        CHECK(in_frustum(cam, c + lod_view_offset(i, n, w), 0.5f * c, c, box, rad, hy, a));
                     CHECK(grid_in_depth(cam, rad, 1.0f));
                     CHECK(grid_in_depth(cam, rad, 0.4f));   // a scaled-down copy, the grid unscaled
                     // Fitted, not just far: the outer copy is near the edge (within the padding).
-                    const float x = std::fabs(c) + std::fabs(lod_view_offset(n - 1, n, rad));
+                    const float x = std::fabs(c) + std::fabs(lod_view_offset(n - 1, n, w));
                     const float hx = std::atan(std::tan(hy) * a);
-                    const float tight = std::max((x * std::cos(hx) + rad) / std::sin(hx),
-                                                 (0.5f * std::fabs(c) * std::cos(hy) + rad) / std::sin(hy)) - c;
-                    CHECK(cam.distance <= tight * kLodViewPadding + 1e-3f);
+                    const float tight = std::max({(x + box[0]) / std::tan(hx) + box[2] - c,
+                                                  (0.5f * std::fabs(c) + box[1]) / std::tan(hy) + box[2] - c,
+                                                  box[2] - c + 1.1f * 0.05f * rad});
+                    CHECK(cam.distance <= std::max(tight * kLodViewPadding, 0.05f * rad) + 1e-3f);
                 }
     // Zoom scales the distance like the single view's g_dist; the far plane clears the grid.
-    const LodViewCamera z2 = lod_view_row_camera(3, 1.0f, 0, 0, 0, hy, 1.5f, 2.0f, 1.0f);
-    const LodViewCamera z1 = lod_view_row_camera(3, 1.0f, 0, 0, 0, hy, 1.5f, 1.0f, 1.0f);
+    const float unit[3] = {0.5f, 0.5f, 0.5f};
+    const LodViewCamera z2 = lod_view_row_camera(3, unit, 1.0f, 0, 0, 0, hy, 1.5f, 2.0f, 1.0f);
+    const LodViewCamera z1 = lod_view_row_camera(3, unit, 1.0f, 0, 0, 0, hy, 1.5f, 1.0f, 1.0f);
     CHECK_NEAR(z2.distance, 2.0f * z1.distance, 1e-4f);
     CHECK(z1.zFar >= z1.distance + 4.3f);
-    const LodViewCamera small = lod_view_row_camera(2, 0.25f, 0, 0, 0, hy, 1.5f, 1.0f, 1.0f);
+    const float quarter[3] = {0.125f, 0.125f, 0.125f};
+    const LodViewCamera small = lod_view_row_camera(2, quarter, 0.25f, 0, 0, 0, hy, 1.5f, 1.0f, 1.0f);
     CHECK(small.zFar >= small.distance + 4.3f);   // the grid follows the unscaled radius
+}
+
+namespace {
+
+/// The x extent on screen (NDC, -1..1 across the frame) of a box of half-extents @p h at
+/// (@p x, @p z) relative to the look-at point, seen by @p cam with horizontal half-FOV tangent
+/// @p tanHx: its eight corners' x / (depth tan h).
+void ndc_x_span(const LodViewCamera& cam, float x, float z, const float h[3], float tanHx, float& lo, float& hi) {
+    lo = 1e30f;
+    hi = -1e30f;
+    for (const float sx : {-1.0f, 1.0f})
+        for (const float sz : {-1.0f, 1.0f}) {
+            const float u = (x + sx * h[0]) / ((cam.distance + z + sz * h[2]) * tanHx);
+            lo = std::min(lo, u);
+            hi = std::max(hi, u);
+        }
+}
+
+} // namespace
+
+// Side by side, at the default zoom, neighbouring copies leave a visible gap ON SCREEN, not
+// just in the world: a deep copy's near face looks wider than its far face, so copies spaced
+// by their width alone overlapped there (three boxes of half (0.5, 0.5, 2) in a 4:3 pane: the
+// middle one's right edge at 0.263 of the half-frame, the right one's left edge at 0.167). A
+// copy edge-on to the camera (no width) and one with no width or depth (a stick) still get
+// their own place in the row.
+CM_TEST(lod_view, side_by_side_copies_keep_a_gap_on_screen) {
+    const float hy = 0.45f;
+    const float boxes[4][3] = {{0.5f, 0.5f, 2.0f}, {0.0f, 0.5f, 2.0f}, {0.0f, 0.5f, 0.0f}, {171.1f, 338.9f, 167.3f}};
+    for (const auto& box : boxes)
+        for (const float a : {4.0f / 3.0f, 1.0f, 2.5f})
+            for (const int n : {2, 3, 5})
+                for (const float c : {0.0f, 0.3f}) {
+                    const float rad = std::sqrt(box[0] * box[0] + box[1] * box[1] + box[2] * box[2]);
+                    const float tanHx = std::tan(hy) * a;
+                    const float w = lod_view_row_half_width(box, rad, hy, a);
+                    const LodViewCamera cam = lod_view_row_camera(n, box, rad, c * rad, 0, c * rad, hy, a, 1.0f, rad);
+                    float prevHi = -1e30f;
+                    for (int i = 0; i < n; ++i) {
+                        float lo, hi;
+                        ndc_x_span(cam, c * rad + lod_view_offset(i, n, w), c * rad, box, tanHx, lo, hi);
+                        CHECK(lo >= -1.0f - 1e-4f);   // in the frame
+                        CHECK(hi <= 1.0f + 1e-4f);
+                        if (i > 0) CHECK(lo - prevHi > 0.02f);   // a gap of 1% of the frame's width at least
+                        prevHi = hi;
+                    }
+                }
+    // The owner's numbers: three deep boxes, a 4:3 pane, the middle and right copies.
+    const float deep[3] = {0.5f, 0.5f, 2.0f};
+    const float rad = std::sqrt(0.25f + 0.25f + 4.0f), a = 4.0f / 3.0f;
+    const float w = lod_view_row_half_width(deep, rad, hy, a);
+    const LodViewCamera cam = lod_view_row_camera(3, deep, rad, 0, 0, 0, hy, a, 1.0f, rad);
+    float lo1, hi1, lo2, hi2;
+    ndc_x_span(cam, lod_view_offset(1, 3, w), 0, deep, std::tan(hy) * a, lo1, hi1);
+    ndc_x_span(cam, lod_view_offset(2, 3, w), 0, deep, std::tan(hy) * a, lo2, hi2);
+    CHECK(hi1 < lo2);
+}
+
+// Side by side, the default zoom keeps a copy the gizmo pushed away from the camera in front of
+// the near plane: a long thin copy (half (0.02, 0.02, 10)) moved 9.85 along the view put its
+// front face 0.35 from the eye, inside the near plane at 0.50 (0.05 radii), so it was clipped.
+CM_TEST(lod_view, row_camera_keeps_a_deep_copy_past_the_near_plane) {
+    const float h[3] = {0.02f, 0.02f, 10.0f};
+    const float rad = std::sqrt(h[0] * h[0] + h[1] * h[1] + h[2] * h[2]);
+    for (const float cz : {9.85f, 9.99f, 10.0f, 5.0f, 12.0f, -3.0f})
+        for (const int n : {2, 3}) {
+            const LodViewCamera cam = lod_view_row_camera(n, h, rad, 0, 0, cz, 0.45f, 4.0f / 3.0f, 1.0f, rad);
+            CHECK(cam.distance + cz - h[2] > cam.zNear);   // the front face is drawn
+            CHECK(cam.distance + cz + h[2] < cam.zFar);    // and the back face
+        }
+    // A case the spacing alone does not clear: a flat copy (half (1, 0, 0)) in a 100:1 pane
+    // fits so close that, without the near-plane term, its front face sits exactly on the
+    // near plane (0.05 vs 0.05); with it, 0.0578.
+    const float flat[3] = {1.0f, 0.0f, 0.0f};
+    const LodViewCamera wide = lod_view_row_camera(2, flat, 1.0f, 0, 0, 0, 0.45f, 100.0f, 1.0f, 1.0f);
+    CHECK(wide.distance - flat[2] > wide.zNear * 1.05f);
+}
+
+// Per-level triangles, and which level repeats the one before: a mesh with LOD 1 halves its
+// triangles there; one without stays at LOD 0; a lods[] entry equal to LOD 0 draws the same.
+CM_TEST(lod_view, level_stats) {
+    ModelPreview m;
+    m.meshes.push_back(mesh(10, {6, 2}));
+    m.meshes.push_back(mesh(4));
+    m.meshes.push_back(mesh(3, {}, kMeshFlagLodProxy));
+    // Distinct index lists so equal counts are not mistaken for equal sets.
+    for (size_t i = 0; i < m.meshes[0].indices.size(); ++i) m.meshes[0].indices[i] = uint32_t(i % 3);
+    const std::vector<LodViewLevelStats> st = lod_view_level_stats(m);
+    CHECK_EQ(st.size(), size_t(4));   // LOD 0, LOD 1, LOD 2, Far stand-in
+    CHECK_EQ(st[0].triangles, 14);
+    CHECK_EQ(st[1].triangles, 10);
+    CHECK_EQ(st[2].triangles, 6);
+    CHECK_EQ(st[3].triangles, 3);
+    for (const LodViewLevelStats& s : st) CHECK_FALSE(s.sameAsPrevious);
+    CHECK_FALSE(lod_view_levels_identical(st));
+
+    // Every lods[] set a copy of LOD 0: three levels, all the same triangles.
+    ModelPreview same;
+    same.meshes.push_back(mesh(5));
+    same.meshes[0].lodIndices = {same.meshes[0].indices, same.meshes[0].indices};
+    const std::vector<LodViewLevelStats> ss = lod_view_level_stats(same);
+    CHECK_EQ(ss.size(), size_t(3));
+    CHECK_FALSE(ss[0].sameAsPrevious);
+    CHECK(ss[1].sameAsPrevious);
+    CHECK(ss[2].sameAsPrevious);
+    CHECK(lod_view_levels_identical(ss));
+
+    // Same counts, different lists: not the same.
+    ModelPreview counts;
+    counts.meshes.push_back(mesh(2));
+    counts.meshes[0].indices = {0, 1, 2, 0, 2, 1};
+    counts.meshes[0].lodIndices = {{0, 2, 1, 0, 1, 2}};
+    const std::vector<LodViewLevelStats> cs = lod_view_level_stats(counts);
+    CHECK_EQ(cs.size(), size_t(2));
+    CHECK_EQ(cs[1].triangles, 2);
+    CHECK_FALSE(cs[1].sameAsPrevious);
+
+    // One level is never "identical"; nor is an empty model.
+    ModelPreview one;
+    one.meshes.push_back(mesh(3));
+    CHECK_FALSE(lod_view_levels_identical(lod_view_level_stats(one)));
+    CHECK_FALSE(lod_view_levels_identical(lod_view_level_stats(ModelPreview{})));
+}
+
+// Side by side, particles and file-driven cloth go on the middle copy (owner's call: where the
+// eye goes); of an even row, the left middle one, the more detailed level.
+CM_TEST(lod_view, overlays_go_on_the_middle_copy) {
+    CHECK_EQ(castlemist::extract::lod_view_primary_copy(0), 0);
+    CHECK_EQ(castlemist::extract::lod_view_primary_copy(1), 0);
+    CHECK_EQ(castlemist::extract::lod_view_primary_copy(2), 0);
+    CHECK_EQ(castlemist::extract::lod_view_primary_copy(3), 1);
+    CHECK_EQ(castlemist::extract::lod_view_primary_copy(4), 1);
+    CHECK_EQ(castlemist::extract::lod_view_primary_copy(5), 2);
+    CHECK_NEAR(lod_view_offset(castlemist::extract::lod_view_primary_copy(3), 3, 2.0f), 0.0f, 1e-6f);
 }

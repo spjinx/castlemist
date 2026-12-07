@@ -1259,3 +1259,44 @@ CM_TEST(dat, lod_view_shows_a_stand_ins_only_model_3135444) {
     for (int s : lod_view_select(v, levels.front())) drawn += s >= 0;
     CHECK(drawn > 0);
 }
+
+
+// The owner's side-by-side report (2026-12-06): 3223849 and 3256237, a skiff with seated riders
+// of every race, showed three copies that looked the same, very far apart. Their levels are
+// NOT identical: LOD 1 and LOD 2 thin the two hull meshes (18714 -> 10710 -> 5210 and
+// 16404 -> 9954 -> 5541 triangles) and leave the 55 rider meshes at LOD 0, so the copies
+// differ only there. The spacing came from the bounding radius (half the box diagonal, 415)
+// while a copy is 342 wide across the default view: now it is the drawn width.
+CM_TEST(dat, lod_view_skiff_levels_3223849_3256237) {
+    if (!ensure_template()) SKIP_NO_DATA("no gw2_packfile.json struct template");
+    using namespace castlemist::extract;
+    for (uint32_t fid : {3223849u, 3256237u}) {
+        auto pv = fixture_model(fid, false);
+        if (!pv) SKIP("model 3223849 or 3256237 did not build on this dat");
+        const std::vector<LodViewLevel> levels = lod_view_levels(lod_view_meshes(*pv));
+        CHECK_EQ(levels.size(), size_t(3));
+        const std::vector<LodViewLevelStats> st = lod_view_level_stats(*pv);
+        CHECK_EQ(st.size(), size_t(3));
+        if (st.size() != 3) continue;
+        CHECK_EQ(st[0].triangles - st[1].triangles, (18714 - 10710) + (16404 - 9954));
+        CHECK_EQ(st[1].triangles - st[2].triangles, (10710 - 5210) + (9954 - 5541));
+        CHECK_FALSE(st[1].sameAsPrevious);
+        CHECK_FALSE(st[2].sameAsPrevious);
+        CHECK_FALSE(lod_view_levels_identical(st));
+        // The box about the centre: 342 across x, its length along y; the radius is its half-diagonal.
+        float half[3] = {0, 0, 0};
+        for (const ModelMeshCPU& m : pv->meshes)
+            for (const GVertex& v : m.vertices) {
+                half[0] = std::max(half[0], std::fabs(v.px - pv->center[0]));
+                half[1] = std::max(half[1], std::fabs(v.py - pv->center[1]));
+                half[2] = std::max(half[2], std::fabs(v.pz - pv->center[2]));
+            }
+        CHECK_NEAR(2.0f * half[0], 342.288f, 0.5f);
+        CHECK_NEAR(std::sqrt(half[0] * half[0] + half[1] * half[1] + half[2] * half[2]), pv->radius, 0.5f);
+        // Spaced by the radius the gap was over twice a copy's width; by the drawn width, a quarter.
+        const float width = 2.0f * half[0];
+        CHECK((lod_view_offset(1, 3, pv->radius) - lod_view_offset(0, 3, pv->radius) - width) / width > 2.0f);
+        CHECK_NEAR((lod_view_offset(1, 3, half[0]) - lod_view_offset(0, 3, half[0]) - width) / width, kLodViewMargin,
+                   1e-4f);
+    }
+}

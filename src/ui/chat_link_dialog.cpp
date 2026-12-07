@@ -179,16 +179,82 @@ void cl_show_resolved() {
     SetWindowTextW(g_cl_status, st);
 }
 
-// Navigate the main browser to a resolved asset fileId (reuses the file-id search).
+// The preview navigate_to_file_id started, so navigate_preview_done can say how it ended.
+namespace {
+struct PendingNavigation {
+    bool active = false;
+    uint64_t generation = 0;
+    uint32_t fid = 0, base = 0;
+};
+PendingNavigation g_nav_pending;
+} // namespace
+
+// Opens a fileId in the main window (app_state.h). It used to type the id into the search
+// box and filter, and stop there: set_filter lands on row 0, and when row 0 was already the
+// selected row (the start-up selection, or the last search's) the list raised no selection
+// change, so the preview never loaded -- "Open model" seemed to do nothing. A Type /
+// Container / Content filter left set could also hide the entry, and with no .dat open it
+// returned without a word. "Opened" was then written as soon as the row was selected,
+// before the extraction ran, and stayed up when it failed: now it says "Opening..." and
+// navigate_preview_done gives the outcome.
 void navigate_to_file_id(uint32_t fid) {
-    if (!fid) { MessageBeep(MB_ICONWARNING); return; }
-    if (!g_app->dat_loaded && !g_app->index_loaded) return;
+    if (g_app == nullptr) return;
+    // Whatever happens next shows in the main window: the list, the preview, the status.
+    if (g_app->hwnd_main) {
+        if (IsIconic(g_app->hwnd_main)) ShowWindow(g_app->hwnd_main, SW_RESTORE);
+        SetForegroundWindow(g_app->hwnd_main);
+    }
+    auto report = [&](NavigateResult r, uint32_t base) {
+        if (g_app->hwnd_status_label) SetWindowTextW(g_app->hwnd_status_label, navigate_status(r, fid, base).c_str());
+    };
+    g_nav_pending = {};
+    if (!fid) { MessageBeep(MB_ICONWARNING); report(NavigateResult::NoFileId, 0); return; }
+    if (!g_app->dat_loaded) { report(NavigateResult::NeedDat, 0); return; }
+    const uint32_t base = get_by_base_id(g_app->data_gw2, fid);   // fileId -> baseId (gw2dat.h)
+    if (base == 0) { report(NavigateResult::NotInDat, 0); return; }
+    // The mapping keeps a fileId whose baseId is past the last MFT row ("found, not valid",
+    // gw2dat.cpp): there is no row to show or extract, so say so rather than "Opened".
+    if (base > g_app->data_gw2.mft_data_list.size()) { report(NavigateResult::PastArchive, base); return; }
+    // The id as a file-id search, with no other filter that could hide it.
+    for (HWND combo : {g_app->hwnd_filter_type, g_app->hwnd_filter_container, g_app->hwnd_filter_content})
+        if (combo) SendMessageW(combo, CB_SETCURSEL, 0, 0);
     wchar_t num[16];
     swprintf(num, 16, L"%u", fid);
     SetWindowTextW(g_app->hwnd_search_edit, num);
     SendMessageW(g_app->hwnd_search_fileid_check, BM_SETCHECK, BST_CHECKED, 0);
+    // The search lands on no row (a search opens nothing by itself) ...
     apply_filters();
-    if (g_app->hwnd_main) { SetForegroundWindow(g_app->hwnd_main); SetFocus(g_app->hwnd_list); }
+    // ... then its own row, not row 0 (a parse-mode search matches every id containing the
+    // digits), opened as a click opens it: one preview load. An index built from an older
+    // dat may not know the id: the dat does, so list that one row.
+    bool shown = castlemist::mft::select_base_id(g_app->hwnd_list, base);
+    if (!shown) {
+        castlemist::mft::set_filter(g_app->hwnd_list, {base});
+        shown = castlemist::mft::select_base_id(g_app->hwnd_list, base);
+    }
+    if (!shown) { report(NavigateResult::NotInList, base); return; }
+    // Selecting the row started its extraction (or found it already running); its result
+    // gives the final word (navigate_preview_done).
+    const PreviewRequest& req = g_app->preview_request;
+    if (req.in_flight && req.mft_index + 1 == base) {
+        g_nav_pending = {true, req.generation, fid, base};
+        report(NavigateResult::Opening, base);
+    } else if (g_app->has_loaded_entry && g_app->current_mft_index + 1 == base) {
+        report(NavigateResult::Opened, base);   // already loaded; the selection kept it
+    } else {
+        report(NavigateResult::Failed, base);   // the row is shown but its preview did not start
+    }
+    SetFocus(g_app->hwnd_list);
+}
+
+void navigate_preview_done(uint64_t generation, bool ok, const std::string& error) {
+    if (!g_nav_pending.active || g_nav_pending.generation != generation || g_app == nullptr) return;
+    const PendingNavigation nav = g_nav_pending;
+    g_nav_pending = {};
+    if (!g_app->hwnd_status_label) return;
+    const std::wstring err = castlemist::core::bytes_to_wide(std::vector<uint8_t>(error.begin(), error.end()));
+    SetWindowTextW(g_app->hwnd_status_label,
+                   navigate_status(ok ? NavigateResult::Opened : NavigateResult::Failed, nav.fid, nav.base, err).c_str());
 }
 
 void cl_open_fid(uint32_t fid) { navigate_to_file_id(fid); }

@@ -48,6 +48,7 @@ void clear_model() {
     g_highlight_submesh = -1;
     g_lod_levels.clear();
     g_lod_cells.clear();
+    g_lod_stats.clear();
     g_lod_saved.clear();
     g_lod_level = 0;
     // NOTE: the map scene is deliberately NOT torn down here. Previewing a model
@@ -94,6 +95,9 @@ void refresh_model_materials(const ModelPreview& model) {
 
 void set_model(const ModelPreview& model) {
     clear_model();
+    // Side by side is about one model's levels: a newly opened model starts with one level
+    // shown, whatever the last model was left at (the UI unchecks its button to match).
+    g_lod_side_by_side = false;
     // A model preview takes the surface, but leaves any loaded map intact behind
     // it -- the "Map" toggle brings it straight back with no reload.
     g_scene_shown = false;
@@ -158,6 +162,9 @@ void set_model(const ModelPreview& model) {
     bool hasMesh = !verts.empty() && !indices.empty();
     if (!hasMesh) g_subs.clear();
     init_lod_view();   // stand-ins hidden, LOD 0 shown (a stand-ins-only model: its stand-in)
+    // The same levels from the model's own index lists (lod_view_meshes is g_subs' rule).
+    g_lod_stats = castlemist::extract::lod_view_level_stats(model);
+    if (g_lod_stats.size() != g_lod_levels.size()) g_lod_stats.clear();
 
     if (hasMesh) {
         D3D11_BUFFER_DESC bd{};
@@ -221,6 +228,17 @@ void set_model(const ModelPreview& model) {
     // either way there's something sane here to frame the orbit camera on.
     g_center = {model.center[0], model.center[1], model.center[2]};
     g_radius = model.radius > 1e-3f ? model.radius : 1.0f;
+    // The box about g_center that holds every vertex (model.center is the box's centre when
+    // there is a mesh, so this is its half-size); a skeleton-only model uses the radius.
+    for (float& h : g_half_extent) h = 0.0f;
+    for (const auto& m : model.meshes)
+        for (const GVertex& v : m.vertices) {
+            g_half_extent[0] = std::max(g_half_extent[0], std::fabs(v.px - g_center.x));
+            g_half_extent[1] = std::max(g_half_extent[1], std::fabs(v.py - g_center.y));
+            g_half_extent[2] = std::max(g_half_extent[2], std::fabs(v.pz - g_center.z));
+        }
+    if (g_half_extent[0] + g_half_extent[1] + g_half_extent[2] <= 1e-3f)
+        for (float& h : g_half_extent) h = g_radius;
     g_has_model = true;
     build_game_materials(model); // real bgfx DXBC shaders for the "Shader" mode; no-op with no materials
     build_skeleton(model);       // mesh-independent: bind pose + clips from model.joints/animClips

@@ -259,4 +259,47 @@ CM_TEST(ui, lod_controls_only_where_they_act) {
         CHECK_FALSE(game.combo);
         CHECK_FALSE(game.sideBySide);
     }
+    // A model whose row would show nothing new (one level, or all levels the same) greys the
+    // button out -- unless the row is up, so it can still be switched off.
+    CHECK_FALSE(lod_control_state(false, false, false).sideBySide);
+    CHECK(lod_control_state(false, false, false).combo);
+    CHECK(lod_control_state(false, true, false).sideBySide);
+    CHECK_FALSE(lod_control_state(true, true, false).sideBySide);
+}
+
+// The status line that names the side-by-side copies: left to right with their triangles, a
+// repeated level named as such, and why a row shows nothing new.
+CM_TEST(ui, lod_row_status_names_the_copies) {
+    const std::wstring row = lod_row_status({{L"LOD 0", 412000, false}, {L"LOD 1", 397546, false},
+                                             {L"LOD 2", 397546, true}, {L"Far stand-in", 812, false}});
+    CHECK(row.find(L"left to right") != std::wstring::npos);
+    const size_t a = row.find(L"LOD 0 (412000 tris)"), b = row.find(L"LOD 1 (397546 tris)"),
+                 c = row.find(L"LOD 2 (same as LOD 1)"), d = row.find(L"Far stand-in (812 tris)");
+    CHECK(a != std::wstring::npos);
+    CHECK(b != std::wstring::npos);
+    CHECK(c != std::wstring::npos);
+    CHECK(d != std::wstring::npos);
+    CHECK(a < b);
+    CHECK(b < c);
+    CHECK(c < d);
+    const std::wstring same = lod_row_status({{L"LOD 0", 10, false}, {L"LOD 1", 10, true}, {L"LOD 2", 10, true}});
+    CHECK(same.find(L"All 3 LOD levels") != std::wstring::npos);
+    CHECK(same.find(L"identical") != std::wstring::npos);
+    CHECK(lod_row_status({{L"LOD 0", 10, false}}).find(L"two LOD levels or more") != std::wstring::npos);
+    CHECK(lod_row_status({}).find(L"two LOD levels or more") != std::wstring::npos);
+}
+
+// Switching side by side off clears its row summary from the status bar -- the copies it names
+// are gone -- but leaves any other text there alone.
+CM_TEST(ui, side_by_side_off_clears_its_status) {
+    const std::vector<LodRowLevel> levels = {{L"LOD 0", 12, false}, {L"LOD 1", 6, false}};
+    const std::wstring row = lod_side_by_side_status(true, L"Ready", levels);
+    CHECK(row == lod_row_status(levels));
+    CHECK(lod_side_by_side_status(false, row, levels).empty());
+    CHECK(lod_side_by_side_status(false, L"Opened file id 5 (base id 6).", levels) == L"Opened file id 5 (base id 6).");
+    // The summary of another model's row (the levels have changed since) is still its text.
+    CHECK(lod_side_by_side_status(false, row, {{L"LOD 0", 3, false}, {L"LOD 1", 1, false}}).empty());
+    // The why-not text of a model whose levels are all the same is not the row's.
+    const std::wstring same = lod_row_status({{L"LOD 0", 3, false}, {L"LOD 1", 3, true}});
+    CHECK(lod_side_by_side_status(false, same, levels) == same);
 }

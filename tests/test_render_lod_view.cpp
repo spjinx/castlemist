@@ -64,10 +64,10 @@ ModelPreview model_with_stand_ins() {
     return m;
 }
 
-/// A slender box along x (half-extents 1, 0.25, 0.25) with a LOD 1 set: two levels with depth.
-ModelPreview slender_box() {
+/// A box of half-extents @p h about the origin with a LOD 1 set equal to its LOD 0: two levels
+/// that draw the same triangles.
+ModelPreview box(const float h[3]) {
     ModelMeshCPU m;
-    const float h[3] = {1.0f, 0.25f, 0.25f};
     const float n[6][3] = {{1, 0, 0}, {-1, 0, 0}, {0, 1, 0}, {0, -1, 0}, {0, 0, 1}, {0, 0, -1}};
     for (int f = 0; f < 6; ++f) {
         const int a = (f / 2 + 1) % 3, b = (f / 2 + 2) % 3, c = f / 2;
@@ -87,6 +87,12 @@ ModelPreview slender_box() {
     mp.meshes.push_back(std::move(m));
     mp.radius = std::sqrt(h[0] * h[0] + h[1] * h[1] + h[2] * h[2]);
     return mp;
+}
+
+/// A slender box along x (half-extents 1, 0.25, 0.25) with a LOD 1 set: two levels with depth.
+ModelPreview slender_box() {
+    const float h[3] = {1.0f, 0.25f, 0.25f};
+    return box(h);
 }
 
 std::vector<uint8_t> compile(const char* src, const char* entry, const char* target) {
@@ -518,4 +524,91 @@ CM_TEST(lod_view, side_by_side_keeps_the_ground_grid) {
     // With the near plane cut at the copies (1.5 radii before them) the grid stopped near
     // 0.65 of the height; whole, it reaches about 0.70.
     CHECK(lowest > int(0.68 * grid.h));
+}
+
+// A model narrow across the screen and long up it, as the skiff 3223849 is from the default
+// view (342 wide, 678 long): side by side, the copies are spaced by their width plus a little
+// for their depth (extract::lod_view_row_half_width), so the gap on screen is about half a
+// copy's width here (0.46 by hand: half (0.5, 1, 0.2), a 4:3 frame). Spaced by the bounding
+// radius it was about twice the width; by the width alone, a deep copy could cover its
+// neighbour on screen.
+CM_TEST(lod_view, side_by_side_gap_follows_the_drawn_width) {
+    Renderer rr(320, 240);
+    rr.start();
+    r::set_gizmo_mode(r::GizmoMode::None);
+    r::set_show_grid(false);
+    r::set_mode(r::RenderMode::Plain);
+    const float h[3] = {0.5f, 1.0f, 0.2f};
+    r::set_model(box(h));
+    r::set_lod_side_by_side(true);
+    const Frame f = grab();
+    const std::vector<Run> w = runs(f.row(f.h / 2));
+    CHECK_EQ(w.size(), size_t(2));
+    if (w.size() != 2) return;
+    const double width = 0.5 * (w[0].width + w[1].width);
+    const double gap = w[1].at - (w[0].at + w[0].width);
+    CHECK(gap > 0.3 * width);
+    CHECK(gap < 0.6 * width);
+    CHECK_FALSE(f.border_touched());
+}
+
+// Opening a model leaves side by side off, whatever the last model was left at.
+CM_TEST(lod_view, set_model_turns_side_by_side_off) {
+    Renderer rr(320, 240);
+    rr.start();
+    r::set_model(model_with_stand_ins());
+    r::set_lod_side_by_side(true);
+    CHECK(r::lod_side_by_side());
+    r::set_model(model_with_stand_ins());
+    CHECK_FALSE(r::lod_side_by_side());
+}
+
+// The level summary: each level's triangles, and a model whose levels all draw the same
+// triangles is reported as such.
+CM_TEST(lod_view, level_triangles_and_identical_levels) {
+    Renderer rr(320, 240);
+    rr.start();
+    r::set_model(model_with_stand_ins());
+    CHECK_EQ(r::lod_level_triangles(0), 4);   // the two squares
+    CHECK_EQ(r::lod_level_triangles(1), 3);   // the triangle and the small square
+    CHECK_EQ(r::lod_level_triangles(2), 2);
+    CHECK_EQ(r::lod_level_triangles(3), 2);
+    CHECK_EQ(r::lod_level_triangles(4), 0);
+    CHECK_FALSE(r::lod_level_same_as_previous(1));
+    CHECK_FALSE(r::lod_levels_identical());
+    r::set_model(slender_box());   // LOD 1 repeats LOD 0
+    CHECK_EQ(r::lod_level_count(), 2);
+    CHECK(r::lod_level_same_as_previous(1));
+    CHECK(r::lod_levels_identical());
+}
+
+// Side by side, the skeleton overlay is drawn on every copy, not just the first.
+CM_TEST(lod_view, side_by_side_skeleton_on_every_copy) {
+    Renderer rr(320, 240);
+    rr.start();
+    r::set_gizmo_mode(r::GizmoMode::None);
+    r::set_show_grid(false);
+    r::set_mode(r::RenderMode::Plain);
+    ModelPreview m = model_with_stand_ins();
+    m.joints.resize(2);
+    m.joints[0].pos[1] = -0.6f;
+    m.joints[1].pos[1] = 0.6f;
+    m.joints[1].parent = 0;
+    r::set_model(m);
+    CHECK(r::has_skeleton());
+    r::set_lod_side_by_side(true);
+    r::set_show_skeleton(false);
+    const Frame bare = grab();
+    r::set_show_skeleton(true);
+    const Frame rig = grab();
+    r::set_show_skeleton(false);
+    const std::vector<Run> copies = runs(bare.columns());
+    CHECK_EQ(copies.size(), size_t(4));
+    for (const Run& c : copies) {
+        bool drawn = false;
+        for (int x = c.at; x < c.at + c.width && !drawn; ++x)
+            for (int y = 0; y < bare.h && !drawn; ++y)
+                drawn = std::memcmp(bare.at(x, y), rig.at(x, y), 3) != 0;
+        CHECK(drawn);
+    }
 }

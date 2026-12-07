@@ -79,9 +79,26 @@ float lod_copy_radius() {
     return lv::lod_view_scaled_radius(g_radius, lin);
 }
 
+void lod_copy_half_extents(float out[3]) {
+    const Mat4 m = copy_matrix();
+    const float lin[9] = {m.m[0], m.m[1], m.m[2], m.m[4], m.m[5], m.m[6], m.m[8], m.m[9], m.m[10]};
+    lv::lod_view_drawn_half_extents(g_half_extent, lin, out);
+}
+
+float lod_copy_spacing() {
+    float half[3];
+    lod_copy_half_extents(half);
+    const float aspect = static_cast<float>(g_w) / static_cast<float>(std::max(1, g_h));   // main_camera's
+    return lv::lod_view_row_half_width(half, lod_copy_radius(), 0.5f * kMainFovY, aspect);
+}
+
+int lod_primary_copy() {
+    return row_shown() ? lv::lod_view_primary_copy(static_cast<int>(g_lod_levels.size())) : 0;
+}
+
 float lod_primary_offset() {
     if (!row_shown()) return 0.0f;
-    return lv::lod_view_offset(0, static_cast<int>(g_lod_levels.size()), lod_copy_radius());
+    return lv::lod_view_offset(lod_primary_copy(), static_cast<int>(g_lod_levels.size()), lod_copy_spacing());
 }
 
 bool lod_row_camera(float aspect, float halfFovY, float& camDist, float& zn, float& zf) {
@@ -93,9 +110,11 @@ bool lod_row_camera(float aspect, float halfFovY, float& camDist, float& zn, flo
     const float cx = c.x * m.m[0] + c.y * m.m[4] + c.z * m.m[8] + m.m[12] - c.x;
     const float cy = c.x * m.m[1] + c.y * m.m[5] + c.z * m.m[9] + m.m[13] - c.y;
     const float cz = c.x * m.m[2] + c.y * m.m[6] + c.z * m.m[10] + m.m[14] - c.z;
+    float half[3];
+    lod_copy_half_extents(half);
     const lv::LodViewCamera cam =
-        lv::lod_view_row_camera(static_cast<int>(g_lod_levels.size()), lod_copy_radius(), cx, cy, cz, halfFovY,
-                                aspect, g_dist / kDefaultViewDist, g_radius);
+        lv::lod_view_row_camera(static_cast<int>(g_lod_levels.size()), half, lod_copy_radius(), cx, cy, cz,
+                                halfFovY, aspect, g_dist / kDefaultViewDist, g_radius);
     camDist = cam.distance;
     zn = cam.zNear;
     zf = cam.zFar;
@@ -118,6 +137,16 @@ int lod_level() { return g_lod_level; }
 bool submesh_visible(int i) {
     return i >= 0 && i < static_cast<int>(g_subs.size()) && g_subs[static_cast<size_t>(i)].visible;
 }
+
+int lod_level_triangles(int i) {
+    return (i >= 0 && i < static_cast<int>(g_lod_stats.size())) ? g_lod_stats[static_cast<size_t>(i)].triangles : 0;
+}
+
+bool lod_level_same_as_previous(int i) {
+    return i >= 0 && i < static_cast<int>(g_lod_stats.size()) && g_lod_stats[static_cast<size_t>(i)].sameAsPrevious;
+}
+
+bool lod_levels_identical() { return lv::lod_view_levels_identical(g_lod_stats); }
 
 void set_lod_side_by_side(bool on) { g_lod_side_by_side = on; }
 

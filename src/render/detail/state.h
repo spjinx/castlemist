@@ -321,7 +321,10 @@ inline bool g_has_model = false;
 // model, so drawing them with the full meshes put two models on top of each other.
 inline std::vector<castlemist::extract::LodViewLevel> g_lod_levels;
 inline int g_lod_level = 0;
-inline bool g_lod_side_by_side = false;   // kept across models, like the other view toggles
+inline bool g_lod_side_by_side = false;   // off for every model set_model loads
+// Each level's triangle count and whether it draws what the level before does
+// (extract::lod_view_level_stats), for the side-by-side summary; one per g_lod_levels entry.
+inline std::vector<castlemist::extract::LodViewLevelStats> g_lod_stats;
 // World x offset of the copy being drawn (side by side); 0 otherwise. model_matrix()
 // applies it after the orbit, so the row stays across the screen however the model turns.
 inline float g_copy_offset_x = 0.0f;
@@ -458,6 +461,10 @@ inline bool g_show_focus = true;
 inline int g_w = 1, g_h = 1;
 inline Vec3 g_center{0, 0, 0};
 inline float g_radius = 1.0f;
+// Half-extents of the model's box about g_center (every vertex of every mesh, as g_radius
+// is measured), per model axis; (g_radius, g_radius, g_radius) without a mesh. Side by side
+// spaces the copies by it (lod_copy_half_extents, lod_copy_spacing).
+inline float g_half_extent[3] = {1.0f, 1.0f, 1.0f};
 inline Mat4 g_rot = identity(); // accumulated free-trackball model rotation
 inline constexpr float kDefaultViewDist = 1.7f;   // g_dist after reset_view
 inline float g_dist = kDefaultViewDist;   // camera distance in bounding-radius units (zoom)
@@ -593,12 +600,23 @@ void init_lod_view();
 /// Shows level @p level of g_lod_levels alone: every submesh's visibility and index set
 /// (from g_lod_cells).
 void apply_lod_level(int level);
-/// Side by side: the x offset of the first copy (LOD 0, or the model's first level), where
-/// the overlays that belong to one copy (skeleton, particles, cloth) are drawn; 0 otherwise.
+/// Side by side: the copy the overlays that belong to one copy (particles, file-driven cloth)
+/// are drawn on -- the middle one (extract::lod_view_primary_copy); 0 otherwise.
+int lod_primary_copy();
+/// Side by side: the x offset of that copy (lod_primary_copy); 0 otherwise.
 float lod_primary_offset();
 /// Side by side: the radius of one copy as drawn -- g_radius through the object (gizmo)
-/// transform and the orbit (extract::lod_view_scaled_radius) -- which spaces the row.
+/// transform and the orbit (extract::lod_view_scaled_radius) -- which places the row
+/// camera's near and far planes.
 float lod_copy_radius();
+/// Side by side: the half-extents along the view axes of one copy as drawn -- the model's
+/// box (g_half_extent) through the object transform and the orbit
+/// (extract::lod_view_drawn_half_extents).
+void lod_copy_half_extents(float out[3]);
+/// Side by side: the half-width the row spaces its copies by -- lod_copy_half_extents' x
+/// widened by its depth for main_camera's frustum (extract::lod_view_row_half_width), so
+/// neighbours keep a gap on screen, not just in the world.
+float lod_copy_spacing();
 
 /// @brief Calls @p fn(copy) once per copy of the model to draw this frame, with
 ///        g_copy_offset_x and the submeshes set for it. Side by side (with two levels or
@@ -614,7 +632,7 @@ void for_each_lod_copy(F&& fn) {
     }
     g_lod_saved.clear();   // capacity m, reserved by init_lod_view
     for (const SubMesh& s : g_subs) g_lod_saved.push_back({s.lod, s.visible, s.indexStart, s.indexCount});
-    const float radius = lod_copy_radius();
+    const float spacing = lod_copy_spacing();
     for (size_t i = 0; i < n; ++i) {
         const LodCell* row = g_lod_cells.data() + i * m;
         for (size_t k = 0; k < m; ++k) {
@@ -625,7 +643,7 @@ void for_each_lod_copy(F&& fn) {
             s.indexStart = row[k].start;
             s.indexCount = row[k].count;
         }
-        g_copy_offset_x = castlemist::extract::lod_view_offset(static_cast<int>(i), static_cast<int>(n), radius);
+        g_copy_offset_x = castlemist::extract::lod_view_offset(static_cast<int>(i), static_cast<int>(n), spacing);
         fn(static_cast<int>(i));
     }
     g_copy_offset_x = 0.0f;
