@@ -18,6 +18,9 @@ namespace castlemist::ui {
 namespace {
 
 std::atomic<bool> g_cmap_building{false};
+// The build's thread is still running: set before it starts, cleared as its last act
+// (after notify_waiters and the refresh), so the exit wait covers all of it.
+std::atomic<bool> g_cmap_worker_alive{false};
 std::atomic<int> g_cmap_readers{0};
 std::mutex g_waiters_mutex;
 std::vector<HWND> g_waiters;  // windows to tell (WM_APP_CMAP_DONE) when the build finishes
@@ -128,6 +131,7 @@ CmapEnsure ensure_content_map(HWND notify) {
     const castlemist::db::DatFingerprint fp = castlemist::db::fingerprint_of(g_app->data_gw2);
     const std::string rev = castlemist::db::bound_archive();
     g_cmap_building = true;
+    g_cmap_worker_alive = true;
     add_waiter(notify);
     request_data_status_refresh();
     std::thread([dat_path, entries, file_ids, cache, fp, rev]() {
@@ -143,6 +147,7 @@ CmapEnsure ensure_content_map(HWND notify) {
         g_cmap_building = false;
         notify_waiters();
         request_data_status_refresh();
+        g_cmap_worker_alive = false;
     }).detach();
     return CmapEnsure::Started;
 }
@@ -161,5 +166,7 @@ CmapEnsure rebuild_content_map(HWND notify) {
 }
 
 bool content_map_building() { return g_cmap_building; }
+
+bool content_map_worker_running() { return g_cmap_worker_alive; }
 
 } // namespace castlemist::ui

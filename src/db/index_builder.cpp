@@ -9,6 +9,7 @@
 /// The publication protocol is documented on build_index() (index_builder.h).
 
 #include "castlemist/db/index_builder.h"
+#include "castlemist/core/text.h"
 #include "castlemist/db/archive_identity.h"
 #include "castlemist/db/data_status.h"
 
@@ -46,6 +47,7 @@
 #include <queue>
 #include <random>
 #include <span>
+#include <string_view>
 #include <thread>
 #include <unordered_map>
 #include <utility>
@@ -361,6 +363,17 @@ std::string utf8_of(const fs::path& p) {
 
 std::string win_error(DWORD e) { return "Windows error " + std::to_string(e); }
 
+bool sharing_error(DWORD e) {
+    return e == ERROR_SHARING_VIOLATION || e == ERROR_LOCK_VIOLATION;
+}
+
+bool sqlite_busy(int rc, DWORD win_rc) {
+    const int primary = rc & 0xFF;
+    return primary == SQLITE_BUSY || primary == SQLITE_LOCKED ||
+           ((primary == SQLITE_CANTOPEN || primary == SQLITE_IOERR || primary == SQLITE_READONLY) &&
+            sharing_error(win_rc));
+}
+
 fs::path sidecar(const fs::path& p, const char* suffix) {
     fs::path out = p;
     out += suffix;
@@ -371,20 +384,22 @@ constexpr const char* kSidecars[] = {"-journal", "-wal", "-shm"};
 
 /// Whether @p p exists, checked: a permission or I/O error is an error, not "absent".
 enum class Exists { No, Yes, Error };
-Exists exists_checked(const fs::path& p, std::string& why) {
+Exists exists_checked(const fs::path& p, std::string& why, DWORD* win_rc = nullptr) {
     if (GetFileAttributesW(p.c_str()) != INVALID_FILE_ATTRIBUTES) return Exists::Yes;
     const DWORD e = GetLastError();
     if (e == ERROR_FILE_NOT_FOUND || e == ERROR_PATH_NOT_FOUND) return Exists::No;
+    if (win_rc) *win_rc = e;
     why = "cannot check " + utf8_of(p) + " (" + win_error(e) + ")";
     return Exists::Error;
 }
 
 /// The SQLite sidecars present beside @p p (review R20 #4). False with @p why when one
 /// cannot be checked.
-bool sidecars_of(const fs::path& p, std::vector<std::string>& present, std::string& why) {
+bool sidecars_of(const fs::path& p, std::vector<std::string>& present, std::string& why,
+                 DWORD* win_rc = nullptr) {
     present.clear();
     for (const char* s : kSidecars) {
-        switch (exists_checked(sidecar(p, s), why)) {
+        switch (exists_checked(sidecar(p, s), why, win_rc)) {
         case Exists::Yes: present.push_back(s); break;
         case Exists::No: break;
         case Exists::Error: return false;
@@ -400,10 +415,11 @@ std::string joined(const std::vector<std::string>& v) {
 }
 
 /// Deletes one file, checked: absent is fine.
-bool remove_checked(const fs::path& p, std::string& why) {
+bool remove_checked(const fs::path& p, std::string& why, DWORD* win_rc = nullptr) {
     if (DeleteFileW(p.c_str())) return true;
     const DWORD e = GetLastError();
     if (e == ERROR_FILE_NOT_FOUND || e == ERROR_PATH_NOT_FOUND) return true;
+    if (win_rc) *win_rc = e;
     why = "cannot delete " + utf8_of(p) + " (" + win_error(e) + ")";
     return false;
 }
@@ -442,6 +458,7 @@ struct Db {
     const BuildTestHooks* hooks = nullptr;
     std::string err;
     int rc = SQLITE_OK;      ///< the SQLite result code of the first failure
+    DWORD win_rc = 0;        ///< VFS error, when the failure came from Windows
     bool cancelled = false;  ///< the failure was a cancellation, not an error
 
     Db() = default;
@@ -451,27 +468,30 @@ struct Db {
         if (db) sqlite3_close_v2(db);  // error paths only: the success paths call close()
     }
 
-    bool fail(const char* site, const std::string& why, int code = SQLITE_ERROR) {
+    bool fail(const char* site, const std::string& why, int code = SQLITE_ERROR, DWORD os_error = 0) {
         if (err.empty()) {
             err = std::string(site) + ": " + why;
             rc = code;
+            win_rc = os_error;
         }
         return false;
     }
     bool sql_fail(const char* site, int code) {
-        return fail(site, db ? sqlite3_errmsg(db) : sqlite3_errstr(code), code);
+        return fail(site, db ? sqlite3_errmsg(db) : sqlite3_errstr(code), code,
+                    db ? static_cast<DWORD>(sqlite3_system_errno(db)) : 0);
     }
-    bool open(const fs::path& p, int flags, const char* site) {
+    bool open(const fs::path& p, int flags, const char* site, int busy_ms = 2000) {
         if (injected(hooks, site)) return fail(site, "injected failure");
         const int r = sqlite3_open_v2(utf8_of(p).c_str(), &db, flags, nullptr);
         if (r != SQLITE_OK) {
             const std::string m = db ? sqlite3_errmsg(db) : sqlite3_errstr(r);
             const int ext = db ? sqlite3_errcode(db) : r;
+            const DWORD os_error = db ? static_cast<DWORD>(sqlite3_system_errno(db)) : 0;
             sqlite3_close_v2(db);
             db = nullptr;
-            return fail(site, m, ext);
+            return fail(site, m, ext, os_error);
         }
-        sqlite3_busy_timeout(db, 2000);
+        sqlite3_busy_timeout(db, busy_ms);
         return true;
     }
     bool exec(const char* sql, const char* site) {
@@ -480,7 +500,7 @@ struct Db {
         const int r = sqlite3_exec(db, sql, nullptr, nullptr, &msg);
         const std::string m = msg ? msg : sqlite3_errstr(r);
         sqlite3_free(msg);
-        return r == SQLITE_OK || fail(site, m, r);
+        return r == SQLITE_OK || fail(site, m, r, static_cast<DWORD>(sqlite3_system_errno(db)));
     }
     /// On paths that are already failing; its own failure is recorded only if none was.
     void rollback() {
@@ -560,12 +580,13 @@ bool set_full_sync(Db& d) {
 /// The first 100 bytes of a file (the SQLite header), read without SQLite. Shares
 /// everything: reading a header never blocks or changes anyone.
 enum class Header { Missing, Empty, NotSqlite, Sqlite, Error };
-Header read_header(const fs::path& p, uint8_t (&h)[100], std::string& why) {
+Header read_header(const fs::path& p, uint8_t (&h)[100], std::string& why, DWORD* win_rc = nullptr) {
     HANDLE f = CreateFileW(p.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
                            OPEN_EXISTING, 0, nullptr);
     if (f == INVALID_HANDLE_VALUE) {
         const DWORD e = GetLastError();
         if (e == ERROR_FILE_NOT_FOUND || e == ERROR_PATH_NOT_FOUND) return Header::Missing;
+        if (win_rc) *win_rc = e;
         why = "cannot read " + utf8_of(p) + " (" + win_error(e) + ")";
         return Header::Error;
     }
@@ -574,6 +595,7 @@ Header read_header(const fs::path& p, uint8_t (&h)[100], std::string& why) {
     const DWORD e = GetLastError();
     CloseHandle(f);
     if (!ok) {
+        if (win_rc) *win_rc = e;
         why = "cannot read " + utf8_of(p) + " (" + win_error(e) + ")";
         return Header::Error;
     }
@@ -599,23 +621,37 @@ struct ProbeResult {
     std::string why;
 };
 
-Probe classify_sqlite_failure(int code) {
-    switch (code & 0xFF) {
+Probe classify_sqlite_failure(const Db& d) {
+    if (sqlite_busy(d.rc, d.win_rc)) return Probe::Busy;
+    if (d.err.find("injected") != std::string::npos) return Probe::Error;
+    switch (d.rc & 0xFF) {
     case SQLITE_CORRUPT:
     case SQLITE_NOTADB: return Probe::Damaged;
-    case SQLITE_BUSY:
-    case SQLITE_LOCKED: return Probe::Busy;
     case SQLITE_ERROR: return Probe::NotIndex;  // "no such table": SQLite, but not an index
     default: return Probe::Error;
     }
 }
 
-ProbeResult probe_index(const fs::path& p, const BuildTestHooks* hooks, const char* site) {
+bool read_generation(Db& d, FileGeneration& g, const char* site) {
+    int64_t rows = 0, fids = 0;
+    if (!read_meta(d, g.meta, site) ||
+        !d.scalar_int("SELECT COUNT(*) FROM entries", rows, site) ||
+        !d.scalar_int("SELECT COUNT(*) FROM file_ids", fids, site))
+        return false;
+    g.gen = classify_generation(g.meta);
+    g.rows = static_cast<uint64_t>(rows);
+    g.file_ids = static_cast<uint64_t>(fids);
+    return true;
+}
+
+ProbeResult probe_index(const fs::path& p, const BuildTestHooks* hooks, const char* site,
+                        int busy_ms = 0) {
     ProbeResult out;
     uint8_t h[100];
-    switch (read_header(p, h, out.why)) {
+    DWORD win_rc = 0;
+    switch (read_header(p, h, out.why, &win_rc)) {
     case Header::Missing: out.kind = Probe::Missing; return out;
-    case Header::Error: out.kind = Probe::Error; return out;
+    case Header::Error: out.kind = sharing_error(win_rc) ? Probe::Busy : Probe::Error; return out;
     case Header::Empty:
     case Header::NotSqlite:
         out.kind = Probe::NotIndex;
@@ -625,18 +661,12 @@ ProbeResult probe_index(const fs::path& p, const BuildTestHooks* hooks, const ch
     }
     Db d;
     d.hooks = hooks;
-    int64_t rows = 0, fids = 0;
-    if (!d.open(p, SQLITE_OPEN_READONLY, site) || !read_meta(d, out.g.meta, site) ||
-        !d.scalar_int("SELECT COUNT(*) FROM entries", rows, site) ||
-        !d.scalar_int("SELECT COUNT(*) FROM file_ids", fids, site) || !d.close(site)) {
-        out.kind = d.err.find("injected") != std::string::npos ? Probe::Error : classify_sqlite_failure(d.rc);
+    if (!d.open(p, SQLITE_OPEN_READONLY, site, busy_ms) || !read_generation(d, out.g, site) || !d.close(site)) {
+        out.kind = classify_sqlite_failure(d);
         out.why = d.err;
         return out;
     }
     out.kind = Probe::Ok;
-    out.g.gen = classify_generation(out.g.meta);
-    out.g.rows = static_cast<uint64_t>(rows);
-    out.g.file_ids = static_cast<uint64_t>(fids);
     return out;
 }
 
@@ -687,13 +717,15 @@ enum class Contained { Yes, InUse, Error };
 /// journal back, or folds a WAL in, on its first read.
 Contained make_self_contained(const fs::path& p, const BuildTestHooks* hooks, std::string& why) {
     std::vector<std::string> present;
-    if (!sidecars_of(p, present, why)) return Contained::Error;
+    DWORD win_rc = 0;
+    auto file_error = [&] { return sharing_error(win_rc) ? Contained::InUse : Contained::Error; };
+    if (!sidecars_of(p, present, why, &win_rc)) return file_error();
     uint8_t h[100];
     std::string herr;
-    const Header kind = read_header(p, h, herr);
+    const Header kind = read_header(p, h, herr, &win_rc);
     if (kind == Header::Error) {
         why = herr;
-        return Contained::Error;
+        return file_error();
     }
     const bool wal = kind == Header::Sqlite && (h[18] == 2 || h[19] == 2);  // write/read versions: 2 = WAL
     if (present.empty() && !wal) return Contained::Yes;
@@ -705,18 +737,19 @@ Contained make_self_contained(const fs::path& p, const BuildTestHooks* hooks, st
         Db d;
         d.hooks = hooks;
         std::string mode, n;
-        if (!d.open(p, SQLITE_OPEN_READWRITE, "open_target") || !set_full_sync(d) ||
+        if (!d.open(p, SQLITE_OPEN_READWRITE, "open_target", 0) || !set_full_sync(d) ||
             !d.scalar("SELECT COUNT(*) FROM sqlite_master", n, "target_recover") ||
             !d.scalar("PRAGMA journal_mode=DELETE", mode, "target_journal_delete") ||
-            (mode != "delete" && !d.fail("target_journal_delete", "journal_mode stayed " + mode)) ||
             !d.close("close_target")) {
             why = d.err;
-            // Busy: another connection (a reader in this or another process) holds it.
-            const int c = d.rc & 0xFF;
-            return (c == SQLITE_CORRUPT || c == SQLITE_NOTADB) ? Contained::Error : Contained::InUse;
+            return sqlite_busy(d.rc, d.win_rc) ? Contained::InUse : Contained::Error;
+        }
+        if (mode != "delete") {
+            why = "target_journal_delete: journal_mode stayed " + mode;
+            return Contained::InUse;
         }
     }
-    if (!sidecars_of(p, present, why)) return Contained::Error;
+    if (!sidecars_of(p, present, why, &win_rc)) return file_error();
     if (present.size() == 1 && present[0] == "-journal") {
         // SQLite rolled back anything hot, so this journal is not: a leftover a crashed
         // PERSIST/TRUNCATE-mode writer can leave. With an exclusive lock proving no other
@@ -725,17 +758,17 @@ Contained make_self_contained(const fs::path& p, const BuildTestHooks* hooks, st
         d.hooks = hooks;
         std::string mode;
         bool deleted = false;
-        if (d.open(p, SQLITE_OPEN_READWRITE, "open_target") &&
+        if (d.open(p, SQLITE_OPEN_READWRITE, "open_target", 0) &&
             d.scalar("PRAGMA locking_mode=EXCLUSIVE", mode, "target_exclusive") &&
             d.exec("BEGIN EXCLUSIVE", "target_exclusive")) {
-            deleted = remove_checked(sidecar(p, "-journal"), why);
-            d.exec("COMMIT", "target_exclusive");
+            deleted = remove_checked(sidecar(p, "-journal"), why, &win_rc);
+            if (!d.exec("COMMIT", "target_exclusive")) deleted = false;
         }
         if (!d.close("close_target") || !deleted) {
             if (why.empty()) why = d.err;
-            return Contained::InUse;
+            return sharing_error(win_rc) || sqlite_busy(d.rc, d.win_rc) ? Contained::InUse : Contained::Error;
         }
-        if (!sidecars_of(p, present, why)) return Contained::Error;
+        if (!sidecars_of(p, present, why, &win_rc)) return file_error();
     }
     if (!present.empty()) {
         why = "its " + joined(present) + " files are still present";
@@ -762,7 +795,7 @@ struct Paths {
     std::string out_u8;
 };
 
-bool resolve_paths(const std::string& db_path, Paths& P, std::string& why) {
+bool resolve_paths(const std::string& db_path, Paths& P, std::string& why, DWORD* win_rc = nullptr) {
     const std::wstring given = widen(db_path);
     DWORD n = GetFullPathNameW(given.c_str(), 0, nullptr, nullptr);
     if (n == 0) {
@@ -785,7 +818,9 @@ bool resolve_paths(const std::string& db_path, Paths& P, std::string& why) {
     HANDLE d = CreateFileW(dir.c_str(), FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                            nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
     if (d == INVALID_HANDLE_VALUE) {
-        why = "the output folder " + to_utf8(dir) + " cannot be opened (" + win_error(GetLastError()) + ")";
+        const DWORD e = GetLastError();
+        if (win_rc) *win_rc = e;
+        why = "the output folder " + to_utf8(dir) + " cannot be opened (" + win_error(e) + ")";
         return false;
     }
     std::wstring final_dir(32768, L'\0');
@@ -815,41 +850,99 @@ bool resolve_paths(const std::string& db_path, Paths& P, std::string& why) {
     return true;
 }
 
+std::optional<std::string> destination_identity(const fs::path& path, std::string& why, DWORD& win_rc) {
+    const HANDLE h = CreateFileW(path.c_str(), FILE_READ_ATTRIBUTES,
+                                 FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+                                 OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+    if (h == INVALID_HANDLE_VALUE) {
+        win_rc = GetLastError();
+        if (win_rc == ERROR_FILE_NOT_FOUND || win_rc == ERROR_PATH_NOT_FOUND) return std::string{};
+        why = "cannot check destination " + utf8_of(path) + " (" + win_error(win_rc) + ")";
+        return std::nullopt;
+    }
+    FILE_ID_INFO info{};
+    const BOOL ok = GetFileInformationByHandleEx(h, FileIdInfo, &info, sizeof info);
+    win_rc = ok ? 0 : GetLastError();
+    CloseHandle(h);
+    if (!ok) {
+        why = "cannot identify destination " + utf8_of(path) + " (" + win_error(win_rc) + ")";
+        return std::nullopt;
+    }
+    const auto& bytes = info.FileId.Identifier;
+    if (std::all_of(std::begin(bytes), std::end(bytes), [](uint8_t b) { return b == 0; })) {
+        why = "no file identity available for destination " + utf8_of(path);
+        return std::nullopt;
+    }
+    static constexpr char hex[] = "0123456789abcdef";
+    std::string result = std::to_string(info.VolumeSerialNumber) + ':';
+    for (const auto b : bytes) {
+        result += hex[b >> 4];
+        result += hex[b & 0xf];
+    }
+    return result;
+}
+
+enum class DestinationMatch { Yes, Changed, Busy, Error };
+DestinationMatch check_destination(const Paths& P, const std::optional<std::string>& expected, std::string& why) {
+    if (!expected) return DestinationMatch::Yes;
+    DWORD win_rc = 0;
+    const auto actual = destination_identity(P.out, why, win_rc);
+    if (!actual) return sharing_error(win_rc) ? DestinationMatch::Busy : DestinationMatch::Error;
+    if (*actual == *expected) return DestinationMatch::Yes;
+    why = "the destination " + P.out_u8 + " changed after it was selected. Choose the output again.";
+    return DestinationMatch::Changed;
+}
+
 /// One build or publication per destination (review R20 #2): a named mutex derived from
 /// the canonical db_path. It leaves nothing on disk, and a builder that dies releases it
-/// (the next acquirer sees it abandoned and takes it). A mutex is re-entrant for its
-/// owning thread, so two builds of one destination must not run on the same thread.
+/// (the next acquirer sees it abandoned and takes it).
 class DestinationLock {
 public:
     DestinationLock() = default;
     DestinationLock(const DestinationLock&) = delete;
     DestinationLock& operator=(const DestinationLock&) = delete;
     ~DestinationLock() {
-        if (owned_) ReleaseMutex(h_);
+        if (owned_) {
+            const auto it = std::find(held_.begin(), held_.end(), name_);
+            if (it != held_.end()) held_.erase(it);
+            ReleaseMutex(h_);
+        }
         if (h_) CloseHandle(h_);
     }
-    bool acquire(const Paths& P, std::string& why) {
+    bool acquire(const Paths& P, std::string& why, bool* busy = nullptr) {
         std::wstring lower = P.canonical;
         CharLowerBuffW(lower.data(), static_cast<DWORD>(lower.size()));
         const std::string key = to_utf8(lower);
-        const std::wstring name = L"Local\\castlemist-index-" + widen(sha256_hex(key.data(), key.size()));
-        h_ = CreateMutexW(nullptr, FALSE, name.c_str());
-        if (!h_) {
-            why = "cannot create the build lock (" + win_error(GetLastError()) + ")";
-            return false;
+        name_ = L"Local\\castlemist-index-" + widen(sha256_hex(key.data(), key.size()));
+        if (std::find(held_.begin(), held_.end(), name_) == held_.end()) {
+            if (!h_) h_ = CreateMutexW(nullptr, FALSE, name_.c_str());
+            if (!h_) {
+                why = "cannot create the build lock (" + win_error(GetLastError()) + ")";
+                return false;
+            }
+            const DWORD w = WaitForSingleObject(h_, 0);
+            if (w == WAIT_OBJECT_0 || w == WAIT_ABANDONED) {
+                owned_ = true;
+                held_.push_back(name_);
+                return true;
+            }
+            if (w != WAIT_TIMEOUT) {
+                why = "cannot acquire the build lock (" + win_error(GetLastError()) + ")";
+                return false;
+            }
         }
-        const DWORD w = WaitForSingleObject(h_, 0);
-        if (w == WAIT_OBJECT_0 || w == WAIT_ABANDONED) {
-            owned_ = true;
-            return true;
-        }
+        if (busy) *busy = true;
         why = "another build or publication of " + P.out_u8 +
               " is running (gw2index or castlemist). Let it finish, then run this again.";
         return false;
     }
 
 private:
+    // Win32 mutexes are reentrant. A callback on the builder thread must still
+    // report the destination as busy if it tries to inspect the working file.
+    static inline thread_local std::vector<std::wstring> held_;
     HANDLE h_ = nullptr;
+    std::wstring name_;
     bool owned_ = false;
 };
 
@@ -899,11 +992,13 @@ public:
     ~ArchivePin() {
         if (h_ != INVALID_HANDLE_VALUE) CloseHandle(h_);
     }
-    bool open(const std::string& dat_path, std::string& why) {
+    bool open(const std::string& dat_path, std::string& why, DWORD* win_rc = nullptr) {
         h_ = CreateFileA(dat_path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0,
                          nullptr);
         if (h_ == INVALID_HANDLE_VALUE) {
-            why = "cannot open archive " + dat_path + " (" + win_error(GetLastError()) + ")";
+            const DWORD e = GetLastError();
+            if (win_rc) *win_rc = e;
+            why = "cannot open archive " + dat_path + " (" + win_error(e) + ")";
             return false;
         }
         return true;
@@ -947,12 +1042,13 @@ bool check_aliases(const Paths& P, const ArchivePin& pin, const std::string& tem
 /// Who wrote the file at the working path (review R20 #3): only a file this builder made
 /// is ever reused or deleted. Ours: empty (created, nothing written yet -- the first
 /// write is the application id) or a SQLite file with application_id 'CMIX'.
-enum class Owner { Missing, Ours, NotOurs, Error };
+enum class Owner { Missing, Ours, NotOurs, Busy, Error };
 Owner working_owner(const fs::path& working, std::string& why) {
     uint8_t h[100];
-    switch (read_header(working, h, why)) {
+    DWORD win_rc = 0;
+    switch (read_header(working, h, why, &win_rc)) {
     case Header::Missing: return Owner::Missing;
-    case Header::Error: return Owner::Error;
+    case Header::Error: return sharing_error(win_rc) ? Owner::Busy : Owner::Error;
     case Header::Empty: return Owner::Ours;
     case Header::NotSqlite: break;
     case Header::Sqlite:
@@ -967,6 +1063,234 @@ Owner working_owner(const fs::path& working, std::string& why) {
 BuildResult result(BuildOutcome o, std::string m, std::string gen = {}) { return {o, std::move(m), std::move(gen)}; }
 
 // ---- publication
+
+/// Use one budget for transient contention before and after rename. SQLite's busy
+/// timeout is disabled on these connections so every retry uses the same budget.
+class PublicationRetry {
+public:
+    explicit PublicationRetry(const std::atomic<bool>* cancel, unsigned retry_ms = 2000)
+        : cancel_(cancel), budget_(retry_ms) {}
+
+    bool cancelled() const { return cancel_ && cancel_->load(); }
+
+    bool pause(bool cancellable = true) {
+        using namespace std::chrono;
+        const auto now = steady_clock::now();
+        if (!deadline_) deadline_ = now + budget_;
+        const auto until = std::min(now + milliseconds(100), *deadline_);
+        if (now >= until) return false;
+        do {
+            if (cancellable && cancelled()) return false;
+            std::this_thread::sleep_until(std::min(steady_clock::now() + milliseconds(20), until));
+        } while (steady_clock::now() < until);
+        return (!cancellable || !cancelled()) && steady_clock::now() <= *deadline_;
+    }
+
+    template <typename Op, typename Status>
+    auto run(Op op, Status transient) {
+        auto r = op();
+        while (r == transient && pause()) r = op();
+        return r;
+    }
+
+private:
+    const std::atomic<bool>* cancel_;
+    std::chrono::milliseconds budget_;
+    std::optional<std::chrono::steady_clock::time_point> deadline_;
+};
+
+std::optional<ArchiveIdentity> read_archive_for_publication(const std::string& dat_path, Gw2Dat& dat,
+                                                            std::string& why) {
+    try {
+        load_dat_file(dat, dat_path);
+    } catch (const std::exception& ex) {
+        why = std::string("cannot read archive: ") + ex.what();
+        return std::nullopt;
+    }
+    return archive_identity_of(dat);
+}
+
+template <typename Check, typename Count>
+bool verify_entries(Db& d, const Gw2Dat& dat, const char* site, Check stop_requested, Count count) {
+    Stmt st;
+    if (!d.prepare("SELECT base_id, fingerprint, error, offset, size, comp_flag, crc "
+                   "FROM entries ORDER BY base_id", st, site))
+        return false;
+    size_t i = 0;
+    int rc;
+    while ((rc = sqlite3_step(st.st)) == SQLITE_ROW) {
+        if (stop_requested(i)) return false;
+        const auto base_id = sqlite3_column_int64(st.st, 0);
+        if (i >= dat.mft_data_list.size() || base_id != static_cast<sqlite3_int64>(i + 1))
+            return d.fail(site, "unexpected baseId " + std::to_string(base_id), SQLITE_CORRUPT);
+        const auto& row = dat.mft_data_list[i];
+        const auto* fp = reinterpret_cast<const char*>(sqlite3_column_text(st.st, 1));
+        if (!fp || fingerprint_of(row) != std::string_view(fp, sqlite3_column_bytes(st.st, 1)) ||
+            sqlite3_column_type(st.st, 3) != SQLITE_INTEGER ||
+            sqlite3_column_type(st.st, 4) != SQLITE_INTEGER ||
+            sqlite3_column_type(st.st, 5) != SQLITE_INTEGER ||
+            sqlite3_column_type(st.st, 6) != SQLITE_INTEGER ||
+            sqlite3_column_int64(st.st, 3) != static_cast<sqlite3_int64>(row.offset) ||
+            sqlite3_column_int64(st.st, 4) != row.size || sqlite3_column_int64(st.st, 5) != row.compression_flag ||
+            sqlite3_column_int64(st.st, 6) != row.crc)
+            return d.fail(site, "baseId " + std::to_string(base_id) + " does not match the archive", SQLITE_CORRUPT);
+        const auto* error = reinterpret_cast<const char*>(sqlite3_column_text(st.st, 2));
+        if (error && std::strncmp(error, "read:", 5) == 0)
+            return d.fail(site, "baseId " + std::to_string(base_id) + " records an archive read error", SQLITE_CORRUPT);
+        ++i;
+        count();
+    }
+    if (rc != SQLITE_DONE) return d.sql_fail(site, rc);
+    return i == dat.mft_data_list.size() ||
+           d.fail(site, std::to_string(i) + " of " + std::to_string(dat.mft_data_list.size()) +
+                            " entries present", SQLITE_CORRUPT);
+}
+
+bool verify_file_ids(Db& d, const Gw2Dat& dat) {
+    constexpr const char* site = "verify_candidate_file_ids";
+    Stmt st;
+    if (!d.prepare("SELECT file_id, base_id FROM file_ids ORDER BY file_id", st, site)) return false;
+    // The native MFT loader returns the canonical mapping ordered by fileId.
+    const auto& pairs = dat.mft_file_id_data_list;
+    size_t i = 0;
+    int rc;
+    while ((rc = sqlite3_step(st.st)) == SQLITE_ROW) {
+        if (i >= pairs.size() || sqlite3_column_type(st.st, 0) != SQLITE_INTEGER ||
+            sqlite3_column_type(st.st, 1) != SQLITE_INTEGER ||
+            sqlite3_column_int64(st.st, 0) != pairs[i].file_id ||
+            sqlite3_column_int64(st.st, 1) != pairs[i].base_id)
+            return d.fail(site, "the file ID mapping does not match the archive", SQLITE_CORRUPT);
+        ++i;
+    }
+    if (rc != SQLITE_DONE) return d.sql_fail(site, rc);
+    return i == pairs.size() || d.fail(site, "the file ID mapping is incomplete", SQLITE_CORRUPT);
+}
+
+bool count_uncovered_clues(Db& d, const std::string& provenance, int64_t& uncovered) {
+    Stmt st;
+    Binds b;
+    if (!d.prepare("SELECT COUNT(*) FROM entries e WHERE e.type = 'packfile' AND e.container IN "
+                   "('MODL','mapc') AND NOT EXISTS (SELECT 1 FROM clue_reads r WHERE r.base_id = e.base_id "
+                   "AND r.fingerprint = e.fingerprint AND r.provenance = ?)",
+                   st, "verify_clues"))
+        return false;
+    b(sqlite3_bind_text(st.st, 1, provenance.c_str(), -1, SQLITE_TRANSIENT));
+    if (!d.bound(b, "verify_clues")) return false;
+    const int rc = sqlite3_step(st.st);
+    if (rc != SQLITE_ROW) return d.sql_fail("verify_clues", rc);
+    uncovered = sqlite3_column_int64(st.st, 0);
+    return true;
+}
+
+bool verify_candidate_schema(Db& d, bool clue_tables) {
+    struct Table {
+        const char* name;
+        const char* columns;
+    };
+    static constexpr Table core[] = {
+        {"meta", "SELECT key,value FROM meta LIMIT 0"},
+        {"entries", "SELECT base_id,offset,size,comp_flag,crc,mft_usize,fingerprint,actually_compressed,"
+                    "size_stripped,size_final,uncompressed_size,magic,type,container,error FROM entries LIMIT 0"},
+        {"file_ids", "SELECT file_id,base_id FROM file_ids LIMIT 0"},
+        {"chunks", "SELECT base_id,seq,fourcc,version,struct_variant,chunk_size FROM chunks LIMIT 0"},
+    };
+    static constexpr Table clues[] = {
+        {"clue_reads", "SELECT base_id,status,fingerprint,provenance FROM clue_reads LIMIT 0"},
+        {"model_textures", "SELECT base_id,texture_file_id FROM model_textures LIMIT 0"},
+        {"map_models", "SELECT base_id,model_file_id,placements FROM map_models LIMIT 0"},
+    };
+    auto verify = [&](std::span<const Table> tables) {
+        constexpr const char* site = "candidate_schema";
+        for (const auto& table : tables) {
+            const int rc = sqlite3_table_column_metadata(d.db, "main", table.name, nullptr,
+                                                         nullptr, nullptr, nullptr, nullptr, nullptr);
+            if (rc != SQLITE_OK) return d.sql_fail(site, rc);
+            Stmt st;
+            if (!d.prepare(table.columns, st, site)) return false;
+        }
+        return true;
+    };
+    return verify(core) && (!clue_tables || verify(clues));
+}
+
+ProbeResult validate_candidate(const fs::path& p, const BuildTestHooks* hooks, const std::atomic<bool>* cancel,
+                               const Gw2Dat& dat, const ArchiveIdentity& id, const std::string& expected,
+                               bool verify_rows) {
+    constexpr const char* site = "open_candidate";
+    ProbeResult out;
+    Db d;
+    d.hooks = hooks;
+    auto failure = [&] {
+        out.kind = classify_sqlite_failure(d);
+        out.why = d.err;
+        return std::move(out);
+    };
+    if (!d.open(p, SQLITE_OPEN_READONLY, site, 0)) return failure();
+    sqlite3_db_config(d.db, SQLITE_DBCONFIG_TRUSTED_SCHEMA, 0, nullptr);
+    if (cancel) {
+        sqlite3_progress_handler(d.db, 4096, [](void* context) {
+            return static_cast<const std::atomic<bool>*>(context)->load() ? 1 : 0;
+        }, const_cast<std::atomic<bool>*>(cancel));
+    }
+    if (!d.exec("BEGIN", site) || !read_generation(d, out.g, site)) return failure();
+    const GenerationInfo& g = out.g.gen;
+    if (g.generation_id.empty()) {
+        out.kind = Probe::Damaged;
+        out.why = "the index has no generation ID";
+        return out;
+    }
+    if (!expected.empty() && g.generation_id != expected) {
+        out.why = "the working index is not the one this build made (another build replaced it)";
+        return out;
+    }
+    if (g.revision && *g.revision != id) {
+        out.why = "the archive changed after the index was built or the working index is from another archive";
+        return out;
+    }
+    if (!complete_for(out.g, id, nullptr, &out.why)) {
+        out.kind = Probe::Damaged;
+        return out;
+    }
+
+    std::string integrity;
+    if (!verify_candidate_schema(d, g.clue_tables) ||
+        !d.scalar(verify_rows ? "PRAGMA integrity_check(1)" : "PRAGMA quick_check(1)", integrity,
+                  "candidate_integrity"))
+        return failure();
+    if (integrity != "ok") {
+        out.kind = Probe::Damaged;
+        out.why = "SQLite integrity check failed: " + integrity;
+        return out;
+    }
+    if (verify_rows) {
+        const std::string& tpl = g.template_digest;
+        const bool has_template = tpl.size() == 64 && tpl.find_first_not_of("0123456789abcdef") == std::string::npos;
+        const bool has_clue_stamp = out.g.meta.contains(kMetaClueTables) || out.g.meta.contains(kMetaClueProvenance);
+        if (g.parser_version != kParserVersion || (tpl != kNoTemplate && !has_template) ||
+            (has_clue_stamp && !g.clue_tables) ||
+            (g.clue_tables && (!has_template || !g.clue_provenance.starts_with("r") ||
+                               !g.clue_provenance.ends_with(":" + tpl.substr(0, 16))))) {
+            out.kind = Probe::Damaged;
+            out.why = "the index has inconsistent parser, template or clue provenance";
+            return out;
+        }
+        auto stopped = [&](size_t i) {
+            return (i & 0x1FFF) == 0 && cancel && cancel->load() &&
+                   !d.fail("verify_candidate", "cancelled", SQLITE_INTERRUPT);
+        };
+        if (!verify_entries(d, dat, "verify_candidate", stopped, [] {}) || !verify_file_ids(d, dat)) return failure();
+        int64_t uncovered = 0;
+        if (g.clue_tables && !count_uncovered_clues(d, g.clue_provenance, uncovered)) return failure();
+        if (uncovered) {
+            out.kind = Probe::Damaged;
+            out.why = "the index has incomplete clue provenance";
+            return out;
+        }
+    }
+    if (!d.close(site)) return failure();
+    out.kind = Probe::Ok;
+    return out;
+}
 
 /// A destination that may be replaced: absent, a castlemist index (any generation,
 /// legacy included), or -- with explicit authorization -- a damaged SQLite file.
@@ -995,118 +1319,186 @@ bool replaceable(const ProbeResult& pr, bool replace_damaged, const std::string&
     return false;
 }
 
-/// Revalidate, make both files self-contained, rename, reopen and check. The caller holds
-/// the destination lock and the archive pin. @p expect_gen: publish only that generation.
+/// Some filesystem drivers report access denied for a sharing conflict on rename.
+/// Ask Windows separately if either file denies delete sharing before retrying it.
+bool rename_sharing_conflict(const Paths& P, DWORD error) {
+    if (sharing_error(error)) return true;
+    if (error != ERROR_ACCESS_DENIED) return false;
+    for (const auto& p : {P.out, P.working}) {
+        const HANDLE h = CreateFileW(p.c_str(), DELETE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                     nullptr, OPEN_EXISTING, 0, nullptr);
+        if (h != INVALID_HANDLE_VALUE) CloseHandle(h);
+        else if (sharing_error(GetLastError())) return true;
+    }
+    return false;
+}
+
+enum class PublicationKind { NewBuild, ResumedBuild, Direct, Recovery };
+
+/// The caller holds the destination lock and the archive pin.
 BuildResult publish_working(const Paths& P, const std::string& dat_path, const BuildTestHooks* hooks,
-                            const std::atomic<bool>* cancel, const std::string& expect_gen, bool replace_damaged) {
-    auto cancelled = [&] { return cancel && cancel->load(); };
+                            const std::atomic<bool>* cancel, PublicationRetry& retry, const std::string& expect_gen,
+                            bool replace_damaged, PublicationKind kind,
+                            const std::optional<std::string>& expected_destination,
+                            const std::function<void(const BuildProgress&)>& on_progress = {},
+                            bool* invalid_candidate = nullptr) {
+    const bool recovery_only = kind == PublicationKind::Recovery;
+    const bool no_replace = recovery_only || (expected_destination && expected_destination->empty());
+    const bool direct = kind == PublicationKind::Direct || recovery_only;
     const std::string kept = "Cancelled before publication. The complete new index is kept beside " + P.out_u8 +
-                             "; run the build again to publish it (nothing is re-read).";
+                             "; run the build again to publish it.";
+    auto cancelled = [&] { return result(BuildOutcome::Cancelled, kept, expect_gen); };
+    auto pending = [&](const std::string& why, const std::string& gen) {
+        return result(BuildOutcome::PendingPromotion, "The new index is complete but publication is blocked by a "
+                      "file in use. Close any program holding the index and retry. (" + why + ")", gen);
+    };
     if (stop_at(hooks, "before_revalidate")) return result(BuildOutcome::Failed, "stopped before_revalidate");
-    if (cancelled()) return result(BuildOutcome::Cancelled, kept);
+    if (retry.cancelled()) return cancelled();
 
-    const ProbeResult wp = probe_index(P.working, hooks, "open_candidate");
     std::string why;
-    std::string err;
-    auto now = read_archive_identity(dat_path, err);
-    if (!now) return result(BuildOutcome::Failed, err);
-    if (wp.kind != Probe::Ok || wp.g.gen.state != IndexGeneration::Complete || !wp.g.gen.revision)
-        return result(BuildOutcome::Failed, "no complete working index to publish at " + utf8_of(P.working) +
-                                                (wp.why.empty() ? "" : " (" + wp.why + ")"));
-    const std::string gen = wp.g.gen.generation_id;
-    if (!expect_gen.empty() && gen != expect_gen)
-        return result(BuildOutcome::Failed,
-                      "the working index beside " + P.out_u8 +
-                          " is not the one this build made (another build replaced it); run the build again");
-    const ArchiveIdentity built = *wp.g.gen.revision;
-    if (!(*now == built))
-        return result(BuildOutcome::Failed,
-                      "the archive changed after the index was built (game patched?); run the build again: it "
-                      "re-reads only what changed",
-                      gen);
-    if (!complete_for(wp.g, built, nullptr, &why))
-        return result(BuildOutcome::Failed, "the working index is not complete: " + why, gen);
+    if (direct && on_progress) {
+        BuildProgress p;
+        p.phase = BuildPhase::LoadingMft;
+        p.loading_mft = true;
+        on_progress(p);
+    }
+    Gw2Dat dat;
+    const auto revision = read_archive_for_publication(dat_path, dat, why);
+    if (retry.cancelled()) return cancelled();
+    if (!revision) return result(BuildOutcome::Failed, why);
+    auto report_publishing = [&] {
+        if (on_progress) {
+            BuildProgress p;
+            p.phase = BuildPhase::Publishing;
+            p.publishing = true;
+            p.total = p.skipped = dat.mft_data_list.size();
+            on_progress(p);
+        }
+    };
+    if (direct) report_publishing();
+    if (retry.cancelled()) return cancelled();
 
-    if (make_self_contained(P.working, hooks, why) != Contained::Yes)
-        return result(BuildOutcome::Failed, "cannot finalize the working index: " + why, gen);
-    if (cancelled()) return result(BuildOutcome::Cancelled, kept, gen);
+    switch (retry.run([&] { return make_self_contained(P.working, hooks, why); }, Contained::InUse)) {
+    case Contained::Yes: break;
+    case Contained::InUse:
+        return retry.cancelled() ? cancelled() : pending(why, expect_gen);
+    case Contained::Error:
+        return result(BuildOutcome::Failed, "cannot finalize the working index: " + why, expect_gen);
+    }
+    ProbeResult wp;
+    retry.run([&] {
+        wp = validate_candidate(P.working, hooks, cancel, dat, *revision, expect_gen,
+                                kind != PublicationKind::NewBuild);
+        return wp.kind;
+    }, Probe::Busy);
+    if (retry.cancelled()) return cancelled();
+    if (wp.kind == Probe::Busy) return pending(wp.why, expect_gen);
+    const std::string& gen = wp.g.gen.generation_id;
+    if (wp.kind != Probe::Ok) {
+        if (invalid_candidate) *invalid_candidate = wp.kind == Probe::Damaged || wp.kind == Probe::NotIndex;
+        return result(BuildOutcome::Failed, "cannot publish the working index at " + utf8_of(P.working) +
+                      " (" + wp.why + ")", gen);
+    }
 
+    if (kind == PublicationKind::ResumedBuild) report_publishing();
     if (stop_at(hooks, "before_prepare_target")) return result(BuildOutcome::Failed, "stopped before_prepare_target");
-    const std::string in_use = "The new index is complete but " + P.out_u8 +
-                               " is in use (castlemist, gw2dat_cli, the gw2index MCP server or a SQLite browser "
-                               "has it open). Close it and run the build again: it publishes without re-reading "
-                               "anything.";
-    {
-        bool busy = false;
-        const ProbeResult dp = probe_index(P.out, hooks, "probe_target");
+    if (retry.cancelled()) return cancelled();
+    const auto match = retry.run([&] { return check_destination(P, expected_destination, why); },
+                                 DestinationMatch::Busy);
+    if (retry.cancelled()) return cancelled();
+    if (match == DestinationMatch::Busy) return pending(why, gen);
+    if (match != DestinationMatch::Yes) return result(BuildOutcome::Failed, why, gen);
+    if (no_replace) {
+        DWORD win_rc = 0;
+        auto exists = exists_checked(P.out, why, &win_rc);
+        while (exists == Exists::Error && sharing_error(win_rc) && retry.pause()) {
+            win_rc = 0;
+            exists = exists_checked(P.out, why, &win_rc);
+        }
+        if (retry.cancelled()) return cancelled();
+        if (exists == Exists::Error) {
+            if (sharing_error(win_rc)) return pending(why, gen);
+            return result(BuildOutcome::Failed, why, gen);
+        }
+        if (exists != Exists::No)
+            return result(BuildOutcome::Failed, "recovery requires a free destination: " + P.out_u8 +
+                          " already exists. Use Build Index to replace it explicitly.", gen);
+    } else {
+        ProbeResult dp;
+        auto probe_target = [&] {
+            dp = probe_index(P.out, hooks, "probe_target");
+            return dp.kind;
+        };
+        retry.run(probe_target, Probe::Busy);
+        if (retry.cancelled()) return cancelled();
+        if (dp.kind == Probe::Busy) return pending(dp.why, gen);
         if (dp.kind != Probe::Missing && dp.kind != Probe::NotIndex) {
-            switch (make_self_contained(P.out, hooks, why)) {
+            switch (retry.run([&] { return make_self_contained(P.out, hooks, why); }, Contained::InUse)) {
             case Contained::Yes: break;
-            case Contained::InUse: return result(BuildOutcome::PendingPromotion, in_use + " (" + why + ")", gen);
+            case Contained::InUse:
+                return retry.cancelled() ? cancelled() : pending(why, gen);
             case Contained::Error:
                 if (dp.kind != Probe::Damaged || !replace_damaged)
                     return result(BuildOutcome::Failed, P.out_u8 + " " + why, gen);
             }
+            // Classify again after SQLite recovers a target with sidecars.
+            retry.run(probe_target, Probe::Busy);
         }
-        // Classified again after recovery: what is replaced is still an index (or nothing).
-        const ProbeResult again =
-            dp.kind != Probe::Missing && dp.kind != Probe::NotIndex ? probe_index(P.out, hooks, "probe_target") : dp;
-        if (!replaceable(again, replace_damaged, P.out_u8, why, busy))
-            return result(busy ? BuildOutcome::PendingPromotion : BuildOutcome::Failed, busy ? in_use : why, gen);
+        bool busy = false;
+        if (retry.cancelled()) return cancelled();
+        if (!replaceable(dp, replace_damaged, P.out_u8, why, busy))
+            return busy ? pending(why, gen) : result(BuildOutcome::Failed, why, gen);
     }
 
     if (stop_at(hooks, "before_rename")) return result(BuildOutcome::Failed, "stopped before_rename", gen);
-    // The rename is the cancellation cutoff (review R20 #11): a cancel up to here keeps
-    // the complete candidate for a later explicit publication.
-    if (cancelled()) return result(BuildOutcome::Cancelled, kept, gen);
 
-    // One rename on one volume: db_path holds the old complete file or the new one, never
-    // neither. WRITE_THROUGH returns only once the rename is on disk. Windows refuses to
-    // replace a file any process has open (SQLite does not share delete), so a reader
-    // shows up here as a sharing violation; give a closing reader a moment.
-    bool moved = false;
-    DWORD last = 0;
+    // One rename on one volume is the cancellation cutoff. Recovery also omits
+    // REPLACE_EXISTING so a new arrival at the destination is kept.
+    const DWORD flags = MOVEFILE_WRITE_THROUGH | (no_replace ? 0 : MOVEFILE_REPLACE_EXISTING);
     std::vector<std::string> present;
-    for (int attempt = 0; attempt < 20; ++attempt) {
-        if (attempt) Sleep(100);
-        if (cancelled()) return result(BuildOutcome::Cancelled, kept, gen);
-        // Immediately before the rename: neither file may have a sidecar now.
+    for (;;) {
+        if (retry.cancelled()) return cancelled();
+        DWORD win_rc = 0;
+        bool transient = false;
         for (const fs::path& p : {P.out, P.working}) {
-            if (!sidecars_of(p, present, why)) return result(BuildOutcome::Failed, why, gen);
-            if (!present.empty())
-                return result(BuildOutcome::PendingPromotion,
-                              in_use + " (" + utf8_of(p) + " has " + joined(present) + " again)", gen);
+            if (!sidecars_of(p, present, why, &win_rc)) {
+                if (!sharing_error(win_rc)) return result(BuildOutcome::Failed, why, gen);
+                transient = true;
+                break;
+            }
+            if (!present.empty()) {
+                why = utf8_of(p) + " has SQLite " + joined(present);
+                if (no_replace && p == P.out) return result(BuildOutcome::Failed, why, gen);
+                transient = true;
+                break;
+            }
         }
-        if (injected(hooks, "rename")) {
-            last = ERROR_ACCESS_DENIED;
-            break;
+        if (!transient) {
+            const auto current = check_destination(P, expected_destination, why);
+            if (current == DestinationMatch::Busy) {
+                if (!retry.pause()) return retry.cancelled() ? cancelled() : pending(why, gen);
+                continue;
+            }
+            if (current != DestinationMatch::Yes) return result(BuildOutcome::Failed, why, gen);
+            if (retry.cancelled()) return cancelled();
+            if (injected(hooks, "rename")) return result(BuildOutcome::Failed, "rename: injected failure", gen);
+            if (MoveFileExW(P.working.c_str(), P.out.c_str(), flags)) break;
+            const DWORD last = GetLastError();
+            why = "cannot replace " + P.out_u8 + " (" + win_error(last) + ")";
+            if (!rename_sharing_conflict(P, last)) {
+                const DWORD attrs = GetFileAttributesW(P.out.c_str());
+                if (attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_READONLY))
+                    why = "cannot replace " + P.out_u8 + ": the file is read-only";
+                return result(BuildOutcome::Failed, why, gen);
+            }
         }
-        if (MoveFileExW(P.working.c_str(), P.out.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
-            moved = true;
-            break;
-        }
-        last = GetLastError();
-        if (last != ERROR_SHARING_VIOLATION && last != ERROR_LOCK_VIOLATION && last != ERROR_ACCESS_DENIED) break;
-    }
-    if (!moved) {
-        if (last == ERROR_SHARING_VIOLATION || last == ERROR_LOCK_VIOLATION)
-            return result(BuildOutcome::PendingPromotion, in_use, gen);
-        const DWORD attrs = GetFileAttributesW(P.out.c_str());
-        if (attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_READONLY))
-            return result(BuildOutcome::Failed, "cannot replace " + P.out_u8 + ": the file is read-only", gen);
-        if (last == ERROR_ACCESS_DENIED)
-            return result(BuildOutcome::PendingPromotion,
-                          in_use + " (Windows refused to replace it: " + win_error(last) +
-                              ", access denied. If nothing has it open, check you may replace that file.)",
-                          gen);
-        return result(BuildOutcome::Failed, "cannot replace " + P.out_u8 + " (" + win_error(last) + ")", gen);
+        if (!retry.pause()) return retry.cancelled() ? cancelled() : pending(why, gen);
     }
 
     if (stop_at(hooks, "after_rename")) return result(BuildOutcome::Failed, "stopped after_rename", gen);
     // A SQLite commit cannot vouch for a rename: reopen what is now at db_path. A virus
     // scanner can hold a just-renamed file for a moment, so a failure to read is retried.
-    for (int attempt = 0; attempt < 20; ++attempt) {
-        if (attempt) Sleep(100);
+    do {
         if (injected(hooks, "verify_published")) {
             why = "injected failure";
             continue;
@@ -1114,19 +1506,24 @@ BuildResult publish_working(const Paths& P, const std::string& dat_path, const B
         const ProbeResult pg = probe_index(P.out, hooks, "verify_published");
         if (pg.kind != Probe::Ok) {
             why = pg.why;
-            continue;
+            if (pg.kind == Probe::Busy) continue;
+            break;
         }
-        if (!complete_for(pg.g, built, nullptr, &why) || pg.g.gen.generation_id != gen) {
+        if (!complete_for(pg.g, *revision, nullptr, &why) || pg.g.gen.generation_id != gen) {
             if (why.empty()) why = "it is not the generation just published";
             break;  // not transient
         }
-        if (!sidecars_of(P.out, present, why)) continue;
+        DWORD win_rc = 0;
+        if (!sidecars_of(P.out, present, why, &win_rc)) {
+            if (sharing_error(win_rc)) continue;
+            break;
+        }
         if (!present.empty()) {
             why = "a SQLite " + joined(present) + " appeared beside it during publication";
             break;
         }
         return result(BuildOutcome::Completed, "", gen);
-    }
+    } while (retry.pause(false));
     return result(BuildOutcome::ReplacedUnverified,
                   "The new index replaced " + P.out_u8 + ", but reading it back failed: " + why +
                       ". Run the build again to re-verify it (it rebuilds only if the file is not right).",
@@ -1441,7 +1838,7 @@ bool adopt_working(Db& w, const ArchiveIdentity& id, const std::string& dat_path
                             {kMetaTemplateDigest, want.tpl},
                             {kMetaGenerationId, gen_id},
                             {kMetaBuildKind, full ? "full" : "incremental"},
-                            {"dat_path", dat_path}}) &&
+                            {"dat_path", to_utf8(castlemist::core::from_ansi(dat_path))}}) &&
                w.exec("COMMIT", "commit_working");
     };
     if (!body()) {
@@ -1452,15 +1849,23 @@ bool adopt_working(Db& w, const ArchiveIdentity& id, const std::string& dat_path
 }
 
 /// One transaction: reconcile against the archive, verify, stamp complete. Polls
-/// @p cancel; a cancel rolls the transaction back (Db::cancelled set).
+/// @p cancel; a cancel rolls the transaction back (Db::cancelled set). @p on_step gets
+/// (file ids mapped + rows verified, of both) as it goes: this runs for a while after
+/// the last entry is read.
 bool complete_generation(Db& w, const Gw2Dat& dat, const ArchiveIdentity& id, const BuildOptions& opt,
-                         const Provenance& prov, const std::string& gen_id, const std::atomic<bool>* cancel) {
+                         const Provenance& prov, const std::string& gen_id, const std::atomic<bool>* cancel,
+                         const std::function<void(size_t step, size_t steps)>& on_step) {
     const sqlite3_int64 n = static_cast<sqlite3_int64>(dat.mft_data_list.size());
+    const size_t steps = dat.mft_file_id_data_list.size() + static_cast<size_t>(n);
+    size_t step = 0;
     auto stop_requested = [&](size_t i) {
-        if ((i & 0x1FFF) != 0 || !cancel || !cancel->load()) return false;
+        if ((i & 0x1FFF) != 0) return false;
+        if (on_step) on_step(step, steps);
+        if (!cancel || !cancel->load()) return false;
         w.cancelled = true;
         return !w.fail("cancelled", "cancelled during reconciliation");
     };
+    if (on_step) on_step(0, steps);
     if (!w.exec("BEGIN IMMEDIATE", "begin_complete")) return false;
     auto body = [&]() -> bool {
         // Rows past the archive's end (a patch that shrank the MFT) and their chunks.
@@ -1501,35 +1906,12 @@ bool complete_generation(Db& w, const Gw2Dat& dat, const ArchiveIdentity& id, co
                 b(sqlite3_bind_int64(st.st, 2, p.base_id));
                 if (!w.bound(b, "insert_file_id") || !w.done(st, "insert_file_id")) return false;
                 ++pairs;
+                ++step;
             }
         }
-        // Every baseId 1..N present, each with this archive's fingerprint and no recorded
-        // read error. Rows seeded from an older index or resumed from an older run are
-        // only trusted through this.
-        {
-            Stmt st;
-            if (!w.prepare("SELECT base_id, fingerprint, error FROM entries ORDER BY base_id", st, "verify"))
-                return false;
-            sqlite3_int64 expect = 1;
-            int rc;
-            while ((rc = sqlite3_step(st.st)) == SQLITE_ROW) {
-                if (stop_requested(static_cast<size_t>(expect))) return false;
-                const sqlite3_int64 b = sqlite3_column_int64(st.st, 0);
-                if (b != expect) return w.fail("verify", "baseId " + std::to_string(expect) + " is missing");
-                const unsigned char* fp = sqlite3_column_text(st.st, 1);
-                if (!fp || fingerprint_of(dat.mft_data_list[static_cast<size_t>(b - 1)]) !=
-                               reinterpret_cast<const char*>(fp))
-                    return w.fail("verify", "baseId " + std::to_string(b) + " does not match the archive");
-                const unsigned char* er = sqlite3_column_text(st.st, 2);
-                if (er && std::strncmp(reinterpret_cast<const char*>(er), "read:", 5) == 0)
-                    return w.fail("verify", "baseId " + std::to_string(b) + " records an archive read error");
-                ++expect;
-            }
-            if (rc != SQLITE_DONE) return w.sql_fail("verify", rc);
-            if (expect != n + 1)
-                return w.fail("verify", std::to_string(expect - 1) + " of " + std::to_string(n) + " entries present");
-            if (injected(w.hooks, "verify")) return w.fail("verify", "injected failure");
-        }
+        // Check the rows seeded from an older index or resumed from an older run.
+        if (!verify_entries(w, dat, "verify", stop_requested, [&] { ++step; })) return false;
+        if (injected(w.hooks, "verify")) return w.fail("verify", "injected failure");
         if (pairs != id.file_ids)
             return w.fail("verify", std::to_string(pairs) + " file ids, the revision says " +
                                         std::to_string(id.file_ids));
@@ -1537,20 +1919,7 @@ bool complete_generation(Db& w, const Gw2Dat& dat, const ArchiveIdentity& id, co
         // mapc entry has its clue_reads row, read from its current bytes by this build's
         // reader and template (review R25 H1); otherwise readers leave them alone.
         int64_t uncovered = 1;
-        if (prov.clues) {
-            Stmt st;
-            Binds b;
-            if (!w.prepare("SELECT COUNT(*) FROM entries e WHERE e.type = 'packfile' AND e.container IN "
-                           "('MODL','mapc') AND NOT EXISTS (SELECT 1 FROM clue_reads r WHERE r.base_id = e.base_id "
-                           "AND r.fingerprint = e.fingerprint AND r.provenance = ?)",
-                           st, "verify_clues"))
-                return false;
-            b(sqlite3_bind_text(st.st, 1, prov.clue.c_str(), -1, SQLITE_TRANSIENT));
-            if (!w.bound(b, "verify_clues")) return false;
-            const int rc = sqlite3_step(st.st);
-            if (rc != SQLITE_ROW) return w.sql_fail("verify_clues", rc);
-            uncovered = sqlite3_column_int64(st.st, 0);
-        }
+        if (prov.clues && !count_uncovered_clues(w, prov.clue, uncovered)) return false;
         std::vector<std::pair<std::string, std::string>> stamp = {
             {kMetaSchemaVersion, kIndexSchemaVersion},
             {kMetaGenerationState, "complete"},
@@ -1559,7 +1928,7 @@ bool complete_generation(Db& w, const Gw2Dat& dat, const ArchiveIdentity& id, co
             {kMetaTemplateDigest, prov.tpl},
             {kMetaGenerationId, gen_id},
             {kMetaBuildKind, opt.full ? "full" : "incremental"},
-            {"dat_path", opt.dat_path},
+            {"dat_path", to_utf8(castlemist::core::from_ansi(opt.dat_path))},
             {"dat_size", std::to_string(dat.file_info.file_size)},
             {"mft_entries", std::to_string(n)},
             {"dat_fingerprint", castlemist::db::fingerprint_of(dat).to_string()},
@@ -1575,6 +1944,7 @@ bool complete_generation(Db& w, const Gw2Dat& dat, const ArchiveIdentity& id, co
         w.rollback();
         return false;
     }
+    if (on_step) on_step(steps, steps);
     return true;
 }
 
@@ -1839,32 +2209,158 @@ const char* to_string(BuildOutcome o) {
 
 std::string working_index_path(const std::string& db_path) { return db_path + ".working"; }
 
+std::optional<std::string> index_destination_identity(const std::string& db_path, std::string& error) {
+    Paths P;
+    DWORD win_rc = 0;
+    error.clear();
+    if (!resolve_paths(db_path, P, error, &win_rc)) {
+        if (win_rc != ERROR_FILE_NOT_FOUND && win_rc != ERROR_PATH_NOT_FOUND) return std::nullopt;
+        error.clear();
+        return std::string{};
+    }
+    return destination_identity(P.out, error, win_rc);
+}
+
 bool is_clue_container(const std::string& container) { return container == "MODL" || container == "mapc"; }
 
 BuildResult publish_index(const std::string& db_path, const std::string& dat_path, const std::string& generation_id,
-                          const BuildTestHooks* hooks, const std::atomic<bool>* cancel) {
-    auto failed = [](std::string m) { return result(BuildOutcome::Failed, std::move(m)); };
+                          const BuildTestHooks* hooks, const std::atomic<bool>* cancel,
+                          const std::function<void(const BuildProgress&)>& on_progress, bool recovery_only,
+                          unsigned retry_ms, const std::optional<std::string>& expected_destination) {
+    auto failed = [&](std::string m) { return result(BuildOutcome::Failed, std::move(m), generation_id); };
+    auto cancelled = [&] {
+        return result(BuildOutcome::Cancelled, "Cancelled before publication.", generation_id);
+    };
+    auto deferred = [&](std::string why) {
+        return result(BuildOutcome::PendingPromotion, std::move(why), generation_id);
+    };
+    if (recovery_only && generation_id.empty()) return failed("recovery requires an expected generation ID");
+    PublicationRetry retry(cancel, retry_ms);
+    if (retry.cancelled()) return cancelled();
     Session s;
     std::string why;
-    if (!open_session(s, db_path, dat_path, {}, why)) return failed(why);
-    switch (working_owner(s.P.working, why)) {
+    DWORD win_rc = 0;
+    while (!resolve_paths(db_path, s.P, why, &win_rc)) {
+        if (!sharing_error(win_rc)) return failed(why);
+        if (!retry.pause()) return retry.cancelled() ? cancelled() : deferred(why);
+        win_rc = 0;
+    }
+    bool busy = false;
+    while (!s.lock.acquire(s.P, why, &busy)) {
+        if (!busy) return failed(why);
+        if (!retry.pause()) return retry.cancelled() ? cancelled() : deferred(why);
+        busy = false;
+    }
+    for (;;) {
+        if (s.pin.open(dat_path, why, &win_rc)) break;
+        if (!sharing_error(win_rc)) return failed(why);
+        if (!retry.pause()) return retry.cancelled() ? cancelled() : deferred(why);
+    }
+    if (!check_aliases(s.P, s.pin, {}, why)) return failed(why);
+    const auto owner = retry.run([&] { return working_owner(s.P.working, why); }, Owner::Busy);
+    if (retry.cancelled()) return cancelled();
+    switch (owner) {
+    case Owner::Busy: return deferred(why);
     case Owner::NotOurs:
     case Owner::Error: return failed(why);
-    case Owner::Ours: return publish_working(s.P, dat_path, hooks, cancel, generation_id, false);
+    case Owner::Ours:
+        return publish_working(s.P, dat_path, hooks, cancel, retry, generation_id, false,
+                               recovery_only ? PublicationKind::Recovery : PublicationKind::Direct,
+                               expected_destination, on_progress);
     case Owner::Missing: break;
     }
-    // Nothing pending. Completed only if db_path already holds a complete, verified
-    // generation of this archive -- and, when one is named, that generation.
-    std::string err;
-    const auto id = read_archive_identity(dat_path, err);
-    if (!id) return failed(err);
-    const ProbeResult pr = probe_index(s.P.out, hooks, "open_target");
-    if (pr.kind == Probe::Ok && complete_for(pr.g, *id, nullptr, &why) &&
-        (generation_id.empty() || pr.g.gen.generation_id == generation_id))
-        return result(BuildOutcome::Completed, "", pr.g.gen.generation_id);
+
+    // Nothing pending. Verify the exact generation if a previous attempt already moved it.
+    Gw2Dat dat;
+    const auto id = read_archive_for_publication(dat_path, dat, why);
+    if (retry.cancelled()) return cancelled();
+    if (!id) return failed(why);
+    ProbeResult pr;
+    retry.run([&] {
+        pr = validate_candidate(s.P.out, hooks, cancel, dat, *id, generation_id, true);
+        return pr.kind;
+    }, Probe::Busy);
+    if (retry.cancelled()) return cancelled();
+    if (pr.kind == Probe::Busy) return deferred(pr.why);
+    if (pr.kind == Probe::Ok) return result(BuildOutcome::Completed, "", pr.g.gen.generation_id);
     return failed("nothing to publish: no working index beside " + s.P.out_u8 +
-                  (pr.kind == Probe::Ok && why.empty() ? std::string(", and it holds another generation")
-                                                       : why.empty() ? std::string() : " (" + why + ")"));
+                  (pr.why.empty() ? std::string() : " (" + pr.why + ")"));
+}
+
+PendingIndex pending_index(const std::string& db_path) {
+    PendingIndex out;
+    Paths P;
+    std::string why;
+    if (db_path.empty()) return out;
+    DWORD win_rc = 0;
+    if (!resolve_paths(db_path, P, why, &win_rc)) {
+        if (win_rc == ERROR_FILE_NOT_FOUND || win_rc == ERROR_PATH_NOT_FOUND) return out;
+        out.kind = PendingIndex::Kind::Unreadable;
+        out.why = why;
+        return out;
+    }
+    out.working_path = utf8_of(P.working);
+    DestinationLock lock;
+    if (!lock.acquire(P, why)) {
+        out.kind = PendingIndex::Kind::Unreadable;
+        out.why = why;
+        return out;
+    }
+    switch (working_owner(P.working, why)) {
+    case Owner::Missing: return out;
+    case Owner::NotOurs:
+        out.kind = PendingIndex::Kind::Foreign;
+        out.why = why;
+        return out;
+    case Owner::Busy:
+    case Owner::Error:
+        out.kind = PendingIndex::Kind::Unreadable;
+        out.why = why;
+        return out;
+    case Owner::Ours: break;
+    }
+    // A WAL file is a build mid-way, or one stopped before it finalized: opening it, even
+    // read-only, may create a -shm beside it, which would then block its publication. The
+    // next build recovers it either way.
+    uint8_t h[100];
+    const auto header = read_header(P.working, h, why);
+    if (header == Header::Error) {
+        out.kind = PendingIndex::Kind::Unreadable;
+        out.why = why;
+        return out;
+    }
+    if (header != Header::Sqlite || h[18] == 2 || h[19] == 2) {
+        out.kind = PendingIndex::Kind::Unfinished;
+        return out;
+    }
+    std::vector<std::string> present;
+    if (!sidecars_of(P.working, present, why)) {
+        out.kind = PendingIndex::Kind::Unreadable;
+        out.why = why;
+        return out;
+    }
+    if (!present.empty()) {
+        out.kind = PendingIndex::Kind::Unfinished;  // a journal to recover: the next build does
+        return out;
+    }
+    const ProbeResult wp = probe_index(P.working, nullptr, "pending_probe");
+    if (wp.kind == Probe::Busy || wp.kind == Probe::Error) {
+        out.kind = PendingIndex::Kind::Unreadable;
+        out.why = wp.why;
+        return out;
+    }
+    if (wp.kind != Probe::Ok) {
+        out.kind = PendingIndex::Kind::Unfinished;  // damaged: the next build starts it over
+        return out;
+    }
+    const auto dat = wp.g.meta.find("dat_path");
+    if (dat != wp.g.meta.end()) out.dat_path = dat->second;
+    out.kind = wp.g.gen.revision && !wp.g.gen.generation_id.empty() &&
+                       complete_for(wp.g, *wp.g.gen.revision, nullptr, nullptr)
+                   ? PendingIndex::Kind::Complete
+                   : PendingIndex::Kind::Unfinished;
+    if (out.kind == PendingIndex::Kind::Complete) out.generation_id = wp.g.gen.generation_id;
+    return out;
 }
 
 BuildResult build_index(const BuildOptions& opt,
@@ -1892,9 +2388,15 @@ BuildResult build_index(const BuildOptions& opt,
     Session s;
     if (!open_session(s, opt.db_path, opt.dat_path, opt.template_path, why)) return failed(why);
     const Paths& P = s.P;
+    PublicationRetry retry(cancel);
+    auto check_selected_destination = [&] {
+        return retry.run([&] { return check_destination(P, opt.expected_destination, why); },
+                         DestinationMatch::Busy) == DestinationMatch::Yes;
+    };
+    if (!check_selected_destination()) return failed(why);
 
     {
-        BuildProgress p; p.loading_mft = true;
+        BuildProgress p; p.loading_mft = true; p.phase = BuildPhase::LoadingMft;
         report(p);
     }
     Gw2Dat dat;
@@ -1903,25 +2405,8 @@ BuildResult build_index(const BuildOptions& opt,
     const size_t N = dat.mft_data_list.size();
     const ArchiveIdentity id = archive_identity_of(dat);
 
-    // What is at db_path now: a castlemist index, or nothing. A hot journal or WAL beside
-    // it is recovered by SQLite first (a read-only connection cannot roll a hot journal
-    // back, so it could not classify the file). Publication repeats all of this.
-    {
-        std::vector<std::string> present;
-        if (!sidecars_of(P.out, present, why)) return failed(why);
-        if (!present.empty()) {
-            std::string cwhy;
-            if (make_self_contained(P.out, nullptr, cwhy) == Contained::Error && !opt.replace_damaged)
-                return failed(P.out_u8 + " " + cwhy);
-        }
-    }
-    const ProbeResult dest = probe_index(P.out, hooks, "probe_dest");
-    bool busy = false;
-    if (!replaceable(dest, opt.replace_damaged, P.out_u8, why, busy)) return failed(why);
-    const bool have_dest = dest.kind == Probe::Ok;
-
-    Owner owner = working_owner(P.working, why);
-    if (owner == Owner::NotOurs || owner == Owner::Error) return failed(why);
+    Owner owner = retry.run([&] { return working_owner(P.working, why); }, Owner::Busy);
+    if (owner == Owner::NotOurs || owner == Owner::Busy || owner == Owner::Error) return failed(why);
 
     // A pending candidate first: a complete working generation of this revision and
     // provenance is newer than anything published, so it is published, not deleted.
@@ -1932,10 +2417,8 @@ BuildResult build_index(const BuildOptions& opt,
         const bool readable = probe.open(P.working, SQLITE_OPEN_READWRITE, "open_working") &&
                               probe.scalar("PRAGMA quick_check", check, "quick_check") &&
                               read_meta(probe, meta, "quick_check");
-        const int code = probe.rc & 0xFF;
-        if (!readable && (code == SQLITE_BUSY || code == SQLITE_LOCKED))
-            return failed("the working index " + utf8_of(P.working) + " is in use: " + probe.err);
-        if (!readable && probe.err.find("injected") != std::string::npos) return failed(probe.err);
+        if (!readable && (classify_sqlite_failure(probe) == Probe::Error || sqlite_busy(probe.rc, probe.win_rc)))
+            return failed(probe.err);
         const bool intact = readable && check == "ok";
         if (!probe.close()) return failed(probe.err);
         if (!intact) {
@@ -1946,27 +2429,70 @@ BuildResult build_index(const BuildOptions& opt,
             const GenerationInfo g = classify_generation(meta);
             const auto kind = meta.find(kMetaBuildKind);
             const bool was_full = kind != meta.end() && kind->second == "full";
-            if (g.state == IndexGeneration::Complete && g.revision && *g.revision == id &&
+            if (g.state == IndexGeneration::Complete && !g.generation_id.empty() && g.revision && *g.revision == id &&
                 g.parser_version == want.parser && g.template_digest == want.tpl &&
                 (!want.clues || (g.clue_tables && g.clue_provenance == want.clue)) &&
                 (!opt.full || was_full)) {
-                BuildProgress p; p.total = N; p.skipped = N; p.publishing = true;
-                report(p);
-                return publish_working(P, opt.dat_path, hooks, cancel, g.generation_id, opt.replace_damaged);
+                bool invalid = false;
+                BuildResult r = publish_working(P, opt.dat_path, hooks, cancel, retry, g.generation_id,
+                                                opt.replace_damaged, PublicationKind::ResumedBuild,
+                                                opt.expected_destination, on_progress, &invalid);
+                if (!invalid) return r;
+                if (!remove_db_files(P.working, why)) return failed(why);
+                owner = Owner::Missing;
             }
-            if (opt.full) {
+            if (owner == Owner::Ours && opt.full) {
                 if (!remove_db_files(P.working, why)) return failed(why);
                 owner = Owner::Missing;
             }
         }
     }
 
-    // Already published for exactly this archive revision and provenance: nothing to do.
+    // What is at db_path now: a castlemist index, or nothing. A hot journal or WAL beside
+    // it is recovered by SQLite first (a read-only connection cannot roll a hot journal
+    // back, so it could not classify the file). Publication repeats all of this.
+    {
+        if (!check_selected_destination()) return failed(why);
+        std::vector<std::string> present;
+        if (!sidecars_of(P.out, present, why)) return failed(why);
+        if (!present.empty()) {
+            std::string cwhy;
+            const auto contained =
+                retry.run([&] { return make_self_contained(P.out, nullptr, cwhy); }, Contained::InUse);
+            if (contained == Contained::InUse || (contained == Contained::Error && !opt.replace_damaged))
+                return failed(P.out_u8 + " " + cwhy);
+        }
+    }
+    ProbeResult dest;
+    retry.run([&] {
+        dest = probe_index(P.out, hooks, "probe_dest");
+        return dest.kind;
+    }, Probe::Busy);
+    bool busy = false;
+    if (!replaceable(dest, opt.replace_damaged, P.out_u8, why, busy)) return failed(why);
+    bool have_dest = dest.kind == Probe::Ok;
+
+    // The stamp and counts can survive damage. Re-verify before declaring this build
+    // complete or clearing working state, including after a failed rename readback.
     if (!opt.full && have_dest && complete_for(dest.g, id, &want, nullptr)) {
-        if (owner == Owner::Ours && !remove_db_files(P.working, why)) return failed(why);
-        BuildProgress p; p.total = N; p.skipped = N;
-        report(p);
-        return result(BuildOutcome::Completed, "", dest.g.gen.generation_id);
+        ProbeResult checked;
+        retry.run([&] {
+            checked = validate_candidate(P.out, hooks, cancel, dat, id, dest.g.gen.generation_id, true);
+            return checked.kind;
+        }, Probe::Busy);
+        if (cancelled()) return result(BuildOutcome::Cancelled, "Cancelled while verifying the published index.");
+        if (checked.kind != Probe::Ok) {
+            const bool damaged = checked.kind == Probe::Damaged || checked.kind == Probe::NotIndex;
+            if (!damaged || !opt.replace_damaged)
+                return failed("cannot verify " + P.out_u8 + " (" + checked.why + ")." +
+                              (damaged ? " Move it aside or run gw2index with --replace-damaged to rebuild it." : ""));
+            have_dest = false;  // explicit repair: seed from the archive and keep the working file until adoption
+        } else {
+            if (owner == Owner::Ours && !remove_db_files(P.working, why)) return failed(why);
+            BuildProgress p; p.total = N; p.skipped = N;
+            report(p);
+            return result(BuildOutcome::Completed, "", dest.g.gen.generation_id);
+        }
     }
 
     // A fresh working file: orphaned sidecars at its name (no database beside them) would
@@ -2122,11 +2648,17 @@ BuildResult build_index(const BuildOptions& opt,
                       gen_id);
     }
 
-    {
+    // The phases after the last entry each say what they are doing, so a finished scan
+    // does not look like a finished build (the app's status bar shows them).
+    auto report_phase = [&](BuildPhase phase, size_t step = 0, size_t steps = 0) {
         BuildProgress p = progress_now();
         p.publishing = true;
+        p.phase = phase;
+        p.step = step;
+        p.steps = steps;
         report(p);
-    }
+    };
+    report_phase(BuildPhase::Checking);
     if (stop_at(hooks, "before_complete")) return failed("stopped before_complete", gen_id);
 
     // Revalidate the revision before completing: a patch that landed mid-build may have
@@ -2138,17 +2670,20 @@ BuildResult build_index(const BuildOptions& opt,
         if (!w.close() || !remove_db_files(P.working, why)) return failed(w.err.empty() ? why : w.err, gen_id);
         return failed("the archive changed during the build (game patched?); run the build again", gen_id);
     }
-    if (!complete_generation(w, dat, id, opt, want, gen_id, cancel)) {
+    if (!complete_generation(w, dat, id, opt, want, gen_id, cancel,
+                             [&](size_t step, size_t steps) { report_phase(BuildPhase::Checking, step, steps); })) {
         if (w.cancelled) {
             if (!w.close()) return failed(w.err, gen_id);
             return result(BuildOutcome::Cancelled, "Cancelled while reconciling. " + resumes, gen_id);
         }
         return failed(w.err, gen_id);
     }
+    report_phase(BuildPhase::Finalizing);
     if (!finalize_complete(w)) return failed(w.err, gen_id);
-    report(progress_now());
+    report_phase(BuildPhase::Publishing);
 
-    BuildResult r = publish_working(P, opt.dat_path, hooks, cancel, gen_id, opt.replace_damaged);
+    BuildResult r = publish_working(P, opt.dat_path, hooks, cancel, retry, gen_id, opt.replace_damaged,
+                                    PublicationKind::NewBuild, opt.expected_destination);
     if (r.generation_id.empty()) r.generation_id = gen_id;
     return r;
 }

@@ -103,6 +103,8 @@ absent, so the suite stays green on a machine without a game install.
 | `GW2_TEST_TEMPLATE` | `dumps/packfile/gw2_packfile.json` |
 | `GW2_BINK_DLL` | beside the exe, then `dumps/binaries/bink2w64.dll` climbing from the exe and from the working directory |
 | `GW2_TEST_ARCDPS_LOG` | none: `skillfx.evtc_reads_real_zevtc` skips without it (the owner's Standard Kitty Golem `.zevtc` of 2026-10-22) |
+| `GW2_TEST_EXE` | none: `template_generator.client_exe` skips without it. The installed `Gw2-64.exe`; any build works |
+| `GW2_TEST_ORACLE_EXE`, `GW2_TEST_ORACLE_TEMPLATE` | none, and optional in the Real Data gate: `template_generator.ghidra_oracle` is an opt-in skip without them. A frozen `Gw2-64.exe` and the Ghidra template made from that same exe, kept apart from the live ones so a game patch does not break the comparison; set both or neither |
 
 The `dumps/` defaults are found by climbing from `build/<preset>/bin/` to the
 repository root, so a normal `ctest --preset debug` picks them up with no setup.

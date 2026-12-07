@@ -15,7 +15,7 @@ There are two ways to get `castlemist.exe`: download the prebuilt release
 | [2. Get the code and libraries](#2-get-the-code-and-libraries) *(from source)* | a buildable checkout | ~2 min |
 | [3. Build](#3-build) *(from source)* | `castlemist.exe` | ~5 min |
 | [4. Open your Gw2.dat](#4-open-your-gw2dat) | browse textures, sounds, strings | instant |
-| [5. Generate the struct template](#5-generate-the-struct-template) | 3D models, maps, the structure tree | ~15 min, once |
+| [5. Generate the struct template](#5-generate-the-struct-template) | 3D models, maps, the structure tree | ~1 min, once |
 | [6. Build the index](#6-build-the-index) | type filters, real sizes, fast search | a while, once |
 | [7. Game names and name search](#7-game-names-and-name-search) | the Name column, search by item name | ~15 min, once |
 | [8. Character Ripper](#8-character-ripper-optional) *(optional)* | your characters as rigged models | ~5 min |
@@ -101,8 +101,8 @@ are fine).
 
 | tool | needed for | get it |
 | ---- | ---------- | ------ |
-| Ghidra 12 + JDK 21 + Python 3.13 (not 3.14) | step 5 (the struct template), if you don't have IDA Pro | see [struct-template.md](struct-template.md); after installing Python or Java, open a **new** terminal (no reboot needed) |
-| Blender 4.x | step 8's **Export for VRChat**, and the world export's `.fbx` files | <https://www.blender.org/download/> (default install location) |
+| Ghidra 12 + JDK 21 + Python 3.13 (not 3.14) | fallback if Castlemist cannot generate the struct template for your game build | see [struct-template.md](struct-template.md) |
+| Blender 4.x | step 8's **Export for VRChat** and the world export's `.fbx` files | <https://www.blender.org/download/> (default install location) |
 
 ---
 
@@ -144,7 +144,7 @@ That produces a single self-contained program:
 
 ```
 build\release\bin\castlemist.exe
-build\release\bin\gw2dat_cli.exe      (command-line tool, optional)
+build\release\bin\gw2dat_cli.exe      (command-line tool; step 5 uses it)
 build\release\bin\gw2index.exe        (command-line indexer, optional)
 ```
 
@@ -159,6 +159,30 @@ keeps its `dumps\` beside the exe instead.)
 > rebuilds are fast. [building.md](building.md) has the details.
 
 ---
+
+Open **Tools > Set up castlemist? > Locations?** to choose a Blender executable,
+a folder containing the Castlemist Blender scripts, a struct template JSON, an
+index database, or the game's Bink DLL. Setup uses the selected JSON and
+database for its output and looks there first when loading existing files.
+The Blender settings apply to FBX and VRChat exports. Each path is optional
+and saved for your Windows account. **Reset** restores automatic selection
+for that row.
+
+> **Shortcut for steps 4 to 7: Tools > Set up castlemist...** The app can do
+> them for you. The setup window finds your Guild Wars 2 folder (or lets you
+> pick it), then lists four steps: open `Gw2.dat`, generate the struct
+> template from `Gw2-64.exe`, build the index, and build the content map and
+> download game names. Each step shows **Done**, **Missing**, **Stale**,
+> **Running...** or **Failed**, and has its own button. **Do everything** runs
+> the steps still needed, in order; while it runs, the step buttons wait, and
+> **Stop** cancels only what it started itself. It opens by itself at every start
+> while nothing is set up (no `Gw2.dat` open, no index open and no struct template
+> castlemist could load); tick **Don't open this at startup** to stop that. If the
+> struct template cannot be generated, the window says why: make it
+> with Ghidra ([struct-template.md](struct-template.md)) and click **Load
+> JSON...**. If your game folder has a `bink2w64.dll`, **Use for videos** points
+> castlemist at it where it is (nothing is copied). The sections below are the
+> same steps done by hand.
 
 ## 4. Open your Gw2.dat
 
@@ -197,14 +221,28 @@ names. The game executable carries a description of every one of them, and
 structure tree.
 
 This is a one-time job (repeat it only after a game patch that breaks model
-loading). There are two ways to do it:
+loading). Step 2 in **Tools > Set up castlemist...** generates it from your
+installed Gw2-64.exe. The window shows the output path and uses the file it finds
+at startup, or selects the repository's dumps folder or the application folder
+for a new template. To generate it from the command line, run this from the
+castlemist folder.
 
-- **Ghidra (free)**, through PyGhidra: about 15 minutes, most of it installing
-  Ghidra.
-- **IDA Pro**, if you already have it.
+```powershell
+New-Item -ItemType Directory -Force .\dumps\packfile | Out-Null
+.\build\release\bin\gw2dat_cli.exe gen-template --exe "C:\path\to\Guild Wars 2\Gw2-64.exe" --out ".\dumps\packfile\gw2_packfile.json"
+```
 
-Both are walked through step by step in
-**[struct-template.md](struct-template.md)**. Either way you end up with:
+It prints a short JSON summary. Its `warnings` list names anything in the
+executable it had to leave out; on today's client that is two `TOOL` records
+of the model format, which no model in today's archive uses.
+
+A **Set up castlemist** window that does this for you from inside the app is
+on its way. Until it lands, use the command above.
+
+If the command fails on your game build, the fallbacks are the original
+scripts: **Ghidra (free)** through PyGhidra, about 15 minutes, most of it
+installing Ghidra; or **IDA Pro**, if you already have it. Both are walked
+through in **[struct-template.md](struct-template.md)**. Every way ends with:
 
 ```
 dumps\packfile\gw2_packfile.json

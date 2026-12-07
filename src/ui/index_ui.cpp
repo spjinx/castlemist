@@ -2,12 +2,14 @@
 /// @brief Opening a gw2index SQLite and wiring its type/container filters.
 
 #include "detail/app_state.h"
+#include "detail/setup_locations.h"
 
 #include "castlemist/core/text.h"
 #include "castlemist/db/type_names.h"
 
 #include <algorithm>
 #include <cwchar>
+#include <filesystem>
 #include <vector>
 #include <commdlg.h>
 
@@ -218,7 +220,7 @@ std::vector<std::wstring> index_db_candidates() {
     std::wstring dir(exe, n);
     size_t slash = dir.find_last_of(L"\\/");
     dir = (slash == std::wstring::npos) ? std::wstring() : dir.substr(0, slash + 1);
-    return {
+    std::vector<std::wstring> candidates = {
         dir + L"gw2_index.db",
         dir + L"dumps\\index\\gw2_index.db",
         dir + L"..\\..\\..\\dumps\\index\\gw2_index.db",
@@ -226,13 +228,21 @@ std::vector<std::wstring> index_db_candidates() {
         dir + L"..\\dumps\\index\\gw2_index.db",
         L"dumps\\index\\gw2_index.db",
     };
+    const auto configured = setup_location(SetupLocation::Index);
+    if (!configured.empty()) candidates.insert(candidates.begin(), configured);
+    return candidates;
 }
 
 void try_autoload_index(HWND hwnd) {
     std::string err;
     for (const std::wstring& p : index_db_candidates()) {
-        if (GetFileAttributesW(p.c_str()) == INVALID_FILE_ATTRIBUTES) continue;
-        if (castlemist::db::open(p, err)) { finish_open_index(hwnd, /*silent=*/true); return; }
+        std::error_code error;
+        const auto path = std::filesystem::absolute(p, error);
+        if (error || GetFileAttributesW(path.c_str()) == INVALID_FILE_ATTRIBUTES) continue;
+        if (castlemist::db::open(path.wstring(), err)) {
+            finish_open_index(hwnd, /*silent=*/true);
+            if (g_app->index_loaded) return;
+        }
     }
 }
 

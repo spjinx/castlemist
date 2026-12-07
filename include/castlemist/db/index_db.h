@@ -39,6 +39,8 @@ namespace castlemist::db {
 bool open(const std::wstring& db_path, std::string& err);
 void close();
 bool is_open();
+/// Compares the destination with the file actually held by the current connection.
+bool is_open_file(const std::wstring& path);
 std::wstring path();          // the open database file, empty when none is open
 
 /// @brief What the open index is, from its meta stamp.

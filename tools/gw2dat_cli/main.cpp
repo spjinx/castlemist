@@ -21,6 +21,7 @@
 //            texture --full --file-id N: the full-resolution copy
 //   parse    (--dat <path> (--index N | --file-id N) | --data <bin>) --template <json>
 //                                            [--max-depth D] [--max-nodes N] [--out <json>]
+//   gen-template --exe <Gw2-64.exe> --out <gw2_packfile.json>
 //   sniff    --dat <path> (--index N | --base-id N | --file-id N)
 //   map      (--dat <path> (--index N | --file-id N) | --data <bin>) --template <json>
 //            -- a map's props, terrain, collision and zones (zon2 placements: count,
@@ -169,6 +170,7 @@
 #include "castlemist/exportgltf/world_lods.h"
 #include "castlemist/exportgltf/world_manifest.h"
 #include "castlemist/format/struct_template.h"
+#include "castlemist/format/template_generator.h"
 #include "castlemist/ripper/assemble.h"
 #include "castlemist/ripper/research.h"
 #include "castlemist/ripper/shader_dye.h"
@@ -2640,6 +2642,21 @@ std::string utf8_arg(const char* flag) {
     }
     if (wargv) LocalFree(wargv);
     return out;
+}
+
+void cmd_gen_template(const Args& a) {
+    need(a, "exe");
+    need(a, "out");
+    const auto exe = utf8_arg("--exe");
+    const auto out = utf8_arg("--out");
+    if (exe.empty() || exe.starts_with("--")) fail("--exe needs a path to Gw2-64.exe");
+    if (out.empty() || out.starts_with("--")) fail("--out needs a path to the template JSON");
+    const auto r = castlemist::format::generate_struct_template_file(
+        std::filesystem::path(std::u8string(exe.begin(), exe.end())),
+        std::filesystem::path(std::u8string(out.begin(), out.end())));
+    if (!r.ok) fail(r.error);
+    emit({{"ok", true}, {"out", out}, {"chunkCount", r.chunk_count}, {"typeCount", r.type_count},
+          {"peTimestamp", r.pe_timestamp}, {"exeSize", r.exe_size}, {"warnings", r.warnings}});
 }
 
 std::filesystem::path exe_dir() {
@@ -5739,6 +5756,7 @@ void cmd_profile_audit(const Args& a) {
     emit({{"ok", true},
           {"usage", "gw2dat_cli <command> [--flags]; commands and flags are listed at the top of "
                     "tools/gw2dat_cli/main.cpp and in docs/using-castlemist.md"},
+          {"gen-template", "gw2dat_cli gen-template --exe <Gw2-64.exe> --out <gw2_packfile.json>"},
           {"ids", "fileId, baseId and --index arguments are decimal digits only, at most 4294967295; "
                   "anything else is an error (no wrap-around). baseId is 1-based (0 is never valid) and "
                   "its entry is MFT row baseId - 1; --index is that 0-based row; a fileId maps to a baseId "
@@ -5769,7 +5787,7 @@ int main(int argc, char** argv) {
             if (std::strcmp(argv[i], "--help") == 0) print_help();
     }
     if (argc < 2) {
-        fail("usage: gw2dat_cli <info|list|lookup|resolve|extract|texture|parse|sniff|"
+        fail("usage: gw2dat_cli <info|list|lookup|resolve|extract|texture|parse|gen-template|sniff|"
              "compress|decompress|encode-texture|scananim|map|skybox|world|world-export|terrain-splats|world-fbx|character|keys|character-export|"
              "character-assemble|evtc-pairs|skillfx-export> [--flags] (skillfx-export --help)");
     }
@@ -5811,6 +5829,7 @@ int main(int argc, char** argv) {
         else if (cmd == "texbatch") cmd_texbatch(a);
         else if (cmd == "modelscan") cmd_modelscan(a);
         else if (cmd == "parse") cmd_parse(a);
+        else if (cmd == "gen-template") cmd_gen_template(a);
         else if (cmd == "sniff") cmd_sniff(a);
         else if (cmd == "audio-extract") cmd_audio_extract(a);
         else if (cmd == "music-list") cmd_music_list(a);

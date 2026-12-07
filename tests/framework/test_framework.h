@@ -45,7 +45,7 @@ struct Failure {
 ///        (docs/testing.md). Outside a gate every kind is just "skipped".
 enum class SkipKind {
     Plain,   ///< SKIP(): a skip no gate expects (drift, a fixture that did not build, ...)
-    NoData,  ///< SKIP_NO_DATA(): a real-data input (Gw2.dat, index, template, Bink DLL) is absent
+    NoData,  ///< SKIP_NO_DATA(): a real-data input (Gw2.dat, index, template, exe, Bink DLL) is absent
     Device,  ///< SKIP_NO_DEVICE(): no window or no D3D11 device on this machine
     OptIn,   ///< SKIP_OPT_IN(): a run that only happens when its own variable asks for it
 };
@@ -300,8 +300,8 @@ private:
     throw ::castlemist::test::Skipped { reason }
 
 /// @brief Skip because a real-data input is absent (no Gw2.dat, index, struct template,
-///        Bink DLL or arcdps log at GW2_TEST_ARCDPS_LOG). Expected by the data-free gate,
-///        unexpected in the Real Data gate.
+///        client exe at GW2_TEST_EXE, Bink DLL or arcdps log at GW2_TEST_ARCDPS_LOG).
+///        Expected by the data-free gate, unexpected in the Real Data gate.
 #define SKIP_NO_DATA(reason) \
     throw ::castlemist::test::Skipped { reason, ::castlemist::test::SkipKind::NoData }
 

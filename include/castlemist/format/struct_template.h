@@ -3,6 +3,7 @@
 
 #include <memory>
 #include <string>
+#include <vector>
 
 #include <nlohmann/json.hpp>
 
@@ -41,6 +42,14 @@ bool load_from_file(const std::string& path, std::string& error);
 /// one loaded. Safe to call once at startup; the application works without a
 /// template, it just cannot name packfile fields.
 bool auto_load();
+
+/// Sets the first candidate for lazy loading. An empty value restores the default search.
+void set_preferred_path(std::string path);
+
+/// The places auto_load() tries, in its order (ANSI paths, as load_from_file takes
+/// them): the configured path first, then exe-relative and working-directory paths. The setup
+/// window writes a generated template to one of these, so the next start finds it.
+std::vector<std::string> auto_load_candidates();
 
 } // namespace castlemist::tpl
 

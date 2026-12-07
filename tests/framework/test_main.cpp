@@ -36,7 +36,8 @@
 ///       SKIP_NO_DATA and SKIP_OPT_IN; realdata accepts only SKIP_OPT_IN. A plain SKIP()
 ///       is never expected. In datafree the real-data fixtures never look for their
 ///       inputs (gate_data_free()), and a set GW2_TEST_DAT, GW2_TEST_INDEX_DB,
-///       GW2_TEST_TEMPLATE, GW2_BINK_DLL or GW2_TEST_ARCDPS_LOG is an error.
+///       GW2_TEST_TEMPLATE, GW2_TEST_EXE, GW2_BINK_DLL, GW2_TEST_ARCDPS_LOG,
+///       GW2_TEST_ORACLE_EXE or GW2_TEST_ORACLE_TEMPLATE is an error.
 ///   CM_TEST_ALLOW_SKIPS=<kind>[,<kind>...]
 ///       More kinds the gate accepts (the runner's -AllowDeviceSkips sets "device").
 ///   CM_TEST_REPORT_DIR=<dir>
@@ -242,8 +243,10 @@ bool ReportFile::publish(const std::string& text, const RefusalObserver& on_refu
 namespace {
 
 /// Every variable a real-data fixture reads. The data-free gate refuses to run with one set.
-constexpr const char* kDataVars[] = {"GW2_TEST_DAT", "GW2_TEST_INDEX_DB", "GW2_TEST_TEMPLATE", "GW2_BINK_DLL",
-                                     "GW2_TEST_ARCDPS_LOG"};
+/// tests/CMakeLists.txt reads this list to clear them in the gate self-tests.
+constexpr const char* kDataVars[] = {"GW2_TEST_DAT", "GW2_TEST_INDEX_DB", "GW2_TEST_TEMPLATE",
+                                     "GW2_TEST_EXE", "GW2_BINK_DLL", "GW2_TEST_ARCDPS_LOG",
+                                     "GW2_TEST_ORACLE_EXE", "GW2_TEST_ORACLE_TEMPLATE"};
 
 std::string env_or_empty(const char* name) {
     const char* v = std::getenv(name);

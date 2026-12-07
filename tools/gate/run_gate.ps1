@@ -6,12 +6,18 @@
     docs/testing.md ("Verification gates") describes the gates. This script runs two of them:
 
       -Mode datafree   The Data-free gate. Builds the commit with no game data reachable:
-                       GW2_TEST_DAT, GW2_TEST_INDEX_DB, GW2_TEST_TEMPLATE, GW2_BINK_DLL and
-                       GW2_TEST_ARCDPS_LOG are cleared, the harness runs with
+                       GW2_TEST_DAT, GW2_TEST_INDEX_DB, GW2_TEST_TEMPLATE, GW2_TEST_EXE,
+                       GW2_BINK_DLL, GW2_TEST_ARCDPS_LOG, GW2_TEST_ORACLE_EXE and
+                       GW2_TEST_ORACLE_TEMPLATE are cleared, the harness runs with
                        CM_TEST_GATE=datafree (so the fixtures never look in their default
                        places either), and only "data" and "opt-in" skips are accepted.
-      -Mode realdata   The Real Data gate. Needs those five variables set to existing files;
-                       only "opt-in" skips are accepted. Its report is separate.
+      -Mode realdata   The Real Data gate. Needs the first six set to existing files
+                       (GW2_TEST_EXE is the installed client; GW2_TEST_TEMPLATE need not be
+                       made from it). GW2_TEST_ORACLE_EXE and GW2_TEST_ORACLE_TEMPLATE are
+                       optional: a frozen exe and the Ghidra template made from it, set both
+                       or neither; when set they are checked and recorded like the others and
+                       the generator's oracle test runs. Only "opt-in" skips are accepted.
+                       Its report is separate.
 
     By default the commit is exported with `git archive` into a new folder and built there,
     in a fresh build tree, so what is tested is exactly the recorded SHA: uncommitted changes,
@@ -40,7 +46,7 @@
     powershell -ExecutionPolicy Bypass -File tools\gate\run_gate.ps1 -ExternalDir C:\src\castlemist-external
 
 .EXAMPLE
-    $env:GW2_TEST_DAT = 'E:\Games\gw2\Guild Wars 2\Gw2.dat'   # and the other four
+    $env:GW2_TEST_DAT = 'E:\Games\gw2\Guild Wars 2\Gw2.dat'   # and the other inputs
     powershell -ExecutionPolicy Bypass -File tools\gate\run_gate.ps1 -Mode realdata -ExternalDir ...
 #>
 param(
@@ -175,7 +181,11 @@ $externals = [ordered]@{}; $realInputs = [ordered]@{}; $toolchain = [ordered]@{}
 $runner = [ordered]@{}; $temp = [ordered]@{}; $inPlaceInputs = $null
 $totals = [ordered]@{ ctest_entries = 0; ctest_passed = 0; cases = 0; passed = 0; failed = 0; skipped = 0
                       skipped_unexpected = 0; unique_cases = 0; declared_repeats = 0 }
-$dataVars = @('GW2_TEST_DAT', 'GW2_TEST_INDEX_DB', 'GW2_TEST_TEMPLATE', 'GW2_BINK_DLL', 'GW2_TEST_ARCDPS_LOG')
+$dataVars = @('GW2_TEST_DAT', 'GW2_TEST_INDEX_DB', 'GW2_TEST_TEMPLATE', 'GW2_TEST_EXE',
+              'GW2_BINK_DLL', 'GW2_TEST_ARCDPS_LOG')
+# Real-data inputs the Real Data gate takes when given and does not need: the template generator's
+# Ghidra oracle, a frozen pair (review R26 M1). Not opt-in variables, which every gate clears.
+$optionalDataVars = @('GW2_TEST_ORACLE_EXE', 'GW2_TEST_ORACLE_TEMPLATE')
 # The opt-in runs' switches and outputs (review R25 L3: an inherited GW2_CLUE_ANALYSIS would
 # run the slow sibling analysis, and GW2_CLUE_SAMPLE_OUT write a file, in an ordinary gate run).
 $optInVars = @('CM_WORLD_EXPORT_SMOKE_DIR', 'CM_WORLD_EXPORT_MEASURE', 'CM_ZONE_SAMPLES',
@@ -252,12 +262,20 @@ try {
     $env:TEMP = $tempDirPath
 
     # Every variable a test reads to find data or to opt into a long run. The data-free gate
-    # clears them all; the Real Data gate keeps the five inputs (as absolute paths) and clears the rest.
+    # clears them all; the Real Data gate keeps the data inputs (as absolute paths) and clears the rest.
     if ($Mode -eq 'datafree') {
-        foreach ($v in $dataVars) { Remove-Item "Env:$v" -ErrorAction SilentlyContinue }
+        foreach ($v in $dataVars + $optionalDataVars) { Remove-Item "Env:$v" -ErrorAction SilentlyContinue }
     } else {
-        foreach ($v in $dataVars) {
+        $givenOptional = @($optionalDataVars | Where-Object { [Environment]::GetEnvironmentVariable($_) })
+        if ($givenOptional.Count -and $givenOptional.Count -ne $optionalDataVars.Count) {
+            $problems.Add("$($optionalDataVars -join ' and ') are a pair: set both or neither (only $($givenOptional -join ', ') is set)")
+        }
+        foreach ($v in $dataVars + $optionalDataVars) {
             $val = [Environment]::GetEnvironmentVariable($v)
+            if (-not $val -and $optionalDataVars -contains $v) {
+                $realInputs[$v] = [ordered]@{ path = ''; exists = $false; optional = $true; given = '' }
+                continue
+            }
             if (-not $val) { $problems.Add("$v is not set; the Real Data gate needs it"); $realInputs[$v] = [ordered]@{ path = ''; exists = $false }; continue }
             $abs = Resolve-UserPath $val
             # The archive is tens of GB: size and time only. The others are hashed when small.
@@ -647,7 +665,13 @@ if ($Mode -eq 'realdata') {
     L '## Real-data inputs'; L
     foreach ($k in $realInputs.Keys) {
         $i = $realInputs[$k]
-        $what = if (-not $i.exists) { 'missing' } elseif ($i.Contains('files')) { "folder, $($i.files) files" } else { "$($i.bytes) bytes, modified $($i.modified_utc), sha256 $($i.sha256)" }
+        $what = if (-not $i.exists) {
+            if ($i.optional) { 'not set (optional)' } else { 'missing' }
+        } elseif ($i.Contains('files')) {
+            "folder, $($i.files) files"
+        } else {
+            "$($i.bytes) bytes, modified $($i.modified_utc), sha256 $($i.sha256)"
+        }
         L "- $k ``$($i.path)``: $what"
     }
     L

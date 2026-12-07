@@ -120,6 +120,29 @@ CM_TEST(index_db, reads_metadata_and_counts) {
     CHECK_EQ(castlemist::db::dat_path(), std::wstring(L"C:\\Games\\Gw2.dat"));
 }
 
+CM_TEST(index_db, open_file_identity_survives_a_change_of_working_directory) {
+    TempDb db("current_file");
+    db.exec(kSchema);
+    const auto cwd = std::filesystem::current_path();
+    const auto file = cwd / db.wpath();
+    std::string error;
+    CHECK(castlemist::db::open(db.wpath(), error));
+    CHECK(castlemist::db::is_open_file(file.wstring()));
+
+    struct RestoreDirectory {
+        std::filesystem::path original;
+        ~RestoreDirectory() {
+            std::error_code error;
+            std::filesystem::current_path(original, error);
+        }
+    } restore{cwd};
+    std::filesystem::current_path(cwd.parent_path());
+    const auto relative = cwd.filename() / db.wpath();
+    CHECK(castlemist::db::is_open_file(relative.wstring()));
+    CHECK_FALSE(castlemist::db::is_open_file(db.wpath()));
+    CHECK_EQ(castlemist::db::path(), db.wpath());
+}
+
 CM_TEST(index_db, lists_distinct_types_and_containers) {
     TempDb db("distinct");
     db.exec(kSchema);

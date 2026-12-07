@@ -7,7 +7,7 @@ corresponding job.
 
 | file | goes in | produced by | without it |
 | ---- | ------- | ----------- | ---------- |
-| `gw2_packfile.json` | `dumps/packfile/` | `tools/structs/gen_gw2_json_ghidra.py` in Ghidra (free), or `gen_gw2_json.py` in IDA | models show hex, not geometry |
+| `gw2_packfile.json` | `dumps/packfile/` | `gw2dat_cli gen-template` | models show hex, not geometry |
 | `gw2_index.db` | `dumps/index/` | `tools/gw2index` | no type/container columns or filters |
 | `textkeys.csv`, `strs_textbase.csv` | `dumps/strs/` | `tools/strs/*.py` | packed strings stay locked |
 | `bink2w64.dll` | `dumps/binaries/` | extracted from the dat | cinematics do not play |
@@ -57,16 +57,14 @@ Field kinds:
 
 ### How to regenerate it
 
-Step by step, for both Ghidra (free, via PyGhidra) and IDA:
-**[struct-template.md](struct-template.md)**. In short, for IDA you need IDA Pro
-with a Guild Wars 2 x64 IDB (ASLR disabled makes the addresses stable).
-
-```
-IDA  ->  File  ->  Script file...  ->  tools/structs/gen_gw2_json.py
+```bash
+gw2dat_cli gen-template --exe "C:/path/to/Guild Wars 2/Gw2-64.exe" --out dumps/packfile/gw2_packfile.json
 ```
 
-It writes `gw2_packfile.json` next to the IDB. Move it to
-`dumps/packfile/gw2_packfile.json`.
+Run this from the castlemist folder with `gw2dat_cli` on your PATH and
+`dumps/packfile/` present. The native generator reads the reflection table
+directly from the executable. See [struct-template.md](struct-template.md)
+for the full command and the Ghidra and IDA fallbacks.
 
 The companion `tools/structs/dump_gw2_structs.py` writes the same reflection
 data as readable text, for building the 010 Editor templates in
@@ -74,7 +72,7 @@ data as readable text, for building the 010 Editor templates in
 
 ### When to regenerate
 
-**Tools > Data status** says when. Both generators write a `source` block
+**Tools > Data status** says when. The generators write a `source` block
 (`{"exe", "peTimestamp", "size", "tool"}`), which castlemist compares against
 the installed `Gw2-64.exe`. Templates generated before that block existed are
 judged only by whether the index holds chunk versions they cannot name.

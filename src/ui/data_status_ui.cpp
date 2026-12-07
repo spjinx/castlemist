@@ -40,6 +40,11 @@ std::vector<DataRow> g_rows;  // UI thread only
 std::atomic<bool> g_running{false};
 std::atomic<bool> g_rerun{false};
 std::atomic<bool> g_rerun_keys{false};
+// Checks started and finished (UI thread only): data_status_checks_started().
+uint64_t g_checks_started = 0, g_checks_finished = 0;
+// archive_generation() at the snapshot of the check in flight (one at a time: g_running)
+// and of the rows in g_rows (UI thread only).
+uint64_t g_check_archive_gen = 0, g_rows_archive_gen = 0;
 
 // data_stamps.json, shared by the worker and by whoever stamps a fresh build.
 std::mutex g_stamps_mutex;
@@ -193,25 +198,30 @@ std::vector<DataRow> evaluate(const Inputs& in) {
     if (!in.dat_loaded) {
         rows.push_back(row(L"Gw2.dat", L"Every model, texture and map export reads it", {},
                            {Freshness::Missing, "Not open."}, DataFix::OpenDat));
+        rows.back().item = DataItem::Dat;
     } else if (disk && !(*disk == in.fp)) {
         rows.push_back(row(L"Gw2.dat", L"Every model, texture and map export reads it", in.dat_path,
                            {Freshness::Stale, "The game has patched it since castlemist opened it: exports would "
                                               "read the old file table. Reopen it."},
                            DataFix::OpenDat));
+        rows.back().item = DataItem::Dat;
     } else {
         rows.push_back(row(L"Gw2.dat", L"Every model, texture and map export reads it", in.dat_path,
                            {Freshness::Ok, "Open; " + std::to_string(in.entries) + " entries."}));
+        rows.back().item = DataItem::Dat;
     }
 
     // ---- the index
     if (in.index_path.empty()) {
         rows.push_back(row(L"Index (gw2_index.db)", L"Builds the content map; type filters", {},
                            {Freshness::Missing, "Not open. File > Build Index DB from .dat."}, DataFix::BuildIndex));
+        rows.back().item = DataItem::Index;
     } else {
         Verdict v = castlemist::db::judge_index(castlemist::db::index_meta(in.index_path), in.fp, in.entries,
                                                 wide_to_utf8(in.dat_path.wstring()), in.revision);
         rows.push_back(row(L"Index (gw2_index.db)", L"Builds the content map; type filters", in.index_path, v,
                            v.state == Freshness::Ok ? DataFix::None : DataFix::BuildIndex));
+        rows.back().item = DataItem::Index;
     }
 
     // ---- the struct template
@@ -220,9 +230,10 @@ std::vector<DataRow> evaluate(const Inputs& in) {
         const fs::path tpl_path = from_ansi(castlemist::tpl::source_path());
         if (!tpl) {
             rows.push_back(row(L"Struct template (gw2_packfile.json)", L"Model, material and map exports", {},
-                               {Freshness::Missing, "Not found: models cannot be read. Generate it with "
-                                                    "tools/structs/gen_gw2_json_ghidra.py."},
+                               {Freshness::Missing, "Not found: models cannot be read. Tools > Set up castlemist "
+                                                    "generates it (or see docs/struct-template.md)."},
                                DataFix::LoadTemplate));
+            rows.back().item = DataItem::Template;
         } else {
             const fs::path exe = in.dat_path.empty() ? fs::path() : in.dat_path.parent_path() / L"Gw2-64.exe";
             std::optional<uint32_t> exe_ts = file_exists(exe) ? castlemist::db::pe_timestamp(exe) : std::nullopt;
@@ -250,6 +261,7 @@ std::vector<DataRow> evaluate(const Inputs& in) {
             if (!example.empty()) v.detail += " (" + example + (unmapped > 3 ? ", ..." : "") + ")";
             rows.push_back(row(L"Struct template (gw2_packfile.json)", L"Model, material and map exports", tpl_path,
                                v, v.state == Freshness::Ok ? DataFix::None : DataFix::LoadTemplate));
+            rows.back().item = DataItem::Template;
         }
     }
 
@@ -257,15 +269,18 @@ std::vector<DataRow> evaluate(const Inputs& in) {
     if (in.cmap_building) {
         rows.push_back(row(L"Content map (content_map.bin)", L"Character Ripper, chat links, names", in.cmap_path,
                            {Freshness::Unknown, "Building..."}));
+        rows.back().item = DataItem::ContentMap;
     } else if (!file_exists(in.cmap_path)) {
         rows.push_back(row(L"Content map (content_map.bin)", L"Character Ripper, chat links, names", in.cmap_path,
                            {Freshness::Missing, "Not built yet."}, DataFix::BuildContentMap));
+        rows.back().item = DataItem::ContentMap;
     } else {
         Verdict v = castlemist::db::judge_stamped(stamps.get("content_map"), in.fp);
         if (v.state == Freshness::Stale)
             v.detail += " Skins, dyes and palettes may resolve to the wrong files.";
         rows.push_back(row(L"Content map (content_map.bin)", L"Character Ripper, chat links, names", in.cmap_path, v,
                            v.state == Freshness::Ok ? DataFix::None : DataFix::RebuildContentMap));
+        rows.back().item = DataItem::ContentMap;
     }
 
     // ---- game names
@@ -273,15 +288,18 @@ std::vector<DataRow> evaluate(const Inputs& in) {
         rows.push_back(row(L"Game names (content_names.tsv)", L"Name column, name search", in.names_path,
                            {Freshness::Optional, "None cached; names are fetched as you browse."},
                            DataFix::DownloadNames));
+        rows.back().item = DataItem::Names;
     } else if (auto st = stamps.get("content_names")) {
         Verdict v = castlemist::db::judge_stamped(st, in.fp);
         if (v.state == Freshness::Stale) v.detail = "Downloaded before the last game patch: new items have no name yet.";
         rows.push_back(row(L"Game names (content_names.tsv)", L"Name column, name search", in.names_path, v,
                            v.state == Freshness::Ok ? DataFix::None : DataFix::DownloadNames));
+        rows.back().item = DataItem::Names;
     } else {
         rows.push_back(row(L"Game names (content_names.tsv)", L"Name column, name search", in.names_path,
                            {Freshness::Unknown, "Filled as you browse. Download all game names to complete it."},
                            DataFix::DownloadNames));
+        rows.back().item = DataItem::Names;
     }
 
     // ---- API keys (KEY1: the protected store, or the plain file when opted in). Read-only here: this
@@ -377,6 +395,8 @@ void start_worker(bool check_keys) {
         return;
     }
     Inputs in = snapshot(check_keys);
+    ++g_checks_started;
+    g_check_archive_gen = archive_generation();
     HWND notify = g_app->hwnd_main;
     std::thread([in, notify]() {
         std::vector<DataRow>* rows = nullptr;
@@ -384,6 +404,10 @@ void start_worker(bool check_keys) {
             rows = new std::vector<DataRow>(evaluate(in));
         } catch (const std::exception& e) {
             rows = new std::vector<DataRow>{row(L"Data status", L"", {}, {Freshness::Unknown, e.what()})};
+            rows->back().item = DataItem::CheckFailed;
+        } catch (...) {
+            rows = new std::vector<DataRow>{row(L"Data status", L"", {}, {Freshness::Unknown, "unexpected error"})};
+            rows->back().item = DataItem::CheckFailed;
         }
         if (!PostMessageW(notify, WM_APP_DATA_STATUS_DONE, 0, reinterpret_cast<LPARAM>(rows))) delete rows;
     }).detach();
@@ -521,6 +545,7 @@ LRESULT CALLBACK DataStatusWndProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lp
             SetWindowTextW(g_ds_note, L"Checking...");
             request_data_status_refresh();
             return 0;
+        case ID_DS_SETUP: open_setup_wizard(g_app->hwnd_main); return 0;
         case ID_DS_CLOSE: DestroyWindow(hwnd); return 0;
         }
         break;
@@ -557,14 +582,22 @@ void on_data_status_refresh(bool check_keys) {
 void on_data_status_done(LPARAM lparam) {
     std::unique_ptr<std::vector<DataRow>> rows(reinterpret_cast<std::vector<DataRow>*>(lparam));
     g_rows = std::move(*rows);
+    g_rows_archive_gen = g_check_archive_gen;
     g_running = false;
+    ++g_checks_finished;
     update_data_badge();
     if (g_ds_wnd) {
         fill_list();
         SetWindowTextW(g_ds_note, data_status_summary().c_str());
     }
     if (g_rerun.exchange(false)) start_worker(g_rerun_keys.exchange(false));
+    setup_wizard_data_status_changed();
 }
+
+const std::vector<DataRow>& data_status_rows() { return g_rows; }
+uint64_t data_status_checks_started() { return g_checks_started; }
+uint64_t data_status_checks_finished() { return g_checks_finished; }
+uint64_t data_status_rows_archive_generation() { return g_rows_archive_gen; }
 
 DataBadge data_badge(const std::vector<DataRow>& rows) {
     DataBadge b;
@@ -683,6 +716,7 @@ void open_data_status_dialog(HWND owner) {
     g_ds_fix = mk(L"BUTTON", L"Nothing to fix", BS_PUSHBUTTON, 10, H - 72, 160, 28, ID_DS_FIX);
     mk(L"BUTTON", L"Check API keys online", BS_PUSHBUTTON, 176, H - 72, 160, 28, ID_DS_KEYS);
     mk(L"BUTTON", L"Refresh", BS_PUSHBUTTON, 342, H - 72, 90, 28, ID_DS_REFRESH);
+    mk(L"BUTTON", L"Set up castlemist...", BS_PUSHBUTTON, 438, H - 72, 150, 28, ID_DS_SETUP);
     mk(L"BUTTON", L"Close", BS_PUSHBUTTON, W - 106, H - 72, 80, 28, ID_DS_CLOSE);
     refresh_theme(g_ds_wnd);
 

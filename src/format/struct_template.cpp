@@ -13,6 +13,7 @@ namespace {
 std::mutex g_mutex;
 std::shared_ptr<const nlohmann::json> g_template;
 std::string g_source_path;
+std::string g_preferred_path;
 // Set once auto_load() has been attempted (success or failure) so
 // get_or_auto_load() only ever tries the disk scan once per process, instead
 // of re-stat'ing every candidate path on every entry click when no template
@@ -70,14 +71,20 @@ bool load_from_file(const std::string& path, std::string& error) {
     }
 }
 
-bool auto_load() {
+void set_preferred_path(std::string path) {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    if (path != g_preferred_path && !g_template) g_auto_load_attempted = false;
+    g_preferred_path = std::move(path);
+}
+
+std::vector<std::string> auto_load_candidates() {
     // The template is generated output, so it lives in dumps/packfile/ rather
     // than in the source tree -- see tools/structs. The exe runs from
     // build/<preset>/bin/, so climbing three levels reaches the repository root;
     // the working-directory entries cover being run from the root itself. An
     // unzipped release keeps its dumps/ beside the exe.
     const std::string dir = exe_dir();
-    const std::vector<std::string> candidates = {
+    std::vector<std::string> candidates = {
         dir + "gw2_packfile.json",
         dir + "dumps\\packfile\\gw2_packfile.json",
         dir + "..\\..\\..\\dumps\\packfile\\gw2_packfile.json",
@@ -87,8 +94,14 @@ bool auto_load() {
         "..\\dumps\\packfile\\gw2_packfile.json",
         "gw2_packfile.json",
     };
+    std::lock_guard<std::mutex> lock(g_mutex);
+    if (!g_preferred_path.empty()) candidates.insert(candidates.begin(), g_preferred_path);
+    return candidates;
+}
+
+bool auto_load() {
     std::string error;
-    for (const std::string& path : candidates) {
+    for (const std::string& path : auto_load_candidates()) {
         if (file_exists(path) && load_from_file(path, error)) {
             return true;
         }

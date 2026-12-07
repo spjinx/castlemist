@@ -97,8 +97,21 @@ endfunction()
 # so neither a crash nor a wrong exit code can pass for the expected outcome.
 castlemist_add_test(gate_selftest NO_CTEST SOURCES test_gate_selftest.cpp
     GATE_EXEMPT "the gate's own self-test: its cases skip and fail on purpose; run by gate_selftest_*")
-set(_cm_gate_clear "CM_TEST_REPORT_DIR=" "CM_TEST_ALLOW_SKIPS=" "CM_TEST_NAME=" "CM_TEST_RUN_ID="
-                   "GW2_TEST_DAT=" "GW2_TEST_INDEX_DB=" "GW2_TEST_TEMPLATE=" "GW2_BINK_DLL=" "GW2_TEST_ARCDPS_LOG=")
+set(_cm_gate_clear "CM_TEST_REPORT_DIR=" "CM_TEST_ALLOW_SKIPS=" "CM_TEST_NAME=" "CM_TEST_RUN_ID=")
+# The real-data variables come from the harness's own list (kDataVars in framework/test_main.cpp),
+# so one added there is cleared here too. A missed one made the data-free self-tests fail under
+# the Real Data gate, which sets it (review R26 H1).
+file(READ "${CMAKE_CURRENT_SOURCE_DIR}/framework/test_main.cpp" _cm_main_src)
+string(REGEX MATCH "kDataVars\\[\\] = {[^}]*}" _cm_data_vars "${_cm_main_src}")
+string(REGEX MATCHALL "\"[A-Z0-9_]+\"" _cm_data_vars "${_cm_data_vars}")
+if (NOT _cm_data_vars)
+    message(FATAL_ERROR "could not read kDataVars from tests/framework/test_main.cpp")
+endif()
+foreach(_v IN LISTS _cm_data_vars)
+    string(REPLACE "\"" "" _v "${_v}")
+    list(APPEND _cm_gate_clear "${_v}=")
+endforeach()
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS framework/test_main.cpp)
 function(_cm_gate_selftest name gate exit regex)
     castlemist_add_checked_test(gate_selftest_${name} EXIT ${exit}
         COMMAND "$<TARGET_FILE:cm_test_gate_selftest>" ${ARGN})
@@ -180,6 +193,8 @@ castlemist_add_test(format
             test_format_strs.cpp
             test_format_content_schema.cpp
             test_format_composite.cpp
+            test_format_struct_template.cpp
+            test_format_template_generator.cpp
     DEPS    castlemist::format)
 
 castlemist_add_test(character
@@ -428,6 +443,11 @@ endforeach()
 
 # character-assemble refuses invalid mode combinations before it opens the dat (R3).
 if (CASTLEMIST_BUILD_TOOLS)  # gw2dat_cli (tools/ is added after tests/)
+    add_test(NAME cli_gen_template
+             COMMAND "${CMAKE_COMMAND}" -DCLI=$<TARGET_FILE:gw2dat_cli>
+                     -DDIR=${CMAKE_BINARY_DIR}/tests/fs_sandbox/cli_gen_template
+                     -P "${PROJECT_SOURCE_DIR}/tests/cli/gen_template.cmake")
+    set_tests_properties(cli_gen_template PROPERTIES TIMEOUT 60)
     castlemist_add_checked_test(cli_character_assemble_modes EXIT 0
              COMMAND "${CMAKE_COMMAND}" -DCLI=$<TARGET_FILE:gw2dat_cli>
                      -DDIR=${CMAKE_BINARY_DIR}/cli_character_assemble_modes
@@ -774,7 +794,7 @@ castlemist_add_test(ui
     SOURCES test_ui_layout.cpp test_ui_content_map_service.cpp test_ui_character_state.cpp
             test_ui_content_links.cpp test_ui_data_status.cpp
             test_ui_map_window.cpp test_ui_texture_gallery.cpp test_ui_particle_browser.cpp
-            test_ui_name_guesses.cpp test_ui_mft_listview.cpp
+            test_ui_name_guesses.cpp test_ui_mft_listview.cpp test_ui_setup_wizard.cpp test_ui_index_build.cpp
     DEPS    castlemist::ui
     PRIVATE_HEADERS "${PROJECT_SOURCE_DIR}/src/ui")
 

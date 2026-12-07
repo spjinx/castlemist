@@ -74,6 +74,17 @@ A chunk changed version. Regenerate the struct template
 No index is loaded. Build one (getting-started §6) and save it as
 `dumps\index\gw2_index.db` so it loads by itself; or **File > Open Index DB...**.
 
+**The index build left a `gw2_index.db.working` file instead of a new `gw2_index.db`.**
+The build writes to `<name>.db.working` while it reads, checks and finalizes the
+index. Watch the status bar through publication. If the build is interrupted or
+Windows cannot replace a file, the working file can remain beside the destination.
+
+Close other apps using the index, then choose **File > Build Index DB from .dat...**
+and save to the same destination. Castlemist checks the archive's file table and
+reuses valid saved work. It may re-read entries if the first build stopped before
+saving them or the archive changed. For a first index in a standard startup
+location, castlemist may also offer to publish a completed working file at startup.
+
 ## Names and search
 
 **The Name column is empty everywhere.**

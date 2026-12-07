@@ -1,28 +1,34 @@
 # Generating the struct template (`gw2_packfile.json`)
 
 castlemist needs this file to read 3D models, maps, materials and the structure
-tree. This page walks through making it from your own copy of the game, with
-free tools (Ghidra + PyGhidra) or with IDA Pro.
+tree. Use `gw2dat_cli` to make it from your copy of `Gw2-64.exe`. The Ghidra
+and IDA scripts are fallbacks.
 
 **Why it's needed.** GW2's model and map files are packed C structs with no
 field names on disk. The game executable carries a reflection table that
-describes every one of them, so the game can read its own files. Both scripts
-below find that table inside `Gw2-64.exe` and write it out as JSON. They only
-read bytes from the executable; they don't need disassembly or decompilation,
-and they never touch the running game.
+describes every one of them, so the game can read its own files. The generator
+finds that table in the executable's PE sections and writes it out as JSON.
 
 **When to redo it.** Once, then only after a game patch that makes models stop
 loading (they come up empty or as hex).
 
-The result always goes here, in the castlemist folder:
+Run this from the castlemist folder. Use `build\debug\bin` if you built the
+Debug preset.
 
+```powershell
+New-Item -ItemType Directory -Force .\dumps\packfile | Out-Null
+.\build\release\bin\gw2dat_cli.exe gen-template --exe "C:\path\to\Guild Wars 2\Gw2-64.exe" --out ".\dumps\packfile\gw2_packfile.json"
 ```
-dumps\packfile\gw2_packfile.json
-```
+
+The command takes a few seconds and prints a JSON summary with the output path,
+chunk and type counts, the client's PE timestamp, and `warnings`: records of the
+reflection table it had to leave out, the same ones the Ghidra and IDA scripts
+leave out silently. On today's client those are two `TOOL` records of the model
+format, which no model in today's archive uses.
 
 ---
 
-## Option A: Ghidra + PyGhidra (free)
+## Fallback 1 · Ghidra + PyGhidra (free)
 
 IDA Free can't run Python scripts, so this is the route if you don't own IDA
 Pro. `tools/structs/gen_gw2_json_ghidra.py` is a line-for-line port of the IDA
@@ -170,7 +176,7 @@ the `OK fileTypes=...` and `Wrote ...` lines near the end of the output.
 
 ---
 
-## Option B: IDA Pro
+## Fallback 2 · IDA Pro
 
 Needs IDA Pro or IDA Home (with IDAPython) and the x64 `Gw2-64.exe` loaded in
 an IDB.
@@ -189,16 +195,10 @@ text, handy for checking a field layout by hand.
 
 ## Check the result
 
-From the castlemist folder:
-
-```powershell
-python -c "import json; j=json.load(open('dumps/packfile/gw2_packfile.json')); print(j['format'], 'chunks', len(j['chunks']), 'types', len(j['types']), 'MODL' in j['chunks'])"
-```
-
-A good file prints `gw2packfile`, roughly **70 chunks** and **6,500+ types**,
-and `True`, and is about 2 MB. Then in castlemist, click any model entry: you
-should get a 3D mesh instead of hex. (castlemist loads the file by itself; use
-**File > Load Struct JSON...** if it was already running.)
+A typical file is about 2 MB and describes roughly **70 chunks** and **6,500+
+types**. In castlemist, click any model entry to check that the mesh loads.
+castlemist finds the file at startup. Use **File > Load Struct JSON...** to
+load it while castlemist is running.
 
 ## If it goes wrong
 
@@ -208,7 +208,7 @@ should get a 3D mesh instead of hex. (castlemist loads the file by itself; use
 | *"Microsoft Visual C++ 14.0 or greater is required"* while installing PyGhidra | Python 3.14: Ghidra's bundled JPype only covers 3.9–3.13, so pip tries to compile it | `py install 3.13`; delete `%APPDATA%\ghidra\ghidra_12.x_PUBLIC\venv`; point Ghidra at 3.13 (the `python_command.save` command in step 4); run `pyghidraRun.bat` again |
 | Ghidra won't start, or asks for a JDK path | Java isn't 21 | install JDK 21 (step 1) and point Ghidra at it |
 | `gen_gw2_json_ghidra.py` isn't in the Script Manager | its folder isn't a script directory, or the `.py` file was added instead of the folder | step 6.2, then the Script Manager's refresh button |
-| The script prints `chunks=0` / `types=0` | wrong file imported (e.g. the 32-bit client or a launcher), or a patch reshaped the tables | import the 64-bit `Gw2-64.exe` from the game folder; if it still finds nothing after a patch, compare with an older JSON and open an issue |
+| The generator finds no reflection table | wrong input (e.g. the 32-bit client or a launcher), or a patch reshaped the tables | use `Gw2-64.exe` from the game folder. If it still finds nothing after a patch, compare with an older JSON and open an issue |
 | Models still show hex in castlemist | the JSON isn't where castlemist looks | it must be `dumps\packfile\gw2_packfile.json` inside the castlemist folder, and castlemist must run from inside that folder (e.g. `build\release\bin\`) |
 
 The JSON's layout (field kinds, how pointers are encoded) is documented in

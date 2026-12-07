@@ -3,6 +3,8 @@
 
 #include "detail/app_state.h"
 #include "detail/content_links.h"
+#include "detail/index_build.h"
+#include "detail/setup_locations.h"
 
 #include "castlemist/core/text.h"
 
@@ -35,7 +37,14 @@
 
 namespace castlemist::ui {
 
+namespace {
+uint64_t g_archive_generation = 0;  // archive_generation(); UI thread only
+} // namespace
+
+uint64_t archive_generation() { return g_archive_generation; }
+
 void on_archive_installed() {
+    ++g_archive_generation;
     // Every index lookup from now on must come from a complete index of exactly this
     // revision (N10): bind it, so an index of another archive or an unverified one
     // stops answering instead of routing lookups to the wrong entries.
@@ -64,45 +73,48 @@ bool load_dat_path(HWND hwnd, const wchar_t* path) {
     try {
         Gw2Dat fresh;
         load_dat_file(fresh, castlemist::core::to_ansi(path));
-
-        // Invalidate any extraction still in flight from the previous archive.
-        g_app->preview_request.invalidate();
-        show_loading(false, 0);
-
-        stop_video();
-        g_app->data_gw2 = std::move(fresh);
-        g_app->current_entry = ExtractedEntry{};
-        g_app->has_loaded_entry = false;
-        g_app->dat_loaded = true;
-        on_archive_installed();
-
-        castlemist::mft::set_source(g_app->hwnd_list, g_app->data_gw2);
-        castlemist::mft::set_name_provider(g_app->hwnd_list, name_for_files);
-        castlemist::mft::set_guess_provider(g_app->hwnd_list, guess_for_row, guess_shown_peek);
-        castlemist::hex::set_data(g_app->hwnd_hex_before, nullptr, 0);
-        castlemist::hex::set_data(g_app->hwnd_hex_after, nullptr, 0);
-        castlemist::structtree::clear(g_app->hwnd_struct_tree);
-        g_app->struct_tree_dirty = false; // fresh archive, nothing selected yet to lazily repopulate
-        castlemist::gfx::clear_texture();
-        castlemist::render::clear_model();
-        castlemist::texpanel::set_model(g_app->hwnd_tex_info, nullptr);
-        SetWindowTextW(g_app->hwnd_text_preview, L"");
-        set_export_enabled(false);
-        castlemist::info::show_dat_info(g_app->hwnd_info, g_app->data_gw2);
-        SetWindowTextW(g_app->hwnd_search_edit, L"");
-        InvalidateRect(g_app->hwnd_preview, nullptr, FALSE);
-
-        wchar_t title[512];
-        swprintf(title, 512, L"castlemist - %ls (%zu assets)", path, g_app->data_gw2.mft_base_id_data_list.size());
-        SetWindowTextW(hwnd, title);
-        // on_archive_installed() may have put "Index not used: ..." in the status label;
-        // nothing below overwrites it.
+        install_loaded_dat(hwnd, std::move(fresh), path);
         ok = true;
     } catch (const std::exception& e) {
         MessageBoxA(hwnd, e.what(), "Failed to load .dat", MB_ICONERROR);
     }
     SetCursor(old_cursor);
     return ok;
+}
+
+void install_loaded_dat(HWND hwnd, Gw2Dat&& fresh, const wchar_t* path) {
+    // Invalidate any extraction still in flight from the previous archive.
+    g_app->preview_request.invalidate();
+    show_loading(false, 0);
+
+    stop_video();
+    g_app->data_gw2 = std::move(fresh);
+    g_app->current_entry = ExtractedEntry{};
+    g_app->has_loaded_entry = false;
+    g_app->dat_loaded = true;
+    on_archive_installed();
+
+    castlemist::mft::set_source(g_app->hwnd_list, g_app->data_gw2);
+    castlemist::mft::set_name_provider(g_app->hwnd_list, name_for_files);
+    castlemist::mft::set_guess_provider(g_app->hwnd_list, guess_for_row, guess_shown_peek);
+    castlemist::hex::set_data(g_app->hwnd_hex_before, nullptr, 0);
+    castlemist::hex::set_data(g_app->hwnd_hex_after, nullptr, 0);
+    castlemist::structtree::clear(g_app->hwnd_struct_tree);
+    g_app->struct_tree_dirty = false; // fresh archive, nothing selected yet to lazily repopulate
+    castlemist::gfx::clear_texture();
+    castlemist::render::clear_model();
+    castlemist::texpanel::set_model(g_app->hwnd_tex_info, nullptr);
+    SetWindowTextW(g_app->hwnd_text_preview, L"");
+    set_export_enabled(false);
+    castlemist::info::show_dat_info(g_app->hwnd_info, g_app->data_gw2);
+    SetWindowTextW(g_app->hwnd_search_edit, L"");
+    InvalidateRect(g_app->hwnd_preview, nullptr, FALSE);
+
+    wchar_t title[512];
+    swprintf(title, 512, L"castlemist - %ls (%zu assets)", path, g_app->data_gw2.mft_base_id_data_list.size());
+    SetWindowTextW(hwnd, title);
+    // on_archive_installed() may have put "Index not used: ..." in the status label;
+    // nothing below overwrites it.
 }
 
 void do_open_file(HWND hwnd) {
@@ -183,26 +195,192 @@ void do_open_loose_file(HWND hwnd) {
 }
 
 // ---- index building -------------------------------------------------------
-//
-// A cold index is ~800k entries, every one decompressed far enough to learn its
-// real type, so this runs for minutes and cannot go anywhere near the UI thread.
-// The worker owns the build; it reports by posting messages, and stops when the
-// cancel flag flips. The thread is detached and the flag lives in a namespace
-// scope so the app can ask it to stop and then exit without joining.
-std::atomic<bool> g_index_cancel{false};
-std::atomic<bool> g_index_running{false};
-std::wstring g_index_out_path;
-std::string g_index_error;
-std::string g_index_db_utf8, g_index_dat_path;  // for a deferred publication
-std::string g_index_generation;  // the generation the build made: a deferred publication presents only it (R20 #2)
-bool g_index_publish_retried = false;
+
+namespace {
+
+using castlemist::db::BuildOutcome;
+using castlemist::db::BuildProgress;
+using castlemist::db::PendingIndex;
+
+struct IndexJob {
+    WPARAM id = 0;
+    std::wstring out;
+    std::wstring reopen_path;
+    std::string dat;
+    std::string generation;
+    std::optional<std::string> expected_destination;
+    std::atomic<bool> cancel{false};
+    std::thread worker;
+    castlemist::db::BuildResult result;
+    PendingIndex pending;
+    bool checking_startup = false;
+    bool recovering_startup = false;
+    bool tried_publish = false;
+    bool finishing = false;
+    bool open_when_done = false;
+    uint64_t archive_gen = 0;
+    std::atomic<bool> worker_done{false};
+};
+
+std::unique_ptr<IndexJob> g_index_job;
+WPARAM g_next_index_job = 0;
+bool g_index_close_prompt = false;
+bool g_index_close_pending = false;
+std::wstring g_index_failure;
+
+std::string narrow_utf8(const std::wstring& w) {
+    const int size = WideCharToMultiByte(CP_UTF8, 0, w.data(), static_cast<int>(w.size()),
+                                         nullptr, 0, nullptr, nullptr);
+    std::string text(static_cast<size_t>(size), '\0');
+    if (size > 0)
+        WideCharToMultiByte(CP_UTF8, 0, w.data(), static_cast<int>(w.size()),
+                            text.data(), size, nullptr, nullptr);
+    return text;
+}
+
+IndexJob& new_index_job() {
+    g_index_job = std::make_unique<IndexJob>();
+    return *g_index_job;
+}
+
+template<class Work>
+void run_index_worker(HWND hwnd, IndexJob& job, Work work) {
+    job.worker_done.store(false);
+    job.id = ++g_next_index_job;
+    try {
+        job.worker = std::thread([hwnd, &job, work = std::move(work)] {
+            try {
+                work();
+            } catch (const std::exception& e) {
+                job.result = {BuildOutcome::Failed, e.what(), {}};
+            }
+            job.worker_done.store(true);
+            PostMessageW(hwnd, WM_APP_INDEX_DONE, job.id, 0);
+        });
+    } catch (const std::system_error& e) {
+        job.result = {BuildOutcome::Failed, e.what(), {}};
+        job.worker_done.store(true);
+        PostMessageW(hwnd, WM_APP_INDEX_DONE, job.id, 0);
+    }
+}
+
+auto index_progress_callback(HWND hwnd, WPARAM job_id) {
+    return [hwnd, job_id](const BuildProgress& progress) {
+        set_index_progress(progress);
+        PostMessageW(hwnd, WM_APP_INDEX_PROGRESS, job_id, 0);
+    };
+}
+
+void start_index_publish(HWND hwnd, IndexJob& job, bool recovery_only) {
+    if (archive_generation() == job.archive_gen && castlemist::db::is_open_file(job.out)) {
+        job.reopen_path = castlemist::db::path();
+        reject_open_index();
+    }
+    job.tried_publish = true;
+    BuildProgress p;
+    p.publishing = true;
+    p.phase = castlemist::db::BuildPhase::Publishing;
+    set_index_progress(p);
+    SetWindowTextW(g_app->hwnd_status_label, index_progress_text(p).c_str());
+    run_index_worker(hwnd, job, [hwnd, &job, recovery_only] {
+        const std::string db = narrow_utf8(job.out);
+        job.result = castlemist::db::publish_index(db, job.dat, job.generation, nullptr, &job.cancel,
+                                                  index_progress_callback(hwnd, job.id), recovery_only, 12000,
+                                                  job.expected_destination);
+    });
+}
+
+} // namespace
+
+bool index_build_active() { return g_index_job != nullptr; }
+
+bool index_build_cancellable() {
+    return g_index_job && g_index_job->worker.joinable() && !g_index_job->worker_done.load();
+}
+
+bool cancel_index_build() {
+    if (!index_build_cancellable()) return false;
+    g_index_job->cancel.store(true);
+    if (g_app)
+        SetWindowTextW(g_app->hwnd_status_label, L"Index build: cancelling...");
+    return true;
+}
+
+std::wstring index_build_failure() { return g_index_failure; }
+void clear_index_build_failure() { g_index_failure.clear(); }
+
+void finish_index_worker_on_shutdown() {
+    cancel_index_build();
+    if (g_index_job && g_index_job->worker.joinable()) g_index_job->worker.join();
+    g_index_job.reset();
+}
+
+bool defer_close_for_index(HWND hwnd) {
+    if (!g_index_job) return false;
+    if (g_index_close_prompt || g_index_close_pending || g_index_job->finishing) return true;
+    if (!g_index_job->checking_startup) {
+        g_index_close_prompt = true;
+        const std::wstring question = index_close_question(index_progress().phase, g_index_job->out);
+        const int answer = MessageBoxW(hwnd, question.c_str(), L"castlemist",
+                                       MB_ICONWARNING | MB_YESNO | MB_DEFBUTTON2);
+        g_index_close_prompt = false;
+        if (answer != IDYES) {
+            if (!g_index_job->worker.joinable())
+                PostMessageW(hwnd, WM_APP_INDEX_DONE, g_index_job->id, 0);
+            return true;
+        }
+    }
+    g_index_close_pending = true;
+    cancel_index_build();
+    SetWindowTextW(g_app->hwnd_status_label, L"Waiting for the index operation to stop...");
+    if (!g_index_job->worker.joinable())
+        PostMessageW(hwnd, WM_APP_INDEX_DONE, g_index_job->id, 0);
+    return true;
+}
+
+bool offer_pending_index_publish(HWND hwnd) {
+    if (g_index_job || castlemist::db::is_open()) return false;
+    std::vector<std::wstring> paths;
+    for (const auto& candidate : index_db_candidates()) {
+        std::error_code error;
+        const auto full = std::filesystem::absolute(candidate, error);
+        if (!error) paths.push_back(full.wstring());
+    }
+    std::string bound_revision = castlemist::db::bound_archive();
+    IndexJob& job = new_index_job();
+    job.checking_startup = true;
+    job.archive_gen = archive_generation();
+    run_index_worker(hwnd, job, [&job, paths = std::move(paths), revision = std::move(bound_revision)] {
+        for (const auto& path : paths) {
+            if (job.cancel.load()) return;
+            // Startup recovery is for a first index. The explicit Build command handles
+            // replacements, after the save dialog names the destination and asks.
+            if (GetFileAttributesW(path.c_str()) != INVALID_FILE_ATTRIBUTES ||
+                GetLastError() != ERROR_FILE_NOT_FOUND)
+                continue;
+            auto pending = castlemist::db::pending_index(narrow_utf8(path));
+            if (pending.kind != PendingIndex::Kind::Complete || pending.dat_path.empty() ||
+                pending.generation_id.empty())
+                continue;
+            if (!revision.empty()) {
+                std::string why;
+                auto archive = castlemist::db::read_archive_identity(castlemist::core::to_ansi(utf8_to_wide(pending.dat_path)), why);
+                if (!archive || archive->to_string() != revision) continue;
+            }
+            job.out = path;
+            job.pending = std::move(pending);
+            return;
+        }
+    });
+    return true;
+}
 
 void do_build_index(HWND hwnd) {
-    if (g_index_running.load()) {
-        // Second invocation while a build is live means "stop", which is the only
-        // sensible reading -- there is nothing else the menu item could do now.
-        g_index_cancel.store(true);
-        SetWindowTextW(g_app->hwnd_status_label, L"Index build: cancelling...");
+    if (g_index_job) {
+        if (!g_index_job->finishing && !g_index_job->checking_startup && !g_index_close_pending) {
+            g_index_job->cancel.store(true);
+            SetWindowTextW(g_app->hwnd_status_label, L"Index build: cancelling...");
+        }
         return;
     }
 
@@ -211,7 +389,7 @@ void do_build_index(HWND hwnd) {
     std::wstring dat_w;
     if (g_app->dat_loaded && !g_app->data_gw2.file_info.file_path.empty()) {
         const std::string& p = g_app->data_gw2.file_info.file_path;
-        dat_w.assign(p.begin(), p.end());
+        dat_w = castlemist::core::from_ansi(p);
     } else {
         wchar_t path[MAX_PATH] = L"";
         OPENFILENAMEW ofn{};
@@ -220,7 +398,7 @@ void do_build_index(HWND hwnd) {
         ofn.lpstrFilter = L"Guild Wars 2 Archive (*.dat)\0*.dat\0All Files\0*.*\0";
         ofn.lpstrFile = path;
         ofn.nMaxFile = MAX_PATH;
-        ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST;
+        ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
         if (!GetOpenFileNameW(&ofn)) return;
         dat_w = path;
     }
@@ -229,6 +407,7 @@ void do_build_index(HWND hwnd) {
     wchar_t out[MAX_PATH] = L"gw2_index.db";
     {
         std::wstring def = castlemist::db::is_open() ? castlemist::db::path() : g_app->rejected_index_path;
+        if (def.empty()) def = setup_location(SetupLocation::Index);
         if (!def.empty() && def.size() < MAX_PATH) wcsncpy_s(out, def.c_str(), _TRUNCATE);
     }
     OPENFILENAMEW sfn{};
@@ -238,130 +417,143 @@ void do_build_index(HWND hwnd) {
     sfn.lpstrFile = out;
     sfn.nMaxFile = MAX_PATH;
     sfn.lpstrTitle = L"Save index database as";
-    sfn.Flags = OFN_PATHMUSTEXIST | OFN_OVERWRITEPROMPT;
+    sfn.Flags = OFN_PATHMUSTEXIST | OFN_OVERWRITEPROMPT | OFN_NOCHANGEDIR;
     if (!GetSaveFileNameW(&sfn)) return;
 
-    auto narrow = [](const std::wstring& w) {
-        std::string s;
-        int len = WideCharToMultiByte(CP_UTF8, 0, w.c_str(), -1, nullptr, 0, nullptr, nullptr);
-        if (len > 0) { s.resize(static_cast<size_t>(len) - 1);
-                       WideCharToMultiByte(CP_UTF8, 0, w.c_str(), -1, s.data(), len, nullptr, nullptr); }
-        return s;
-    };
+    start_index_build(hwnd, dat_w, out, false);
+}
 
+bool start_index_build(HWND hwnd, const std::wstring& dat_w, const std::wstring& out, bool open_when_done,
+                       std::optional<std::string> expected_destination) {
+    if (g_index_job) return false;
     castlemist::db::BuildOptions opt;
-    opt.dat_path = narrow(dat_w);
-    opt.db_path = narrow(out);
-    // Reuse the struct template if one is loaded. Without it the index still
-    // builds, it just cannot name each chunk's struct variant -- worth saying so
-    // rather than silently producing a thinner index than the CLI would.
+    // The native .dat reader accepts the Windows narrow path used to open the archive.
+    opt.dat_path = castlemist::core::to_ansi(dat_w);
+    if (castlemist::core::from_ansi(opt.dat_path) != dat_w) {
+        g_index_failure = L"The archive path cannot be represented in the Windows code page used by the archive reader.";
+        MessageBoxW(hwnd, g_index_failure.c_str(), L"castlemist", MB_ICONERROR | MB_OK);
+        return false;
+    }
+    opt.db_path = narrow_utf8(out);
+    opt.expected_destination = std::move(expected_destination);
     opt.template_path = castlemist::tpl::source_path();
-    // The clue tables the name guesses read (shared textures, map props); they need the
-    // template too.
     opt.clues = castlemist::extract::read_index_clues;
     opt.clue_revision = castlemist::extract::kIndexClueRevision;
 
-    g_index_out_path = out;
-    g_index_db_utf8 = opt.db_path;
-    g_index_dat_path = opt.dat_path;
-    g_index_publish_retried = false;
-    g_index_error.clear();
-    g_index_generation.clear();
-    g_index_cancel.store(false);
-    g_index_running.store(true);
+    IndexJob& job = new_index_job();
+    job.out = out;
+    job.dat = opt.dat_path;
+    job.expected_destination = opt.expected_destination;
+    job.archive_gen = archive_generation();
+    job.open_when_done = open_when_done;
+    clear_index_build_failure();
 
-    if (opt.template_path.empty())
-        SetWindowTextW(g_app->hwnd_status_label,
-                       L"Index build started (no struct template - chunk variants will be blank, and no name-guess "
-                       L"clues)...");
-    else
-        SetWindowTextW(g_app->hwnd_status_label, L"Index build started...");
+    BuildProgress loading;
+    loading.loading_mft = true;
+    loading.phase = castlemist::db::BuildPhase::LoadingMft;
+    set_index_progress(loading);
+    SetWindowTextW(g_app->hwnd_status_label,
+                   opt.template_path.empty()
+                       ? L"Index build started (no struct template - chunk variants will be blank, and no name-guess clues)..."
+                       : L"Index build started...");
 
-    std::thread([hwnd, opt]() {
-        auto on_progress = [hwnd](const castlemist::db::BuildProgress& p) {
-            PostMessageW(hwnd, WM_APP_INDEX_PROGRESS,
-                         static_cast<WPARAM>(p.processed + p.skipped), static_cast<LPARAM>(p.total));
-        };
-        const castlemist::db::BuildResult r = castlemist::db::build_index(opt, on_progress, &g_index_cancel);
-        g_index_error = r.message;
-        g_index_generation = r.generation_id;
-        g_index_running.store(false);
-        PostMessageW(hwnd, WM_APP_INDEX_DONE, static_cast<WPARAM>(r.outcome), 0);
-    }).detach();
+    // The normal builder checks and resumes a saved generation, including complete
+    // candidates. Reselecting the destination is sufficient to recover it.
+    run_index_worker(hwnd, job, [hwnd, &job, opt = std::move(opt)] {
+        job.result = castlemist::db::build_index(opt, index_progress_callback(hwnd, job.id), &job.cancel);
+    });
+    return true;
 }
 
-void on_index_build_done(HWND hwnd, int outcome_raw) {
-    using castlemist::db::BuildOutcome;
-    const auto outcome = static_cast<BuildOutcome>(outcome_raw);
-    auto wide = [](const std::string& s) { return utf8_to_wide(s); };
-    // The complete index is built, but this window is one of the readers holding the
-    // file it replaces (Windows will not replace an open file). Let go of it and
-    // publish once; the index comes back from the new file.
-    bool reopen = false;
-    if (outcome == BuildOutcome::PendingPromotion && !g_index_publish_retried && castlemist::db::is_open() &&
-        _wcsicmp(castlemist::db::path().c_str(), g_index_out_path.c_str()) == 0) {
-        g_index_publish_retried = true;
-        castlemist::db::close();
-        g_app->index_loaded = false;
-        g_index_running.store(true);
-        SetWindowTextW(g_app->hwnd_status_label, L"Index built; publishing it...");
-        g_index_cancel.store(false);
-        std::thread([hwnd, db = g_index_db_utf8, dat = g_index_dat_path, gen = g_index_generation]() {
-            // Only the generation this build made; another builder's must not be presented
-            // under this build's name. Cancellable up to the rename.
-            const castlemist::db::BuildResult r = castlemist::db::publish_index(db, dat, gen, nullptr, &g_index_cancel);
-            g_index_error = r.message;
-            g_index_running.store(false);
-            PostMessageW(hwnd, WM_APP_INDEX_DONE, static_cast<WPARAM>(r.outcome), 0);
-        }).detach();
+bool index_build_progress_is_current(WPARAM job_id) {
+    return g_index_job && g_index_job->id == job_id && !g_index_job->finishing &&
+           !g_index_job->cancel.load();
+}
+
+void on_index_build_done(HWND hwnd, WPARAM job_id) {
+    if (!g_index_job || g_index_job->id != job_id || g_index_job->finishing) return;
+    IndexJob& job = *g_index_job;
+    if (job.worker.joinable()) job.worker.join();
+    if (g_index_close_prompt) return;
+    if (g_index_close_pending) {
+        g_index_job.reset();
+        g_index_close_pending = false;
+        DestroyWindow(hwnd);
         return;
     }
-    reopen = g_index_publish_retried;
+
+    job.finishing = true;
+    if (job.checking_startup) {
+        if (job.archive_gen == archive_generation() && !castlemist::db::is_open() &&
+            job.pending.kind == PendingIndex::Kind::Complete &&
+            MessageBoxW(hwnd, index_publish_offer(job.pending, job.out).c_str(), L"castlemist",
+                        MB_ICONQUESTION | MB_YESNO) == IDYES &&
+            job.archive_gen == archive_generation() && !castlemist::db::is_open()) {
+            job.checking_startup = false;
+            job.recovering_startup = true;
+            job.generation = job.pending.generation_id;
+            job.dat = castlemist::core::to_ansi(utf8_to_wide(job.pending.dat_path));
+            job.finishing = false;
+            start_index_publish(hwnd, job, true);
+            return;
+        }
+        if (!castlemist::db::is_open() && job.archive_gen == archive_generation()) try_autoload_index(hwnd);
+        g_index_job.reset();
+        maybe_offer_setup_at_startup(hwnd);
+        request_data_status_refresh();
+        return;
+    }
+
+    const BuildOutcome outcome = job.result.outcome;
+    if (outcome == BuildOutcome::PendingPromotion && !job.tried_publish &&
+        !job.cancel.load() && !job.result.generation_id.empty()) {
+        job.generation = job.result.generation_id;
+        job.finishing = false;
+        start_index_publish(hwnd, job, false);
+        return;
+    }
+
+    std::wstring message = utf8_to_wide(job.result.message);
     switch (outcome) {
-    case BuildOutcome::Completed: break;
+    case BuildOutcome::Completed:
+        SetWindowTextW(g_app->hwnd_status_label, L"Index build finished.");
+        if (job.archive_gen == archive_generation()) {
+            if (job.open_when_done || job.recovering_startup || !job.reopen_path.empty() ||
+                MessageBoxW(hwnd, L"Index built. Open it now?", L"castlemist", MB_ICONQUESTION | MB_YESNO) == IDYES) {
+                if (job.archive_gen == archive_generation()) load_index_path(hwnd, job.out.c_str());
+            }
+            if (!job.open_when_done) download_all_names(hwnd, true);
+        }
+        break;
     case BuildOutcome::Cancelled:
-        SetWindowTextW(g_app->hwnd_status_label,
-                       L"Index build cancelled - the published index is untouched; build again to resume.");
-        if (reopen) load_index_path(hwnd, g_index_out_path.c_str());
-        request_data_status_refresh();
-        return;
-    case BuildOutcome::ReplacedUnverified: {
-        // The new index is in place but could not be read back: do not claim the old one is
-        // untouched, and do not call the new one good. Opening it re-checks it.
+        SetWindowTextW(g_app->hwnd_status_label, L"Index build cancelled.");
+        if (!message.empty()) MessageBoxW(hwnd, message.c_str(), L"castlemist", MB_ICONINFORMATION | MB_OK);
+        break;
+    case BuildOutcome::ReplacedUnverified:
         SetWindowTextW(g_app->hwnd_status_label, L"Index replaced but not verified - build again to re-check it.");
-        std::wstring msg = L"The new index replaced the old one, but it could not be read back to verify it.";
-        if (!g_index_error.empty()) msg += L"\n\n" + wide(g_index_error);
-        msg += L"\n\nRun File > Build Index DB again on the same file: it re-checks the index and reads nothing "
-               L"it does not need to.";
-        MessageBoxW(hwnd, msg.c_str(), L"castlemist", MB_ICONWARNING | MB_OK);
-        if (reopen) load_index_path(hwnd, g_index_out_path.c_str());
-        request_data_status_refresh();
-        return;
+        MessageBoxW(hwnd, message.c_str(), L"castlemist", MB_ICONWARNING | MB_OK);
+        break;
+    case BuildOutcome::PendingPromotion:
+    case BuildOutcome::Failed:
+        SetWindowTextW(g_app->hwnd_status_label, outcome == BuildOutcome::PendingPromotion
+                           ? L"Index built; publication is pending."
+                           : L"Index operation failed.");
+        message += L"\n\nTo resume or verify the index, choose File > Build Index DB and select the same archive and destination.";
+        MessageBoxW(hwnd, message.c_str(), L"castlemist",
+                    (outcome == BuildOutcome::Failed ? MB_ICONERROR : MB_ICONWARNING) | MB_OK);
+        break;
     }
-    case BuildOutcome::PendingPromotion: {
-        SetWindowTextW(g_app->hwnd_status_label, L"Index built but not published: the file is in use.");
-        std::wstring msg = wide(g_index_error);
-        MessageBoxW(hwnd, msg.c_str(), L"castlemist", MB_ICONWARNING | MB_OK);
-        if (reopen) load_index_path(hwnd, g_index_out_path.c_str());  // the old one is still there
-        request_data_status_refresh();
-        return;
+    if (outcome != BuildOutcome::Completed && outcome != BuildOutcome::Cancelled)
+        g_index_failure = message;
+    if (outcome != BuildOutcome::Completed && outcome != BuildOutcome::ReplacedUnverified &&
+        job.archive_gen == archive_generation() && !castlemist::db::is_open()) {
+        if (job.recovering_startup) try_autoload_index(hwnd);
+        else if (!job.reopen_path.empty()) load_index_path(hwnd, job.reopen_path.c_str());
     }
-    case BuildOutcome::Failed: {
-        std::wstring msg = L"Index build failed. The published index is untouched.";
-        if (!g_index_error.empty()) msg += L"\n\n" + wide(g_index_error);
-        SetWindowTextW(g_app->hwnd_status_label, L"Index build failed.");
-        MessageBoxW(hwnd, msg.c_str(), L"castlemist", MB_ICONERROR | MB_OK);
-        if (reopen) load_index_path(hwnd, g_index_out_path.c_str());
-        request_data_status_refresh();
-        return;
-    }
-    }
-    SetWindowTextW(g_app->hwnd_status_label, L"Index build finished.");
+    const bool show_setup = job.recovering_startup;
+    g_index_job.reset();
+    if (show_setup) maybe_offer_setup_at_startup(hwnd);
     request_data_status_refresh();
-    if (reopen || MessageBoxW(hwnd, L"Index built. Open it now?", L"castlemist", MB_ICONQUESTION | MB_YESNO) == IDYES)
-        load_index_path(hwnd, g_index_out_path.c_str());
-    // Then the game names for the Name column and name search (content map first, if it isn't built yet).
-    download_all_names(hwnd, true);
 }
 
 void do_load_template(HWND hwnd) {
@@ -378,10 +570,11 @@ void do_load_template(HWND hwnd) {
     }
 
     std::string error;
-    if (!castlemist::tpl::load_from_file(castlemist::core::to_ansi(path), error)) {
-        MessageBoxA(hwnd, error.c_str(), "Failed to load struct JSON", MB_ICONERROR);
-        return;
-    }
+    if (!load_template_path(path, error)) MessageBoxA(hwnd, error.c_str(), "Failed to load struct JSON", MB_ICONERROR);
+}
+
+bool load_template_path(const std::wstring& path, std::string& error) {
+    if (!castlemist::tpl::load_from_file(castlemist::core::to_ansi(path), error)) return false;
     SetWindowTextW(g_app->hwnd_status_label, L"Struct template loaded.");
     request_data_status_refresh();
     // Guesses made with the old template, and rows it could not read, are asked again.
@@ -407,6 +600,7 @@ void do_load_template(HWND hwnd) {
         !g_app->current_entry.model) {
         on_entry_selected(g_app->current_mft_index);
     }
+    return true;
 }
 
 namespace {

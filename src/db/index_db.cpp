@@ -291,6 +291,44 @@ bool usable_for_archive(std::string* why) {
     return usable(*g_conn, g_bound, why);
 }
 
+bool is_open_file(const std::wstring& path) {
+    const auto connection = current();
+    if (!connection) return false;
+    HANDLE open_file = INVALID_HANDLE_VALUE;
+    if (sqlite3_file_control(connection->db, "main", SQLITE_FCNTL_WIN32_GET_HANDLE, &open_file) != SQLITE_OK ||
+        open_file == INVALID_HANDLE_VALUE)
+        return false;
+
+    const HANDLE target = CreateFileW(path.c_str(), FILE_READ_ATTRIBUTES,
+                                      FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                      nullptr, OPEN_EXISTING, 0, nullptr);
+    if (target == INVALID_HANDLE_VALUE) return false;
+    FILE_ID_INFO opened{}, requested{};
+    bool same = false;
+    if (GetFileInformationByHandleEx(open_file, FileIdInfo, &opened, sizeof(opened)) &&
+        GetFileInformationByHandleEx(target, FileIdInfo, &requested, sizeof(requested))) {
+        const FILE_ID_128 zero{};
+        if (std::memcmp(&opened.FileId, &zero, sizeof(zero)) != 0)
+            same = opened.VolumeSerialNumber == requested.VolumeSerialNumber &&
+                   std::memcmp(&opened.FileId, &requested.FileId, sizeof(opened.FileId)) == 0;
+    } else {
+        // Some file systems do not expose FileIdInfo. Compare resolved names from
+        // both live handles, never the spelling originally passed to SQLite.
+        const auto resolved_name = [](HANDLE file) {
+            const DWORD size = GetFinalPathNameByHandleW(file, nullptr, 0, FILE_NAME_NORMALIZED);
+            if (!size) return std::wstring{};
+            std::wstring name(size, L'\0');
+            const DWORD length = GetFinalPathNameByHandleW(file, name.data(), size, FILE_NAME_NORMALIZED);
+            name.resize(length < size ? length : 0);
+            return name;
+        };
+        const std::wstring opened_name = resolved_name(open_file);
+        same = !opened_name.empty() && opened_name == resolved_name(target);
+    }
+    CloseHandle(target);
+    return same;
+}
+
 std::wstring path() {
     const auto c = current();
     return c ? c->path : std::wstring();

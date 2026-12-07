@@ -11,6 +11,8 @@
 ///     process exits silently after ~2 seconds with no window and no WER event.
 
 #include "detail/app_state.h"
+#include "detail/index_build.h"
+#include "detail/setup_locations.h"
 #include "detail/map_window.h"
 #include "detail/map_window_loader.h"
 
@@ -106,6 +108,10 @@ int run(HINSTANCE hInstance, int cmd_show) {
     // the window never flashes light before switching to dark.
     load_theme_preference();
     ensure_ui_fonts();
+    // A Bink DLL picked in Tools > Set up castlemist (the game's own, used in place),
+    // before anything asks the video player for its runtime.
+    apply_saved_bink_dll();
+    apply_setup_locations();
 
     INITCOMMONCONTROLSEX icc{sizeof(INITCOMMONCONTROLSEX),
                              ICC_LISTVIEW_CLASSES | ICC_TAB_CLASSES | ICC_PROGRESS_CLASS | ICC_BAR_CLASSES |
@@ -902,14 +908,20 @@ int run(HINSTANCE hInstance, int cmd_show) {
     // interfere with the debug hooks. Exceptions are contained.
     // (Not under GW2_MAPWIN: its synchronous dat load would only delay the
     // headless run, which needs nothing from the index.)
+    bool show_setup = !mapwin_hook;
+    for (const char* hook : {"GW2_GALLERY", "GW2_PARTICLES", "GW2_SCENE", "GW2_AUTOLOAD", "GW2_NPCTEST"})
+        show_setup = show_setup && !castlemist::core::env::is_set(hook);
+    bool checking_recovery = false;
     if (!mapwin_hook) {
         try {
-            try_autoload_index(hwnd);
+            if (show_setup) checking_recovery = offer_pending_index_publish(hwnd);
+            if (!checking_recovery) try_autoload_index(hwnd);
         } catch (const std::exception&) {
-            // Fall back to manual File > Open Index DB; the app still runs.
+            // Manual File > Open Index DB remains available.
         }
     }
     request_data_status_refresh();
+    if (show_setup && !checking_recovery) maybe_offer_setup_at_startup(hwnd);
     // GW2_GALLERY=ui-candidates opens the Texture Gallery on the window-art
     // filter; GW2_GALLERY_SHOT=<png> captures it once the view settles
     // (GW2_GALLERY_QUIT: then closes the app).
@@ -932,10 +944,25 @@ int run(HINSTANCE hInstance, int cmd_show) {
     // The guess worker was stopped and joined in WM_DESTROY; again here (a no-op
     // then) so no return path below can reach static teardown with it running.
     stop_name_guesses();
+    // Normal close has joined the index worker before destroying the window.
+    // Wait here for the content-map and name-download workers owned by the app.
+    finish_index_worker_on_shutdown();
+    cancel_names_download();
     // Map window threads stop once the window's WM_DESTROY bumps the
     // generation (model workers between models); give them a moment so none
     // is still running into process teardown.
-    const bool workers_done = mapwin_wait_workers(3000);
+    // The setup window's workers likewise: the template generator was cancelled when the
+    // window closed with the main window; a Gw2.dat being read cannot be, so like a map
+    // load it may outlast the wait (and the process then ends below without teardown).
+    const bool map_workers_done = mapwin_wait_workers(3000);
+    const bool setup_workers_done = setup_wizard_wait_workers(2000);
+    bool shared_jobs_done = false;
+    for (const auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(3000);;) {
+        shared_jobs_done = !content_map_worker_running() && !names_download_running();
+        if (shared_jobs_done || std::chrono::steady_clock::now() >= until) break;
+        Sleep(10);
+    }
+    const bool workers_done = map_workers_done && setup_workers_done && shared_jobs_done;
     // A world or skybox export is cancelled (WM_CLOSE asked first) and given a
     // moment to stop, one deadline for both; a world export still inside
     // load_world or Blender's last file cannot be, so the process ends below
@@ -956,7 +983,8 @@ int run(HINSTANCE hInstance, int cmd_show) {
     OleUninitialize();
     if (!workers_done || !export_done) {
         // A Map window thread is still inside load_world (or one model load),
-        // which cannot be cancelled. Returning would run the CRT's static
+        // or a shared job still runs (a content map build or a name request).
+        // Returning would run the CRT's static
         // destructors under it (the struct template, the theme, ...); end the
         // process without that teardown instead, after flushing what was
         // written.

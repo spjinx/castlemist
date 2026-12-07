@@ -16,6 +16,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -129,6 +130,20 @@ struct BuildOptions {
     /// the same bytes and template.
     std::string clue_revision;
     const BuildTestHooks* hooks = nullptr;
+    /// Destination identity captured when the user chose the output. Empty string
+    /// expects a missing destination; nullopt allows the normal replacement policy.
+    std::optional<std::string> expected_destination;
+};
+
+/// @brief What a build is doing (BuildProgress::phase), in order.
+enum class BuildPhase : uint8_t {
+    LoadingMft,  ///< Loading the archive's MFT; no totals yet.
+    Reading,     ///< Reading entries: processed + skipped of total.
+    /// Every row is written: rebuilding the file-id mapping and verifying every row
+    /// against the archive (step of steps). Tens of seconds on a retail archive.
+    Checking,
+    Finalizing,  ///< Folding the WAL into one self-contained working file.
+    Publishing,  ///< Re-checking the archive and replacing db_path with the working file.
 };
 
 /// @brief How far along a build is. Counts are cumulative and only grow.
@@ -139,6 +154,8 @@ struct BuildProgress {
     size_t written = 0;    ///< Rows committed so far.
     bool loading_mft = false;  ///< True during the initial MFT load, before totals are known.
     bool publishing = false;   ///< True once every row is written: reconciling and publishing.
+    BuildPhase phase = BuildPhase::Reading;
+    size_t step = 0, steps = 0;  ///< Checking: rows and file ids checked, of steps.
 };
 
 /// @brief How a build ended.
@@ -171,6 +188,10 @@ struct BuildResult {
 /// Where the resumable working generation of @p db_path lives: "<db_path>.working".
 /// Same directory, so publishing it is a single rename on the same volume.
 std::string working_index_path(const std::string& db_path);
+
+/// Captures the current destination's file identity for a later build or retry.
+/// An empty string means the path is absent. An error returns nullopt and sets @p error.
+std::optional<std::string> index_destination_identity(const std::string& db_path, std::string& error);
 
 /// @brief Build or refresh an index, and publish it once complete.
 ///
@@ -224,8 +245,9 @@ std::string working_index_path(const std::string& db_path);
 /// A crash at any step leaves either the old complete index or the new one at db_path,
 /// never a mixture; the next run resumes or publishes the working index.
 ///
-/// @param on_progress Called periodically from the writer thread, never from the
-///                    workers. May be empty. Marshal to the UI thread.
+/// @param on_progress Called periodically from the writer thread while entries are read,
+///                    then from the calling thread for each later phase (BuildPhase), never
+///                    from the workers. May be empty. Marshal to the UI thread.
 /// @param cancel      Polled by the workers, the writer, reconciliation and publication,
 ///                    up to the rename. May be null.
 BuildResult build_index(const BuildOptions& opt,
@@ -237,9 +259,39 @@ BuildResult build_index(const BuildOptions& opt,
 /// @p generation_id: the generation the caller built (BuildResult::generation_id); the
 /// working index is published only if it is that generation, and with no working index
 /// Completed means db_path already holds it, complete and verified. Empty = whichever
-/// complete generation is there.
+/// complete generation is there. Recovery-only publication requires a generation ID
+/// and leaves any existing destination in place. retry_ms is the shared retry
+/// window starting at the first sharing or lock conflict. Pass the identity
+/// captured for BuildOptions::expected_destination to enforce it during a retry.
 BuildResult publish_index(const std::string& db_path, const std::string& dat_path,
                           const std::string& generation_id = {}, const BuildTestHooks* hooks = nullptr,
-                          const std::atomic<bool>* cancel = nullptr);
+                          const std::atomic<bool>* cancel = nullptr,
+                          const std::function<void(const BuildProgress&)>& on_progress = {},
+                          bool recovery_only = false, unsigned retry_ms = 2000,
+                          const std::optional<std::string>& expected_destination = std::nullopt);
+
+/// @brief What a build left in db_path's working file (pending_index()).
+struct PendingIndex {
+    enum class Kind {
+        None,        ///< No working file (or no folder): nothing was left.
+        Unfinished,  ///< A build of ours stopped before completing: build again to resume it.
+        /// A complete generation that was never published (the app closed, or db_path was in
+        /// use): publish_index() checks the archive's file table without reading payloads.
+        Complete,
+        Foreign,     ///< A file castlemist did not write sits at the working path.
+        Unreadable,  ///< It could not be checked (in use, or an I/O error): see why.
+    };
+    Kind kind = Kind::None;
+    std::string working_path;   ///< UTF-8, as the builder names it.
+    std::string generation_id;  ///< Complete: the generation to publish.
+    std::string dat_path;       ///< Complete or Unfinished: meta.dat_path, the archive it reads.
+    std::string why;            ///< Unreadable / Foreign: what the check found.
+};
+
+/// Inspects db_path's working file under the destination lock, without waiting to
+/// acquire the lock or changing files. Reports a WAL-mode file as Unfinished without
+/// opening it in SQLite. Run this blocking file inspection on a worker thread.
+/// A Complete answer is a hint; publish_index() validates the candidate again.
+PendingIndex pending_index(const std::string& db_path);
 
 } // namespace castlemist::db

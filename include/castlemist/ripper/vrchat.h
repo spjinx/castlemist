@@ -11,6 +11,7 @@
 
 #include <atomic>
 #include <cstddef>
+#include <filesystem>
 #include <string>
 #include <vector>
 
@@ -56,9 +57,13 @@ std::string write_vrchat_maps(const ModelPreview& model, const std::string& glb_
                               std::vector<std::pair<std::string, std::string>>* written = nullptr,
                               std::string* error = nullptr);
 
+/// Overrides for application exports. Empty paths use automatic executable detection
+/// and the bundled scripts. Explicit per-export arguments take precedence.
+void set_blender_locations(std::filesystem::path executable, std::filesystem::path scripts);
+
 struct VrchatOptions {
     std::string blender_exe;  // empty: find_blender(); none found -> .glb only
-    std::string script;       // empty: <castlemist root>/tools/blender/castlemist_vrchat.py
+    std::string script;       // empty: the configured or bundled castlemist_vrchat.py
 };
 
 struct VrchatReport {

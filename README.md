@@ -49,17 +49,13 @@ says how to get it out of your `Gw2.dat`.
 
 **First run:**
 
-1. **File > Open .dat...** and pick your `Gw2.dat`. Textures, sounds, strings
-   and videos preview right away.
-2. Make the struct template once ([docs/struct-template.md](docs/struct-template.md)).
-   The scripts are in the zip's `tools\structs`, and the Ghidra one writes
-   `gw2_packfile.json` straight into the zip's `dumps\packfile\`, where
-   castlemist finds it. Models, maps and materials need it.
-3. **File > Build Index DB from .dat...** with the template loaded (it loads the
-   first time you click a model, or use **File > Load Struct JSON...**), and save it as
-   `dumps\index\gw2_index.db` in the castlemist folder. It opens by itself after
-   that.
-4. **Tools > Download all game names**. Building the index starts it for you.
+Open **Tools > Set up castlemist...** to pick your game folder, generate the
+struct template, build the index, and download game names. **Locations...**
+lets you choose custom paths for the template, index, and Blender.
+
+Builds without the setup window can open the archive and build the index
+from the **File** menu. See [docs/struct-template.md](docs/struct-template.md)
+for the manual Ghidra and IDA workflows.
 
 [docs/getting-started.md](docs/getting-started.md) walks through each step, and
 [docs/release-notes/v0.5.0.md](docs/release-notes/v0.5.0.md) lists what is new.
@@ -175,11 +171,11 @@ a light base and a dark one on a dark base.
 ## Getting started
 
 New to castlemist? **[docs/getting-started.md](docs/getting-started.md)** goes
-from a fresh PC to searching the archive by item name: the prebuilt release or
-a build from source (installing the toolchain, fetching the libraries with one
-script, building), then generating the struct template with Ghidra
-([docs/struct-template.md](docs/struct-template.md)), building the index, and
-downloading the game names. After that,
+from a fresh PC to searching the archive by item name, starting with either the
+prebuilt release or a build from source. Use **Tools > Set up castlemist...**
+to generate the struct template from your Gw2-64.exe, build the index, and
+download game names. For command-line template generation, see
+[docs/struct-template.md](docs/struct-template.md). After that,
 [docs/using-castlemist.md](docs/using-castlemist.md) tours every panel and
 [docs/troubleshooting.md](docs/troubleshooting.md) covers what goes wrong.
 

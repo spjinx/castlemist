@@ -456,3 +456,32 @@ CM_TEST(export, blender_folder_order_is_numeric) {
     CHECK_FALSE(blender_folder_newer("Blender 4.5", "Blender 4.5"));
     CHECK(blender_folder_newer("Blender 4.5.1", "Blender 4.5"));
 }
+
+CM_TEST(export, blender_preferences_override_and_restore_auto_detection) {
+    const auto automatic = find_blender();
+    const auto dir = scratch("blender_prefs");
+    struct Restore {
+        fs::path dir;
+        ~Restore() {
+            set_blender_locations({}, {});
+            std::error_code error;
+            fs::remove_all(dir, error);
+        }
+    } restore{dir};
+
+    const auto executable = dir / "blender.exe";
+    std::ofstream(executable) << "finder fixture";
+    set_blender_locations(executable, dir);
+    const auto utf8 = executable.u8string();
+    CHECK_EQ(find_blender(), std::string(utf8.begin(), utf8.end()));
+
+    // The converter should report the missing script in the selected folder
+    // before attempting to launch Blender.
+    std::string log;
+    CHECK_FALSE(convert_folder_to_fbx(dir.string(), log));
+    CHECK(log.find("castlemist_world.py") != std::string::npos);
+    CHECK(log.find("cm_test_ripper_blender_prefs") != std::string::npos);
+
+    set_blender_locations({}, {});
+    CHECK_EQ(find_blender(), automatic);
+}

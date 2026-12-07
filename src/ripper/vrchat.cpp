@@ -9,6 +9,7 @@
 #include <filesystem>
 #include <fstream>
 #include <map>
+#include <mutex>
 #include <set>
 #include <unordered_map>
 
@@ -33,6 +34,10 @@ namespace castlemist::ripper {
 namespace fs = std::filesystem;
 
 namespace {
+
+std::mutex g_blender_locations_mutex;
+fs::path g_blender_executable;
+fs::path g_blender_scripts;
 
 fs::path from_utf8(const std::string& s) { return fs::path(std::u8string(s.begin(), s.end())); }
 
@@ -452,7 +457,20 @@ bool blender_folder_newer(const std::string& a, const std::string& b) {
     return a > b;
 }
 
+void set_blender_locations(fs::path executable, fs::path scripts) {
+    std::lock_guard<std::mutex> lock(g_blender_locations_mutex);
+    g_blender_executable = std::move(executable);
+    g_blender_scripts = std::move(scripts);
+}
+
 std::string find_blender() {
+    fs::path configured;
+    {
+        std::lock_guard<std::mutex> lock(g_blender_locations_mutex);
+        configured = g_blender_executable;
+    }
+    std::error_code configured_error;
+    if (fs::is_regular_file(configured, configured_error)) return to_utf8(configured);
     fs::path best;
     std::error_code ec;
     for (const char* root : {"C:\\Program Files\\Blender Foundation", "C:\\Program Files (x86)\\Blender Foundation"}) {
@@ -606,6 +624,10 @@ bool run_blender(const std::string& blender, const std::string& script, const st
 
 // tools/blender/<name> in the castlemist tree the running executable sits in.
 std::string default_script(const char* name = "castlemist_vrchat.py") {
+    {
+        std::lock_guard<std::mutex> lock(g_blender_locations_mutex);
+        if (!g_blender_scripts.empty()) return to_utf8(g_blender_scripts / name);
+    }
     wchar_t exe[MAX_PATH] = L"";
     GetModuleFileNameW(nullptr, exe, MAX_PATH);
     return to_utf8(character::find_castlemist_root(fs::path(exe).parent_path()) / "tools" / "blender" / name);

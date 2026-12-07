@@ -2,6 +2,7 @@
 /// @brief The menu bar and the three window procedures.
 
 #include "detail/app_state.h"
+#include "detail/index_build.h"
 #include "detail/map_window.h"
 
 #include "castlemist/core/text.h"
@@ -54,6 +55,7 @@ HMENU build_menu() {
                 L"Decode &Token / Filename Bytes...");
     AppendMenuW(tools_menu, MF_STRING, ID_TOOLS_MAP_WINDOW, L"&Map Window... (fly / walk a map)");
     AppendMenuW(tools_menu, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(tools_menu, MF_STRING, ID_TOOLS_SETUP, L"Set &up castlemist... (game folder, template, index)");
     AppendMenuW(tools_menu, MF_STRING, ID_TOOLS_DATA_STATUS, L"Data &status... (is everything current?)");
 
     g_theme_menu = CreatePopupMenu();
@@ -1119,22 +1121,15 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) 
         }
         return 0;
     }
-    case WM_APP_INDEX_PROGRESS: {
-        // Posted from the build worker. Keep this cheap: it arrives every 500 rows
-        // and the status label is the only thing that needs to change.
-        size_t done = static_cast<size_t>(wparam);
-        size_t total = static_cast<size_t>(lparam);
-        wchar_t st[160];
-        if (total > 0)
-            swprintf(st, 160, L"Building index: %zu / %zu entries (%.0f%%) - File > Build Index to cancel",
-                     done, total, 100.0 * (double)done / (double)total);
-        else
-            swprintf(st, 160, L"Building index: %zu entries", done);
-        SetWindowTextW(g_app->hwnd_status_label, st);
+    case WM_APP_INDEX_PROGRESS:
+        if (index_build_progress_is_current(wparam)) {
+            const auto progress = index_progress();
+            SetWindowTextW(g_app->hwnd_status_label, index_progress_text(progress).c_str());
+            setup_wizard_index_progress(progress.processed + progress.skipped, progress.total);
+        }
         return 0;
-    }
     case WM_APP_INDEX_DONE:
-        on_index_build_done(hwnd, static_cast<int>(wparam));
+        on_index_build_done(hwnd, wparam);
         return 0;
     case WM_APP_GLTF_EXPORT_DONE:
         // lparam != 0: Export World (Map)'s report; 0: a model glTF export.
@@ -1194,7 +1189,7 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) 
     case WM_COMMAND:
         switch (LOWORD(wparam)) {
         case ID_FILE_OPEN:
-            do_open_file(hwnd);
+            if (!index_build_active()) do_open_file(hwnd);
             return 0;
         case ID_FILE_OPEN_LOOSE:
             do_open_loose_file(hwnd);
@@ -1203,7 +1198,7 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) 
             do_build_index(hwnd);
             return 0;
         case ID_FILE_OPEN_INDEX:
-            do_open_index(hwnd);
+            if (!index_build_active()) do_open_index(hwnd);
             return 0;
         case ID_TOOLS_DECODE_LINK:
             open_chat_link_decoder(hwnd);
@@ -1222,6 +1217,9 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) 
             return 0;
         case ID_TOOLS_DATA_STATUS:
             open_data_status_dialog(hwnd);
+            return 0;
+        case ID_TOOLS_SETUP:
+            open_setup_wizard(hwnd);
             return 0;
         case ID_TOOLS_MAP_WINDOW:
             prompt_map_window(hwnd);
@@ -1275,7 +1273,7 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) 
             do_export_skybox_map(hwnd);
             return 0;
         case ID_FILE_EXIT:
-            DestroyWindow(hwnd);
+            PostMessageW(hwnd, WM_CLOSE, 0, 0);
             return 0;
         case ID_SEARCH_BUTTON:
             do_search();
@@ -1700,9 +1698,11 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) 
             cancel_world_export();
             cancel_skybox_export();
         }
+        if (defer_close_for_index(hwnd)) return 0;
         DestroyWindow(hwnd);
         return 0;
     case WM_DESTROY:
+        finish_index_worker_on_shutdown();
         // The Map window is not owned by this one, so it is not destroyed
         // with it: close it first, so its worker generation is bumped (and its
         // threads start stopping) before the message loop exits.

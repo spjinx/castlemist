@@ -20,6 +20,15 @@ std::string to_ansi(const std::wstring& wide) {
     return narrow;
 }
 
+std::wstring from_ansi(const std::string& narrow) {
+    if (narrow.empty()) return {};
+    const int size = MultiByteToWideChar(CP_ACP, 0, narrow.data(), static_cast<int>(narrow.size()), nullptr, 0);
+    std::wstring wide(static_cast<size_t>(size), L'\0');
+    if (size > 0)
+        MultiByteToWideChar(CP_ACP, 0, narrow.data(), static_cast<int>(narrow.size()), wide.data(), size);
+    return wide;
+}
+
 std::wstring from_ascii(const std::string& ascii) {
     std::wstring w;
     w.reserve(ascii.size());

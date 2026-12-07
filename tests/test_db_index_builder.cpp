@@ -9,6 +9,7 @@
 
 #include "test_framework.h"
 
+#include "castlemist/core/text.h"
 #include "castlemist/db/archive_identity.h"
 #include "castlemist/db/index_builder.h"
 #include "castlemist/db/index_db.h"
@@ -25,6 +26,7 @@
 #include <windows.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cstdio>
@@ -2218,4 +2220,438 @@ CM_TEST(index_clues, the_same_rows_however_the_build_ran) {
     CHECK_EQ(q4, q1);
     CHECK_EQ(qr, q1);
     CHECK(q1.find(":0:t7001/1/2[6,]") != std::string::npos);  // model 3 shares texture entry 1 with 6
+}
+
+// ---- what a build tells its UI after the last entry, and what it leaves behind
+
+// After the last entry, a build still checks every row, finalizes the file and publishes
+// it. Each phase is reported, so a UI does not show a finished scan as a finished build.
+CM_TEST(index_generation, every_phase_after_the_scan_is_reported) {
+    Sandbox s("phases");
+    write_archive(s.dat, v1());
+    std::vector<BuildPhase> seen;
+    size_t last_step = 0, last_steps = 0;
+    BuildOptions o = s.options();
+    const BuildResult r = build_index(o, [&](const BuildProgress& p) {
+        if (seen.empty() || seen.back() != p.phase) seen.push_back(p.phase);
+        CHECK_EQ(p.loading_mft, p.phase == BuildPhase::LoadingMft);
+        CHECK_EQ(p.publishing, p.phase >= BuildPhase::Checking);
+        if (p.phase == BuildPhase::Checking && p.steps) {
+            CHECK(p.step <= p.steps);
+            last_step = p.step;
+            last_steps = p.steps;
+        }
+    }, nullptr);
+    CHECK(r.ok());
+    CHECK(seen == std::vector<BuildPhase>({BuildPhase::LoadingMft, BuildPhase::Reading, BuildPhase::Checking,
+                                           BuildPhase::Finalizing, BuildPhase::Publishing}) ||
+          seen == std::vector<BuildPhase>({BuildPhase::LoadingMft, BuildPhase::Checking, BuildPhase::Finalizing,
+                                           BuildPhase::Publishing}));  // too few rows for a Reading report
+    // The check covers every file-id pair and every row: 5 + 6 here.
+    CHECK_EQ(last_steps, size_t{11});
+    CHECK_EQ(last_step, last_steps);
+}
+
+namespace {
+
+BuildResult leave_complete_candidate(const Sandbox& s, bool full = false) {
+    BuildTestHooks stop;
+    stop.stop = [](const char* at) { return std::strcmp(at, "before_rename") == 0; };
+    BuildResult r = s.build(&stop, nullptr, full);
+    CHECK(r.outcome == BuildOutcome::Failed);
+    CHECK_EQ(r.message, std::string("stopped before_rename"));
+    CHECK_FALSE(r.generation_id.empty());
+    return r;
+}
+
+} // namespace
+
+CM_TEST(index_generation, a_build_checks_the_selected_destination_before_reusing_it) {
+    Sandbox s("selected_destination");
+    write_archive(s.dat, v1());
+
+    std::string error;
+    CHECK(index_destination_identity(utf8(s.dir / "new_folder" / "index.db"), error) == std::string{});
+    CHECK(error.empty());
+    const auto missing = index_destination_identity(utf8(s.db), error);
+    CHECK(missing == std::string{});
+    const auto first = s.build();
+    CHECK(first.ok());
+
+    BuildOptions o = s.options();
+    o.expected_destination = missing;
+    auto refused = build_index(o, {}, nullptr);
+    CHECK(refused.outcome == BuildOutcome::Failed);
+    CHECK(refused.message.find("changed after it was selected") != std::string::npos);
+    CHECK_FALSE(fs::exists(s.working()));
+
+    const auto selected = index_destination_identity(utf8(s.db), error);
+    CHECK(selected.has_value() && !selected->empty());
+    CHECK(exec_on(s.db, "PRAGMA journal_mode=WAL;"));
+    CHECK(index_destination_identity(utf8(s.db), error) == selected);
+    o.expected_destination = selected;
+    CHECK(build_index(o, {}, nullptr).ok());  // the builder normalizes its own target
+    CHECK(index_destination_identity(utf8(s.db), error) == selected);
+
+    const auto newer = s.build(nullptr, nullptr, true);
+    CHECK(newer.ok());
+    CHECK(newer.generation_id != first.generation_id);
+    CHECK(index_destination_identity(utf8(s.db), error) != selected);
+    refused = build_index(o, {}, nullptr);
+    CHECK(refused.outcome == BuildOutcome::Failed);
+    CHECK_EQ(peek(s.db).meta.at("generation_id"), newer.generation_id);
+}
+
+CM_TEST(index_generation, deferred_publication_rechecks_the_selected_file_before_rename) {
+    Sandbox s("selected_destination_retry"), other("selected_destination_other");
+    write_archive(s.dat, v1());
+    write_archive(other.dat, v2());
+    CHECK(s.build().ok());
+    const auto newer = other.build();
+    CHECK(newer.ok());
+    const auto candidate = leave_complete_candidate(s, true);
+
+    std::string error;
+    const auto selected = index_destination_identity(utf8(s.db), error);
+    CHECK(selected.has_value() && !selected->empty());
+    BuildTestHooks hooks;
+    hooks.stop = [&](const char* at) {
+        if (std::strcmp(at, "before_rename") == 0)
+            CHECK(MoveFileExW(other.db.c_str(), s.db.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH));
+        return false;
+    };
+    const auto r = publish_index(utf8(s.db), s.dat.string(), candidate.generation_id,
+                                 &hooks, nullptr, {}, false, 0, selected);
+    CHECK_MSG(r.outcome == BuildOutcome::Failed, r.message);
+    CHECK_MSG(r.message.find("changed after it was selected") != std::string::npos, r.message);
+    CHECK_EQ(peek(s.db).meta.at("generation_id"), newer.generation_id);
+    CHECK_EQ(peek(s.working()).meta.at("generation_id"), candidate.generation_id);
+}
+
+CM_TEST(index_generation, normal_build_verifies_the_published_generation_and_preserves_saved_work) {
+    Sandbox s("verify_published_fast_path");
+    write_archive(s.dat, v1());
+    const auto existing = s.build();
+    CHECK(existing.ok());
+    write_archive(s.dat, v2());
+    BuildTestHooks hooks;
+    hooks.stop = [](const char* at) { return std::strcmp(at, "before_complete") == 0; };
+    const auto working = s.build(&hooks);
+    CHECK(working.outcome == BuildOutcome::Failed);
+    CHECK_EQ(peek(s.working()).meta.at("generation_id"), working.generation_id);
+    write_archive(s.dat, v1());
+
+    CHECK(exec_on(s.db, "UPDATE file_ids SET base_id=2 WHERE file_id=7001"));
+    const auto refused = s.build();
+    CHECK_MSG(refused.outcome == BuildOutcome::Failed, refused.message);
+    CHECK_MSG(refused.message.find("--replace-damaged") != std::string::npos, refused.message);
+    CHECK_EQ(peek(s.db).meta.at("generation_id"), existing.generation_id);
+    CHECK_EQ(peek(s.working()).meta.at("generation_id"), working.generation_id);
+
+    auto repair = s.options();
+    repair.replace_damaged = true;
+    const auto repaired = build_index(repair, {}, nullptr);
+    CHECK_MSG(repaired.ok(), repaired.message);
+    CHECK(published_is(peek(s.db), identity_of(s.dat)));
+    CHECK_EQ(peek(s.db).mapping.at(7001), 4LL);
+}
+
+CM_TEST(index_generation, recovery_never_replaces_an_existing_destination) {
+    for (const bool same_revision : {false, true}) {
+        Sandbox s(same_revision ? "recovery_same_revision" : "recovery_other_revision");
+        write_archive(s.dat, v1());
+        const auto published = s.build();
+        CHECK(published.ok());
+        if (!same_revision) write_archive(s.dat, v2());
+        const auto candidate = leave_complete_candidate(s, true);
+
+        const auto refused = publish_index(utf8(s.db), s.dat.string(), candidate.generation_id,
+                                            nullptr, nullptr, {}, true);
+        CHECK(refused.outcome == BuildOutcome::Failed);
+        CHECK(refused.message.find("already exists") != std::string::npos);
+        CHECK_EQ(peek(s.db).meta.at("generation_id"), published.generation_id);
+        CHECK_EQ(peek(s.working()).meta.at("generation_id"), candidate.generation_id);
+
+        CHECK(publish_index(utf8(s.db), s.dat.string(), candidate.generation_id).ok());
+        CHECK(publish_index(utf8(s.db), s.dat.string(), candidate.generation_id, nullptr, nullptr, {}, true).ok());
+    }
+}
+
+CM_TEST(index_generation, recovery_preserves_a_destination_created_before_rename) {
+    Sandbox s("recovery_new_destination"), other("recovery_other_index");
+    write_archive(s.dat, v1());
+    write_archive(other.dat, v2());
+    const auto existing = other.build();
+    CHECK(existing.ok());
+    const auto candidate = leave_complete_candidate(s);
+    BuildTestHooks hooks;
+    hooks.stop = [&](const char* at) {
+        if (std::strcmp(at, "before_rename") == 0) fs::copy_file(other.db, s.db);
+        return false;
+    };
+    const auto r = publish_index(utf8(s.db), s.dat.string(), candidate.generation_id, &hooks, nullptr, {}, true);
+    CHECK(r.outcome == BuildOutcome::Failed);
+    CHECK_EQ(peek(s.db).meta.at("generation_id"), existing.generation_id);
+    CHECK_EQ(peek(s.working()).meta.at("generation_id"), candidate.generation_id);
+}
+
+CM_TEST(index_generation, recovery_requires_an_expected_and_recorded_generation) {
+    Sandbox s("recovery_generation_id");
+    write_archive(s.dat, v1());
+    const auto candidate = leave_complete_candidate(s);
+    CHECK(publish_index(utf8(s.db), s.dat.string(), {}, nullptr, nullptr, {}, true).outcome == BuildOutcome::Failed);
+    CHECK_FALSE(fs::exists(s.db));
+
+    CHECK(exec_on(s.working(), "DELETE FROM meta WHERE key='generation_id'"));
+    const auto pending = pending_index(utf8(s.db));
+    CHECK(pending.kind == PendingIndex::Kind::Unfinished);
+    CHECK(pending.generation_id.empty());
+    const auto r = publish_index(utf8(s.db), s.dat.string(), candidate.generation_id, nullptr, nullptr, {}, true);
+    CHECK(r.outcome == BuildOutcome::Failed);
+    CHECK(r.message.find("no generation ID") != std::string::npos);
+    CHECK(publish_index(utf8(s.db), s.dat.string()).outcome == BuildOutcome::Failed);
+    CHECK_FALSE(fs::exists(s.db));
+}
+
+CM_TEST(index_generation, direct_publication_validates_schema_and_archive_rows_before_preparing_target) {
+    const std::pair<const char*, const char*> changes[] = {
+        {"DROP TABLE chunks", "candidate_schema"},
+        {"UPDATE entries SET fingerprint='' WHERE base_id=3", "does not match the archive"},
+        {"UPDATE file_ids SET base_id=2 WHERE file_id=7001", "file ID mapping"},
+        {"DELETE FROM meta WHERE key='parser_version'", "provenance"},
+    };
+    for (const auto& [sql, reason] : changes) {
+        Sandbox s("candidate_validation");
+        write_archive(s.dat, v1());
+        const auto existing = s.build();
+        CHECK(existing.ok());
+        write_archive(s.dat, v2());
+        const auto candidate = leave_complete_candidate(s);
+        CHECK(exec_on(s.working(), sql));
+        CHECK_EQ(peek(s.working()).entries, static_cast<long long>(identity_of(s.dat).entries));
+
+        BuildTestHooks hooks;
+        bool prepared = false;
+        hooks.stop = [&](const char* step) {
+            if (std::strcmp(step, "before_prepare_target") == 0) prepared = true;
+            return false;
+        };
+        const auto r = publish_index(utf8(s.db), s.dat.string(), candidate.generation_id, &hooks);
+        CHECK_MSG(r.outcome == BuildOutcome::Failed, r.message);
+        CHECK_MSG(r.message.find(reason) != std::string::npos, r.message);
+        CHECK_FALSE(prepared);
+        CHECK_EQ(peek(s.db).meta.at("generation_id"), existing.generation_id);
+        CHECK(s.build().ok());
+        CHECK(published_is(peek(s.db), identity_of(s.dat)));
+    }
+}
+
+CM_TEST(index_generation, direct_publication_checks_integrity_beyond_entry_and_file_id_counts) {
+    Sandbox s("candidate_damaged_pages");
+    write_archive(s.dat, v1());
+    const auto existing = s.build();
+    CHECK(existing.ok());
+    write_archive(s.dat, v2());
+    const auto candidate = leave_complete_candidate(s);
+
+    // Simulate damaged trailing pages without truncating the file. SQLite can
+    // still read the tables that pending inspection uses.
+    CHECK(exec_on(s.working(), "CREATE TABLE notes(note BLOB); INSERT INTO notes VALUES (zeroblob(65536));"));
+    {
+        std::fstream index(s.working(), std::ios::in | std::ios::out | std::ios::binary);
+        const std::array<char, 8192> unreadable_contents{};
+        index.seekp(-static_cast<std::streamoff>(unreadable_contents.size()), std::ios::end);
+        index.write(unreadable_contents.data(), unreadable_contents.size());
+        CHECK(index.good());
+    }
+    CHECK(pending_index(utf8(s.db)).kind == PendingIndex::Kind::Complete);
+    BuildTestHooks hooks;
+    bool checked_integrity = false;
+    hooks.fail = [&](const char* site) {
+        if (std::strcmp(site, "candidate_integrity") == 0) checked_integrity = true;
+        return false;
+    };
+    const auto r = publish_index(utf8(s.db), s.dat.string(), candidate.generation_id, &hooks);
+    CHECK_MSG(r.outcome == BuildOutcome::Failed, r.message);
+    CHECK_MSG(checked_integrity, r.message);
+    CHECK_MSG(r.message.find("integrity") != std::string::npos, r.message);
+    CHECK_EQ(peek(s.db).meta.at("generation_id"), existing.generation_id);
+}
+
+CM_TEST(index_generation, sharing_violations_before_rename_can_retry_or_cancel) {
+    using namespace std::chrono_literals;
+    Sandbox s("sharing_before_rename");
+    write_archive(s.dat, v1());
+    const auto existing = s.build();
+    CHECK(existing.ok());
+    write_archive(s.dat, v2());
+    const auto candidate = leave_complete_candidate(s);
+    auto lock = [](const fs::path& path) {
+        return CreateFileW(path.c_str(), GENERIC_READ, 0, nullptr, OPEN_EXISTING, 0, nullptr);
+    };
+
+    for (const auto& path : {s.working(), s.db}) {
+        HANDLE holder = lock(path);
+        CHECK(holder != INVALID_HANDLE_VALUE);
+        const auto deferred = publish_index(utf8(s.db), s.dat.string(), candidate.generation_id,
+                                            nullptr, nullptr, {}, false, 0);
+        CloseHandle(holder);
+        CHECK_MSG(deferred.outcome == BuildOutcome::PendingPromotion, deferred.message);
+        CHECK_EQ(deferred.generation_id, candidate.generation_id);
+    }
+
+    HANDLE holder = lock(s.working());
+    CHECK(holder != INVALID_HANDLE_VALUE);
+    std::atomic<bool> cancel{false};
+    {
+        std::jthread request_cancel([&] {
+            std::this_thread::sleep_for(100ms);
+            cancel = true;
+        });
+        const auto r = publish_index(utf8(s.db), s.dat.string(), candidate.generation_id,
+                                     nullptr, &cancel, {}, false, 2000);
+        CHECK_MSG(r.outcome == BuildOutcome::Cancelled, r.message);
+    }
+    CloseHandle(holder);
+    CHECK_EQ(peek(s.db).meta.at("generation_id"), existing.generation_id);
+
+    holder = lock(s.db);
+    CHECK(holder != INVALID_HANDLE_VALUE);
+    {
+        std::jthread release([holder] {
+            std::this_thread::sleep_for(200ms);
+            CloseHandle(holder);
+        });
+        const auto published = publish_index(utf8(s.db), s.dat.string(), candidate.generation_id);
+        CHECK_MSG(published.ok(), published.message);
+    }
+    CHECK_EQ(peek(s.db).meta.at("generation_id"), candidate.generation_id);
+}
+
+CM_TEST(index_generation, pending_inspection_defers_during_the_builders_wal_transition) {
+    Sandbox s("pending_wal_transition");
+    write_archive(s.dat, v1());
+    BuildTestHooks h;
+    h.batch_rows = 1;
+    bool inspected_before_wal = false;
+    h.fail = [&](const char* at) {
+        if (!inspected_before_wal && std::strcmp(at, "journal_wal") == 0) {
+            inspected_before_wal = true;
+            const auto before = listing(s.dir);
+            PendingIndex inspection;
+            std::thread([&] { inspection = pending_index(utf8(s.db)); }).join();
+            CHECK(inspection.kind == PendingIndex::Kind::Unreadable);
+            CHECK(listing(s.dir) == before);
+        }
+        return false;
+    };
+    h.stop = [&](const char* at) {
+        if (std::strcmp(at, "batch_committed") != 0) return false;
+        // The hook is on the writer thread; the calling thread holds the lock.
+        const auto before = listing(s.dir);
+        CHECK(pending_index(utf8(s.db)).kind == PendingIndex::Kind::Unreadable);
+        CHECK(listing(s.dir) == before);
+        return true;
+    };
+    CHECK(s.build(&h).outcome == BuildOutcome::Failed);
+    CHECK(inspected_before_wal);
+    CHECK(pending_index(utf8(s.db)).kind == PendingIndex::Kind::Unfinished);
+}
+
+CM_TEST(index_generation, pending_index_names_what_a_build_left) {
+    Sandbox s("pending");
+    write_archive(s.dat, v1());
+    // Nothing there; no folder at all.
+    CHECK(pending_index(utf8(s.db)).kind == PendingIndex::Kind::None);
+    CHECK(pending_index(utf8(s.dir / "no_such_folder" / "x.db")).kind == PendingIndex::Kind::None);
+
+    // A cancelled first build: unfinished, resumable.
+    std::atomic<bool> cancel{true};
+    BuildTestHooks h;
+    h.batch_rows = 1;
+    CHECK(s.build(&h, &cancel).outcome == BuildOutcome::Cancelled);
+    PendingIndex p = pending_index(utf8(s.db));
+    CHECK(p.kind == PendingIndex::Kind::Unfinished);
+    CHECK_EQ(p.working_path, utf8(s.working()));
+    CHECK(p.generation_id.empty());
+
+    // A build that got as far as the rename (the app closed there, or db_path was held):
+    // complete, with the generation to publish and the archive it came from.
+    BuildTestHooks stop;
+    stop.stop = [](const char* at) { return std::strcmp(at, "before_rename") == 0; };
+    CHECK(s.build(&stop).outcome == BuildOutcome::Failed);
+    p = pending_index(utf8(s.db));
+    CHECK(p.kind == PendingIndex::Kind::Complete);
+    CHECK_EQ(p.generation_id, peek(s.working()).meta.at("generation_id"));
+    CHECK_EQ(p.dat_path, s.dat.string());
+    // Looking left nothing behind that would block the publication, which reads nothing.
+    CHECK(listing(s.dir) == std::vector<std::string>({"gw2_index.db.working", "synth.dat"}));
+    const BuildResult pub = publish_index(utf8(s.db), p.dat_path, p.generation_id, nullptr, nullptr, {}, true);
+    CHECK(pub.outcome == BuildOutcome::Completed);
+    CHECK(published_is(peek(s.db), identity_of(s.dat)));
+    CHECK(pending_index(utf8(s.db)).kind == PendingIndex::Kind::None);
+
+    // A file castlemist did not write.
+    { std::ofstream(s.working(), std::ios::binary) << "not ours"; }
+    p = pending_index(utf8(s.db));
+    CHECK(p.kind == PendingIndex::Kind::Foreign);
+    CHECK_FALSE(p.why.empty());
+}
+
+// A working file still in WAL mode (a build stopped mid-way) is not opened: even a
+// read-only connection may leave a -shm, which would then block its publication.
+CM_TEST(index_generation, pending_index_does_not_open_a_wal_working_file) {
+    Sandbox s("pending_wal");
+    write_archive(s.dat, v1());
+    BuildTestHooks h;
+    h.batch_rows = 1;
+    h.stop = [](const char* at) { return std::strcmp(at, "batch_committed") == 0; };
+    CHECK(s.build(&h).outcome == BuildOutcome::Failed);
+    {
+        std::ifstream f(s.working(), std::ios::binary);
+        char hdr[20] = {};
+        f.read(hdr, sizeof hdr);
+        CHECK_EQ(int(hdr[18]), 2);  // WAL
+    }
+    const std::vector<std::string> before = listing(s.dir);
+    CHECK(pending_index(utf8(s.db)).kind == PendingIndex::Kind::Unfinished);
+    CHECK(listing(s.dir) == before);
+    CHECK(s.build().ok());  // and the next build resumes and publishes it
+    CHECK(pending_index(utf8(s.db)).kind == PendingIndex::Kind::None);
+}
+
+// The app opens its index by whatever spelling found it (index_ui.cpp tries relative and
+// "..\" candidates), while a save dialog returns a full path: both name one file.
+CM_TEST(index_generation, an_open_index_keeps_the_spelling_it_was_opened_by) {
+    Sandbox s("spelling");
+    write_archive(s.dat, v1());
+    CHECK(s.build().ok());
+    const fs::path dotted = s.dir / ".." / s.dir.filename() / "gw2_index.db";
+    std::string err;
+    CHECK(castlemist::db::open(dotted.wstring(), err));
+    CHECK(castlemist::db::path() == dotted.wstring());
+    CHECK(castlemist::db::path() != s.db.wstring());  // a text comparison misses that it is the same file
+    write_archive(s.dat, v2());
+    CHECK(s.build().outcome == BuildOutcome::PendingPromotion);  // so the window's own reader blocks it
+    castlemist::db::close();
+    CHECK(publish_index(utf8(s.db), s.dat.string()).outcome == BuildOutcome::Completed);
+}
+
+CM_TEST(index_generation, archive_path_metadata_uses_utf8) {
+    Sandbox sandbox("path_encoding");
+    for (const wchar_t* name : {L"\u00e9.dat", L"\u4f8b.dat", L"\u0416.dat", L"\u03b1.dat", L"\u0e02.dat"}) {
+        const fs::path path = sandbox.dir / name;
+        const std::wstring wide = path.wstring();
+        if (castlemist::core::from_ansi(castlemist::core::to_ansi(wide)) == wide) {
+            sandbox.dat = path;
+            break;
+        }
+    }
+    write_archive(sandbox.dat, v1());
+    BuildOptions opt;
+    opt.dat_path = castlemist::core::to_ansi(sandbox.dat.wstring());
+    opt.db_path = utf8(sandbox.db);
+    opt.threads = 1;
+    CHECK(build_index(opt, nullptr, nullptr).ok());
+    CHECK_EQ(peek(sandbox.db).meta.at("dat_path"), utf8(sandbox.dat));
 }

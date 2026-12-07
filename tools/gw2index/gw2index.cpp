@@ -113,11 +113,19 @@ int main(int argc, char** argv) {
     }
 
     bool announced = false;
+    auto last_phase = castlemist::db::BuildPhase::Reading;
     auto on_progress = [&](const castlemist::db::BuildProgress& p) {
+        using castlemist::db::BuildPhase;
         if (p.loading_mft) { std::fprintf(stderr, "loading MFT from %s ...\n", opt.dat_path.c_str()); return; }
         if (!announced) { std::fprintf(stderr, "MFT entries: %zu\n", p.total); announced = true; }
         if (p.publishing) {
-            std::fprintf(stderr, "  reconciling and publishing (%zu rows written this run)\n", p.written);
+            // Once per phase: Checking reports every few thousand rows.
+            if (p.phase == last_phase) return;
+            last_phase = p.phase;
+            const char* what = p.phase == BuildPhase::Checking     ? "checking every row and file id"
+                               : p.phase == BuildPhase::Finalizing ? "finalizing the working index"
+                                                                   : "publishing";
+            std::fprintf(stderr, "  %s (%zu rows written this run)\n", what, p.written);
             return;
         }
         std::fprintf(stderr, "  ...%zu written (processed %zu, skipped %zu of %zu)\n",

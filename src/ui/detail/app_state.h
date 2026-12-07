@@ -92,6 +92,7 @@ constexpr UINT_PTR ID_TOOLS_DECODE_TOKEN = 1015;   // token/filename-bytes decod
 constexpr UINT_PTR ID_TOOLS_NPC_CATALOGUE = 1023;  // NPC catalogue window
 constexpr UINT_PTR ID_TOOLS_DATA_STATUS = 1021;    // Data status window: is every export input current?
 constexpr UINT_PTR ID_TOOLS_MAP_WINDOW = 1022;     // Map Window: fly/walk one map (ui/map_window.cpp)
+constexpr UINT_PTR ID_TOOLS_SETUP = 1024;          // Set up castlemist: the guided first-run setup (ui/setup_wizard.cpp)
 constexpr UINT_PTR ID_VIEW_TEXTURE_GALLERY = 2240; // Texture Gallery: thumbnails of every image entry (ui/texture_gallery.cpp)
 constexpr UINT_PTR ID_VIEW_PARTICLE_BROWSER = 2241; // Particle Browser: every effect model / object, run by fxsim (ui/particle_browser.cpp)
 constexpr UINT_PTR ID_FILE_EXPORT_GLTF_MODEL = 1016; // Export glTF... (single model, plain decoded textures)
@@ -319,6 +320,18 @@ constexpr UINT_PTR ID_DS_FIX = 2202;
 constexpr UINT_PTR ID_DS_KEYS = 2203;
 constexpr UINT_PTR ID_DS_REFRESH = 2204;
 constexpr UINT_PTR ID_DS_CLOSE = 2205;
+constexpr UINT_PTR ID_DS_SETUP = 2206;  // "Set up castlemist..."
+// The Set up castlemist window (setup_wizard.cpp): one run button per step, then the rest.
+constexpr UINT_PTR ID_SW_RUN_FIRST = 2250;  // 2250..2253: step 1..4's run / cancel button
+constexpr UINT_PTR ID_SW_BROWSE = 2254;     // step 1: pick the game folder
+constexpr UINT_PTR ID_SW_LOAD_JSON = 2255;  // step 2: File > Load Struct JSON
+constexpr UINT_PTR ID_SW_BINK = 2256;       // step 4: point videos at the game's Bink DLL
+constexpr UINT_PTR ID_SW_ALL = 2257;        // Do everything / Stop
+constexpr UINT_PTR ID_SW_NO_STARTUP = 2258; // "Don't open this at startup"
+constexpr UINT_PTR ID_SW_STATUS = 2259;     // Data status...
+constexpr UINT_PTR ID_SW_CLOSE = 2260;
+constexpr UINT_PTR ID_SW_LOCATIONS = 2261;
+constexpr UINT_PTR TIMER_SW_REFRESH = 8;    // on the setup window: re-reads every step's state
 // Map window (map_window.cpp): its toolbar, surface, status line and warnings panel.
 constexpr UINT_PTR ID_MW_WALK = 2210;
 constexpr UINT_PTR ID_MW_FLY = 2211;
@@ -393,6 +406,11 @@ constexpr UINT WM_APP_MAPWIN_SKY = WM_APP + 24;
 constexpr UINT WM_APP_MAPWIN_SHADER = WM_APP + 25;
 // name_guesses.cpp -> main window: guessed names (models the API cannot name) are ready.
 constexpr UINT WM_APP_NAME_GUESSES_DONE = WM_APP + 26;
+// setup_wizard.cpp's workers -> the setup window. lparam owns a heap result the window
+// deletes (drained on close, R10); progress carries wparam = permille and no payload.
+constexpr UINT WM_APP_SETUP_DAT_LOADED = WM_APP + 27;
+constexpr UINT WM_APP_SETUP_TPL_PROGRESS = WM_APP + 28;
+constexpr UINT WM_APP_SETUP_TPL_DONE = WM_APP + 29;
 
 enum class MiddleTab { Compressed = 0, Decompressed = 1, Structure = 2, Preview = 3 };
 
@@ -840,13 +858,24 @@ void on_entry_selected(uint32_t mft_index);
 
 // ---- file_ops.cpp -- open, export, load template/keys, search and filters
 bool load_dat_path(HWND hwnd, const wchar_t* path);
+/// load_dat_path's second half, for an archive already read (on a worker, by the setup
+/// window): makes @p fresh the open archive and resets every view of the old one.
+void install_loaded_dat(HWND hwnd, Gw2Dat&& fresh, const wchar_t* path);
 /// The one binding transition for g_app->data_gw2 (review R20 #9): every path that puts
 /// an archive there calls this right after. Binds its revision (index queries then answer
 /// only from a complete index of it), retires a content map of another revision, closes
 /// an open index that may not answer for it, and refreshes the Data status window.
 void on_archive_installed();
+/// How many archives on_archive_installed() has bound so far (UI thread): a job that
+/// recorded it can tell whether the archive it started with is still the open one,
+/// even when the same path was reopened or opened again after another.
+uint64_t archive_generation();
 void do_open_file(HWND hwnd);
 void do_load_template(HWND hwnd);
+/// do_load_template without its dialog: installs the template at @p path and refreshes
+/// every view that reads it. False (with @p error, the previous template kept) when it
+/// will not load.
+bool load_template_path(const std::wstring& path, std::string& error);
 void load_keys_from(const std::wstring& csv_path);
 void do_load_keys(HWND hwnd);
 void try_autoload_keys();
@@ -882,8 +911,26 @@ std::string combo_sel(HWND combo);
 void apply_filters();
 void do_open_loose_file(HWND hwnd);
 void do_build_index(HWND hwnd);
+/// do_build_index without its dialogs: indexes @p dat_path into @p out_path on a worker.
+/// @p open_when_done opens the new index without asking. False when a build already runs.
+bool start_index_build(HWND hwnd, const std::wstring& dat_path, const std::wstring& out_path, bool open_when_done,
+                       std::optional<std::string> expected_destination = std::nullopt);
+/// Asks the running index build (or its deferred publication) to stop: it keeps what is
+/// done; building again resumes. False when no worker runs to read the request (none,
+/// or its end is being handled). Safe after the main window is gone.
+bool cancel_index_build();
+/// A build (or its deferred publication) runs, or its end has not been handled yet.
+bool index_build_active();
+/// index_build_active() and still cancellable: its worker runs. Past that, the build's
+/// end is being handled (publication, the open) and a cancel is not read.
+bool index_build_cancellable();
+/// The last build's failure (outcome Failed / ReplacedUnverified / PendingPromotion), or
+/// empty when it completed or was cancelled. Cleared when a build starts.
+std::wstring index_build_failure();
+/// Forgets that failure, so "Do everything" tries the build again.
+void clear_index_build_failure();
 bool load_index_path(HWND hwnd, const wchar_t* path);
-void on_index_build_done(HWND hwnd, int outcome);
+void on_index_build_done(HWND hwnd, WPARAM job_id);
 void reject_open_index();
 void do_search();
 void do_clear_search();
@@ -933,6 +980,9 @@ CmapEnsure ensure_content_map(HWND notify);
 /// rebuild_precheck() refuses, in which case nothing is touched.
 CmapEnsure rebuild_content_map(HWND notify);
 bool content_map_building();
+/// The build's thread has not ended yet (it outlasts content_map_building() by its
+/// notifications): what app exit waits for.
+bool content_map_worker_running();
 /// The map is in memory for the bound archive (any map when none is bound). Review R20 #9.
 bool content_map_current();
 /// content_map_current(), or makes it so: retires a map of another revision when no
@@ -971,6 +1021,20 @@ bool name_for_files(const std::vector<uint32_t>& file_ids, bool fetch, std::wstr
 /// API and the search box can find anything by name. `quiet`: report problems
 /// in the status bar instead of a message box.
 void download_all_names(HWND hwnd, bool quiet);
+/// download_all_names' worker runs, or waits for the content map build to finish first.
+bool names_download_active();
+/// Why the last bulk name download stopped early; empty when it finished or none ran.
+std::wstring names_download_failure();
+/// Forgets that failure, so "Do everything" tries the download again.
+void clear_names_download_failure();
+/// App exit: asks the download's worker to stop after its current request.
+void cancel_names_download();
+/// The download's worker thread runs (any thread).
+bool names_download_running();
+/// Whether a finished download of the content map snapshotted from archive revision
+/// @p source_rev may stamp the names as current: only while that revision is still the
+/// bound one, and not for an unbound (empty) revision.
+bool names_stamp_applies(const std::string& source_rev, const std::string& bound_rev);
 void on_main_cmap_done(HWND hwnd);
 void on_names_progress(size_t done, size_t total);
 void on_names_bulk_done(bool ok, size_t total);
@@ -1058,10 +1122,14 @@ enum class DataFix {
     None, OpenDat, BuildIndex, LoadTemplate, BuildContentMap, RebuildContentMap,
     DownloadNames, ManageKeys, CheckKeys, LoadStringKeys
 };
+/// Which file a row is about, for code that reads the rows (the setup window).
+/// CheckFailed: the check itself failed, and this lone row's detail says why.
+enum class DataItem { Other, Dat, Index, Template, ContentMap, Names, CheckFailed };
 struct DataRow {
     std::wstring name, role, path, detail;
     castlemist::db::Freshness state = castlemist::db::Freshness::Unknown;
     DataFix fix = DataFix::None;
+    DataItem item = DataItem::Other;
 };
 struct DataBadge {
     int stale = 0, missing = 0, unknown = 0;
@@ -1083,6 +1151,15 @@ std::wstring data_status_export_warning();
 /// dat with fingerprint `fp`. Any thread.
 void stamp_data_file(const char* key, const castlemist::db::DatFingerprint& fp);
 void open_data_status_dialog(HWND owner);
+/// The rows of the last finished check (UI thread; empty before the first one).
+const std::vector<DataRow>& data_status_rows();
+/// Checks started / finished so far (UI thread). A check started after an event is the
+/// first whose rows reflect it: wait until finished >= started-at-the-event + 1.
+uint64_t data_status_checks_started();
+uint64_t data_status_checks_finished();
+/// archive_generation() when the last finished check took its snapshot: rows of an
+/// archive that is no longer the open one are not about it.
+uint64_t data_status_rows_archive_generation();
 /// file_ops.cpp: the textkeys.csv in use, empty when none was loaded.
 std::wstring loaded_string_keys_path();
 
@@ -1162,6 +1239,28 @@ void close_texture_gallery();
 void open_particle_browser(HWND owner);
 /// Not owned by the main window, so the main window closes it (WM_DESTROY).
 void close_particle_browser();
+
+// ---- setup_wizard.cpp -- Tools > Set up castlemist (decisions: detail/setup_wizard.h)
+/// Opens (or raises) the setup window.
+void open_setup_wizard(HWND owner);
+/// Startup: opens the window once when nothing is set up yet (no Gw2.dat, index or
+/// struct template) and the user has not ticked "Don't open this at startup".
+void maybe_offer_setup_at_startup(HWND owner);
+/// Startup: a Bink DLL chosen in the window becomes GW2_BINK_DLL for this process
+/// (unless that is set already), so videos find it.
+void apply_saved_bink_dll();
+/// The main window's hooks: an index build's progress and its end; data status rows arrived.
+void setup_wizard_index_progress(size_t done, size_t total);
+void setup_wizard_data_status_changed();
+/// Waits up to @p ms for the window's workers (opening a dat, generating the template)
+/// to end; true when none runs.
+bool setup_wizard_wait_workers(int ms);
+
+// ---- ui_prefs.cpp -- per-user UI preferences (HKCU\Software\castlemist, as the theme)
+std::optional<DWORD> read_ui_pref_dword(const wchar_t* name);
+void write_ui_pref_dword(const wchar_t* name, DWORD value);
+std::wstring read_ui_pref_string(const wchar_t* name);
+void write_ui_pref_string(const wchar_t* name, const std::wstring& value);
 
 // ---- index_ui.cpp -- opening a gw2index SQLite and wiring its filters
 void finish_open_index(HWND hwnd, bool silent);

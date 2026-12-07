@@ -16,6 +16,8 @@ namespace castlemist::core {
 
 /// @brief Convert UTF-16 to the process ANSI code page (for `char` APIs and file paths).
 std::string to_ansi(const std::wstring& wide);
+/// Decodes a path from the Windows code page used by the native archive reader.
+std::wstring from_ansi(const std::string& narrow);
 
 /// @brief Widen a 7-bit ASCII string. Bytes >= 0x80 are copied verbatim.
 std::wstring from_ascii(const std::string& ascii);

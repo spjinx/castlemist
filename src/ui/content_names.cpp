@@ -277,6 +277,21 @@ void names_worker() {
 std::atomic<bool> g_bulk_running{false};
 bool g_bulk_after_cmap = false;  // start once the content map build finishes (UI thread only)
 std::string g_bulk_error;        // why the last bulk run stopped; read after WM_APP_NAMES_BULK_DONE
+bool g_bulk_failed = false;      // the last bulk run stopped early (UI thread only)
+std::atomic<bool> g_bulk_cancel{false};  // app exit: stop after the current request
+// The archive revision and fingerprint whose content map the running (or last) bulk
+// run's ids were taken from, on the UI thread when it started (UI thread only).
+std::string g_bulk_source_rev;
+castlemist::db::DatFingerprint g_bulk_source_fp;
+
+// Waits @p ms, or less once the run is cancelled.
+void bulk_wait(DWORD ms) {
+    for (DWORD waited = 0; waited < ms && !g_bulk_cancel.load();) {
+        const DWORD slice = std::min<DWORD>(100, ms - waited);
+        Sleep(slice);
+        waited += slice;
+    }
+}
 
 // One page of names, waiting out the API's rate limit (HTTP 429) or a timed-out
 // request (status 0) a few times before giving up. Other failures throw.
@@ -286,20 +301,22 @@ std::map<uint32_t, std::string> fetch_page(castlemist::character::Gw2Api& api, c
         try {
             return api.names(endpoint, ids);
         } catch (const castlemist::character::ApiError& e) {
-            if ((e.status() != 429 && e.status() != 0) || attempt >= 6) throw;
-            Sleep(e.status() == 429 ? 15000 : 5000);
+            if ((e.status() != 429 && e.status() != 0) || attempt >= 6 || g_bulk_cancel.load()) throw;
+            bulk_wait(e.status() == 429 ? 15000 : 5000);
         }
     }
 }
 
-void bulk_worker(HWND notify) {
+// @p objects: the content map's objects, copied on the UI thread when the run started
+// (review R27 H2): File > Open may retire and clear the shared map meanwhile.
+void bulk_worker(HWND notify, std::vector<cmap::ContentRef> objects) {
     // Every object the API can name that isn't cached yet, by endpoint.
     std::map<uint32_t, std::vector<uint32_t>> todo;  // type -> ids
     size_t total = 0;
     {
         std::lock_guard<std::mutex> lock(g_names_mutex);
         load_names_locked();
-        for (const cmap::ContentRef& r : cmap::objects())
+        for (const cmap::ContentRef& r : objects)
             if (cmap::content_kind(r.type) && !g_names.count(content_name_key(r.type, r.id))) {
                 todo[r.type].push_back(r.id);
                 ++total;
@@ -322,6 +339,11 @@ void bulk_worker(HWND notify) {
         const char* endpoint = cmap::content_kind(type)->api;
         const size_t kPage = type == 0 ? 50 : 200;  // 200 = the API's ?ids= limit
         for (size_t at = 0; at < ids.size() && ok; at += kPage) {
+            if (g_bulk_cancel.load()) {
+                g_bulk_error = "cancelled";
+                ok = false;
+                break;
+            }
             const std::vector<uint32_t> page(ids.begin() + at, ids.begin() + std::min(ids.size(), at + kPage));
             std::vector<std::pair<uint64_t, std::string>> fresh;
             try {
@@ -343,7 +365,7 @@ void bulk_worker(HWND notify) {
             done += page.size();
             PostMessageW(notify, WM_APP_NAMES_PROGRESS, static_cast<WPARAM>(done), static_cast<LPARAM>(total));
             if ((done / kPage) % 10 == 0) PostMessageW(notify, WM_APP_CONTENT_NAMES_DONE, 0, 0);
-            Sleep(kPaceMs);
+            bulk_wait(kPaceMs);
         }
         if (!ok) break;
     }
@@ -375,13 +397,36 @@ void download_all_names(HWND hwnd, bool quiet) {
         return;
     }
     g_bulk_after_cmap = false;
+    g_bulk_failed = false;
+    g_bulk_cancel = false;
+    // The ids and the archive they belong to, taken here on the UI thread, where the map
+    // is current for the bound archive (Ready) and nothing can retire it meanwhile.
+    g_bulk_source_rev = castlemist::db::bound_archive();
+    g_bulk_source_fp = castlemist::db::fingerprint_of(g_app->data_gw2);
+    std::vector<cmap::ContentRef> objects = cmap::objects();
     g_bulk_running = true;
     {
         std::lock_guard<std::mutex> lock(g_names_mutex);
         g_wanted.clear();  // the bulk run covers these
     }
-    std::thread(bulk_worker, hwnd).detach();
+    std::thread(bulk_worker, hwnd, std::move(objects)).detach();
 }
+
+bool names_stamp_applies(const std::string& source_rev, const std::string& bound_rev) {
+    return !source_rev.empty() && source_rev == bound_rev;
+}
+
+void cancel_names_download() { g_bulk_cancel = true; }
+
+bool names_download_running() { return g_bulk_running.load(); }
+
+// Waiting on the map counts only while it builds: a build that could not start leaves
+// g_bulk_after_cmap set with nothing to wait for.
+bool names_download_active() { return g_bulk_running || (g_bulk_after_cmap && content_map_building()); }
+
+std::wstring names_download_failure() { return g_bulk_failed ? utf8_to_wide(g_bulk_error) : std::wstring(); }
+
+void clear_names_download_failure() { g_bulk_failed = false; }
 
 void on_main_cmap_done(HWND hwnd) {
     if (g_bulk_after_cmap) download_all_names(hwnd, true);
@@ -395,14 +440,17 @@ void on_names_progress(size_t done, size_t total) {
 }
 
 void on_names_bulk_done(bool ok, size_t total) {
+    g_bulk_failed = !ok;
     size_t named = 0;
     {
         std::lock_guard<std::mutex> lock(g_names_mutex);
         for (const auto& [k, n] : g_names) named += !n.empty();
     }
     wchar_t s[512];
-    if (ok && g_app->dat_loaded) {
-        stamp_data_file("content_names", castlemist::db::fingerprint_of(g_app->data_gw2));
+    // Complete for the archive whose map listed the ids -- only while that archive is
+    // still the bound one: another Gw2.dat opened meanwhile has its own list.
+    if (ok && g_app->dat_loaded && names_stamp_applies(g_bulk_source_rev, castlemist::db::bound_archive())) {
+        stamp_data_file("content_names", g_bulk_source_fp);
         request_data_status_refresh();
     }
     if (ok)
