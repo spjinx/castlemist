@@ -39,7 +39,12 @@ namespace Castlemist
             public readonly List<string> Paths = new List<string>();
             public readonly List<float> Weights = new List<float>(), Volumes = new List<float>();
             public float VolMin = 1, VolMax = 1, PitchMin = 1, PitchMax = 1;
+            public float DelayMin, DelayMax;               // initialDelay [min, max] s (ambient scripts' one-shots)
             public bool Loop;
+            /// GW2's category: "localplayer" is the caster's own ear (the same cue again for the player who cast it,
+            /// paired with an "n…" copy everyone else hears) -- an avatar plays one copy for everyone
+            public string Category;
+            public float Delay;   // s, initialDelay's low end
             public Dictionary<string, object> Rolloff;   // null: none
         }
 
@@ -85,6 +90,10 @@ namespace Castlemist
                 Range(s, "volume", out snd.VolMin, out snd.VolMax);
                 Range(s, "pitch", out snd.PitchMin, out snd.PitchMax);
                 snd.Loop = Num(s, "loopMode", 0) != 0;
+                snd.Category = Str(s, "category");
+                List<object> dl = List(s, "initialDelay");
+                if (dl.Count > 0 && dl[0] is double d0) snd.Delay = (float)d0;
+                if (dl.Count >= 2 && dl[0] is double dmin && dl[1] is double dmax) { snd.DelayMin = (float)dmin; snd.DelayMax = (float)dmax; }
                 snd.Rolloff = s.TryGetValue("rolloff", out object ro) ? ro as Dictionary<string, object> : null;
                 if (snd.Id != null) index[snd.Id] = sc.Sounds.Count;
                 sc.Sounds.Add(snd);
@@ -130,8 +139,11 @@ namespace Castlemist
         /// Sets placed instance @p inst up: AudioSources under "GW2 Sounds" and GW2SoundPlayer on the
         /// root. @p modelFolder is the model's asset folder (sidecar paths are relative to it);
         /// @p animated: its clips drive the sounds; else @p idleClip's trigger sounds play at Start.
+        /// 2026-11-03 (NPCs): @p startLoops also plays every looping sound at Start (an NPC script's "autoambience"
+        /// handler starts its ambience; the handlers' bytecode is not decoded), and @p maxDistance caps the ranges
+        /// (Mad King Thorn's bossambience reaches 100 m, past the props' 60 m).
         public static bool SetupInstance(GameObject inst, Sidecar sc, string modelFolder, bool animated, string idleClip,
-                                         List<string> warnings)
+                                         List<string> warnings, bool startLoops = false, float maxDistance = MaxDistance)
         {
             Type player = SceneSetup.FindType("Castlemist.GW2SoundPlayer");
             if (player == null || sc == null || sc.Sounds.Count == 0) return false;
@@ -163,7 +175,7 @@ namespace Castlemist
                 src.spatialBlend = 1f;
                 src.dopplerLevel = 0f;
                 src.priority = s.Loop ? 192 : 128;
-                Rolloff(src, s.Rolloff);
+                Rolloff(src, s.Rolloff, maxDistance);
                 sources[i] = src;
                 first[i] = clips.Count;
                 for (int k = 0; k < s.Paths.Count; ++k)
@@ -185,6 +197,8 @@ namespace Castlemist
                     if (t.Clip == (idleClip ?? "zeropose") || (idleClip == null && t.Name == "zeropose"))
                         foreach (KeyValuePair<int, float> m in t.Markers)
                             if (m.Key < n && !start.Contains(m.Key)) start.Add(m.Key);
+            if (startLoops)
+                for (int i = 0; i < n; ++i) if (loop[i] && !start.Contains(i)) start.Add(i);
 
             Component comp = inst.GetComponent(player) ?? SceneSetup.AddUdonAware(inst, player);
             SceneSetup.SetField(comp, "sources", sources);
@@ -207,7 +221,7 @@ namespace Castlemist
         }
 
         /// GW2's attenuation envelope as a custom rolloff (see the header), else linear.
-        static void Rolloff(AudioSource src, Dictionary<string, object> r)
+        public static void Rolloff(AudioSource src, Dictionary<string, object> r, float cap = float.MaxValue)
         {
             var pts = r != null ? List(r, "points") : new List<object>();
             var keys = new List<Keyframe>();
@@ -221,7 +235,7 @@ namespace Castlemist
                 src.maxDistance = DefaultMaxDistance;
                 return;
             }
-            float max = Mathf.Clamp(((float)Num(r, "inputOffset", 0) + (float)Num(r, "inputScale", 1)) * DistanceScale, 1f, MaxDistance);
+            float max = Mathf.Clamp(((float)Num(r, "inputOffset", 0) + (float)Num(r, "inputScale", 1)) * DistanceScale, 1f, cap);
             keys = keys.OrderBy(k => k.time).ToList();
             if (keys[keys.Count - 1].time < 1f || keys[keys.Count - 1].value > 0f) keys.Add(new Keyframe(1f, 0f));   // silent at the range
             src.rolloffMode = AudioRolloffMode.Custom;

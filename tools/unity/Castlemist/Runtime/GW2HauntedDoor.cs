@@ -31,6 +31,14 @@ namespace Castlemist
         int shown = -1;                    // 0 gone, 1 closed, 2 open
         bool knockBusy;
 
+        /// 2026-11-09 (zones of one world): shown again after its zone was hidden: the Animator restarted, so the state is
+        /// applied afresh from the manager.
+        void OnEnable()
+        {
+            shown = -1;
+            if (manager != null) manager._Refresh();
+        }
+
         /// A knock on the closed door, for everyone.
         public override void Interact()
         {
@@ -49,6 +57,7 @@ namespace Castlemist
         /// The manager's state for this door (0 gone, 1 closed, 2 open).
         public void Show(int s)
         {
+            if (!gameObject.activeInHierarchy) return;   // its zone is hidden: applied on OnEnable
             if (s == shown) return;
             bool first = shown < 0;
             shown = s;

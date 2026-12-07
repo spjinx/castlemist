@@ -46,6 +46,7 @@ Shader "Castlemist/GW2 Proxy"
 
             half4 frag(v2f i) : SV_Target
             {
+                UNITY_SETUP_STEREO_EYE_INDEX_POST_VERTEX(i);
                 float3 n = normalize(i.n);
                 half3 light = _LightColor0.rgb * saturate(dot(n, normalize(_WorldSpaceLightPos0.xyz))) + Trilight(n);
                 return half4(i.col * light, 1);
@@ -70,7 +71,7 @@ Shader "Castlemist/GW2 Proxy"
                 TRANSFER_SHADOW_CASTER_NORMALOFFSET(o)
                 return o;
             }
-            float4 frag(v2f i) : SV_Target { SHADOW_CASTER_FRAGMENT(i) }
+            float4 frag(v2f i) : SV_Target { UNITY_SETUP_STEREO_EYE_INDEX_POST_VERTEX(i); SHADOW_CASTER_FRAGMENT(i) }
             ENDCG
         }
     }

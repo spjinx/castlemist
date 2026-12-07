@@ -132,7 +132,10 @@ namespace Castlemist
             AddPerformanceTab(root, tabs, panels, tabType, notes);
             TabLook(root, canvas.GetComponent<Canvas>(), tabs, tabType);
             AddDayNight(root, canvas, notes);
-            AddFestival(root, canvas, notes);
+            AddFestival(root, canvas, notes, false);
+            AddFestival(root, canvas, notes, true);   // 2026-11-10: homestead layouts (HomesteadLayers)
+            AddSwitchRow(root, canvas, notes, SceneSetup.AtmosphereSwitch, "Atmosphere");   // 2026-11-10: env presets (SceneSetup.BuildAtmospheres)
+            AddNpcSwap(root, canvas, notes);
             AddHint(root, toggleType, hintType, notes);
 
             EditorSceneManager.MarkSceneDirty(root.scene);
@@ -344,6 +347,105 @@ namespace Castlemist
             return panel;
         }
 
+        // ---- the "Event" tab (2026-11-09) ---------------------------------------------------------------
+
+        /// The Event tab on its own, for a scene whose menu is otherwise built (the Metaverse world, where a whole
+        /// Apply would rebuild its NPC swap): replaces an existing "GW2 Event" tab. Returns what it did.
+        public static string AddEventTab()
+        {
+            Type menuType = SceneSetup.FindType("Sylan.GMMenu.GMMenu");
+            Type tabType = SceneSetup.FindType("Sylan.GMMenu.MenuTab");
+            if (menuType == null || tabType == null) return "event tab: the GMMenu package is not in this project";
+            var active = EditorSceneManager.GetActiveScene();
+            Component menu = Object.FindObjectsOfType(menuType, true).Cast<Component>().FirstOrDefault(c => c.gameObject.scene == active);
+            if (menu == null) return "event tab: no GMMenu in the active scene";
+            GameObject root = menu.gameObject;
+            Transform canvas = root.transform.Find("GMCanvas");
+            Transform tabs = canvas != null ? canvas.Find("MenuTabs") : null;
+            Transform panels = canvas != null ? canvas.Find("Panels") : null;
+            if (tabs == null || panels == null) return "event tab: this GMMenu has no GMCanvas/MenuTabs or GMCanvas/Panels";
+            MakeMaterials();
+            Transform oldTab = tabs.Find(Prefix + "Event"), oldPanel = panels.Find(Prefix + "EventPanel");
+            if (oldTab != null) Object.DestroyImmediate(oldTab.gameObject);
+            if (oldPanel != null) Object.DestroyImmediate(oldPanel.gameObject);
+            var notes = new List<string>();
+            TabLook(root, canvas.GetComponent<Canvas>(), tabs, tabType);
+            EditorSceneManager.MarkSceneDirty(root.scene);
+            return string.Join("; ", notes);
+        }
+
+        /// An "Event" tab after Performance (Runtime/GW2EventAtmosphere): the instance's visibility for hunts and other
+        /// events (fog levels, darkness, and the screen effects under a top-level "GW2 Event Effects" object, one button
+        /// each, named after the child), synced for everyone; only the instance owner or master may change it.
+        static void AddEventTabIn(GameObject root, Transform tabs, Transform panels, Type tabType, List<string> notes)
+        {
+            Type at = SceneSetup.FindType("Castlemist.GW2EventAtmosphere");
+            if (at == null) { notes.Add("event tab: GW2EventAtmosphere is not compiled yet"); return; }
+            Transform perfTab = tabs.Find(Prefix + "Performance");
+            RectTransform panel = AddTab(tabs, panels, tabType, "Event", perfTab != null ? perfTab.GetSiblingIndex() + 1 : tabs.childCount);
+            if (panel == null) { notes.Add("event tab: no MenuTab to copy"); return; }
+
+            Text title = Txt("Title", panel, "Event", 48, Gold, TextAnchor.MiddleCenter);
+            Place(title.rectTransform, new Vector2(0f, 1f), new Vector2(1f, 1f), new Vector2(0f, -44f), new Vector2(-40f, 56f));
+            Text sub = Txt("Subtitle", panel, "Visibility for hunts and events: changes everyone's view. Instance owner or master only.",
+                           20, new Color(Cream.r, Cream.g, Cream.b, 0.7f), TextAnchor.MiddleCenter);
+            Place(sub.rectTransform, new Vector2(0f, 1f), new Vector2(1f, 1f), new Vector2(0f, -86f), new Vector2(-60f, 28f));
+            Text status = Txt("Status", panel, "Fog: Clear     Darkness: Off", 30, Gold, TextAnchor.MiddleCenter);
+            Place(status.rectTransform, new Vector2(0f, 1f), new Vector2(1f, 1f), new Vector2(0f, -135f), new Vector2(-60f, 40f));
+            Component comp = SceneSetup.AddUdonAware(panel.gameObject, at);
+
+            RectTransform grid = Rect("Buttons", panel);
+            Place(grid, new Vector2(0.5f, 1f), new Vector2(0.5f, 1f), new Vector2(0f, -360f), new Vector2(700f, 400f));
+            var gl = grid.gameObject.AddComponent<GridLayoutGroup>();
+            gl.cellSize = new Vector2(330f, 60f);
+            gl.spacing = new Vector2(24f, 10f);
+            gl.childAlignment = TextAnchor.UpperCenter;
+            gl.constraint = GridLayoutGroup.Constraint.FixedColumnCount;
+            gl.constraintCount = 2;
+            string[] fogNames = { "Clear", "Mist", "Dense Fog", "Blind" };
+            var fogLabels = new Text[fogNames.Length];
+            for (int i = 0; i < fogNames.Length; ++i)
+            {
+                Button b = MakeButton("Fog " + fogNames[i], grid, fogNames[i], 28, Cream);
+                fogLabels[i] = b.transform.Find("Text").GetComponent<Text>();
+                Wire(b, comp, "_Fog" + i);
+            }
+            Button dark = MakeButton("Darkness", grid, "Darkness: Off", 28, Cream);
+            Wire(dark, comp, "_Dark");
+            Button off = MakeButton("All Off", grid, "Everything off", 28, Gold);
+            off.transform.Find("Fill").GetComponent<Image>().color = Ember;
+            Wire(off, comp, "_AllOff");
+
+            GameObject fxRoot = MapRoots.All(root.scene).FirstOrDefault(g => g.name == "GW2 Event Effects");
+            var effects = new List<GameObject>();
+            var effectLabels = new List<Text>();
+            if (fxRoot != null)
+                foreach (Transform t in fxRoot.transform)
+                {
+                    if (effects.Count >= 8) break;
+                    Button b = MakeButton(t.name, grid, t.name + ": Off", 28, Cream);
+                    effectLabels.Add(b.transform.Find("Text").GetComponent<Text>());
+                    Wire(b, comp, "_E" + effects.Count);
+                    effects.Add(t.gameObject);
+                }
+
+            Type ztType = SceneSetup.FindType("Castlemist.GW2ZoneTravel");
+            Type dnType = SceneSetup.FindType("Castlemist.GW2DayNight");
+            Component travel = ztType != null ? Object.FindObjectsOfType(ztType, true).Cast<Component>().FirstOrDefault(c => c.gameObject.scene == root.scene) : null;
+            Component[] clocks = dnType != null ? Object.FindObjectsOfType(dnType, true).Cast<Component>().Where(c => c.gameObject.scene == root.scene).ToArray() : new Component[0];
+            SceneSetup.SetField(comp, "status", status);
+            SceneSetup.SetField(comp, "fogNames", fogNames);
+            SceneSetup.SetField(comp, "fogButtons", fogLabels);
+            SceneSetup.SetField(comp, "darkButton", dark.transform.Find("Text").GetComponent<Text>());
+            SceneSetup.SetField(comp, "effects", effects.ToArray());
+            SceneSetup.SetField(comp, "effectNames", effects.Select(e => e.name).ToArray());
+            SceneSetup.SetField(comp, "effectButtons", effectLabels.ToArray());
+            if (travel != null) SceneSetup.SetField(comp, "travel", travel);
+            if (dnType != null) SceneSetup.SetField(comp, "clocks", ToTyped(clocks, dnType));
+            SceneSetup.CopyProxyToUdon(comp);
+            notes.Add("event tab: 4 fog levels, darkness, " + effects.Count + " screen effect(s)" + (travel != null ? ", zone-aware" : ""));
+        }
+
         // ---- the waypoint map as the "Map" tab -------------------------------------------------------
 
         const float MarkerScale = 1.8f;   // the map's waypoint buttons, enlarged inside the menu
@@ -379,7 +481,7 @@ namespace Castlemist
 
         /// Shaders that read the camera depth texture with no fallback when it is missing: switched with the
         /// fog, so turning Fog off leaves nothing that needs a depth pass.
-        static readonly string[] DepthShaders = { "Castlemist/GW2 Haze", "Castlemist/GW2 Distort" };
+        static readonly string[] DepthShaders = { "Castlemist/GW2 Haze" };   // 2026-11-12: GW2 Distort skips its depth reads without a depth texture now; it stays on
 
         /// The scene's objects for each GW2Performance switch (its Fog .. Foliage order); Sun and Shadows
         /// act on the lights, so they list none. The cell switcher's particles are its own (SetParticles),
@@ -387,7 +489,7 @@ namespace Castlemist
         static List<GameObject>[] PerformanceTargets(UnityEngine.SceneManagement.Scene scene, Component switcher, Component streamer,
                                                      List<Renderer> renderers)
         {
-            var lists = new List<GameObject>[10];
+            var lists = new List<GameObject>[13];
             for (int i = 0; i < lists.Length; ++i) lists[i] = new List<GameObject>();
             var owned = new HashSet<GameObject>();
             if (switcher != null && switcher.GetType().GetField("particles")?.GetValue(switcher) is GameObject[] ps)
@@ -400,7 +502,9 @@ namespace Castlemist
             foreach (Transform t in scene.GetRootGameObjects().SelectMany(g => g.GetComponentsInChildren<Transform>(true)))
             {
                 GameObject g = t.gameObject;
-                if (t.name == "LightVolumeFog") lists[0].Add(g);
+                // Light Volume fog (2026-11-08 its own switch; 2026-11-09 driven by Fog): the importer's "LightVolumeFog"
+                // group, or a single "VolumetricFog" box (Ascent to Madness)
+                if (t.name == "LightVolumeFog" || (t.name == "VolumetricFog" && t.parent != null && t.parent.name == "LightVolumes")) lists[11].Add(g);
                 if (!streamed.Contains(g) && t.GetComponents<Component>().Any(c => c != null && c.GetType().Name == "PointLightVolumeInstance")) lists[3].Add(g);
                 if (ppv != null && t.GetComponent(ppv) != null) lists[4].Add(g);
                 Renderer r = t.GetComponent<Renderer>();
@@ -440,15 +544,23 @@ namespace Castlemist
             List<GameObject>[] lists = PerformanceTargets(root.scene, switcher, streamer, depthRenderers);
             Light sun = RenderSettings.sun;
             Transform av = sun != null ? sun.transform.Find(ImmersiveLighting.AvatarSunName) : null;
-            string[] names = { "Fog", "Sun", "Sun Shadows", "Point Lights", "Post FX", "Haze", "Clouds", "Particles", "Foliage", "Sun Flare" };
+            string[] names = { "Fog", "Sun", "Sun Shadows", "Point Lights", "Post FX", "Haze", "Clouds", "Particles", "Foliage", "Sun Flare", "Fog Style", "Light Volume Fog", "Avatar Shadows" };
             bool[] has = new bool[names.Length];
             for (int i = 0; i < names.Length; ++i) has[i] = lists[i].Count > 0;
-            has[0] |= depthRenderers.Count > 0;
+            // The GW2 haze renderers switch on 5 (Haze, its own button), the rest of the depth readers and the Light
+            // Volume fog on 0 (Fog) (2026-11-09, the user: both draw, each can be turned off on its own).
+            bool gw2Haze = depthRenderers.Any(r => r.sharedMaterials.Any(m => m != null && m.shader != null && m.shader.name == "Castlemist/GW2 Haze"));
+            bool fogChoice = false;
+            has[0] |= depthRenderers.Count > 0 || lists[11].Count > 0;
             has[1] = sun != null;
-            has[2] = sun != null && sun.shadows != LightShadows.None;
+            has[2] = sun != null;   // 2026-11-12: not only when it casts at build time (FastFrame turned them off: no button)
+            has[12] = sun != null && av != null;
             has[3] |= streamer != null;
-            has[5] = false;   // folded into Fog
+            has[5] = gw2Haze;
             has[7] |= switcher != null;
+            has[8] |= GrassManagers(root.scene).Length > 0;
+            has[10] = false;  // Fog Style: retired 2026-11-09
+            has[11] = false;  // no button: Fog drives it
 
             Text title = Txt("Title", panel, "Performance", 48, Gold, TextAnchor.MiddleCenter);
             Place(title.rectTransform, new Vector2(0f, 1f), new Vector2(1f, 1f), new Vector2(0f, -44f), new Vector2(-40f, 56f));
@@ -458,7 +570,7 @@ namespace Castlemist
 
             // A scrolling list: the sliders, then the switches.
             RectTransform viewport = Rect("Viewport", panel);
-            Place(viewport, Vector2.zero, Vector2.one, new Vector2(0f, 5f), new Vector2(-40f, -210f));
+            Place(viewport, Vector2.zero, Vector2.one, new Vector2(-12f, 5f), new Vector2(-84f, -210f));   // room on the right for the bar
             viewport.gameObject.AddComponent<RectMask2D>();
             Image hit = Img("Hit", viewport, null, new Color(0f, 0f, 0f, 0f), plain);   // drag anywhere to scroll
             hit.raycastTarget = true;
@@ -477,6 +589,24 @@ namespace Castlemist
             scroll.horizontal = false; scroll.vertical = true;
             scroll.movementType = ScrollRect.MovementType.Clamped;
             scroll.scrollSensitivity = 30f;
+            // 2026-11-04 (the user: "add a scrollbar to the performance tab"): the Dialogues panel's GW2-style bar,
+            // beside the list, shown while it overflows.
+            RectTransform barRt = Rect("Scrollbar", panel);
+            Place(barRt, new Vector2(1f, 0f), new Vector2(1f, 1f), new Vector2(-32f, 5f), new Vector2(18f, -210f));
+            Image track = Img("Track", barRt, null, new Color(0f, 0f, 0f, 0.45f), plain);
+            Place(track.rectTransform, Vector2.zero, Vector2.one, Vector2.zero, Vector2.zero);
+            track.raycastTarget = true;
+            var bar = barRt.gameObject.AddComponent<Scrollbar>();
+            bar.direction = Scrollbar.Direction.BottomToTop;
+            RectTransform slide = Rect("Sliding Area", barRt);
+            Place(slide, Vector2.zero, Vector2.one, Vector2.zero, new Vector2(-4f, -4f));
+            Image handleImg = Img("Handle", slide, null, Gold, plain);
+            handleImg.rectTransform.anchorMin = Vector2.zero; handleImg.rectTransform.anchorMax = Vector2.one; handleImg.rectTransform.sizeDelta = Vector2.zero;
+            handleImg.raycastTarget = true;
+            bar.handleRect = handleImg.rectTransform;
+            bar.targetGraphic = handleImg;
+            scroll.verticalScrollbar = bar;
+            scroll.verticalScrollbarVisibility = ScrollRect.ScrollbarVisibility.AutoHide;
 
             AddViewDistance(content, notes);
             Component comp = SceneSetup.AddUdonAware(panel.gameObject, pt);
@@ -490,6 +620,21 @@ namespace Castlemist
             foreach (Component m in musics) if (mpType.GetField("source")?.GetValue(m) is AudioSource a) driven.Add(a);
             foreach (Component p in players)
                 if (spType.GetField("sources")?.GetValue(p) is AudioSource[] ss) foreach (AudioSource a in ss) if (a != null) driven.Add(a);
+            Type btType = SceneSetup.FindType("Castlemist.GW2Banter");
+            Component[] banters = btType != null ? Object.FindObjectsOfType(btType, true).Cast<Component>().Where(c => c.gameObject.scene == root.scene).ToArray() : new Component[0];
+            foreach (Component b in banters)   // the voices: on the Voice Lines slider, not Sound Effects
+                if (btType.GetField("voices")?.GetValue(b) is AudioSource[] vs) foreach (AudioSource a in vs) if (a != null) driven.Add(a);
+            // 2026-11-04 (the user: sound effects "spawn and blast my ears", off the Sound Effects slider): every other
+            // Castlemist behaviour that reads the slider itself through a `settings` field (GW2Ambience's ghosts and Mad
+            // King shouts: it sets each play's volume, so listing its sources in sfxSources did nothing). This tab is
+            // rebuilt each run, so their old link pointed at a destroyed component until relinked here.
+            Component[] readers = Object.FindObjectsOfType<Component>(true)
+                .Where(c => c != null && c.gameObject.scene == root.scene && c.GetType().Namespace == "Castlemist" &&
+                            c.GetType() != mpType && c.GetType() != spType && c.GetType() != btType &&
+                            c.GetType().GetField("settings")?.FieldType == pt)
+                .ToArray();
+            foreach (Component r in readers)
+                if (r.GetType().GetField("sources")?.GetValue(r) is AudioSource[] rs) foreach (AudioSource a in rs) if (a != null) driven.Add(a);
             AudioSource[] sfx = root.scene.GetRootGameObjects().SelectMany(g => g.GetComponentsInChildren<AudioSource>(true))
                                     .Where(a => !driven.Contains(a)).ToArray();
             if (musics.Length > 0)
@@ -500,13 +645,21 @@ namespace Castlemist
                 SceneSetup.SetField(comp, "musicLabel", ml);
                 Wire(ms.onValueChanged, comp, "_OnMusic");
             }
-            if (players.Length > 0 || sfx.Length > 0)
+            if (players.Length > 0 || sfx.Length > 0 || readers.Length > 0)
             {
                 SliderRow(content, "Sound Effects", content.childCount, out Text sl, out Slider ss2, out RectTransform _);
                 ss2.value = 1f;
                 SceneSetup.SetField(comp, "sfxSlider", ss2);
                 SceneSetup.SetField(comp, "sfxLabel", sl);
                 Wire(ss2.onValueChanged, comp, "_OnSfx");
+            }
+            if (banters.Length > 0)
+            {
+                SliderRow(content, "Voice Lines", content.childCount, out Text vl2, out Slider vs2, out RectTransform _);
+                vs2.value = 1f;
+                SceneSetup.SetField(comp, "voiceSlider", vs2);
+                SceneSetup.SetField(comp, "voiceLabel", vl2);
+                Wire(vs2.onValueChanged, comp, "_OnVoice");
             }
             SceneSetup.SetField(comp, "music", ToTyped(musics, mpType));
             SceneSetup.SetField(comp, "sfxSources", sfx);
@@ -554,20 +707,61 @@ namespace Castlemist
             SceneSetup.SetField(comp, "targetSwitch", which.ToArray());
             SceneSetup.SetField(comp, "flareNeedsDepth", lists[9].Any(g => g.activeSelf && g.name != SunGlow.ObjectName));
             SceneSetup.SetField(comp, "renderTargets", depthRenderers.ToArray());
-            SceneSetup.SetField(comp, "renderSwitch", new int[depthRenderers.Count]);   // all Fog (0)
+            SceneSetup.SetField(comp, "renderSwitch", depthRenderers.Select(r =>
+                r.sharedMaterials.Any(m => m != null && m.shader != null && m.shader.name == "Castlemist/GW2 Haze") ? 5 : 0).ToArray());
+            SceneSetup.SetField(comp, "fogChoice", fogChoice);
             SceneSetup.SetField(comp, "sun", sun);
             SceneSetup.SetField(comp, "avatarSun", av != null ? av.GetComponent<Light>() : null);
             if (switcher != null) SceneSetup.SetField(comp, "cellSwitcher", switcher);
             if (streamer != null) SceneSetup.SetField(comp, "lightStreamer", streamer);
             SceneSetup.SetField(comp, "labels", labels);
+            AddGrassQuality(content, panel.gameObject, comp, notes);
             SceneSetup.CopyProxyToUdon(comp);
-            foreach (Component p in players)
+            foreach (Component p in players.Concat(banters).Concat(readers))
             {
                 SceneSetup.SetField(p, "settings", comp);
                 SceneSetup.CopyProxyToUdon(p);
             }
-            notes.Add("performance tab: view distance, " + (musics.Length > 0 ? "music, " : "") + "sound effects (" + players.Length + " sound player(s), " +
+            notes.Add("performance tab: view distance, " + (musics.Length > 0 ? "music, " : "") + (banters.Length > 0 ? "voice lines (" + banters.Length + " banter pair(s)), " : "") +
+                      "sound effects (" + players.Length + " sound player(s), " +
+                      (readers.Length > 0 ? string.Join(", ", readers.Select(r => r.GetType().Name).Distinct()) + ", " : "") +
                       sfx.Length + " other source(s)); " + string.Join(", ", shown) + " (" + targets.Count + " object(s), " + depthRenderers.Count + " depth renderer(s) with Fog)");
+        }
+
+        /// Active GPU grass managers, through their optional Udon backing behaviours.
+        static Component[] GrassManagers(UnityEngine.SceneManagement.Scene scene)
+        {
+            Type type = SceneSetup.FindType("GPUInfiniteGrass.ParticleSurfaceManager");
+            if (type == null) return new Component[0];
+            return Object.FindObjectsOfType(type, true).Cast<Component>()
+                .Where(c => c.gameObject.scene == scene && c.gameObject.activeInHierarchy &&
+                            (!(c is Behaviour) || ((Behaviour)c).enabled))
+                .Select(c => Backing(c)).Where(c => c != null).ToArray();
+        }
+
+        static void AddGrassQuality(RectTransform content, GameObject panel, Component performance, List<string> notes)
+        {
+            Component[] managers = GrassManagers(panel.scene);
+            Type type = SceneSetup.FindType("Castlemist.GW2GrassQuality");
+            if (managers.Length == 0 || type == null) return;
+            Component quality = SceneSetup.AddUdonAware(panel, type);
+            var field = type.GetField("managers");
+            if (field == null) { notes.Add("grass quality: missing managers field"); return; }
+            SceneSetup.SetField(quality, "managers", ToTyped(managers, field.FieldType.GetElementType()));
+            Text label = Txt("GrassQualityLabel", content, "Grass quality: Balanced", 28, Cream, TextAnchor.MiddleCenter);
+            label.gameObject.AddComponent<LayoutElement>().preferredHeight = 46f;
+            SceneSetup.SetField(quality, "label", label);
+            RectTransform grid = Rect("GrassQuality", content);
+            var gl = grid.gameObject.AddComponent<GridLayoutGroup>();
+            gl.cellSize = new Vector2(330f, 60f); gl.spacing = new Vector2(24f, 10f);
+            gl.padding = new RectOffset(0, 0, 10, 0); gl.childAlignment = TextAnchor.UpperCenter;
+            gl.constraint = GridLayoutGroup.Constraint.FixedColumnCount; gl.constraintCount = 2;
+            grid.gameObject.AddComponent<LayoutElement>().preferredHeight = 140f;
+            string[] names = { "Off", "Low", "Balanced", "High" };
+            foreach (string name in names) Wire(MakeButton(name, grid, name, 28, Cream), quality, "_" + name);
+            SceneSetup.SetField(performance, "grassQuality", quality);
+            SceneSetup.CopyProxyToUdon(quality);
+            notes.Add("grass quality: Off / Low / Balanced / High (" + managers.Length + " GPU grass manager(s))");
         }
 
         /// @p items as an array of @p t (a field of type GW2MusicPlayer[] takes no Component[]).
@@ -718,9 +912,28 @@ namespace Castlemist
             Component comp = SceneSetup.AddUdonAware(row.gameObject, t);
             SceneSetup.SetField(comp, "slider", slider);
             SceneSetup.SetField(comp, "label", label);
-            SceneSetup.CopyProxyToUdon(comp);
+            // 2026-11-20 (rings): with cell switchers in the scene the slider culls props only (switchers' far ring; the
+            // camera's far clip and the backdrop stay), and a Prop Detail slider sets the real-prop ring and the shadows.
+            Type swT = SceneSetup.FindType("Castlemist.GW2CellSwitcher");
+            Component[] sws = swT != null ? Object.FindObjectsOfType(swT, true).Cast<Component>().Where(c => c.gameObject.scene == content.gameObject.scene).ToArray() : new Component[0];
+            if (sws.Length > 0)
+            {
+                Array arr = Array.CreateInstance(swT, sws.Length);
+                for (int i = 0; i < sws.Length; ++i) arr.SetValue(sws[i], i);
+                SceneSetup.SetField(comp, "propsOnly", true);
+                SceneSetup.SetField(comp, "minDistance", 150f);
+                SceneSetup.SetField(comp, "maxDistance", 3000f);
+                SceneSetup.SetField(comp, "cellSwitchers", arr);
+                RectTransform drow = SliderRow(content, "Prop Detail", row.GetSiblingIndex() + 1, out Text dlabel, out Slider dslider, out RectTransform _);
+                SceneSetup.SetField(comp, "detailSlider", dslider);
+                SceneSetup.SetField(comp, "detailLabel", dlabel);
+                SceneSetup.CopyProxyToUdon(comp);
+                Wire(dslider.onValueChanged, comp, "_OnDetail");
+                notes.Add("view distance: props-only rings over " + sws.Length + " cell switcher(s) (View Distance = far ring, Prop Detail = real props + shadows)");
+            }
+            else SceneSetup.CopyProxyToUdon(comp);
             Wire(slider.onValueChanged, comp, "_OnSlider");
-            notes.Add("view distance: far clip slider at the top of Performance");
+            if (sws.Length == 0) notes.Add("view distance: far clip slider at the top of Performance");
         }
 
         /// GMs only: the time of day (GW2DayNight's day weight) as a slider, with a "GW2 clock" button
@@ -767,19 +980,30 @@ namespace Castlemist
 
         /// GMs only (2026-10-26): the festival dressing (GW2Festival: Normal, Halloween, ...), one button per
         /// festival, the current one named above them. Shown by the GMMenu's own ToggleByPermission.
-        static void AddFestival(GameObject root, Transform canvas, List<string> notes)
+        /// @p homestead (2026-11-10): the same row for HomesteadLayers' switch (Empty plot / the layouts),
+        /// titled "Homestead"; the festival row skips that switch.
+        static void AddFestival(GameObject root, Transform canvas, List<string> notes, bool homestead)
+        {
+            AddSwitchRow(root, canvas, notes, homestead ? HomesteadLayers.SwitchName : null, homestead ? "Homestead" : "Festival");
+        }
+
+        /// The switch rows' shared body (2026-11-10): @p switchName names the GW2Festival (null = the festival
+        /// dressing: any GW2Festival that is not the homestead or atmosphere switch).
+        static void AddSwitchRow(GameObject root, Transform canvas, List<string> notes, string switchName, string title)
         {
             Transform content = OptionList(canvas);
             Type ft = SceneSetup.FindType("Castlemist.GW2Festival");
             Type permType = SceneSetup.FindType("Sylan.GMMenu.ToggleByPermission");
-            Component fest = ft != null ? Object.FindObjectsOfType(ft, true).Cast<Component>().FirstOrDefault(c => c.gameObject.scene == root.scene) : null;
-            if (content == null || permType == null) { notes.Add("festival: no OptionListContent or ToggleByPermission"); return; }
-            if (fest == null) { notes.Add("festival: no GW2 Festivals in the scene (MapLayers makes it): no buttons"); return; }
+            Component fest = ft != null ? Object.FindObjectsOfType(ft, true).Cast<Component>().FirstOrDefault(c => c.gameObject.scene == root.scene &&
+                (switchName != null ? c.gameObject.name == switchName
+                                    : c.gameObject.name != HomesteadLayers.SwitchName && c.gameObject.name != SceneSetup.AtmosphereSwitch)) : null;
+            if (content == null || permType == null) { notes.Add(title.ToLowerInvariant() + ": no OptionListContent or ToggleByPermission"); return; }
+            if (fest == null) { notes.Add(switchName != null ? title.ToLowerInvariant() + ": no " + switchName + " in the scene: no buttons" : "festival: no GW2 Festivals in the scene (MapLayers makes it): no buttons"); return; }
             string[] names = ft.GetField("names")?.GetValue(fest) as string[] ?? new string[0];
 
-            RectTransform row = SliderRow(content, "Festival", 1, out Text label, out Slider slider, out RectTransform line);
+            RectTransform row = SliderRow(content, title, 1, out Text label, out Slider slider, out RectTransform line);
             Object.DestroyImmediate(slider.gameObject);   // buttons, not a slider
-            label.text = names.Length > 0 ? names[0] : "Festival";
+            label.text = names.Length > 0 ? names[0] : title;
             for (int k = 0; k < names.Length && k < 8; ++k)
             {
                 Button b = MakeButton(names[k], line, names[k], 24, Cream);
@@ -789,7 +1013,7 @@ namespace Castlemist
             SceneSetup.SetField(fest, "label", label);
             SceneSetup.CopyProxyToUdon(fest);
 
-            var gate = new GameObject(Prefix + "Festival Permission");
+            var gate = new GameObject(Prefix + title + " Permission");
             gate.transform.SetParent(root.transform, false);
             Component perm = SceneSetup.AddUdonAware(gate, permType);
             var so = new SerializedObject(perm);
@@ -803,7 +1027,115 @@ namespace Castlemist
             so.ApplyModifiedPropertiesWithoutUndo();
             SceneSetup.CopyProxyToUdon(perm);
             row.gameObject.SetActive(false);   // until the permission check shows it to a GM
-            notes.Add("festival: GM-only buttons in Options (" + string.Join(", ", names) + ")");
+            notes.Add(title.ToLowerInvariant() + ": GM-only buttons in Options (" + string.Join(", ", names) + ")");
+        }
+
+        public const string NpcSwapName = "GW2 Centre NPC Swap";
+        // Who faces Mad King Thorn at the Labyrinth's centre: the NpcImporter's placed models (and Joko's stand).
+        static readonly (string choice, string[] objects)[] CentreNpcs =
+        {
+            ("Palawa Joko", new[] { NpcImporter.RootName + "/Palawa Joko", "PalawaJokoStand" }),
+            ("Prince Edrick", new[] { NpcImporter.RootName + "/Prince Edrick" }),
+        };
+
+        [MenuItem("Castlemist/GMMenu: Atmosphere Row (GM option)")]
+        static void AtmosphereRowMenu() { Debug.Log("CASTLEMIST " + AtmosphereRowOnly()); }
+
+        /// The GM-only Atmosphere row (2026-11-10) (re)added to an existing GMMenu without restyling it.
+        public static string AtmosphereRowOnly()
+        {
+            Transform canvas = Object.FindObjectsOfType<Transform>(true).FirstOrDefault(t => t.name == "GMCanvas" && t.parent != null && t.parent.name == "GMMenu");
+            if (canvas == null) return "atmosphere row: no GMMenu/GMCanvas in the scene (run the GMMenu tool)";
+            GameObject root = canvas.parent.gameObject;
+            foreach (Transform t in root.GetComponentsInChildren<Transform>(true).Where(t => t != null && t.name == Prefix + "Atmosphere Permission").ToList())
+                if (t != null) Undo.DestroyObjectImmediate(t.gameObject);
+            Transform content = OptionList(canvas);
+            if (content != null)
+                foreach (Transform t in content.GetComponentsInChildren<Transform>(true).Where(t => t != null && t.name.Contains("Atmosphere")).ToList())
+                    if (t != null && t.parent == content) Undo.DestroyObjectImmediate(t.gameObject);
+            var notes = new List<string>();
+            AddSwitchRow(root, canvas, notes, SceneSetup.AtmosphereSwitch, "Atmosphere");
+            UnityEditor.SceneManagement.EditorSceneManager.MarkSceneDirty(root.scene);
+            return "atmosphere row: " + string.Join("; ", notes);
+        }
+
+        [MenuItem("Castlemist/GMMenu: Joko or Edrick Swap (GM option)")]
+        static void NpcSwapMenu() { Debug.Log("CASTLEMIST " + NpcSwapOnly()); }
+
+        /// The GM-only Joko / Edrick row (re)added to an existing GMMenu without restyling it; a one-line report.
+        public static string NpcSwapOnly()
+        {
+            var made = new List<string>();
+            if (!Demolishables.EnsurePrograms(made)) return "npc swap: UdonSharp is not in this project";
+            if (made.Count > 0) return "npc swap: UdonSharp program assets made: run again once UdonSharp has compiled";
+            Transform canvas = Object.FindObjectsOfType<Transform>(true).FirstOrDefault(t => t.name == "GMCanvas" && t.parent != null && t.parent.name == "GMMenu");
+            if (canvas == null) return "npc swap: no GMMenu/GMCanvas in the scene";
+            GameObject root = canvas.parent.gameObject;
+            foreach (Transform t in root.GetComponentsInChildren<Transform>(true).Where(t => t != null && (t.name == Prefix + "Centre NPC" || t.name == Prefix + "Centre NPC Permission")).ToList())
+                if (t != null) Undo.DestroyObjectImmediate(t.gameObject);
+            var notes = new List<string>();
+            AddNpcSwap(root, canvas, notes);
+            EditorSceneManager.MarkSceneDirty(root.scene);
+            return string.Join("; ", notes);
+        }
+
+        /// GMs only (2026-11-03): Joko or Edrick at the centre (Runtime/GW2NpcSwap, made beside the NPCs when the scene
+        /// has them), one button each, the current one named above them. Shown by the GMMenu's own ToggleByPermission.
+        static void AddNpcSwap(GameObject root, Transform canvas, List<string> notes)
+        {
+            GameObject env = ImmersiveLighting.EnvRoot();
+            Type st = SceneSetup.FindType("Castlemist.GW2NpcSwap");
+            Type permType = SceneSetup.FindType("Sylan.GMMenu.ToggleByPermission");
+            Transform content = OptionList(canvas);
+            if (env == null || st == null || permType == null || content == null) { notes.Add("npc swap: no env root, GW2NpcSwap, ToggleByPermission or OptionListContent"); return; }
+            var objects = new List<GameObject>();
+            var choiceOf = new List<int>();
+            for (int c = 0; c < CentreNpcs.Length; ++c)
+                foreach (string path in CentreNpcs[c].objects)
+                {
+                    Transform t = env.transform.Find(path) ?? Object.FindObjectsOfType<Transform>(true).FirstOrDefault(x => x.name == path && x.gameObject.scene == env.scene);
+                    if (t == null) { notes.Add("npc swap: no " + path); continue; }
+                    objects.Add(t.gameObject); choiceOf.Add(c);
+                }
+            if (!choiceOf.Contains(0) || !choiceOf.Contains(1)) { notes.Add("npc swap: needs both Palawa Joko and Prince Edrick placed (NpcImporter)"); return; }
+
+            Transform old = env.transform.Find(NpcSwapName);
+            if (old != null) Object.DestroyImmediate(old.gameObject);
+            var holder = new GameObject(NpcSwapName);
+            holder.transform.SetParent(env.transform, false);
+            Component swap = SceneSetup.AddUdonAware(holder, st);
+            string[] names = CentreNpcs.Select(n => n.choice).ToArray();
+            SceneSetup.SetField(swap, "names", names);
+            SceneSetup.SetField(swap, "objects", objects.ToArray());
+            SceneSetup.SetField(swap, "choiceOf", choiceOf.ToArray());
+
+            RectTransform row = SliderRow(content, "Centre NPC", 1, out Text label, out Slider slider, out RectTransform line);
+            Object.DestroyImmediate(slider.gameObject);   // buttons, not a slider
+            label.text = names[0];
+            for (int k = 0; k < names.Length; ++k)
+            {
+                Button b = MakeButton(names[k], line, names[k], 24, Cream);
+                b.gameObject.AddComponent<LayoutElement>().flexibleWidth = 1f;
+                Wire(b, swap, "_S" + k);
+            }
+            SceneSetup.SetField(swap, "label", label);
+            SceneSetup.CopyProxyToUdon(swap);
+
+            var gate = new GameObject(Prefix + "Centre NPC Permission");
+            gate.transform.SetParent(root.transform, false);
+            Component perm = SceneSetup.AddUdonAware(gate, permType);
+            var so = new SerializedObject(perm);
+            so.FindProperty("permissionGM").boolValue = true;
+            so.FindProperty("permissionFacilitator").boolValue = false;
+            so.FindProperty("permissionPlayer").boolValue = false;
+            so.FindProperty("useBasePermissionLevel").boolValue = false;
+            SerializedProperty objs = so.FindProperty("gameObjects");
+            objs.arraySize = 1;
+            objs.GetArrayElementAtIndex(0).objectReferenceValue = row.gameObject;
+            so.ApplyModifiedPropertiesWithoutUndo();
+            SceneSetup.CopyProxyToUdon(perm);
+            row.gameObject.SetActive(false);   // until the permission check shows it to a GM
+            notes.Add("npc swap: GM-only Centre NPC buttons in Options (" + string.Join(" / ", names) + "; " + objects.Count + " objects)");
         }
 
         /// An options row: a title on the left, then a label above a slider (and room on the slider's
@@ -885,7 +1217,7 @@ namespace Castlemist
 
         static void AddHint(GameObject menuRoot, Type toggleType, Type hintType, List<string> notes)
         {
-            foreach (GameObject old in menuRoot.scene.GetRootGameObjects().Where(g => g.name == HintName).ToList())
+            foreach (GameObject old in MapRoots.All(menuRoot.scene).Where(g => g.name == HintName).ToList())
                 Undo.DestroyObjectImmediate(old);
             var root = new GameObject(HintName);
             SceneManagerMove(root, menuRoot);

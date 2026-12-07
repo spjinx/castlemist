@@ -1,0 +1,226 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "castlemist-avatar-manifest-v1",
+  "title": "Castlemist avatar manifest",
+  "description": "<name>.avatar.json, written by ripper::export_vrchat (src/ripper/avatar_manifest.cpp) next to the .glb/.fbx. Positions are in the exported glTF frame (+Y up, right-handed, units per 'frame'); rotations are xyzw quaternions in that frame, oriented as the .glb orients a joint node (the root's turn times the mirrored bind rotation). Version 1 grows only by additive, optional properties: a manifest written before a property existed still validates, and a reader treats an absent optional property as stated in that property's description (never as an error). Added after the first v1 exports (all optional): castlemistCommitDirty, omittedMeshes, meshes[].gltfNodeIndex, meshes[].fbxObject, face.gltfNode, face.gltfNodeIndex. A reader built against an older copy of this schema that rejects unknown properties must be updated to this copy to read newer manifests. The meaning of face.mesh changed with these additions; see its description.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["format", "manifestVersion", "castlemistCommit", "frame", "files", "source", "materials", "meshes",
+               "humanoid", "joints", "physBones", "face", "eyes", "viewpoint", "actionpoints", "clips"],
+  "properties": {
+    "format": { "const": "castlemist-avatar" },
+    "manifestVersion": { "const": 1 },
+    "castlemistCommit": { "type": "string", "description": "The commit the exporting binary was built from (embedded at build time by cmake/BuildCommit.cmake), or 'unknown' when the build had no git or no checkout." },
+    "castlemistCommitDirty": { "type": ["boolean", "null"], "description": "True when tracked files differed from that commit at build time; null when unknown. Optional: absent in manifests written before it existed; a reader treats absent as null (unknown)." },
+    "frame": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["space", "up", "handedness", "units", "scale"],
+      "properties": {
+        "space": { "const": "gltf" },
+        "up": { "const": "+Y" },
+        "handedness": { "const": "right" },
+        "units": { "enum": ["metres", "gw2", "scaled"] },
+        "scale": { "type": "number", "description": "GW2 units (inches) to exported units." }
+      }
+    },
+    "files": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["glb", "fbx", "notes", "textures"],
+      "properties": {
+        "glb": { "type": "string" },
+        "fbx": { "type": ["string", "null"] },
+        "notes": { "type": ["string", "null"] },
+        "textures": { "type": ["string", "null"], "description": "Folder of the material maps, beside the .glb." }
+      }
+    },
+    "source": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "name": { "type": "string" },
+        "race": { "type": "string" },
+        "gender": { "type": "string" },
+        "profession": { "type": "string" },
+        "pieces": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["slot", "itemId", "skinId", "skinName", "skinType", "fileIds", "dyes"],
+            "properties": {
+              "slot": { "type": "string" },
+              "itemId": { "type": "integer", "minimum": 0 },
+              "skinId": { "type": "integer", "minimum": 0 },
+              "skinName": { "type": "string" },
+              "skinType": { "type": "string" },
+              "fileIds": { "type": "array", "items": { "type": "integer", "minimum": 0 } },
+              "dyes": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": ["slot", "colorId", "colorName", "material"],
+                  "properties": {
+                    "slot": { "type": "integer", "minimum": 0 },
+                    "colorId": { "type": "integer", "minimum": 0 },
+                    "colorName": { "type": "string" },
+                    "material": { "type": "string" }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "materials": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["index", "name", "maps"],
+        "properties": {
+          "index": { "type": "integer", "minimum": 0 },
+          "name": { "type": "string" },
+          "maps": { "type": "array", "items": { "type": "string" }, "description": "File names in files.textures." }
+        }
+      }
+    },
+    "meshes": {
+      "type": "array",
+      "description": "One entry per mesh node of the .glb, in node order. Several nodes can belong to one piece (one per material); the .fbx joins them into one object, fbxObject.",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["piece", "gltfNode", "material", "materialName", "vertices", "blendShapes"],
+        "properties": {
+          "piece": { "type": "string", "description": "Avatar piece (the mesh name castlemist gave it)." },
+          "gltfNode": { "type": "string", "description": "The .glb node's name." },
+          "gltfNodeIndex": { "type": "integer", "minimum": 0, "description": "The .glb node's index. Optional: absent in manifests written before it existed; a reader then finds the node by gltfNode (its name), which may not be unique." },
+          "fbxObject": { "type": "string", "description": "The .fbx object castlemist_vrchat.py joins this node into: the node name without its last '_<n>'. Optional: absent in manifests written before it existed; a reader then derives it the same way from gltfNode." },
+          "material": { "type": "integer", "minimum": 0 },
+          "materialName": { "type": ["string", "null"] },
+          "vertices": { "type": "integer", "minimum": 0 },
+          "blendShapes": { "type": "array", "items": { "type": "string" }, "description": "The morph targets this .glb mesh node carries (its extras.targetNames), in order. Earlier v1 exports listed the prepared mesh's blend shapes instead, which can include one the .glb left out (a morph whose delta does not match the vertex count)." }
+        }
+      }
+    },
+    "omittedMeshes": {
+      "type": "array",
+      "description": "Prepared meshes the .glb does not carry (the writer skipped them), so they are in neither file. Optional: absent in manifests written before it existed; a reader treats absent as unknown, not as 'none omitted'.",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["piece", "material", "reason"],
+        "properties": {
+          "piece": { "type": "string" },
+          "material": { "type": "integer", "minimum": 0 },
+          "reason": { "enum": ["empty", "no material", "not written"] }
+        }
+      }
+    },
+    "humanoid": {
+      "type": "object",
+      "description": "Unity HumanBodyBones name -> original GW2 joint. The exported bone carries the Unity name, except Jaw, whose bone is exported as 'JawBone'; a reader resolves each bone through 'joints' (original -> to).",
+      "additionalProperties": { "type": "string" }
+    },
+    "joints": {
+      "type": "array",
+      "description": "One entry per joint of the skeleton before VRChat preparation, in its order. 'to' is the exported name, 'folded-into:<exported name>' (its skin weight went to that joint, which is always an exported joint), or 'pruned' (also a joint folded into a branch that was pruned whole).",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["original", "to"],
+        "properties": {
+          "original": { "type": "string" },
+          "to": { "type": "string" }
+        }
+      }
+    },
+    "physBones": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["root", "kind", "members"],
+        "properties": {
+          "root": { "type": "string" },
+          "kind": { "enum": ["hair", "cloth", "stem", "back item"] },
+          "members": { "type": "array", "minItems": 1, "items": { "type": "string" } }
+        }
+      }
+    },
+    "face": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["mesh", "visemes", "blink"],
+      "properties": {
+        "mesh": { "type": ["string", "null"], "description": "The .fbx object holding the viseme and blink blend shapes (its meshes[].fbxObject). Changed meaning: when face.gltfNode is present (current exports), mesh is that .fbx object name and the keys are those its .glb node carries; when face.gltfNode is absent (earlier v1 exports), mesh is the avatar piece name (meshes[].piece) and the keys were read from the prepared mesh. The two usually agree, since castlemist_vrchat.py names the joined object after the piece; a reader of an older manifest matches mesh against the .fbx object names." },
+        "gltfNode": { "type": ["string", "null"], "description": "The .glb mesh node holding them. Optional: absent in manifests written before it existed (see mesh)." },
+        "gltfNodeIndex": { "type": ["integer", "null"], "minimum": 0, "description": "That node's index. Optional: absent in manifests written before it existed; a reader then finds the node by gltfNode or, without that, by mesh." },
+        "visemes": { "type": "array", "items": { "type": "string" } },
+        "blink": { "type": "array", "items": { "type": "string" } }
+      }
+    },
+    "eyes": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["left", "right"],
+      "properties": {
+        "left": { "$ref": "#/$defs/eye" },
+        "right": { "$ref": "#/$defs/eye" }
+      }
+    },
+    "viewpoint": {
+      "description": "Midpoint of the eye bones (bind pose), or null without both eyes.",
+      "type": ["array", "null"], "items": { "type": "number" }, "minItems": 3, "maxItems": 3
+    },
+    "actionpoints": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["name", "original", "parent", "inSkeleton", "position", "rotation"],
+        "properties": {
+          "name": { "type": "string" },
+          "original": { "type": "string" },
+          "parent": { "type": ["string", "null"], "description": "Exported joint it hangs from (nearest surviving ancestor)." },
+          "inSkeleton": { "type": "boolean", "description": "True when it is a joint of the exported skeleton." },
+          "position": { "$ref": "#/$defs/vec3" },
+          "rotation": { "type": "array", "items": { "type": "number" }, "minItems": 4, "maxItems": 4,
+                        "description": "Bind orientation, xyzw, as the .glb would orient this joint's node in the exported frame." }
+        }
+      }
+    },
+    "clips": {
+      "type": "array",
+      "description": "The .glb's animations, in its order and named as written (the .fbx takes come from them). A clip with no track on an exported joint is not in the .glb and not listed.",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["name", "duration", "stance", "part", "loop"],
+        "properties": {
+          "name": { "type": "string" },
+          "duration": { "type": "number", "minimum": 0 },
+          "stance": { "type": ["string", "null"], "description": "First letter of the clip token: the stance for locomotion and weapon clips (u = unarmed); for emotes and other clips it is just the name's first letter." },
+          "part": { "enum": ["whole", "intro", "loop", "outro", "other", null] },
+          "loop": { "type": ["boolean", "null"], "description": "True for a loop part, false for intro/outro, null when the token does not say." }
+        }
+      }
+    }
+  },
+  "$defs": {
+    "vec3": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+    "eye": {
+      "type": ["object", "null"],
+      "additionalProperties": false,
+      "required": ["bone", "position"],
+      "properties": {
+        "bone": { "type": "string" },
+        "position": { "$ref": "#/$defs/vec3" }
+      }
+    }
+  }
+}

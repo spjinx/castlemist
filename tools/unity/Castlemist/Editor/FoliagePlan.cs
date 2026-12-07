@@ -41,7 +41,10 @@ namespace Castlemist
         /// Density 0..1 (D9); Distance x0.1..2, multiplying every fadeFar the importer uses
         /// (on top of the manifest's fadeQualityScale, ruling S5).
         public float density = 1f, distance = 1f;
-        public ShaderMode shader = ShaderMode.Poiyomi;
+        /// 2026-11-19 (exhaustive importer WP03): Castlemist by default. Poiyomi was the default and every
+        /// code-run import that forgot to set it came out on Poiyomi (and, before particles were built in
+        /// every mode, without particles).
+        public ShaderMode shader = ShaderMode.Castlemist;
         /// Model fileIds whose placements are not put in the scene (comma or space separated), for
         /// props the game hides by means the export does not decode (3132765 in the Mists vault: a
         /// shell of slabs over the walkway). Their prefabs are still built.

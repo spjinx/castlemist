@@ -53,7 +53,7 @@ namespace Castlemist
             if (env == null) return "haunted doors: no GW2_<id>_Environment root in the open scene";
             if (!long.TryParse(env.name.Replace("GW2_", "").Replace("_Environment", ""), out long mapId)) return "haunted doors: cannot read the map id";
             if (!Maps.TryGetValue(mapId, out Kind[] kinds)) return "haunted doors: map " + mapId + " has no door spawn points";
-            GameObject mapRoot = env.scene.GetRootGameObjects().FirstOrDefault(g => g.name == "GW2_" + mapId);
+            GameObject mapRoot = MapRoots.All(env.scene).FirstOrDefault(g => g.name == "GW2_" + mapId);
             string root = Path.GetDirectoryName(env.scene.path).Replace('\\', '/');
             var made = new List<string>();
             if (!Demolishables.EnsurePrograms(made)) return "haunted doors: UdonSharp is not in this project";
@@ -174,7 +174,7 @@ namespace Castlemist
         }
 
         /// Controllers/<model>_Haunted.controller from the model's FBX clips (see the header); null without them.
-        static AnimatorController Controller(string root, long model)
+        internal static AnimatorController Controller(string root, long model)
         {
             var clips = AssetDatabase.LoadAllAssetsAtPath(root + "/models/" + model + "/" + model + ".fbx").OfType<AnimationClip>()
                 .Where(c => !c.name.StartsWith("__preview__", StringComparison.Ordinal)).ToList();
@@ -183,12 +183,18 @@ namespace Castlemist
             AnimationClip lurk = Clip("Lurk"), unlurk = Clip("Unlurk"), open = Clip("Open"), close = Clip("Close");
             if (lurk == null || unlurk == null || open == null || close == null) return null;
             string path = root + "/Controllers/" + model + "_Haunted.controller";
-            if (AssetDatabase.LoadAssetAtPath<AnimatorController>(path) != null) AssetDatabase.DeleteAsset(path);
-            var ac = AnimatorController.CreateAnimatorControllerAtPath(path);
+            // 2026-11-03: rebuilt in place, not deleted and made anew: the map's haunted doors and the Lunatic
+            // Boatmaster's portal doors share it, and a new asset left the others' Animators on a missing controller
+            // (the user: "the haunted doors arent opening").
+            var ac = AssetDatabase.LoadAssetAtPath<AnimatorController>(path);
+            if (ac == null) ac = AnimatorController.CreateAnimatorControllerAtPath(path);
+            AnimatorStateMachine sm = ac.layers[0].stateMachine;
+            foreach (ChildAnimatorState cs in sm.states) sm.RemoveState(cs.state);
+            foreach (AnimatorStateTransition t in sm.anyStateTransitions) sm.RemoveAnyStateTransition(t);
+            ac.parameters = new AnimatorControllerParameter[0];
             ac.AddParameter(new AnimatorControllerParameter { name = "Present", type = AnimatorControllerParameterType.Bool, defaultBool = true });
             ac.AddParameter("Open", AnimatorControllerParameterType.Bool);
             ac.AddParameter(new AnimatorControllerParameter { name = "EndTime", type = AnimatorControllerParameterType.Float, defaultFloat = 0.999f });
-            AnimatorStateMachine sm = ac.layers[0].stateMachine;
             AnimatorState Held(string n, AnimationClip c) { var s = sm.AddState(n); s.motion = c; s.timeParameterActive = true; s.timeParameter = "EndTime"; return s; }
             AnimatorState Play(string n, AnimationClip c) { var s = sm.AddState(n); s.motion = c; return s; }
             AnimatorState hidden = Held("Hidden", lurk), unlurking = Play("Unlurking", unlurk), closed = Held("Closed", close),

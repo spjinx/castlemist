@@ -1,0 +1,23 @@
+if (EditorApplication.isPlayingOrWillChangePlaymode) return "refused: play mode";
+AssetDatabase.Refresh();
+string F = "Assets/Guildstone/SyntriKit/Detail/Tinted";
+// model -> (variant tints): GW2 zon2 hslRanges midpoint, colour = 2 x HSL (castlemist 2026-11-25, UNPROVEN formula)
+var tints = new System.Collections.Generic.Dictionary<string, Color[]>();
+Color pA = new Color(1.703f, 1.573f, 1.437f), pC = new Color(0.424f, 0.416f, 0.417f), dA = new Color(0.125f, 0.155f, 0.133f), dB = new Color(0.444f, 0.436f, 0.437f), rock = new Color(0.58f, 0.58f, 0.58f), petal = new Color(2.0f, 1.0f, 1.09f);
+foreach (var id in new[] { "186659", "186660", "106790" }) tints[id] = new[] { pA, pC };
+foreach (var id in new[] { "71396", "73090", "70092" }) tints[id] = new[] { dA, dB };
+foreach (var id in new[] { "2643029", "2643031", "2643032", "2643030", "2643028" }) tints[id] = new[] { rock };
+foreach (var id in new[] { "186642", "185052", "185050", "185051" }) tints[id] = new[] { petal };
+var matCache = new System.Collections.Generic.Dictionary<string, Material>(); var sb = new System.Text.StringBuilder(); int made = 0;
+foreach (var kv in tints) { var src = AssetDatabase.LoadAssetAtPath<GameObject>("Assets/Guildstone/SyntriKit/Detail/" + kv.Key + ".prefab"); if (!src) { sb.Append("missing " + kv.Key + "; "); continue; }
+  for (int v = 0; v < kv.Value.Length; ++v) { string pp = F + "/" + kv.Key + "_t" + v + ".prefab"; if (AssetDatabase.LoadAssetAtPath<GameObject>(pp)) continue;
+    var srcMats = src.GetComponent<MeshRenderer>().sharedMaterials; var mats = new Material[srcMats.Length];
+    for (int i = 0; i < srcMats.Length; ++i) { string key = srcMats[i].name + "_" + ColorUtility.ToHtmlStringRGB(kv.Value[v] * 0.5f);
+      if (!matCache.TryGetValue(key, out var mm)) { string mp = F + "/" + key + ".mat"; mm = AssetDatabase.LoadAssetAtPath<Material>(mp);
+        if (!mm) { mm = new Material(srcMats[i]); mm.SetColor("_Color", kv.Value[v]); AssetDatabase.CreateAsset(mm, mp); } matCache[key] = mm; }
+      mats[i] = mm; }
+    var inst = (GameObject)PrefabUtility.InstantiatePrefab(src); PrefabUtility.UnpackPrefabInstance(inst, PrefabUnpackMode.Completely, InteractionMode.AutomatedAction);
+    inst.GetComponent<MeshRenderer>().sharedMaterials = mats; inst.name = kv.Key + "_t" + v;
+    PrefabUtility.SaveAsPrefabAsset(inst, pp); Object.DestroyImmediate(inst); ++made; } }
+AssetDatabase.SaveAssets();
+return "prefabs made " + made + " mats " + matCache.Count + " " + sb;

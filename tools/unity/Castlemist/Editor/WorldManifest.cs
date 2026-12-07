@@ -25,6 +25,7 @@
 using System;
 using System.Collections.Generic;
 using System.Globalization;
+using System.Linq;
 
 namespace Castlemist
 {
@@ -41,6 +42,18 @@ namespace Castlemist
 
         public JObj(Dictionary<string, object> raw, string path) { Raw = raw; Path = path; }
 
+        /// 2026-11-19 (exhaustive importer WP03): while non-null, every key read through a JObj is recorded as a
+        /// normalised path ("manifest.cells[].instances[].clip"), so the import report can list the manifest
+        /// data the importer never reads. WorldManifest.Parse starts a new set.
+        public static HashSet<string> Touched;
+        string npath;
+        void T(string k)
+        {
+            if (Touched == null) return;
+            if (npath == null) npath = System.Text.RegularExpressions.Regex.Replace(Path, @"\[\d+\]", "[]");
+            Touched.Add(npath + "." + k);
+        }
+
         public static JObj Root(object parsed, string what)
         {
             var d = parsed as Dictionary<string, object>;
@@ -48,11 +61,14 @@ namespace Castlemist
             return new JObj(d, what);
         }
 
-        public bool Has(string k) { return Raw.ContainsKey(k); }
-        public bool IsNull(string k) { object v; return !Raw.TryGetValue(k, out v) || v == null; }
+        public bool Has(string k) { T(k); return Raw.ContainsKey(k); }
+        /// Records a read made straight through Raw (always true, for use in a condition).
+        public bool Touch(string k) { T(k); return true; }
+        public bool IsNull(string k) { T(k); object v; return !Raw.TryGetValue(k, out v) || v == null; }
 
         object Need(string k)
         {
+            T(k);
             object v;
             if (!Raw.TryGetValue(k, out v)) throw new ManifestException(Path + "." + k + ": missing");
             return v;
@@ -68,6 +84,7 @@ namespace Castlemist
         /// Null when the key is absent or null.
         public JObj OptObj(string k)
         {
+            T(k);
             object v;
             if (!Raw.TryGetValue(k, out v) || v == null) return null;
             var d = v as Dictionary<string, object>;
@@ -84,6 +101,7 @@ namespace Castlemist
 
         public List<object> OptArr(string k)
         {
+            T(k);
             object v;
             if (!Raw.TryGetValue(k, out v) || v == null) return new List<object>();
             var a = v as List<object>;
@@ -111,6 +129,7 @@ namespace Castlemist
 
         public string OptStr(string k)
         {
+            T(k);
             object v;
             if (!Raw.TryGetValue(k, out v) || v == null) return null;
             var s = v as string;
@@ -127,6 +146,7 @@ namespace Castlemist
 
         public double OptNum(string k, double fallback)
         {
+            T(k);
             object v;
             if (!Raw.TryGetValue(k, out v) || v == null) return fallback;
             if (!(v is double)) throw new ManifestException(Path + "." + k + ": not a number");
@@ -150,6 +170,7 @@ namespace Castlemist
 
         public bool Bool(string k, bool fallback)
         {
+            T(k);
             object v;
             if (!Raw.TryGetValue(k, out v) || v == null) return fallback;
             if (!(v is bool)) throw new ManifestException(Path + "." + k + ": not a boolean");
@@ -163,6 +184,7 @@ namespace Castlemist
 
         public double[] OptVec(string k, int n)
         {
+            T(k);
             object v;
             if (!Raw.TryGetValue(k, out v) || v == null) return null;
             return ToVec(v, n, Path + "." + k);
@@ -210,6 +232,11 @@ namespace Castlemist
         /// frame.toUnity, row-major: unity = ToUnity * map.
         public double[,] ToUnity = { { 1, 0, 0 }, { 0, 0, -1 }, { 0, 1, 0 } };
         public bool TerrainPresent;
+        /// WP09: manifest.terrain.holes (WP07's diagnostics): the rule, map-hole tiles / chunks and each chunk's status
+        /// (HoleTiles -1: the export has no diagnostics).
+        public int HoleTiles = -1, HoleChunks;
+        public string HoleRule;
+        public readonly List<string> HoleChunkLines = new List<string>();
         public bool DarkDecalRule = true;
         /// settings.uv1InUv4: the models' meshes carry GW2's UV1 in UV4 too (false in an older export).
         public bool Uv1InUv4;
@@ -246,7 +273,14 @@ namespace Castlemist
             public int Flags;
             public bool Spot;
             public long[] Layers;   // 2026-10-26: mapLights.lights[].layers (the laye chunk's ids); null = none
+            /// WP10: mapLights.lights[].curve (WP07): the intensity curve's type (1 = steady) and noise; 1 / 0 without one.
+            public int CurveType = 1;
+            public double CurveNoise;
+            public double CurveGust, CurveGustFreq, CurveAmplitude = 1, CurvePhase, CurveOffset;
+            public bool Flickers { get { return CurveType != 1 || CurveNoise > 0; } }
         }
+        /// WP10: mapLights.portalLights / volumeLights (WP07): record counts; castlemist does not place them yet.
+        public int PortalLights, VolumeLights;
 
         public sealed class ModelEntry
         {
@@ -299,6 +333,7 @@ namespace Castlemist
             public double[] Lod; // instances[].lod (Task 15b): its own switch distances, model units; null = the model's
             public long[] Layers; // instances[].layers (2026-10-25): the laye chunk's layer ids; null = none
             public double[] Color; // instances[].color (2026-10-27): the prop's colour bytes as stored (B, G, R, A, UNPROVEN); null = neutral
+            public long[] Blit;    // instances[].blit (2026-11-10): prp2 blitTextures fileIds (0 = no swap); null = none (PropBlits)
         }
 
         public sealed class CellEntry
@@ -430,6 +465,23 @@ namespace Castlemist
             }
         }
 
+        public sealed class WaterSurface { public double Z; public long Flags; public double[] Points; }
+        /// WP09 (2026-11-20): water.data.volumes (havk waterVolumes), map space: an outline (x,y pairs) and a vertical range
+        /// [top, bottom] in GW2 z (down). Each raised surface's z is the top of one volume (Lowland Shore 8/8, Syntri 2/2);
+        /// the others sit under water drawn by props. UNPROVEN that GW2 uses them as its swim volumes.
+        public sealed class WaterVolume { public string Guid, Name; public long Flags; public double Top, Bottom; public double[] Points; }
+        /// Issue 7 (2026-11-20): water.data.rivers (the `rive` chunk, WP07), as stored: map-space centreline points (x,y,z
+        /// triples), the river's properties bag and one bag per reach (points - 1 reaches). A bag entry is {type: an unnamed
+        /// hash, val: a qword (decimal string; a float's bits sit in the low 32), strVal: a fileId or 0}. GW2Rivers reads it.
+        public sealed class RiverProp { public uint Type; public ulong Val; public long StrVal; }
+        public sealed class WaterRiver
+        {
+            public string Guid, Name;
+            public double[] Points;
+            public List<RiverProp> Properties = new List<RiverProp>();
+            public List<List<RiverProp>> Reaches = new List<List<RiverProp>>();
+        }
+
         public sealed class WaterEntry
         {
             public bool Plane;
@@ -439,6 +491,18 @@ namespace Castlemist
             public double[] BumpTile, BumpSpeed, BumpAngle, Deep;
             public double BumpAmount, Fresnel;
             public bool HasMaterial;
+            /// 2026-11-04: the rest of the preset the GW2 Water shader reads (water.shallow,
+            /// water.depthAttenuation; material bumpScale, distortAmount, pattern*), as stored.
+            public double[] Shallow, BumpScale, PatternColor;
+            public double DepthAttenuation, DistortAmount, PatternTile, PatternSpeed, PatternAngle, PatternEdge;
+            /// 2026-11-20: material foamColor0 / foamColor1 (rgba) and foamDepthAttenuation, as stored (the shore wash).
+            public double[] FoamColor0, FoamColor1;
+            public double FoamDepthAttenuation;
+            /// 2026-11-11: water.surfaces (watr waterSurfaces), map space: each its z and outline (x,y pairs).
+            public List<WaterSurface> Surfaces = new List<WaterSurface>();
+            public List<WaterVolume> Volumes = new List<WaterVolume>();
+            /// Issue 7: water.data.rivers; null when the manifest has no water.data.rivers (an export before WP07).
+            public List<WaterRiver> Rivers;
         }
 
         public sealed class SkyEntry
@@ -492,6 +556,20 @@ namespace Castlemist
             public string Name;
             public HazeEntry Haze;
             public double[] BoundsUnity;   // [minX, minZ, maxX, maxZ], GW2 units, Unity frame
+            // 2026-11-10: the zone's own night haze, post effect, lighting rig and shapes (EnvZones)
+            public HazeEntry HazeNight;
+            public EffectEntry Effect, EffectNight;
+            public readonly List<EnvLight> Lights = new List<EnvLight>(), LightsNight = new List<EnvLight>();
+            public readonly List<ZoneShape> Shapes = new List<ZoneShape>();
+        }
+
+        /// environment.zones[].shapes[]: a polygon (map units: Unity x = map x, Unity z = map y), its vertical band
+        /// (Unity up, map units; null = unbounded) and fades (map units).
+        public sealed class ZoneShape
+        {
+            public readonly List<double[]> Points = new List<double[]>();
+            public double[] YRange;
+            public double FadeInner, FadeOuter;
         }
 
         /// environment.wind: dataGlobal->wind[] of the day slot, the raw bytes (gustSpeed null before V30).
@@ -511,6 +589,8 @@ namespace Castlemist
             public HazeEntry Haze;       // null
             public EffectEntry Effect;   // null
             public readonly List<EnvZone> Zones = new List<EnvZone>();
+            // environment.overrides (2026-11-10): dataOverrideArray, whole-map presets by name (no shapes)
+            public readonly List<EnvZone> Overrides = new List<EnvZone>();
         }
 
         static double? OptNumN(JObj o, string k) { return o.IsNull(k) ? (double?)null : o.Num(k); }
@@ -543,36 +623,137 @@ namespace Castlemist
                     Speed = (int)w.OptNum("speed", 0), Gust = (int)w.OptNum("gust", 0), GustFreq = (int)w.OptNum("gustFreq", 0),
                     GustSpeed = w.IsNull("gustSpeed") ? (int?)null : (int)w.Num("gustSpeed"),
                 };
-            JObj fx = e.OptObj("effect");
-            if (fx != null)
-            {
-                var f = new EffectEntry
-                {
-                    Glow = fx.OptVec("glow", 4), GlowLevel = fx.OptVec("glowLevel", 4),
-                    TintColor = fx.OptVec("tintColor", 4), TintTargetColor = fx.OptVec("tintTargetColor", 4),
-                    GlowAmplify = OptNumN(fx, "glowAmplify"), TintAmount = OptNumN(fx, "tintAmount"), TintFocus = OptNumN(fx, "tintFocus"),
-                    Saturation = OptNumN(fx, "saturation"), FocalDepth = OptNumN(fx, "focalDepth"), FocalRange = OptNumN(fx, "focalRange"),
-                    SsaoAmount = OptNumN(fx, "ssaoAmount"), SsaoBrighten = OptNumN(fx, "ssaoBrighten"),
-                    SsaoContrast = OptNumN(fx, "ssaoContrast"), SsaoSunScale = OptNumN(fx, "ssaoSunScale"),
-                    Flags = fx.IsNull("flags") ? (long?)null : fx.Long("flags"),
-                    ClutFileId = fx.IsNull("clutFileId") ? (long?)null : fx.Long("clutFileId"),
-                    Clut = fx.OptStr("clut"),
-                };
-                JObj cl = fx.OptObj("clutLayout");
-                if (cl != null)
-                    f.ClutLayout = new ClutLayout { Width = (int)cl.OptNum("width", 0), Height = (int)cl.OptNum("height", 0),
-                                                    Size = (int)cl.OptNum("size", 0), Kind = cl.OptStr("kind") };
-                env.Effect = f;
-            }
+            env.Effect = ParseEffect(e.OptObj("effect"));
+            foreach (JObj z in e.Objs("overrides")) env.Overrides.Add(ParseZoneBlock(z));
             foreach (JObj z in e.Objs("zones"))
-                env.Zones.Add(new EnvZone { Name = z.OptStr("name"), Haze = ParseHaze(z.OptObj("haze")), BoundsUnity = z.OptVec("boundsUnity", 4) });
+            {
+                EnvZone ez = ParseZoneBlock(z);
+                if (z.Touch("shapes") && z.Raw.TryGetValue("shapes", out object so) && so is List<object> sl)
+                    foreach (object sh in sl)
+                    {
+                        if (!(sh is Dictionary<string, object> sd) || !(sd.TryGetValue("points", out object po) && po is List<object> pl)) continue;
+                        var zs = new ZoneShape();
+                        foreach (object pt in pl)
+                            if (pt is List<object> xy && xy.Count >= 2) zs.Points.Add(new[] { System.Convert.ToDouble(xy[0]), System.Convert.ToDouble(xy[1]) });
+                        if (sd.TryGetValue("yRange", out object yo) && yo is List<object> yl && yl.Count == 2)
+                            zs.YRange = new[] { System.Convert.ToDouble(yl[0]), System.Convert.ToDouble(yl[1]) };
+                        if (sd.TryGetValue("fadeInner", out object fi) && fi != null) zs.FadeInner = System.Convert.ToDouble(fi);
+                        if (sd.TryGetValue("fadeOuter", out object fo) && fo != null) zs.FadeOuter = System.Convert.ToDouble(fo);
+                        ez.Shapes.Add(zs);
+                    }
+                env.Zones.Add(ez);
+            }
             return env;
+        }
+
+        /// A zone or override block's name, haze, effects and lights (both slots).
+        static EnvZone ParseZoneBlock(JObj z)
+        {
+            var ez = new EnvZone { Name = z.OptStr("name"), Haze = ParseHaze(z.OptObj("haze")), BoundsUnity = z.OptVec("boundsUnity", 4),
+                                   HazeNight = ParseHaze(z.OptObj("hazeNight")), Effect = ParseEffect(z.OptObj("effect")),
+                                   EffectNight = ParseEffect(z.OptObj("effectNight")) };
+            foreach (JObj l in z.Objs("lights"))
+                ez.Lights.Add(new EnvLight { Color = l.Vec("color", 3), Intensity = l.OptNum("intensity", 0), UnityForward = l.OptVec("unityForward", 3) });
+            foreach (JObj l in z.Objs("lightsNight"))
+                ez.LightsNight.Add(new EnvLight { Color = l.Vec("color", 3), Intensity = l.OptNum("intensity", 0), UnityForward = l.OptVec("unityForward", 3) });
+            return ez;
+        }
+
+        static EffectEntry ParseEffect(JObj fx)
+        {
+            if (fx == null) return null;
+            var f = new EffectEntry
+            {
+                Glow = fx.OptVec("glow", 4), GlowLevel = fx.OptVec("glowLevel", 4),
+                TintColor = fx.OptVec("tintColor", 4), TintTargetColor = fx.OptVec("tintTargetColor", 4),
+                GlowAmplify = OptNumN(fx, "glowAmplify"), TintAmount = OptNumN(fx, "tintAmount"), TintFocus = OptNumN(fx, "tintFocus"),
+                Saturation = OptNumN(fx, "saturation"), FocalDepth = OptNumN(fx, "focalDepth"), FocalRange = OptNumN(fx, "focalRange"),
+                SsaoAmount = OptNumN(fx, "ssaoAmount"), SsaoBrighten = OptNumN(fx, "ssaoBrighten"),
+                SsaoContrast = OptNumN(fx, "ssaoContrast"), SsaoSunScale = OptNumN(fx, "ssaoSunScale"),
+                Flags = fx.IsNull("flags") ? (long?)null : fx.Long("flags"),
+                ClutFileId = fx.IsNull("clutFileId") ? (long?)null : fx.Long("clutFileId"),
+                Clut = fx.OptStr("clut"),
+            };
+            JObj cl = fx.OptObj("clutLayout");
+            if (cl != null)
+                f.ClutLayout = new ClutLayout { Width = (int)cl.OptNum("width", 0), Height = (int)cl.OptNum("height", 0),
+                                                Size = (int)cl.OptNum("size", 0), Kind = cl.OptStr("kind") };
+            return f;
         }
 
         public sealed class ProbeEntry
         {
             public string Glb, Fbx;   // Fbx may be null
             public double[] Map, Unity;  // Unity: map_to_unity(map), root-relative map units
+        }
+
+        /// Every normalised path in the manifest ("manifest.cells[].instances[].clip"), for the import report's
+        /// list of data the importer never reads (exhaustive importer WP03, 2026-11-19).
+        public HashSet<string> AllPaths;
+
+        static void CollectPaths(object o, string path, HashSet<string> into)
+        {
+            var d = o as Dictionary<string, object>;
+            if (d != null)
+            {
+                foreach (var kv in d) { string p = path + "." + kv.Key; into.Add(p); CollectPaths(kv.Value, p, into); }
+                return;
+            }
+            var a = o as List<object>;
+            if (a == null) return;
+            var seen = new HashSet<string>(StringComparer.Ordinal);
+            foreach (object x in a)
+            {
+                var xd = x as Dictionary<string, object>;
+                if (xd == null) continue;
+                // Arrays of objects: the keys of every element, once ("[]").
+                foreach (var kv in xd)
+                {
+                    string p = path + "[]." + kv.Key;
+                    if (seen.Add(p)) into.Add(p);
+                    CollectPaths(kv.Value, p, into);
+                }
+            }
+        }
+
+        /// Issue 7: water.data.rivers (see WaterRiver); also used on another export's manifest by GW2Rivers' menu.
+        public static List<WaterRiver> ParseRivers(JObj waterData)
+        {
+            var list = new List<WaterRiver>();
+            foreach (JObj rv in waterData.Objs("rivers"))
+            {
+                List<object> pts = rv.OptArr("points");
+                var pa = new double[pts.Count];
+                for (int i = 0; i < pa.Length; ++i) pa[i] = Convert.ToDouble(pts[i], CultureInfo.InvariantCulture);
+                var r = new WaterRiver { Guid = rv.OptStr("guid"), Name = rv.OptStr("name") ?? "", Points = pa };
+                r.Properties = RiverBag(rv.Objs("properties"));
+                // each reach is the property bag itself (a list of {type, val, strVal}), as the exporter writes it
+                List<object> reaches = rv.OptArr("reaches");
+                for (int ri = 0; reaches != null && ri < reaches.Count; ++ri)
+                {
+                    var bag = new List<JObj>();
+                    if (reaches[ri] is List<object> items)
+                        for (int k = 0; k < items.Count; ++k)
+                            if (items[k] is Dictionary<string, object> d) bag.Add(new JObj(d, rv.Path + ".reaches[" + ri + "][" + k + "]"));
+                    r.Reaches.Add(RiverBag(bag));
+                }
+                list.Add(r);
+            }
+            return list;
+        }
+
+        static List<RiverProp> RiverBag(IEnumerable<JObj> entries)
+        {
+            var bag = new List<RiverProp>();
+            foreach (JObj e in entries)
+            {
+                var p = new RiverProp { Type = (uint)e.OptNum("type", 0) };
+                if (e.Touch("val") && e.Raw.TryGetValue("val", out object v) && v != null)
+                    p.Val = v is string vs ? ulong.Parse(vs, CultureInfo.InvariantCulture) : (ulong)Convert.ToDouble(v, CultureInfo.InvariantCulture);
+                p.StrVal = e.IsNull("strVal") ? 0 : (long)e.OptNum("strVal", 0);
+                bag.Add(p);
+            }
+            return bag;
         }
 
         public static WorldManifest Parse(string text)
@@ -583,6 +764,9 @@ namespace Castlemist
             JObj r = JObj.Root(parsed, "manifest");
 
             var m = new WorldManifest();
+            JObj.Touched = new HashSet<string>(StringComparer.Ordinal);
+            m.AllPaths = new HashSet<string>(StringComparer.Ordinal);
+            CollectPaths(parsed, "manifest", m.AllPaths);
             string format = r.OptStr("format");
             if (format != Format)
                 throw new ManifestException("manifest.format: '" + format + "' is not '" + Format + "'");
@@ -621,6 +805,19 @@ namespace Castlemist
 
             JObj terrain = r.OptObj("terrain");
             m.TerrainPresent = terrain != null && terrain.Bool("present", false);
+            JObj th = terrain != null ? terrain.OptObj("holes") : null;
+            if (th != null)
+            {
+                m.HoleTiles = (int)th.OptNum("holeTiles", 0);
+                m.HoleChunks = (int)th.OptNum("holeChunks", 0);
+                m.HoleRule = th.OptStr("rule");
+                foreach (JObj hc in th.Objs("chunks"))
+                {
+                    List<object> at = hc.Arr("chunk");
+                    m.HoleChunkLines.Add("chunk " + string.Join(",", at) + ": " + (int)hc.OptNum("tiles", 0) + " tile(s), flags " +
+                                         (int)hc.OptNum("chunkFlags", 0) + ", " + (hc.OptStr("status") ?? "?"));
+                }
+            }
 
             foreach (JObj mo in r.Objs("models"))
             {
@@ -658,8 +855,12 @@ namespace Castlemist
                 m.Models.Add(e);
             }
 
+            // 2026-12-05 (R15-7): a cell id names one cell. The refresh plans, places and records cells by id, so a
+            // repeated id is rejected here, before an import or refresh changes anything.
+            var cellIds = new HashSet<string>(StringComparer.Ordinal);
             foreach (JObj c in r.Objs("cells"))
             {
+                if (!cellIds.Add(c.Str("id"))) throw new ManifestException(c.Path + ".id: cell id '" + c.Str("id") + "' appears more than once in manifest.cells");
                 var cell = new CellEntry
                 {
                     Id = c.Str("id"),
@@ -695,9 +896,11 @@ namespace Castlemist
                         Clip = inst.OptStr("clip"),
                         M = inst.OptVec("m", 16),
                         Lod = inst.OptVec("lod", 2),
-                        Layers = inst.Raw.TryGetValue("layers", out object lo) && lo is List<object> ll && ll.Count > 0
+                        Layers = inst.Touch("layers") && inst.Raw.TryGetValue("layers", out object lo) && lo is List<object> ll && ll.Count > 0
                             ? ll.ConvertAll(x => x is double d ? (long)d : x is long l ? l : -1L).ToArray() : null,
                         Color = inst.OptVec("color", 4),
+                        Blit = inst.Touch("blit") && inst.Raw.TryGetValue("blit", out object bo) && bo is List<object> bl && bl.Count > 0
+                            ? bl.ConvertAll(x => x is double d ? (long)d : x is long l ? l : 0L).ToArray() : null,
                     });
                 }
                 m.Cells.Add(cell);
@@ -779,18 +982,50 @@ namespace Castlemist
             JObj water = r.OptObj("water");
             if (water != null)
             {
-                m.Water = new WaterEntry { Plane = water.Bool("plane", false), Z = water.OptNum("z", 0), Deep = water.OptVec("deep", 4) };
+                m.Water = new WaterEntry { Plane = water.Bool("plane", false), Z = water.OptNum("z", 0), Deep = water.OptVec("deep", 4),
+                    Shallow = water.OptVec("shallow", 4), DepthAttenuation = water.OptNum("depthAttenuation", 0) };
+                if (water.Has("surfaces") && !water.IsNull("surfaces"))
+                    foreach (JObj sf in water.Objs("surfaces"))
+                    {
+                        List<object> pts = sf.OptArr("points");
+                        var pa = new double[pts != null ? pts.Count : 0];
+                        for (int i = 0; i < pa.Length; ++i) pa[i] = Convert.ToDouble(pts[i], CultureInfo.InvariantCulture);
+                        m.Water.Surfaces.Add(new WaterSurface { Z = sf.OptNum("z", 0), Flags = (long)sf.OptNum("flags", 0), Points = pa });
+                    }
+                JObj wd = water.OptObj("data");
+                if (wd != null && wd.Has("volumes") && !wd.IsNull("volumes"))
+                    foreach (JObj v in wd.Objs("volumes"))
+                    {
+                        List<object> pts = v.OptArr("vertices"), vr = v.OptArr("verticalRange");
+                        var pa = new double[pts != null ? pts.Count : 0];
+                        for (int i = 0; i < pa.Length; ++i) pa[i] = Convert.ToDouble(pts[i], CultureInfo.InvariantCulture);
+                        if (vr == null || vr.Count < 2) continue;
+                        double a = Convert.ToDouble(vr[0], CultureInfo.InvariantCulture), b = Convert.ToDouble(vr[1], CultureInfo.InvariantCulture);
+                        m.Water.Volumes.Add(new WaterVolume { Guid = v.OptStr("guid"), Name = v.OptStr("name"), Flags = (long)v.OptNum("flags", 0),
+                                                              Top = Math.Min(a, b), Bottom = Math.Max(a, b), Points = pa });
+                    }
+                if (wd != null && wd.Has("rivers") && !wd.IsNull("rivers")) m.Water.Rivers = ParseRivers(wd);
                 JObj wm = water.OptObj("material");
                 if (wm != null)
                 {
                     m.Water.HasMaterial = true;
-                    if (wm.Raw.TryGetValue("textures", out object to) && to is List<object> tl)
+                    if (wm.Touch("textures") && wm.Raw.TryGetValue("textures", out object to) && to is List<object> tl)
                         foreach (object t in tl) m.Water.Textures.Add(t as string);
                     m.Water.BumpTile = wm.OptVec("bumpTile", 2);
                     m.Water.BumpSpeed = wm.OptVec("bumpSpeed", 2);
                     m.Water.BumpAngle = wm.OptVec("bumpAngle", 2);
                     m.Water.BumpAmount = wm.OptNum("bumpAmount", 0);
                     m.Water.Fresnel = wm.OptNum("fresnel", 3);
+                    m.Water.BumpScale = wm.OptVec("bumpScale", 2);
+                    m.Water.DistortAmount = wm.OptNum("distortAmount", 0);
+                    m.Water.PatternColor = wm.OptVec("patternColor", 4);
+                    m.Water.PatternTile = wm.OptNum("patternTile", 0);
+                    m.Water.PatternSpeed = wm.OptNum("patternSpeed", 0);
+                    m.Water.PatternAngle = wm.OptNum("patternAngle", 0);
+                    m.Water.PatternEdge = wm.OptNum("patternEdge", 0);
+                    m.Water.FoamColor0 = wm.OptVec("foamColor0", 4);
+                    m.Water.FoamColor1 = wm.OptVec("foamColor1", 4);
+                    m.Water.FoamDepthAttenuation = wm.OptNum("foamDepthAttenuation", 0);
                 }
             }
 
@@ -825,16 +1060,27 @@ namespace Castlemist
 
             JObj ml = r.OptObj("mapLights");
             if (ml != null)
+            {
+                m.PortalLights = (int)ml.OptNum("portalLights", 0);
+                m.VolumeLights = (int)ml.OptNum("volumeLights", 0);
                 foreach (JObj l in ml.Objs("lights"))
+                {
+                    JObj cv = l.OptObj("curve");
                     m.MapLights.Add(new MapLight
                     {
+                        CurveType = cv != null ? (int)cv.OptNum("type", 1) : 1,
+                        CurveNoise = cv != null ? cv.OptNum("noise", 0) : 0,
+                        CurveGust = cv != null ? cv.OptNum("gust", 0) : 0, CurveGustFreq = cv != null ? cv.OptNum("gustFreq", 0) : 0,
+                        CurveAmplitude = cv != null ? cv.OptNum("amplitude", 1) : 1, CurvePhase = cv != null ? cv.OptNum("phase", 0) : 0, CurveOffset = cv != null ? cv.OptNum("offset", 0) : 0,
                         Unity = l.Vec("unity", 3), Color = l.Vec("color", 3), Intensity = l.OptNum("intensity", 0),
                         Near = l.OptNum("near", 0), Far = l.OptNum("far", 0), Flags = (int)l.OptNum("flags", 0),
                         Spot = l.Bool("spot", false), UnityDirection = l.OptVec("unityDirection", 3),
                         InnerAngle = l.OptNum("innerAngle", 0), OuterAngle = l.OptNum("outerAngle", 0),
-                        Layers = l.Raw.TryGetValue("layers", out object llo) && llo is List<object> lll && lll.Count > 0
+                        Layers = l.Touch("layers") && l.Raw.TryGetValue("layers", out object llo) && llo is List<object> lll && lll.Count > 0
                             ? lll.ConvertAll(x => x is double d ? (long)d : x is long n ? n : -1L).ToArray() : null,
                     });
+                }
+            }
 
             JObj env = r.OptObj("environment");
             if (env != null) m.Environment = ParseEnvironment(env);
@@ -874,6 +1120,7 @@ namespace Castlemist
         {
             public string File;  // relative to the model folder (a world export's: ../../textures/gen/<sha1>_<Role>.png)
             public int Uv;
+            public string MetalSource;   // packed maps: sources.metal ("conduct", "mtlness", "<mask>.R", ...); null otherwise
         }
 
         public sealed class BlendRaw
@@ -883,9 +1130,87 @@ namespace Castlemist
             public int SrcRgb, DstRgb, SrcA, DstA, EqRgb, EqA;
         }
 
+        /// 2026-11-19 (exhaustive importer WP05): a materials.json map whose reads are recorded into the entry's
+        /// Used set ("gw2:difcol", "map:decal", ...), so a build can report the data it left unread. Hides
+        /// ContainsKey / TryGetValue / the indexer; writes and enumeration are not recorded.
+        public sealed class ReadTracked<V> : Dictionary<string, V>
+        {
+            readonly HashSet<string> used;
+            readonly string prefix;
+            public ReadTracked(HashSet<string> used, string prefix, IEqualityComparer<string> cmp) : base(cmp) { this.used = used; this.prefix = prefix; }
+            public new bool ContainsKey(string k) { used.Add(prefix + k); return base.ContainsKey(k); }
+            public new bool TryGetValue(string k, out V v) { used.Add(prefix + k); return base.TryGetValue(k, out v); }
+            public new V this[string k] { get { used.Add(prefix + k); return base[k]; } set { base[k] = value; } }
+        }
+
+        /// The same for maps.extras / maps.cubemaps: an element reached by index, Find or FindAll is recorded by role.
+        public sealed class ExtraList : List<Extra>
+        {
+            readonly HashSet<string> used;
+            readonly string prefix;
+            public ExtraList(HashSet<string> used, string prefix) { this.used = used; this.prefix = prefix; }
+            void Rec(Extra x) { if (x != null) used.Add(prefix + x.Role); }
+            public new Extra this[int i] { get { Extra x = base[i]; Rec(x); return x; } set { base[i] = value; } }
+            public new Extra Find(Predicate<Extra> m) { Extra x = base.Find(m); Rec(x); return x; }
+            public new List<Extra> FindAll(Predicate<Extra> m) { List<Extra> l = base.FindAll(m); foreach (Extra x in l) Rec(x); return l; }
+        }
+
         public sealed class MaterialEntry
         {
+            /// What the material builder read of this entry (see ReadTracked); cleared when a build starts.
+            public readonly HashSet<string> Used = new HashSet<string>(StringComparer.Ordinal);
+
+            public MaterialEntry()
+            {
+                Maps = new ReadTracked<MapRef>(Used, "map:", StringComparer.Ordinal);
+                Extras = new ExtraList(Used, "extra:");
+                Gw2 = new ReadTracked<double>(Used, "gw2:", StringComparer.Ordinal);
+                Gw2Vectors = new ReadTracked<double[]>(Used, "gw2:", StringComparer.Ordinal);
+                Cubemaps = new ExtraList(Used, "cube:");
+                LayerConstants = new ReadTracked<Color32Value>(Used, "lc:", StringComparer.Ordinal);
+            }
+
+            /// The data this entry carries that the last build did not read: gw2 constants, map roles, extras,
+            /// cubemaps and placeholder-layer constants (constants the exporter already folded in, speccp and
+            /// envcr through specularTint / reflectionTint, count as read).
+            public List<string> Unread()
+            {
+                var res = new List<string>();
+                foreach (string k in ((Dictionary<string, double>)Gw2).Keys.Concat(((Dictionary<string, double[]>)Gw2Vectors).Keys).Distinct())
+                {
+                    if ((k == "speccp" && SpecularTint != null) || (k == "envcr" && ReflectionTint != null)) continue;
+                    if (!Used.Contains("gw2:" + k)) res.Add("gw2:" + k);
+                }
+                foreach (string k in ((Dictionary<string, MapRef>)Maps).Keys) if (!Used.Contains("map:" + k)) res.Add("map:" + k);
+                foreach (Extra x in (List<Extra>)Extras) if (x != null && !Used.Contains("extra:" + x.Role)) res.Add("extra:" + x.Role);
+                foreach (Extra x in (List<Extra>)Cubemaps) if (x != null && !Used.Contains("cube:" + x.Role)) res.Add("cube:" + x.Role);
+                foreach (string k in ((Dictionary<string, Color32Value>)LayerConstants).Keys) if (!Used.Contains("lc:" + k)) res.Add("lc:" + k);
+                res.Sort(StringComparer.Ordinal);
+                return res.Distinct().ToList();
+            }
+
             public string Name, FileName, Preset, RenderPreset, Cull;
+            /// 2026-11-19 (exhaustive importer WP08): the exporter's shader facts for this material (what GW2's own
+            /// compiled shader does: docs/research/gw2-shader-facts.md), from the map's shared table; null when the
+            /// export has none (an export before WP07) or the material has no game shader.
+            public string ShaderFactsRef;
+            public Dictionary<string, object> Facts;
+            /// WP08: when nothing handles this AMAT by id but GW2 draws it with the very pixel shader of one AMAT that
+            /// something does (Editor/Data/amat_twins.json, tools/world/amat_twins.py), Amat is that AMAT and TwinOf the
+            /// export's own id (0: not a twin). Its constants and textures are still its own.
+            public long TwinOf;
+
+            /// A string at a path in Facts ("alpha", "output"), or null.
+            public string FactStr(params string[] path)
+            {
+                object o = Facts;
+                foreach (string k in path)
+                {
+                    var d = o as Dictionary<string, object>;
+                    if (d == null || !d.TryGetValue(k, out o)) return null;
+                }
+                return o as string;
+            }
             /// The material's content key (Task 15d); null in an export before it.
             public string Key;
             public bool UsedByMeshes = true, Exact = true;
@@ -896,7 +1221,7 @@ namespace Castlemist
             public double AlphaCutoff = 0.25;
             public int RenderQueueOffset;
             /// Role ("baseColor", "normal", "packed", "emissionMap", ...) -> map.
-            public readonly Dictionary<string, MapRef> Maps = new Dictionary<string, MapRef>();
+            public readonly ReadTracked<MapRef> Maps;
             public bool HasEmission;
             public double[] EmissionColor;  // sRGB, 0..1
             public double EmissionStrength;
@@ -904,7 +1229,7 @@ namespace Castlemist
             public bool HasRim, HasProjector, HasExtras;
             /// maps.extras[] with a file: the layers castlemist ships raw, with their role and
             /// hinted use ("detail-multiply2x" for a mod layer).
-            public readonly List<Extra> Extras = new List<Extra>();
+            public readonly ExtraList Extras;
             /// The shader profile castlemist matched ("default" when the AMAT is not in its table).
             public string Profile;
             /// The material's AMAT (GW2 shader) fileId; 0 when the export had none.
@@ -912,8 +1237,8 @@ namespace Castlemist
             /// materials.json cloth: the GW2 cloth using this material (its windiest piece), or null.
             public double? ClothWind, ClothRigidness;
             /// gw2: the named material constants (x); gw2Vectors: their whole float4 (empty in an older export).
-            public readonly Dictionary<string, double> Gw2 = new Dictionary<string, double>(StringComparer.Ordinal);
-            public readonly Dictionary<string, double[]> Gw2Vectors = new Dictionary<string, double[]>(StringComparer.Ordinal);
+            public readonly ReadTracked<double> Gw2;
+            public readonly ReadTracked<double[]> Gw2Vectors;
             /// texTransforms: the MODL per-UV-set animation, as stored (empty in an older export).
             public readonly List<TexTransform> TexTransforms = new List<TexTransform>();
             /// constAnims: the constants a clip animates (ModelAnimationData.matConstAnim), per clip.
@@ -923,11 +1248,11 @@ namespace Castlemist
 
             public Extra ExtraOf(string role) { return Extras.Find(x => x.Role == role); }
             /// The DDS cubemap layers (maps.cubemaps; the water 3121604's projection / reflect).
-            public readonly List<Extra> Cubemaps = new List<Extra>();
+            public readonly ExtraList Cubemaps;
             public Extra CubeOf(string role) { return Cubemaps.Find(x => x.Role == role); }
 
             /// maps.layerConstants: layers whose texture is a placeholder for one colour, role -> RGBA 0..1.
-            public readonly Dictionary<string, Color32Value> LayerConstants = new Dictionary<string, Color32Value>(StringComparer.Ordinal);
+            public readonly ReadTracked<Color32Value> LayerConstants;
 
             /// Constant `name` component `c` (0..3): gw2Vectors when present, else gw2 for x, else `fallback`.
             public double Const(string name, int c, double fallback)
@@ -993,6 +1318,30 @@ namespace Castlemist
             "distortion", "decal", "decalMask", "alphaMask",
         };
 
+        // The map's shader facts table (castlemist-shader-facts v1: {facts: {ref: shaderFacts}}), parsed once per file.
+        static readonly Dictionary<string, KeyValuePair<DateTime, Dictionary<string, object>>> factsCache =
+            new Dictionary<string, KeyValuePair<DateTime, Dictionary<string, object>>>(StringComparer.OrdinalIgnoreCase);
+
+        static Dictionary<string, object> FactsTable(string materialsPath, string rel)
+        {
+            if (string.IsNullOrEmpty(rel) || string.IsNullOrEmpty(materialsPath)) return null;
+            string dir = System.IO.Path.GetDirectoryName(materialsPath);
+            if (string.IsNullOrEmpty(dir)) return null;
+            string p = System.IO.Path.GetFullPath(System.IO.Path.Combine(dir, rel));
+            if (!System.IO.File.Exists(p)) return null;
+            DateTime t = System.IO.File.GetLastWriteTimeUtc(p);
+            if (factsCache.TryGetValue(p, out var c) && c.Key == t) return c.Value;
+            Dictionary<string, object> facts = null;
+            try
+            {
+                var root = MiniJson.Parse(System.IO.File.ReadAllText(p)) as Dictionary<string, object>;
+                if (root != null && root.TryGetValue("facts", out object fo)) facts = fo as Dictionary<string, object>;
+            }
+            catch (FormatException) { facts = null; }
+            factsCache[p] = new KeyValuePair<DateTime, Dictionary<string, object>>(t, facts);
+            return facts;
+        }
+
         public static MaterialsFile Parse(string text, string what)
         {
             object parsed;
@@ -1000,6 +1349,7 @@ namespace Castlemist
             catch (FormatException e) { throw new ManifestException(what + ": " + e.Message); }
             JObj r = JObj.Root(parsed, what);
             var f = new MaterialsFile { Poiyomi = r.OptStr("poiyomi") };
+            Dictionary<string, object> factsTable = FactsTable(what, r.OptStr("shaderFactsFile"));
             foreach (JObj m in r.Objs("materials"))
             {
                 var e = new MaterialEntry
@@ -1032,7 +1382,8 @@ namespace Castlemist
                     {
                         JObj mr = maps.OptObj(role);
                         if (mr == null || mr.IsNull("file")) continue;
-                        e.Maps[role] = new MapRef { File = mr.Str("file"), Uv = (int)mr.OptNum("uv", 0) };
+                        e.Maps[role] = new MapRef { File = mr.Str("file"), Uv = (int)mr.OptNum("uv", 0),
+                                                    MetalSource = mr.OptObj("sources")?.OptStr("metal") };
                     }
                     e.HasExtras = maps.OptArr("extras").Count > 0;
                     foreach (JObj lc in maps.Objs("layerConstants"))
@@ -1070,6 +1421,10 @@ namespace Castlemist
                 }
                 e.Profile = m.OptStr("profile");
                 e.Amat = m.IsNull("amat") ? 0 : (long)m.OptNum("amat", 0);
+                e.ShaderFactsRef = m.OptStr("shaderFactsRef");
+                if (e.ShaderFactsRef != null && factsTable != null && factsTable.TryGetValue(e.ShaderFactsRef, out object fo))
+                    e.Facts = fo as Dictionary<string, object>;
+                AmatTwins.Apply(e);
                 JObj cloth = m.OptObj("cloth");
                 if (cloth != null)
                 {
@@ -1132,6 +1487,8 @@ namespace Castlemist
                 e.ReflectionTint = m.OptVec("reflectionTint", 3);
                 e.HasRim = !m.IsNull("rim");
                 e.HasProjector = !m.IsNull("projector");
+                JObj pj = m.OptObj("projector");   // census r6: the projector map (Castlemist/GW2 _R6Proj)
+                if (pj != null && !pj.IsNull("file")) e.Maps["projector"] = new MapRef { File = pj.Str("file"), Uv = (int)pj.OptNum("uv", 0) };
                 e.Warnings.AddRange(m.Strings("warnings"));
                 f.Materials.Add(e);
             }

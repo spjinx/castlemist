@@ -57,6 +57,7 @@ namespace Castlemist
     public static class NpcImporter
     {
         public const string RootName = "GW2 NPC Models";
+        const float NpcSoundReach = 120f;   // metres: an NPC's ambience (bossambience: 100 m) is not capped like a prop's
 
         [MenuItem("Castlemist/Import NPC Model Folder (at the Scene view)...")]
         static void Menu()
@@ -92,7 +93,7 @@ namespace Castlemist
 
             GameObject env = ImmersiveLighting.EnvRoot();
             if (env == null) return "npc " + name + ": no GW2_<id>_Environment root in the open scene";
-            GameObject mapRoot = env.scene.GetRootGameObjects().FirstOrDefault(g => g.name == env.name.Replace("_Environment", ""));
+            GameObject mapRoot = MapRoots.All(env.scene).FirstOrDefault(g => g.name == env.name.Replace("_Environment", ""));
             float unityScale = mapRoot != null ? mapRoot.transform.localScale.x : 0.0254f;
 
             // Materials, as WorldImporter.Materials (one .mat per entry, Blender's names remapped).
@@ -134,8 +135,9 @@ namespace Castlemist
             mi.animationType = ModelImporterAnimationType.Generic;
             mi.importAnimation = true;
             mi.SaveAndReimport();
-            ModelImporterClipAnimation[] clips = mi.clipAnimations;
-            if (clips == null || clips.Length == 0) clips = mi.defaultClipAnimations;
+            // The .fbx's own takes, not the importer's saved list: re-exported with another clip set, the saved one
+            // (2026-11-03: 97 entries, 23 still matching) left most new takes, ugmidle among them, unimported.
+            ModelImporterClipAnimation[] clips = mi.defaultClipAnimations;
             foreach (ModelImporterClipAnimation ca in clips) ca.loopTime = true;
             mi.clipAnimations = clips;
             mi.SaveAndReimport();
@@ -145,7 +147,9 @@ namespace Castlemist
             // track holds the body at 43 % / 11 % of its rest height on a human, 50 % / 24 % on a charr): played as the
             // default they sank the NPCs into the floor. "madglare" (the human set's standing glare), "lookout08",
             // "npctalk04" (the charr set has no standing idle loop of its own) keep it near rest height.
-            foreach (string want in idle != null ? new[] { idle } : new[] { "madglare", "lookout08", "npctalk04", "ummidleb", "idlepose" })
+            // 2026-11-03: "ugmidle" first, the player characters' own standing idle (8 s, the body at 88 % of rest height on a
+            // charr: looks around, tail swaying), there once the rig's imported animation files load (1706 charr clips).
+            foreach (string want in idle != null ? new[] { idle } : new[] { "ugmidle", "madglare", "lookout08", "npctalk04", "ummidleb", "idlepose" })
                 if ((clip = FindClip(fbx, want)) != null) break;
             if (clip == null) warnings.Add("no idle clip " + (idle ?? "ummidleb/idlepose") + ": bind pose");
             AnimatorController ac = null;
@@ -187,6 +191,15 @@ namespace Castlemist
                 an.runtimeAnimatorController = ac;
                 an.cullingMode = AnimatorCullingMode.CullUpdateTransforms;
                 if (ac != null) WorldImporter.FitSkinnedBounds(inst, ac);
+                // 2026-11-03: the NPC's own sounds (npc-folder writes its AMSP script as <stem>_sounds.json, as a
+                // prop's): its loops (Mad King Thorn's bossambience and burning head) play from load.
+                string soundsPath = folder + "/" + stem + "_sounds.json";
+                if (File.Exists(soundsPath))
+                {
+                    GW2Sounds.Sidecar sc = GW2Sounds.Load(soundsPath);
+                    if (GW2Sounds.SetupInstance(inst, sc, folder, false, null, warnings, true, NpcSoundReach))
+                        warnings.Add(sc.Sounds.Count + " sound(s), loops from load");
+                }
                 Lods(inst);
                 long id;
                 string sidecar = long.TryParse(stem, out id) ? ParticleEffects.SidecarFor(folder, id) : null;
@@ -214,7 +227,8 @@ namespace Castlemist
             Transform old = root.Find(name);
             Vector3 pos;
             Quaternion rot;
-            if (old != null) { pos = old.position; rot = old.rotation; Object.DestroyImmediate(old.gameObject); }
+            Vector3? keepScale = null;   // 2026-11-03: a copy scaled up in the scene (the giant Thorn) keeps its size
+            if (old != null) { pos = old.position; rot = old.rotation; keepScale = old.localScale; Object.DestroyImmediate(old.gameObject); }
             else
             {
                 Physics.SyncTransforms();
@@ -225,7 +239,7 @@ namespace Castlemist
             go.name = name;
             go.transform.position = pos;
             go.transform.rotation = rot;
-            go.transform.localScale = saved.transform.localScale * unityScale;
+            go.transform.localScale = keepScale ?? saved.transform.localScale * unityScale;
             // As WorldImporter's animated props: the controller set on the placed copy (on the saved
             // model-prefab variant the reference read back empty, 2026-11-02).
             Animator placed = go.GetComponent<Animator>();
@@ -285,7 +299,7 @@ namespace Castlemist
             foreach (AnimationClip c in AssetDatabase.LoadAllAssetsAtPath(fbx).OfType<AnimationClip>())
             {
                 if (c.name.StartsWith("__preview__", StringComparison.Ordinal)) continue;
-                if (ClipName(c) == want) return c;
+                if (string.Equals(ClipName(c), want, StringComparison.OrdinalIgnoreCase)) return c;
             }
             return null;
         }

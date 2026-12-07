@@ -83,6 +83,19 @@ keeps a block from before.
 A blended material (ZWrite off) gets `material.SetShaderPassEnabled("ShadowCaster", false)`;
 the shadow pass clips only with `_AlphaTest`.
 
+### Mesh particles (`_MeshParticle`, skill FX, 2026-11-07)
+
+Skill-effect meshes are drawn by one-particle mesh ParticleSystems (`SkillMeshParticles.cs`), not
+skinned renderers. Unity then hands the vertices over in world space (`unity_ObjectToWorld` is
+identity), the normal and tangent through the inverse transpose and normalised, the vertex colour
+x the particle's white (mesh colours must be Color32). The renderer's custom streams put the mesh's
+UV0-3 in TEXCOORD0-3.xy (fillers in .zw) and the particle centre, the object origin, in TEXCOORD5;
+GW2's UV1 is baked into UV1. `_MeshParticle` 1 reads that layout (`GW2 Distort` too); the object
+space some blocks read comes from `_MeshParticleObj`: 1 the object position baked into UV2.xy +
+UV3.x (ripple, rim glow, holo), 3 a volume decal (that position, the normal as object +Z and the
+tangent as object +X: the inverse matrix's rows and their scale), 0 the origin only (tunnel, flow
+edge, projected flow, Distort's flow modes 7 and 10).
+
 ## `Castlemist/GW2 Particle`
 
 The one shader for every ripped GW2 particle (2026-10-22). GW2 draws particles with a small set
@@ -90,7 +103,8 @@ of particle pixel shaders, read here from the AMATs' DXBC (`gw2dat_cli amat --du
 `AMATDBG=1` lists every technique, pass and effect with its blend). Each is a `_PtcShader`
 family, written with GW2's own formulas (`GW2Particle.cginc`'s header): 0 basic (a stand-in),
 1 soft additive, 2 premultiplied, 3 step dissolve, 4 alpha-test fade (+ add layer), 5 flow,
-6 fire (GW2Core's fire block), 7 flow layer. `CastlemistMaterials.BuildParticleMaterial`
+6 fire (GW2Core's fire block), 7 flow layer, 8 nebula, 9 flow scroll (2577355, 2672182: the Void
+Corrupted Axe's tendrils and smoke, read 2026-11-03). `CastlemistMaterials.BuildParticleMaterial`
 picks the family (`FamilyOf`: the material's constants and profile) and warns for an AMAT not
 yet read from the game. Screen-distortion particles (709206, 959502) get `Castlemist/GW2 Distort`.
 
@@ -103,6 +117,7 @@ yet read from the game. Screen-distortion particles (709206, 959502) get `Castle
 | extra `add`, `gw2.addcolr`, `gw2.stepmin` | `_AddTex`, `_AddColor`, `_AddStepMin`, `_UseAddLayer` 1 | 1601524's pass 1 (SrcAlpha / One), the "Always" pass |
 | extra `flow`, `gw2.flow` / `startcl` / `endcl` / `stepcol` | `_FlowTex`, `_Flow`, `_FlowStart`, `_FlowEnd`, `_FlowStep` | flow family (882183) |
 | extras `opacitytile`, `flow`, `gw2.uvscrol` / `flowuv` | `_LayerTex`, `_FlowTex`, `_LayerScroll`, `_LayerFlowUV` | flow layer (1764372) |
+| extras `flow`, `scroll`, `gw2.flow` / `perturb` / `pertscl` | `_FlowTex`, `_LayerTex`, `_Flow`, `_BasePtrb`, `_PtcPertScale` | flow scroll (2577355); the vertex colour holds the parameters, as flow |
 | fx-fire | as `Castlemist/GW2`'s fire block | modes 2 / 3 (977200, 1171331) |
 | `texTransforms[]` UV0 | `_UVAnim0` | |
 
@@ -257,3 +272,5 @@ name the slots.
 | Flow | fx-flow 2591650, 2759298 | flow (parameters in the vertex colour) |
 | Singletons | 3100353 (perturbed normal, cut at 0.25), 1676989 (ramp, step, premultiplied), 80417 (screen layer, ramp RGBA) | as named |
 | Mad King vortex and portal (map 506592, read 2026-10-23) | 55051 (two-texture colour and alpha, texmult animated per clip), 54401 and 500475 / 416173 (reverse-subtract fades, perturbed ghosts), 435467 (tar: layered normals, perturbed diffuse, view ramp; lit), 752360 (refracting edge particles) | twirl; unlit + perturb (MeshFx); tar; `GW2 Distort` `_TintTex` / `_StepVertexAlpha` / `_ParticleRect` |
+| Void weapons (read 2026-11-03: Void Corrupted Axe 3375857) | 2577357 (ps 26: flowed void-tendril and void-rainbow layers, noise mask, fresnel; emissive over the lit colour; picked by its `voidtendrils` / `voidrainbow` maps, on `Castlemist/GW2` in the Poiyomi mode too) | void (`_Void*` from the gw2 constants: bot*, mid*, top*, frs*, nrmlstr) |
+| Holographic armour (read 2026-11-03: Holographic Dragon Helm / Gloves) | 1709900 (ps 18: dye-tinted triplanar scanlines and cloud, screen-space flowed hex and detail, fresnel rim; unlit, premultiplied One / OneMinusSrcAlpha; the bodyfit outfit's Wear builds it from materials.json `holo`) | holo (`_Holo*` from the gw2 constants: slscale, slscrll, cldpowr, addopct, dtlscal, dtlspd, dtlopct, hexopct, flwscal, flowspd, diffade, frnlstr, infrpwr, outfrpw) |

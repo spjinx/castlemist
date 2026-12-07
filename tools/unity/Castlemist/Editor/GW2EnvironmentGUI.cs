@@ -109,6 +109,7 @@ namespace Castlemist
                 Prop("_DistRange", "distRange (d0, d1) GW2 units", "Distance fog from d0 to d1");
                 Prop("_HeightRange", "heightRange (h0, h1) map z", "Height fog; map z is up = -Z");
                 Prop("_DepthCue", "depthCue (per GW2 unit)", "How fast the height fog builds with distance");
+                Prop("_NearFade", "Height haze starts at d0", "castlemist, UNPROVEN: the height fog's depth-cue ramp starts at distRange.x instead of the camera (off = GW2's formula)");
                 Prop("_Amount", "Amount", "1 = GW2's");
                 EndSection();
             }

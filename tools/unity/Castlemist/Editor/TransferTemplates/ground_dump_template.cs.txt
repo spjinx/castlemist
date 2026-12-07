@@ -1,0 +1,2 @@
+using UnityEditor; using UnityEngine;
+public class CmGroundDump { public static string Run(){ var td=AssetDatabase.LoadAssetAtPath<TerrainData>("@@TILE@@"); if(td==null) return "ABORT: no TerrainData @@TILE@@"; int n=td.heightmapResolution; var h=td.GetHeights(0,0,n,n); var b=new byte[n*n*2]; int k=0; for(int z=0;z<n;z++) for(int x=0;x<n;x++){ int v=Mathf.Clamp(Mathf.RoundToInt(h[z,x]*65535f),0,65535); b[k++]=(byte)(v&255); b[k++]=(byte)(v>>8); } return "HDUMP "+n+" "+td.size.x+" "+td.size.y+" B64:"+System.Convert.ToBase64String(b)+":END"; }}

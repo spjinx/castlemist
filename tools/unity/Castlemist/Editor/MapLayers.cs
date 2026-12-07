@@ -172,12 +172,12 @@ namespace Castlemist
             if (group == null) return 0;
             var byName = new Dictionary<string, Transform>();
             foreach (Transform t in group.GetComponentsInChildren<Transform>(true)) if (t != group && !byName.ContainsKey(t.name)) byName[t.name] = t;
-            int made = 0, moved = 0;
+            int moved = 0;
             var containers = new HashSet<Transform>();
-            foreach (WorldManifest.MapLight l in m.MapLights)
+            foreach (KeyValuePair<int, string> kv in GW2Lights.Names(m))   // WP10: MapLights' own numbering, twins skipped
             {
-                if (!(l.Intensity > 0) || l.Far <= 0) continue;
-                string name = GW2Lights.LightName(l, made++);
+                WorldManifest.MapLight l = m.MapLights[kv.Key];
+                string name = kv.Value;
                 long[] ids = GW2Lights.RealLayers(l.Layers);
                 if (ids.Length == 0 || !byName.TryGetValue(name, out Transform t)) continue;
                 Transform parent = GW2Lights.LayerParent(group, ids);

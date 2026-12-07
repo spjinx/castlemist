@@ -16,6 +16,7 @@ namespace Castlemist
         public GW2DayNight dayNight;
         public Slider slider;
         public Text label;                 // "Daylight 75% (held)"
+        public GW2DayNight[] others;       // 2026-11-09: the other zones' clocks (one world, several GW2 maps) follow this one
 
         bool restoring;
         float next, draggedAt = -10f;
@@ -24,6 +25,7 @@ namespace Castlemist
         {
             if (dayNight == null || slider == null || Time.time < next) return;
             next = Time.time + 0.5f;
+            Follow();
             if (Time.time - draggedAt < 1f) return;   // the local drag wins until it settles
             float w = dayNight.Weight();
             restoring = true;
@@ -37,7 +39,21 @@ namespace Castlemist
             if (restoring || dayNight == null) return;
             draggedAt = Time.time;
             dayNight.SetFixedWeight(slider.value);
+            if (others != null) foreach (GW2DayNight o in others) if (o != null) o.SetFixedWeight(slider.value);
             Label(slider.value);
+        }
+
+        /// The player who owns the main clock (the GM who last set it) brings the other zones' clocks in line
+        /// (the menu's "GW2 clock" button only reaches the main one).
+        void Follow()
+        {
+            if (others == null || !VRC.SDKBase.Networking.IsOwner(dayNight.gameObject)) return;
+            foreach (GW2DayNight o in others)
+            {
+                if (o == null) continue;
+                if (dayNight.cycleOn && !o.cycleOn) o.CycleOn();
+                else if (!dayNight.cycleOn && (o.cycleOn || Mathf.Abs(o.fixedWeight - dayNight.fixedWeight) > 0.001f)) o.SetFixedWeight(dayNight.fixedWeight);
+            }
         }
 
         void Label(float w)

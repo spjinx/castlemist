@@ -47,12 +47,14 @@ namespace Castlemist
         }
 
         /// The stand-ins of `root` that are a level of their own: `far`, or none when every
-        /// renderer under `root` is one (a model of stand-ins only draws them as ordinary meshes).
-        public static ICollection<string> EffectiveFar(GameObject root, ICollection<string> far)
+        /// renderer under `root` is one of them or a hidden stand-in (`hidden`, never drawn): a model of
+        /// stand-ins only draws them as ordinary meshes, as Levels does (it leaves `hidden` out first).
+        /// The exporter counts that LOD0 the same way (world_lods.cpp model_lod_triangles, R13-3).
+        public static ICollection<string> EffectiveFar(GameObject root, ICollection<string> far, ICollection<string> hidden = null)
         {
             if (far == null || far.Count == 0) return far;
             foreach (Renderer r in root.GetComponentsInChildren<Renderer>(true))
-                if (!ModelLods.IsFar(r.gameObject.name, far)) return far;
+                if (!ModelLods.IsFar(r.gameObject.name, far) && !ModelLods.IsFar(r.gameObject.name, hidden)) return far;
             return new string[0];
         }
 

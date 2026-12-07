@@ -9,6 +9,9 @@
 //   dFog   = 1 - min(2^(-(dist - d0) / (d1 - d0)), 1)               distRange (d0, d1)
 //   hFog   = 1 - min(2^(-(z - h0) / (h1 - h0)), 1)                  heightRange (h0, h1)
 //   hAmt   = min(hFog, height.a) x min(dist x depthCue, 1)
+//            _NearFade 1 (castlemist, default 0, UNPROVEN): min(hFog, height.a) x saturate((dist - d0) x depthCue),
+//            the height haze also starts at distRange.x, so nothing hazes the first d0 units (2026-11-20, the user on
+//            Janthir Syntri: the haze at water level was dense near the camera and should mostly show from afar)
 //   dCol   = far + (near - far) (1 - dFog), dAmt = min(dFog, far.a + (near.a - far.a)(1 - dFog))
 //   fog    = (height.rgb hAmt (1 - dAmt) + dCol dAmt,  hAmt (1 - dAmt) + dAmt)
 //   colour = scene (1 - fog.a) + fog.rgb       (Blend One OneMinusSrcAlpha)
@@ -28,6 +31,7 @@ Shader "Castlemist/GW2 Haze"
         _DistRange ("distRange (d0, d1) GW2 units", Vector) = (2000, 40000, 0, 0)
         _HeightRange ("heightRange (h0, h1) map z, GW2 units", Vector) = (0, -2000, 0, 0)
         _DepthCue ("depthCue (per GW2 unit)", Float) = 0.001
+        [ToggleUI] _NearFade ("Height haze also starts at distRange.x (castlemist, UNPROVEN)", Float) = 0
         [Header(Map frame)]
         _UnityScale ("Unity units per GW2 unit", Float) = 0.0254
         _MapOriginY ("Map root world Y", Float) = 0
@@ -66,7 +70,7 @@ Shader "Castlemist/GW2 Haze"
 
             half4 _HazeNear, _HazeFar, _HazeHeight;
             float4 _DistRange, _HeightRange;
-            float _DepthCue, _UnityScale, _MapOriginY, _Amount, _ProbeBlend, _BlurLevel, _ApplySkybox;
+            float _DepthCue, _NearFade, _UnityScale, _MapOriginY, _Amount, _ProbeBlend, _BlurLevel, _ApplySkybox;
 
             UNITY_DECLARE_DEPTH_TEXTURE(_CameraDepthTexture);
 
@@ -130,7 +134,8 @@ Shader "Castlemist/GW2 Haze"
                 float hSpan = _HeightRange.y - _HeightRange.x;
                 hSpan = abs(hSpan) < 1e-3 ? (hSpan < 0 ? -1e-3 : 1e-3) : hSpan;
                 float hFog = 1.0 - min(exp2(-(z - _HeightRange.x) / hSpan), 1.0);
-                float hAmt = min(hFog, _HazeHeight.a) * min(dist * _DepthCue, 1.0);
+                // _NearFade 0: GW2's min(dist x depthCue, 1); 1: the ramp starts at d0 (UNPROVEN, see the header)
+                float hAmt = min(hFog, _HazeHeight.a) * min(max(dist - _DistRange.x * _NearFade, 0.0) * _DepthCue, 1.0);
                 half4 dCol = _HazeFar + (_HazeNear - _HazeFar) * (1.0 - dFog);
                 float dAmt = min(dFog, dCol.a);
                 half3 rgb = _HazeHeight.rgb * hAmt * (1.0 - dAmt) + dCol.rgb * dAmt;

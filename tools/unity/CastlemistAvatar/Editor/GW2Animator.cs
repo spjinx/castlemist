@@ -23,7 +23,12 @@
 //     Stop F/L/R/B GW2's run -> idle stop clips
 //     Turn L/R    turning in place
 //     Jump, Fall  directional trees of GW2's jump / fall (the straight clip turned, as in GW2)
-//     Land        GW2's landing clip, standing or moving
+//     Land        GW2's landing clip, standing or moving; Land Roll instead while GW2LandRoll is on
+//   Slide (GW2Move 2), Roll (19) and Land Roll play the runner pack's slide / dive roll / land
+//   roll when the project has it (RunnerPack, the clips NeoRalsei uses), else GW2's slide.
+//   In VR those three and the dodge animate the whole body (VRCAnimatorTrackingControl, set by
+//   Track where the SDK is installed), and hand tracking back through a "Back to" copy of the
+//   state they return to, so idle states never touch tracking (an Action-layer emote keeps it).
 //   Water Surface (Bool GW2Swim) and Water Under (Bool GW2Dive) at the top: GW2's surface
 //   breaststroke and underwater swim, directional trees again.
 // Every transition takes GW2's own time (the transition's blendIn, else the target state's).
@@ -46,6 +51,8 @@ namespace Castlemist.Avatar
         public const string SwimParam = "GW2Swim";
         public const string DiveParam = "GW2Dive";
         public const string MoveParam = "GW2Move";
+        public const string LandRollParam = "GW2LandRoll";
+        const int SlideValue = 2;
         const int GlideValue = 18;      // Moves: Glide, the one move that keeps Jump / Fall away
 
         /// One GW2Move value: what the menu sets, what it plays. `hold`: plays while the value stays
@@ -54,11 +61,15 @@ namespace Castlemist.Avatar
         public class MoveDef
         {
             public int value; public string label, menu, state, recover, follow; public bool hold, dirs, air;
+            /// `clip`: a RunnerPack clip played instead of a GW2 state, at `speed`.
+            /// `body`: animates the whole body in VR (head, hips and feet follow the clip).
+            public string clip; public float speed = 1f; public bool body;
         }
         public static readonly MoveDef[] Moves =
         {
-            new MoveDef { value = 1,  label = "Dodge",      menu = "Moves",  state = "Ground Evade", dirs = true },
-            new MoveDef { value = 2,  label = "Slide",      menu = "Moves",  state = "Ground Slide", dirs = true, hold = true },
+            new MoveDef { value = 1,  label = "Dodge",      menu = "Moves",  state = "Ground Evade", dirs = true, body = true },
+            new MoveDef { value = 19, label = "Roll",       menu = "Moves",  clip = "DiveRoll/DiveRoll_F_ToFwd.FBX", body = true },
+            new MoveDef { value = 2,  label = "Slide",      menu = "Moves",  state = "Ground Slide", dirs = true, hold = true, body = true },
             new MoveDef { value = 3,  label = "Kneel",      menu = "Moves",  state = "Ground Kneel", hold = true },
             new MoveDef { value = 4,  label = "Pick Up",    menu = "Moves",  state = "Ground Pickup Small" },
             new MoveDef { value = 5,  label = "Threaten",   menu = "Moves",  state = "Ground Threaten" },
@@ -76,6 +87,16 @@ namespace Castlemist.Avatar
             new MoveDef { value = 15, label = "Death: Lightning", menu = "Deaths", state = "Ground Death Lightning", hold = true, recover = "Ground Recover Downed" },
             new MoveDef { value = 16, label = "Death: Choking",   menu = "Deaths", state = "Ground Death Choking", hold = true, recover = "Ground Recover Downed" },
         };
+
+        // The runner animation pack in the avatar project (what NeoRalsei's slide and rolls use).
+        const string RunnerPack = "Assets/Pulchra/Anims/_Avatars3.0_female_animations/ClazyFemaleRunnerAnimationPack/Animations/";
+
+        /// VR tracking for a state: true, the body follows the animation; false, the trackers.
+        /// Null without the VRChat SDK (GW2AvatarSetup sets it).
+        public static Action<AnimatorState, bool> Track;
+
+        static AnimationClip Runner(string file) =>
+            AssetDatabase.LoadAllAssetsAtPath(RunnerPack + file).OfType<AnimationClip>().FirstOrDefault(c => !c.name.StartsWith("__preview__"));
 
         const float Still = 0.15f;      // m/s: below this the avatar stands
         const float Go = 1.0f;          // m/s along an axis: a start or a direction state picks it
@@ -149,6 +170,16 @@ namespace Castlemist.Avatar
             if (plan == null) return "gw2 locomotion: select an avatar .fbx exported with character-vrchat --animator (version 2 plan beside it)";
             if (!File.Exists(fbxPath)) return "gw2 locomotion: no " + fbxPath;
             if (plan.stances == null || plan.stances.Length == 0) return "gw2 locomotion: the plan has no stances";
+            // The humanoid rig from the avatar manifest (G2-T3), when the export wrote one.
+            if (GW2AvatarImport.HasManifest(fbxPath))
+            {
+                try { Debug.Log("CASTLEMIST " + GW2AvatarImport.Apply(fbxPath)); }
+                catch (AvatarImportException e)
+                {
+                    Debug.LogError("CASTLEMIST gw2 humanoid: " + fbxPath + ": " + e.Message);
+                    return "gw2 locomotion: humanoid import failed: " + e.Message;
+                }
+            }
 
             SetImport(fbxPath, plan);
             var clips = AssetDatabase.LoadAllAssetsAtPath(fbxPath).OfType<AnimationClip>()
@@ -168,6 +199,7 @@ namespace Castlemist.Avatar
             ac.AddParameter(SwimParam, AnimatorControllerParameterType.Bool);
             ac.AddParameter(DiveParam, AnimatorControllerParameterType.Bool);
             ac.AddParameter(MoveParam, AnimatorControllerParameterType.Int);
+            ac.AddParameter(LandRollParam, AnimatorControllerParameterType.Bool);
             AnimatorStateMachine root = ac.layers[0].stateMachine;
 
             var b = new Builder { ac = ac, clips = clips, outDir = outDir, model = AssetDatabase.LoadAssetAtPath<GameObject>(fbxPath) };
@@ -212,6 +244,7 @@ namespace Castlemist.Avatar
             public int turned;
             public readonly List<string> missing = new List<string>();
             public readonly List<Motion> idleOf = new List<Motion>();
+            readonly List<AnimatorState> body = new List<AnimatorState>();  // whole-body moves of the stance being built
 
             StancePlan sp;
             Dictionary<string, StateInfo> states;
@@ -281,6 +314,7 @@ namespace Castlemist.Avatar
             public AnimatorStateMachine Stance(StancePlan plan, int index, AnimatorStateMachine root, Vector3 at)
             {
                 Use(plan);
+                body.Clear();
                 AnimatorStateMachine sm = root.AddStateMachine(StanceLabel(plan.stance), at);
                 bool weapon = plan.stance != "u";
                 string idleName = weapon && states.TryGetValue("Ground Alert", out var alert) && clips.ContainsKey(alert.clip ?? "") ? "Ground Alert" : "Ground Idle";
@@ -423,11 +457,34 @@ namespace Castlemist.Avatar
                     var other = T(land, moving ? idle : move["F"], BlendIn(moving ? idleName : "Ground Run Forward"));
                     other.AddCondition(moving ? AnimatorConditionMode.Less : AnimatorConditionMode.Greater, Still, "VelocityMagnitude");
                 }
+                // Land & Roll on: every landing rolls into a sprint (NeoRalsei's timings), ahead of Land.
+                AnimatorState landRoll = null;
+                if (Runner("Land/Land_Roll_ToSprint.FBX") is AnimationClip lr)
+                {
+                    landRoll = sm.AddState("Land Roll", new Vector3(1350, 180));
+                    landRoll.motion = lr;
+                    landRoll.speed = 0.9f;
+                    body.Add(landRoll);
+                    foreach (AnimatorState from in new[] { fall, jump, glide })
+                    {
+                        if (from == null) continue;
+                        var down = T(from, landRoll, 0.05f);
+                        down.AddCondition(AnimatorConditionMode.If, 0, "Grounded");
+                        down.AddCondition(AnimatorConditionMode.If, 0, LandRollParam);
+                        var list = from.transitions.ToList();
+                        list.Remove(down); list.Insert(0, down);
+                        from.transitions = list.ToArray();
+                    }
+                    var stand = T(landRoll, idle, 0.5f); stand.hasExitTime = true; stand.exitTime = 0.64f;
+                    stand.AddCondition(AnimatorConditionMode.Less, Still, "VelocityMagnitude");
+                    var run = T(landRoll, move["F"], 0.5f); run.hasExitTime = true; run.exitTime = 0.75f;
+                    run.AddCondition(AnimatorConditionMode.Greater, Still, "VelocityMagnitude");
+                }
 
                 // Every state so far is an ordinary one a move can start from (the air ones are
                 // guarded by Grounded); move states made below are not, so a held move does not
                 // restart itself from its own follow-on state.
-                var ordinary = sm.states.Select(c => c.state).Where(x => x != jump && x != fall && x != glide && x.name != "Glide Open").ToList();
+                var ordinary = sm.states.Select(c => c.state).Where(x => x != jump && x != fall && x != glide && x != landRoll && x.name != "Glide Open").ToList();
                 GroundMoves(sm, ordinary, idle, idleName, move["F"]);
                 // Leaving the ground with Glide on (a jump or an edge): straight into the glide.
                 AnimatorState glideIn = sm.states.Select(c => c.state).FirstOrDefault(x => x.name == "Glide Open") ?? glide;
@@ -438,6 +495,8 @@ namespace Castlemist.Avatar
                         t.AddCondition(AnimatorConditionMode.Equals, GlideValue, MoveParam);
                         t.AddCondition(AnimatorConditionMode.IfNot, 0, "Grounded");
                     }
+
+                if (Track != null) HandBack(sm, idle, move["F"]);
 
                 // Leaving the stance: every state exits when GW2Stance names another one, or into
                 // the water (the top level picks the water state).
@@ -467,7 +526,17 @@ namespace Castlemist.Avatar
                     Vector3 at = new Vector3(1700 + 260 * (row / 6), -300 + 110 * (row % 6));
                     row++;
                     var made = new List<AnimatorState>();
-                    if (m.state == "Ground Limp")
+                    if (m.value == SlideValue && RunnerSlide(sm, from, idle, moving, m, at)) continue;
+                    if (m.clip != null)
+                    {
+                        if (!(Runner(m.clip) is AnimationClip rc)) { missing.Add(m.clip); continue; }
+                        AnimatorState s = sm.AddState(m.label, at);
+                        s.motion = rc;
+                        s.speed = m.speed;
+                        made.Add(s);
+                        Into(from, s, 0.25f, m.value, null);
+                    }
+                    else if (m.state == "Ground Limp")
                     {
                         // Limping is a way of walking: its own directional tree.
                         if (!Named("Ground Limp").Any()) continue;
@@ -512,13 +581,15 @@ namespace Castlemist.Avatar
                         Into(from, s, BlendIn(m.state), m.value, null);
                     }
                     if (made.Count == 0) continue;
+                    if (m.body) body.AddRange(made);
                     foreach (AnimatorState s in made)
                     {
                         if (!m.hold)
                         {
-                            var done = T(s, idle, BlendIn(idleName)); done.hasExitTime = true; done.exitTime = 0.9f;
+                            // A runner-pack move ends far from GW2's poses: NeoRalsei's half-second blend.
+                            var done = T(s, idle, m.clip != null ? 0.5f : BlendIn(idleName)); done.hasExitTime = true; done.exitTime = 0.9f;
                             done.AddCondition(AnimatorConditionMode.Less, Still, "VelocityMagnitude");
-                            var go = T(s, moving, BlendIn("Ground Run Forward")); go.hasExitTime = true; go.exitTime = 0.8f;
+                            var go = T(s, moving, m.clip != null ? 0.5f : BlendIn("Ground Run Forward")); go.hasExitTime = true; go.exitTime = 0.8f;
                             go.AddCondition(AnimatorConditionMode.Greater, Still, "VelocityMagnitude");
                             continue;
                         }
@@ -534,6 +605,74 @@ namespace Castlemist.Avatar
                         }
                         Release(last, m, idle, idleName, at);
                     }
+                }
+            }
+
+            // NeoRalsei's slide: in (mirrored, as it plays it), skid while Slide stays on, get up.
+            // Its enter / exit clips play through (NeoRalsei's exit time 0 cuts the enter short).
+            // False when the project has no runner pack (GW2's slide is built instead).
+            bool RunnerSlide(AnimatorStateMachine sm, List<AnimatorState> from, AnimatorState idle, AnimatorState moving, MoveDef m, Vector3 at)
+            {
+                AnimationClip enter = Runner("Slide/IP_Slide_Enter.FBX"), loop = Runner("Slide/IP_Slide_Loop.FBX"), exit = Runner("Slide/IP_Slide_Exit.FBX");
+                if (enter == null || loop == null || exit == null) return false;
+                AnimatorState Add(string name, AnimationClip c, float speed, float x)
+                {
+                    AnimatorState s = sm.AddState(name, at + new Vector3(x, 0));
+                    s.motion = c; s.speed = speed; s.mirror = true;
+                    body.Add(s);
+                    return s;
+                }
+                AnimatorState into = Add("Slide", enter, 0.85f, 0), skid = Add("Slide Loop", loop, 1f, 130), up = Add("Slide Exit", exit, 0.8f, 260);
+                Into(from, into, 0.2f, m.value, null);
+                var on = T(into, skid, 0.08f); on.hasExitTime = true; on.exitTime = 0.85f;
+                T(skid, up, 0.1f).AddCondition(AnimatorConditionMode.NotEqual, m.value, MoveParam);
+                var stand = T(up, idle, 0.15f); stand.hasExitTime = true; stand.exitTime = 0.85f;
+                stand.AddCondition(AnimatorConditionMode.Less, Still, "VelocityMagnitude");
+                var run = T(up, moving, 0.15f); run.hasExitTime = true; run.exitTime = 0.8f;
+                run.AddCondition(AnimatorConditionMode.Greater, Still, "VelocityMagnitude");
+                return true;
+            }
+
+            // VR: the whole-body moves take the body (Track true); where they return to an idle or
+            // moving state they go through a "Back to" copy of it that gives it back to the trackers.
+            // The copy plays the same motion with the same transitions and hands over to the real
+            // state at the same phase (exit time = offset, no blend), so nothing visibly changes.
+            void HandBack(AnimatorStateMachine sm, params AnimatorState[] targets)
+            {
+                var copies = new Dictionary<AnimatorState, AnimatorState>();
+                foreach (AnimatorState target in targets)
+                {
+                    AnimatorState c = sm.AddState("Back to " + target.name, target.name == "Idle" ? new Vector3(300, 120) : new Vector3(880, -200));
+                    c.motion = target.motion; c.speed = target.speed; c.mirror = target.mirror;
+                    c.writeDefaultValues = target.writeDefaultValues;
+                    Track(c, false);
+                    foreach (AnimatorStateTransition src in target.transitions)
+                    {
+                        AnimatorStateTransition t = src.isExit ? c.AddExitTransition()
+                            : src.destinationStateMachine != null ? c.AddTransition(src.destinationStateMachine) : c.AddTransition(src.destinationState);
+                        t.hasExitTime = src.hasExitTime; t.exitTime = src.exitTime; t.hasFixedDuration = src.hasFixedDuration;
+                        t.duration = src.duration; t.offset = src.offset; t.canTransitionToSelf = src.canTransitionToSelf;
+                        t.interruptionSource = src.interruptionSource; t.orderedInterruption = src.orderedInterruption;
+                        t.conditions = src.conditions;
+                    }
+                    for (float e = 0.125f; e <= 1f; e += 0.125f)
+                    {
+                        var t = c.AddTransition(target);
+                        t.hasExitTime = true; t.exitTime = e; t.offset = e % 1f;
+                        t.hasFixedDuration = true; t.duration = 0;
+                    }
+                    copies[target] = c;
+                }
+                foreach (AnimatorState s in body.Distinct())
+                {
+                    Track(s, true);
+                    foreach (AnimatorStateTransition t in s.transitions)
+                        if (t.destinationState != null && copies.TryGetValue(t.destinationState, out AnimatorState c))
+                        {
+                            t.destinationState = c;
+                            // The copy's no-blend phase switch must not cut this blend short.
+                            t.interruptionSource = TransitionInterruptionSource.None;
+                        }
                 }
             }
 

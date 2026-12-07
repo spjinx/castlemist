@@ -4,7 +4,8 @@
 // GW2: a Render Mode popup (Poiyomi's _Mode numbering, applied with
 // CastlemistMaterials.ApplyRenderMode, the importer's own preset table), a Lit / Unlit switch,
 // then foldout sections that follow the shader's blocks: Colour, Normal, Packed, Detail mod,
-// Emission, Parallax layer, Alpha shaping, UV sets and animation, VRC Light Volumes, Advanced.
+// Emission, Dissolve, Holograph, Void, Parallax layer, Alpha shaping, UV sets and animation, VRC Light
+// Volumes, All properties (the default inspector: every block, those without a section too), Advanced.
 // Blocks are material floats (no keywords): assigning a normal, packed, detail, emission or
 // parallax map turns its block on, clearing it turns it off. "Custom" keeps the blend factors
 // as they are and shows them for editing.
@@ -12,6 +13,7 @@
 // Premultiplied, Multiply, Custom), then the family's own maps and constants, soft fade, render state.
 
 using System;
+using System.Linq;
 using UnityEditor;
 using UnityEngine;
 using UnityEngine.Rendering;
@@ -103,7 +105,32 @@ namespace Castlemist
         };
         static readonly int[] ModeValues = { 0, 1, 2, 3, 4, 5, 6, 7, 9 };
 
+        /// 2026-11-12 (the user: "i shouldnt be able to edit locked shaders right?"): a material ShaderLock locked shows as
+        /// locked, Poiyomi style: its switches are compiled into its shader, so the fields are read-only until it is unlocked.
         public override void OnGUI(MaterialEditor materialEditor, MaterialProperty[] properties)
+        {
+            var mats = materialEditor.targets.OfType<Material>().ToArray();
+            int locked = mats.Count(m => !string.IsNullOrEmpty(m.GetTag(ShaderLock.Tag, false, "")));
+            if (locked > 0)
+            {
+                var mat0 = mats.First(m => !string.IsNullOrEmpty(m.GetTag(ShaderLock.Tag, false, "")));
+                EditorGUILayout.HelpBox("LOCKED" + (locked < mats.Length ? " (" + locked + " of " + mats.Length + " selected)" : "") +
+                                        ": its switches are compiled into " + mat0.shader.name + ". Unlock to edit.", MessageType.Info);
+                using (new EditorGUILayout.HorizontalScope())
+                {
+                    if (GUILayout.Button(mats.Length > 1 ? "Unlock selected" : "Unlock")) { Debug.Log("CASTLEMIST " + ShaderLock.Unlock(mats)); GUIUtility.ExitGUI(); }
+                    if (GUILayout.Button("Unlock all (project)")) { Debug.Log("CASTLEMIST " + ShaderLock.UnlockScene()); GUIUtility.ExitGUI(); }
+                }
+                EditorGUILayout.Space();
+                using (new EditorGUI.DisabledScope(true)) DrawBody(materialEditor, properties);
+                return;
+            }
+            if (mats.Length > 0 && mats.All(m => m.shader != null && (m.shader.name == "Castlemist/GW2" || m.shader.name == "Castlemist/GW2 Tessellated")))
+                if (GUILayout.Button(mats.Length > 1 ? "Lock selected" : "Lock")) { Debug.Log("CASTLEMIST " + ShaderLock.Lock(mats)); GUIUtility.ExitGUI(); }
+            DrawBody(materialEditor, properties);
+        }
+
+        void DrawBody(MaterialEditor materialEditor, MaterialProperty[] properties)
         {
             editor = materialEditor;
             props = properties;
@@ -254,6 +281,75 @@ namespace Castlemist
                 }
                 EndSection();
             }
+            if (Section("GW2 shader dyes", On("_UseDye")))
+            {
+                Note("GW2 dyes a cape's or a mount's materials in the shader: the dyemask's R/G/B/A weigh dye channels " +
+                     "1-4, each three affine rows on the colour (GW2's hsmnt*). Wear GW2 Outfit fills them in.");
+                Prop("_UseDye", "Dye");
+                if (On("_UseDye"))
+                {
+                    Prop("_DyeMask", "Dyemask");
+                    Prop("_DyeMaskUV", "Dyemask UV set");
+                    for (int ch = 1; ch <= 4; ch++)
+                        foreach (string c in new[] { "R", "G", "B" }) Prop("_Dye" + ch + c, "Channel " + ch + " " + c + " row");
+                }
+                EndSection();
+            }
+            if (Section("Dissolve", On("_UseDissolve")))
+            {
+                Note("castlemist's own: the material clips where the noise is under the amount (shadows too), with a " +
+                     "glowing edge. Animate Amount from 0 (whole) to 1 (gone).");
+                Prop("_UseDissolve", "Dissolve");
+                if (On("_UseDissolve"))
+                {
+                    Prop("_DissolveAmount", "Amount");
+                    Tex("_DissolveTex", "Noise", "R: where it goes first (low) to last (high), linear");
+                    Uv("_DissolveUV");
+                    editor.TextureScaleOffsetProperty(P("_DissolveTex"));
+                    Prop("_DissolveEdge", "Edge width");
+                    Prop("_DissolveEdgeColor", "Edge colour");
+                }
+                EndSection();
+            }
+            if (Section("Holograph (GW2 1709900)", On("_UseHolo")))
+            {
+                Note("GW2's holographic armour shader: dye-tinted scanlines and cloud, a flowing hex pattern, a fresnel rim. " +
+                     "Unlit and premultiplied (One / OneMinusSrcAlpha); the constants are GW2's.");
+                Prop("_UseHolo", "Holograph");
+                if (On("_UseHolo"))
+                {
+                    Prop("_HoloColor", "Dye colour");
+                    Tex("_HoloScan", "Scanlines", "RGB");
+                    Tex("_HoloCloud", "Cloud", "R, linear");
+                    Tex("_HoloHex", "Hex (maskb)", "R, linear");
+                    Tex("_HoloDetail", "Detail (mask)", "R, linear");
+                    Tex("_HoloRamp", "Ramp", "R, linear; read at |N.V|");
+                    Tex("_HoloFlow", "Flow", "XY, linear");
+                    Prop("_HoloA", "slscale, slscrll, cldpowr, addopct");
+                    Prop("_HoloB", "dtlscal, dtlspd, dtlopct, hexopct");
+                    Prop("_HoloC", "flwscal, flowspd, diffade, frnlstr");
+                    Prop("_HoloD", "infrpwr, outfrpw, GW2 units per Unity unit");
+                }
+                EndSection();
+            }
+            if (Section("Void (GW2 2577357)", On("_UseVoid")))
+            {
+                Note("GW2's void weapons: flowed tendril and rainbow layers with a fresnel, emissive over the lit colour.");
+                Prop("_UseVoid", "Void");
+                if (On("_UseVoid"))
+                {
+                    Tex("_VoidTendrils", "Tendrils", "RGB");
+                    Tex("_VoidRainbow", "Rainbow", "RGB");
+                    Tex("_VoidNoise", "Noise", "G, linear");
+                    Tex("_VoidFlow", "Flow", "XY, linear");
+                    Tex("_VoidFlowB", "Flow B", "XY, linear");
+                    Prop("_VoidBot"); Prop("_VoidBotScroll");
+                    Prop("_VoidMid"); Prop("_VoidMidScroll");
+                    Prop("_VoidTop"); Prop("_VoidTopScroll");
+                    Prop("_VoidFresnel");
+                }
+                EndSection();
+            }
             if (Section("Vegetation wind (GW2)", On("_VegMode")))
             {
                 Note("GW2's own foliage vertex shader. Grass sways sideways; Tree bends branches and flutters leaf " +
@@ -327,6 +423,12 @@ namespace Castlemist
                 Prop("_PointLightVolumesShading", "Point Light Volumes shading");
                 EndSection();
             }
+            if (Section("All properties (every block)", false))
+            {
+                Note("Every property of the shader, block by block, including the blocks without a section above.");
+                editor.PropertiesDefaultGUI(props);
+                EndSection();
+            }
             if (Section("Advanced", false))
             {
                 Prop("_AlphaTest", "Alpha test");
@@ -335,6 +437,8 @@ namespace Castlemist
                 Prop("_ZTest", "ZTest");
                 Prop("_AdditiveFog", "Fog to black", "For additive blends: fog fades them out instead of adding fog colour");
                 Prop("_AlphaPremultiply", "Premultiply alpha");
+                Prop("_GammaBlend", "Fade in gamma space", "Unlit and premultiplied: alpha fades the colour in gamma space, as GW2 blends (a glow card's soft edge stays faint)");
+                Prop("_GammaBoost", "Gamma fade brightness", "x the colour after the gamma fade (a glow's bloom); its soft edges stay soft");
                 editor.RenderQueueField();
                 editor.EnableInstancingField();
                 editor.DoubleSidedGIField();

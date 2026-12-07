@@ -1,0 +1,33 @@
+using UnityEditor; using UnityEngine; using UnityEngine.SceneManagement; using System.Linq; using System.Collections.Generic;
+// castlemist PlantDetailsTransfer: one terrain tile's small-plant detail prototypes (filled by GW2Porting; run in the target editor).
+public class CmPlantDetails { public static string Run(){
+  string TILE="@@TILE@@", ROOT="@@ROOT@@"; bool DRY=@@DRY@@; int EXPECT=@@EXPECTRES@@;
+  string[] PROTOS=new string[]{@@PROTOS@@};   // target prefab|min scale|max scale|flat (1: follows the slope)
+  Vector2 ORIGIN=new Vector2(@@OX@@,@@OZ@@);  // where the export expects this tile's Terrain (world x, z)
+  float[] PTS=new float[]{@@POINTS@@};         // prototype k, u (east, 0..1), v (north, 0..1)
+  string UNITS="@@UNITS@@";                    // the converted placements (turned off under ROOT when still there)
+  var td=AssetDatabase.LoadAssetAtPath<TerrainData>(TILE); if(td==null) return "ABORT: no TerrainData "+TILE;
+  var ter=Object.FindObjectsByType<Terrain>(FindObjectsInactive.Include,FindObjectsSortMode.None).Where(t=>t.terrainData==td).ToList(); if(ter.Count!=1) return "ABORT: "+ter.Count+" Terrain(s) use "+TILE+" (expected 1)";
+  var tp=ter[0].transform.position; if(Mathf.Abs(tp.x-ORIGIN.x)>1f||Mathf.Abs(tp.z-ORIGIN.y)>1f) return "ABORT: "+ter[0].name+" ("+TILE+") stands at "+tp.x+","+tp.z+", the export expects "+ORIGIN.x+","+ORIGIN.y+": tile index mismatch, nothing written";
+  if(td.detailScatterMode!=DetailScatterMode.InstanceCountMode) return "ABORT: "+TILE+" is not in instance-count detail mode ("+td.detailScatterMode+"); counts would be read as coverage";
+  int res=td.detailResolution; var have=td.detailPrototypes; int old=have.Length;
+  var pre=new GameObject[PROTOS.Length]; var idx=new int[PROTOS.Length]; int add=0; var notes=new List<string>();
+  for(int k=0;k<PROTOS.Length;k++){ var f=PROTOS[k].Split('|'); pre[k]=AssetDatabase.LoadAssetAtPath<GameObject>(f[0]); if(pre[k]==null) return "ABORT: prefab not found (copy the package first): "+f[0];
+    idx[k]=System.Array.FindIndex(have,p=>p!=null&&p.usePrototypeMesh&&p.prototype==pre[k]); if(idx[k]<0){ idx[k]=old+add; add++; } }
+  var counts=new Dictionary<long,int>(); int maxc=0, outside=0;
+  for(int i=0;i+2<PTS.Length;i+=3){ int k=(int)PTS[i]; int cx=Mathf.Clamp((int)(PTS[i+1]*res),0,res-1), cz=Mathf.Clamp((int)(PTS[i+2]*res),0,res-1); if(PTS[i+1]<0||PTS[i+1]>1||PTS[i+2]<0||PTS[i+2]>1) outside++; long key=((long)k<<40)|((long)cz<<20)|(long)cx; int c; counts.TryGetValue(key,out c); counts[key]=c+1; if(c+1>maxc) maxc=c+1; }
+  var root=SceneManager.GetActiveScene().GetRootGameObjects().FirstOrDefault(g=>g.name==ROOT); var want=new HashSet<string>(UNITS.Split(new[]{';'},System.StringSplitOptions.RemoveEmptyEntries)); int found=0, on=0;
+  var hits=new List<GameObject>(); if(root!=null) foreach(var t in root.GetComponentsInChildren<Transform>(true)) if(want.Contains(t.name)&&t.parent!=null&&t.parent.name=="Props"){ found++; if(t.gameObject.activeSelf) on++; hits.Add(t.gameObject); }
+  string head=TILE+" ("+ter[0].name+"): detailResolution "+res+(res!=EXPECT?" (the export assumed "+EXPECT+": its cell table is off, the snippet bins by "+res+")":"")+", cell "+(td.size.x/res).ToString("0.###")+" m, prototypes "+old+" existing + "+add+" new = "+(old+add)+", instances "+(PTS.Length/3)+" in "+counts.Count+" cell(s), most in one cell "+maxc+(outside>0?", "+outside+" outside 0..1 (clamped)":"")+", units under '"+ROOT+"': "+found+"/"+want.Count+" found, "+on+" still on";
+  if(DRY) return "DRY "+head;
+  Undo.RegisterCompleteObjectUndo(td,"castlemist plant details");
+  var keep=new int[old][,]; for(int l=0;l<old;l++) keep[l]=td.GetDetailLayer(0,0,res,res,l);
+  if(add>0){ var list=have.ToList(); for(int k=0;k<PROTOS.Length;k++) if(idx[k]>=old){ var f=PROTOS[k].Split('|'); float lo=float.Parse(f[1],System.Globalization.CultureInfo.InvariantCulture), hi=float.Parse(f[2],System.Globalization.CultureInfo.InvariantCulture);
+      list.Add(new DetailPrototype{ prototype=pre[k], usePrototypeMesh=true, useInstancing=true, renderMode=DetailRenderMode.VertexLit, minWidth=lo, maxWidth=hi, minHeight=lo, maxHeight=hi, healthyColor=Color.white, dryColor=Color.white, noiseSeed=k+1, alignToGround=(f.Length>3&&f[3]=="1")?1f:0f }); }
+    td.detailPrototypes=list.ToArray(); }
+  int changed=0; for(int l=0;l<old;l++){ var now=td.GetDetailLayer(0,0,res,res,l); bool same=true; for(int y=0;y<res&&same;y++) for(int x=0;x<res;x++) if(now[y,x]!=keep[l][y,x]){ same=false; break; } if(!same){ changed++; td.SetDetailLayer(0,0,l,keep[l]); } }
+  for(int k=0;k<PROTOS.Length;k++){ var layer=new int[res,res]; foreach(var kv in counts) if((int)(kv.Key>>40)==k){ int cz=(int)((kv.Key>>20)&0xFFFFF), cx=(int)(kv.Key&0xFFFFF); layer[cz,cx]=Mathf.Min(255,kv.Value); } td.SetDetailLayer(0,0,idx[k],layer); }
+  foreach(var g in hits){ Undo.RecordObject(g,"castlemist plant details"); g.SetActive(false); }
+  EditorUtility.SetDirty(td); if(root!=null) UnityEditor.SceneManagement.EditorSceneManager.MarkSceneDirty(root.scene);
+  return "APPLIED "+head+"; existing layers restored after the prototype change: "+changed+" (0 expected); units turned off "+on+"; nothing saved";
+}}

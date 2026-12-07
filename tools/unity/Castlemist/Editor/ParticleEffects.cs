@@ -107,7 +107,8 @@ namespace Castlemist
                     if (e == null) continue;
                     // 2026-10-26: also a heat-haze material on an emitter without the flag (71674's fire:
                     // fx-distort-soft drawn as a 6 m tan sprite over the flames)
-                    if (Bool(e, "isDistortion") || (me.Profile ?? "").StartsWith("fx-distort", StringComparison.Ordinal)) { ++distortion; continue; }
+                    if ((Bool(e, "isDistortion") || (me.Profile ?? "").StartsWith("fx-distort", StringComparison.Ordinal)) &&
+                        !(ctx.ParticleDistortion && ctx.DistortShader != null && CastlemistMaterials.IsParticleDistort(me))) { ++distortion; continue; }
                     if (Num(e, "spawnPeriodSec", 0) <= 1e-5) continue;
                     string bone = Str(e, "bone") ?? cloudBone;
                     Transform at = bone != null ? FindDeep(instance.transform, bone) : null;
@@ -139,16 +140,20 @@ namespace Castlemist
             if (doc == null) return 0;
             // "a+b": the clips played one after another (an Animator cycling them); each starts with
             // every bone visible again
-            Dictionary<string, object> vis = null;
-            float duration = 0f;
-            foreach (string part in clip != null ? clip.Split('+') : new string[0])
+            Dictionary<string, object> vis = null, lastVis = null;
+            float duration = 0f, lastLen = 0f;
+            int parts = 0;
+            foreach (string part in clip != null ? clip.TrimEnd('~').Split('+') : new string[0])
             {
                 Dictionary<string, object> clipEntry = null;
                 foreach (object o in List(doc, "clips"))
                     if (o is Dictionary<string, object> c && Str(c, "name") == part) clipEntry = c;
                 if (clipEntry == null) continue;
                 vis = AppendVis(vis, Obj(clipEntry, "vis"), duration);
-                duration += (float)Num(clipEntry, "duration", 0);
+                lastVis = Obj(clipEntry, "vis") ?? new Dictionary<string, object>();
+                lastLen = (float)Num(clipEntry, "duration", 0);
+                duration += lastLen;
+                ++parts;
             }
             bool loops = clip != null && duration > 0.05f;   // an instance without a clip does not animate
             // Without a clip the effects are those of the model's rest pose: its zeropose clip's first
@@ -186,8 +191,35 @@ namespace Castlemist
                     Vector2 w = streak || Flag(e, "flags", 0x10) ? (streak ? sy : sx) : (sx + sy) * 0.5f;
                     float size = (w.x + w.y) * 0.5f * k * ps.transform.lossyScale.x;
                     rend.pivot = Mathf.Abs(offset) > 1e-6f && size > 1e-6f ? new Vector3(0f, 0f, -offset * mapScale / size) : Vector3.zero;
+                    // 2026-11-06: the offset runs along the camera ray. A quad aligned to a direction (alignment 3-5,
+                    // render space Local) has its own z there instead: 1764457's GlowFlat (offset -50) lay 1.3 m
+                    // under the ground. Those keep their place.
+                    if (rend.alignment == ParticleSystemRenderSpace.Local) rend.pivot = Vector3.zero;
                 }
                 Timing(ps, e, vis != null && bone != null && vis.ContainsKey(bone) ? List(vis, bone) : null, duration, loops);
+                // 2026-11-06: an intro + loop sequence (castc04+castc08): the Animator plays the intro once and
+                // loops the last clip. An emitter that clip keeps hidden belongs to the intro alone and plays
+                // once; looping the whole timeline re-fired Scorched Aftermath's blast every 2 s.
+                if (loops && parts > 1 && lastVis != null && bone != null)
+                {
+                    var keys = lastVis.ContainsKey(bone) ? List(lastVis, bone) : null;
+                    if (keys != null && keys.Count == 1 && keys[0] is double h && h <= 1e-4)
+                    {
+                        var main = ps.main;
+                        main.loop = false;
+                        main.prewarm = false;
+                    }
+                    else if (lastLen > 0.01f)
+                    {
+                        // 2026-11-06: shown in the loop clip: timed on that clip alone, after the intro (the Animator
+                        // plays the intro once, then loops the last clip). Over the whole intro + loop timeline the
+                        // emitter only ran in the loop's slice of each pass: Cleansing Flame's jet (castw04 0.17 s +
+                        // castw08 0.07 s) emitted 29 % of the time and drew a short clump instead of a 6 m stream.
+                        Timing(ps, e, keys, lastLen, true);
+                        var main = ps.main;
+                        main.startDelay = duration - lastLen;
+                    }
+                }
                 if (onDemand)
                 {
                     var main = ps.main;
@@ -197,8 +229,123 @@ namespace Castlemist
                     if (loops) main.duration = duration;
                     ps.Stop(true, ParticleSystemStopBehavior.StopEmittingAndClear);
                 }
+                CapParticles(ps, LoopAwareFor(SidecarFileId(sidecar)));
             }
             return systems.Count;
+        }
+
+        /// 2026-11-06: the system's cap from its own emission, not the blanket MaxAlive: the stream's
+        /// peak rate x the longest lifetime, plus every burst particle that can still be alive one
+        /// lifetime after it fired, x 1.25 (+ 2), within 1..MaxAlive. VRChat ranks an avatar by the sum of
+        /// its systems' max particles: a 12-emitter skill at 2000 each read 24000 though a few hundred
+        /// are ever alive. The cap never cuts what GW2 shows (the estimate is the worst case).
+        /// @p loopAware (2026-11-20): a looping system's bursts fire again every loop, and every loop whose
+        /// particles can still be alive counts. Without it a burst counts once per loop's worth: the no-clip pulsed
+        /// emitters loop one single-cycle burst per spawnPeriodSec, so one lifetime holds about life / period groups,
+        /// but the cap held one group (Janthir Syntri's bloodstone clouds: 1466198's RGBMist 9 alive of ~75,
+        /// 1634752's leaking clouds 6 of ~45; how thin that looks was not checked visually: UNPROVEN). Off by default: the same undercount caps ~190
+        /// other Syntri systems (waterfalls, mists, ripples; on for all, 219 systems change, caps 12464 -> 26387), whose look the
+        /// bloodstone fix leaves alone (LoopAwareFor: an allow-list, or EditorPrefs LoopAwarePref for every model).
+        public static void CapParticles(ParticleSystem ps, bool loopAware = false)
+        {
+            var main = ps.main;
+            var em = ps.emission;
+            float life = CurveMax(main.startLifetime);
+            float peak = 0f;
+            if (em.enabled)
+            {
+                peak += CurveMax(em.rateOverTime) * life;
+                peak += CurveMax(em.rateOverDistance) > 0 ? 50f : 0f;   // distance-driven: a modest allowance
+                var bursts = new ParticleSystem.Burst[em.burstCount];
+                em.GetBursts(bursts);
+                int loopsAlive = loopAware && main.loop && main.duration > 1e-4f ? Mathf.CeilToInt(life / main.duration) + 1 : 1;
+                foreach (ParticleSystem.Burst b in bursts)
+                {
+                    float count = CurveMax(b.count);
+                    int fires = loopsAlive;
+                    if (b.repeatInterval > 1e-4f && b.cycleCount != 1)
+                    {
+                        int within = Mathf.CeilToInt(life / b.repeatInterval) + 1;   // repeats alive at once
+                        int perLoop = b.cycleCount <= 0 ? within : Mathf.Min(b.cycleCount, within);
+                        // the loops' repeats overlap one lifetime by at most life / interval + one per loop
+                        // (loopsAlive 1: min(perLoop, within), the count before 2026-11-20)
+                        fires = Mathf.Min(perLoop * loopsAlive, within - 1 + loopsAlive);
+                    }
+                    peak += count * fires;
+                }
+            }
+            int cap = Mathf.Clamp(Mathf.CeilToInt(peak * 1.25f) + 2, 1, MaxAlive);
+            main.maxParticles = cap;
+        }
+
+        /// EditorPrefs key: true caps every model's looping bursts loop-aware (CapParticles), not only LoopAwareCapModels.
+        public const string LoopAwarePref = "Castlemist.Particles.LoopAwareCapsEverywhere";
+
+        /// 2026-11-20: the models whose looping bursts are capped loop-aware by default: Janthir Syntri's bloodstones
+        /// (1466198's RGBMist, 1634752's leaking clouds). 2599381's GlowCloud (one group per 5 s, 10 s life: 3 alive at
+        /// most, cap 4) needs nothing; 1465844 has no bursts and emits nothing at rest: its zeropose hides all three effect bones
+        /// (DarkBloodsto, DarkBloodsto01, DrainMist) on both placements (5114 no clip, 5870 clip zeropose). UNPROVEN that GW2
+        /// also shows nothing there at rest (its Leaking / drained08 clips show them).
+        static readonly HashSet<long> LoopAwareCapModels = new HashSet<long> { 1466198, 1634752 };
+
+        public static bool LoopAwareFor(long fileId)
+        {
+            return LoopAwareCapModels.Contains(fileId) || EditorPrefs.GetBool(LoopAwarePref, false);
+        }
+
+        /// The model fileId of a "<fileId>_particles.json" sidecar (or a "<fileId>_<prop>" placement name); -1 if none.
+        static long SidecarFileId(string path)
+        {
+            string n = Path.GetFileName(path ?? "");
+            int u = n.IndexOf('_');
+            return u > 0 && long.TryParse(n.Substring(0, u), NumberStyles.Integer, CultureInfo.InvariantCulture, out long id) ? id : -1;
+        }
+
+        /// 2026-11-20, in place: the GW2 FX systems of the open scene's placements whose model LoopAwareFor names get
+        /// their cap again (CapParticles; nothing else on a system changes, every other system is left as it is), then
+        /// the placements' colours (PropColors.Apply, as after any particle pass).
+        [MenuItem("Castlemist/Particle Caps: Loop-Aware (in place)")]
+        public static void RecapOpenScene()
+        {
+            var scene = UnityEditor.SceneManagement.EditorSceneManager.GetActiveScene();
+            int n = 0, changed = 0;
+            foreach (GameObject root in scene.GetRootGameObjects())
+                foreach (Transform t in root.GetComponentsInChildren<Transform>(true))
+                {
+                    if (t.parent == null || t.parent.name != "Props" || !LoopAwareFor(SidecarFileId(t.name))) continue;
+                    foreach (ParticleSystem ps in t.GetComponentsInChildren<ParticleSystem>(true))
+                    {
+                        if (ps == null || !ps.name.StartsWith(ObjectPrefix, StringComparison.Ordinal)) continue;
+                        int before = ps.main.maxParticles;
+                        CapParticles(ps, true);
+                        ++n;
+                        if (ps.main.maxParticles == before) continue;
+                        ++changed;
+                        if (PrefabUtility.IsPartOfPrefabInstance(ps)) PrefabUtility.RecordPrefabInstancePropertyModifications(ps);
+                        EditorUtility.SetDirty(ps);
+                    }
+                }
+            if (changed > 0) UnityEditor.SceneManagement.EditorSceneManager.MarkSceneDirty(scene);
+            Debug.Log("CASTLEMIST particle caps: " + changed + " of " + n + " loop-aware GW2 FX system(s) changed; " + PropColors.Apply());
+        }
+
+        static float CurveMax(ParticleSystem.MinMaxCurve c)
+        {
+            switch (c.mode)
+            {
+                case ParticleSystemCurveMode.Constant: return c.constant;
+                case ParticleSystemCurveMode.TwoConstants: return Mathf.Max(c.constantMin, c.constantMax);
+                case ParticleSystemCurveMode.Curve: return c.curveMultiplier * KeyMax(c.curve);
+                case ParticleSystemCurveMode.TwoCurves: return c.curveMultiplier * Mathf.Max(KeyMax(c.curveMin), KeyMax(c.curveMax));
+            }
+            return 0f;
+        }
+
+        static float KeyMax(AnimationCurve k)
+        {
+            float m = 0f;
+            if (k != null) foreach (Keyframe f in k.keys) m = Mathf.Max(m, f.value);
+            return m;
         }
 
         /// The bones zeropose (or zeropose04, the intro of a "zeropose04+08" pair) hides at its first
@@ -272,12 +419,17 @@ namespace Castlemist
             // model space), at the model's scale times the bone's (flags 0x4: the model's alone):
             // sizes and speeds are model units.
             Vector3 local = model.InverseTransformPoint(bone.position);
-            Quaternion rot = Quaternion.identity;
+            // 2026-11-05: an animated / skinned effect .fbx keeps the FBX axis conversion on its root
+            // (localRotation (90, 0, 0) = Conv: GW2 axes inside it) instead of baking it: the emitter
+            // then takes the root's parent's (Unity) axes, or every shape and velocity is turned a
+            // second time (Scorched Aftermath's 7 m ground ring of fire stood up as a wall).
+            Quaternion frame = IsGw2Frame(model) ? Quaternion.Inverse(model.localRotation) : Quaternion.identity;
+            Quaternion rot = frame;
             if (Has(e, "transform"))
             {
                 double[] t = Arr(e, "transform");
-                local += Conv(new Vector3((float)t[3], (float)t[7], (float)t[11]));
-                rot = ConvRot(t);
+                local += frame * Conv(new Vector3((float)t[3], (float)t[7], (float)t[11]));
+                rot = frame * ConvRot(t);
             }
             go.transform.SetParent(model, false);
             go.transform.localPosition = local;
@@ -346,9 +498,36 @@ namespace Castlemist
 
             var em = ps.emission;
             em.rateOverTime = Rate(e);
+            if (Pulsed(e))
+            {
+                // 2026-11-05 (fx-parity): GW2 spawns a whole group each period (fxsim: the first one period in),
+                // not a stream: a group of N every period, at its chance (Measure: Sparklines 26x live)
+                float period = (float)Num(e, "spawnPeriodSec", 1);
+                em.rateOverTime = 0f;
+                em.SetBursts(new[] { GroupBurst(e, 0f, 1) });
+                var mm = ps.main;
+                mm.duration = period;
+                mm.loop = true;
+                mm.startDelay = period;
+            }
 
             Shape(ps, e);
             Motion(ps, e, cl);
+            // 2026-11-06: a bone's scale (no file flag 0x4) grows the sprites (84108's dust, verified) but not how far they
+            // fly or spread: under Unity's hierarchy scaling both would grow with it. Searing Spell's sparks (bone x5) shot
+            // a 4 m column the game does not show (video 2026-11-05 178.5 s), and the reference sim measured 6-13x spreads
+            // under scaled bones. Speeds and the spawn shape are divided back by the bone's share of the scale.
+            if (!Flag(e, "flags", 0x4))
+            {
+                float k = go.transform.lossyScale.x / Mathf.Max(model.lossyScale.x, 1e-6f);
+                if (k > 1.05f || k < 0.95f)
+                {
+                    var vo = ps.velocityOverLifetime;
+                    if (vo.enabled) vo.speedModifierMultiplier = vo.speedModifierMultiplier / k;
+                    var sh = ps.shape;
+                    sh.scale = sh.scale / k;
+                }
+            }
             ColourAndSize(ps, e, life, sx, sy, square, Stretched(e));
             Sheet(ps, e);
 
@@ -363,7 +542,11 @@ namespace Castlemist
             r.lightProbeUsage = UnityEngine.Rendering.LightProbeUsage.Off;
             r.reflectionProbeUsage = UnityEngine.Rendering.ReflectionProbeUsage.Off;
             r.sortMode = ParticleSystemSortMode.Distance;
-            r.maxParticleSize = 0.5f;   // of the screen: a sprite at the camera does not fill the view
+            r.allowRoll = false;   // 2026-11-11 (the user): never roll with the VR head (VrRules)
+            // 2026-11-06: no cap. Unity's default (0.5 of the screen) shrank every big flash: 1764457's Glow
+            // (5 x 3.5 m) and its 15 m lens streak (Scorched Aftermath) drew a fraction of the game's size.
+            // GW2 has no such clamp; a blast that fills the screen in the game fills it here.
+            r.maxParticleSize = 100f;
             if (Stretched(e))
             {
                 r.renderMode = ParticleSystemRenderMode.Stretch;
@@ -372,7 +555,14 @@ namespace Castlemist
                 // half-size and its growth), so the renderer adds none. Before, one mid-life length / width
                 // ratio x the growing width made 506650's mist puffs 3x too long early on, and square
                 // (flags 0x10) emitters streaks at all.
-                r.lengthScale = streakLength;
+                // 2026-11-07: negative. Shuriken's stretched quad trails BEHIND the particle (position to
+                // position - length along the velocity) with texture u = 0 at the particle; GW2's grows
+                // forward from it, u0 at the particle (the client's axis billboard runs u along the motion,
+                // u0 at the trailing corner). A negative length mirrors the quad about the particle, which is
+                // exactly that (lab test, LabStretchTest: lengthScale -1 spans 0..+L, u = 0 at the particle).
+                // Valiant Bulwark's RingBeams (1764345; bone 40 units under the ground, 80 long, rising) hung
+                // 2 m into the ground, bright end up; now they rise 1 m from the ring with the base hidden.
+                r.lengthScale = -streakLength;
             }
             else r.renderMode = ParticleSystemRenderMode.Billboard;
             if (align == 4)
@@ -391,9 +581,40 @@ namespace Castlemist
                     main.startRotationZ = new ParticleSystem.MinMaxCurve(eul.z + rot0.x * Mathf.Deg2Rad, eul.z + rot0.y * Mathf.Deg2Rad);
                 }
             }
+            if (align == 3 || align == 5)
+            {
+                // 2026-11-06: file 3 / 5 (client case 2 / 3): the quad faces the motion direction (case 3 away
+                // from it). Read here as the emitter's mean velocity direction, else its acceleration's; the
+                // spawn-position fallback is not coded (those stay camera-facing). 1764457's shockwave and
+                // GlowFlat accelerate up (GW2 -Z): rings flat on the ground, which drew as standing blue arcs.
+                Vector3 n = Conv(MeanDir(e, "velocity"));
+                if (n.sqrMagnitude < 1e-8f) n = Conv(MeanDir(e, "acceleration"));
+                if (n.sqrMagnitude > 1e-8f && !Stretched(e))
+                {
+                    if (align == 5) n = -n;
+                    // the quad's front (a billboard's -Z, toward the viewer) along n
+                    Vector3 eul = Quaternion.FromToRotation(Vector3.back, n.normalized).eulerAngles * Mathf.Deg2Rad;
+                    r.alignment = ParticleSystemRenderSpace.Local;
+                    main.startRotation3D = true;
+                    main.startRotationX = eul.x;
+                    main.startRotationY = eul.y;
+                    main.startRotationZ = new ParticleSystem.MinMaxCurve(eul.z + rot0.x * Mathf.Deg2Rad, eul.z + rot0.y * Mathf.Deg2Rad);
+                }
+            }
             // Until Fit: a burst fires once, a continuous emitter runs.
             Timing(ps, e, null, 0f, false);
             ps.Play(true);
+        }
+
+        /// The middle of a velocity / acceleration array's direction ({dirX, dirY, dirZ, magnitude}, each {min, max}),
+        /// in GW2 axes; zero when the direction or the magnitude is.
+        static Vector3 MeanDir(Dictionary<string, object> e, string key)
+        {
+            var l = List(e, key);
+            if (l.Count < 4) return Vector3.zero;
+            float M(int k) { var p = l[k] as List<object>; return p != null && p.Count >= 2 ? (float)(Convert.ToDouble(p[0]) + Convert.ToDouble(p[1])) * 0.5f : 0f; }
+            var d = new Vector3(M(0), M(1), M(2));
+            return Mathf.Abs(M(3)) < 1e-6f || d.sqrMagnitude < 1e-12f ? Vector3.zero : d.normalized * Mathf.Sign(M(3));
         }
 
         /// Groups a second: spawnProbability (percent) x the mean group / spawnPeriod, x the middle
@@ -404,12 +625,30 @@ namespace Castlemist
             Vector2 group = Range(e, "spawnGroupSize", 1);
             float keep = Mathf.Clamp01((float)Num(e, "spawnProbability", 100) * 0.01f);
             float rate = keep * Mathf.Max((group.x + group.y) * 0.5f, 0f) / Mathf.Max(period, 1e-4f);
-            if (Flag(e, "emitterFlags", 0x2) || Flag(e, "emitterFlags", 0x4))
-            {
-                Vector2 wind = Range(e, "spawnWindEmit", 1);
-                rate *= Mathf.Max((wind.x + wind.y) * 0.5f, 0f);
-            }
+            // 2026-11-05 (fx-parity): no wind multiplier. Bits 0x2 / 0x4 scale the rate by spawnWindEmit as the
+            // wind blows between spawnWindSpeed's bounds; with no GW2 wind (an avatar, castlemist's reference sim)
+            // the rate is the base one. The middle of spawnWindEmit made 55436's flames 4.5x too many (Measure).
             return rate;
+        }
+
+        /// Groups this far apart or more show as pulses: emitted as bursts (faster ones stay a rate).
+        const float PulsePeriod = 0.05f;
+
+        /// A wind-free periodic emitter whose groups come at least PulsePeriod apart.
+        static bool Pulsed(Dictionary<string, object> e)
+        {
+            return !Flag(e, "emitterFlags", 0x8) && !Flag(e, "emitterFlags", 0x2) && !Flag(e, "emitterFlags", 0x4) &&
+                   Num(e, "spawnPeriodSec", 0) >= PulsePeriod;
+        }
+
+        /// One group at @p time, repeated @p cycles times (0: forever) every spawnPeriodSec, at spawnProbability.
+        static ParticleSystem.Burst GroupBurst(Dictionary<string, object> e, float time, int cycles)
+        {
+            Vector2 group = Range(e, "spawnGroupSize", 1);
+            float keep = Mathf.Clamp01((float)Num(e, "spawnProbability", 100) * 0.01f);
+            float period = Mathf.Max((float)Num(e, "spawnPeriodSec", 1), 1e-3f);
+            return new ParticleSystem.Burst(time, (short)Mathf.Max(0, Mathf.RoundToInt(group.x)), (short)Mathf.Max(0, Mathf.RoundToInt(group.y)),
+                                            cycles, period) { probability = keep };
         }
 
         /// Emission over one loop of the clip from the bone's visibility keys (null: visible
@@ -460,6 +699,38 @@ namespace Castlemist
                 return;
             }
             em.SetBursts(new ParticleSystem.Burst[0]);
+            if (Pulsed(e))
+            {
+                float period = (float)Num(e, "spawnPeriodSec", 1);
+                em.rateOverTime = 0f;
+                main.startDelay = 0f;
+                if (!loops)
+                {
+                    // no clip: visible throughout (or never), a group every period from one period in
+                    if (spans.Count > 0) em.SetBursts(new[] { GroupBurst(e, 0f, 1) });
+                    main.loop = true;
+                    main.prewarm = false;
+                    main.duration = period;
+                    main.startDelay = period;
+                    return;
+                }
+                var pb = new List<ParticleSystem.Burst>();
+                foreach (Vector2 sp in spans)
+                {
+                    // 2026-11-06: a bone a clip shows spawns its first group as it shows (then one per period),
+                    // not one period in: Scorched Aftermath's GlowFlat (visible 0-0.13 s, period 1 s) is the pale
+                    // ground flash the game shows at once (video 2026-11-05 204.4 s); one period in, it never came.
+                    float a = sp.x, b = Mathf.Min(sp.y, duration);
+                    if (a >= b && !(a == 0f && b > 0f)) continue;
+                    int n = Mathf.Max(1, Mathf.FloorToInt((b - a) / period) + 1);
+                    pb.Add(GroupBurst(e, a, n));
+                }
+                em.SetBursts(pb.ToArray());
+                main.loop = true;
+                main.prewarm = false;
+                main.duration = duration;
+                return;
+            }
             if (!loops)
             {
                 bool on = spans.Count > 0;
@@ -542,44 +813,60 @@ namespace Castlemist
             Vector3 vMin, vMax, aMin, aMax;
             DirRange(e, "velocity", out vMin, out vMax);
             DirRange(e, "acceleration", out aMin, out aMax);
+            // 2026-11-05 (fx-parity): GrCloud / castlemist's reference sim integrate v += a dt, then
+            // v *= 1 - drag dt: v(t) = v0 e^(-k t) + (a / k)(1 - e^(-k t)) (k = emitter + cloud drag; a t
+            // without drag). As velocity-over-lifetime curves, the start velocity random between the axis's
+            // two curves and the acceleration term shared, over the mean life (Shuriken's curves run on
+            // normalised age). The force module, the speed modifier and the limit-velocity drag stacked two
+            // dampings (Measure: 1764428's falling pages at 0.23x speed).
             var v = ps.velocityOverLifetime;
             v.enabled = true;
             v.space = ParticleSystemSimulationSpace.Local;
-            v.x = new ParticleSystem.MinMaxCurve(vMin.x + cl.Velocity.x, vMax.x + cl.Velocity.x);
-            v.y = new ParticleSystem.MinMaxCurve(vMin.y + cl.Velocity.y, vMax.y + cl.Velocity.y);
-            v.z = new ParticleSystem.MinMaxCurve(vMin.z + cl.Velocity.z, vMax.z + cl.Velocity.z);
-            Vector3 a = (aMin + aMax) * 0.5f + cl.Acceleration;
-            if (a.sqrMagnitude > 1e-8f)
+            // the acceleration's per-axis range rides the same random as the start velocity (a lo / hi curve each):
+            // its mean is 0 for a random direction (56940's bubbles, 55222's bits: GW2 gives each particle its own),
+            // which left them still (Measure 2026-11-05)
+            Vector3 aLo = aMin + cl.Acceleration, aHi = aMax + cl.Acceleration;
+            Vector3 a = (aLo + aHi) * 0.5f;
+            float k = (float)Num(e, "drag", 0) + cl.Drag;
+            Vector2 lifeRange = Range(e, "lifetimeSec", 1f);
+            float meanLife = Mathf.Max((lifeRange.x + lifeRange.y) * 0.5f, 1e-3f);
+            Vector3 lo = vMin + cl.Velocity, hi = vMax + cl.Velocity;
+            bool moves = lo.sqrMagnitude + hi.sqrMagnitude + aLo.sqrMagnitude + aHi.sqrMagnitude > 1e-10f;
+            if (!moves)
             {
-                var f = ps.forceOverLifetime;
-                f.enabled = true;
-                f.space = ParticleSystemSimulationSpace.Local;
-                f.x = a.x; f.y = a.y; f.z = a.z;
+                v.x = v.y = v.z = new ParticleSystem.MinMaxCurve(0f);
             }
-            // GrCloud: v *= 1 - (emitter drag + cloud drag) * dt
-            float drag = (float)Num(e, "drag", 0) + cl.Drag;
-            if (drag > 0f)
+            else if (k <= 1e-5f && aLo.sqrMagnitude + aHi.sqrMagnitude <= 1e-10f)
             {
-                // 2026-11-02 (measured): Shuriken's velocity-over-lifetime is not slowed by the
-                // limit-velocity drag below, so these particles kept their start speed (76846's embers
-                // 3.7x too fast, castlemist Measure). The client's v(t) = v0 e^(-drag t) goes on the
-                // module's speed modifier over the mean life instead.
-                Vector2 lifeRange = Range(e, "lifetimeSec", 1f);
-                float meanLife = Mathf.Max((lifeRange.x + lifeRange.y) * 0.5f, 1e-3f);
-                var decay = new AnimationCurve();
-                for (int k = 0; k <= 16; ++k)
+                v.x = new ParticleSystem.MinMaxCurve(lo.x, hi.x);
+                v.y = new ParticleSystem.MinMaxCurve(lo.y, hi.y);
+                v.z = new ParticleSystem.MinMaxCurve(lo.z, hi.z);
+            }
+            else
+            {
+                ParticleSystem.MinMaxCurve Axis(float v0lo, float v0hi, float alo, float ahi)
                 {
-                    float u = k / 16f;
-                    decay.AddKey(u, Mathf.Exp(-drag * meanLife * u));
+                    var cLo = new AnimationCurve();
+                    var cHi = new AnimationCurve();
+                    for (int i = 0; i <= 16; ++i)
+                    {
+                        float u = i / 16f, t = meanLife * u;
+                        float E = k > 1e-5f ? Mathf.Exp(-k * t) : 1f;
+                        float G = k > 1e-5f ? (1f - E) / k : t;
+                        cLo.AddKey(u, v0lo * E + alo * G);
+                        cHi.AddKey(u, v0hi * E + ahi * G);
+                    }
+                    return new ParticleSystem.MinMaxCurve(1f, cLo, cHi);
                 }
-                v.speedModifier = new ParticleSystem.MinMaxCurve(1f, decay);
-                var l = ps.limitVelocityOverLifetime;
-                l.enabled = true;
-                l.limit = 1e6f;
-                l.drag = drag;
-                l.multiplyDragByParticleSize = false;
-                l.multiplyDragByParticleVelocity = false;
+                v.x = Axis(lo.x, hi.x, aLo.x, aHi.x);
+                v.y = Axis(lo.y, hi.y, aLo.y, aHi.y);
+                v.z = Axis(lo.z, hi.z, aLo.z, aHi.z);
             }
+            v.speedModifier = new ParticleSystem.MinMaxCurve(1f);
+            var f = ps.forceOverLifetime;
+            f.enabled = false;
+            var l = ps.limitVelocityOverLifetime;
+            l.enabled = false;
             Vector2 spin = Range(e, "rotationChange", 0);
             if (Mathf.Abs(spin.x) + Mathf.Abs(spin.y) > 1e-4f)
             {
@@ -708,8 +995,11 @@ namespace Castlemist
             float meanLife = (life.x + life.y) * 0.5f;
             Vector2 dx = Range(e, "scaleChange", 0, 0) * 2f, dy = Range(e, "scaleChange", 1, 0) * 2f;
             if (Flag(e, "flags", 0x10)) dy = dx;
-            float gx = (dx.x + dx.y) * 0.5f * meanLife / Mathf.Max((sx.x + sx.y) * 0.5f, 1e-3f);
-            float gy = (dy.x + dy.y) * 0.5f * meanLife / Mathf.Max((sy.x + sy.y) * 0.5f, 1e-3f);
+            // relative to the start size StartSize actually sets (each bound at least 0.01): a 1e-3 floor here made
+            // a zero-width start (57469's rays, scaleInitial.x 0) grow 10x too wide (Measure 2026-11-05)
+            float StartMean(Vector2 r) { return (Mathf.Max(r.x, 0.01f) + Mathf.Max(r.y, 0.01f)) * 0.5f; }
+            float gx = (dx.x + dx.y) * 0.5f * meanLife / StartMean(sx);
+            float gy = (dy.x + dy.y) * 0.5f * meanLife / StartMean(sy);
             // a streak (not square): the width (x) is GW2's Y, the length (y) GW2's X (StartSize)
             if (streak && !uniform) { float t = gx; gx = gy; gy = t; }
             List<Vector2> sc = Curve(e, "scaleCurve");
@@ -819,6 +1109,13 @@ namespace Castlemist
 
         // ---- GW2 model space (X east, Y north, Z down) -> Unity (map_to_unity: x, -z, y) ----
         static Vector3 Conv(Vector3 g) { return new Vector3(g.x, -g.z, g.y); }
+
+        /// The model root carries the FBX axis conversion (Conv as a rotation: +90 about X), so its
+        /// local axes are GW2's.
+        static bool IsGw2Frame(Transform model)
+        {
+            return Quaternion.Angle(model.localRotation, Quaternion.Euler(90f, 0f, 0f)) < 1f;
+        }
 
         static Quaternion ConvRot(double[] t)
         {

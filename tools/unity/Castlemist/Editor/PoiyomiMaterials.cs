@@ -52,6 +52,42 @@ namespace Castlemist
 {
     public sealed class MaterialContext
     {
+        /// 2026-11-19 (exhaustive importer WP05): one row per built material: its AMAT and profile, the route that
+        /// drew it (the shader and the feature toggles it ended with) and the materials.json data it left unread.
+        public sealed class MaterialRow
+        {
+            public string Tag, Kind, Profile, Route;
+            public long Amat;
+            public List<string> Unread;
+        }
+        public readonly List<MaterialRow> Rows = new List<MaterialRow>();
+
+        static readonly System.Text.RegularExpressions.Regex Toggle =
+            new System.Text.RegularExpressions.Regex(@"^_(Use[A-Za-z0-9]+|R[0-9][A-Za-z]+)$");
+        static readonly HashSet<string> BaseToggles = new HashSet<string> { "_UseNormalMap", "_UsePacked", "_UseMask", "_UseMainTex" };
+
+        public static string RouteOf(Material mat)
+        {
+            if (mat == null || mat.shader == null) return "none";
+            var on = new List<string>();
+            Shader s = mat.shader;
+            for (int i = 0; i < s.GetPropertyCount(); ++i)
+            {
+                string n = s.GetPropertyName(i);
+                var t = s.GetPropertyType(i);
+                if ((t == UnityEngine.Rendering.ShaderPropertyType.Float || t == UnityEngine.Rendering.ShaderPropertyType.Range) &&
+                    Toggle.IsMatch(n) && !BaseToggles.Contains(n) && mat.GetFloat(n) > 0.5f) on.Add(n.Substring(1));
+            }
+            on.Sort(System.StringComparer.Ordinal);
+            string sh = s.name.StartsWith("Castlemist/", System.StringComparison.Ordinal) ? s.name.Substring(11) : s.name;
+            return sh + (on.Count > 0 ? "[" + string.Join(",", on) + "]" : "[generic]");
+        }
+
+        public void Record(string tag, MaterialsFile.MaterialEntry e, Material mat, string kind)
+        {
+            Rows.Add(new MaterialRow { Tag = tag, Kind = kind, Amat = e.Amat, Profile = e.Profile ?? "", Route = (e.TwinOf != 0 ? "twin " + e.TwinOf + "->" + e.Amat + " " : "") + RouteOf(mat), Unread = e.Unread() });
+        }
+
         public Shader Shader;
         public bool Poiyomi;
         /// ShaderMode.Castlemist: Shader is Castlemist/GW2, ParticleShader Castlemist/GW2 Particle
@@ -61,6 +97,10 @@ namespace Castlemist
         /// Castlemist/GW2 when it is in the project and compiles (any ShaderMode): it draws the
         /// parallax-layer GW2 effects Poiyomi cannot (CastlemistMaterials.IsParallax).
         public Shader ParallaxShader;
+        /// 2026-11-05: draw the distortion emitters (GW2's particle refraction) on Castlemist/GW2 Distort
+        /// instead of skipping them (ParticleEffects). The skill-effect import sets it; world imports
+        /// keep skipping them (each costs a scene grab).
+        public bool ParticleDistortion;
         /// Castlemist/GW2 Distort when it is in the project and compiles (any ShaderMode): GW2's
         /// screen-distortion effects (CastlemistMaterials.IsDistort).
         public Shader DistortShader;
@@ -99,6 +139,15 @@ namespace Castlemist
         public static MaterialContext Create(List<string> warnings, ShaderMode mode)
         {
             MaterialContext c = CreateFor(warnings, mode);
+            // 2026-11-19 (exhaustive importer WP03): particle systems are built in every mode. A map imported on
+            // Poiyomi used to get no particles at all (ParticleEffects.AddTo needs this shader), and switching its
+            // materials to Castlemist later never rebuilt them (Janthir Syntri, 2026-11-18).
+            if (c.ParticleShader == null)
+            {
+                Shader ps = Shader.Find(ParticleShaderName);
+                if (ps != null && !PoiyomiMaterials.HasErrors(ps)) c.ParticleShader = ps;
+                else warnings.Add("materials: '" + ParticleShaderName + "' is missing or has compile errors: no particle systems are built");
+            }
             Shader par = Shader.Find(ParallaxShaderName);
             if (par != null && !PoiyomiMaterials.HasErrors(par)) c.ParallaxShader = par;
             else warnings.Add("materials: '" + ParallaxShaderName + "' is missing or has compile errors: the GW2 parallax effects " +
@@ -298,10 +347,21 @@ namespace Castlemist
         public static Material BuildModelMaterial(MaterialContext ctx, MaterialsFile.MaterialEntry e, string modelFolder,
                                                   bool darkDecal, WorldManifest.UvScroll scroll, string assetPath)
         {
+            e.Used.Clear();   // 2026-11-19 (WP05): what this build reads, for its coverage row
+            Material built = BuildModelMaterialRouted(ctx, e, modelFolder, darkDecal, scroll, assetPath);
+            ctx.Record(Path.GetFileName(modelFolder) + "/" + e.Name, e, built, "mesh");
+            return built;
+        }
+
+        static Material BuildModelMaterialRouted(MaterialContext ctx, MaterialsFile.MaterialEntry e, string modelFolder,
+                                                  bool darkDecal, WorldManifest.UvScroll scroll, string assetPath)
+        {
             if (ctx.DistortShader != null && CastlemistMaterials.IsDistort(e))
                 return CastlemistMaterials.BuildDistort(ctx, e, modelFolder, assetPath);
             if (ctx.ParallaxShader != null && CastlemistMaterials.IsParallax(e))
                 return CastlemistMaterials.BuildParallax(ctx, e, modelFolder, assetPath);
+            if (ctx.ParallaxShader != null && CastlemistMaterials.IsVoid(e))
+                return CastlemistMaterials.BuildVoid(ctx, e, modelFolder, assetPath);
             if (ctx.Castlemist) return CastlemistMaterials.BuildModelMaterial(ctx, e, modelFolder, darkDecal, scroll, assetPath);
             string tag = Path.GetFileName(modelFolder) + "/" + e.Name;
             Material mat = GetOrCreate(ctx, assetPath);

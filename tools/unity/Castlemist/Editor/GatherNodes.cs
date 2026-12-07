@@ -128,7 +128,7 @@ namespace Castlemist
             GameObject env = ImmersiveLighting.EnvRoot();
             if (env == null) return "gather nodes: no GW2_<id>_Environment root in the open scene";
             if (!long.TryParse(env.name.Replace("GW2_", "").Replace("_Environment", ""), out long mapId)) return "gather nodes: cannot read the map id";
-            GameObject mapRoot = env.scene.GetRootGameObjects().FirstOrDefault(g => g.name == "GW2_" + mapId);
+            GameObject mapRoot = MapRoots.All(env.scene).FirstOrDefault(g => g.name == "GW2_" + mapId);
             string root = Path.GetDirectoryName(env.scene.path).Replace('\\', '/');
             var made = new List<string>();
             if (!Demolishables.EnsurePrograms(made)) return "gather nodes: UdonSharp is not in this project";

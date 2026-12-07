@@ -75,7 +75,7 @@ namespace Castlemist
                 // The root's own rotation and scale kept, as WorldImporter.Place keeps them for an instance.
                 Matrix4x4 toRoot = Matrix4x4.TRS(Vector3.zero, prefab.transform.localRotation, prefab.transform.localScale) *
                                    prefab.transform.worldToLocalMatrix;
-                ICollection<string> far = LodGroups.EffectiveFar(prefab, m.Models[model].FarMeshes);
+                ICollection<string> far = LodGroups.EffectiveFar(prefab, m.Models[model].FarMeshes, m.Models[model].HiddenMeshes);
                 foreach (MeshFilter mf in prefab.GetComponentsInChildren<MeshFilter>(true))
                 {
                     var mr = mf.GetComponent<MeshRenderer>();
@@ -143,6 +143,7 @@ namespace Castlemist
                 go.AddComponent<MeshFilter>().sharedMesh = mesh;
                 var mr = go.AddComponent<MeshRenderer>();
                 mr.sharedMaterials = pending[mesh];
+                mr.shadowCastingMode = UnityEngine.Rendering.ShadowCastingMode.Off;   // 2026-11-11 (the user): grass never casts
                 GameObjectUtility.SetStaticEditorFlags(go, FoliageImporter.TreeStaticFlags);
                 double fadeFar = owner.FadeFar(pp.Model);
                 float cull = (float)FoliageRecords.CullHeight(mesh.bounds.size.magnitude, fadeFar, distance);

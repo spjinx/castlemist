@@ -131,6 +131,12 @@ namespace Castlemist.Avatar
             layer.layer = VRC_PlayableLayerControl.BlendableLayer.Action;
             layer.goalWeight = toAnimation ? 1f : 0f;
             layer.blendDuration = blend;
+            Track(s, toAnimation);
+        }
+
+        // Which body parts follow the animation (true) or the trackers (false); eyes and mouth unchanged.
+        public static void Track(AnimatorState s, bool toAnimation)
+        {
             var track = s.AddStateMachineBehaviour<VRCAnimatorTrackingControl>();
             var mode = toAnimation ? VRC_AnimatorTrackingControl.TrackingType.Animation : VRC_AnimatorTrackingControl.TrackingType.Tracking;
             track.trackingHead = track.trackingLeftHand = track.trackingRightHand = track.trackingHip = mode;

@@ -126,6 +126,8 @@ the manifest changes.
     - Static batching and GPU instancing are both set. Which one wins is
       UNPROVEN, so record what the Frame Debugger shows.
     - Record the import time from the `CASTLEMIST import … in N s` line.
+    - Frame time is item 25 (Tier A bench), not this item: the Frame Debugger
+      counts draws, it does not time them.
 11. **VRChat.** Add the scene descriptor by hand at `Spawn`; the importer does
     not add it. Then build and test once. Upload size is UNPROVEN and not
     enforced.
@@ -178,6 +180,162 @@ the manifest changes.
 23. **Static flags.** Animated props have no static flags; transparent props are Occludee only;
     prop instances carry no StaticEditorFlags override (the flags are on the prefabs).
 24. **Quest preset.** No post-processing objects; 128 px probes.
+
+### Frame time, world only (capability task G3-T2)
+
+Three tiers measure the same poses. A number is only ever quoted with its tier:
+an editor number (A) is not a headset number (B) and neither is a client
+number (C). The poses are `<export>/perf/poses.json`
+(`tools/world/castlemist-perf-poses.schema.json`; `python -I
+tools/world/validate_perf.py poses <file>` checks one). Each run writes or is
+written up as `CastlemistReports/<mapFileId>/perf/<profile>_<yyyy-MM-dd-HHmmss>.json`
+(`tools/world/castlemist-perf.schema.json`; a name already taken gets `_2`,
+`_3`, ...: a report, a baseline included, is never overwritten). Its
+`"status"` is `complete` only when every pose recorded all its frames with the
+view held where it was asked; `incomplete` and `aborted` reports keep what was
+measured for diagnosis but are not results (the import report never takes one
+as a profile's newest run, and a batch run exits 1). `python -I
+tools/world/perf_compare.py <before.json> <after.json>` prints per-pose deltas
+with both tiers and statuses, warning when they differ, and refuses (exit 1) a
+pose whose requested pose, placement or actual view differs between the runs:
+those deltas would compare two viewpoints. `frameBudgetMs` in poses.json is the
+owner's to set; nothing here sets or assumes one. A value that was not
+measured is `"unavailable"`, never 0.
+
+25. **Tier A: editor bench (scriptable, mono).**
+    - Open the map's scene (the one beside its `manifest.json`). With no
+      `perf/poses.json` yet, run **Castlemist ▸ Perf ▸ Write Spawn Pose
+      Template**: it writes
+      `CastlemistReports/<mapFileId>/perf-poses.template.json` (never under
+      Assets, never over an existing template). Copy it to
+      `<export>/perf/poses.json` yourself and add more poses by hand (3 to 6:
+      spawn, densest prop area, vista, interior, water). Validate the file
+      with `validate_perf.py poses`.
+    - Pick the quality profile to measure (the GW2Performance panel, or the
+      QualitySettings level), close the Profiler, Frame Debugger and other
+      heavy windows, then **Castlemist ▸ Perf ▸ Run Tier A Bench (play
+      mode)**. It enters Play mode, visits each pose (the ClientSim player is
+      teleported and held: gravity off, walk/run/strafe speed and jump 0, and
+      Immobilize only when its prior state could be read (otherwise left
+      alone, recorded in `limitations` and `environment.playerImmobilizedBefore`);
+      each setting is restored on its own after; a camera pose is re-applied
+      to the benchmark camera at every pre-cull), settles, records at least
+      300 frames at the benchmark camera's post-render, waits for the pose's
+      late FrameTimingManager records, leaves Play mode and logs
+      `CASTLEMIST PERF report <path> (<status>)`. The pose is held from
+      placement to the end of that wait; the report's per-pose `hold` says
+      whether each sampled frame's rendered view stayed within 0.05 m and
+      1 degree of the requested pose (player-eye: the player's feet at the
+      requested position and yaw), `cameras` names the benchmark camera, its
+      output and every other camera seen with its role, `ftmFrames` says how
+      FrameTimingManager records were attributed (by capture timestamp, or
+      `unavailable`), and `problems` says why a pose is not complete.
+    - Leaving Play mode, a script reload (recompile) during the run, a pose
+      timeout or an error ends the run through one path: recorders disposed,
+      player restored, and the poses reached written with `"status":
+      "aborted"` (nothing is written when no pose was reached).
+    - Batchmode: `-executeMethod Castlemist.BatchEntry.RunPerfBench
+      -castlemistScene Assets/<export>/<scene>.unity
+      [-castlemistPerfProfile <label>]`, without `-quit` and without
+      `-nographics`. Exit code 0 only for a `complete` report; 1 for an
+      incomplete or aborted run, no report, or the batch deadline. UNVERIFIED:
+      Play mode and ClientSim in batchmode.
+    - Check in the report: every ProfilerRecorder entry in `sources` has
+      `"resolved":true` (the marker names come from the owner's marker
+      inventory, `Diagnostics/guildstone-profiler-marker-inventory.json`, not
+      in git);
+      `actual` is where `requested` asked (a ClientSim player cannot pitch:
+      pitch is noted, not applied); `gpuMs` and `renderThreadMs` are numbers
+      or `"unavailable"` with a reason. Whether FrameTimingManager reports GPU
+      time inside the Editor on Unity 2022.3 / D3D11 is UNVERIFIED, and the
+      bench never switches Player Settings ▸ Frame Timing Stats on: record
+      what the report says either way.
+    - Tier A includes Udon (the `udon*Ms` series) and the editor's own cost.
+      It has no stereo, no VR compositor and no VRChat client.
+    - Owner's Play-mode checks (R6; the bench records evidence for these but
+      does not fail the run on them):
+      - **Overridden view matrix (PERF1).** The hold checks the benchmark
+        camera's Transform. A script that sets `worldToCameraMatrix` can
+        render another viewpoint while the Transform stays put. The pose
+        notes count the recorded frames whose `cameraToWorldMatrix`
+        (position or axes) differed from the Transform. Confirm that note
+        is absent, or that the override is intended.
+      - **Depth-only cameras that cover the view (PERF3).** A later camera
+        on the same output that clears depth only, or nothing, is classed as
+        an `overlay` (a HUD) and the frame stays controlled. One that draws
+        a full-screen opaque quad or another view is not detected. Each
+        overlay is listed in `cameras.others` and named in the pose notes.
+        Look at the Game view during the run and confirm none of them
+        covers the scene.
+      - **The benchmark camera rendering twice (PERF4).** Only the first
+        post-render of the benchmark camera in a frame is checked. The pose
+        notes count further renders in the same frame. If the count is not
+        zero, confirm with the Frame Debugger that the later render does not
+        replace the image with another view.
+      - **FrameTimingManager clock agreement (PERF2).** `ftmFrames.alignment`
+        must be `shown` for the FTM series to have numbers. The check assumes
+        the benchmark camera's post-render falls inside its frame's
+        `cpuMainThreadFrameTime` in the Editor (UNVERIFIED). A uniformly
+        steady run reports `not-shown`, and its FTM series are then
+        unavailable. Record what `alignment` and `alignmentDetail` say.
+      - **The local player's controller (PERF5).** Immobilisation is read
+        only from the single ClientSim player controller on the local
+        player's GameObject (`VRCPlayerApi.gameObject`) or in its hierarchy.
+        With none or several, it is left alone and the reason is recorded in
+        `limitations`. Confirm in the report which source was used, and that
+        the local player ends the run as mobile as it started.
+
+26. **Tier B: render-only standalone stereo build (world only, headset).**
+    Prerequisite: the Tier B pose stepper and the `Castlemist ▸ Perf ▸ Build
+    Render Proxy` command (G3-T2 step 3) are NOT written yet. Until they are,
+    this item cannot produce a per-pose JSON; the steps are what they will do.
+    - Make an inert copy of the map scene: the same renderers, lights,
+      probes, occlusion data and quality profile, with every UdonBehaviour and
+      VRChat component removed (Udon cost is Tier A's `udon*Ms` series, not
+      this tier's).
+    - Build a Development standalone player of that copy with OpenXR,
+      single-pass instanced, on the reference PC (7950X3D + RTX 4090). Record
+      the headset, its refresh rate and the render resolution.
+    - In the headset, the stepper visits the same poses (same names), settles
+      and records FrameTimingManager CPU main thread, render thread and GPU
+      frame time for at least 300 frames each, and writes the same JSON shape
+      with `"tier":"B"`.
+    - Cross-check the GPU column with a PresentMon capture of the same run:
+      its per-frame GPU busy time. The column names differ between PresentMon
+      versions; take them from the installed version's documentation, not
+      from this file.
+    - Shaders in stereo (SHD-10): note any eye-only artefact per pose.
+
+27. **Tier C: in the VRChat client (human).**
+    - Local Build & Test of the world, alone in the instance, wearing a
+      minimal own avatar. Move to each pose by hand (or with a debug-only
+      in-world pose stepper, not written yet) and hold still.
+    - Capture each pose with PresentMon (CPU busy and GPU busy per frame, for
+      as many frames as Tier A recorded) and keep the SteamVR frame timing
+      view open as a second reading.
+    - Repeat the same captures in an empty reference world that holds only
+      the scene descriptor (and the stepper, if used), same avatar, same
+      settings.
+    - Write each capture up as a raw tier C report (a normal castlemist-perf
+      file, `"tier":"C"`), one for this world and one for the empty world,
+      with the same pose names and requested poses. Both must pass
+      `validate_perf.py result`.
+    - World-only cost = this world minus the empty world, per pose and per
+      statistic: `python -I tools/world/perf_compare.py --subtract
+      <world.json> <empty.json> -o <estimate.json>` writes it as
+      `"kind":"subtractive-estimate"` with `subtractedFrom` naming both
+      captures. Its numbers are signed differences, not a distribution (a
+      median above the p95, or a negative value, is legal there and nowhere
+      else), and it has no frame counts. Label it "Tier C, subtractive
+      estimate": the client, the avatar and the compositor are in both
+      captures and cancel only approximately. Keep the two captures: they
+      are the measurements.
+    - Avatar overhead: once, repeat one pose with a second player or a heavy
+      avatar and report it separately; it is not world cost.
+    - UNVERIFIED: whether PresentMon (ETW, no injection) runs alongside
+      VRChat's EasyAntiCheat. Check it once before relying on it, and record
+      the PresentMon version and the result in the table below. Whether
+      RenderDoc can attach to the client is also unverified.
 
 ## Results
 

@@ -118,11 +118,16 @@ namespace Castlemist
         {
             StaticEditorFlags f = WorldImporter.StaticFlags;
             Renderer r = go.GetComponent<Renderer>();
+            // WP12 (2026-11-20): the occluder rule holds with occlusion off too. That path gave every renderer
+            // Occluder | Occludee, so glass, water and leaf cards hid what is behind them once a bake ran
+            // (Lowland Shore: 21,312 such overrides).
+            if (r != null && !o.occlusion)
+                f = SeeThrough(r) ? StaticEditorFlags.OccludeeStatic : WorldImporter.StaticFlags;
             if (r != null && o.occlusion)
             {
                 int q = MaxQueue(r);
-                f = StaticEditorFlags.BatchingStatic | StaticEditorFlags.OccludeeStatic;
-                if (q < 2450) f |= StaticEditorFlags.OccluderStatic;
+                f = StaticEditorFlags.OccludeeStatic;   // no BatchingStatic: GPU instancing (2026-11-10)
+                if (!SeeThrough(r)) f |= StaticEditorFlags.OccluderStatic;
                 // Not a skinned mesh: Unity's baker skips them, but Bakery lightmaps a static one through
                 // GW2's UV1 (no lightmap UV), which baked 3560849's platform discs dark (2026-10-22).
                 if (q < 2500 && !(r is SkinnedMeshRenderer)) f |= StaticEditorFlags.ContributeGI;
@@ -166,6 +171,22 @@ namespace Castlemist
             int q = 2000;
             foreach (Material m in r.sharedMaterials) if (m != null) q = Math.Max(q, m.renderQueue);
             return q;
+        }
+
+        /// WP12: a renderer occlusion culling must not treat as solid: any material at the AlphaTest queue (2450) or later,
+        /// a missing material, or a cut-out drawn earlier (_AlphaTest on, the _ALPHATEST_ON keyword, or a Standard-style
+        /// _Mode above Opaque). It is still an occludee (it can be hidden), never an occluder (it hides nothing).
+        public static bool SeeThrough(Renderer r)
+        {
+            if (MaxQueue(r) >= 2450) return true;
+            foreach (Material m in r.sharedMaterials)
+            {
+                if (m == null) return true;
+                if (m.IsKeywordEnabled("_ALPHATEST_ON")) return true;
+                if (m.HasProperty("_AlphaTest") && m.GetFloat("_AlphaTest") > 0.5f) return true;
+                if (m.HasProperty("_Mode") && m.GetFloat("_Mode") > 0.5f) return true;
+            }
+            return false;
         }
 
         public static void Apply(Context c)
@@ -816,6 +837,7 @@ namespace Castlemist
                 bloom.intensity.Override((float)bl.Intensity);
                 bloom.threshold.Override((float)bl.Threshold);
                 bloom.color.Override(C(bl.Color));
+                PostLook.Soften(bloom, (float)bl.Threshold);   // 2026-11-11: GW2's wide, soft bloom
                 parts.Add("bloom:" + F(bl.Intensity) + "@" + F(bl.Threshold));
             }
 
@@ -884,6 +906,328 @@ namespace Castlemist
 #else
             c.Sum.warnings.Add("post: Post Processing Stack v2 (com.unity.postprocessing) is not in the project: no post-processing");
             return "absent";
+#endif
+        }
+
+#if UNITY_POST_PROCESSING_STACK_V2 && CASTLEMIST_PPV2
+        /// A zone's / preset's own post profile at @p path (2026-11-10): @p fx's bloom, saturation and clut as Post reads
+        /// them, a colour filter + exposure for its light rig against the map's key (UNPROVEN, by eye), no AO / DOF, then
+        /// the custom tonemap like the global profile.
+        static PostProcessProfile ZoneProfile(Context c, string path, WorldManifest.EffectEntry fx, List<WorldManifest.EnvLight> lights,
+                                              WorldManifest.EnvLight mapKey, out string desc)
+        {
+            var profile = AssetDatabase.LoadAssetAtPath<PostProcessProfile>(path);
+            if (profile == null) { profile = ScriptableObject.CreateInstance<PostProcessProfile>(); AssetDatabase.CreateAsset(profile, path); }
+            EnvironmentMath.Bloom bl = EnvironmentMath.BloomFromEffect(fx);
+            Bloom bloom = Effect<Bloom>(profile);
+            bloom.enabled.Override(bl != null);
+            bloom.fastMode.Override(true);
+            if (bl != null) { bloom.intensity.Override((float)bl.Intensity); bloom.threshold.Override((float)bl.Threshold); bloom.color.Override(C(bl.Color)); PostLook.Soften(bloom, (float)bl.Threshold); }
+            ColorGrading cg = Effect<ColorGrading>(profile);
+            cg.enabled.Override(true);
+            cg.gradingMode.Override(GradingMode.LowDefinitionRange);
+            double sat = fx != null && fx.Saturation != null ? EnvironmentMath.Saturation(fx.Saturation.Value) : 0;
+            cg.saturation.Override((float)sat);
+            Color tint = C(EnvironmentMath.ColorFilter(fx != null ? fx.TintColor : null, fx != null ? fx.TintAmount : null));
+            // the rig's key light against the map's: its hue on the screen (60 %, the brightest channel 1)
+            WorldManifest.EnvLight key = lights != null ? lights.FirstOrDefault(l => l.Intensity > 0) : null;
+            if (key != null && mapKey != null)
+            {
+                var r = new Vector3((float)(key.Color[0] * key.Intensity / Math.Max(mapKey.Color[0] * mapKey.Intensity, 1e-3)),
+                                    (float)(key.Color[1] * key.Intensity / Math.Max(mapKey.Color[1] * mapKey.Intensity, 1e-3)),
+                                    (float)(key.Color[2] * key.Intensity / Math.Max(mapKey.Color[2] * mapKey.Intensity, 1e-3)));
+                float mx = Mathf.Max(r.x, Mathf.Max(r.y, r.z), 1e-3f);
+                tint *= Color.Lerp(Color.white, new Color(r.x / mx, r.y / mx, r.z / mx), 0.6f);
+            }
+            cg.colorFilter.Override(tint);
+            // the filter darkens (its luminance) and the rig's key may be brighter than the map's: exposure gives both
+            // back (Comosus's cave: key 1.4 x, filter lum 0.66 -> +1.1 stops; UNPROVEN, matched by eye)
+            float keyRatio = key != null && mapKey != null && mapKey.Intensity > 1e-3 ? (float)(key.Intensity / mapKey.Intensity) : 1f;
+            float lum = Mathf.Max(0.05f, tint.r * 0.3f + tint.g * 0.59f + tint.b * 0.11f);
+            cg.postExposure.Override(Mathf.Clamp(Mathf.Log(Mathf.Max(keyRatio, 1e-3f), 2f) - Mathf.Log(lum, 2f), -2f, 2f));
+            Texture2D lut = fx != null && fx.Clut != null ? Lut(c, fx) : null;
+            cg.ldrLut.Override(lut);
+            cg.ldrLutContribution.Override(1f);
+            AmbientOcclusion ao = Effect<AmbientOcclusion>(profile);
+            ao.enabled.Override(false);
+            DepthOfField dof;
+            if (profile.TryGetSettings(out dof)) dof.enabled.Override(false);
+            EditorUtility.SetDirty(profile);
+            float exposure = cg.postExposure.value;
+            if (Shader.Find(CustomTonemapShader) != null) UseCustomTonemap(profile);
+            desc = "sat " + F(sat) + (lut != null ? ", lut" : "") + ", tint " + ColorUtility.ToHtmlStringRGB(tint) + ", exposure " + F(exposure);
+            return profile;
+        }
+
+
+        /// @p poly (any winding, simple) as convex pieces: ear-clipped triangles, merged greedily across shared edges
+        /// while the merged polygon stays convex (Hertel-Mehlhorn).
+        internal static List<List<Vector2>> ConvexPieces(List<Vector2> poly)
+        {
+            var P = new List<Vector2>(poly);
+            float area = 0;
+            for (int i = 0; i < P.Count; ++i) { Vector2 a = P[i], b = P[(i + 1) % P.Count]; area += a.x * b.y - b.x * a.y; }
+            if (area < 0) P.Reverse();   // counter-clockwise
+            var idx = Enumerable.Range(0, P.Count).ToList();
+            var tris = new List<List<Vector2>>();
+            int guard = 0;
+            while (idx.Count > 3 && guard++ < 10000)
+            {
+                bool cut = false;
+                for (int k = 0; k < idx.Count; ++k)
+                {
+                    Vector2 a = P[idx[(k + idx.Count - 1) % idx.Count]], b = P[idx[k]], c = P[idx[(k + 1) % idx.Count]];
+                    if (Cross(b - a, c - b) <= 1e-6f) continue;   // reflex
+                    bool inside = false;
+                    for (int j = 0; j < idx.Count && !inside; ++j)
+                    {
+                        Vector2 q = P[idx[j]];
+                        if (q == a || q == b || q == c) continue;
+                        inside = Cross(b - a, q - a) > 0 && Cross(c - b, q - b) > 0 && Cross(a - c, q - c) > 0;
+                    }
+                    if (inside) continue;
+                    tris.Add(new List<Vector2> { a, b, c });
+                    idx.RemoveAt(k);
+                    cut = true;
+                    break;
+                }
+                if (!cut) break;
+            }
+            if (idx.Count == 3) tris.Add(idx.Select(i => P[i]).ToList());
+            // merge: two pieces sharing an edge (b, a) / (a, b) become one when the result is convex
+            bool merged = true;
+            while (merged)
+            {
+                merged = false;
+                for (int i = 0; i < tris.Count && !merged; ++i)
+                    for (int j = i + 1; j < tris.Count && !merged; ++j)
+                    {
+                        List<Vector2> u = MergeAcrossEdge(tris[i], tris[j]);
+                        if (u == null || !IsConvex(u)) continue;
+                        tris[i] = u;
+                        tris.RemoveAt(j);
+                        merged = true;
+                    }
+            }
+            return tris;
+        }
+
+        static float Cross(Vector2 a, Vector2 b) { return a.x * b.y - a.y * b.x; }
+
+        static bool IsConvex(List<Vector2> p)
+        {
+            for (int i = 0; i < p.Count; ++i)
+                if (Cross(p[(i + 1) % p.Count] - p[i], p[(i + 2) % p.Count] - p[(i + 1) % p.Count]) < -1e-4f) return false;
+            return true;
+        }
+
+        /// The union of two CCW polygons sharing one edge, or null.
+        static List<Vector2> MergeAcrossEdge(List<Vector2> a, List<Vector2> b)
+        {
+            for (int i = 0; i < a.Count; ++i)
+            {
+                Vector2 p = a[i], q = a[(i + 1) % a.Count];
+                for (int j = 0; j < b.Count; ++j)
+                {
+                    if ((b[j] - q).sqrMagnitude > 1e-6f || (b[(j + 1) % b.Count] - p).sqrMagnitude > 1e-6f) continue;
+                    var u = new List<Vector2>();
+                    for (int k = 0; k <= i; ++k) u.Add(a[k]);                                  // a up to p
+                    for (int k = 2; k < b.Count; ++k) u.Add(b[(j + k) % b.Count]);             // b's other vertices, after p
+                    for (int k = i + 1; k < a.Count; ++k) u.Add(a[k]);                         // q and the rest of a
+                    return u;
+                }
+            }
+            return null;
+        }
+
+        /// A closed prism over the convex polygon @p poly (x, z) from @p y0 to @p y1.
+        static Mesh Prism(List<Vector2> poly, float y0, float y1)
+        {
+            int n = poly.Count;
+            var v = new List<Vector3>();
+            foreach (Vector2 p in poly) v.Add(new Vector3(p.x, y0, p.y));
+            foreach (Vector2 p in poly) v.Add(new Vector3(p.x, y1, p.y));
+            var t = new List<int>();
+            for (int i = 1; i + 1 < n; ++i) { t.Add(0); t.Add(i + 1); t.Add(i); t.Add(n); t.Add(n + i); t.Add(n + i + 1); }
+            for (int i = 0; i < n; ++i) { int j = (i + 1) % n; t.Add(i); t.Add(j); t.Add(n + j); t.Add(i); t.Add(n + j); t.Add(n + i); }
+            var m = new Mesh { name = "GW2 zone prism" };
+            m.SetVertices(v);
+            m.SetTriangles(t, 0);
+            m.RecalculateBounds();
+            m.RecalculateNormals();   // PPv2's volume gizmo (Gizmos.DrawMesh) logs an error every repaint without them
+            return m;
+        }
+
+        // ---- Homestead atmospheres (2026-11-10) -------------------------------------------------------------
+        // The user: "yes please set those up" (the map's dataOverrideArray presets: Comosus Isle's Foggy Forest, Mad
+        // King, Aurora, Blazing Lands, Rainbow). Each is a global PostProcessVolume (priority 5: over the map's 0, under
+        // the zones' 10+, so the cave keeps its own) with its own profile (ZoneProfile); a synced GW2Festival
+        // ("GW2 Atmosphere Switch": Default + the presets, one GW2MapLayer each) picks one for everyone, and the
+        // GMMenu gets an Atmosphere row (GW2MenuLook). The presets' haze, sky and clouds are not applied.
+        public const string AtmosphereRoot = "GW2 Atmospheres", AtmosphereSwitch = "GW2 Atmosphere Switch";
+
+        [MenuItem("Castlemist/GW2 Atmospheres (homestead presets, GM switch)")]
+        public static void AtmospheresMenu() { Debug.Log("CASTLEMIST " + BuildAtmospheres()); }
+
+        public static string BuildAtmospheres()
+        {
+            var made = new List<string>();
+            if (!Demolishables.EnsurePrograms(made)) return "atmospheres: UdonSharp is not in this project";
+            if (made.Count > 0) return "atmospheres: UdonSharp program assets made: run again once UdonSharp has compiled";
+            Type ft = FindType("Castlemist.GW2Festival"), lt = FindType("Castlemist.GW2MapLayer");
+            if (ft == null || lt == null) return "atmospheres: GW2Festival / GW2MapLayer not compiled yet (run again)";
+            var scene = UnityEditor.SceneManagement.EditorSceneManager.GetActiveScene();
+            string root = System.IO.Path.GetDirectoryName(scene.path).Replace('\\', '/');
+            string manPath = root + "/manifest.json";
+            if (!System.IO.File.Exists(manPath)) return "atmospheres: the open scene is not in a castlemist world export folder";
+            WorldManifest m = WorldManifest.Parse(System.IO.File.ReadAllText(manPath));
+            WorldManifest.EnvironmentEntry env = m.Environment;
+            if (env == null || env.Overrides.Count == 0) return "atmospheres: the export has no environment overrides (re-export with castlemist from 2026-11-10 on)";
+            GameObject mapRoot = MapRoots.All(scene).FirstOrDefault(g => g.name == "GW2_" + m.MapFileId);
+            GameObject envRoot = MapRoots.All(scene).FirstOrDefault(g => g.name == "GW2_" + m.MapFileId + "_Environment");
+            if (mapRoot == null || envRoot == null) return "atmospheres: no GW2_" + m.MapFileId + " / _Environment root";
+            var c = new Context { Root = root, M = m, Sum = new ImportSummary(), UnityScale = mapRoot.transform.localScale.x, MapRoot = mapRoot };
+            int layer = Math.Max(0, PostLayer());
+            WorldManifest.EnvLight mapKey = env.Lights.FirstOrDefault(l => l.Intensity > 0);
+
+            Transform old = envRoot.transform.Find(AtmosphereRoot);
+            if (old != null) UnityEngine.Object.DestroyImmediate(old.gameObject);
+            var group = new GameObject(AtmosphereRoot);
+            group.transform.SetParent(envRoot.transform, false);
+            var names = new List<string> { "Default" };
+            var comps = new List<Component>();
+            var of = new List<int>();
+            var parts = new List<string>();
+            for (int i = 0; i < env.Overrides.Count; ++i)
+            {
+                WorldManifest.EnvZone o = env.Overrides[i];
+                if (o.Effect == null && o.Lights.Count == 0) continue;
+                string nm = string.IsNullOrWhiteSpace(o.Name) ? "Preset " + i : o.Name.Trim();
+                string path = root + "/GW2_" + m.MapFileId + "_Atmosphere" + i + "_PostProcess.asset";
+                PostProcessProfile profile = ZoneProfile(c, path, o.Effect ?? env.Effect, o.Lights, mapKey, out string desc);
+                var go = new GameObject(nm);
+                go.transform.SetParent(group.transform, false);
+                go.layer = layer;
+                var v = go.AddComponent<PostProcessVolume>();
+                v.isGlobal = true;
+                v.priority = 5f;
+                v.weight = 1f;
+                v.sharedProfile = profile;
+                go.SetActive(false);
+                var sw = new GameObject(nm + " Layer");
+                sw.transform.SetParent(group.transform, false);
+                Component lc = AddUdonAware(sw, lt);
+                SetField(lc, "objects", new[] { go });
+                SetField(lc, "on", false);
+                comps.Add(lc);
+                names.Add(nm);
+                of.Add(names.Count - 1);
+                parts.Add(nm + " (" + desc + ")");
+            }
+            if (comps.Count == 0) { UnityEngine.Object.DestroyImmediate(group); return "atmospheres: no preset has an effect or lights"; }
+            Array arr = Array.CreateInstance(lt, comps.Count);
+            for (int k = 0; k < comps.Count; ++k) arr.SetValue(comps[k], k);
+            foreach (Component lc in comps) { SetField(lc, "others", arr); CopyProxyToUdon(lc); }
+            var swGo = new GameObject(AtmosphereSwitch);
+            swGo.transform.SetParent(group.transform, false);
+            Component fest = AddUdonAware(swGo, ft);
+            SetField(fest, "names", names.ToArray());
+            SetField(fest, "layers", arr);
+            SetField(fest, "festivalOf", of.ToArray());
+            SetField(fest, "current", 0);
+            CopyProxyToUdon(fest);
+            UnityEditor.SceneManagement.EditorSceneManager.MarkSceneDirty(scene);
+            AssetDatabase.SaveAssets();
+            return "atmospheres: " + string.Join("; ", parts) + " (switch: " + string.Join(", ", names) +
+                   "; GMMenu > Options > Atmosphere: rerun the GMMenu tool or Castlemist > GMMenu: Atmosphere Row)";
+        }
+
+#endif
+
+        // ---- Zone volumes (2026-11-10) -------------------------------------------------------------------
+        // The user: "where's all the purple lighting in the cave? It should also get its own post process volume
+        // and the LUTs we had in the Labyrinth". GW2 swaps the env block inside a dataLocalArray zone's shapes:
+        // Comosus Isle's cave has its own rig (a purple key, intensity 1.4) and its own effect (clut 2092430,
+        // saturation 1.2). Each zone with an effect or a rig becomes a local PostProcessVolume over its shapes
+        // (a few convex MeshCollider prisms per polygon over its vertical band; blend distance its inner fade) with its own profile:
+        // the zone's bloom, saturation and clut as the global profile reads them (Post), and a colour filter for its
+        // light rig (the zone's key light against the map's, UNPROVEN: the lights themselves light the scene in GW2;
+        // here they tint the screen). Then the custom tonemap like the global profile. Safe to run again.
+        [MenuItem("Castlemist/GW2 Zone Volumes (post + lighting per zone)")]
+        public static void ZonesMenu() { Debug.Log("CASTLEMIST " + BuildZoneVolumes()); }
+
+        public static string BuildZoneVolumes()
+        {
+#if UNITY_POST_PROCESSING_STACK_V2 && CASTLEMIST_PPV2
+            var scene = UnityEditor.SceneManagement.EditorSceneManager.GetActiveScene();
+            string root = System.IO.Path.GetDirectoryName(scene.path).Replace('\\', '/');
+            string manPath = root + "/manifest.json";
+            if (!System.IO.File.Exists(manPath)) return "zones: the open scene is not in a castlemist world export folder";
+            WorldManifest m = WorldManifest.Parse(System.IO.File.ReadAllText(manPath));
+            WorldManifest.EnvironmentEntry env = m.Environment;
+            if (env == null || env.Zones.Count == 0) return "zones: the export has no environment zones";
+            GameObject mapRoot = MapRoots.All(scene).FirstOrDefault(g => g.name == "GW2_" + m.MapFileId);
+            GameObject envRoot = MapRoots.All(scene).FirstOrDefault(g => g.name == "GW2_" + m.MapFileId + "_Environment");
+            if (mapRoot == null || envRoot == null) return "zones: no GW2_" + m.MapFileId + " / _Environment root";
+            float s = mapRoot.transform.localScale.x;
+            var c = new Context { Root = root, M = m, Sum = new ImportSummary(), UnityScale = s, MapRoot = mapRoot };
+            int layer = Math.Max(0, PostLayer());
+            // the map's key light (the first lit one), for the zones' tint
+            WorldManifest.EnvLight mapKey = env.Lights.FirstOrDefault(l => l.Intensity > 0);
+            var parts = new List<string>();
+            for (int zi = 0; zi < env.Zones.Count; ++zi)
+            {
+                WorldManifest.EnvZone z = env.Zones[zi];
+                if (z.Shapes.Count == 0 || (z.Effect == null && z.Lights.Count == 0)) continue;
+                string label = "GW2 Zone " + zi + (string.IsNullOrEmpty(z.Name) ? "" : " " + z.Name);
+                Transform old = envRoot.transform.Find(label);
+                if (old != null) UnityEngine.Object.DestroyImmediate(old.gameObject);
+                var go = new GameObject(label);
+                go.transform.SetParent(envRoot.transform, false);
+                go.layer = layer;
+                int boxes = 0;
+                double fade = 0;
+                foreach (WorldManifest.ZoneShape sh in z.Shapes)
+                {
+                    if (sh.Points.Count < 3) continue;
+                    fade = Math.Max(fade, sh.FadeInner);
+                    float y0 = sh.YRange != null ? (float)sh.YRange[0] * s : -1000f, y1 = sh.YRange != null ? (float)sh.YRange[1] * s : 1000f;
+                    var pts = sh.Points.Select(p => new Vector2((float)p[0] * s, (float)p[1] * s)).ToList();
+                    // 2026-11-10 (the user: "not 500 box colliders"): the polygon split into a few convex pieces
+                    // (ear clipping, then triangles merged while the union stays convex), each a convex MeshCollider
+                    // prism over the band: Comosus Isle's cave zone is 2-4 colliders, not 159 strips.
+                    foreach (List<Vector2> piece in ConvexPieces(pts))
+                    {
+                        Mesh prism = Prism(piece, y0, y1);
+                        string meshPath = root + "/GW2_" + m.MapFileId + "_Zone" + zi + "_Piece" + boxes + ".asset";
+                        AssetDatabase.DeleteAsset(meshPath);
+                        AssetDatabase.CreateAsset(prism, meshPath);
+                        var mc = go.AddComponent<MeshCollider>();
+                        mc.sharedMesh = prism;
+                        mc.convex = true;
+                        mc.isTrigger = true;
+                        ++boxes;
+                    }
+                }
+                if (boxes == 0) { UnityEngine.Object.DestroyImmediate(go); continue; }
+
+                string path = root + "/GW2_" + m.MapFileId + "_Zone" + zi + "_PostProcess.asset";
+                PostProcessProfile profile = ZoneProfile(c, path, z.Effect ?? env.Effect, z.Lights, mapKey, out string desc);
+
+                var v = go.AddComponent<PostProcessVolume>();
+                v.isGlobal = false;
+                v.priority = 10f + zi;
+                v.weight = 1f;
+                v.blendDistance = Mathf.Max(2f, (float)fade * s);
+                v.sharedProfile = profile;
+                parts.Add(label + ": " + boxes + " convex collider(s), blend " + F(v.blendDistance) + " m, " + desc);
+            }
+            UnityEditor.SceneManagement.EditorSceneManager.MarkSceneDirty(scene);
+            AssetDatabase.SaveAssets();
+            return "zones: " + (parts.Count > 0 ? string.Join("; ", parts) : "none with an effect or lights") +
+                   (c.Sum.warnings.Count > 0 ? " (" + string.Join("; ", c.Sum.warnings) + ")" : "");
+#else
+            return "zones: Post Processing Stack v2 is not in the project";
 #endif
         }
 

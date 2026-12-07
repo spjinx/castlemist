@@ -52,6 +52,13 @@
 // (150,0,0) -> (250,0,0); North (0,0,100) -> (-100,0,0) (turned 90 degrees
 // about map up, so it points west); Up (0,50,0) -> (0,100,0). It also fails
 // on inward triangles and mirrored transforms.
+//
+//   ... -executeMethod Castlemist.BatchEntry.RunPerfBench -castlemistScene Assets/<export>/<scene>.unity
+//     [-castlemistPerfProfile <label>]   (no -quit, no -nographics)
+//
+// RunPerfBench opens the scene and starts the G3-T2 Tier A bench (PerfBench.cs) on its <export>/perf/poses.json;
+// the bench leaves the editor itself: 0 only when it wrote a complete report, 1 for an incomplete or aborted run,
+// no report, or the batch deadline (PerfBench.cs). Play mode in batchmode is UNVERIFIED.
 
 using System;
 using System.Collections.Generic;
@@ -233,9 +240,12 @@ namespace Castlemist
         /// renderer of every model prefab and foliage tree prefab (LOD levels included) draws a
         /// Shared .mat whose key is one of that model's materialKeys. Skipped (with the line) for an
         /// export without keys.
-        static bool CheckMaterials(string folder, WorldManifest m)
+        public static bool CheckMaterials(string folder, WorldManifest m) { return CheckMaterials(folder, m, new List<string>()); }
+
+        /// CheckMaterials with every failure in @p fails (the log line shows 8). 2026-11-20: particle renderers are not
+        /// checked; they draw Materials/Particles/<model>/ .mat files by design (WP03 builds particles in every mode).
+        public static bool CheckMaterials(string folder, WorldManifest m, List<string> fails)
         {
-            var fails = new List<string>();
             var variantsOfKey = new Dictionary<string, HashSet<string>>(StringComparer.Ordinal);
             int keyed = 0, renderers = 0;
             var drawn = new HashSet<Material>();
@@ -267,6 +277,7 @@ namespace Castlemist
                     foreach (Renderer r in p.GetComponentsInChildren<Renderer>(true))
                         foreach (Material sm in r.sharedMaterials)
                         {
+                            if (r is ParticleSystemRenderer) break;
                             if (sm == null || sm.name == "Default-Material") continue;   // warned at import
                             ++renderers;
                             string path = AssetDatabase.GetAssetPath(sm);
@@ -843,6 +854,22 @@ namespace Castlemist
             Debug.Log("FOLIAGE_TREES checked=" + checkedTrees + " records=" + want + " maxRelErr=" +
                       maxErr.ToString("E2", CultureInfo.InvariantCulture) + (ok ? " OK" : " FAIL " + string.Join("; ", fails.Take(5))));
             return ok;
+        }
+
+        public static void RunPerfBench()
+        {
+            string err;
+            try
+            {
+                string scene = Arg("-castlemistScene");
+                if (string.IsNullOrEmpty(scene)) throw new ArgumentException("-castlemistScene <Assets/...unity> is required");
+                EditorSceneManager.OpenScene(scene.Replace('\\', '/'), OpenSceneMode.Single);
+                err = PerfBench.Begin(Arg("-castlemistPerfProfile"), true);
+            }
+            catch (Exception e) { err = e.ToString(); }
+            if (err == null) return;   // the bench exits the editor when it is done
+            Debug.LogError("CASTLEMIST PERF " + err);
+            EditorApplication.Exit(1);
         }
 
         public static void CheckSkinnedProbe()

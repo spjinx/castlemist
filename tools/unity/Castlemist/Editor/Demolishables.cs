@@ -4,7 +4,7 @@
 // Controllers/<fileId>_Demolish.controller: "Idle" (the instance's own clip, zeropose, or none) ->
 // "Demolish" when the bool "Demolished" turns on -> "Rubble" (the clip held on its last frame) at the
 // end; either back to "Idle" when it turns off. Each placed instance then gets:
-//   * that controller on its Animator (AlwaysAnimate), skinned bounds fitted to both clips;
+//   * that controller on its Animator (CullUpdateTransforms), skinned bounds fitted to both clips;
 //   * its dust particle systems timed to Demolish once, on demand (ParticleEffects.Fit onDemand);
 //   * its own collider (the cell's PropColliders/PropCollider_<prop>, which the exporter split out of
 //     Collider_k) moved under it as "GW2 Prop Collider";
@@ -32,9 +32,74 @@ namespace Castlemist
     {
         public const string ClipName = "Demolish";
         public const string ColliderName = "GW2 Prop Collider";
-        const string ClickName = "GW2 Demolish Click";
-        const string StartAsPlayerName = "GW2 Start As Player";
+        public const string ClickName = "GW2 Demolish Click";
+        public const string StartAsPlayerName = "GW2 Start As Player";
         const float MinClick = 2f;   // metres, the click box's smallest side
+
+        /// 2026-11-10 (the user: "nothing should be destructible in this map"): maps whose props stay intact (the homesteads).
+        public static readonly HashSet<long> NoDemolishMaps = new HashSet<long> { 3718508, 3399578 };
+
+        [MenuItem("Castlemist/Remove Demolishable Props (keep everything intact)")]
+        static void RemoveMenu() { Debug.Log("CASTLEMIST " + RemoveAll()); }
+
+        /// Every demolishable prop of the open scene made plain again: its GW2Demolishable (and backing UdonBehaviour) and
+        /// its trigger click box removed; its Animator stays on the Idle state, fully culled off screen. Its own collider
+        /// and the (on demand, never played) dust stay. Safe to run again.
+        public static string RemoveAll()
+        {
+            Type demolishable = SceneSetup.FindType("Castlemist.GW2Demolishable");
+            Type ub = SceneSetup.FindType("VRC.Udon.UdonBehaviour");
+            if (demolishable == null) return "demolish: GW2Demolishable is not compiled";
+            int n = 0;
+            foreach (Component c in UnityEngine.Object.FindObjectsByType(demolishable, FindObjectsInactive.Include, FindObjectsSortMode.None).Cast<Component>().ToList())
+            {
+                GameObject inst = c.gameObject;
+                if (ub != null)
+                    foreach (Component u in inst.GetComponents(ub))
+                    {
+                        object src = ub.GetProperty("programSource")?.GetValue(u);
+                        if (src is UnityEngine.Object so && so != null && so.name.Contains("GW2Demolishable")) UnityEngine.Object.DestroyImmediate(u);
+                    }
+                UnityEngine.Object.DestroyImmediate(c);
+                foreach (BoxCollider b in inst.GetComponents<BoxCollider>()) if (b.isTrigger) UnityEngine.Object.DestroyImmediate(b);
+                Animator an = inst.GetComponent<Animator>();
+                if (an != null) an.cullingMode = AnimatorCullingMode.CullCompletely;
+                ++n;
+            }
+            UnityEditor.SceneManagement.EditorSceneManager.MarkSceneDirty(UnityEditor.SceneManagement.EditorSceneManager.GetActiveScene());
+            return "demolish: " + n + " prop(s) made plain (intact, not clickable)";
+        }
+
+        [MenuItem("Castlemist/Flatten Demolishable Props (static, intact)")]
+        static void FlattenMenu() { Debug.Log("CASTLEMIST " + Flatten()); }
+
+        /// 2026-11-10 (Comosus Isle: 42 x 3124203 alone were 756 skinned meshes, none instanced, all skinned every
+        /// frame, on a map where "nothing should be destructible"): every prop of the open scene whose Animator runs a
+        /// *_Demolish controller is put in its intact pose for good: the controller's zeropose clip sampled at 0 (it
+        /// switches the rubble pieces off), the switched-off pieces' renderers and the never-played dust systems
+        /// removed, the Animator removed; StaticSkinned then bakes what is left into shared static meshes (instanced).
+        /// Run RemoveAll first (the click logic). Not undoable short of re-importing; safe to run again.
+        public static string Flatten()
+        {
+            int props = 0, rubble = 0, dust = 0;
+            foreach (Animator an in UnityEngine.Object.FindObjectsByType<Animator>(FindObjectsInactive.Include, FindObjectsSortMode.None).ToList())
+            {
+                RuntimeAnimatorController rc = an.runtimeAnimatorController;
+                if (rc == null || !rc.name.EndsWith("_Demolish", StringComparison.OrdinalIgnoreCase)) continue;
+                GameObject go = an.gameObject;
+                AnimationClip idle = rc.animationClips.FirstOrDefault(c => c.name.EndsWith("zeropose", StringComparison.OrdinalIgnoreCase));
+                if (idle != null) idle.SampleAnimation(go, 0f);
+                foreach (SkinnedMeshRenderer s in go.GetComponentsInChildren<SkinnedMeshRenderer>(true))
+                    if (!s.enabled) { UnityEngine.Object.DestroyImmediate(s); ++rubble; }
+                foreach (ParticleSystem p in go.GetComponentsInChildren<ParticleSystem>(true))
+                    if (p != null && !p.main.playOnAwake && p.transform.parent != null && p.transform.parent.GetComponentInParent<ParticleSystem>(true) == null)
+                    { UnityEngine.Object.DestroyImmediate(p.gameObject); ++dust; }
+                UnityEngine.Object.DestroyImmediate(an);
+                ++props;
+            }
+            UnityEditor.SceneManagement.EditorSceneManager.MarkSceneDirty(UnityEditor.SceneManagement.EditorSceneManager.GetActiveScene());
+            return "flatten: " + props + " demolishable prop(s) intact for good, " + rubble + " rubble renderer(s) and " + dust + " dust system(s) removed; " + StaticSkinned.Convert();
+        }
 
         /// True when @p clips (models[].clips) has the Demolish clip, in any case.
         public static bool Has(IEnumerable<string> clips)
@@ -92,7 +157,10 @@ namespace Castlemist
             Animator an = inst.GetComponent<Animator>();
             if (an == null) an = inst.AddComponent<Animator>();
             an.runtimeAnimatorController = ac;
-            an.cullingMode = AnimatorCullingMode.AlwaysAnimate;
+            // 2026-11-24: CullUpdateTransforms, not AlwaysAnimate (Guildstone: 25 props wrote 2,401 transforms
+            // every frame while hidden). The state machine still runs off screen, so the synced Demolished bool,
+            // Play("Rubble") and clip events land; FitSkinnedBounds keeps visibility right for both clips.
+            an.cullingMode = AnimatorCullingMode.CullUpdateTransforms;
             foreach (Transform t in inst.GetComponentsInChildren<Transform>(true))
                 GameObjectUtility.SetStaticEditorFlags(t.gameObject, 0);
             WorldImporter.FitSkinnedBounds(inst, ac);
@@ -319,7 +387,7 @@ namespace Castlemist
             }
             foreach (string script in new[] { "GW2Demolishable", "GW2StartAsPlayer", "GW2SoundPlayer", "GW2ProximityDoor", "GW2DayNight", "GW2MapLayer", "GW2Waypoints", "GW2Streamer", "GW2CellSwitcher", "GW2Festival",
                                                   "GW2GroupLink", "GW2ViewDistance", "GW2MenuTabs", "GW2MenuHint", "GW2DayNightSlider", "GW2Dialogue", "GW2HauntedDoor", "GW2HauntedDoors", "GW2MusicPlayer", "GW2GatherNode", "GW2CarvingPumpkin", "GW2DoorHandle", "GW2FloatingPlatform", "PlatformLink",
-                                                  "GW2Performance", "GW2PlayerTracker" })
+                                                  "GW2Performance", "GW2GrassQuality", "GW2EffectBudget", "GW2PlayerTracker", "GW2PortalDoor", "GW2Banter", "GW2NpcSwap", "GW2Ambience", "GW2ZoneTravel", "GW2ZonePortal", "GW2ClockTower", "GW2RaceCourse", "GW2Chest", "GW2EventAtmosphere", "GW2Flicker", "GW2MapBrowser", "GW2GMEvents", "GW2ZoneAccess", "GW2AreaSwitch", "GW2Underwater", "GW2ShadowDistance", "GW2LightFlicker" })
             {
                 string guid = AssetDatabase.FindAssets(script + " t:MonoScript")
                     .FirstOrDefault(g => System.IO.Path.GetFileNameWithoutExtension(AssetDatabase.GUIDToAssetPath(g)) == script);

@@ -5,7 +5,9 @@
         "VRC.SDK3A",
         "VRC.SDK3A.Editor",
         "VRC.SDKBase",
-        "VRC.SDKBase.Editor"
+        "VRC.SDKBase.Editor",
+        "com.vrcfury.api",
+        "Castlemist.Editor"
     ],
     "includePlatforms": [
         "Editor"
@@ -21,6 +23,11 @@
             "name": "com.vrchat.avatars",
             "expression": "3.0.0",
             "define": "CASTLEMIST_VRC_AVATARS"
+        },
+        {
+            "name": "com.vrcfury.vrcfury",
+            "expression": "1.0.0",
+            "define": "CASTLEMIST_VRCFURY"
         }
     ],
     "noEngineReferences": false

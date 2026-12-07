@@ -50,6 +50,14 @@ void LightVolumeAdditiveSHSpecular(float3 worldPos, out float3 L0, out float3 L1
     L0 = 0; L1r = 0; L1g = 0; L1b = 0; specular = 0;
 }
 
+// 2026-11-07: GW2 Terrain's no-volume path: the probe SH (as LightVolumeSHSpecular).
+void LightVolumeSH(float3 worldPos, out float3 L0, out float3 L1r, out float3 L1g, out float3 L1b,
+                   float3 worldPosOffset, float3 worldNormal)
+{
+    L0 = float3(unity_SHAr.w, unity_SHAg.w, unity_SHAb.w);
+    L1r = unity_SHAr.xyz; L1g = unity_SHAg.xyz; L1b = unity_SHAb.xyz;
+}
+
 #endif
 
 #endif

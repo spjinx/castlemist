@@ -23,7 +23,7 @@ using Object = UnityEngine.Object;
 
 namespace Castlemist
 {
-    public static class Dialogues
+    public static partial class Dialogues
     {
         public const string RootName = "GW2 NPCs";
         const string TexDir = "Assets/Castlemist/UI/Textures";
@@ -33,7 +33,7 @@ namespace Castlemist
         static readonly Color Gold = new Color(0.88f, 0.72f, 0.42f, 1f);
         static readonly Color Slate = new Color(0.26f, 0.28f, 0.31f, 0.92f);
 
-        sealed class Reply { public string Text; public int Next = -1; public bool End = true; }
+        sealed class Reply { public string Text; public int Next = -1; public bool End = true; public Component Target; }
         sealed class Node { public string Line; public Reply[] Replies; }
         sealed class Npc { public string Name, Where; public Vector2 MapPx; public Node[] Nodes; }
 
@@ -91,7 +91,7 @@ namespace Castlemist
 
             // The wiki map's spots on the collision; a spot whose ground is far below the others' (a few
             // metres off past a cliff edge) walks toward the map centre until it is not.
-            GameObject mapRoot = env.scene.GetRootGameObjects().FirstOrDefault(g => g.name == "GW2_" + mapId);
+            GameObject mapRoot = MapRoots.All(env.scene).FirstOrDefault(g => g.name == "GW2_" + mapId);
             if (mapRoot == null) return "npcs: no GW2_" + mapId + " root in the open scene";
             var spots = new Vector3[table.npcs.Length];
             for (int i = 0; i < spots.Length; ++i)
@@ -138,11 +138,17 @@ namespace Castlemist
             var col = go.AddComponent<CapsuleCollider>();
             col.center = new Vector3(0f, 1f, 0f); col.height = 2f; col.radius = 0.45f;
             if (flame != null) MoteOrb(go.transform, flame, MotePlume, MoteCore);
+            Panel(go, npc, dlgType, 2.6f);
+        }
 
+        /// @p npc's GW2Dialogue on @p go (which brings its own collider) with its floating panel @p height metres
+        /// up; returns the dialogue behaviour (the proxy).
+        static Component Panel(GameObject go, Npc npc, Type dlgType, float height)
+        {
             // The panel: 600 x 440 px at 2.5 mm a pixel (1.5 m wide), above the head.
             var canvasGo = new GameObject("Dialogue", typeof(RectTransform));
             canvasGo.transform.SetParent(go.transform, false);
-            canvasGo.transform.localPosition = new Vector3(0f, 2.6f, 0f);
+            canvasGo.transform.localPosition = new Vector3(0f, height, 0f);
             canvasGo.transform.localScale = Vector3.one * 0.0025f;
             var canvas = canvasGo.AddComponent<Canvas>();
             canvas.renderMode = RenderMode.WorldSpace;
@@ -179,11 +185,29 @@ namespace Castlemist
             var scroll = view.gameObject.AddComponent<ScrollRect>();
             scroll.content = content; scroll.viewport = view; scroll.horizontal = false; scroll.movementType = ScrollRect.MovementType.Clamped;
             scroll.scrollSensitivity = 20f;
+            // 2026-11-03 (the user: "a visible scroll bar needs to be present for longer dialogue options"): a GW2-style
+            // bar beside the replies, shown while they overflow.
+            RectTransform barRt = Rect("Scrollbar", crt);
+            Place(barRt, new Vector2(1f, 0f), new Vector2(1f, 0f), new Vector2(-18f, 105f), new Vector2(16f, 190f));
+            barRt.gameObject.AddComponent<Image>().color = new Color(0f, 0f, 0f, 0.45f);
+            var bar = barRt.gameObject.AddComponent<Scrollbar>();
+            bar.direction = Scrollbar.Direction.BottomToTop;
+            RectTransform slide = Rect("Sliding Area", barRt);
+            Place(slide, Vector2.zero, Vector2.one, Vector2.zero, new Vector2(-4f, -4f));
+            RectTransform handle = Rect("Handle", slide);
+            handle.anchorMin = Vector2.zero; handle.anchorMax = Vector2.one; handle.sizeDelta = Vector2.zero;
+            Image handleImg = handle.gameObject.AddComponent<Image>();
+            handleImg.color = Gold;
+            bar.handleRect = handle;
+            bar.targetGraphic = handleImg;
+            scroll.verticalScrollbar = bar;
+            scroll.verticalScrollbarVisibility = ScrollRect.ScrollbarVisibility.AutoHide;
 
             var rows = new GameObject[MaxRows];
             var texts = new Text[MaxRows];
             var ends = new GameObject[MaxRows];
             var mores = new GameObject[MaxRows];
+            var yeses = new GameObject[MaxRows];
             for (int i = 0; i < MaxRows; ++i)
             {
                 Button b = MakeButton("Reply " + i, content, "", 24);
@@ -196,16 +220,19 @@ namespace Castlemist
                 Place(end.rectTransform, new Vector2(0f, 0.5f), new Vector2(0f, 0.5f), new Vector2(26f, 0f), new Vector2(36f, 36f));
                 Text more = Txt("More", b.transform, "▶", 22, Gold, TextAnchor.MiddleCenter);
                 Place(more.rectTransform, new Vector2(0f, 0.5f), new Vector2(0f, 0.5f), new Vector2(26f, 0f), new Vector2(36f, 36f));
-                rows[i] = b.gameObject; texts[i] = t; ends[i] = end.gameObject; mores[i] = more.gameObject;
+                Text yes = Txt("Yes", b.transform, "✔", 22, Gold, TextAnchor.MiddleCenter);   // a reply that does something
+                Place(yes.rectTransform, new Vector2(0f, 0.5f), new Vector2(0f, 0.5f), new Vector2(26f, 0f), new Vector2(36f, 36f));
+                yes.gameObject.SetActive(false);
+                rows[i] = b.gameObject; texts[i] = t; ends[i] = end.gameObject; mores[i] = more.gameObject; yeses[i] = yes.gameObject;
             }
 
             // Nodes flattened into the behaviour's arrays.
             var lines = new List<string>(); var starts = new List<int>(); var counts = new List<int>();
-            var opts = new List<string>(); var nexts = new List<int>(); var endFlags = new List<bool>();
+            var opts = new List<string>(); var nexts = new List<int>(); var endFlags = new List<bool>(); var targets = new List<Component>();
             foreach (Node n in npc.Nodes)
             {
                 lines.Add(n.Line); starts.Add(opts.Count); counts.Add(Math.Min(n.Replies.Length, MaxRows));
-                foreach (Reply r in n.Replies.Take(MaxRows)) { opts.Add(r.Text); nexts.Add(r.Next); endFlags.Add(r.End || r.Next < 0); }
+                foreach (Reply r in n.Replies.Take(MaxRows)) { opts.Add(r.Text); nexts.Add(r.Next); endFlags.Add(r.End || r.Next < 0); targets.Add(r.Target); }
             }
 
             Component dlg = SceneSetup.AddUdonAware(go, dlgType);
@@ -223,6 +250,14 @@ namespace Castlemist
             SceneSetup.SetField(dlg, "rowTexts", texts);
             SceneSetup.SetField(dlg, "rowEndIcons", ends);
             SceneSetup.SetField(dlg, "rowMoreIcons", mores);
+            SceneSetup.SetField(dlg, "rowYesIcons", yeses);
+            Type usb = SceneSetup.FindType("UdonSharp.UdonSharpBehaviour");
+            if (usb != null && targets.Any(t => t != null))
+            {
+                Array typed = Array.CreateInstance(usb, targets.Count);
+                for (int i = 0; i < targets.Count; ++i) if (targets[i] != null) typed.SetValue(targets[i], i);
+                SceneSetup.SetField(dlg, "optionTarget", typed);
+            }
             SceneSetup.SetField(dlg, "scroll", scroll);
             SceneSetup.CopyProxyToUdon(dlg);
             Component udon = Backing(dlg);
@@ -230,6 +265,7 @@ namespace Castlemist
             for (int i = 0; i < MaxRows; ++i) Wire(rows[i].GetComponent<Button>(), udon, "_O" + i);
             Wire(close, udon, "_Close");
             canvasGo.SetActive(false);
+            return dlg;
         }
 
         // 2026-10-27 (the user's screenshot of a Mad Spirit in the game: a blue smoke plume rising off a bright

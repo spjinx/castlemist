@@ -1,0 +1,30 @@
+if (EditorApplication.isPlayingOrWillChangePlaymode) return "refused: play mode";
+string F = "Assets/Guildstone/SyntriKit/Detail/Tinted";
+var terrains = new System.Collections.Generic.List<Terrain>(Terrain.activeTerrains); terrains.Sort((a, b) => string.CompareOrdinal(a.name, b.name));
+int i = SessionState.GetInt("cm_tint_i", 0); if (i >= terrains.Count) return "DONE all";
+var t = terrains[i]; var td = t.terrainData;
+string B = "C:/UnityProjects/GuildstoneBackup/detail_tint_2026-11-25/";
+var rast = new System.Collections.Generic.Dictionary<string, Texture2D>();
+foreach (var n in new[] { "pebble", "dirt" }) { var tx = new Texture2D(2, 2, TextureFormat.R8, false, true); tx.LoadImage(System.IO.File.ReadAllBytes(B + "variant_" + n + ".png")); rast[n] = tx; }
+var fam = new System.Collections.Generic.Dictionary<string, string> { { "186659", "pebble" }, { "186660", "pebble" }, { "106790", "pebble" }, { "71396", "dirt" }, { "73090", "dirt" }, { "70092", "dirt" } };
+var protos = td.detailPrototypes; int res = td.detailResolution;
+if (protos.Length == 0 || protos[0].prototype.name.Contains("_t")) return "SKIP " + t.name + " already tinted (" + protos.Length + ")";
+var layers = new int[protos.Length][,]; for (int l = 0; l < protos.Length; ++l) layers[l] = td.GetDetailLayer(0, 0, res, res, l);
+var newP = new System.Collections.Generic.List<DetailPrototype>(); var newL = new System.Collections.Generic.List<int[,]>(); int moved = 0, kept = 0;
+for (int l = 0; l < protos.Length; ++l) { var p = protos[l]; string id = p.prototype.name;
+  var t0 = AssetDatabase.LoadAssetAtPath<GameObject>(F + "/" + id + "_t0.prefab"); var t1 = AssetDatabase.LoadAssetAtPath<GameObject>(F + "/" + id + "_t1.prefab");
+  var p0 = new DetailPrototype(p); if (t0) p0.prototype = t0; newP.Add(p0);
+  if (!t1 || !fam.ContainsKey(id)) { newL.Add(layers[l]); continue; }
+  var a = layers[l]; var b = new int[res, res]; var r = rast[fam[id]]; var tp = t.transform.position; var sz = td.size;
+  for (int y = 0; y < res; ++y) for (int x = 0; x < res; ++x) { int c = a[y, x]; if (c == 0) continue;
+    float wx = tp.x + (x + 0.5f) / res * sz.x, wz = tp.z + (y + 0.5f) / res * sz.z;
+    int px = Mathf.Clamp(Mathf.FloorToInt((wx + 1536f) / 3072f * 2048), 0, 2047), py = Mathf.Clamp(Mathf.FloorToInt((wz + 1536f) / 3072f * 2048), 0, 2047);
+    if (r.GetPixel(px, py).r > 0.5f) { b[y, x] = c; a[y, x] = 0; moved += c; } else kept += c; }
+  newL.Add(a); var p1 = new DetailPrototype(p); p1.prototype = t1; newP.Add(p1); newL.Add(b); }
+Undo.RegisterCompleteObjectUndo(td, "Detail tints");
+td.detailPrototypes = newP.ToArray();
+for (int l = 0; l < newL.Count; ++l) td.SetDetailLayer(0, 0, l, newL[l]);
+EditorUtility.SetDirty(td); AssetDatabase.SaveAssetIfDirty(td);
+foreach (var tx in rast.Values) Object.DestroyImmediate(tx);
+SessionState.SetInt("cm_tint_i", i + 1);
+return "MORE " + t.name + " prototypes " + protos.Length + " -> " + newP.Count + " moved " + moved + " kept " + kept;

@@ -32,14 +32,48 @@ namespace Castlemist
         {
             [2499169] = new Playlist { Name = "madkingmaze", Files = new long[] { 77539, 274721, 274720, 274746, 274677, 77538 },
                                        InitialMin = 8f, InitialMax = 15f, IntervalMin = 60f, IntervalMax = 180f, FadeOut = 5f, Volume = 0.7079f },
+            // 2026-11-09, from each map content object's ambient script (cgraph: map object -> AMSP -> its automusic
+            // handler). Clock Tower (865 -> 499712) has no automusic: its dock plays the realm's madkingmaze (the
+            // other map object on the file, 1522 -> 499710); the round plays bossmktower (GW2ClockTower).
+            [506739] = new Playlist { Name = "madkingmaze", Files = new long[] { 77539, 274721, 274720, 274746, 274677, 77538 },
+                                      InitialMin = 8f, InitialMax = 15f, IntervalMin = 60f, IntervalMax = 180f, FadeOut = 5f, Volume = 0.7079f },
+            // Mad King's Raceway (1304 -> 499710): madkingmaze; races play btlracehallo (GW2RaceCourse).
+            [506539] = new Playlist { Name = "madkingmaze", Files = new long[] { 77539, 274721, 274720, 274746, 274677, 77538 },
+                                      InitialMin = 8f, InitialMax = 15f, IntervalMin = 60f, IntervalMax = 180f, FadeOut = 5f, Volume = 0.7079f },
+            // Ascent to Madness (863 -> 499708): questctcmb.
+            [506592] = new Playlist { Name = "questctcmb", Files = new long[] { 77538, 105483, 77539, 274721, 274720, 274746, 274677 },
+                                      InitialMin = 0f, InitialMax = 0f, IntervalMin = 30f, IntervalMax = 60f, FadeOut = 5f, Volume = 0.7079f },
+            // 2026-11-11, Comosus Isle (homestead; map objects 1596/1597 "Magic"/"Homestead" -> AMSP 2666519, which has no
+            // automusic, only drnundwtrhi/lo). No script or map object names its playlist (amsp-token, cgraph type 45), so
+            // this is by name: the audio settings (AMSP 184774 since the 11-10 patch) hold homesteadday/ngt (Hearth's Glow,
+            // "HomesteadBoreal") and hmestdmagday/ngt (the "Magic" homestead; day is the entry after homesteadday), whose files are a subset of
+            // the Visions of Eternity maps' magcoast*/magforest*. Day used; hmestdmagngt (3717518, 3717508, 3717537,
+            // 3717538, 3717542) is exported beside it. fadeIn 0, file weights 10 each, iterate mode 3.
+            // 2026-11-11, Hearth's Glow (homestead "HomesteadBoreal"): homesteadday, audio settings index 1280; same
+            // timing as hmestdmagday, fade out 7.5 s. By name, like Comosus Isle (no script names it).
+            [3399578] = new Playlist { Name = "homesteadday", Files = new long[] { 3384270, 3384274, 3384271, 3384272 },
+                                       InitialMin = 8f, InitialMax = 15f, IntervalMin = 60f, IntervalMax = 180f, FadeOut = 7.5f, Volume = 0.4467f },
+            [3718508] = new Playlist { Name = "hmestdmagday", Files = new long[] { 3717524, 3717531, 3717536, 3717537, 3717538 },
+                                       InitialMin = 8f, InitialMax = 15f, IntervalMin = 60f, IntervalMax = 180f, FadeOut = 0.5f, Volume = 0.4467f },
         };
 
         [MenuItem("Castlemist/World Music (the map's GW2 playlist)")]
         public static void Menu() { Debug.Log("CASTLEMIST " + Setup()); }
 
-        public static string Setup()
+
+        /// The map's export folder (Assets/Castlemist_Exports/map_<id>_<name>), else the scene's own folder: a zone of a
+        /// several-map scene keeps its music and ambience with its own export.
+        internal static string MapFolder(GameObject env, long mapId)
         {
-            GameObject env = ImmersiveLighting.EnvRoot();
+            string d = Directory.GetDirectories("Assets/Castlemist_Exports", "map_" + mapId + "_*").FirstOrDefault();
+            return (d ?? Path.GetDirectoryName(env.scene.path)).Replace(Path.DirectorySeparatorChar, '/');
+        }
+
+        public static string Setup() { return Setup(ImmersiveLighting.EnvRoot()); }
+
+        /// For @p env (a GW2_<id>_Environment root); a scene with several maps (zones) runs it once per root.
+        public static string Setup(GameObject env)
+        {
             if (env == null) return "music: no GW2_<id>_Environment root in the open scene";
             if (!long.TryParse(env.name.Replace("GW2_", "").Replace("_Environment", ""), out long mapId)) return "music: cannot read the map id";
             if (!Maps.TryGetValue(mapId, out Playlist pl)) return "music: map " + mapId + " has no playlist";
@@ -49,7 +83,7 @@ namespace Castlemist
             Type playerType = SceneSetup.FindType("Castlemist.GW2MusicPlayer");
             if (playerType == null) return "music: GW2MusicPlayer is not compiled yet";
 
-            string dir = Path.GetDirectoryName(env.scene.path).Replace('\\', '/') + "/music/" + pl.Name;
+            string dir = MapFolder(env, mapId) + "/music/" + pl.Name;
             var clips = new List<AudioClip>();
             var missing = new List<long>();
             foreach (long f in pl.Files)

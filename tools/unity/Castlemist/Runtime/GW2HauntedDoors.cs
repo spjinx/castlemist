@@ -3,6 +3,9 @@
 // respawnMax seconds later. Synced: the owner (the instance master, or whoever last used a door) picks;
 // everyone shows the same doors. The respawn time is the server clock's, so a late joiner and an owner
 // handover keep it.
+// 2026-11-09 (zones of one world): the manager sits on an always-on object outside the zones (the "GW2 Zone Network"),
+// so its owner keeps the doors rising wherever they are; a door whose zone is hidden takes its state when shown again
+// (_Refresh).
 
 #if CASTLEMIST_VRC
 using UdonSharp;
@@ -37,6 +40,9 @@ namespace Castlemist
         }
 
         public override void OnDeserialization() { Apply(); }
+
+        /// A door's zone was shown again: every door to the current state.
+        public void _Refresh() { Apply(); }
 
         /// A door's Interact: closed -> open, open -> sent away (and the next rise scheduled).
         public void Use(int i)

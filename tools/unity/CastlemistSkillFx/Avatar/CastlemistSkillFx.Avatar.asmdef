@@ -1,0 +1,36 @@
+{
+    "name": "CastlemistSkillFx.Avatar",
+    "rootNamespace": "Castlemist.SkillFx",
+    "references": [
+        "CastlemistSkillFx.Editor",
+        "Castlemist.Editor",
+        "com.vrcfury.api",
+        "VRC.SDK3A",
+        "VRC.SDKBase"
+    ],
+    "includePlatforms": [
+        "Editor"
+    ],
+    "excludePlatforms": [],
+    "allowUnsafeCode": false,
+    "overrideReferences": false,
+    "precompiledReferences": [],
+    "autoReferenced": true,
+    "defineConstraints": [
+        "CASTLEMIST_VRCFURY",
+        "CASTLEMIST_VRC_AVATARS"
+    ],
+    "versionDefines": [
+        {
+            "name": "com.vrcfury.vrcfury",
+            "expression": "1.0.0",
+            "define": "CASTLEMIST_VRCFURY"
+        },
+        {
+            "name": "com.vrchat.avatars",
+            "expression": "3.0.0",
+            "define": "CASTLEMIST_VRC_AVATARS"
+        }
+    ],
+    "noEngineReferences": false
+}

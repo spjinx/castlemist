@@ -92,6 +92,8 @@ namespace Castlemist
         public string probeLine;
         public bool probeOk;
         public double seconds;
+        /// The coverage report this run writes (ImportReport, exhaustive-importer WP03): one row per step.
+        public readonly ImportReport report = new ImportReport();
 
         public string PlanLine()
         {

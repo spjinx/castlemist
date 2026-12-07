@@ -22,7 +22,7 @@ namespace Castlemist
             ("Import", new[]
             {
                 new Entry("Import World...", "Imports a castlemist world export folder (manifest.json) into a new scene: terrain, props, materials, lights, water, sky, sounds."),
-                new Entry("Refresh Open World Scene In Place", "Rebuilds the open world scene's materials and model prefabs from its export and applies them to the props already placed (terrain, lights, volumes and probes are left). It converts the unanimated skinned meshes again by itself and keeps your cull distance (the Import window's remembered Distance)."),
+                new Entry("Refresh Open World Scene In Place", "Rebuilds the open world scene from its export folder without making a new scene, keeping your cull distance (the Import window's remembered Distance). Before it changes anything it lists in the Console everything it would delete, overwrite or replace (cells and everything under them, terrain holes, controllers, prefabs, materials, meshes, and map-wide objects such as water, lights and occlusion areas) and asks: Apply everything; Refresh but keep cells and holes (refreshes the generated assets, the clouds, sky cards, waypoints and underwater objects, and leaves the cells, everything under them and the terrain holes); or Cancel (nothing changes, no report). Batch mode never asks and keeps."),
             }),
             ("Lighting", new[]
             {

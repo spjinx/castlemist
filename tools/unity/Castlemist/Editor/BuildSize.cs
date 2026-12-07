@@ -38,6 +38,256 @@ namespace Castlemist
 
         public const int PropTexture = 512;
         public const int CrunchQuality = 50;
+        public const int NormalCrunchQuality = 75;
+
+        [MenuItem("Castlemist/Crunch Export Textures (keep sizes; in place)")]
+        static void CrunchMenu() { Debug.Log("CASTLEMIST " + CrunchExport(CrunchQuality, NormalCrunchQuality)); }
+
+        /// 2026-11-11 (the user: Comosus Isle's build "is at 700, i want it to be around 150-180 mb"): every texture of the
+        /// open scene's export folder crunched (DXT + crunch: ~3-4x smaller on disk than plain DXT), at its current size.
+        /// Left as they are: BC7 ("CompressedHQ": crunch has no BC7), uncompressed ones (LUTs, cluts), and the scene's
+        /// own baked folder (GW2_<id>/: lightmaps, light volumes, probes: crunch bands them). Normal maps at
+        /// @p normalQuality. Also turns on Optimize Mesh Data (unused mesh channels stripped at build). Safe to run again.
+        public static string CrunchExport(int quality, int normalQuality)
+        {
+            string scenePath = EditorSceneManager.GetActiveScene().path;
+            string root = Path.GetDirectoryName(scenePath)?.Replace('\\', '/');
+            if (string.IsNullOrEmpty(root) || !File.Exists(root + "/manifest.json")) return "crunch: the open scene is not in a castlemist export folder";
+            return CrunchFolder(root, root + "/" + Path.GetFileNameWithoutExtension(scenePath) + "/", quality, normalQuality);
+        }
+
+        [MenuItem("Castlemist/Cap Big Textures (all export folders; in place)")]
+        static void CapMenu() { Debug.Log("CASTLEMIST " + CapAll(1024, 2048)); }
+
+        /// 2026-11-11 (the user: "compress textures that are really high ... i need this to be not a .76 gb upload"): every
+        /// texture under Assets/Castlemist_Exports above @p max px capped at @p max, terrain colour maps at @p terrainColour
+        /// (terrain normals at @p max too). Uncompressed ones (LUTs, cluts, light data) are left as they are. Every platform
+        /// override is capped too. Safe to run again.
+        public static string CapAll(int max, int terrainColour)
+        {
+            int n = 0, kept = 0;
+            AssetDatabase.StartAssetEditing();
+            try
+            {
+                foreach (string g in AssetDatabase.FindAssets("t:Texture2D", new[] { "Assets/Castlemist_Exports" }))
+                {
+                    string p = AssetDatabase.GUIDToAssetPath(g);
+                    if (!(AssetImporter.GetAtPath(p) is TextureImporter ti)) continue;
+                    if (ti.textureCompression == TextureImporterCompression.Uncompressed) { ++kept; continue; }
+                    bool terrainColourMap = p.Contains("/terrain/") && ti.textureType != TextureImporterType.NormalMap && !p.EndsWith("_normal.png");
+                    int cap = terrainColourMap ? terrainColour : max;
+                    bool changed = false;
+                    if (ti.maxTextureSize > cap) { ti.maxTextureSize = cap; changed = true; }
+                    foreach (string plat in new[] { "Standalone", "Android" })
+                    {
+                        var ps = ti.GetPlatformTextureSettings(plat);
+                        if (ps.overridden && ps.maxTextureSize > cap) { ps.maxTextureSize = cap; ti.SetPlatformTextureSettings(ps); changed = true; }
+                    }
+                    if (!changed) continue;
+                    ti.SaveAndReimport();
+                    ++n;
+                }
+            }
+            finally { AssetDatabase.StopAssetEditing(); }
+            return "cap: " + n + " texture(s) capped (" + max + " px; terrain colour " + terrainColour + " px), " + kept + " uncompressed left as they are";
+        }
+
+        [MenuItem("Castlemist/Size Textures By Use (in place)")]
+        static void ByUseMenu() { Debug.Log("CASTLEMIST " + SizeByUse()); }
+
+        public const float TinyProp = 1.5f, SmallProp = 5f;   // metres across (the largest object using the texture)
+        static readonly string[] TilingProps = { "_DetailMod", "_DetailTex", "_FlowTex", "_NoiseTex", "_VdTex", "_PatternTex", "_RampTex", "_ScreenTex" };
+
+        /// 2026-11-11 (the user: "compress some of the repeating textures and textures that can be smaller as 256-512"):
+        /// each texture of Assets/Castlemist_Exports capped by what uses it in the open scene(s): only on objects under
+        /// TinyProp m across -> 256 px, under SmallProp m -> 512; a tiling / detail layer (TilingProps), a terrain layer
+        /// or a particle texture -> 512. Uncompressed textures, the sky and the terrain tiles (terrain/t*_*) are left; a
+        /// texture nothing in the scene uses is left (it is not built). Only ever lowers a size. Safe to run again.
+        public static string SizeByUse()
+        {
+            var cap = new Dictionary<Texture, int>();
+            void Want(Texture t, int px) { if (t == null) return; cap[t] = cap.TryGetValue(t, out int c) ? Mathf.Max(c, px) : px; }
+            foreach (Renderer r in UnityEngine.Object.FindObjectsByType<Renderer>(FindObjectsInactive.Include, FindObjectsSortMode.None))
+            {
+                bool particle = r is ParticleSystemRenderer;
+                float size = r.bounds.size.magnitude;
+                int bySize = particle ? 512 : size < TinyProp ? 256 : size < SmallProp ? 512 : 4096;
+                foreach (Material m in r.sharedMaterials)
+                {
+                    if (m == null || m.shader == null) continue;
+                    Shader sh = m.shader;
+                    for (int i = 0; i < sh.GetPropertyCount(); ++i)
+                    {
+                        if (sh.GetPropertyType(i) != UnityEngine.Rendering.ShaderPropertyType.Texture) continue;
+                        string n = sh.GetPropertyName(i);
+                        Texture t = m.GetTexture(n);
+                        Want(t, System.Array.IndexOf(TilingProps, n) >= 0 ? Mathf.Min(bySize, 512) : bySize);
+                    }
+                }
+            }
+            foreach (Terrain te in UnityEngine.Object.FindObjectsByType<Terrain>(FindObjectsInactive.Include, FindObjectsSortMode.None))
+                if (te.terrainData != null)
+                    foreach (TerrainLayer l in te.terrainData.terrainLayers)
+                        if (l != null) { Want(l.diffuseTexture, 512); Want(l.normalMapTexture, 512); Want(l.maskMapTexture, 512); }
+            int n256 = 0, n512 = 0, left = 0;
+            AssetDatabase.StartAssetEditing();
+            try
+            {
+                foreach (var kv in cap)
+                {
+                    string p = AssetDatabase.GetAssetPath(kv.Key);
+                    if (string.IsNullOrEmpty(p) || !p.StartsWith("Assets/Castlemist_Exports/") || p.Contains("/sky/") || System.Text.RegularExpressions.Regex.IsMatch(p, @"/terrain/t\d")) { ++left; continue; }
+                    if (!(AssetImporter.GetAtPath(p) is TextureImporter ti) || ti.textureCompression == TextureImporterCompression.Uncompressed) { ++left; continue; }
+                    int want = kv.Value;
+                    if (want >= 1024 || ti.maxTextureSize <= want) continue;
+                    ti.maxTextureSize = want;
+                    foreach (string plat in new[] { "Standalone", "Android" })
+                    {
+                        var ps = ti.GetPlatformTextureSettings(plat);
+                        if (ps.overridden && ps.maxTextureSize > want) { ps.maxTextureSize = want; ti.SetPlatformTextureSettings(ps); }
+                    }
+                    ti.SaveAndReimport();
+                    if (want <= 256) ++n256; else ++n512;
+                }
+            }
+            finally { AssetDatabase.StopAssetEditing(); }
+            return "size by use: " + n256 + " texture(s) to 256 px, " + n512 + " to 512 px (" + cap.Count + " in use, " + left + " left: sky, terrain tiles, uncompressed, outside the exports)";
+        }
+
+        [MenuItem("Castlemist/Deduplicate Textures (open map + its homesteads; in place)")]
+        static void DedupeMenu() { Debug.Log("CASTLEMIST " + Dedupe(OpenMapFolders())); }
+
+        /// The open scene's map export folder and the homestead layer folders of the same map id (map_<id>_*, homestead_<id>_*).
+        public static string[] OpenMapFolders()
+        {
+            string root = Path.GetDirectoryName(EditorSceneManager.GetActiveScene().path)?.Replace(Path.DirectorySeparatorChar, '/');
+            if (string.IsNullOrEmpty(root)) return new string[0];
+            string name = Path.GetFileName(root);   // map_<id>_<Name>
+            string id = name.Split('_').Length > 1 ? name.Split('_')[1] : "";
+            return AssetDatabase.GetSubFolders("Assets/Castlemist_Exports")
+                .Where(f => Path.GetFileName(f).StartsWith("map_" + id + "_") || Path.GetFileName(f).StartsWith("homestead_" + id + "_")).ToArray();
+        }
+
+        /// 2026-11-11 (the user: "there are some repeating textures in the world debugger"): Comosus Isle + Pirate Island had
+        /// 1913 byte-identical copies among 6122 textures (one per role: BaseColor / Emission / x-mod ..., one per fileId,
+        /// and a homestead layer's own copy of the map's), each a separate texture in the build. Textures under
+        /// Assets/Castlemist_Exports with the same bytes and the same import kind (type, sRGB, alpha, wrap, filter, mips)
+        /// become one: every material (and terrain layer) pointing at a copy points at the first (the map's first), which
+        /// keeps the largest size any copy had. The copies stay on disk (unused, not built). Safe to run again.
+        public static string Dedupe(string[] folders)
+        {
+            var keyOf = new Dictionary<string, string>();          // texture path -> content+import key
+            var canon = new Dictionary<string, string>();          // key -> canonical path
+            var groupMax = new Dictionary<string, int>();
+            using (var sha = System.Security.Cryptography.SHA1.Create())
+                foreach (string g in AssetDatabase.FindAssets("t:Texture2D", folders).OrderBy(g => AssetDatabase.GUIDToAssetPath(g).Contains("/map_") ? 0 : 1).ThenBy(g => AssetDatabase.GUIDToAssetPath(g)))
+                {
+                    string p = AssetDatabase.GUIDToAssetPath(g);
+                    if (!(AssetImporter.GetAtPath(p) is TextureImporter ti) || !File.Exists(p)) continue;
+                    string hash = System.BitConverter.ToString(sha.ComputeHash(File.ReadAllBytes(p)));
+                    string key = hash + "|" + ti.textureType + "|" + ti.sRGBTexture + "|" + ti.alphaSource + "|" + ti.alphaIsTransparency + "|" + ti.wrapMode + "|" +
+                                 ti.filterMode + "|" + ti.mipmapEnabled + "|" + ti.textureCompression + "|" + ti.crunchedCompression + "|" + ti.isReadable;
+                    keyOf[p] = key;
+                    if (!canon.ContainsKey(key)) canon[key] = p;
+                    groupMax[key] = Mathf.Max(groupMax.TryGetValue(key, out int m) ? m : 0, ti.maxTextureSize);
+                }
+            Texture Canon(Texture t)
+            {
+                if (t == null) return null;
+                string p = AssetDatabase.GetAssetPath(t);
+                if (!keyOf.TryGetValue(p, out string k) || canon[k] == p) return null;
+                return AssetDatabase.LoadAssetAtPath<Texture>(canon[k]);
+            }
+            int mats = 0, slots = 0, layers = 0;
+            var used = new HashSet<string>();
+            foreach (string g in AssetDatabase.FindAssets("t:Material", folders))
+            {
+                var m = AssetDatabase.LoadAssetAtPath<Material>(AssetDatabase.GUIDToAssetPath(g));
+                if (m == null || m.shader == null) continue;
+                bool changed = false;
+                foreach (string n in m.GetTexturePropertyNames())
+                {
+                    Texture t = m.GetTexture(n);
+                    Texture c = Canon(t);
+                    if (c != null) { m.SetTexture(n, c); changed = true; ++slots; used.Add(keyOf[AssetDatabase.GetAssetPath(c)]); }
+                }
+                if (changed) { EditorUtility.SetDirty(m); ++mats; }
+            }
+            foreach (string g in AssetDatabase.FindAssets("t:TerrainLayer", folders))
+            {
+                var l = AssetDatabase.LoadAssetAtPath<TerrainLayer>(AssetDatabase.GUIDToAssetPath(g));
+                if (l == null) continue;
+                Texture2D d = Canon(l.diffuseTexture) as Texture2D, nm = Canon(l.normalMapTexture) as Texture2D, mm = Canon(l.maskMapTexture) as Texture2D;
+                if (d == null && nm == null && mm == null) continue;
+                if (d != null) l.diffuseTexture = d; if (nm != null) l.normalMapTexture = nm; if (mm != null) l.maskMapTexture = mm;
+                EditorUtility.SetDirty(l); ++layers;
+            }
+            // the kept copy at the largest size any copy had
+            int grown = 0;
+            foreach (string k in used)
+                if (AssetImporter.GetAtPath(canon[k]) is TextureImporter ci && ci.maxTextureSize < groupMax[k]) { ci.maxTextureSize = groupMax[k]; ci.SaveAndReimport(); ++grown; }
+            AssetDatabase.SaveAssets();
+            int dupFiles = keyOf.Count - canon.Count;
+            return "dedupe: " + keyOf.Count + " texture(s), " + dupFiles + " duplicate(s) of " + canon.Count + " distinct; " + slots + " material slot(s) in " + mats +
+                   " material(s) and " + layers + " terrain layer(s) repointed; " + grown + " kept copies raised to their group's largest size";
+        }
+
+        [MenuItem("Castlemist/Mesh Compression Low (FBX models only; in place)")]
+        static void MeshLowMenu() { Debug.Log("CASTLEMIST " + MeshCompressionLow(OpenMapFolders())); }
+
+        /// 2026-11-11 (the user: "do a little bit of mesh compression"): every model (.fbx) under Assets/Castlemist_Exports
+        /// at ModelImporterMeshCompression.Low. Only importer settings: the FBX stays as it was, so Off brings it back
+        /// exactly. Saved .asset meshes (merged, proxies, outfits) are never touched (compression on those is lossy on
+        /// disk). Low, not Medium: Medium quantised the UVs on 2026-10-27.
+        public static string MeshCompressionLow(string[] folders)
+        {
+            int n = 0, already = 0;
+            AssetDatabase.StartAssetEditing();
+            try
+            {
+                foreach (string g in AssetDatabase.FindAssets("t:Model", folders))
+                {
+                    string p = AssetDatabase.GUIDToAssetPath(g);
+                    if (!p.EndsWith(".fbx", System.StringComparison.OrdinalIgnoreCase) || !(AssetImporter.GetAtPath(p) is ModelImporter mi)) continue;
+                    if (mi.meshCompression != ModelImporterMeshCompression.Off) { ++already; continue; }
+                    mi.meshCompression = ModelImporterMeshCompression.Low;
+                    mi.SaveAndReimport();
+                    ++n;
+                }
+            }
+            finally { AssetDatabase.StopAssetEditing(); }
+            return "mesh compression: " + n + " model(s) set to Low (" + already + " already compressed)";
+        }
+
+        /// CrunchExport on any export folder @p root (2026-11-11: homestead layer folders); paths starting @p baked left out.
+        public static string CrunchFolder(string root, string baked, int quality, int normalQuality)
+        {
+            int n = 0, skipped = 0;
+            AssetDatabase.StartAssetEditing();
+            try
+            {
+                foreach (string g in AssetDatabase.FindAssets("t:Texture2D", new[] { root }))
+                {
+                    string p = AssetDatabase.GUIDToAssetPath(g);
+                    if (p.StartsWith(baked)) { ++skipped; continue; }
+                    if (!(AssetImporter.GetAtPath(p) is TextureImporter ti)) continue;
+                    var ps = ti.GetPlatformTextureSettings("Standalone");
+                    TextureImporterCompression c = ps.overridden ? ps.textureCompression : ti.textureCompression;
+                    bool fmtOverride = ps.overridden && ps.format != TextureImporterFormat.Automatic;
+                    if (c != TextureImporterCompression.Compressed || fmtOverride) { ++skipped; continue; }
+                    int q = ti.textureType == TextureImporterType.NormalMap ? normalQuality : quality;
+                    if (ti.crunchedCompression && ti.compressionQuality == q && (!ps.overridden || (ps.crunchedCompression && ps.compressionQuality == q))) continue;
+                    ti.crunchedCompression = true;
+                    ti.compressionQuality = q;
+                    if (ps.overridden) { ps.crunchedCompression = true; ps.compressionQuality = q; ti.SetPlatformTextureSettings(ps); }
+                    ti.SaveAndReimport();
+                    ++n;
+                }
+            }
+            finally { AssetDatabase.StopAssetEditing(); }
+            PlayerSettings.stripUnusedMeshComponents = true;
+            return "crunch: " + n + " texture(s) crunched (colour q" + quality + ", normals q" + normalQuality + "), " + skipped + " left (BC7, uncompressed, baked); Optimize Mesh Data on";
+        }
 
         [MenuItem("Castlemist/Smaller Prop Textures (512 px, crunched)")]
         public static void PropTexturesMenu() { Debug.Log("CASTLEMIST " + PropTextures(PropTexture, CrunchQuality)); }
@@ -268,6 +518,56 @@ namespace Castlemist
             if (meshes) parts.Add(nm + " model(s) back to no mesh compression, " + AssetMeshes(root) + " foliage patch mesh(es) at Medium");
             if (textures) parts.Add(nt + " texture(s) capped at " + MaxTexture + " px (terrain, sky and environment kept)");
             return "build size: " + string.Join("; ", parts);
+        }
+
+        [MenuItem("Castlemist/GPU Instancing, Static Batching Off (in place)")]
+        static void InstancingMenu() { Debug.Log("CASTLEMIST " + InstancingPass()); }
+
+        /// 2026-11-10 (the user: "turn off batching statics and turn on gpu instancing to lower the size of the map and
+        /// increase frames"): static batching off in Player Settings (Windows and Android), BatchingStatic cleared on
+        /// every object of the open scene, and GPU instancing on for every material the scene uses whose shader
+        /// supports it. Safe to run again.
+        public static string InstancingPass()
+        {
+            string ps = StaticBatchingOff();
+            MethodInfo get = typeof(PlayerSettings).GetMethod("GetBatchingForPlatform", BindingFlags.NonPublic | BindingFlags.Static);
+            MethodInfo set = typeof(PlayerSettings).GetMethod("SetBatchingForPlatform", BindingFlags.NonPublic | BindingFlags.Static);
+            if (get != null && set != null)
+            {
+                var args = new object[] { BuildTarget.Android, 0, 0 };
+                get.Invoke(null, args);
+                set.Invoke(null, new object[] { BuildTarget.Android, 0, args[2] });
+            }
+            var scene = UnityEditor.SceneManagement.EditorSceneManager.GetActiveScene();
+            int cleared = 0;
+            foreach (GameObject root in scene.GetRootGameObjects())
+                foreach (Transform t in root.GetComponentsInChildren<Transform>(true))
+                {
+                    StaticEditorFlags f = GameObjectUtility.GetStaticEditorFlags(t.gameObject);
+                    if ((f & StaticEditorFlags.BatchingStatic) == 0) continue;
+                    GameObjectUtility.SetStaticEditorFlags(t.gameObject, f & ~StaticEditorFlags.BatchingStatic);
+                    ++cleared;
+                }
+            var mats = new HashSet<Material>();
+            foreach (GameObject root in scene.GetRootGameObjects())
+                foreach (Renderer r in root.GetComponentsInChildren<Renderer>(true))
+                    foreach (Material m in r.sharedMaterials) if (m != null) mats.Add(m);
+            int on = 0, already = 0, unsupported = 0;
+            // ShaderUtil.HasInstancing is internal in this Unity: through reflection, else every material is set (Unity ignores
+            // the flag on a shader without instancing variants)
+            MethodInfo has = typeof(ShaderUtil).GetMethod("HasInstancing", BindingFlags.NonPublic | BindingFlags.Public | BindingFlags.Static);
+            foreach (Material m in mats)
+            {
+                if (m.enableInstancing) { ++already; continue; }
+                if (m.shader == null || (has != null && !(bool)has.Invoke(null, new object[] { m.shader }))) { ++unsupported; continue; }
+                m.enableInstancing = true;
+                EditorUtility.SetDirty(m);
+                ++on;
+            }
+            UnityEditor.SceneManagement.EditorSceneManager.MarkSceneDirty(scene);
+            AssetDatabase.SaveAssets();
+            return ps + "; Android too; BatchingStatic cleared on " + cleared + " object(s); GPU instancing on " + on +
+                   " more material(s) (" + already + " already, " + unsupported + " whose shader has no instancing)";
         }
 
         static string StaticBatchingOff()

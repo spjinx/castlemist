@@ -15,6 +15,7 @@ Shader "Castlemist/GW2 Tessellated"
         _MainTex ("Base colour (RGB), alpha (A)", 2D) = "white" {}
         [Enum(UV0, 0, UV1, 1, UV2, 2, UV3, 3)] _MainTexUV ("Base colour UV", Float) = 0
         [ToggleUI] _AlphaTest ("Alpha test", Float) = 0
+        [ToggleUI] _NoShadowCast ("No shadow casting", Float) = 0
         _Cutoff ("Alpha cutoff", Range(0, 1)) = 0.5
         [ToggleUI] _AlphaPremultiply ("Premultiply alpha", Float) = 0
 
@@ -90,6 +91,7 @@ Shader "Castlemist/GW2 Tessellated"
         [Header(Screen layer GW2 add)]
         [ToggleUI] _UseScreenLayer ("Screen layer", Float) = 0
         [NoScaleOffset] _ScreenTex ("Screen layer (RGB)", 2D) = "black" {}
+        [Enum(Screen, 0, Decal B 3398800, 1)] _ScreenLayerMode ("Screen layer mode (1: a second decal by saturate(2a) x mask.G)", Float) = 0
         [Enum(UV0, 0, UV1, 1, UV2, 2, UV3, 3)] _ScreenUV ("Screen layer UV", Float) = 1
         [ToggleUI] _RampRGBA ("Ramp tints the colour too (RGBA)", Float) = 0
         [ToggleUI] _PerturbNormal ("Perturb the normal map too", Float) = 0
@@ -152,6 +154,7 @@ Shader "Castlemist/GW2 Tessellated"
         _VegWindGust ("WindGust (world xyz, w speed)", Vector) = (0, 0, 0, 0)
         _VegUnityScale ("Unity units per GW2 unit", Float) = 0.0254
         _VegNoiseAmount ("Grass jitter scale (1 = GW2's; the noise stands in for the engine texture)", Float) = 0.08
+        _VegSway ("Grass sway (x the jitter; 1 = GW2's full sway, 2026-11-08 default 0.25)", Range(0, 1)) = 0.25
 
         [Header(Wave castlemist cloth wave)]
         [ToggleUI] _UseWave ("Wave", Float) = 0
@@ -210,6 +213,7 @@ Shader "Castlemist/GW2 Tessellated"
 
         [Header(Render state)]
         [HideInInspector] _Mode ("castlemist preset (_Mode, as Poiyomi's)", Float) = 0
+        [MaterialToggle] _GammaComp ("GW2 gamma-space additive look (assumes a mid-tone scene)", Float) = 1
         [Enum(UnityEngine.Rendering.BlendMode)] _SrcBlend ("Src blend", Float) = 1
         [Enum(UnityEngine.Rendering.BlendMode)] _DstBlend ("Dst blend", Float) = 0
         [Enum(UnityEngine.Rendering.BlendOp)] _BlendOp ("Blend op", Float) = 0

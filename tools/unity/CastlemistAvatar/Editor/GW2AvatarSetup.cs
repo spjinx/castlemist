@@ -3,9 +3,10 @@
 //
 // Castlemist > Avatar > Make GW2 Parameters and Menu (selected avatar .fbx)
 //   beside the controller GW2Animator builds: "<name> GW2 Parameters" (GW2Stance Int saved,
-//   GW2Move and GW2Emote Ints, GW2Swim and GW2Dive Bools, all synced: 26 bits) and "<name> GW2 Menu": Stance
-//   (a toggle per stance), Moves and Combat (GW2Animator.Moves: buttons for one-shot moves,
-//   toggles for held ones; deaths in their own submenu), Swim, Dive. Rebuilt in place, so an
+//   GW2Move and GW2Emote Ints, GW2Swim and GW2Dive Bools, GW2LandRoll Bool saved, all synced:
+//   27 bits) and "<name> GW2 Menu": Stance (a toggle per stance), Moves and Combat
+//   (GW2Animator.Moves: buttons for one-shot moves, toggles for held ones, the Land & Roll
+//   toggle after Slide, "More" past seven; deaths in their own submenu), Swim, Dive. Rebuilt in place, so an
 //   avatar already pointing at them keeps working. Nothing on any avatar changes.
 // Castlemist > Avatar > Add GW2 to Selected Avatar
 //   with an avatar (VRCAvatarDescriptor) selected in the scene and the export's .fbx in the Project
@@ -25,9 +26,13 @@ using VRC.SDK3.Avatars.ScriptableObjects;
 
 namespace Castlemist.Avatar
 {
+    [InitializeOnLoad]
     public static class GW2AvatarSetup
     {
         const int ParameterBudget = 256;  // VRChat's synced-bit limit
+
+        // The SDK-free locomotion builder sets VR tracking through this.
+        static GW2AvatarSetup() { GW2Animator.Track = GW2Actions.Track; }
 
         [MenuItem("Castlemist/Avatar/Make GW2 Parameters and Menu (selected avatar .fbx)")]
         public static void MakeMenu()
@@ -75,8 +80,25 @@ namespace Castlemist.Avatar
             var stanceMenu = Menu("Stance");
             for (int i = 0; i < stances.Length; i++)
                 stanceMenu.controls.Add(Toggle(GW2Animator.StanceLabel(stances[i]), GW2Animator.StanceParam, i));
+            var moveControls = new List<VRCExpressionsMenu.Control>();
+            foreach (var d in GW2Animator.Moves.Where(x => x.menu == "Moves"))
+            {
+                moveControls.Add(Move(d));
+                if (d.label == "Slide") moveControls.Add(Toggle("Land & Roll", GW2Animator.LandRollParam, 1));
+            }
+            // Pages of seven and a "More" (VRChat menus hold eight).
             var moves = Menu("Moves");
-            foreach (var d in GW2Animator.Moves.Where(x => x.menu == "Moves")) moves.controls.Add(Move(d));
+            var page = moves;
+            for (int i = 0, pg = 1; i < moveControls.Count; i++)
+            {
+                if (page.controls.Count == VRCExpressionsMenu.MAX_CONTROLS - 1 && i < moveControls.Count - 1)
+                {
+                    var next = Menu("Moves " + ++pg);
+                    page.controls.Add(Sub("More", next));
+                    page = next;
+                }
+                page.controls.Add(moveControls[i]);
+            }
             var deaths = Menu("Deaths");
             foreach (var d in GW2Animator.Moves.Where(x => x.menu == "Deaths")) deaths.controls.Add(Move(d));
             // Emotes: pages of seven and a "More" to the next page (VRChat menus hold eight).
@@ -125,7 +147,7 @@ namespace Castlemist.Avatar
                 return;
             }
             if (!EditorUtility.DisplayDialog("GW2 locomotion",
-                    "On " + avatar.name + ":\n- Base layer: the GW2 locomotion controller\n- Action layer: the GW2 emotes\n- adds GW2Stance, GW2Move, GW2Emote, GW2Swim, GW2Dive to its parameters (26 bits)\n- adds a GW2 submenu to its menu\n\nUndo reverts it.",
+                    "On " + avatar.name + ":\n- Base layer: the GW2 locomotion controller\n- Action layer: the GW2 emotes\n- adds GW2Stance, GW2Move, GW2Emote, GW2Swim, GW2Dive, GW2LandRoll to its parameters (27 bits)\n- adds a GW2 submenu to its menu\n\nUndo reverts it.",
                     "Add", "Cancel"))
                 return;
             Debug.Log("CASTLEMIST " + Add(avatar, fbx));
@@ -204,6 +226,7 @@ namespace Castlemist.Avatar
             yield return new VRCExpressionParameters.Parameter { name = GW2Actions.EmoteParam, valueType = VRCExpressionParameters.ValueType.Int, saved = false, networkSynced = true };
             yield return new VRCExpressionParameters.Parameter { name = GW2Animator.SwimParam, valueType = VRCExpressionParameters.ValueType.Bool, saved = false, networkSynced = true };
             yield return new VRCExpressionParameters.Parameter { name = GW2Animator.DiveParam, valueType = VRCExpressionParameters.ValueType.Bool, saved = false, networkSynced = true };
+            yield return new VRCExpressionParameters.Parameter { name = GW2Animator.LandRollParam, valueType = VRCExpressionParameters.ValueType.Bool, saved = true, networkSynced = true };
         }
 
         static VRCExpressionsMenu.Control Toggle(string name, string parameter, float value) => new VRCExpressionsMenu.Control

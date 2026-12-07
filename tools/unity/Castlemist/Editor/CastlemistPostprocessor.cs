@@ -83,6 +83,8 @@ namespace Castlemist
                 }
             }
             if (!ours) return;
+            // an explicit cap (GW2Compress marks the importer "castlemist-cap") wins over the raise-to-source rule
+            if (ti.userData != null && ti.userData.Contains("castlemist-cap")) return;
             int size = PngSize(path);
             if (size > ti.maxTextureSize) ti.maxTextureSize = Math.Min(16384, NextPow2(size));
         }
@@ -94,6 +96,9 @@ namespace Castlemist
             string dir = Path.GetDirectoryName(path).Replace('\\', '/');
             string root = WorldRoot(dir);
             if (root == null && !File.Exists(dir + "/materials.json")) return;
+            // a bodyfit outfit (tools/blender/castlemist_bodyfit.py; outfit.json beside it) is in the
+            // avatar's own space: GW2Outfits imports it with the avatar's settings, not the world's
+            if (root == null && File.Exists(dir + "/outfit.json")) return;
             string rel = root != null ? path.Substring(root.Length + 1) : Path.GetFileName(path);
             ApplyModelSettings((ModelImporter)assetImporter, rel);
         }
@@ -207,7 +212,9 @@ namespace Castlemist
                 int slash = d.LastIndexOf('/');
                 d = slash > 0 ? d.Substring(0, slash) : null;
             }
-            foreach (string s in seen) Roots[s] = null;
+            // 2026-11-19: "no world here" is not cached. With Parallel Import the importer worker processes keep
+            // their own cache and ClearCache (main process) never reaches them, so a folder whose manifest.json
+            // arrived after a first lookup would stay "not a world" in a worker.
             return null;
         }
 

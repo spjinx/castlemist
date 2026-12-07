@@ -124,7 +124,10 @@ namespace Castlemist
                     double fadeFar = FadeFar(model);
                     if (!(fadeFar > 0)) sum.warnings.Add("foliage model " + e.FileId + ": no fadeFar in the manifest: its LODGroup culls at 1e-4");
                     if (!any) sum.warnings.Add("foliage model " + e.FileId + ": no renderer: its LODGroup is empty");
-                    if (e.LodLevels > 1 || LodGroups.EffectiveFar(inst, e.FarMeshes).Count > 0)
+                    // R13-3: hidden stand-ins also go through LodGroups.Build, the one place that deactivates them
+                    // (EffectiveFar leaves the far ones out for a model of stand-ins only, so it alone no longer sends them).
+                    if (e.LodLevels > 1 || LodGroups.EffectiveFar(inst, e.FarMeshes, e.HiddenMeshes).Count > 0 ||
+                        (e.HiddenMeshes != null && e.HiddenMeshes.Count > 0))
                     {
                         // Task 15b: the model's levels (and its stand-ins), the last ending at the cull (of the LODGroup's own size).
                         LodGroups.Build(inst, e.LodLevels, e.FarMeshes, e.LodDistances,

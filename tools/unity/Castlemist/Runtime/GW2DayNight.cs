@@ -15,6 +15,9 @@
 // 6:00, dusk 20:00, night 21:00). With cycleOn off (synced; ToggleCycle / CycleOn / CycleOff for a
 // GMMenu button) it holds fixedWeight (1: day; synced), which SetFixedWeight sets and turns the cycle
 // off for (the GMMenu's time-of-day slider, Runtime/GW2DayNightSlider).
+// WP10 (2026-11-20): a listener API. Every UdonBehaviour in listeners gets dayNightWeight (0 night .. 1 day) and then the
+// _OnDayNight event whenever the weight is applied; DayNight.Setup lists every U# behaviour of the scene that declares
+// _OnDayNight. weight holds the last applied value for anyone to read.
 
 #if CASTLEMIST_VRC
 using System;
@@ -44,6 +47,16 @@ namespace Castlemist
         // 2026-10-26: the Light Volumes hold the day's ambient (Bakery's sky light is the day Trilight):
         // tinted by the current Trilight / the day's, channel by channel (the package's own Color).
         public VRC.Udon.UdonBehaviour[] lightVolumes;
+        // 2026-11-23: a manager with AutoUpdateVolumes off (stationary volumes) is told that the tint changed
+        public VRC.Udon.UdonBehaviour lightVolumeManager;
+        public VRC.Udon.UdonBehaviour[] listeners;
+        [HideInInspector] public float weight = 1f;
+        // 2026-11-25: GM tints (Runtime/GW2EnvironmentTint) on top of what the clock sets: the Sun's colour x sunTint and
+        // intensity x sunScale, the Trilight (and so the Light Volumes' tint) x ambientTint x ambientScale, the haze
+        // volume's colours (vecNames starting "_Haze") x hazeTint and its _Amount x hazeScale. White / 1 = the map's own.
+        [HideInInspector] public Color sunTint = Color.white, ambientTint = Color.white, hazeTint = Color.white;
+        [HideInInspector] public float sunScale = 1f, ambientScale = 1f, hazeScale = 1f;
+        float[] hazeBase;
 
         public float cycleSeconds = 7200f, offsetSeconds = 0f;
         public float dawnHour = 5f, dayHour = 6f, duskHour = 20f, nightHour = 21f;
@@ -55,6 +68,10 @@ namespace Castlemist
         float last = -1f;
 
         void Start() { Apply(Weight()); }
+
+        // 2026-11-09 (one world, several GW2 maps): a zone's clock only touches the shared RenderSettings while its
+        // zone is shown; entering the zone re-applies it on the next Update (after GW2ZoneTravel set the zone's look).
+        void OnEnable() { last = -1f; next = 0f; }
 
         void Update()
         {
@@ -79,32 +96,57 @@ namespace Castlemist
 
         public void Apply(float t)
         {
+            if (!gameObject.activeInHierarchy) { last = -1f; return; }
             last = t;
             if (sun != null)
             {
-                sun.color = Color.Lerp(sunNightColor, sunDayColor, t);
-                sun.intensity = Mathf.Lerp(sunNightIntensity, sunDayIntensity, t);
+                sun.color = Color.Lerp(sunNightColor, sunDayColor, t) * sunTint;
+                sun.intensity = Mathf.Lerp(sunNightIntensity, sunDayIntensity, t) * sunScale;
                 sun.transform.rotation = Quaternion.Slerp(sunNightRotation, sunDayRotation, t);
                 if (avatarSun != null) { avatarSun.color = sun.color; avatarSun.intensity = sun.intensity; }
             }
             if (trilight)
             {
-                RenderSettings.ambientSkyColor = Color.Lerp(skyNight, skyDay, t);
-                RenderSettings.ambientEquatorColor = Color.Lerp(equatorNight, equatorDay, t);
-                RenderSettings.ambientGroundColor = Color.Lerp(groundNight, groundDay, t);
+                Color amb = ambientTint * ambientScale;
+                RenderSettings.ambientSkyColor = Color.Lerp(skyNight, skyDay, t) * amb;
+                RenderSettings.ambientEquatorColor = Color.Lerp(equatorNight, equatorDay, t) * amb;
+                RenderSettings.ambientGroundColor = Color.Lerp(groundNight, groundDay, t) * amb;
                 if (lightVolumes != null && lightVolumes.Length > 0)
                 {
                     Color day = (skyDay + equatorDay + groundDay) / 3f;
                     Color now = (RenderSettings.ambientSkyColor + RenderSettings.ambientEquatorColor + RenderSettings.ambientGroundColor) / 3f;
                     var tint = new Color(now.r / Mathf.Max(day.r, 1e-4f), now.g / Mathf.Max(day.g, 1e-4f), now.b / Mathf.Max(day.b, 1e-4f));
                     foreach (VRC.Udon.UdonBehaviour v in lightVolumes) if (v != null) v.SetProgramVariable("Color", tint);
+                    if (lightVolumeManager != null) lightVolumeManager.SendCustomEvent("RequestUpdateVolumes");
                 }
             }
             if (vecMats != null)
+            {
+                if (hazeBase == null)
+                {
+                    hazeBase = new float[vecMats.Length];
+                    for (int i = 0; i < vecMats.Length; ++i)
+                        hazeBase[i] = vecMats[i] != null && vecMats[i].shader.name == "Castlemist/GW2 Haze" && vecMats[i].HasProperty("_Amount")
+                            ? vecMats[i].GetFloat("_Amount") : -1f;   // only the haze volume: water shaders' _Amount is something else
+                }
                 for (int i = 0; i < vecMats.Length; ++i)
-                    if (vecMats[i] != null) vecMats[i].SetVector(vecNames[i], Vector4.Lerp(vecNight[i], vecDay[i], t));
+                {
+                    if (vecMats[i] == null) continue;
+                    Vector4 v = Vector4.Lerp(vecNight[i], vecDay[i], t);
+                    if (vecNames[i].StartsWith("_Haze"))
+                    {
+                        v.x *= hazeTint.r; v.y *= hazeTint.g; v.z *= hazeTint.b;
+                        if (hazeBase[i] >= 0f) vecMats[i].SetFloat("_Amount", hazeBase[i] * hazeScale);
+                    }
+                    vecMats[i].SetVector(vecNames[i], v);
+                }
+            }
             if (weightMats != null)
                 foreach (Material m in weightMats) if (m != null) m.SetFloat("_DayWeight", t);
+            weight = t;
+            if (listeners != null)
+                foreach (VRC.Udon.UdonBehaviour l in listeners)
+                    if (l != null) { l.SetProgramVariable("dayNightWeight", t); l.SendCustomEvent("_OnDayNight"); }
         }
 
         public override void OnDeserialization() { Apply(Weight()); }

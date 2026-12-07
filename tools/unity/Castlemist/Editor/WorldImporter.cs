@@ -6,7 +6,9 @@
 // BatchEntry.ImportWorld.
 //
 // What it builds, all under <folder>/ (re-import updates in place: .mat,
-// .prefab and .controller assets keep their GUIDs; the scene is rebuilt):
+// .prefab and .controller assets keep their GUIDs; the scene is rebuilt, and a
+// scene changed since the last import is first copied to GW2_<id>.prev.unity,
+// SafeFiles.PreserveEdited, T06-F01):
 //   Materials/Shared/<fileId>_<name>.mat  one per material key (Task 15d: sharedMaterials; every model's
 //                                    slots of that key, LOD renderers included, remap to it), built
 //                                    from and named after the key's first used materials.json entry
@@ -78,10 +80,11 @@ using Object = UnityEngine.Object;
 
 namespace Castlemist
 {
-    public static class WorldImporter
+    public static partial class WorldImporter
     {
-        public const StaticEditorFlags StaticFlags =
-            StaticEditorFlags.BatchingStatic | StaticEditorFlags.OccluderStatic | StaticEditorFlags.OccludeeStatic;
+        // 2026-11-10 (the user: "turn off batching statics and turn on gpu instancing"): no BatchingStatic: GPU
+        // instancing instead (every castlemist material is instanced; static batching's combined copies bloat the upload).
+        public const StaticEditorFlags StaticFlags = StaticEditorFlags.OccluderStatic | StaticEditorFlags.OccludeeStatic;
 
         [MenuItem("Castlemist/Import World...")]
         static void Menu()
@@ -125,6 +128,10 @@ namespace Castlemist
             sum.warnings.Add("options: " + eff);
 
             var b = new Build(root, m, sum, eff);
+            sum.report.Kind = "import"; sum.report.Root = root; sum.report.MapFileId = m.MapFileId; sum.report.ShaderMode = eff.shader.ToString();
+            sum.report.ManifestPaths = m.AllPaths;
+            try
+            {
             GW2Sounds.ClearCache();
             EditorSceneManager.NewScene(NewSceneSetup.EmptyScene, NewSceneMode.Single);
             b.Timed("fbxSettings", b.FbxBaseSettings);
@@ -141,24 +148,106 @@ namespace Castlemist
             b.Timed("environment", () => b.Environment(unityScale));
             b.Timed("demolish", () => b.Demolish(b.MapRootObject, unityScale));
             b.Timed("water", () => sum.waterGW2 = GW2Water.Apply(b.MapRootObject, m, root, unityScale, sum.warnings));
+            b.Timed("holes", () => b.Holes(b.MapRootObject));   // WP09: the holes report
+            b.Timed("waterReport", b.WaterReport);   // WP09: water props per kind
             b.Timed("doors", () => b.Doors(b.MapRootObject));
+            b.Timed("propColliders", () => b.PropColliders(b.MapRootObject));   // WP09: layered / animated props carry their collision
+            b.Timed("collisionReport", () => b.CollisionReport(b.MapRootObject));   // WP09
             b.Timed("sounds", () => b.Sounds(b.MapRootObject));
             b.Timed("lights", () => b.Lights(b.MapRootObject, unityScale));
             b.Timed("dayNight", () => { try { if (Demolishables.EnsurePrograms(sum.warnings)) DayNight.Setup(b.MapRootObject, root, m.MapFileId, unityScale, sum.warnings); } catch (Exception ex) { sum.warnings.Add("day/night: " + (ex.InnerException ?? ex).Message + " (refresh again once UdonSharp has compiled)"); } });
             b.Timed("layers", () => { try { if (Demolishables.EnsurePrograms(sum.warnings)) MapLayers.Setup(b.MapRootObject, m, sum.warnings); } catch (Exception ex) { sum.warnings.Add("layers: " + (ex.InnerException ?? ex).Message + " (refresh again once UdonSharp has compiled)"); } });
+            b.Timed("realtimeLights", () => b.RealtimeLights(b.MapRootObject));   // WP10: map lights lit without a bake
             b.Timed("waypoints", () => { try { if (Demolishables.EnsurePrograms(sum.warnings)) Waypoints.Setup(b.MapRootObject, m, root, unityScale, sum.warnings); } catch (Exception ex) { sum.warnings.Add("waypoints: " + (ex.InnerException ?? ex).Message); } });
+            b.Timed("underwater", () => { try { if (Demolishables.EnsurePrograms(sum.warnings)) sum.warnings.Add(Underwater.Apply(root, m, b.MapRootObject)); } catch (Exception ex) { sum.warnings.Add("underwater: " + (ex.InnerException ?? ex).Message + " (refresh again once UdonSharp has compiled)"); } });   // WP09: sea plane + water volumes
 
+            b.Timed("occlusion", () => sum.report.Section("occlusion").AddRange(Occlusion.ImportStep()));   // WP12: last before the save
+            StampShaderMode(b.MapRootObject, eff.shader);
+            sum.report.Section("cells").Add(CellRecords.Write(b.MapRootObject, m.MapFileId, b.ManifestCells(), "import"));   // 2026-12-05: the refresh tells hand edits apart with it
+            MaterialCoverage(b.Context, sum.report);
             string scenePath = root + "/GW2_" + m.MapFileId + ".unity";
-            EditorSceneManager.SaveScene(EditorSceneManager.GetActiveScene(), scenePath);
+            // T06-F01: the scene is regenerated, so work added to it after the last import (the VRChat
+            // descriptor, spawns, bakes) would be lost. Such a scene is copied aside first (GW2_<id>.prev.unity,
+            // then .prev2 ...; never overwritten); one this importer wrote and nobody changed is not.
+            string kept = SafeFiles.PreserveEdited(scenePath);
+            if (kept != null)
+            {
+                sum.warnings.Add("scene: " + scenePath + " was changed after the last import; it is regenerated, and the changed copy is kept at " + kept);
+                Debug.LogWarning("CASTLEMIST import: " + scenePath + " had changes since the last import; kept a copy at " + kept);
+            }
+            // R10: a save Unity refuses (an edited read-only scene, say) is a failed import at that path, and
+            // the scene is stamped as generated only after the final save wrote it: never an old or
+            // intermediate scene.
+            if (!EditorSceneManager.SaveScene(EditorSceneManager.GetActiveScene(), scenePath))
+            {
+                sum.errors.Add("scene: Unity did not save " + scenePath + "; the file there is not this import (not stamped as generated)");
+                Debug.LogError("CASTLEMIST import: could not save " + scenePath);
+                return sum;
+            }
             // 2026-10-26: unanimated skinned meshes as plain ones (needs the saved scene's folder).
             b.Timed("staticSkinned", () => sum.warnings.Add(StaticSkinned.Convert()));
             b.Timed("propColours", () => sum.warnings.Add(PropColors.Apply()));   // 2026-10-27: ModelColor
-            EditorSceneManager.SaveScene(EditorSceneManager.GetActiveScene(), scenePath);
+            if (!EditorSceneManager.SaveScene(EditorSceneManager.GetActiveScene(), scenePath))
+            {
+                sum.errors.Add("scene: Unity did not save the final " + scenePath + "; the file there is the import before staticSkinned / propColours (not stamped as generated)");
+                Debug.LogError("CASTLEMIST import: could not save the final " + scenePath);
+                return sum;
+            }
+            SafeFiles.StampGenerated(scenePath);   // so the next import can tell later edits (T06-F01)
             AssetDatabase.SaveAssets();
             sum.seconds = sw.Elapsed.TotalSeconds;
             Debug.Log("CASTLEMIST import " + root + " -> " + scenePath + " in " + sum.seconds.ToString("F1") + " s (" +
                       string.Join(", ", b.Times) + ")");
+            }
+            finally { sum.seconds = sw.Elapsed.TotalSeconds; sum.report.Write(sum); }
             return sum;
+        }
+
+        /// 2026-11-10, homestead layers: an export folder made with `world-export --homestead <xml>
+        /// --homestead-only` placed INTO THE OPEN SCENE (no new scene, no sky, light, environment,
+        /// terrain, water, day/night, waypoints or map layers: the base map's scene has them). Runs the
+        /// asset steps (FBX settings, materials, models, prefabs, controllers) and the instances, then
+        /// renames the "GW2_<map>" root the instances step made to @p rootName. HomesteadLayers.cs
+        /// groups and switches the result.
+        public static GameObject ImportLayer(string assetFolder, float unityScale, ImportOptions opts, string rootName, ImportSummary sum)
+        {
+            if (opts == null) opts = new ImportOptions();
+            opts.Validate();
+            var sw = Stopwatch.StartNew();
+            string root = assetFolder.Replace('\\', '/').TrimEnd('/');
+            string manPath = root + "/manifest.json";
+            if (!File.Exists(manPath)) throw new ManifestException(manPath + ": missing");
+            WorldManifest m = WorldManifest.Parse(File.ReadAllText(manPath));
+            ApplyClipOverrides(m);
+            if (!(unityScale > 0f) || float.IsInfinity(unityScale))
+                throw new ArgumentException("unityScale must be a positive number, not " + unityScale);
+            CastlemistPostprocessor.ClearCache();
+            ImportOptions eff = opts.Clone();
+            eff.terrain = TerrainMode.Mesh;   // a layer has no terrain
+            var b = new Build(root, m, sum, eff);
+            sum.report.Kind = "layer " + rootName; sum.report.Root = root; sum.report.MapFileId = m.MapFileId; sum.report.ShaderMode = eff.shader.ToString();
+            try
+            {
+            b.Timed("fbxSettings", b.FbxBaseSettings);
+            b.UnityScale = unityScale;
+            b.Timed("materials", b.Materials);
+            b.Timed("modelImport", b.ModelImport);
+            b.Timed("prefabs", b.Prefabs);
+            b.Timed("controllers", b.Controllers);
+            b.Timed("scene", () => b.Scene(unityScale));
+            b.Timed("sounds", () => b.Sounds(b.MapRootObject));
+            // 2026-11-11 (the user: homestead decorations "should be importing their lights"): a layer had no lights
+            // step, so no decoration ever got its effect lights.
+            b.Timed("lights", () => b.Lights(b.MapRootObject, unityScale));
+            // WP14 (2026-11-20): a layer's placements carry ModelColor too; the layer import never applied it
+            b.Timed("propColours", () => { if (b.MapRootObject != null) sum.warnings.Add(PropColors.ApplyTo(b.MapRootObject, m)); });
+            GameObject go = b.MapRootObject;
+            if (go != null) go.name = rootName;
+            sum.seconds = sw.Elapsed.TotalSeconds;
+            Debug.Log("CASTLEMIST layer " + root + " -> " + rootName + " in " + sum.seconds.ToString("F1") + " s (" + string.Join(", ", b.Times) + ")");
+            return go;
+            }
+            finally { sum.seconds = sw.Elapsed.TotalSeconds; sum.report.Write(sum); }
         }
 
         /// The open world scene's assets rebuilt from its export folder (the scene's own folder) and
@@ -167,14 +256,24 @@ namespace Castlemist
         /// import (rigs, clips), prefabs (their particle systems and LOD groups; the scene's instances
         /// follow them as prefab instances), particle materials and controllers; then gives each
         /// placed instance (found by its "<fileId>_<prop>" name) its clip's controller and particle
-        /// timing again. Terrain, environment, lights, light volumes and probes are left as they are.
+        /// timing again. Environment, lights, light volumes and probes are left as they are; the terrain
+        /// too, except its holes (R13-4: each Unity terrain tile of the map takes this export's holes,
+        /// replacing hand-painted ones). R13-4: the scene's Cell_<id> nodes are made the manifest's first
+        /// (Build.ReconcileCells): a removed, moved or duplicated cell is deleted with any hand edits under
+        /// it, a new or moved one built; a cell moved or deleted by hand is put back where the export has it.
         /// 2026-10-26: then StaticSkinned (the rebuilt prefabs are skinned again); the window's Distance
         /// (Performance.Distance, which the cull scale keeps) sets the LOD culls. The scene is marked
         /// dirty, not saved.
+        /// 2026-12-05 (R15): everything it would delete, overwrite or replace is planned before anything changes
+        /// (RefreshPlan: the cells, the content of the cells it keeps, terrain holes per TerrainData, generated assets,
+        /// map-wide objects) and listed in the Console; when anything would be, the menu asks: Apply everything,
+        /// Refresh but keep cells and holes (generated assets and map-wide objects outside the cells only), or Cancel
+        /// (nothing changes). Batch mode never asks and keeps.
         [MenuItem("Castlemist/Refresh Open World Scene In Place")]
         public static void RefreshOpenSceneMenu()
         {
-            ImportSummary sum = RefreshOpenScene(null);
+            // The dialog only outside batch mode (RefreshDialogs.BatchMode): in batch mode the cells and holes are kept.
+            ImportSummary sum = RefreshOpenScene(null, false, RefreshDialogs.RefreshProvider, RefreshDialogs.BatchMode());
             Log(sum);
         }
 
@@ -191,7 +290,7 @@ namespace Castlemist
             if (string.IsNullOrEmpty(scene.path) || !File.Exists(manPath)) return "demolish: the open scene is not in a castlemist world export folder";
             WorldManifest m = WorldManifest.Parse(File.ReadAllText(manPath));
             ApplyClipOverrides(m);
-            GameObject mapRoot = scene.GetRootGameObjects().FirstOrDefault(g => g.name == "GW2_" + m.MapFileId);
+            GameObject mapRoot = MapRoots.All(scene).FirstOrDefault(g => g.name == "GW2_" + m.MapFileId);
             if (mapRoot == null) return "demolish: no GW2_" + m.MapFileId + " root in the open scene";
             ImportOptions eff = new ImportOptions { skipModels = EditorPrefs.GetString("Castlemist.ImportWorld.SkipModels", ""), distance = Performance.Distance() };
             eff.Validate();
@@ -201,21 +300,47 @@ namespace Castlemist
             return "demolish: " + sum.demolishables + " demolishable prop(s)" + (sum.warnings.Count > 0 ? "; " + string.Join("; ", sum.warnings) : "");
         }
 
-        public static ImportSummary RefreshOpenScene(ImportOptions opts)
+        /// Test seam (2026-12-05, the EditMode tests): when set, a refresh step it returns false for is left out and
+        /// reported as excluded; the Apply / Keep / Cancel gate is applied first either way. Null in normal use.
+        public static Func<string, bool> RefreshStepFilter;
+        /// What the last RefreshOpenScene did with each step, in order: "<step>=ran", "=kept" (Keep or batch: not
+        /// run), "=excluded" (RefreshStepFilter); empty after a Cancel or an error before the plan.
+        public static readonly List<string> LastRefreshSteps = new List<string>();
+
+        /// @p allowDestructive: a script's explicit permission to run everything without asking. @p ask: the question to
+        /// put when the plan deletes, overwrites or replaces anything (the menu's dialog). Without either, and always in
+        /// batch mode (@p batchMode, default Application.isBatchMode), the refresh keeps: it runs only the steps that stay
+        /// out of the cells (generated assets, map-wide objects outside the cells, reports), logs what those replace, and
+        /// leaves cells, everything under them and terrain holes as they are.
+        public static ImportSummary RefreshOpenScene(ImportOptions opts, bool allowDestructive = false, Func<RefreshPlan, RefreshChoice> ask = null, bool? batchMode = null)
         {
+            LastRefreshSteps.Clear();
             var sw = Stopwatch.StartNew();
             var sum = new ImportSummary();
             var scene = EditorSceneManager.GetActiveScene();
+            if (string.IsNullOrEmpty(scene.path))
+            {
+                sum.errors.Add("refresh: the open scene is not saved in a castlemist world export folder");
+                return sum;
+            }
             string root = Path.GetDirectoryName(scene.path).Replace('\\', '/');
             string manPath = root + "/manifest.json";
-            if (string.IsNullOrEmpty(scene.path) || !File.Exists(manPath))
+            if (!File.Exists(manPath))
             {
                 sum.errors.Add("refresh: the open scene (" + scene.path + ") is not in a castlemist world export folder");
                 return sum;
             }
-            WorldManifest m = WorldManifest.Parse(File.ReadAllText(manPath));
+            WorldManifest m;
+            try { m = WorldManifest.Parse(File.ReadAllText(manPath)); }
+            catch (ManifestException ex)
+            {
+                // R15-7: e.g. a cell id twice; nothing has changed yet.
+                sum.errors.Add("refresh: " + manPath + ": " + ex.Message + ": nothing changed");
+                return sum;
+            }
             ApplyClipOverrides(m);
-            GameObject mapRoot = scene.GetRootGameObjects().FirstOrDefault(g => g.name == "GW2_" + m.MapFileId);
+            // R15-4: the selected map in the active scene only.
+            GameObject mapRoot = MapRoots.All(scene).FirstOrDefault(g => g.name == "GW2_" + m.MapFileId);
             if (mapRoot == null)
             {
                 sum.errors.Add("refresh: no GW2_" + m.MapFileId + " root in the open scene");
@@ -228,39 +353,96 @@ namespace Castlemist
                 // As imported: the shader mode the scene's materials use (the default is Poiyomi),
                 // the window's skipped models.
                 opts = new ImportOptions { skipModels = EditorPrefs.GetString("Castlemist.ImportWorld.SkipModels", ""), distance = Performance.Distance() };
-                bool castlemist = mapRoot.GetComponentsInChildren<Renderer>(true)
-                    .SelectMany(r => r.sharedMaterials).Any(x => x != null && x.shader != null && x.shader.name.StartsWith("Castlemist/GW2", StringComparison.Ordinal));
-                opts.shader = castlemist ? ShaderMode.Castlemist : ShaderMode.Poiyomi;
-                sum.warnings.Add("refresh: shader mode " + opts.shader + " (from the scene's materials)");
+                opts.shader = ShaderModeOf(mapRoot, out string how);
+                sum.warnings.Add("refresh: shader mode " + opts.shader + " (" + how + ")");
             }
             ImportOptions eff = opts.Clone();
             eff.Validate();
             var b = new Build(root, m, sum, eff) { UnityScale = unityScale };
+            sum.report.Kind = "refresh"; sum.report.Root = root; sum.report.MapFileId = m.MapFileId; sum.report.ShaderMode = eff.shader.ToString();
+            sum.report.ManifestPaths = m.AllPaths;
+            // R13-4 / R15: the whole plan is read before any step changes the scene or an asset, and asked about.
+            RefreshPlan plan = b.CellPlan(mapRoot, unityScale);
+            List<string> planLines = plan.Lines();
+            foreach (string line in planLines) Debug.Log("CASTLEMIST refresh plan: " + line);
+            RefreshChoice choice = RefreshPlan.Decide(plan, batchMode ?? Application.isBatchMode, allowDestructive, ask, out string why);
+            string outcome = plan.Outcome(choice, why);
+            Debug.Log("CASTLEMIST refresh: " + outcome);
+            if (choice == RefreshChoice.Cancel)
+            {
+                // Nothing changes: no step, no asset, no report file (the plan is in the Console only).
+                sum.warnings.Add("refresh: " + outcome + "; the plan is in the Console only (no import report written)");
+                return sum;
+            }
+            List<string> planSection = sum.report.Section("refresh plan");
+            planSection.AddRange(planLines);
+            planSection.Add(outcome);
+            if (choice != RefreshChoice.ApplyAll)
+            {
+                sum.warnings.Add("refresh: " + outcome);
+                // Batch and scripted runs too: what Keep still replaces, one line each.
+                foreach (RefreshPlan.Item it in plan.Items.Where(i => i.OnKeep)) Debug.Log("CASTLEMIST refresh (keep) still replaces: " + it);
+            }
+            // The gate: a step runs when its scope runs on the choice (RefreshPlan.Runs). If the cells step finds the
+            // scene changed after the plan, the rest goes on as Keep (no cell content or holes written on a stale plan).
+            RefreshChoice gate = choice;
+            void Step(string name, Action a)
+            {
+                if (!RefreshPlan.Runs(gate, ScopeOf(name))) { b.Skipped(name, "kept: " + (gate == choice ? why : "the cells changed after the plan")); LastRefreshSteps.Add(name + "=kept"); return; }
+                if (RefreshStepFilter != null && !RefreshStepFilter(name)) { b.Skipped(name, "excluded (RefreshStepFilter)"); LastRefreshSteps.Add(name + "=excluded"); return; }
+                LastRefreshSteps.Add(name + "=ran");
+                b.Timed(name, a);
+            }
+            bool cellsOk = false;
+            try
+            {
             GW2Sounds.ClearCache();
-            b.Timed("fbxSettings", b.FbxBaseSettings);
-            b.Timed("materials", b.Materials);
-            b.Timed("modelImport", b.ModelImport);
-            b.Timed("prefabs", b.Prefabs);
-            b.Timed("controllers", b.Controllers);
-            b.Timed("instances", () => b.RefreshInstances(mapRoot, unityScale));
-            b.Timed("foliage", () => b.RefreshFoliage(mapRoot));
-            b.Timed("clouds", () => b.Clouds(mapRoot, unityScale));
-            b.Timed("cellColliders", () => b.RefreshCellColliders(mapRoot));
-            b.Timed("demolish", () => b.Demolish(mapRoot, unityScale));
-            b.Timed("water", () => sum.waterGW2 = GW2Water.Apply(mapRoot, m, root, unityScale, sum.warnings));
-            b.Timed("doors", () => b.Doors(mapRoot));
-            b.Timed("sounds", () => b.Sounds(mapRoot));
-            b.Timed("lights", () => b.Lights(mapRoot, unityScale));
-            b.Timed("dayNight", () => { try { if (Demolishables.EnsurePrograms(sum.warnings)) DayNight.Setup(mapRoot, root, m.MapFileId, unityScale, sum.warnings); } catch (Exception ex) { sum.warnings.Add("day/night: " + (ex.InnerException ?? ex).Message + " (refresh again once UdonSharp has compiled)"); } });
-            b.Timed("layers", () => { try { if (Demolishables.EnsurePrograms(sum.warnings)) MapLayers.Setup(mapRoot, m, sum.warnings); } catch (Exception ex) { sum.warnings.Add("layers: " + (ex.InnerException ?? ex).Message + " (refresh again once UdonSharp has compiled)"); } });
-            b.Timed("waypoints", () => { try { if (Demolishables.EnsurePrograms(sum.warnings)) Waypoints.Setup(mapRoot, m, root, unityScale, sum.warnings); } catch (Exception ex) { sum.warnings.Add("waypoints: " + (ex.InnerException ?? ex).Message); } });
-            // 2026-10-26: the prefabs were rebuilt skinned: unanimated ones back to plain meshes.
-            b.Timed("staticSkinned", () => sum.warnings.Add(StaticSkinned.Convert()));
-            b.Timed("propColours", () => sum.warnings.Add(PropColors.Apply()));   // 2026-10-27: ModelColor
+            Step("fbxSettings", b.FbxBaseSettings);
+            Step("materials", b.Materials);
+            Step("modelImport", b.ModelImport);
+            Step("prefabs", b.Prefabs);
+            Step("controllers", b.Controllers);
+            // R13-4: a re-export may have repartitioned the cells; the scene's Cell_<id> nodes become the
+            // manifest's (removed, built, or rebuilt where moved) before anything is refreshed per cell.
+            // R15-3: exactly the planned nodes, after checking the cells are still the planned ones.
+            Step("cells", () => cellsOk = b.ReconcileCells(mapRoot, plan, unityScale));
+            if (choice == RefreshChoice.ApplyAll && !cellsOk) gate = RefreshChoice.KeepCellsAndHoles;
+            Step("instances", () => b.RefreshInstances(mapRoot, unityScale));
+            Step("foliage", () => b.RefreshFoliage(mapRoot));
+            Step("clouds", () => b.Clouds(mapRoot, unityScale));
+            Step("cellColliders", () => b.RefreshCellColliders(mapRoot, plan.PlacedOrigins()));   // R15-1: where each cell's content was built
+            Step("demolish", () => b.Demolish(mapRoot, unityScale));
+            Step("water", () => sum.waterGW2 = GW2Water.Apply(mapRoot, m, root, unityScale, sum.warnings));
+            Step("terrainHoles", () => b.ApplyHoles(plan));   // R13-4 / R15-3: exactly the planned hole writes
+            Step("holes", () => b.Holes(mapRoot));   // WP09: the holes report
+            Step("waterReport", b.WaterReport);   // WP09: water props per kind
+            Step("doors", () => b.Doors(mapRoot));
+            Step("propColliders", () => b.PropColliders(mapRoot));   // WP09: layered / animated props carry their collision
+            Step("collisionReport", () => b.CollisionReport(mapRoot));   // WP09
+            Step("sounds", () => b.Sounds(mapRoot));
+            Step("lights", () => b.Lights(mapRoot, unityScale));
+            Step("dayNight", () => { try { if (Demolishables.EnsurePrograms(sum.warnings)) DayNight.Setup(mapRoot, root, m.MapFileId, unityScale, sum.warnings); } catch (Exception ex) { sum.warnings.Add("day/night: " + (ex.InnerException ?? ex).Message + " (refresh again once UdonSharp has compiled)"); } });
+            Step("layers", () => { try { if (Demolishables.EnsurePrograms(sum.warnings)) MapLayers.Setup(mapRoot, m, sum.warnings); } catch (Exception ex) { sum.warnings.Add("layers: " + (ex.InnerException ?? ex).Message + " (refresh again once UdonSharp has compiled)"); } });
+            Step("realtimeLights", () => b.RealtimeLights(mapRoot));   // WP10: map lights lit without a bake
+            Step("waypoints", () => { try { if (Demolishables.EnsurePrograms(sum.warnings)) Waypoints.Setup(mapRoot, m, root, unityScale, sum.warnings); } catch (Exception ex) { sum.warnings.Add("waypoints: " + (ex.InnerException ?? ex).Message); } });
+            Step("underwater", () => { try { if (Demolishables.EnsurePrograms(sum.warnings)) sum.warnings.Add(Underwater.Apply(root, m, mapRoot)); } catch (Exception ex) { sum.warnings.Add("underwater: " + (ex.InnerException ?? ex).Message + " (refresh again once UdonSharp has compiled)"); } });   // WP09: sea plane + water volumes
+            // 2026-10-26: the prefabs were rebuilt skinned: unanimated ones back to plain meshes (R15-1: the
+            // placements under the cells only on Apply).
+            Step("staticSkinned", () => sum.warnings.Add(StaticSkinned.Convert(gate == RefreshChoice.ApplyAll)));
+            Step("propColours", () => sum.warnings.Add(PropColors.Apply()));   // 2026-10-27: ModelColor
+            Step("occlusion", () => sum.report.Section("occlusion").AddRange(Occlusion.ImportStep()));   // WP12: last before the save
+            // R15-5 / R15-6: the record of where the cells are placed, only when the cells were made the plan's.
+            Step("cellRecord", () => sum.report.Section("cells").Add(cellsOk
+                ? CellRecords.Write(mapRoot, m.MapFileId, plan.RecordAfterApply, "refresh")
+                : "cell record: not written (the cells step did not run as planned)"));
+            StampShaderMode(mapRoot, eff.shader);
+            MaterialCoverage(b.Context, sum.report);
             EditorSceneManager.MarkSceneDirty(scene);
             AssetDatabase.SaveAssets();
             sum.seconds = sw.Elapsed.TotalSeconds;
             Debug.Log("CASTLEMIST refresh " + root + " in " + sum.seconds.ToString("F1") + " s (" + string.Join(", ", b.Times) + ")");
+            }
+            finally { sum.seconds = sw.Elapsed.TotalSeconds; sum.report.Write(sum); }
             return sum;
         }
 
@@ -277,17 +459,16 @@ namespace Castlemist
             if (!File.Exists(manPath)) { sum.errors.Add("refresh: the open scene is not in a castlemist world export folder"); return sum; }
             WorldManifest m = WorldManifest.Parse(File.ReadAllText(manPath));
             ApplyClipOverrides(m);
-            GameObject mapRoot = scene.GetRootGameObjects().FirstOrDefault(g => g.name == "GW2_" + m.MapFileId);
+            GameObject mapRoot = MapRoots.All(scene).FirstOrDefault(g => g.name == "GW2_" + m.MapFileId);
             if (mapRoot == null) { sum.errors.Add("refresh: no GW2_" + m.MapFileId + " root in the open scene"); return sum; }
             float unityScale = mapRoot.transform.localScale.x;
             CastlemistPostprocessor.ClearCache();
             var opts = new ImportOptions { skipModels = EditorPrefs.GetString("Castlemist.ImportWorld.SkipModels", ""), distance = Performance.Distance() };
-            bool castlemist = mapRoot.GetComponentsInChildren<Renderer>(true)
-                .SelectMany(r => r.sharedMaterials).Any(x => x != null && x.shader != null && x.shader.name.StartsWith("Castlemist/GW2", StringComparison.Ordinal));
-            opts.shader = castlemist ? ShaderMode.Castlemist : ShaderMode.Poiyomi;
+            opts.shader = ShaderModeOf(mapRoot, out string how);
             ImportOptions eff = opts.Clone();
             eff.Validate();
             var b = new Build(root, m, sum, eff) { UnityScale = unityScale, Only = new HashSet<long>(fileIds) };
+            sum.report.Kind = "refresh models " + string.Join(",", fileIds); sum.report.Root = root; sum.report.MapFileId = m.MapFileId; sum.report.ShaderMode = eff.shader + " (" + how + ")";
             b.Timed("fbxSettings", b.FbxBaseSettings);
             b.Timed("materials", b.Materials);
             b.Timed("modelImport", b.ModelImport);
@@ -302,7 +483,82 @@ namespace Castlemist
             AssetDatabase.SaveAssets();
             sum.seconds = sw.Elapsed.TotalSeconds;
             Debug.Log("CASTLEMIST refresh models " + string.Join(",", fileIds) + " in " + sum.seconds.ToString("F1") + " s (" + string.Join(", ", b.Times) + ")");
+            sum.report.Write(sum);
             return sum;
+        }
+
+        /// RefreshModels without the open scene (2026-11-20, MaterialReexport): the FBX settings, materials, model import
+        /// (its material remaps), prefabs and controllers of @p fileIds in the export folder @p root. Placed instances are not
+        /// touched: prefab instances follow their prefab.
+        public static ImportSummary RefreshModelAssetsIn(string root, float unityScale, ShaderMode shader, params long[] fileIds)
+        {
+            var sw = Stopwatch.StartNew();
+            var sum = new ImportSummary();
+            root = root.Replace('\\', '/').TrimEnd('/');
+            string manPath = root + "/manifest.json";
+            if (!File.Exists(manPath)) { sum.errors.Add("refresh: no manifest.json in " + root); return sum; }
+            WorldManifest m = WorldManifest.Parse(File.ReadAllText(manPath));
+            ApplyClipOverrides(m);
+            CastlemistPostprocessor.ClearCache();
+            var opts = new ImportOptions { skipModels = EditorPrefs.GetString("Castlemist.ImportWorld.SkipModels", ""), distance = Performance.Distance() };
+            opts.shader = shader;
+            ImportOptions eff = opts.Clone();
+            eff.Validate();
+            var b = new Build(root, m, sum, eff) { UnityScale = unityScale, Only = new HashSet<long>(fileIds) };
+            sum.report.Kind = "refresh model assets " + string.Join(",", fileIds); sum.report.Root = root;
+            sum.report.MapFileId = m.MapFileId; sum.report.ShaderMode = shader.ToString();
+            try
+            {
+                b.Timed("fbxSettings", b.FbxBaseSettings);
+                b.Timed("materials", b.Materials);
+                b.Timed("modelImport", b.ModelImport);
+                b.Timed("prefabs", b.Prefabs);
+                b.Timed("controllers", b.Controllers);
+                MaterialCoverage(b.Context, sum.report);
+            }
+            finally
+            {
+                AssetDatabase.SaveAssets();
+                sum.seconds = sw.Elapsed.TotalSeconds;
+                Debug.Log("CASTLEMIST refresh model assets " + string.Join(",", fileIds) + " in " + root + " in " + sum.seconds.ToString("F1") + " s");
+                sum.report.Write(sum);
+            }
+            return sum;
+        }
+
+        [MenuItem("Castlemist/Prop Colliders under Props (in place)")]
+        static void PropCollidersMenu() { Debug.Log("CASTLEMIST " + PropCollidersInPlace()); }
+
+        /// WP09 step 5 on the open scene (Build.PropColliders): layered and animated props' colliders moved under the prop.
+        public static string PropCollidersInPlace()
+        {
+            var scene = EditorSceneManager.GetActiveScene();
+            string root = Path.GetDirectoryName(scene.path).Replace('\\', '/');
+            string manPath = root + "/manifest.json";
+            if (!File.Exists(manPath)) return "prop colliders: the open scene is not in a castlemist world export folder";
+            WorldManifest m = WorldManifest.Parse(File.ReadAllText(manPath));
+            GameObject mapRoot = MapRoots.All(scene).FirstOrDefault(g => g.name == "GW2_" + m.MapFileId);
+            if (mapRoot == null) return "prop colliders: no GW2_" + m.MapFileId + " root in the open scene";
+            var sum = new ImportSummary();
+            var b = new Build(root, m, sum, new ImportOptions { shader = ShaderModeOf(mapRoot, out string how) });
+            b.PropColliders(mapRoot);
+            EditorSceneManager.MarkSceneDirty(scene);
+            return string.Join("; ", sum.report.Section("collision"));
+        }
+
+        [MenuItem("Castlemist/Report: Light Receivers")]
+        static void ReceiversMenu() { Debug.Log("CASTLEMIST " + ReceiversInPlace()); }
+
+        /// WP10 step 7 on the open scene (read only): which shaders in reach of the map lights cannot take Light Volumes point lights.
+        public static string ReceiversInPlace()
+        {
+            var scene = EditorSceneManager.GetActiveScene();
+            string root = Path.GetDirectoryName(scene.path).Replace('\\', '/');
+            if (!File.Exists(root + "/manifest.json")) return "receivers: the open scene is not in a castlemist world export folder";
+            WorldManifest m = WorldManifest.Parse(File.ReadAllText(root + "/manifest.json"));
+            GameObject mapRoot = MapRoots.All(scene).FirstOrDefault(g => g.name == "GW2_" + m.MapFileId);
+            var b = new Build(root, m, new ImportSummary(), new ImportOptions());
+            return b.Receivers(mapRoot);
         }
 
         /// Only the material assets of @p fileIds rebuilt (2026-10-26): they are updated in place at their
@@ -310,27 +566,44 @@ namespace Castlemist
         /// also rebuilds the prefabs, which the cell proxies and switchers reference).
         public static ImportSummary RefreshMaterials(params long[] fileIds)
         {
-            var sw = Stopwatch.StartNew();
             var sum = new ImportSummary();
             var scene = EditorSceneManager.GetActiveScene();
             string root = Path.GetDirectoryName(scene.path).Replace('\\', '/');
             string manPath = root + "/manifest.json";
             if (!File.Exists(manPath)) { sum.errors.Add("refresh: the open scene is not in a castlemist world export folder"); return sum; }
             WorldManifest m = WorldManifest.Parse(File.ReadAllText(manPath));
-            GameObject mapRoot = scene.GetRootGameObjects().FirstOrDefault(g => g.name == "GW2_" + m.MapFileId);
+            GameObject mapRoot = MapRoots.All(scene).FirstOrDefault(g => g.name == "GW2_" + m.MapFileId);
             float unityScale = mapRoot != null ? mapRoot.transform.localScale.x : 0.0254f;
+            ShaderMode mode = mapRoot == null ? ShaderMode.Castlemist : ShaderModeOf(mapRoot, out string how);
+            return RefreshMaterialsIn(root, unityScale, mode, fileIds);
+        }
+
+        /// RefreshMaterials for an export folder that is not the open scene's (2026-11-10: a homestead layer's, which is
+        /// imported into the map's scene and has no scene of its own).
+        public static ImportSummary RefreshMaterialsIn(string root, float unityScale, ShaderMode shader, params long[] fileIds)
+        {
+            var sw = Stopwatch.StartNew();
+            var sum = new ImportSummary();
+            root = root.Replace('\\', '/').TrimEnd('/');
+            string manPath = root + "/manifest.json";
+            if (!File.Exists(manPath)) { sum.errors.Add("refresh: no manifest.json in " + root); return sum; }
+            WorldManifest m = WorldManifest.Parse(File.ReadAllText(manPath));
             CastlemistPostprocessor.ClearCache();
             var opts = new ImportOptions { skipModels = EditorPrefs.GetString("Castlemist.ImportWorld.SkipModels", ""), distance = Performance.Distance() };
-            bool castlemist = mapRoot == null || mapRoot.GetComponentsInChildren<Renderer>(true)
-                .SelectMany(r => r.sharedMaterials).Any(x => x != null && x.shader != null && x.shader.name.StartsWith("Castlemist/GW2", StringComparison.Ordinal));
-            opts.shader = castlemist ? ShaderMode.Castlemist : ShaderMode.Poiyomi;
+            opts.shader = shader;
             ImportOptions eff = opts.Clone();
             eff.Validate();
             var b = new Build(root, m, sum, eff) { UnityScale = unityScale, Only = new HashSet<long>(fileIds) };
-            b.Timed("materials", b.Materials);
-            AssetDatabase.SaveAssets();
-            sum.seconds = sw.Elapsed.TotalSeconds;
-            Debug.Log("CASTLEMIST refresh materials " + string.Join(",", fileIds) + " in " + sum.seconds.ToString("F1") + " s");
+            sum.report.Kind = "refresh materials" + (fileIds.Length > 0 ? " (" + fileIds.Length + " models)" : ""); sum.report.Root = root;
+            sum.report.MapFileId = m.MapFileId; sum.report.ShaderMode = shader.ToString();
+            try { b.Timed("materials", b.Materials); MaterialCoverage(b.Context, sum.report); }
+            finally
+            {
+                AssetDatabase.SaveAssets();
+                sum.seconds = sw.Elapsed.TotalSeconds;
+                Debug.Log("CASTLEMIST refresh materials " + string.Join(",", fileIds) + " in " + root + " in " + sum.seconds.ToString("F1") + " s");
+                sum.report.Write(sum);
+            }
             return sum;
         }
 
@@ -340,7 +613,82 @@ namespace Castlemist
         /// Fire's story); "Docked" parks it by the harbour.
         /// 2026-10-27: Mad King's Labyrinth's bats 81562 (and 73012, the same) have one clip, "zeropose", 10 s long on 6 joints: their
         /// flight loop, not an edit pose (placed without a clip, they were frozen and made static).
-        static readonly Dictionary<long, string> ClipOverrides = new Dictionary<long, string> { { 1768614, "Docked" }, { 81562, "zeropose" }, { 73012, "zeropose" } };
+        static readonly Dictionary<long, string> ClipOverrides = new Dictionary<long, string> { { 1768614, "Docked" }, { 81562, "zeropose" }, { 73012, "zeropose" },
+            // 2026-11-10: Comosus Isle's ley lines (the user: "MASSIVE ley lines"; placed up to 6x, 130-315 m up): placed without a
+            // clip they were baked at rest, their joints (LineIn, Signal, Rainbow, ChShift, Embers) and emitters folded in. on08 is
+            // their running loop (on04 is a 0 s intro).
+            { 1262405, "on08" }, { 1214485, "on08" }, { 3124258, "on08" }, { 3124246, "on08" }, { 1223111, "on08" }, { 1215728, "on08" },
+            { 1465907, "on08" }, { 2146419, "on08" } };
+
+        /// 2026-11-19 (exhaustive importer WP03): the shader mode an import used, kept on the map root as an
+        /// EditorOnly child "GW2 Import Settings/shader=<mode>", so refreshes and later passes build with the
+        /// same mode. Before, they guessed "Castlemist if ANY material is Castlemist/GW2", so one parallax
+        /// material turned a Poiyomi scene's refresh to Castlemist.
+
+        /// 2026-11-19 (exhaustive importer WP05): the material coverage sections of the import report, from the
+        /// rows every material build records (MaterialContext.Record).
+        public static void MaterialCoverage(MaterialContext ctx, ImportReport report)
+        {
+            if (ctx == null || ctx.Rows.Count == 0) return;
+            var byAmat = ctx.Rows.GroupBy(r => r.Amat).OrderByDescending(g => g.Count()).ToList();
+            List<string> def = report.Section("Materials: AMATs on the exporter's default profile");
+            List<string> unread = report.Section("Materials: data the material builder left unread");
+            def.Clear(); unread.Clear();
+            foreach (var g in byAmat)
+            {
+                var names = g.SelectMany(r => r.Unread).GroupBy(n => n).OrderByDescending(x => x.Count()).Select(x => x.Key + (x.Count() > 1 ? " x" + x.Count() : "")).ToList();
+                string routes = string.Join(" | ", g.GroupBy(r => r.Route).OrderByDescending(x => x.Count()).Take(3).Select(x => x.Key + (x.Count() > 1 ? " x" + x.Count() : "")));
+                string line = "AMAT " + g.Key + " (" + string.Join("/", g.Select(r => r.Profile).Distinct()) + "): " + g.Count() + " material(s), drawn as " + routes +
+                              (names.Count > 0 ? "; unread: " + string.Join(", ", names.Take(16)) + (names.Count > 16 ? ", ..." : "") : "");
+                if (g.Any(r => r.Profile == "default")) def.Add(line);
+                else if (names.Count > 0) unread.Add(line);
+            }
+        }
+
+        public const string ImportSettingsName = "GW2 Import Settings";
+
+        public static void StampShaderMode(GameObject mapRoot, ShaderMode mode)
+        {
+            if (mapRoot == null) return;
+            Transform st = mapRoot.transform.Find(ImportSettingsName);
+            if (st == null)
+            {
+                var g = new GameObject(ImportSettingsName) { tag = "EditorOnly" };
+                g.SetActive(false);
+                g.transform.SetParent(mapRoot.transform, false);
+                st = g.transform;
+            }
+            foreach (Transform c in st.Cast<Transform>().Where(c => c.name.StartsWith("shader=", StringComparison.Ordinal)).ToList())
+                Object.DestroyImmediate(c.gameObject);
+            var s = new GameObject("shader=" + mode) { tag = "EditorOnly" };
+            s.transform.SetParent(st, false);
+        }
+
+        /// The stamped mode, else the mode most of the map's mesh materials (not particles) use.
+        public static ShaderMode ShaderModeOf(GameObject mapRoot, out string how)
+        {
+            Transform st = mapRoot != null ? mapRoot.transform.Find(ImportSettingsName) : null;
+            if (st != null)
+                foreach (Transform c in st)
+                {
+                    if (c.name == "shader=" + ShaderMode.Castlemist) { how = "stamped at import"; return ShaderMode.Castlemist; }
+                    if (c.name == "shader=" + ShaderMode.Poiyomi) { how = "stamped at import"; return ShaderMode.Poiyomi; }
+                }
+            int gw2 = 0, other = 0;
+            if (mapRoot != null)
+                foreach (Renderer r in mapRoot.GetComponentsInChildren<Renderer>(true))
+                {
+                    if (r is ParticleSystemRenderer) continue;
+                    foreach (Material x in r.sharedMaterials)
+                        if (x != null && x.shader != null)
+                        {
+                            if (x.shader.name.StartsWith("Castlemist/GW2", StringComparison.Ordinal)) ++gw2;
+                            else ++other;
+                        }
+                }
+            how = "no stamp: " + gw2 + " Castlemist/GW2 vs " + other + " other mesh material slot(s)";
+            return gw2 >= other && gw2 > 0 ? ShaderMode.Castlemist : ShaderMode.Poiyomi;
+        }
 
         static void ApplyClipOverrides(WorldManifest m)
         {
@@ -370,11 +718,18 @@ namespace Castlemist
         /// model whose materials.json is missing or unreadable is skipped (the import reports it).
         public static Dictionary<string, string> SharedMaterialStems(string root, WorldManifest m)
         {
+            return SharedMaterialStems(m, e => root + "/" + e.Materials.Replace('\\', '/'));
+        }
+
+        /// SharedMaterialStems with each model's materials.json at @p materialsPath (MaterialReexport: the stems a side
+        /// re-export would give, before its files are copied in).
+        public static Dictionary<string, string> SharedMaterialStems(WorldManifest m, Func<WorldManifest.ModelEntry, string> materialsPath)
+        {
             var stems = new Dictionary<string, string>(StringComparer.Ordinal);
             foreach (WorldManifest.ModelEntry e in m.Models)
             {
                 if (!e.Ok || e.Materials == null) continue;
-                string path = root + "/" + e.Materials.Replace('\\', '/');
+                string path = materialsPath(e);
                 if (!File.Exists(path)) continue;
                 MaterialsFile f;
                 try { f = MaterialsFile.Parse(File.ReadAllText(path), path); }
@@ -472,7 +827,7 @@ namespace Castlemist
             finally { Object.DestroyImmediate(copy); }
         }
 
-        sealed class Build
+        sealed partial class Build
         {
             readonly string root;
             readonly WorldManifest m;
@@ -521,11 +876,41 @@ namespace Castlemist
                 if (!sum.terrainCheckOk) sum.errors.Add("terrain frame check failed: " + line);
             }
 
+            /// Runs one step and records its report row (ImportReport). 2026-11-19 (exhaustive importer WP03): a
+            /// non-core step that throws is reported as failed and the import goes on; a core step (fbxSettings,
+            /// materials, modelImport, prefabs, scene) still stops it, after its row is recorded.
+            /// The material context the materials step made (its coverage rows), or null before it ran.
+            public MaterialContext Context { get { return ctx; } }
+
             public void Timed(string name, Action a)
             {
                 var sw = Stopwatch.StartNew();
-                a();
-                Times.Add(name + "=" + sw.Elapsed.TotalSeconds.ToString("F1") + "s");
+                var row = new ImportReport.StepRow { Name = name };
+                int w0 = sum.warnings.Count, e0 = sum.errors.Count;
+                sum.report.Steps.Add(row);
+                try { a(); }
+                catch (Exception ex)
+                {
+                    row.Status = "failed";
+                    Exception inner = ex.InnerException ?? ex;
+                    row.Error = inner.GetType().Name + ": " + inner.Message;
+                    if (ImportReport.CoreSteps.Contains(name)) throw;
+                    sum.errors.Add(name + ": step failed: " + row.Error);
+                    Debug.LogException(ex);
+                }
+                finally
+                {
+                    row.Seconds = sw.Elapsed.TotalSeconds;
+                    row.Warnings = sum.warnings.Count - w0;
+                    row.Errors = sum.errors.Count - e0;
+                    Times.Add(name + "=" + sw.Elapsed.TotalSeconds.ToString("F1") + "s");
+                }
+            }
+
+            /// A step this run leaves out, with why (it shows in the report instead of silently missing).
+            public void Skipped(string name, string why)
+            {
+                sum.report.Steps.Add(new ImportReport.StepRow { Name = name, Status = "skipped", Error = why });
             }
 
             string P(string rel) { return root + "/" + rel.Replace('\\', '/'); }
@@ -616,326 +1001,6 @@ namespace Castlemist
                 if (Only != null) yield break;
                 foreach (WorldManifest.CellEntry c in m.Cells) if (c.Fbx != null) yield return P(c.Fbx);
                 if (m.FrameProbe != null && m.FrameProbe.Fbx != null) yield return P(m.FrameProbe.Fbx);
-            }
-
-            // Step 0: every world .fbx imported with bakeAxisConversion (the
-            // postprocessor sets it on first import; this catches .fbx files
-            // imported before the importer's scripts were in the project).
-            public void FbxBaseSettings()
-            {
-                int fixedCount = 0;
-                AssetDatabase.StartAssetEditing();
-                try
-                {
-                    foreach (string path in AllFbx())
-                    {
-                        var mi = AssetImporter.GetAtPath(path) as ModelImporter;
-                        if (mi == null) continue;
-                        if (CastlemistPostprocessor.ApplyModelSettings(mi, path.Substring(root.Length + 1)))
-                        {
-                            mi.SaveAndReimport();
-                            ++fixedCount;
-                        }
-                    }
-                }
-                finally { AssetDatabase.StopAssetEditing(); }
-                if (fixedCount > 0)
-                    sum.warnings.Add("fbx: " + fixedCount + " file(s) were imported without the castlemist settings " +
-                                     "(bakeAxisConversion and the rest; copy tools/unity/Castlemist in first): re-imported");
-            }
-
-            // Step 3.
-            public void Materials()
-            {
-                ctx = MaterialContext.Create(sum.warnings, opts.shader);
-                ctx.Uv1InUv4 = m.Uv1InUv4;
-                ctx.UnityScale = UnityScale;
-                ctx.TessellateCloth = opts.tessellateCloth;
-                CastlemistMaterials.VegWindFrom(m.Environment != null ? m.Environment.Wind : null, out ctx.VegWind, out ctx.VegWindGust);
-                sum.shaderLine = ctx.Line;
-                EnsureFolder(root + "/Materials/terrain");
-                EnsureFolder(root + "/Materials/water");
-                bool anyKeys = false;
-                foreach (WorldManifest.ModelEntry e in m.Models)
-                    if (e.Ok && e.Materials != null)
-                    {
-                        if (e.MaterialKeys.Count > 0) anyKeys = true;
-                        else EnsureFolder(root + "/Materials/" + e.FileId);
-                    }
-                if (anyKeys) EnsureFolder(root + "/Materials/Shared");
-                var shared = new Dictionary<string, Material>(StringComparer.Ordinal);   // variant -> .mat (Task 15d)
-                Dictionary<string, string> stems = SharedMaterialStems(root, m);
-                if (anyKeys)
-                {
-                    // An earlier import's .mat files (key-named before 2026-10-21, or a variant gone).
-                    var keep = new HashSet<string>(stems.Values, StringComparer.Ordinal);
-                    int stale = 0;
-                    foreach (string guid in AssetDatabase.FindAssets("t:Material", new[] { root + "/Materials/Shared" }))
-                    {
-                        string mp = AssetDatabase.GUIDToAssetPath(guid);
-                        if (keep.Contains(Path.GetFileNameWithoutExtension(mp))) continue;
-                        if (AssetDatabase.DeleteAsset(mp)) ++stale;
-                    }
-                    if (stale > 0) sum.warnings.Add("materials: " + stale + " Materials/Shared .mat file(s) no material names any more: deleted");
-                }
-
-                AssetDatabase.StartAssetEditing();
-                try
-                {
-                    foreach (WorldManifest.ModelEntry e in m.Models)
-                    {
-                        if (Skip(e)) continue;
-                        if (!e.Ok)
-                        {
-                            // "empty": no drawable meshes, nothing to place; not an error (final review M1).
-                            if (e.Status == "empty") continue;
-                            sum.warnings.Add("model " + e.FileId + ": status " + e.Status + (e.Error != null ? " (" + e.Error + ")" : "") + ": skipped");
-                            continue;
-                        }
-                        if (e.Materials == null || !Exists(e.Materials, "model " + e.FileId + " materials")) continue;
-                        MaterialsFile f;
-                        try { f = MaterialsFile.Parse(File.ReadAllText(P(e.Materials)), P(e.Materials)); }
-                        catch (ManifestException ex) { sum.errors.Add(ex.Message); continue; }
-                        if (f.Poiyomi != "10") sum.warnings.Add(P(e.Materials) + ": poiyomi '" + f.Poiyomi + "', expected '10'");
-                        string folder = Path.GetDirectoryName(P(e.Materials)).Replace('\\', '/');
-                        var mats = new Dictionary<string, Material>(StringComparer.Ordinal);
-                        var entries = new Dictionary<Material, MaterialsFile.MaterialEntry>();
-                        var seen = new Dictionary<string, int>(StringComparer.Ordinal);
-                        var cutSeen = new Dictionary<string, int>(StringComparer.Ordinal);   // Blender's 63-byte cuts
-                        var byIndex = new List<Material>();
-                        foreach (MaterialsFile.MaterialEntry me in f.Materials)
-                        {
-                            byIndex.Add(null);
-                            int k;
-                            seen.TryGetValue(me.Name, out k);
-                            seen[me.Name] = k + 1;
-                            if (!me.UsedByMeshes) continue;  // particle-only materials (VRChat export §1)
-                            bool dark = m.DarkDecalRule && e.DarkDecalMaterials.Contains(me.Name);
-                            WorldManifest.UvScroll sc = e.UvScroll.FirstOrDefault(u => u.Material == me.Name);
-                            Material mat;
-                            if (me.Key != null)
-                            {
-                                // Task 15d: one .mat per key, built from its first used entry; the manifest's
-                                // per-model dark decal and uvScroll make a variant of it when they differ.
-                                string variant = SharedMaterialVariant(me.Key, dark, sc);
-                                if (!shared.TryGetValue(variant, out mat))
-                                {
-                                    mat = PoiyomiMaterials.BuildModelMaterial(ctx, me, folder, dark, sc,
-                                        root + "/Materials/Shared/" + stems[variant] + ".mat");
-                                    shared[variant] = mat;
-                                }
-                            }
-                            else
-                                mat = PoiyomiMaterials.BuildModelMaterial(ctx, me, folder, dark, sc,
-                                    root + "/Materials/" + e.FileId + "/" + Safe(me.FileName) + ".mat");
-                            // A name only a cut shares keeps the first material's claim (2026-10-25): two long
-                            // names alike in their first 63 bytes cut to one key, and the later overwrote it.
-                            string full = me.FileName ?? me.Name;
-                            foreach (string key in FbxMaterialNames(me, k))
-                                if (key == me.Name || key == me.FileName || !mats.ContainsKey(key)) mats[key] = mat;
-                            // Blender cuts a material name to 63 bytes; a cut already taken, it cuts one byte
-                            // shorter, up to four times, then numbers the 59-byte cut (1011494, six alike:
-                            // "..Mega", "..Meg", "..Me", "..M", "..LionsArch", "..LionsArch.001"), in the
-                            // file's (the glb's) material order.
-                            if (k == 0 && System.Text.Encoding.UTF8.GetByteCount(full) > 63)
-                            {
-                                string cut = CutUtf8(full, 63);
-                                cutSeen.TryGetValue(cut, out int n);
-                                cutSeen[cut] = n + 1;
-                                if (n > 0)
-                                {
-                                    string BlenderName(string s0) => n <= 4 ? CutUtf8(s0, 63 - n) : CutUtf8(s0, 59) + "." + (n - 4).ToString("D3");
-                                    mats[BlenderName(full)] = mat;
-                                    mats[BlenderName(me.Name)] = mat;
-                                }
-                            }
-                            if (!entries.ContainsKey(mat)) entries[mat] = me;
-                            byIndex[byIndex.Count - 1] = mat;
-                        }
-                        modelMats[e.Position] = mats;
-                        modelEntries[e.Position] = entries;
-                        modelByIndex[e.Position] = byIndex;
-                    }
-                    foreach (WorldManifest.CellEntry c in m.Cells)
-                    {
-                        if (!UnityTerrainMode && c.HasTerrain && c.Albedo != null && Exists(c.Albedo, "cell " + c.Id + " albedo"))
-                            terrainMats[c.Id] = PoiyomiMaterials.BuildSimple(ctx, root + "/Materials/terrain/" + Safe(c.Id) + ".mat",
-                                AssetDatabase.LoadAssetAtPath<Texture2D>(P(c.Albedo)), PoiyomiMaterials.Opaque);
-                        if (c.WaterTexture != null && Exists(c.WaterTexture, "cell " + c.Id + " water"))
-                            waterMats[c.Id] = PoiyomiMaterials.BuildSimple(ctx, root + "/Materials/water/" + Safe(c.Id) + ".mat",
-                                AssetDatabase.LoadAssetAtPath<Texture2D>(P(c.WaterTexture)), PoiyomiMaterials.Fade);
-                    }
-                }
-                finally { AssetDatabase.StopAssetEditing(); }
-                sum.materials = ctx.Built;
-            }
-
-            /// The names the .fbx may give material `me`, the k-th (from 0) of
-            /// that name in materials.json. Blender names glTF materials that
-            /// share a name "<name>", "<name>.001", ... in file order, and cuts a
-            /// name to 63 bytes (suffix included); Unity's FBX importer turns ':'
-            /// into '_'. materials.json's fileName is the export's own unique,
-            /// file-safe form. Measured on Spirit Vale (Task 12).
-            static IEnumerable<string> FbxMaterialNames(MaterialsFile.MaterialEntry me, int k)
-            {
-                string suffix = k > 0 ? "." + k.ToString("D3") : "";
-                string b = CutUtf8(me.Name, 63 - suffix.Length) + suffix;
-                if (k == 0) yield return me.Name;
-                yield return me.FileName;
-                yield return b;
-                yield return b.Replace(':', '_');
-            }
-
-            static string CutUtf8(string s, int maxBytes)
-            {
-                if (System.Text.Encoding.UTF8.GetByteCount(s) <= maxBytes) return s;
-                int n = s.Length;
-                while (n > 0 && System.Text.Encoding.UTF8.GetByteCount(s.Substring(0, n)) > maxBytes) --n;
-                if (n > 0 && char.IsHighSurrogate(s[n - 1])) --n;
-                return s.Substring(0, n);
-            }
-
-            // Step 4a: remap, rig and clip settings, re-imported in one batch.
-            public void ModelImport()
-            {
-                AssetDatabase.StartAssetEditing();
-                try
-                {
-                    foreach (WorldManifest.ModelEntry e in m.Models)
-                    {
-                        if (!e.Ok || Skip(e)) continue;
-                        if (e.Fbx == null)
-                        {
-                            sum.warnings.Add("model " + e.FileId + ": no .fbx (run gw2dat_cli world-fbx --dir <folder>, or castlemist_world.py --to-fbx <folder>): no prefab");
-                            continue;
-                        }
-                        if (!Exists(e.Fbx, "model " + e.FileId + " fbx")) continue;
-                        var mi = AssetImporter.GetAtPath(P(e.Fbx)) as ModelImporter;
-                        if (mi == null) { sum.errors.Add(P(e.Fbx) + ": not imported as a model"); continue; }
-                        mi.bakeAxisConversion = FrameProbe.BakeAxisConversion;
-                        mi.importCameras = false;
-                        mi.importLights = false;
-                        Dictionary<string, Material> mats;
-                        if (modelMats.TryGetValue(e.Position, out mats))
-                        {
-                            foreach (KeyValuePair<string, Material> kv in mats)
-                                mi.AddRemap(new AssetImporter.SourceAssetIdentifier(typeof(Material), kv.Key), kv.Value);
-                            // 2026-10-25: Blender suffixes a material whose name it has seen (".001") even
-                            // when materials.json lists it once (81028's cloth "BannerTEX.001" stayed on
-                            // Unity's default material and drew nothing): an FBX material left unmapped
-                            // by the last import takes the entry its name minus ".NNN" names.
-                            foreach (Object sub in AssetDatabase.LoadAllAssetRepresentationsAtPath(P(e.Fbx)))
-                            {
-                                if (!(sub is Material fm) || mats.ContainsKey(fm.name)) continue;
-                                var mm = System.Text.RegularExpressions.Regex.Match(fm.name, @"^(.*)\.\d{3}$");
-                                if (mm.Success && mats.TryGetValue(mm.Groups[1].Value, out Material target))
-                                    mi.AddRemap(new AssetImporter.SourceAssetIdentifier(typeof(Material), fm.name), target);
-                            }
-                        }
-                        if (e.Clips.Count == 0 && NeedsRig(e))
-                        {
-                            // Skinned to a scaled joint (map 506592's rock 90608: 3280.66): only the rig
-                            // puts the mesh at its size, so it keeps the rig and plays nothing.
-                            mi.animationType = ModelImporterAnimationType.Generic;
-                            mi.importAnimation = false;
-                            sum.riggedStatic++;
-                        }
-                        else if (e.Clips.Count == 0)
-                        {
-                            mi.animationType = ModelImporterAnimationType.None;
-                            mi.importAnimation = false;
-                        }
-                        else
-                        {
-                            mi.animationType = ModelImporterAnimationType.Generic;
-                            mi.importAnimation = true;
-                            ModelImporterClipAnimation[] clips = mi.clipAnimations;
-                            if (clips == null || clips.Length == 0) clips = mi.defaultClipAnimations;
-                            foreach (ModelImporterClipAnimation ca in clips) ca.loopTime = true;  // clipPhase: looping (UNPROVEN)
-                            mi.clipAnimations = clips;
-                        }
-                        mi.SaveAndReimport();
-                    }
-                }
-                finally { AssetDatabase.StopAssetEditing(); }
-            }
-
-            // Step 4b.
-            public void Prefabs()
-            {
-                EnsureFolder(root + "/Prefabs");
-                foreach (WorldManifest.ModelEntry e in m.Models)
-                {
-                    if (!e.Ok || Skip(e) || e.Fbx == null || !File.Exists(P(e.Fbx))) continue;
-                    var asset = AssetDatabase.LoadAssetAtPath<GameObject>(P(e.Fbx));
-                    if (asset == null) { sum.errors.Add(P(e.Fbx) + ": no GameObject"); continue; }
-                    Dictionary<string, Material> mats;
-                    modelMats.TryGetValue(e.Position, out mats);
-                    var ours = mats != null ? new HashSet<Material>(mats.Values) : new HashSet<Material>();
-                    var notRemapped = new SortedSet<string>();
-                    bool noMaterial = false;
-                    foreach (Renderer r in asset.GetComponentsInChildren<Renderer>(true))
-                        foreach (Material sm in r.sharedMaterials)
-                        {
-                            // A glTF primitive with no material (seen in the export's
-                            // own .glb) imports with Unity's built-in Default-Material.
-                            if (sm == null || sm.name == "Default-Material") noMaterial = true;
-                            else if (!ours.Contains(sm)) notRemapped.Add(sm.name);
-                        }
-                    if (noMaterial)
-                        sum.warnings.Add("model " + e.FileId + ": a mesh has no material in the export: Unity's Default-Material is left on it");
-                    if (notRemapped.Count > 0)
-                        sum.warnings.Add("model " + e.FileId + ": FBX materials not remapped from materials.json: " + string.Join(", ", notRemapped));
-
-                    var inst = (GameObject)PrefabUtility.InstantiatePrefab(asset);
-                    try
-                    {
-                        inst.name = e.FileId.ToString();
-                        // 2026-10-22: per renderer (SceneSetup.StaticFlagsFor): occluder only when opaque,
-                        // ContributeGI with Light Probes GI, ReflectionProbeStatic; StaticFlags with Occlusion off.
-                        foreach (Transform t in inst.GetComponentsInChildren<Transform>(true))
-                            SceneSetup.ApplyStatic(t.gameObject, opts);
-                        RemoveUndrawn(inst, modelEntries.TryGetValue(e.Position, out var drawnEntries) ? drawnEntries : null);
-                        AttachCloth(inst);
-                        if (modelByIndex.TryGetValue(e.Position, out var byIdx) && e.Glb != null)
-                        {
-                            int fixedR = AssignByGlb(inst, P(e.Glb), byIdx);
-                            if (fixedR > 0) sum.warnings.Add("model " + e.FileId + ": " + fixedR + " renderer(s) given their glb material (a name remap had another)");
-                        }
-                        // Task 15b: LOD0..LODn from the model's LOD objects and its "lod" stand-ins
-                        // (LodGroups, ModelLods); every model culls at ModelLods.PropCull.
-                        int built = LodGroups.Build(inst, e.LodLevels, e.FarMeshes, e.LodDistances,
-                                                    size => ModelLods.PropCull(opts.distance), sum.warnings, "model " + e.FileId,
-                                                    e.HiddenMeshes);
-                        if (built > 1) sum.lodPrefabs++;
-                        LowerLods.Extend(inst, root);   // 2026-10-27: a simplified level after the model's own
-                        foreach (LODGroup klg in inst.GetComponentsInChildren<LODGroup>(true)) Performance.KeepNear(klg, Performance.KeepNearMetres);   // 2026-10-26
-                        // 2026-10-22: the model's particle clouds as particle systems (ParticleEffects).
-                        string modelFolder = e.Materials != null ? Path.GetDirectoryName(P(e.Materials)).Replace('\\', '/') : null;
-                        string sidecar = modelFolder != null ? ParticleEffects.SidecarFor(modelFolder, e.FileId) : null;
-                        if (sidecar != null)
-                        {
-                            try
-                            {
-                                MaterialsFile mf = MaterialsFile.Parse(File.ReadAllText(P(e.Materials)), P(e.Materials));
-                                // Per model: material names repeat across models for different textures.
-                                string pmat = root + "/Materials/Particles/" + e.FileId;
-                                EnsureFolder(pmat);
-                                sum.particleSystems += ParticleEffects.AddTo(inst, sidecar, mf, modelFolder, ctx,
-                                                                             pmat, sum.warnings);
-                                Performance.ParticlesInLods(inst);   // 2026-10-26: they cull with the prop
-                            }
-                            catch (ManifestException ex) { sum.errors.Add(ex.Message); }
-                        }
-                        string path = root + "/Prefabs/" + e.FileId + ".prefab";
-                        bool ok;
-                        GameObject saved = PrefabUtility.SaveAsPrefabAsset(inst, path, out ok);
-                        if (!ok || saved == null) { sum.errors.Add(path + ": prefab not saved"); continue; }
-                        prefabs[e.Position] = saved;
-                        sum.prefabs++;
-                    }
-                    finally { Object.DestroyImmediate(inst); }
-                }
             }
 
             /// GW2 materials the client never draws (2026-10-25): AMAT 46230 ("PlacementDiffuse", the
@@ -1057,345 +1122,7 @@ namespace Castlemist
                 return null;
             }
 
-            // Step 5.
-            public void Controllers()
-            {
-                var pairs = new SortedSet<string>(StringComparer.Ordinal);
-                foreach (WorldManifest.CellEntry c in m.Cells)
-                    foreach (WorldManifest.InstanceEntry i in c.Instances)
-                        if (i.Clip != null && i.Model >= 0 && i.Model < m.Models.Count && !Skip(m.Models[i.Model])) pairs.Add(i.Model + "\n" + i.Clip);
-                if (pairs.Count > 0) EnsureFolder(root + "/Controllers");
-                foreach (string key in pairs)
-                {
-                    int model = int.Parse(key.Substring(0, key.IndexOf('\n')));
-                    string clipName = key.Substring(key.IndexOf('\n') + 1);
-                    WorldManifest.ModelEntry e = m.Models[model];
-                    if (!prefabs.ContainsKey(model)) continue;
-                    // "a+b": a sequence (world/anim.h resolve_prop_sequence: intro, then loop).
-                    var clips = new List<AnimationClip>();
-                    foreach (string part in clipName.Split('+'))
-                    {
-                        AnimationClip c = FindClip(P(e.Fbx), part);
-                        if (c == null) { clips = null; break; }
-                        clips.Add(WithConstants(model, e, c, part));
-                    }
-                    if (clips == null || clips.Count == 0) { sum.warnings.Add("model " + e.FileId + ": clip '" + clipName + "' not in its FBX: instances stay still"); continue; }
-                    string path = root + "/Controllers/" + e.FileId + "_" + Safe(clipName) + ".controller";
-                    if (AssetDatabase.LoadAssetAtPath<AnimatorController>(path) != null) AssetDatabase.DeleteAsset(path);
-                    var ac = AnimatorController.CreateAnimatorControllerAtPathWithClip(path, clips[0]);
-                    AnimatorStateMachine sm = ac.layers[0].stateMachine;
-                    AnimatorState prev = sm.defaultState;
-                    for (int k = 1; k < clips.Count; ++k)
-                    {
-                        AnimatorState st = sm.AddState(clips[k].name);
-                        st.motion = clips[k];
-                        AnimatorStateTransition tr = prev.AddTransition(st);
-                        tr.hasExitTime = true;
-                        tr.exitTime = 1f;
-                        tr.duration = 0f;
-                        prev = st;
-                    }
-                    EditorUtility.SetDirty(ac);
-                    controllers[key] = ac;
-                    sum.controllers++;
-                }
-            }
-
-            /// @p src with the material constants model @p model animates over clip @p part
-            /// (materials.json constAnims, CastlemistMaterials.AnimatedProperties) added as material
-            /// curves on the renderers using each material; @p src itself when there are none.
-            /// Saved as Controllers/<fileId>_<part>.anim.
-            AnimationClip WithConstants(int model, WorldManifest.ModelEntry e, AnimationClip src, string part)
-            {
-                Dictionary<Material, MaterialsFile.MaterialEntry> entries;
-                GameObject prefab;
-                if (!modelEntries.TryGetValue(model, out entries) || !prefabs.TryGetValue(model, out prefab)) return src;
-                var curves = new List<KeyValuePair<EditorCurveBinding, AnimationCurve>>();
-                foreach (Renderer r in prefab.GetComponentsInChildren<Renderer>(true))
-                {
-                    string rpath = AnimationUtility.CalculateTransformPath(r.transform, prefab.transform);
-                    var done = new HashSet<string>(StringComparer.Ordinal);
-                    foreach (Material sm in r.sharedMaterials)
-                    {
-                        MaterialsFile.MaterialEntry me;
-                        if (sm == null || !entries.TryGetValue(sm, out me)) continue;
-                        foreach (MaterialsFile.ConstAnim ca in me.ConstAnims)
-                        {
-                            if (SuppressedConstAnim(e.FileId, me.Name)) continue;
-                            if (ca.Clip != part || ca.Times.Length == 0) continue;
-                            foreach (KeyValuePair<string, int> prop in CastlemistMaterials.AnimatedProperties(me, ca.Constant))
-                            {
-                                if (!done.Add(prop.Key)) continue;   // the renderer's first material with it
-                                var keys = new List<Keyframe>();
-                                for (int i = 0; i < ca.Times.Length; ++i)
-                                    keys.Add(new Keyframe((float)ca.Times[i], (float)ca.Values[i][prop.Value]));
-                                if (keys.Count == 1) keys.Add(new Keyframe(Mathf.Max(src.length, 1f / 30f), keys[0].value));   // held
-                                var curve = new AnimationCurve(keys.ToArray());
-                                for (int i = 0; i < curve.length; ++i)
-                                {
-                                    AnimationUtility.SetKeyLeftTangentMode(curve, i, AnimationUtility.TangentMode.Linear);
-                                    AnimationUtility.SetKeyRightTangentMode(curve, i, AnimationUtility.TangentMode.Linear);
-                                }
-                                curves.Add(new KeyValuePair<EditorCurveBinding, AnimationCurve>(
-                                    EditorCurveBinding.FloatCurve(rpath, r.GetType(), "material." + prop.Key), curve));
-                            }
-                        }
-                        // 2026-10-27: GW2's UV animations (materials.json uvAnims). Type 4 moves V by x: haunted
-                        // door 499261's vines sit on their texture's bottom half and grow in over Unlurk (0 ->
-                        // -0.5). Unity's V is 1 - GW2's, so the offset is -x. _MainTex_ST takes all four
-                        // components (one alone leaves the others 0 in the Animator's property block: scale 0);
-                        // the normal map has no transform, so _BumpMapOffset.
-                        foreach (MaterialsFile.UvAnim ua in me.UvAnims)
-                        {
-                            if (ua.Clip != part || ua.Type != 4 || ua.Times.Length == 0) continue;
-                            Vector2 sc = sm.HasProperty("_MainTex") ? sm.GetTextureScale("_MainTex") : Vector2.one;
-                            Vector2 of = sm.HasProperty("_MainTex") ? sm.GetTextureOffset("_MainTex") : Vector2.zero;
-                            var props = new List<KeyValuePair<string, Func<double, float>>>();
-                            if (Array.IndexOf(ua.Maps, "baseColor") >= 0 && sm.HasProperty("_MainTex"))
-                            {
-                                props.Add(new KeyValuePair<string, Func<double, float>>("_MainTex_ST.x", v => sc.x));
-                                props.Add(new KeyValuePair<string, Func<double, float>>("_MainTex_ST.y", v => sc.y));
-                                props.Add(new KeyValuePair<string, Func<double, float>>("_MainTex_ST.z", v => of.x));
-                                props.Add(new KeyValuePair<string, Func<double, float>>("_MainTex_ST.w", v => -(float)v));   // absolute: the material rests at Open's (CastlemistMaterials.UvAnimRest)
-                            }
-                            if (Array.IndexOf(ua.Maps, "normal") >= 0 && sm.HasProperty("_BumpMapOffset"))
-                                props.Add(new KeyValuePair<string, Func<double, float>>("_BumpMapOffset.y", v => -(float)v));
-                            foreach (KeyValuePair<string, Func<double, float>> prop in props)
-                            {
-                                if (!done.Add(prop.Key)) continue;
-                                var keys = new List<Keyframe>();
-                                for (int i = 0; i < ua.Times.Length; ++i)
-                                    keys.Add(new Keyframe((float)ua.Times[i], prop.Value(ua.Values[i][0])));
-                                if (keys.Count == 1) keys.Add(new Keyframe(Mathf.Max(src.length, 1f / 30f), keys[0].value));   // held
-                                var curve = new AnimationCurve(keys.ToArray());
-                                for (int i = 0; i < curve.length; ++i)
-                                {
-                                    AnimationUtility.SetKeyLeftTangentMode(curve, i, AnimationUtility.TangentMode.Linear);
-                                    AnimationUtility.SetKeyRightTangentMode(curve, i, AnimationUtility.TangentMode.Linear);
-                                }
-                                curves.Add(new KeyValuePair<EditorCurveBinding, AnimationCurve>(
-                                    EditorCurveBinding.FloatCurve(rpath, r.GetType(), "material." + prop.Key), curve));
-                            }
-                        }
-                    }
-                }
-                // 2026-10-25: mesh visibility (the sidecar's meshVis and clips[].boneVis): a mesh is
-                // visible at the start of each clip and toggles at each key of its visBone (84108's
-                // zeropose hides its "demolish" pieces, Demolish its "good" ones). Every clip writes
-                // every such mesh, a constant "on" when its bone has no keys there: a renderer saved
-                // off (the idle pose) would otherwise come back off through write-defaults, and
-                // demolished buildings vanished.
-                Dictionary<string, string> meshVis;
-                Dictionary<string, List<float>> boneKeys;
-                if (MeshVisibility(e, part, out meshVis, out boneKeys))
-                    foreach (Renderer r in prefab.GetComponentsInChildren<Renderer>(true))
-                    {
-                        string bone;
-                        List<float> keys;
-                        if (r is ParticleSystemRenderer || !meshVis.TryGetValue(Regex.Replace(r.name, "_LOD[0-9]+$", ""), out bone)) continue;
-                        if (!boneKeys.TryGetValue(bone, out keys)) keys = new List<float>();
-                        var steps = new List<Keyframe> { new Keyframe(0f, 1f) };
-                        float v = 1f;
-                        foreach (float t in keys)
-                        {
-                            v = 1f - v;
-                            if (steps[steps.Count - 1].time >= t - 1e-5f) steps[steps.Count - 1] = new Keyframe(steps[steps.Count - 1].time, v);
-                            else steps.Add(new Keyframe(t, v));
-                        }
-                        float end = Mathf.Max(src.length, steps[steps.Count - 1].time + 1f / 30f);
-                        steps.Add(new Keyframe(end, v));
-                        var curve = new AnimationCurve(steps.ToArray());
-                        for (int i = 0; i < curve.length; ++i)
-                        {
-                            AnimationUtility.SetKeyLeftTangentMode(curve, i, AnimationUtility.TangentMode.Constant);
-                            AnimationUtility.SetKeyRightTangentMode(curve, i, AnimationUtility.TangentMode.Constant);
-                        }
-                        curves.Add(new KeyValuePair<EditorCurveBinding, AnimationCurve>(
-                            EditorCurveBinding.FloatCurve(AnimationUtility.CalculateTransformPath(r.transform, prefab.transform), r.GetType(), "m_Enabled"), curve));
-                    }
-                // 2026-10-25: the model's sound triggers for this clip (GW2Sounds: Animation Events
-                // calling GW2SoundPlayer's numbered entry points).
-                List<AnimationEvent> soundEvents = GW2Sounds.ClipEvents(e.Sounds != null ? GW2Sounds.Load(P(e.Sounds)) : null, part);
-                if (curves.Count == 0 && soundEvents.Count == 0) return src;
-                var clip = new AnimationClip { name = src.name, frameRate = src.frameRate };
-                foreach (EditorCurveBinding b in AnimationUtility.GetCurveBindings(src))
-                    AnimationUtility.SetEditorCurve(clip, b, AnimationUtility.GetEditorCurve(src, b));
-                foreach (KeyValuePair<EditorCurveBinding, AnimationCurve> kv in curves)
-                    AnimationUtility.SetEditorCurve(clip, kv.Key, kv.Value);
-                AnimationUtility.SetAnimationClipSettings(clip, AnimationUtility.GetAnimationClipSettings(src));
-                if (soundEvents.Count > 0) AnimationUtility.SetAnimationEvents(clip, soundEvents.ToArray());
-                string path = root + "/Controllers/" + e.FileId + "_" + Safe(part) + ".anim";
-                if (AssetDatabase.LoadAssetAtPath<AnimationClip>(path) != null) AssetDatabase.DeleteAsset(path);
-                AssetDatabase.CreateAsset(clip, path);
-                sum.constantClips++;
-                return clip;
-            }
-
-            /// 2026-10-27: the haunted doors' green aura planes (499261 / 648540 "ColorRemap", AMAT 45571 twirl): their
-            /// clips raise collow / colhi to GW2's greens, which our reading of the twirl shader draws as 22 m
-            /// streaky curtains (the user: "weird"); unanimated they stay black, invisible additively, as before
-            /// the door clips carried material curves. Until a game reference shows how GW2 bounds them.
-            static bool SuppressedConstAnim(long fileId, string material)
-            {
-                return (fileId == 499261 || fileId == 648540) && material != null && material.StartsWith("ColorRemap", StringComparison.Ordinal);
-            }
-
-            /// The model's sidecar meshVis (mesh node -> visBone) and clip @p part's boneVis keys; false
-            /// without either.
-            bool MeshVisibility(WorldManifest.ModelEntry e, string part, out Dictionary<string, string> meshVis,
-                                out Dictionary<string, List<float>> boneKeys)
-            {
-                meshVis = new Dictionary<string, string>(StringComparer.Ordinal);
-                boneKeys = new Dictionary<string, List<float>>(StringComparer.Ordinal);
-                if (e.Materials == null) return false;
-                string sidecar = ParticleEffects.SidecarFor(Path.GetDirectoryName(P(e.Materials)).Replace('\\', '/'), e.FileId);
-                if (sidecar == null) return false;
-                var doc = MiniJson.Parse(File.ReadAllText(sidecar)) as Dictionary<string, object>;
-                object mv, cl;
-                if (doc == null || !doc.TryGetValue("meshVis", out mv) || !(mv is Dictionary<string, object> mvd) || mvd.Count == 0) return false;
-                foreach (KeyValuePair<string, object> kv in mvd) if (kv.Value is string b) meshVis[kv.Key] = b;
-                if (!doc.TryGetValue("clips", out cl) || !(cl is List<object> clips)) return false;
-                foreach (object o in clips)
-                {
-                    if (!(o is Dictionary<string, object> c) || !(c.TryGetValue("name", out object n) && (n as string) == part)) continue;
-                    if (c.TryGetValue("boneVis", out object bv) && bv is Dictionary<string, object> bvd)
-                        foreach (KeyValuePair<string, object> kv in bvd)
-                            if (kv.Value is List<object> ks) boneKeys[kv.Key] = ks.OfType<double>().Select(x => (float)x).ToList();
-                }
-                return meshVis.Count > 0;
-            }
-
-            static Transform Child(Transform parent, string name)
-            {
-                var go = new GameObject(name);
-                go.transform.SetParent(parent, false);
-                return go.transform;
-            }
-
-            /// @p parent's child @p name, made when it has none.
-            static Transform FindOrChild(Transform parent, string name)
-            {
-                Transform t = parent.Find(name);
-                return t != null ? t : Child(parent, name);
-            }
-
-            static string BaseName(string n)
-            {
-                int dot = n.LastIndexOf('.');
-                return dot > 0 && n.Substring(dot + 1).All(char.IsDigit) ? n.Substring(0, dot) : n;
-            }
-
-            static Vector3 V(double[] a) { return new Vector3((float)a[0], (float)a[1], (float)a[2]); }
-
-            // Step 6-7.
-            public void Scene(float unityScale)
-            {
-                mapRoot = new GameObject("GW2_" + m.MapFileId);
-                mapRoot.transform.localScale = Vector3.one * unityScale;
-                int skipped = 0, skippedByOption = 0;
-                HashSet<long> skip = opts.SkipModelIds();
-                foreach (WorldManifest.CellEntry c in m.Cells)
-                {
-                    Vector3 origin = V(m.MapToUnity(c.Origin));
-                    Transform cell = Child(mapRoot.transform, "Cell_" + c.Id);
-                    cell.localPosition = origin;
-                    sum.cells++;
-                    CellContent(c, cell, origin);
-
-                    Transform props = Child(cell, "Props");
-                    foreach (WorldManifest.InstanceEntry i in c.Instances)
-                    {
-                        GameObject prefab;
-                        if (i.Model < 0 || i.Model >= m.Models.Count || !prefabs.TryGetValue(i.Model, out prefab)) { ++skipped; continue; }
-                        WorldManifest.ModelEntry e = m.Models[i.Model];
-                        if (skip.Contains(e.FileId)) { ++skippedByOption; continue; }
-                        var go = (GameObject)PrefabUtility.InstantiatePrefab(prefab, props);
-                        go.name = e.FileId + "_" + i.Prop;
-                        go.transform.localPosition = V(i.T);
-                        Place(go, prefab, new Quaternion((float)i.R[0], (float)i.R[1], (float)i.R[2], (float)i.R[3]), (float)i.S);
-                        // Task 15b: OVERRIDE_LOD placements get their own heights on the instance.
-                        if (i.Lod != null && LodGroups.Override(go, i.Lod)) sum.lodOverrides++;
-                        foreach (LODGroup klg in go.GetComponentsInChildren<LODGroup>(true)) Performance.KeepNear(klg, Performance.KeepNearMetres);   // at its placed scale
-                        RuntimeAnimatorController ac;
-                        if (i.Clip != null && controllers.TryGetValue(i.Model + "\n" + i.Clip, out ac))
-                        {
-                            Animator an = go.GetComponent<Animator>();
-                            if (an == null) an = go.AddComponent<Animator>();
-                            an.runtimeAnimatorController = ac;
-                            an.cullingMode = AnimatorCullingMode.CullCompletely;   // 2026-10-26: off screen nothing runs (doors / demolishables set their own)
-                            foreach (Transform t in go.GetComponentsInChildren<Transform>(true))
-                                GameObjectUtility.SetStaticEditorFlags(t.gameObject, 0);
-                            FitSkinnedBounds(go, ac);
-                        }
-                        // 2026-10-22: its particle systems timed to its clip, at its scale (ParticleEffects.Fit).
-                        if (e.Materials != null)
-                        {
-                            string sidecar = ParticleEffects.SidecarFor(Path.GetDirectoryName(P(e.Materials)).Replace('\\', '/'), e.FileId);
-                            if (sidecar != null) ParticleEffects.Fit(go, sidecar, i.Clip, unityScale);
-                        }
-                        sum.instances++;
-                    }
-                    if (foliage != null) foliage.PlaceCell(c, cell);
-                }
-                if (foliage != null) foliage.Finish();
-                if (skipped > 0) sum.warnings.Add("instances: " + skipped + " skipped (their model has no prefab)");
-                if (skippedByOption > 0) sum.warnings.Add("instances: " + skippedByOption + " not placed (Skip models: " + opts.skipModels + ")");
-            }
-
-            /// RefreshOpenScene, after the instances: each Cell_<id>/Foliage is built again from the
-            /// bins (the importer's own node, so it is replaced). Mesh mode when the scene holds no
-            /// Terrain (deleted, or a Mesh import), so no record is left to a missing detail layer;
-            /// with a Terrain, its details and trees stay as they are and the rest becomes patches.
-            public void RefreshFoliage(GameObject mapRoot)
-            {
-                if (m.Foliage == null) return;
-                if (mapRoot.GetComponentsInChildren<Terrain>(true).Length == 0) opts.terrain = TerrainMode.Mesh;
-                else if (m.UnityTerrain != null) opts.terrain = TerrainMode.UnityTerrain;
-                foliage = new FoliageImporter(root, m, sum, prefabs, opts);
-                foliage.Prefabs();
-                foreach (WorldManifest.CellEntry c in m.Cells)
-                {
-                    Transform cell = mapRoot.transform.Find("Cell_" + c.Id);
-                    if (cell == null) continue;
-                    Transform old = cell.Find("Foliage");
-                    if (old != null) UnityEngine.Object.DestroyImmediate(old.gameObject);
-                    foliage.PlaceCell(c, cell);
-                }
-                foliage.Finish();
-            }
-
             public GameObject MapRootObject { get { return mapRoot; } }
-
-            /// 2026-10-25: every placed instance of a model with a sounds sidecar gets its AudioSources
-            /// and GW2SoundPlayer (GW2Sounds; after the controllers, which carry the clip events).
-            /// 2026-10-25: props whose model has Open and Close clips open while a player is near
-            /// (ProximityDoors; a demolishable model is left to Demolish).
-            public void Doors(GameObject mapRoot)
-            {
-                Dictionary<int, AnimatorController> models = DoorControllers();
-                if (models.Count == 0 || !Demolishables.EnsurePrograms(sum.warnings)) return;
-                int done = 0;
-                foreach (WorldManifest.CellEntry c in m.Cells)
-                {
-                    Transform props = mapRoot.transform.Find("Cell_" + c.Id + "/Props");
-                    if (props == null) continue;
-                    foreach (WorldManifest.InstanceEntry i in c.Instances)
-                    {
-                        AnimatorController ac;
-                        if (!models.TryGetValue(i.Model, out ac)) continue;
-                        Transform inst = props.Find(m.Models[i.Model].FileId + "_" + i.Prop);
-                        if (inst == null) continue;
-                        if (!ProximityDoors.SetupInstance(inst.gameObject, ac))
-                        {
-                            sum.warnings.Add("doors: Castlemist.GW2ProximityDoor is not compiled yet: refresh again once UdonSharp has compiled");
-                            return;
-                        }
-                        ++done;
-                    }
-                }
-                sum.doors = done;
-                if (done > 0) sum.warnings.Add(ProximityDoors.CutCellColliders(root));   // 2026-10-26: doorways open in the map collision
-            }
 
             /// The door models' controllers (Controllers/<fileId>_Door.controller, from their Open / Close clips
             /// with the material curves), by model index; RefreshModels rebuilds them for its models alone.
@@ -1423,455 +1150,8 @@ namespace Castlemist
                 return models;
             }
 
-            /// DoorControllers rebuilt, and the placed doors already set up (their ProximityDoors trigger)
-            /// pointed at them again: the controller asset is made anew, and RefreshInstances gave them
-            /// their manifest clip's.
-            public void RelinkDoors(GameObject mapRoot)
-            {
-                Dictionary<int, AnimatorController> models = DoorControllers();
-                foreach (WorldManifest.CellEntry c in m.Cells)
-                {
-                    Transform props = mapRoot.transform.Find("Cell_" + c.Id + "/Props");
-                    if (props == null) continue;
-                    foreach (WorldManifest.InstanceEntry i in c.Instances)
-                    {
-                        AnimatorController ac;
-                        if (!models.TryGetValue(i.Model, out ac)) continue;
-                        Transform inst = props.Find(m.Models[i.Model].FileId + "_" + i.Prop);
-                        Animator an = inst != null && inst.Find(ProximityDoors.TriggerName) != null ? inst.GetComponent<Animator>() : null;
-                        if (an != null) an.runtimeAnimatorController = ac;
-                    }
-                }
-            }
-
-            /// 2026-10-25: the map's lght lights and each prop's effect lights (GW2Lights).
-            public void Lights(GameObject mapRoot, float unityScale)
-            {
-                sum.mapLights = GW2Lights.MapLights(mapRoot, m, unityScale, sum.warnings);
-                foreach (WorldManifest.CellEntry c in m.Cells)
-                {
-                    Transform props = mapRoot.transform.Find("Cell_" + c.Id + "/Props");
-                    if (props == null) continue;
-                    foreach (WorldManifest.InstanceEntry i in c.Instances)
-                    {
-                        if (i.Model < 0 || i.Model >= m.Models.Count) continue;
-                        WorldManifest.ModelEntry e = m.Models[i.Model];
-                        if (e.Materials == null) continue;
-                        Transform inst = props.Find(e.FileId + "_" + i.Prop);
-                        if (inst == null) continue;
-                        string sidecar = ParticleEffects.SidecarFor(Path.GetDirectoryName(P(e.Materials)).Replace('\\', '/'), e.FileId);
-                        sum.modelLights += GW2Lights.ModelLights(inst.gameObject, sidecar);
-                    }
-                }
-            }
-
-            public void Sounds(GameObject mapRoot)
-            {
-                bool any = false;
-                foreach (WorldManifest.ModelEntry e in m.Models) any |= e.Sounds != null;
-                if (!any) return;
-                if (!Demolishables.EnsurePrograms(sum.warnings)) return;
-                int done = 0;
-                foreach (WorldManifest.CellEntry c in m.Cells)
-                {
-                    Transform props = mapRoot.transform.Find("Cell_" + c.Id + "/Props");
-                    if (props == null) continue;
-                    foreach (WorldManifest.InstanceEntry i in c.Instances)
-                    {
-                        if (i.Model < 0 || i.Model >= m.Models.Count) continue;
-                        WorldManifest.ModelEntry e = m.Models[i.Model];
-                        if (e.Sounds == null) continue;
-                        Transform inst = props.Find(e.FileId + "_" + i.Prop);
-                        if (inst == null) continue;
-                        var an = inst.GetComponent<Animator>();
-                        bool animated = an != null && an.runtimeAnimatorController != null;
-                        string folder = Path.GetDirectoryName(P(e.Sounds)).Replace('\\', '/');
-                        if (!GW2Sounds.SetupInstance(inst.gameObject, GW2Sounds.Load(P(e.Sounds)), folder, animated, i.Clip, sum.warnings))
-                        {
-                            sum.warnings.Add("sounds: Castlemist.GW2SoundPlayer is not compiled yet: refresh again once UdonSharp has compiled");
-                            return;
-                        }
-                        ++done;
-                    }
-                }
-                sum.soundProps = done;
-            }
-
-            /// 2026-10-25: the props of every model with a Demolish clip made demolishable
-            /// (Demolishables; after the instances, their controllers and the cell colliders).
-            public void Demolish(GameObject mapRoot, float unityScale)
-            {
-                var models = new Dictionary<int, AnimatorController>();
-                var clipNames = new Dictionary<int, string>();
-                for (int k = 0; k < m.Models.Count; ++k)
-                {
-                    WorldManifest.ModelEntry e = m.Models[k];
-                    string name = Demolishables.Name(e.Clips);
-                    if (name == null || e.Fbx == null) continue;
-                    AnimationClip dem = FindClip(P(e.Fbx), name);
-                    if (dem == null) { sum.warnings.Add("demolish: model " + e.FileId + ": no " + name + " clip in its FBX"); continue; }
-                    clipNames[k] = name;
-                    AnimationClip idle = FindClip(P(e.Fbx), "zeropose");
-                    EnsureFolder(root + "/Controllers");
-                    models[k] = Demolishables.BuildController(root + "/Controllers/" + e.FileId + "_Demolish.controller",
-                                                              idle != null ? WithConstants(k, e, idle, "zeropose") : null,
-                                                              WithConstants(k, e, dem, name));
-                }
-                if (models.Count == 0) return;
-                if (!Demolishables.EnsurePrograms(sum.warnings)) return;
-                Component permissions = Demolishables.FindPermissions();
-                int done = 0;
-                foreach (WorldManifest.CellEntry c in m.Cells)
-                {
-                    Transform cell = mapRoot.transform.Find("Cell_" + c.Id);
-                    if (cell == null) continue;
-                    Transform props = cell.Find("Props");
-                    Transform own = cell.Find(PropCollidersName);
-                    foreach (WorldManifest.InstanceEntry i in c.Instances)
-                    {
-                        AnimatorController ac;
-                        if (!models.TryGetValue(i.Model, out ac) || props == null) continue;
-                        WorldManifest.ModelEntry e = m.Models[i.Model];
-                        Transform inst = props.Find(e.FileId + "_" + i.Prop);
-                        if (inst == null) continue;
-                        Transform col = own != null ? own.Find("PropCollider_" + i.Prop) : null;
-                        if (col == null) col = inst.Find(Demolishables.ColliderName);
-                        string sidecar = e.Materials != null
-                            ? ParticleEffects.SidecarFor(Path.GetDirectoryName(P(e.Materials)).Replace('\\', '/'), e.FileId) : null;
-                        if (!Demolishables.SetupInstance(inst.gameObject, ac, clipNames[i.Model], sidecar, unityScale, col, permissions, sum.warnings))
-                        {
-                            sum.warnings.Add("demolish: Castlemist.GW2Demolishable is not compiled yet: refresh again once UdonSharp has compiled");
-                            return;
-                        }
-                        ++done;
-                    }
-                }
-                Demolishables.StartAsPlayer(mapRoot, permissions, sum.warnings);
-                sum.demolishables = done;
-                if (permissions == null) sum.warnings.Add("demolish: no GMMenu in the scene: anyone can click the " + done + " demolishable prop(s)");
-            }
-
-            /// RefreshOpenScene's last step: every placed instance under @p mapRoot (named
-            /// "<fileId>_<prop>" by Scene) gets its clip's controller and particle timing again.
-            public void RefreshInstances(GameObject mapRoot, float unityScale)
-            {
-                var byName = new Dictionary<string, KeyValuePair<int, WorldManifest.InstanceEntry>>(StringComparer.Ordinal);
-                foreach (WorldManifest.CellEntry c in m.Cells)
-                    foreach (WorldManifest.InstanceEntry i in c.Instances)
-                        if (i.Model >= 0 && i.Model < m.Models.Count)
-                            byName[m.Models[i.Model].FileId + "_" + i.Prop] = new KeyValuePair<int, WorldManifest.InstanceEntry>(i.Model, i);
-                int done = 0;
-                foreach (Transform t in mapRoot.GetComponentsInChildren<Transform>(true))
-                {
-                    KeyValuePair<int, WorldManifest.InstanceEntry> hit;
-                    if (t.parent == null || t.parent.name != "Props" || !byName.TryGetValue(t.name, out hit)) continue;
-                    WorldManifest.InstanceEntry i = hit.Value;
-                    WorldManifest.ModelEntry e = m.Models[hit.Key];
-                    if (Skip(e)) continue;
-                    // Place() for a model whose prefab root is turned or scaled (only then: other
-                    // instances keep any hand edit).
-                    GameObject prefab;
-                    if (prefabs.TryGetValue(hit.Key, out prefab) &&
-                        (prefab.transform.localRotation != Quaternion.identity || prefab.transform.localScale != Vector3.one))
-                        Place(t.gameObject, prefab, new Quaternion((float)i.R[0], (float)i.R[1], (float)i.R[2], (float)i.R[3]), (float)i.S);
-                    RuntimeAnimatorController ac;
-                    if (i.Clip != null && controllers.TryGetValue(hit.Key + "\n" + i.Clip, out ac))
-                    {
-                        Animator an = t.GetComponent<Animator>();
-                        if (an == null) an = t.gameObject.AddComponent<Animator>();
-                        an.runtimeAnimatorController = ac;
-                        foreach (Transform c in t.GetComponentsInChildren<Transform>(true))
-                            GameObjectUtility.SetStaticEditorFlags(c.gameObject, 0);
-                        FitSkinnedBounds(t.gameObject, ac);
-                    }
-                    if (e.Materials != null)
-                    {
-                        string sidecar = ParticleEffects.SidecarFor(Path.GetDirectoryName(P(e.Materials)).Replace('\\', '/'), e.FileId);
-                        if (sidecar != null) ParticleEffects.Fit(t.gameObject, sidecar, i.Clip, unityScale);
-                    }
-                    ++done;
-                }
-                sum.warnings.Add("refresh: " + done + " placed instance(s) given their controllers and particle timing");
-            }
-
             const string PropCollidersName = "PropColliders";
 
-            /// Turns cell node @p t into a MeshCollider named @p n under @p parent (its renderer dropped).
-            static void MakeCollider(Transform t, Transform parent, string n, bool isRoot, StaticEditorFlags flags)
-            {
-                if (isRoot) { var keep = t.localPosition; t.SetParent(parent, false); t.localPosition = keep; }
-                else t.SetParent(parent, true);
-                t.name = n;
-                var mf = t.GetComponent<MeshFilter>();
-                var mr = t.GetComponent<MeshRenderer>();
-                Mesh mesh = mf.sharedMesh;
-                if (mr != null) Object.DestroyImmediate(mr);
-                Object.DestroyImmediate(mf);
-                var mc = t.gameObject.AddComponent<MeshCollider>();
-                mc.convex = false;
-                mc.sharedMesh = mesh;
-                GameObjectUtility.SetStaticEditorFlags(t.gameObject, flags);
-            }
-
-            /// RefreshOpenScene (2026-10-25): every cell's Colliders and PropColliders built again from
-            /// its .fbx (an export that split props' collision out), the rest of the cell untouched. A
-            /// prop collider Demolishables had moved under its prop is replaced too.
-            public void RefreshCellColliders(GameObject mapRoot)
-            {
-                int cellsDone = 0;
-                foreach (WorldManifest.CellEntry c in m.Cells)
-                {
-                    Transform cell = mapRoot.transform.Find("Cell_" + c.Id);
-                    if (cell == null || c.Fbx == null || !File.Exists(P(c.Fbx))) continue;
-                    var asset = AssetDatabase.LoadAssetAtPath<GameObject>(P(c.Fbx));
-                    if (asset == null) continue;
-                    for (int k = cell.childCount - 1; k >= 0; --k)
-                    {
-                        Transform o = cell.GetChild(k);
-                        if (o.name == "Colliders" || o.name == PropCollidersName) Object.DestroyImmediate(o.gameObject);
-                    }
-                    foreach (Transform t in cell.GetComponentsInChildren<Transform>(true).ToArray())
-                        if (t != null && t.name == Demolishables.ColliderName) Object.DestroyImmediate(t.gameObject);
-                    Vector3 origin = V(m.MapToUnity(c.Origin));
-                    var tmp = (GameObject)Object.Instantiate(asset);
-                    tmp.transform.SetParent(cell, false);
-                    tmp.transform.localPosition = -origin;  // absolute map-space vertices, as CellContent
-                    Transform colliders = null;
-                    int parts = 0;
-                    bool keepRoot = false;
-                    foreach (Transform t in tmp.GetComponentsInChildren<Transform>(true).ToArray())
-                    {
-                        var mf = t.GetComponent<MeshFilter>();
-                        if (mf == null || mf.sharedMesh == null) continue;
-                        bool isRoot = t == tmp.transform;
-                        string n = BaseName(isRoot ? mf.sharedMesh.name : t.name);
-                        if (n.StartsWith("Collider_", StringComparison.Ordinal))
-                        {
-                            if (colliders == null) colliders = Child(cell, "Colliders");
-                            MakeCollider(t, colliders, n, isRoot, StaticFlags);
-                            keepRoot |= isRoot;
-                            ++parts;
-                        }
-                        else if (n.StartsWith("PropCollider_", StringComparison.Ordinal))
-                        {
-                            MakeCollider(t, FindOrChild(cell, PropCollidersName), n, isRoot, 0);
-                            keepRoot |= isRoot;
-                        }
-                    }
-                    if (!keepRoot) Object.DestroyImmediate(tmp);
-                    else
-                        for (int k = tmp.transform.childCount - 1; k >= 0; --k)  // leftover nodes of a single-mesh file
-                            Object.DestroyImmediate(tmp.transform.GetChild(k).gameObject);
-                    if (parts != c.ColliderParts) sum.warnings.Add("cell " + c.Id + ": " + parts + " collider parts, manifest says " + c.ColliderParts);
-                    ++cellsDone;
-                }
-                sum.warnings.Add("refresh: " + cellsDone + " cell(s) given their colliders again");
-            }
-
-            void CellContent(WorldManifest.CellEntry c, Transform cell, Vector3 origin)
-            {
-                string what = "cell " + c.Id;
-                if (c.Fbx == null)
-                {
-                    if (c.Glb != null) sum.warnings.Add(what + ": no .fbx (run gw2dat_cli world-fbx --dir <folder>, or castlemist_world.py --to-fbx <folder>): no terrain, water or colliders");
-                    return;
-                }
-                if (!Exists(c.Fbx, what + " fbx")) return;
-                var asset = AssetDatabase.LoadAssetAtPath<GameObject>(P(c.Fbx));
-                if (asset == null) { sum.errors.Add(P(c.Fbx) + ": no GameObject"); return; }
-                var tmp = (GameObject)Object.Instantiate(asset);
-                tmp.transform.SetParent(cell, false);
-                tmp.transform.localPosition = -origin;  // absolute map-space vertices
-                Transform colliders = null;
-                int parts = 0;
-                bool terrain = false, water = false;
-                bool keepRoot = false;
-                foreach (Transform t in tmp.GetComponentsInChildren<Transform>(true).ToArray())
-                {
-                    if (t == null) continue;  // under a node destroyed above (Terrain mode)
-                    var mf = t.GetComponent<MeshFilter>();
-                    var mr = t.GetComponent<MeshRenderer>();
-                    if (mf == null || mf.sharedMesh == null) continue;
-                    // An .fbx with a single mesh imports as one object named after
-                    // the file (a cell with terrain only): its role is the mesh's name.
-                    bool isRoot = t == tmp.transform;
-                    string n = BaseName(isRoot ? mf.sharedMesh.name : t.name);
-                    if (isRoot) keepRoot = true;
-                    if (n == "Terrain" && UnityTerrainMode)
-                    {
-                        // Unity Terrain mode: the tile replaces the mesh terrain (and its MeshCollider).
-                        if (isRoot) { Object.DestroyImmediate(mr); Object.DestroyImmediate(mf); keepRoot = false; }
-                        else Object.DestroyImmediate(t.gameObject);
-                        terrain = true;
-                        continue;
-                    }
-                    if (n == "Terrain")
-                    {
-                        if (!isRoot) t.SetParent(cell, true);
-                        t.name = "Terrain";
-                        Material mat;
-                        if (mr != null && terrainMats.TryGetValue(c.Id, out mat)) mr.sharedMaterial = mat;
-                        var mc = t.gameObject.AddComponent<MeshCollider>();
-                        mc.sharedMesh = mf.sharedMesh;
-                        GameObjectUtility.SetStaticEditorFlags(t.gameObject, StaticFlags);
-                        terrain = true;
-                        sum.terrainColliders++;
-                    }
-                    else if (n == "Water")
-                    {
-                        if (!isRoot) t.SetParent(cell, true);
-                        t.name = "Water";
-                        Material mat;
-                        if (mr != null && waterMats.TryGetValue(c.Id, out mat)) mr.sharedMaterial = mat;
-                        water = true;
-                        sum.water++;
-                    }
-                    else if (n.StartsWith("Collider_", StringComparison.Ordinal))
-                    {
-                        if (colliders == null) colliders = Child(cell, "Colliders");
-                        MakeCollider(t, colliders, n, isRoot, StaticFlags);
-                        ++parts;
-                    }
-                    else if (n.StartsWith("PropCollider_", StringComparison.Ordinal))
-                    {
-                        // 2026-10-25: a demolishable prop's own collision; Demolishables moves it under the prop
-                        MakeCollider(t, FindOrChild(cell, PropCollidersName), n, isRoot, 0);
-                    }
-                }
-                if (!keepRoot) Object.DestroyImmediate(tmp);
-                else
-                    for (int k = tmp.transform.childCount - 1; k >= 0; --k)  // leftover nodes of a single-mesh file
-                        Object.DestroyImmediate(tmp.transform.GetChild(k).gameObject);
-                if (c.HasTerrain && !terrain) sum.warnings.Add(what + ": no Terrain node in " + P(c.Fbx));
-                if (c.WaterTexture != null && !water) sum.warnings.Add(what + ": no Water node in " + P(c.Fbx));
-                if (parts != c.ColliderParts) sum.warnings.Add(what + ": " + parts + " collider parts, manifest says " + c.ColliderParts);
-                if (parts > 0) sum.colliders++;
-                sum.colliderParts += parts;
-            }
-
-            // Step 8.
-            public void SkyAndLight()
-            {
-                if (m.Sky != null)
-                {
-                    string eq = m.Sky.Equirect;
-                    if (eq == null)
-                    {
-                        string dir = Path.GetDirectoryName(m.Sky.Json.Replace('\\', '/')).Replace('\\', '/');
-                        eq = (dir.Length > 0 ? dir + "/" : "") + m.Sky.Default + "/baked/equirect.png";
-                    }
-                    Shader pano = Shader.Find("Skybox/Panoramic");
-                    if (pano == null) sum.errors.Add("sky: shader Skybox/Panoramic not found");
-                    else if (Exists(eq, "sky equirect"))
-                    {
-                        EnsureFolder(root + "/Materials");
-                        string path = root + "/Materials/Skybox.mat";
-                        var skyMat = AssetDatabase.LoadAssetAtPath<Material>(path);
-                        if (skyMat == null) { skyMat = new Material(pano) { name = "Skybox" }; AssetDatabase.CreateAsset(skyMat, path); }
-                        else skyMat.shader = pano;
-                        skyMat.SetTexture("_MainTex", AssetDatabase.LoadAssetAtPath<Texture2D>(P(eq)));
-                        if (skyMat.HasProperty("_Mapping")) skyMat.SetFloat("_Mapping", 1f);      // Latitude Longitude
-                        if (skyMat.HasProperty("_ImageType")) skyMat.SetFloat("_ImageType", 0f);  // 360 degrees
-                        EditorUtility.SetDirty(skyMat);
-                        RenderSettings.skybox = skyMat;
-                        sum.skybox = 1;
-                    }
-                }
-                else sum.warnings.Add("sky: null in the manifest: no skybox");
-
-                var sunGo = new GameObject("Sun");
-                sunGo.transform.SetParent(mapRoot.transform, false);
-                Light sun = sunGo.AddComponent<Light>();
-                sun.type = LightType.Directional;
-                sun.shadows = LightShadows.Soft;
-                if (m.Light != null)
-                {
-                    Vector3 fwd = V(m.Light.SunUnityForward);
-                    if (fwd.sqrMagnitude > 1e-12f) sunGo.transform.rotation = Quaternion.LookRotation(fwd.normalized);
-                    else sum.warnings.Add("light: sun direction is zero: the light points along +Z");
-                    if (fwd.y > 0f) sum.warnings.Add("light: sun.unityForward points up (y = " + fwd.y.ToString("F3") + "): used as given");
-                    sun.color = new Color((float)m.Light.SunColor[0], (float)m.Light.SunColor[1], (float)m.Light.SunColor[2]);
-                    sun.intensity = (float)m.Light.SunIntensity;  // raw (castlemist's choice, spec D5)
-                    RenderSettings.ambientMode = UnityEngine.Rendering.AmbientMode.Flat;
-                    RenderSettings.ambientLight = new Color((float)m.Light.Ambient[0], (float)m.Light.Ambient[1], (float)m.Light.Ambient[2]);
-                    if (!m.Light.Present) sum.warnings.Add("light: the map has no lighting preset: the export's default light is used");
-                }
-                else
-                {
-                    sunGo.transform.rotation = Quaternion.Euler(50f, -30f, 0f);
-                    sun.color = Color.white;
-                    sun.intensity = 1f;
-                    sum.warnings.Add("light: null in the manifest: a default white sun is used");
-                }
-                RenderSettings.sun = sun;
-                sum.lights = 1;
-
-                if (m.SpawnUnity != null)
-                {
-                    var sp = new GameObject("Spawn");
-                    sp.transform.SetParent(mapRoot.transform, false);
-                    sp.transform.localPosition = V(m.SpawnUnity);
-                }
-                else sum.warnings.Add("spawn: null in the manifest: no Spawn object");
-            }
-
-            // 2026-10-22: fog, ambient, post-processing, light volumes, reflection probes and
-            // occlusion from manifest.environment (SceneSetup; each behind its ImportOptions toggle).
-            public void Environment(float unityScale)
-            {
-                SceneSetup.Apply(new SceneSetup.Context { Root = root, M = m, Sum = sum, Opts = opts, UnityScale = unityScale, MapRoot = mapRoot });
-                // 2026-10-23: the ambient particle fields (ParticleFields), from the raw manifest.
-                try
-                {
-                    var doc = MiniJson.Parse(File.ReadAllText(root + "/manifest.json")) as Dictionary<string, object>;
-                    object env, fields;
-                    if (doc != null && doc.TryGetValue("environment", out env) && env is Dictionary<string, object> e &&
-                        e.TryGetValue("particleFields", out fields) && fields is List<object> list && list.Count > 0)
-                        sum.particleFields = ParticleFields.Build(mapRoot, list,
-                            f => f.TryGetValue("texture", out object t) && t is string s ? P(s) : null,
-                            root + "/Materials/ParticleFields", unityScale, sum.warnings);
-                }
-                catch (Exception ex) { sum.warnings.Add("particle fields: " + ex.Message); }
-                Clouds(mapRoot, unityScale);
-            }
-
-            /// 2026-10-25: the cloud layers (GW2Clouds) and the texture sky cards (GW2SkyCards), from the
-            /// raw manifest; also a refresh step.
-            public void Clouds(GameObject mapRoot, float unityScale)
-            {
-                try
-                {
-                    var doc = MiniJson.Parse(File.ReadAllText(root + "/manifest.json")) as Dictionary<string, object>;
-                    object env;
-                    if (doc != null && doc.TryGetValue("environment", out env) && env is Dictionary<string, object> e)
-                    {
-                        sum.clouds = GW2Clouds.Build(mapRoot, e, P, root + "/Materials/Clouds", unityScale,
-                                                     m.SpawnUnity != null ? m.SpawnUnity[1] : 0, sum.warnings);
-                        sum.skyCards = GW2SkyCards.Build(mapRoot, e, P, root + "/Materials/SkyCards", unityScale, sum.warnings);
-                    }
-                }
-                catch (Exception ex) { sum.warnings.Add("clouds / sky cards: " + ex.Message); }
-            }
-
-            // Step 9.
-            public void Probe()
-            {
-                if (m.FrameProbe == null) { sum.warnings.Add("frameProbe: null in the manifest: frame not checked"); return; }
-                if (m.FrameProbe.Fbx == null) { sum.warnings.Add("frameProbe: no .fbx (run gw2dat_cli world-fbx --dir <folder>, or castlemist_world.py --to-fbx <folder>): frame not checked"); return; }
-                if (!Exists(m.FrameProbe.Fbx, "frame probe")) return;
-                var asset = AssetDatabase.LoadAssetAtPath<GameObject>(P(m.FrameProbe.Fbx));
-                if (asset == null) { sum.errors.Add(P(m.FrameProbe.Fbx) + ": no GameObject"); return; }
-                var probe = (GameObject)Object.Instantiate(asset);
-                probe.name = "FrameProbe";
-                probe.transform.SetParent(mapRoot.transform, false);
-                probe.transform.localPosition = V(m.FrameProbe.Unity);
-                string line;
-                sum.probeOk = FrameProbe.Check(probe, out line);
-                sum.probeLine = line;
-                if (!sum.probeOk) sum.errors.Add("frame probe failed (fix castlemist_world.py's FBX axes or bakeAxisConversion): " + line.Split('\n')[0]);
-                probe.tag = "EditorOnly";
-                probe.SetActive(false);
-            }
         }
     }
 

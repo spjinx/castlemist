@@ -1,0 +1,47 @@
+using UnityEditor; using UnityEditor.SceneManagement; using UnityEngine; using System.Linq; using System.Collections.Generic;
+public class CmTerrainTrees {
+  [System.Serializable] public class P { public string path; public long model; public int count; public float lodSize; }
+  [System.Serializable] public class D { public long map; public string root; public string package; public float treeDistance; public float treeCrossFadeLength; public int treeMaximumFullLODCount; public P[] prototypes; public float[] trees; public string[] units; }
+  public static string Run(){
+  string JSON="@@JSON@@", SCENE="@@SCENE@@", MODE="@@MODE@@"; float YAWSIGN=@@YAWSIGN@@;
+  string txt=System.IO.File.Exists(JSON)?System.IO.File.ReadAllText(JSON):null; if(txt==null){ var ta=AssetDatabase.LoadAssetAtPath<TextAsset>("@@ASSETJSON@@"); if(ta!=null) txt=ta.text; }
+  if(txt==null) return "ABORT: neither "+JSON+" nor @@ASSETJSON@@";
+  var d=JsonUtility.FromJson<D>(txt); if(d==null||d.prototypes==null||d.trees==null||d.units==null) return "ABORT: "+JSON+" did not parse";
+  var sc=EditorSceneManager.GetSceneByPath(SCENE); if(!sc.IsValid()||!sc.isLoaded) return "ABORT: "+SCENE+" is not loaded; open it by hand first";
+  bool place=MODE!="remove", write=MODE!="dry";
+  var ours=new HashSet<string>(d.prototypes.Select(p=>p.path));
+  var pf=new GameObject[d.prototypes.Length]; int missingP=0, noLod=0, sizeOff=0, kidsOff=0; var miss=new List<string>();
+  for(int i=0;i<pf.Length;i++){ pf[i]=AssetDatabase.LoadAssetAtPath<GameObject>(d.prototypes[i].path); if(pf[i]==null){ missingP++; if(miss.Count<3) miss.Add(d.prototypes[i].path); continue; }
+    var lg=pf[i].GetComponent<LODGroup>(); if(lg==null){ noLod++; continue; } if(Mathf.Abs(lg.size-d.prototypes[i].lodSize)>0.01f*Mathf.Max(1f,lg.size)) sizeOff++;
+    if(pf[i].GetComponentsInChildren<Transform>(true).Any(t=>t!=pf[i].transform&&(t.localRotation!=Quaternion.identity||t.localScale!=Vector3.one||t.localPosition!=Vector3.zero))) kidsOff++; }
+  if(place&&(missingP>0||noLod>0)) return "ABORT: "+missingP+" prototype prefab(s) not in the project (copy the package, let it import) "+string.Join(" ",miss)+", "+noLod+" without a LODGroup on the root";
+  var terrains=sc.GetRootGameObjects().SelectMany(g=>g.GetComponentsInChildren<Terrain>(true)).Where(t=>t.terrainData!=null).ToList(); if(terrains.Count==0) return "ABORT: no Terrain in "+SCENE;
+  int n=d.trees.Length/7; var tileOf=new int[n]; int outside=0;
+  for(int i=0;i<n;i++){ tileOf[i]=-1; float x=d.trees[i*7+1], z=d.trees[i*7+3];
+    for(int k=0;k<terrains.Count;k++){ Vector3 o=terrains[k].transform.position, s=terrains[k].terrainData.size; if(x>=o.x&&z>=o.z&&x<=o.x+s.x&&z<=o.z+s.z){ tileOf[i]=k; break; } } if(tileOf[i]<0) outside++; }
+  var placed=new bool[n]; int added=0, yOut=0, strippedP=0, strippedI=0, otherI=0, tilesTouched=0; var lines=new List<string>();
+  for(int k=0;k<terrains.Count;k++){ var t=terrains[k]; var td=t.terrainData; var oldP=td.treePrototypes; var oldI=td.treeInstances;
+    var newP=new List<TreePrototype>(); var remap=new int[oldP.Length]; int sp=0;
+    for(int q=0;q<oldP.Length;q++){ string ap=oldP[q].prefab!=null?AssetDatabase.GetAssetPath(oldP[q].prefab):""; if(ours.Contains(ap)){ remap[q]=-1; sp++; } else { remap[q]=newP.Count; newP.Add(oldP[q]); } }
+    var inst=new List<TreeInstance>(); int si=0;
+    foreach(var oi in oldI){ if(oi.prototypeIndex<0||oi.prototypeIndex>=remap.Length||remap[oi.prototypeIndex]<0){ si++; continue; } var c=oi; c.prototypeIndex=remap[oi.prototypeIndex]; inst.Add(c); }
+    otherI+=inst.Count; strippedP+=sp; strippedI+=si; int add=0; var local=new Dictionary<int,int>();
+    if(place) for(int i=0;i<n;i++){ if(tileOf[i]!=k) continue; int p=(int)d.trees[i*7]; Vector3 o=t.transform.position, s=td.size;
+      var np=new Vector3((d.trees[i*7+1]-o.x)/s.x,(d.trees[i*7+2]-o.y)/s.y,(d.trees[i*7+3]-o.z)/s.z); if(np.y<0f||np.y>1f){ yOut++; continue; }
+      int li; if(!local.TryGetValue(p,out li)){ li=newP.Count; newP.Add(new TreePrototype{ prefab=pf[p], bendFactor=0f }); local[p]=li; }
+      float sc1=d.trees[i*7+5]; inst.Add(new TreeInstance{ position=np, rotation=YAWSIGN*d.trees[i*7+4], widthScale=sc1, heightScale=sc1, color=new Color32(255,255,255,255), lightmapColor=new Color32(255,255,255,255), prototypeIndex=li }); placed[i]=true; add++; }
+    added+=add; if(sp==0&&si==0&&add==0) continue; tilesTouched++; lines.Add(t.name+": other prototypes "+(oldP.Length-sp)+", ours removed "+sp+"/"+si+" inst, added "+local.Count+" proto "+add+" trees, drawTreesAndFoliage was "+t.drawTreesAndFoliage+" (detail prototypes "+td.detailPrototypes.Length+"), treeDistance was "+t.treeDistance);
+    if(write){ td.SetTreeInstances(new TreeInstance[0],false); td.treePrototypes=newP.ToArray(); td.SetTreeInstances(inst.ToArray(),false); if(place){ t.treeDistance=d.treeDistance; t.treeCrossFadeLength=d.treeCrossFadeLength; t.treeMaximumFullLODCount=d.treeMaximumFullLODCount; t.drawTreesAndFoliage=true; } EditorUtility.SetDirty(td); EditorUtility.SetDirty(t); } }
+  int found=0, off=0, on=0, back=0; GameObject root=sc.GetRootGameObjects().FirstOrDefault(g=>g.name==d.root); Transform cells=null;
+  if(root!=null){ var pk=root.transform.Find(d.package); if(pk==null&&root.transform.childCount>0) pk=root.transform.GetChild(0); if(pk!=null) cells=pk.Find("Cells"); }
+  if(cells!=null) for(int i=0;i<n;i++){ var u=cells.Find(d.units[i]); if(u==null) continue; found++;
+    if(MODE=="remove"){ if(!u.gameObject.activeSelf){ u.gameObject.SetActive(true); back++; } continue; }
+    if(!placed[i]&&MODE!="dry") continue; if(MODE=="apply"&&u.gameObject.activeSelf){ u.gameObject.SetActive(false); off++; } else if(u.gameObject.activeSelf) on++; }
+  if(write) EditorSceneManager.MarkSceneDirty(sc);
+  int lost=place?n-added:0;
+  return "terrain trees "+MODE+" in "+sc.path+": "+terrains.Count+" terrain(s), "+tilesTouched+" touched; prototypes "+d.prototypes.Length+" (on a LODGroup root "+(pf.Length-missingP-noLod)+", lodSize differs "+sizeOff+", with offset/rotated/scaled children "+kidsOff+" UNPROVEN whether terrain trees honour those)"+
+    "; trees "+n+(place?" placed "+added+" (outside every tile "+outside+", height outside the tile "+yOut+(lost>0?" -> "+lost+" NOT PLACED: if the package left them out they are missing; set removeFromPackage false or fix":"")+")":"")+
+    "; ours taken off first "+strippedP+" proto / "+strippedI+" inst, other trees kept "+otherI+
+    "; live prop units listed "+found+"/"+n+(MODE=="apply"?" switched off "+off:MODE=="remove"?" switched back on "+back:" still on "+on+(on>0&&MODE=="compare"?" (compare: both drawn)":""))+
+    (write?"; not saved (File > Save writes the scene and the tile TerrainData assets; back them up first)":"; dry run, nothing changed")+" | "+string.Join(" | ",lines.Take(20));
+  }}

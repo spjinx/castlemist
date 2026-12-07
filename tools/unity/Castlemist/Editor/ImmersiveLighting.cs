@@ -86,7 +86,7 @@ namespace Castlemist
 
         static bool IsCastlemist(Material m)
         {
-            return m != null && m.shader != null && m.shader.name.StartsWith("Castlemist/");
+            return m != null && m.shader != null && (ShaderLock.BaseShaderName(m) ?? "").StartsWith("Castlemist/");
         }
 
         // ---- materials and helpers ------------------------------------------------------------------------
@@ -306,6 +306,221 @@ namespace Castlemist
             return boxes.Count + " detail volume(s) over walkable floors (~" + voxels + " voxels)";
         }
 
+        // ---- 2026-11-12 (the user: "the light volume cubes need to be somewhat larger. detail volumes should be restricted
+        // inside of buildings", every building on the map) -------------------------------------------------------------
+
+        public const float GrowXZ = 1.2f, GrowY = 1.1f;
+        public const float InteriorCell = 4f, InteriorVoxelsPerUnit = 1f;
+
+        [MenuItem("Castlemist/Light Volumes: Grow Coarse Volumes 20%")]
+        static void GrowMenu() { Debug.Log("CASTLEMIST " + GrowCoarse(GrowXZ, GrowY)); }
+
+        /// Every coarse (per-cell) Light Volume scaled around its centre: neighbours overlap, edges and tall parts covered.
+        public static string GrowCoarse(float xz, float y)
+        {
+            Type lv = VolumeType();
+            if (lv == null) return "no Light Volumes package";
+            int n = 0;
+            foreach (Component v in Object.FindObjectsByType(lv, FindObjectsInactive.Include, FindObjectsSortMode.None).Cast<Component>())
+            {
+                if (v.transform.parent == null || v.transform.parent.name != "LightVolumes") continue;
+                Undo.RecordObject(v.transform, "Grow Light Volumes");
+                Vector3 s = v.transform.localScale;
+                v.transform.localScale = new Vector3(s.x * xz, s.y * y, s.z * xz);
+                Recalculate(v);
+                SceneSetup.CopyProxyToUdon(v);
+                ++n;
+            }
+            return n + " coarse volume(s) " + xz + "x wider, " + y + "x taller (bake to fill them)";
+        }
+
+        [MenuItem("Castlemist/Light Volumes: Detail Inside Buildings Only")]
+        static void InteriorMenu() { Debug.Log("CASTLEMIST " + InteriorDetailVolumes()); }
+
+        /// The detail volumes replaced by one per building interior: on an InteriorCell grid, a cell is indoors when a solid
+        /// roof-sized piece (opaque, 2-40 m across, at most 15 m tall: no cliffs, stand-ins or leaves) spans it 2.5-30 m over its
+        /// floor (the lowest collider hit under it); 4-connected indoor cells are one building, boxed from the floor to its
+        /// highest roof piece, 1 m around. Homestead buildings go under their layout (they switch with it).
+        public static string InteriorDetailVolumes()
+        {
+            Type lv = VolumeType();
+            if (lv == null) return "no Light Volumes package";
+            GameObject envRoot = UnityEngine.SceneManagement.SceneManager.GetActiveScene().GetRootGameObjects().FirstOrDefault(g => g.name.EndsWith("_Environment"));
+            Transform parent = envRoot != null ? envRoot.transform.Find("LightVolumes") : null;
+            if (parent == null) return "no *_Environment/LightVolumes";
+            Transform old = parent.Find("Detail");
+            if (old != null) Undo.DestroyObjectImmediate(old.gameObject);
+            Transform homes = GameObject.Find("GW2 Homesteads")?.transform;
+            if (homes != null)
+                foreach (Transform t in homes.GetComponentsInChildren<Transform>(true).Where(t => t.name == "Interior Light Volumes").ToList())
+                    Undo.DestroyObjectImmediate(t.gameObject);
+
+            // roof candidates, bucketed on a 32 m grid
+            var roofs = new List<Bounds>();
+            var roofHome = new List<bool>();
+            foreach (MeshRenderer r in Object.FindObjectsByType<MeshRenderer>(FindObjectsInactive.Exclude, FindObjectsSortMode.None))
+            {
+                MeshFilter f = r.GetComponent<MeshFilter>();
+                if (f == null || f.sharedMesh == null) continue;
+                bool skip = false, home = false;
+                for (Transform t = r.transform; t != null; t = t.parent)
+                {
+                    if (t.name.StartsWith("GW2 Proxies") || t.name == "GW2 Merged" || t.name.StartsWith("FoliagePatches") || t.name.Contains("Water") || t.name.StartsWith("LightVolumeFog")) { skip = true; break; }
+                    if (t == homes) home = true;
+                }
+                if (skip) continue;
+                Material m = r.sharedMaterial;
+                if (m == null || m.renderQueue >= 2450) continue;
+                Bounds b = WorldBounds(f);
+                float w = Mathf.Max(b.size.x, b.size.z);
+                if (w < 2f || w > 40f || b.size.y > 15f) continue;
+                roofs.Add(b); roofHome.Add(home);
+            }
+            // merged originals are disabled renderers: count them too (their merged copies were skipped above)
+            foreach (MeshRenderer r in Object.FindObjectsByType<MeshRenderer>(FindObjectsInactive.Exclude, FindObjectsSortMode.None))
+            {
+                if (r.enabled) continue;
+                MeshFilter f = r.GetComponent<MeshFilter>();
+                if (f == null || f.sharedMesh == null || r.sharedMaterial == null || r.sharedMaterial.renderQueue >= 2450) continue;
+                if (r.GetComponentInParent<LODGroup>() == null) continue;
+                Bounds b = WorldBounds(f);
+                float w = Mathf.Max(b.size.x, b.size.z);
+                if (w < 2f || w > 40f || b.size.y > 15f) continue;
+                roofs.Add(b); roofHome.Add(homes != null && r.transform.IsChildOf(homes));
+            }
+            var buckets = new Dictionary<Vector2Int, List<int>>();
+            for (int i = 0; i < roofs.Count; ++i)
+            {
+                Bounds b = roofs[i];
+                for (int x = Mathf.FloorToInt(b.min.x / 32f); x <= Mathf.FloorToInt(b.max.x / 32f); ++x)
+                    for (int z = Mathf.FloorToInt(b.min.z / 32f); z <= Mathf.FloorToInt(b.max.z / 32f); ++z)
+                    {
+                        var key = new Vector2Int(x, z);
+                        if (!buckets.TryGetValue(key, out var l)) buckets[key] = l = new List<int>();
+                        l.Add(i);
+                    }
+            }
+            Bounds area = default; bool any = false;
+            foreach (Terrain t in Terrain.activeTerrains)
+            {
+                var b = new Bounds(t.transform.position + t.terrainData.size / 2, t.terrainData.size);
+                if (!any) { area = b; any = true; } else area.Encapsulate(b);
+            }
+            if (!any) return "no terrain";
+            int nx = Mathf.CeilToInt(area.size.x / InteriorCell), nz = Mathf.CeilToInt(area.size.z / InteriorCell);
+            var floor = new float[nx, nz]; var top = new float[nx, nz]; var inside = new bool[nx, nz]; var homeCell = new bool[nx, nz];
+            bool backfaces = Physics.queriesHitBackfaces;
+            Physics.queriesHitBackfaces = true;
+            Physics.SyncTransforms();
+            try
+            {
+                for (int i = 0; i < nx; ++i)
+                    for (int j = 0; j < nz; ++j)
+                    {
+                        float x = area.min.x + (i + 0.5f) * InteriorCell, z = area.min.z + (j + 0.5f) * InteriorCell;
+                        RaycastHit[] hits = Physics.RaycastAll(new Vector3(x, area.max.y + 10f, z), Vector3.down, area.size.y + 20f);
+                        if (hits.Length == 0) continue;
+                        float fy = hits.Min(h => h.point.y);
+                        floor[i, j] = fy;
+                        if (!buckets.TryGetValue(new Vector2Int(Mathf.FloorToInt(x / 32f), Mathf.FloorToInt(z / 32f)), out var l)) continue;
+                        float best = float.MinValue; bool hm = false;
+                        foreach (int k in l)
+                        {
+                            Bounds b = roofs[k];
+                            if (x < b.min.x || x > b.max.x || z < b.min.z || z > b.max.z) continue;
+                            if (b.min.y < fy + 2.5f || b.min.y > fy + 30f) continue;
+                            best = Mathf.Max(best, b.max.y); hm |= roofHome[k];
+                        }
+                        if (best > float.MinValue) { inside[i, j] = true; top[i, j] = best; homeCell[i, j] = hm; }
+                    }
+            }
+            finally { Physics.queriesHitBackfaces = backfaces; }
+
+            var seen = new bool[nx, nz];
+            var boxes = new List<Bounds>();
+            var boxHome = new List<bool>();
+            var dirs = new[] { new Vector2Int(1, 0), new Vector2Int(-1, 0), new Vector2Int(0, 1), new Vector2Int(0, -1) };
+            for (int i = 0; i < nx; ++i)
+                for (int j = 0; j < nz; ++j)
+                {
+                    if (!inside[i, j] || seen[i, j]) continue;
+                    var q = new Queue<Vector2Int>();
+                    q.Enqueue(new Vector2Int(i, j)); seen[i, j] = true;
+                    int cells = 0, hc = 0, i0 = i, i1 = i, j0 = j, j1 = j;
+                    float minY = float.MaxValue, maxY = float.MinValue;
+                    while (q.Count > 0)
+                    {
+                        Vector2Int c = q.Dequeue(); ++cells; if (homeCell[c.x, c.y]) ++hc;
+                        minY = Mathf.Min(minY, floor[c.x, c.y]); maxY = Mathf.Max(maxY, top[c.x, c.y]);
+                        i0 = Mathf.Min(i0, c.x); i1 = Mathf.Max(i1, c.x); j0 = Mathf.Min(j0, c.y); j1 = Mathf.Max(j1, c.y);
+                        foreach (Vector2Int d in dirs)
+                        {
+                            Vector2Int o = c + d;
+                            if (o.x < 0 || o.y < 0 || o.x >= nx || o.y >= nz || seen[o.x, o.y] || !inside[o.x, o.y]) continue;
+                            seen[o.x, o.y] = true; q.Enqueue(o);
+                        }
+                    }
+                    if (cells < 3) continue;   // a lamp's cap, an awning
+                    var bb = new Bounds();
+                    bb.SetMinMax(new Vector3(area.min.x + i0 * InteriorCell - 1f, minY - 1f, area.min.z + j0 * InteriorCell - 1f),
+                                 new Vector3(area.min.x + (i1 + 1) * InteriorCell + 1f, maxY + 1f, area.min.z + (j1 + 1) * InteriorCell + 1f));
+                    boxes.Add(bb); boxHome.Add(hc * 2 > cells);
+                }
+
+            var group = new GameObject("Detail");
+            Undo.RegisterCreatedObjectUndo(group, "Interior Light Volumes");
+            group.transform.SetParent(parent, false);
+            Transform homeLayout = homes != null ? homes.Cast<Transform>().FirstOrDefault(t => t.name.StartsWith("Homestead: ")) : null;
+            Transform homeGroup = null;
+            if (homeLayout != null && boxHome.Any(h => h))
+            {
+                homeGroup = new GameObject("Interior Light Volumes").transform;
+                Undo.RegisterCreatedObjectUndo(homeGroup.gameObject, "Interior Light Volumes");
+                homeGroup.SetParent(homeLayout, false);
+                homeGroup.position = Vector3.zero; homeGroup.rotation = Quaternion.identity;
+                Vector3 hs = homeLayout.lossyScale;
+                homeGroup.localScale = new Vector3(1f / hs.x, 1f / hs.y, 1f / hs.z);
+            }
+            long voxels = 0; int k2 = 0, nh = 0;
+            foreach (int bi in Enumerable.Range(0, boxes.Count).OrderByDescending(x => boxes[x].size.x * boxes[x].size.z))
+            {
+                Bounds b = boxes[bi]; bool home = boxHome[bi] && homeGroup != null;
+                var go = new GameObject("LightVolume_interior_" + (k2++));
+                go.transform.SetParent(home ? homeGroup : group.transform, false);
+                go.transform.position = b.center;
+                go.transform.rotation = Quaternion.identity;
+                Vector3 ls = go.transform.parent.lossyScale;
+                go.transform.localScale = new Vector3(b.size.x / ls.x, b.size.y / ls.y, b.size.z / ls.z);
+                Component comp = SceneSetup.AddUdonAware(go, lv);
+                SceneSetup.SetField(comp, "AdaptiveResolution", true);
+                SceneSetup.SetField(comp, "VoxelsPerUnit", InteriorVoxelsPerUnit);
+                SceneSetup.SetField(comp, "Bake", true);
+                SceneSetup.SetField(comp, "IsDynamic", false);
+                SceneSetup.SetField(comp, "SmoothBlending", 1f);
+                MethodInfo w = comp.GetType().GetMethod("SetWeight", new[] { typeof(float) });
+                if (w != null) w.Invoke(comp, new object[] { 1f }); else SceneSetup.SetField(comp, "RegistryWeight", 1f);
+                Recalculate(comp);
+                SceneSetup.CopyProxyToUdon(comp);
+                voxels += (long)(Math.Ceiling(b.size.x * InteriorVoxelsPerUnit) * Math.Ceiling(b.size.y * InteriorVoxelsPerUnit) * Math.Ceiling(b.size.z * InteriorVoxelsPerUnit));
+                if (home) ++nh;
+            }
+            Register(group);
+            if (homeGroup != null) Register(homeGroup.gameObject);
+            SortVolumes();
+            EditorSceneManager.MarkSceneDirty(group.scene);
+            return boxes.Count + " interior detail volume(s) (" + nh + " homestead, switched with it; " + (boxes.Count - nh) + " map) at " + InteriorVoxelsPerUnit +
+                   " voxels/m, ~" + voxels + " voxels; the outdoor detail volumes are gone (bake to fill them)";
+        }
+
+        static Bounds WorldBounds(MeshFilter f)
+        {
+            Bounds mb = f.sharedMesh.bounds; Matrix4x4 m = f.transform.localToWorldMatrix;
+            var b = new Bounds(m.MultiplyPoint3x4(mb.center), Vector3.zero);
+            for (int i = 0; i < 8; ++i)
+                b.Encapsulate(m.MultiplyPoint3x4(mb.center + Vector3.Scale(mb.extents, new Vector3((i & 1) == 0 ? -1 : 1, (i & 2) == 0 ? -1 : 1, (i & 4) == 0 ? -1 : 1))));
+            return b;
+        }
+
         /// The manager's volumes ordered by weight (then resolution), the package's own explicit sort.
         /// The shader takes the first volume that holds a point, and the package never reorders on its
         /// own: without this the coarse cell volumes, registered first, win everywhere and the detail
@@ -417,10 +632,13 @@ namespace Castlemist
             {
                 var go = new GameObject("OcclusionArea_" + (k++));
                 go.transform.SetParent(agroup.transform, false);
-                go.transform.position = new Vector3(b.center.x, b.min.y + OcclusionHeight * 0.5f, b.center.z);
+                float height = Mathf.Max(b.size.y, OcclusionHeight);
+                // Keep the bottom at the walkable bounds' minimum even for tall, multi-storey boxes.
+                go.transform.position = new Vector3(b.center.x, b.min.y + height * 0.5f, b.center.z);
                 OcclusionArea a = go.AddComponent<OcclusionArea>();
                 a.center = Vector3.zero;
-                a.size = new Vector3(b.size.x, Mathf.Max(b.size.y, OcclusionHeight), b.size.z);
+                a.size = new Vector3(b.size.x, height, b.size.z);
+                Occlusion.ViewVolume(a);
             }
             return positions.Count + " light probe(s) and " + boxes.Count + " occlusion area(s) over walkable floors";
         }
@@ -481,7 +699,7 @@ namespace Castlemist
         static Glow? GlowOf(Renderer r)
         {
             Material m = r.sharedMaterial;
-            if (!IsCastlemist(m) || m.shader.name != "Castlemist/GW2" || !r.enabled || !r.gameObject.activeInHierarchy) return null;
+            if (!IsCastlemist(m) || ShaderLock.BaseShaderName(m) != "Castlemist/GW2" || !r.enabled || !r.gameObject.activeInHierarchy) return null;
             bool orb = m.HasProperty("_UseInterior") && m.GetFloat("_UseInterior") > 0.5f;
             bool additive = m.HasProperty("_Unlit") && m.GetFloat("_Unlit") > 0.5f && m.HasProperty("_DstBlend") &&
                             (m.GetFloat("_DstBlend") == (float)BlendMode.One || m.GetFloat("_DstBlend") == (float)BlendMode.OneMinusSrcColor);
@@ -623,6 +841,29 @@ namespace Castlemist
                 }
             EditorSceneManager.MarkSceneDirty(sun.gameObject.scene);
             return "split sun: " + sun.name + " skips the player layers, " + AvatarSunName + " lights them unshadowed" + linked;
+        }
+
+        // ---- soft shade (2026-11-13, the user in VRChat at night: "how do i make this map not be completely BLACK in the
+        // dark?") --------------------------------------------------------------------------------------------------
+        // At shadow strength 1 a shaded pixel gets none of the sun: only the Light Volumes' sky light, which at night is
+        // tinted down to ~0.45 of the day's, so the shade went black next to moonlit ground. GW2's shade is never black.
+        // 0.7 keeps 30 % of the sun in the shade (shadows still read; 0.6 made them nearly vanish, compared at night from
+        // the user's view). On the Sun and the avatar sun (used when only Avatar Shadows is on).
+        public const float SunShadowStrength = 0.7f;
+
+        [MenuItem("Castlemist/Sun: Soft Shade (shadows never black)")]
+        static void SoftShadeMenu() { Debug.Log("CASTLEMIST " + SoftShade(SunShadowStrength)); }
+
+        public static string SoftShade(float strength)
+        {
+            Light sun = RenderSettings.sun;
+            if (sun == null) return "soft shade: no RenderSettings.sun";
+            var lights = new List<Light> { sun };
+            Transform t = sun.transform.Find(AvatarSunName);
+            if (t != null && t.GetComponent<Light>() != null) lights.Add(t.GetComponent<Light>());
+            foreach (Light l in lights) { Undo.RecordObject(l, "Soft shade"); l.shadowStrength = strength; }
+            EditorSceneManager.MarkSceneDirty(sun.gameObject.scene);
+            return "soft shade: shadow strength " + strength + " on " + string.Join(", ", lights.Select(l => l.name)) + " (the shade keeps " + ((1 - strength) * 100).ToString("F0") + " % of the sun)";
         }
 
         // ---- Bakery sun / sky --------------------------------------------------------------------------------

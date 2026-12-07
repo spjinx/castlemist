@@ -44,7 +44,7 @@ namespace Castlemist
         {
             UnityEngine.SceneManagement.Scene scene = EditorSceneManager.GetActiveScene();
             string root = Path.GetDirectoryName(scene.path).Replace('\\', '/');
-            GameObject mapRoot = scene.GetRootGameObjects().FirstOrDefault(g => g.name.StartsWith("GW2_", StringComparison.Ordinal) && !g.name.EndsWith("_Environment", StringComparison.Ordinal));
+            GameObject mapRoot = MapRoots.All(scene).FirstOrDefault(g => g.name.StartsWith("GW2_", StringComparison.Ordinal) && !g.name.EndsWith("_Environment", StringComparison.Ordinal));
             if (mapRoot == null || !long.TryParse(mapRoot.name.Substring(4), out long mapId)) return "floating platforms: no GW2_<id> root in the open scene";
             if (!Models.TryGetValue(mapId, out long[] models)) return "floating platforms: map " + mapId + " has none";
             var made = new List<string>();

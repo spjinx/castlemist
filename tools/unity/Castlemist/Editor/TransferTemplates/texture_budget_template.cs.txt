@@ -1,0 +1,97 @@
+using UnityEditor; using UnityEngine; using System.Linq; using System.Collections.Generic; using System.Globalization;
+// castlemist texture budget for a transfer kit (filled by TextureBudget.Snippet in GW2Porting; run through the bridge in the
+// TARGET editor, repeat until it answers "done"). Report mode changes nothing; apply mode sets, per category, the max size
+// (lowered only unless allowRaise or a path override names it), DXT1/DXT5 crunch (Automatic format kept, so alpha decides DXT1 vs DXT5) and quality, and
+// mipmap streaming; sRGB, type, alpha source, wrap, aniso, mip settings and platform overrides are never touched, nor anything
+// on the never list (LUT/CLUT/water depth/masks/sky/environment, non-2D, Uncompressed). Crunch shrinks the build/download,
+// not GPU memory: memory follows max size and format. Build bytes are estimates from the 2026-11-19 Guildstone build report.
+public class CmTextureBudget {
+  static readonly string[] CAT={"never","colour","packed","normal","atlasNear","atlasFar"};
+  const int NS=11; // n, changed, gpuNow, gpuAfter, buildNow, buildAfter, streamNow, crunchedNow, standaloneOverride, sourceAlpha, sRGB
+  static int Pot(int n,TextureImporterNPOTScale s){ if(s==TextureImporterNPOTScale.None||n<1) return System.Math.Max(n,1); int p=1; while(p*2<=n) p*=2; if(p==n) return n; if(s==TextureImporterNPOTScale.ToSmaller) return p; if(s==TextureImporterNPOTScale.ToLarger) return p*2; return n-p<=p*2-n?p:p*2; }
+  static float Bpp(TextureImporterFormat f){ switch(f){
+    case TextureImporterFormat.DXT1: case TextureImporterFormat.DXT1Crunched: case TextureImporterFormat.BC4: return 0.5f;
+    case TextureImporterFormat.DXT5: case TextureImporterFormat.DXT5Crunched: case TextureImporterFormat.BC5: case TextureImporterFormat.BC7: case TextureImporterFormat.BC6H: case TextureImporterFormat.Alpha8: case TextureImporterFormat.R8: return 1f;
+    case TextureImporterFormat.R16: case TextureImporterFormat.RHalf: case TextureImporterFormat.RG16: return 2f;
+    case TextureImporterFormat.RGBAHalf: return 8f; case TextureImporterFormat.RGBAFloat: return 16f;
+    default: return 4f; } }
+  static bool Crunched(TextureImporterFormat f){ return f==TextureImporterFormat.DXT1Crunched||f==TextureImporterFormat.DXT5Crunched; }
+  static double Px(int w,int h,bool mips){ return (double)w*h*(mips?4.0/3.0:1.0); }
+  // measured build-report bytes per pixel (mips included) of crunched q50 textures (Guildstone build 2026-11-19): colour
+  // 0.21 (0.22 DXT5), packed 0.21, normal 0.32; atlases 0.28 DXT1 / 0.45 DXT5 are UNPROVEN; q75 ~+20% (UNPROVEN)
+  static double Build(int c,int w,int h,bool mips,TextureImporterFormat f,int q){ double px=Px(w,h,mips); if(!Crunched(f)) return px*Bpp(f);
+    bool a=f==TextureImporterFormat.DXT5Crunched; double r= c==3?0.32 : c>=4?(a?0.45:0.28) : c==2?0.21 : a?0.22 : 0.21; return px*r*(1.0+(q-50)/125.0); }
+  static void Fit(int w,int h,int cap,out int ow,out int oh){ ow=w; oh=h; while(System.Math.Max(ow,oh)>cap&&System.Math.Max(ow,oh)>1){ ow=System.Math.Max(1,ow/2); oh=System.Math.Max(1,oh/2); } }
+  static int Cat(string l,TextureImporter ti,string[] never){
+    if(ti.textureShape!=TextureImporterShape.Texture2D||ti.textureCompression==TextureImporterCompression.Uncompressed) return 0;
+    foreach(var w in never) if(l.Contains(w)) return 0;
+    if(l.Contains("/meshes/proxiesbig/")) return 5; if(l.Contains("/meshes/proxies/")) return 4;
+    if(ti.textureType==TextureImporterType.NormalMap||l.EndsWith("_normal.png")) return 3; if(l.EndsWith("_packed.png")) return 2; return 1; }
+  static string MB(double b){ return (b/1048576.0).ToString("F1",CultureInfo.InvariantCulture); }
+  public static string Run(){
+    string KIT="@@KIT@@"; bool APPLY=@@APPLY@@; int START=@@START@@; int BATCH=@@BATCH@@; double SECONDS=@@SECONDS@@;
+    int[] CAPS={0,@@CAPS@@}; int Q=@@QUALITY@@, QN=@@NQUALITY@@; bool CRUNCHN=@@CRUNCHN@@, STREAM=@@STREAM@@, RAISE=@@RAISE@@;
+    string[] NEVER={@@NEVER@@}; string OVR="@@OVERRIDES@@";
+    if(!AssetDatabase.IsValidFolder(KIT)) return "ABORT: no kit folder "+KIT;
+    string KEY="castlemist.texbudget."+(APPLY?"apply.":"report.")+KIT;
+    var exts=new[]{".png",".tga",".jpg",".jpeg",".psd",".tif",".tiff",".exr",".bmp"};
+    var paths=AssetDatabase.FindAssets("t:Texture2D",new[]{KIT}).Select(AssetDatabase.GUIDToAssetPath).Where(p=>exts.Any(e=>p.EndsWith(e,System.StringComparison.OrdinalIgnoreCase))).Distinct().OrderBy(p=>p,System.StringComparer.Ordinal).ToList();
+    if(START<0) START=EditorPrefs.GetInt(KEY+".next",0);
+    var S=new double[CAT.Length*NS];
+    if(START>0){ var parts=EditorPrefs.GetString(KEY+".stats","").Split(','); if(parts.Length==S.Length) for(int k=0;k<S.Length;k++) double.TryParse(parts[k],NumberStyles.Float,CultureInfo.InvariantCulture,out S[k]); else return "ABORT: no saved totals for a resume at "+START+"; run with START 0"; }
+    var ovr=new List<KeyValuePair<string,int>>(); foreach(var o in OVR.Split(new[]{';'},System.StringSplitOptions.RemoveEmptyEntries)){ int e=o.LastIndexOf('='); int v; if(e>0&&int.TryParse(o.Substring(e+1),out v)) ovr.Add(new KeyValuePair<string,int>(o.Substring(0,e).ToLowerInvariant(),v)); }
+    var sw=System.Diagnostics.Stopwatch.StartNew(); int i=System.Math.Min(START,paths.Count), changedNow=0, hqKept=0; var errs=new List<string>(); double perTex=0.5;
+    while(i<paths.Count&&sw.Elapsed.TotalSeconds<SECONDS){
+      int want=APPLY?Mathf.Clamp((int)((SECONDS-sw.Elapsed.TotalSeconds)/System.Math.Max(perTex,0.02)),1,BATCH):BATCH;
+      int end=System.Math.Min(paths.Count,i+want), batchChanged=0; double t0=sw.Elapsed.TotalSeconds;
+      if(APPLY) AssetDatabase.StartAssetEditing();
+      try{
+        for(;i<end;i++){ string p=paths[i];
+          try{
+            var ti=AssetImporter.GetAtPath(p) as TextureImporter; if(ti==null) continue;
+            string l=p.ToLowerInvariant(); int c=Cat(l,ti,NEVER), b=c*NS;
+            int sw0,sh0; ti.GetSourceTextureWidthAndHeight(out sw0,out sh0);
+            bool mips=ti.mipmapEnabled; var st=ti.GetPlatformTextureSettings("Standalone");
+            int curMax=st.overridden?st.maxTextureSize:ti.maxTextureSize;
+            TextureImporterFormat fmt=ti.GetAutomaticFormat("Standalone");
+            int w=Pot(sw0,ti.npotScale), h=Pot(sh0,ti.npotScale), cw,ch; Fit(w,h,curMax,out cw,out ch);
+            int cap=ti.maxTextureSize, q=ti.compressionQuality; bool crunch=ti.crunchedCompression, stream=ti.streamingMipmaps;
+            bool lq=ti.textureCompression==TextureImporterCompression.Compressed;
+            if(c>0){
+              int pc=CAPS[c]; bool byOvr=false; foreach(var kv in ovr) if(l.Contains(kv.Key)){ pc=kv.Value; byOvr=true; break; }
+              cap=RAISE||byOvr?pc:System.Math.Min(ti.maxTextureSize,pc);
+              if(lq){ crunch=c==3?CRUNCHN:true; if(crunch) q=c==3?QN:Q; } else hqKept++;
+              if(STREAM&&mips) stream=true; }
+            bool change=c>0&&(cap!=ti.maxTextureSize||crunch!=ti.crunchedCompression||(crunch&&q!=ti.compressionQuality)||stream!=ti.streamingMipmaps);
+            TextureImporterFormat baseF=fmt==TextureImporterFormat.DXT1Crunched?TextureImporterFormat.DXT1:fmt==TextureImporterFormat.DXT5Crunched?TextureImporterFormat.DXT5:fmt;
+            TextureImporterFormat af=(crunch&&lq)?(baseF==TextureImporterFormat.DXT1?TextureImporterFormat.DXT1Crunched:baseF==TextureImporterFormat.DXT5?TextureImporterFormat.DXT5Crunched:baseF):baseF;
+            int aw,ah; Fit(w,h,st.overridden?st.maxTextureSize:cap,out aw,out ah);
+            S[b]+=1; S[b+1]+=change?1:0; S[b+2]+=Px(cw,ch,mips)*Bpp(fmt); S[b+3]+=Px(aw,ah,mips)*Bpp(af);
+            S[b+4]+=Build(c,cw,ch,mips,fmt,ti.compressionQuality); S[b+5]+=Build(c,aw,ah,mips,af,q);
+            S[b+6]+=ti.streamingMipmaps?1:0; S[b+7]+=Crunched(fmt)?1:0; S[b+8]+=st.overridden?1:0; S[b+9]+=ti.DoesSourceTextureHaveAlpha()?1:0; S[b+10]+=ti.sRGBTexture?1:0;
+            if(APPLY&&change){
+              ti.maxTextureSize=cap;
+              if(lq){ ti.crunchedCompression=crunch; if(crunch) ti.compressionQuality=q; }
+              ti.streamingMipmaps=stream;
+              ti.SaveAndReimport(); batchChanged++; changedNow++; }
+          } catch(System.Exception ex){ if(errs.Count<5) errs.Add(p+": "+ex.Message); }
+        }
+      } finally { if(APPLY) AssetDatabase.StopAssetEditing(); }
+      if(APPLY&&batchChanged>0) perTex=(sw.Elapsed.TotalSeconds-t0)/batchChanged;
+    }
+    bool done=i>=paths.Count;
+    EditorPrefs.SetInt(KEY+".next",done?0:i);
+    EditorPrefs.SetString(KEY+".stats",string.Join(",",S.Select(x=>x.ToString("R",CultureInfo.InvariantCulture))));
+    var sb=new System.Text.StringBuilder();
+    sb.Append(APPLY?"APPLY ":"REPORT ").Append(KIT).Append(": textures ").Append(START).Append("..").Append(i).Append(" of ").Append(paths.Count)
+      .Append(done?" (done; totals below cover all)":" (partial: run the same snippet again; next "+i+")").Append(", ").Append(APPLY?"reimported ":"").Append(APPLY?changedNow.ToString():"").Append(APPLY?" this call, ":"")
+      .Append(sw.Elapsed.TotalSeconds.ToString("F1",CultureInfo.InvariantCulture)).Append(" s; streamingMipmapsActive=").Append(QualitySettings.streamingMipmapsActive).Append(" budget ").Append(QualitySettings.streamingMipmapsMemoryBudget).Append(" MB\n");
+    sb.Append("category n "+(APPLY?"changed":"wouldChange")+" | GPU MB now->after | build MB now->after (est.) | streaming crunched standaloneOverride sourceAlpha sRGB\n");
+    var T=new double[NS];
+    for(int k=0;k<CAT.Length;k++){ int b=k*NS; if(S[b]==0) continue; for(int j=0;j<NS;j++) T[j]+=S[b+j];
+      sb.Append(CAT[k]).Append(' ').Append(S[b]).Append(' ').Append(S[b+1]).Append(" | ").Append(MB(S[b+2])).Append("->").Append(MB(S[b+3])).Append(" | ").Append(MB(S[b+4])).Append("->").Append(MB(S[b+5]))
+        .Append(" | ").Append(S[b+6]).Append(' ').Append(S[b+7]).Append(' ').Append(S[b+8]).Append(' ').Append(S[b+9]).Append(' ').Append(S[b+10]).Append('\n'); }
+    sb.Append("TOTAL ").Append(T[0]).Append(' ').Append(T[1]).Append(" | ").Append(MB(T[2])).Append("->").Append(MB(T[3])).Append(" | ").Append(MB(T[4])).Append("->").Append(MB(T[5])).Append(" | ").Append(T[6]).Append(' ').Append(T[7]).Append(' ').Append(T[8]).Append(' ').Append(T[9]).Append(' ').Append(T[10]).Append('\n');
+    if(hqKept>0) sb.Append("kept as they are (High/Low Quality compression, not crunchable as DXT): ").Append(hqKept).Append(" this call\n");
+    if(errs.Count>0) sb.Append("errors: ").Append(string.Join(" | ",errs)).Append('\n');
+    return sb.ToString(); }}

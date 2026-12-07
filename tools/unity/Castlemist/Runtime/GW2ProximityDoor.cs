@@ -29,11 +29,29 @@ namespace Castlemist
             if (inside == 0 && animator != null) animator.SetBool("Open", false);
         }
 
-        // A player who leaves the world inside the trigger gets no exit: start the count again.
+        // A player who leaves the world inside the trigger gets no exit: count who is still inside.
+        // (2026-11-24: this used to zero the count, so anyone leaving the instance anywhere closed all 20 doors on the
+        // players standing in them.)
         public override void OnPlayerLeft(VRCPlayerApi player)
         {
-            inside = 0;
-            if (animator != null) animator.SetBool("Open", false);
+            int left = Utilities.IsValid(player) ? player.playerId : -1;
+            var sphere = GetComponent<SphereCollider>();
+            int n = 0;
+            if (sphere != null)
+            {
+                Vector3 c = transform.TransformPoint(sphere.center);
+                Vector3 s = transform.lossyScale;
+                float r = sphere.radius * Mathf.Max(Mathf.Abs(s.x), Mathf.Max(Mathf.Abs(s.y), Mathf.Abs(s.z)));
+                var players = new VRCPlayerApi[VRCPlayerApi.GetPlayerCount()];
+                VRCPlayerApi.GetPlayers(players);
+                foreach (VRCPlayerApi p in players)
+                {
+                    if (!Utilities.IsValid(p) || p.playerId == left) continue;
+                    if ((p.GetPosition() - c).sqrMagnitude <= r * r) ++n;
+                }
+            }
+            inside = n;
+            if (animator != null) animator.SetBool("Open", inside > 0);
         }
     }
 }

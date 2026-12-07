@@ -1,0 +1,18 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net9.0</TargetFramework>
+    <DefineConstants>CASTLEMIST_VRC</DefineConstants>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>disable</Nullable>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="../Castlemist/Runtime/GW2CellSwitcher.cs" Link="GW2CellSwitcher.cs" />
+    <Compile Include="../Castlemist/Runtime/GW2GrassQuality.cs" Link="GW2GrassQuality.cs" />
+    <Compile Include="../Castlemist/Runtime/GW2EffectBudget.cs" Link="GW2EffectBudget.cs" />
+    <Compile Include="../Castlemist/Runtime/GW2Streamer.cs" Link="GW2Streamer.cs" />
+    <Compile Include="../Castlemist/Runtime/GW2MenuCullingGate.cs" Link="GW2MenuCullingGate.cs" />
+    <Compile Include="../Castlemist/Runtime/GW2ViewDistance.cs" Link="GW2ViewDistance.cs" />
+    <Compile Include="../Castlemist/Runtime/GW2MochieFog.cs" Link="GW2MochieFog.cs" />
+  </ItemGroup>
+</Project>

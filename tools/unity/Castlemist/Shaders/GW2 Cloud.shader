@@ -41,6 +41,8 @@ Shader "Castlemist/GW2 Cloud"
         [Header(Map frame)]
         _UnityScale ("Unity units per GW2 unit", Float) = 0.0254
         [ToggleUI] _SoftFade ("Soft against the scene (needs a depth texture)", Float) = 1
+        [ToggleUI] _SeaFade ("Also soft against the sea plane (castlemist 2026-11-20)", Float) = 0
+        _SeaY ("Sea plane world height (Unity units)", Float) = 0
     }
     SubShader
     {
@@ -62,6 +64,7 @@ Shader "Castlemist/GW2 Cloud"
             UNITY_DECLARE_DEPTH_TEXTURE(_CameraDepthTexture);
             float4 _CameraDepthTexture_TexelSize;
             float _Altitude, _HeightOffset, _CutOut, _FogAmount, _SoftFade;
+            float _SeaFade, _SeaY;   // 2026-11-20: soft against the sea plane too
             float4 _Plane, _Fade, _Attr, _Velocity, _FogDist;
 
             struct appdata
@@ -77,6 +80,7 @@ Shader "Castlemist/GW2 Cloud"
                 float3 n : TEXCOORD1;       // camera - P, map axes
                 float3 fade : TEXCOORD2;    // (vertex alpha x vf, fog, eye depth Unity units)
                 float4 screen : TEXCOORD3;
+                float3 wpos : TEXCOORD4;    // the cloud point, world (the sea fade)
                 UNITY_VERTEX_OUTPUT_STEREO
             };
 
@@ -98,6 +102,7 @@ Shader "Castlemist/GW2 Cloud"
                 o.uv = (g + 0.5) * k + frac((cam.xy / Sw + scroll) * k);
                 float3 world = mul(unity_ObjectToWorld, float4(MapToLocal(P), 1)).xyz;
                 o.pos = UnityWorldToClipPos(world);
+                o.wpos = world;
                 o.n = cam - P;
                 float vf = saturate((abs(cam.z - P.z) - _Fade.x) / max(_Fade.x + _Fade.y, 1e-3));
                 float viewZ = -UnityWorldToViewPos(world).z;
@@ -122,9 +127,19 @@ Shader "Castlemist/GW2 Cloud"
                 float3 col = GW2SkyLit(T.rgb, n, _Attr.w, k);
                 float3 rgb = lerp(col, k.fog, i.fade.y) * _Attr.x;
                 float soft = 1;
-                if (_SoftFade > 0.5 && _CameraDepthTexture_TexelSize.z > 16)
+                bool hasDepth = _SoftFade > 0.5 && _CameraDepthTexture_TexelSize.z > 16;
+                float scene = hasDepth ? LinearEyeDepth(SAMPLE_DEPTH_TEXTURE_PROJ(_CameraDepthTexture, UNITY_PROJ_COORD(i.screen))) : 1e9;
+                // 2026-11-20 (Janthir Syntri: a milky sheet over all water): GW2 Water writes no depth (the haze must see the
+                // seabed), so a low layer (Syntri's layer 0 sits 0.76 m above the sea) faded against the seabed and showed
+                // over every pool and river. With _SeaFade the sea plane counts as the scene too: its eye depth along this
+                // pixel's ray (eye depth is linear along a ray from the camera). UNPROVEN how GW2 hides it (gw2-sky.md §3).
+                if (_SeaFade > 0.5)
                 {
-                    float scene = LinearEyeDepth(SAMPLE_DEPTH_TEXTURE_PROJ(_CameraDepthTexture, UNITY_PROJ_COORD(i.screen)));
+                    float camY = _WorldSpaceCameraPos.y, dy = camY - i.wpos.y;
+                    if (camY > _SeaY && dy > 1e-4) scene = min(scene, i.fade.z * (camY - _SeaY) / dy);
+                }
+                if (hasDepth || _SeaFade > 0.5)
+                {
                     soft = saturate((scene - i.fade.z) / max(_CutOut * _UnityScale, 1e-4));
                     soft = soft * soft * (3 - 2 * soft);
                 }

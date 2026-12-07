@@ -21,6 +21,7 @@
 // (cycleOn off, fixedWeight 0): the GMMenu's time-of-day slider shows it and moves it.
 
 using System;
+using System.Linq;
 using System.Collections.Generic;
 using System.IO;
 using UnityEditor;
@@ -85,6 +86,26 @@ namespace Castlemist
             return (Component[])a;
         }
 
+        /// WP10 (2026-11-20): the backing UdonBehaviours of every U# behaviour in the open scene whose class declares a public
+        /// _OnDayNight() (GW2DayNight's listeners: they get dayNightWeight, then the event).
+        public static Component[] Listeners()
+        {
+            Type ub = SceneSetup.FindType("VRC.Udon.UdonBehaviour"), usb = SceneSetup.FindType("UdonSharp.UdonSharpBehaviour");
+            Type util = SceneSetup.FindType("UdonSharpEditor.UdonSharpEditorUtility");
+            System.Reflection.MethodInfo backing = util?.GetMethods(System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.Static)
+                .Where(x => x.Name == "GetBackingUdonBehaviour" && x.GetParameters().Length == 1).FirstOrDefault();
+            if (ub == null || usb == null || backing == null) return Array.CreateInstance(ub ?? typeof(Component), 0) as Component[];
+            var list = new List<Component>();
+            foreach (Component c in Object.FindObjectsByType(usb, FindObjectsInactive.Include, FindObjectsSortMode.None))
+            {
+                if (c == null || c.GetType().GetMethod("_OnDayNight", Type.EmptyTypes) == null) continue;
+                if (backing.Invoke(null, new object[] { c }) is Component b) list.Add(b);
+            }
+            Array a = Array.CreateInstance(ub, list.Count);
+            for (int i = 0; i < list.Count; ++i) a.SetValue(list[i], i);
+            return (Component[])a;
+        }
+
         /// GW2DayNight's lightVolumes refilled from the scene (after the volumes change).
         public static string LinkLightVolumes()
         {
@@ -100,6 +121,106 @@ namespace Castlemist
             }
             UnityEditor.SceneManagement.EditorSceneManager.MarkSceneDirty(UnityEditor.SceneManagement.EditorSceneManager.GetActiveScene());
             return "day/night: " + n + " Light Volume(s) tinted by the cycle";
+        }
+
+        /// The scene's GW2DayNight (its own scene's first), or null.
+        public static Component FindInScene(UnityEngine.SceneManagement.Scene scene)
+        {
+            Type type = SceneSetup.FindType("Castlemist.GW2DayNight");
+            if (type == null) return null;
+            foreach (UnityEngine.Object o in UnityEngine.Object.FindObjectsOfType(type, true))
+                if (o is Component c && c.gameObject.scene == scene) return c;
+            return null;
+        }
+
+        /// 2026-11-10: every material under @p roots with a window glow (_GlowNight > 0, set by
+        /// CastlemistMaterials.WindowGlow) appended to @p comp's vecMats as _EmissionColor, glowday by day
+        /// and glonite by night (linear, as GW2DayNight writes it). Materials already listed are skipped,
+        /// so rerunning (a homestead layer import, a refresh) adds only new ones. Returns how many it added.
+        public static int AddWindowGlows(Component comp, params GameObject[] roots)
+        {
+            if (comp == null) return 0;
+            Type t = comp.GetType();
+            T[] Get<T>(string f) { return t.GetField(f)?.GetValue(comp) as T[] ?? new T[0]; }
+            var mats = new List<Material>(Get<Material>("vecMats"));
+            var names = new List<string>(Get<string>("vecNames"));
+            var day = new List<Vector4>(Get<Vector4>("vecDay"));
+            var night = new List<Vector4>(Get<Vector4>("vecNight"));
+            int n = Math.Min(Math.Min(mats.Count, names.Count), Math.Min(day.Count, night.Count));
+            var have = new HashSet<Material>();
+            for (int i = 0; i < n; ++i) if (names[i] == "_EmissionColor" && mats[i] != null) have.Add(mats[i]);
+            int added = 0;
+            foreach (GameObject r in roots)
+            {
+                if (r == null) continue;
+                foreach (Renderer ren in r.GetComponentsInChildren<Renderer>(true))
+                    foreach (Material m in ren.sharedMaterials)
+                    {
+                        if (m == null || !m.HasProperty("_GlowNight") || !m.HasProperty("_EmissionColor") || m.GetFloat("_GlowNight") <= 0f) continue;
+                        if (!have.Add(m)) continue;
+                        float d = m.GetFloat("_GlowDay"), g = m.GetFloat("_GlowNight");
+                        mats.Insert(n, m); names.Insert(n, "_EmissionColor");
+                        day.Insert(n, new Vector4(d, d, d, 1f)); night.Insert(n, new Vector4(g, g, g, 1f));
+                        ++n; ++added;
+                    }
+            }
+            if (added == 0) return 0;
+            SceneSetup.SetField(comp, "vecMats", mats.ToArray());
+            SceneSetup.SetField(comp, "vecNames", names.ToArray());
+            SceneSetup.SetField(comp, "vecDay", day.ToArray());
+            SceneSetup.SetField(comp, "vecNight", night.ToArray());
+            SceneSetup.CopyProxyToUdon(comp);
+            return added;
+        }
+
+        /// The exporter's six Skybox/6 Sided faces of @p mode (sky/<mode>/skybox/{p,n}{x,y,z}.png in sky.json's unitySlots
+        /// order) as sky/<mode>/baked/equirect.png: rendered to a cubemap and converted to Skybox/Panoramic's layout (what
+        /// GW2 Sky Blend samples). Nothing when the equirect exists or the faces do not; returns what it did.
+        static readonly string[,] FaceSlots = { { "px", "_LeftTex" }, { "nx", "_RightTex" }, { "py", "_UpTex" }, { "ny", "_DownTex" },
+                                                { "pz", "_FrontTex" }, { "nz", "_BackTex" } };
+
+        public static string BakeEquirectFromFaces(string root, string mode)
+        {
+            string outPath = root + "/sky/" + mode + "/baked/equirect.png", dir = root + "/sky/" + mode + "/skybox";
+            if (File.Exists(outPath) || !Directory.Exists(dir)) return null;
+            Shader six = Shader.Find("Skybox/6 Sided");
+            if (six == null) return "sky " + mode + ": no Skybox/6 Sided shader: not baked";
+            var mat = new Material(six);
+            for (int k = 0; k < FaceSlots.GetLength(0); ++k)
+            {
+                string fp = dir + "/" + FaceSlots[k, 0] + ".png";
+                var imp = AssetImporter.GetAtPath(fp) as TextureImporter;
+                if (imp == null) { Object.DestroyImmediate(mat); return "sky " + mode + ": face " + fp + " missing: not baked"; }
+                if (imp.wrapMode != TextureWrapMode.Clamp || imp.mipmapEnabled)
+                {
+                    imp.wrapMode = TextureWrapMode.Clamp; imp.mipmapEnabled = false; imp.SaveAndReimport();
+                }
+                mat.SetTexture(FaceSlots[k, 1], AssetDatabase.LoadAssetAtPath<Texture2D>(fp));
+            }
+            var go = new GameObject("_castlemist_skybake") { hideFlags = HideFlags.HideAndDontSave };
+            var cam = go.AddComponent<Camera>();
+            cam.enabled = false;
+            cam.cullingMask = 0;
+            cam.clearFlags = CameraClearFlags.Skybox;
+            go.AddComponent<Skybox>().material = mat;
+            var cube = new RenderTexture(1024, 1024, 0, RenderTextureFormat.ARGB32, RenderTextureReadWrite.sRGB) { dimension = UnityEngine.Rendering.TextureDimension.Cube };
+            var eq = new RenderTexture(4096, 2048, 0, RenderTextureFormat.ARGB32, RenderTextureReadWrite.sRGB);
+            cam.RenderToCubemap(cube, 63);
+            cube.ConvertToEquirect(eq, Camera.MonoOrStereoscopicEye.Mono);
+            var prev = RenderTexture.active;
+            RenderTexture.active = eq;
+            var tex = new Texture2D(eq.width, eq.height, TextureFormat.RGB24, false, false);
+            tex.ReadPixels(new Rect(0, 0, eq.width, eq.height), 0, 0);
+            tex.Apply();
+            RenderTexture.active = prev;
+            Directory.CreateDirectory(Path.GetDirectoryName(outPath));
+            File.WriteAllBytes(outPath, tex.EncodeToPNG());
+            Object.DestroyImmediate(tex); Object.DestroyImmediate(go); Object.DestroyImmediate(mat);
+            cube.Release(); eq.Release(); Object.DestroyImmediate(cube); Object.DestroyImmediate(eq);
+            AssetDatabase.ImportAsset(outPath);
+            var oi = AssetImporter.GetAtPath(outPath) as TextureImporter;
+            if (oi != null) { oi.wrapModeU = TextureWrapMode.Repeat; oi.wrapModeV = TextureWrapMode.Clamp; oi.mipmapEnabled = false; oi.maxTextureSize = 4096; oi.SaveAndReimport(); }
+            return "sky " + mode + ": baked " + outPath + " from its six cube faces";
         }
 
         public static bool Setup(GameObject mapRoot, string root, long mapFileId, float unityScale, List<string> warnings)
@@ -225,6 +346,13 @@ namespace Castlemist
 
             // Sky.
             Shader blend = Shader.Find("Castlemist/GW2 Sky Blend");
+            // 2026-11-10: a cube-only sky (Comosus Isle: "cube sky only (no NE/SW/T hemicube); nothing baked") has its faces in
+            // sky/<mode>/skybox and no baked equirect: the scene kept Unity's default sky. Bake them here.
+            foreach (string mode in new[] { "day", "night" })
+            {
+                string made = BakeEquirectFromFaces(root, mode);
+                if (made != null) warnings.Add("day/night: " + made);
+            }
             var dayTex = AssetDatabase.LoadAssetAtPath<Texture2D>(root + "/sky/day/baked/equirect.png");
             var nightTex = AssetDatabase.LoadAssetAtPath<Texture2D>(root + "/sky/night/baked/equirect.png");
             if (blend != null && dayTex != null && nightTex != null)
@@ -306,7 +434,12 @@ namespace Castlemist
             SceneSetup.SetField(comp, "vecNight", vecNight.ToArray());
             SceneSetup.SetField(comp, "weightMats", weightMats.ToArray());
             SceneSetup.SetField(comp, "lightVolumes", LightVolumeBehaviours());
+            Component[] listeners = Listeners();
+            SceneSetup.SetField(comp, "listeners", listeners);
+            if (listeners.Length > 0) warnings.Add("day/night: " + listeners.Length + " listener(s) told the day weight (_OnDayNight)");
             SceneSetup.CopyProxyToUdon(comp);
+            int windows = AddWindowGlows(comp, mapRoot);
+            if (windows > 0) warnings.Add("day/night: " + windows + " lit window material(s) glow glowday by day, glonite by night");
             warnings.Add("day/night: GW2 Day Night cycles " + vecMats.Count + " material value(s), " + weightMats.Count +
                          " blend(s); GW2's 2-hour cycle from UTC (anchor UNPROVEN); ToggleCycle / CycleOn / CycleOff for a GMMenu button");
             return true;

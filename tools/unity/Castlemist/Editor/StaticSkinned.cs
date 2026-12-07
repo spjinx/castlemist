@@ -25,8 +25,10 @@ namespace Castlemist
         [MenuItem("Castlemist/Static Skinned Meshes to Mesh Renderers")]
         public static void Menu() { Debug.Log("CASTLEMIST " + Convert()); }
 
-        /// The conversion above on the open scene; returns a one-line report.
-        public static string Convert()
+        /// The conversion above on the open scene; returns a one-line report. 2026-12-05 (R15-1): @p placements false
+        /// converts the prefabs only (Refresh ... In Place's Keep: the placed instances under the cells are not edited,
+        /// beyond following their prefab; each placement's materials, shadows and on/off are carried over as before).
+        public static string Convert(bool placements = true)
         {
             string root = Path.GetDirectoryName(EditorSceneManager.GetActiveScene().path)?.Replace('\\', '/');
             if (string.IsNullOrEmpty(root) || !File.Exists(root + "/manifest.json")) return "static skinned: the open scene is not in a castlemist export folder";
@@ -34,7 +36,9 @@ namespace Castlemist
             if (!AssetDatabase.IsValidFolder(root + "/Meshes")) AssetDatabase.CreateFolder(root, "Meshes");
             if (!AssetDatabase.IsValidFolder(dir)) AssetDatabase.CreateFolder(root + "/Meshes", "Static");
 
-            HashSet<Object> held = HeldByBehaviours();
+            // 2026-11-11: the shadow distance, cell switcher and light streamer lists are rebuilt after (Hearth's Glow:
+            // 725 unanimated skinned decorations stayed skinned because those lists held them).
+            HashSet<Object> held = HeldByBehaviours("GW2ShadowDistance", "GW2CellSwitcher", "GW2Streamer");
             var targets = Object.FindObjectsByType<SkinnedMeshRenderer>(FindObjectsInactive.Include, FindObjectsSortMode.None)
                 .Where(r => r.sharedMesh != null && !Animated(r.transform) && !held.Contains(r)).ToList();
             var clipless = new Dictionary<string, bool>();
@@ -53,6 +57,9 @@ namespace Castlemist
                 }
                 else onInstances.Add(r);
             }
+
+            int leftOnPlacements = placements ? 0 : onInstances.Count;
+            if (!placements) onInstances.Clear();
 
             // What each scene placement shows (instance overrides included), to restore after the prefab changes.
             var keep = new List<(GameObject go, Material[] mats, UnityEngine.Rendering.ShadowCastingMode shadow, bool on)>();
@@ -73,7 +80,10 @@ namespace Castlemist
                         meshes.Add(baked);
                         ++inPrefabs;
                     }
-                    SaveMeshes(meshes, dir + "/" + Path.GetFileNameWithoutExtension(kv.Key) + ".asset");
+                    // 2026-11-11: in the prefab's own export folder. Every homestead layer has its own Prefabs/<fileId>.prefab,
+                    // so "<open map>/Meshes/Static/<fileId>.asset" was overwritten by the next layer's same model and the
+                    // earlier prefab's MeshFilters lost their meshes (952 in Hearth's Glow: Raven Hall's dome).
+                    SaveMeshes(meshes, StaticDirOf(kv.Key) + "/" + Path.GetFileNameWithoutExtension(kv.Key) + ".asset");
                     PrefabUtility.SaveAsPrefabAsset(contents, kv.Key);
                 }
                 finally { PrefabUtility.UnloadPrefabContents(contents); }
@@ -116,16 +126,102 @@ namespace Castlemist
             AssetDatabase.SaveAssets();
             EditorSceneManager.MarkSceneDirty(EditorSceneManager.GetActiveScene());
             return "static skinned: " + inPrefabs + " renderer(s) in " + byPrefab.Count + " prefab(s), " + onInst + " on placements, " +
-                   restored + " placement override(s) kept" + (failed > 0 ? ", " + failed + " left skinned (bake did not match)" : "");
+                   restored + " placement override(s) kept" + (failed > 0 ? ", " + failed + " left skinned (bake did not match)" : "") +
+                   (leftOnPlacements > 0 ? ", " + leftOnPlacements + " on placements left skinned (cells kept)" : "");
+        }
+
+        /// <export>/Meshes/Static for the prefab at @p prefabPath (<export>/Prefabs/...), made when missing.
+        static string StaticDirOf(string prefabPath)
+        {
+            int k = prefabPath.IndexOf("/Prefabs/", System.StringComparison.Ordinal);
+            string export = k > 0 ? prefabPath.Substring(0, k) : Path.GetDirectoryName(prefabPath).Replace(Path.DirectorySeparatorChar, '/');
+            if (!AssetDatabase.IsValidFolder(export + "/Meshes")) AssetDatabase.CreateFolder(export, "Meshes");
+            if (!AssetDatabase.IsValidFolder(export + "/Meshes/Static")) AssetDatabase.CreateFolder(export + "/Meshes", "Static");
+            return export + "/Meshes/Static";
+        }
+
+        [MenuItem("Castlemist/Repair Lost Static Meshes (in place)")]
+        static void RepairMenu() { Debug.Log("CASTLEMIST " + RepairLostMeshes()); }
+
+        /// 2026-11-11: prefabs of the open map and its homestead layers whose MeshFilters lost their mesh (the overwritten
+        /// Meshes/Static files, see Convert) get it baked again from the model's FBX (<export>/models/<id>/<id>.fbx: the
+        /// same-named object, its skinned mesh at rest or its plain mesh), saved as Meshes/Static/<id>_repaired.asset in
+        /// the prefab's own export folder. Scene placements follow their prefabs. Safe to run again.
+        public static string RepairLostMeshes()
+        {
+            int prefabs = 0, fixedN = 0, failed = 0;
+            foreach (string folder in BuildSize.OpenMapFolders())
+            {
+                string pdir = folder + "/Prefabs";
+                if (!AssetDatabase.IsValidFolder(pdir)) continue;
+                foreach (string g in AssetDatabase.FindAssets("t:Prefab", new[] { pdir }))
+                {
+                    string path = AssetDatabase.GUIDToAssetPath(g);
+                    var asset = AssetDatabase.LoadAssetAtPath<GameObject>(path);
+                    if (asset == null || !asset.GetComponentsInChildren<MeshFilter>(true).Any(f => f.sharedMesh == null && f.GetComponent<MeshRenderer>() != null)) continue;
+                    string id = Path.GetFileNameWithoutExtension(path);
+                    var src = AssetDatabase.LoadAssetAtPath<GameObject>(folder + "/models/" + id + "/" + id + ".fbx");
+                    if (src == null) { ++failed; continue; }
+                    GameObject temp = Object.Instantiate(src);
+                    temp.hideFlags = HideFlags.HideAndDontSave;
+                    GameObject contents = PrefabUtility.LoadPrefabContents(path);
+                    try
+                    {
+                        var byName = new Dictionary<string, Transform>();
+                        foreach (Transform t in temp.GetComponentsInChildren<Transform>(true)) if (!byName.ContainsKey(t.name)) byName[t.name] = t;
+                        var meshes = new List<Mesh>();
+                        foreach (MeshFilter f in contents.GetComponentsInChildren<MeshFilter>(true))
+                        {
+                            if (f.sharedMesh != null || f.GetComponent<MeshRenderer>() == null) continue;
+                            if (!byName.TryGetValue(f.name, out Transform st)) { ++failed; continue; }
+                            Mesh m = null;
+                            var smr = st.GetComponent<SkinnedMeshRenderer>();
+                            if (smr != null && smr.sharedMesh != null) { m = BakeRest(smr); if (m != null) meshes.Add(m); }
+                            else { var sf = st.GetComponent<MeshFilter>(); if (sf != null) m = sf.sharedMesh; }
+                            if (m == null) { ++failed; continue; }
+                            f.sharedMesh = m;
+                            ++fixedN;
+                        }
+                        SaveMeshes(meshes, StaticDirOf(path) + "/" + id + "_repaired.asset");
+                        PrefabUtility.SaveAsPrefabAsset(contents, path);
+                        ++prefabs;
+                    }
+                    finally { PrefabUtility.UnloadPrefabContents(contents); Object.DestroyImmediate(temp); }
+                }
+            }
+            AssetDatabase.SaveAssets();
+            int still = Object.FindObjectsByType<MeshFilter>(FindObjectsInactive.Include, FindObjectsSortMode.None).Count(f => f.sharedMesh == null && f.GetComponent<MeshRenderer>() != null);
+            EditorSceneManager.MarkSceneDirty(EditorSceneManager.GetActiveScene());
+            return "repair: " + fixedN + " mesh(es) baked again in " + prefabs + " prefab(s)" + (failed > 0 ? ", " + failed + " not found in their FBX" : "") + "; " + still + " renderer(s) in the scene still without a mesh";
+        }
+
+        /// @p s's mesh baked at its current pose (as ToMeshRenderer bakes it); null when the bake does not match.
+        static Mesh BakeRest(SkinnedMeshRenderer s)
+        {
+            Vector3 want = Skinned0(s);
+            foreach (bool useScale in new[] { false, true })
+            {
+                var b = new Mesh();
+                s.BakeMesh(b, useScale);
+                if (b.vertexCount > 0 && (s.transform.TransformPoint(b.vertices[0]) - want).magnitude <= 1e-3f * (1f + want.magnitude))
+                {
+                    b.name = s.sharedMesh.name;
+                    b.RecalculateBounds();
+                    LeyStrips.BakeAlong(b, s.sharedMaterials);
+                    return b;
+                }
+                Object.DestroyImmediate(b);
+            }
+            return null;
         }
 
         /// Every renderer a Castlemist behaviour in the open scene references (its serialized fields).
-        static HashSet<Object> HeldByBehaviours()
+        internal static HashSet<Object> HeldByBehaviours(params string[] skipTypes)
         {
             var held = new HashSet<Object>();
             foreach (MonoBehaviour b in Object.FindObjectsByType<MonoBehaviour>(FindObjectsInactive.Include, FindObjectsSortMode.None))
             {
-                if (b == null || b.GetType().Namespace != "Castlemist") continue;
+                if (b == null || b.GetType().Namespace != "Castlemist" || System.Array.IndexOf(skipTypes, b.GetType().Name) >= 0) continue;
                 SerializedProperty it = new SerializedObject(b).GetIterator();
                 while (it.Next(true))
                     if (it.propertyType == SerializedPropertyType.ObjectReference && it.objectReferenceValue is Renderer r) held.Add(r);
@@ -166,6 +262,7 @@ namespace Castlemist
                 if (mesh == null) return null;
                 mesh.name = s.sharedMesh.name;
                 mesh.RecalculateBounds();
+                LeyStrips.BakeAlong(mesh, s.sharedMaterials);
             }
             GameObject go = s.gameObject;
             Material[] mats = s.sharedMaterials;

@@ -46,7 +46,7 @@ namespace Castlemist
             if (env == null) return "pumpkins: no GW2_<id>_Environment root in the open scene";
             if (!long.TryParse(env.name.Replace("GW2_", "").Replace("_Environment", ""), out long mapId)) return "pumpkins: cannot read the map id";
             if (mapId != 2499169) return "pumpkins: only Mad King's Labyrinth has its spots";
-            GameObject mapRoot = env.scene.GetRootGameObjects().FirstOrDefault(g => g.name == "GW2_" + mapId);
+            GameObject mapRoot = MapRoots.All(env.scene).FirstOrDefault(g => g.name == "GW2_" + mapId);
             string root = Path.GetDirectoryName(env.scene.path).Replace('\\', '/');
             var made = new List<string>();
             if (!Demolishables.EnsurePrograms(made)) return "pumpkins: UdonSharp is not in this project";

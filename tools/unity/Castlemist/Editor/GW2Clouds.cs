@@ -25,6 +25,25 @@ namespace Castlemist
 {
     public static class GW2Clouds
     {
+        /// 2026-11-20 (Janthir Syntri, a milky sheet over all water): the cloud layers also fade against the sea plane
+        /// (GW2 Cloud _SeaFade / _SeaY), because GW2 Water writes no depth. Every "Castlemist/GW2 Cloud" material on a renderer
+        /// of the open scene gets the plane's world height; none without a "GW2 Water Plane". Returns a line.
+        public static string SeaFade()
+        {
+            GameObject plane = null;
+            foreach (Transform t in UnityEngine.Object.FindObjectsByType<Transform>(FindObjectsInactive.Include, FindObjectsSortMode.None)) if (t.name == GW2Water.PlaneName) { plane = t.gameObject; break; }
+            if (plane == null) return "cloud sea fade: no GW2 Water Plane";
+            var mats = new HashSet<Material>();
+            foreach (Renderer r in UnityEngine.Object.FindObjectsByType<Renderer>(FindObjectsInactive.Include, FindObjectsSortMode.None))
+                foreach (Material m in r.sharedMaterials) if (m != null && m.shader != null && m.shader.name == "Castlemist/GW2 Cloud" && m.HasProperty("_SeaFade")) mats.Add(m);
+            foreach (Material m in mats) { m.SetFloat("_SeaFade", 1f); m.SetFloat("_SeaY", plane.transform.position.y); EditorUtility.SetDirty(m); }
+            AssetDatabase.SaveAssets();
+            return "cloud sea fade: " + mats.Count + " cloud material(s) soft against the sea at y " + plane.transform.position.y.ToString("F2");
+        }
+
+        [MenuItem("Castlemist/Clouds: Fade at the Sea (in place)")]
+        static void SeaFadeMenu() { Debug.Log("CASTLEMIST " + SeaFade()); }
+
         public const string GroupName = "GW2 Clouds";
         const string ShaderName = "Castlemist/GW2 Cloud";
 

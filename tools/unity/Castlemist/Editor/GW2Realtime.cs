@@ -51,12 +51,17 @@ namespace Castlemist
         static Type PointType() { return SceneSetup.FindType("VRCLightVolumes.PointLightVolumeInstance"); }
 
         /// Every non-directional Light of the open scene as a point light volume, streamed; one-line report.
-        public static string Apply()
+        public static string Apply() { return Apply(Path.GetDirectoryName(EditorSceneManager.GetActiveScene().path)?.Replace('\\', '/')); }
+
+        /// True when this project can convert (VRC Light Volumes 3.x and the compiled GW2Streamer): the import's Auto.
+        public static bool Available() { return PointType() != null && SceneSetup.FindType("Castlemist.GW2Streamer") != null; }
+
+        /// WP10 (2026-11-20): @p root is the export folder (an import's scene is not saved yet when its lights step runs).
+        public static string Apply(string root)
         {
             Type pt = PointType(), st = SceneSetup.FindType("Castlemist.GW2Streamer");
             if (pt == null) return "realtime lights: no VRC Light Volumes 3.x";
             if (st == null) return "realtime lights: GW2Streamer is not compiled (UdonSharp, CASTLEMIST_VRC)";
-            string root = Path.GetDirectoryName(EditorSceneManager.GetActiveScene().path)?.Replace('\\', '/');
             GameObject envRoot = ImmersiveLighting.EnvRoot();
             if (string.IsNullOrEmpty(root) || envRoot == null) return "realtime lights: the open scene is not a castlemist world";
             Dictionary<Vector3Int, float> nearByPos = MapLightNear(root);
@@ -112,7 +117,7 @@ namespace Castlemist
                 range.Add(l.range);
             }
             if (sync == null) Debug.LogWarning("CASTLEMIST realtime lights: no PointLightVolumeEditorUtility.Sync in this package version: select the lights once so the package syncs them");
-            foreach (GameObject r in EditorSceneManager.GetActiveScene().GetRootGameObjects()) if (r.name.StartsWith("GW2_")) ImmersiveLighting.Register(r);
+            foreach (GameObject r in MapRoots.All(EditorSceneManager.GetActiveScene())) if (r.name.StartsWith("GW2_")) ImmersiveLighting.Register(r);
 
             string grid = Streamer(envRoot, st, items, pos, range);
             RefreshManager(true);
@@ -334,7 +339,7 @@ namespace Castlemist
             string man = root + "/manifest.json";
             if (!File.Exists(man)) return d;
             WorldManifest m = WorldManifest.Parse(File.ReadAllText(man));
-            GameObject mapRoot = EditorSceneManager.GetActiveScene().GetRootGameObjects().FirstOrDefault(g => g.name == "GW2_" + m.MapFileId);
+            GameObject mapRoot = MapRoots.All(EditorSceneManager.GetActiveScene()).FirstOrDefault(g => g.name == "GW2_" + m.MapFileId);
             if (mapRoot == null) return d;
             foreach (WorldManifest.MapLight l in m.MapLights)
             {

@@ -6,7 +6,7 @@
 #ifndef GW2_HAZE_FOG_INCLUDED
 #define GW2_HAZE_FOG_INCLUDED
 
-float _UseHaze, _HazeDepthCue, _HazeMapOriginY, _HazeAmount, _HazeUnityScale;
+float _UseHaze, _HazeDepthCue, _HazeNearFade, _HazeMapOriginY, _HazeAmount, _HazeUnityScale;
 half4 _HazeNear, _HazeFar, _HazeHeight;
 float4 _HazeDistRange, _HazeHeightRange;
 
@@ -17,7 +17,8 @@ half4 CM_GW2Fog(float dist, float z)
     float hSpan = _HazeHeightRange.y - _HazeHeightRange.x;
     hSpan = abs(hSpan) < 1e-3 ? (hSpan < 0 ? -1e-3 : 1e-3) : hSpan;
     float hFog = 1.0 - min(exp2(-(z - _HazeHeightRange.x) / hSpan), 1.0);
-    float hAmt = min(hFog, _HazeHeight.a) * min(dist * _HazeDepthCue, 1.0);
+    // _HazeNearFade (the haze material's _NearFade, default 0 = GW2's formula): the height ramp starts at d0 (UNPROVEN)
+    float hAmt = min(hFog, _HazeHeight.a) * min(max(dist - _HazeDistRange.x * _HazeNearFade, 0.0) * _HazeDepthCue, 1.0);
     half4 dCol = _HazeFar + (_HazeNear - _HazeFar) * (1.0 - dFog);
     float dAmt = min(dFog, dCol.a);
     half3 rgb = _HazeHeight.rgb * hAmt * (1.0 - dAmt) + dCol.rgb * dAmt;

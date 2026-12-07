@@ -39,7 +39,7 @@ using Object = UnityEngine.Object;
 
 namespace Castlemist
 {
-    public static class TerrainBuilder
+    public static partial class TerrainBuilder
     {
         public const int DetailResolutionPerPatch = 32;
         public const int DetailMaxCount = 255;
@@ -87,6 +87,57 @@ namespace Castlemist
             UnityEditor.SceneManagement.EditorSceneManager.MarkSceneDirty(scene);
             AssetDatabase.SaveAssets();
             return "terrain normals: " + n + " tile(s) with their ground normals on " + template.shader.name + (missing > 0 ? " (" + missing + " without a normal map)" : "");
+        }
+
+        [MenuItem("Castlemist/Terrain Holes (in place)")]
+        public static void HolesMenu()
+        {
+            // The dialog only outside batch mode (RefreshDialogs.BatchMode): in batch mode the holes are kept.
+            Debug.Log("CASTLEMIST " + ApplyHoles(false, RefreshDialogs.HolesProvider, RefreshDialogs.BatchMode()));
+        }
+
+        /// 2026-11-10: every Unity Terrain tile of the open scene takes the holes of its terrain/<id>_holes.png
+        /// (the padding and, from this date on, the map's own hole tiles: GW2's cave mouths); a tile without one
+        /// is left as it is. Hand-painted holes are replaced. Returns a one-line report.
+        /// R13-4: with the export's manifest.json beside the scene, the manifest decides instead
+        /// (PlanManifestHoles): a tile it gives no holes PNG is cleared of earlier holes, a stale PNG is ignored.
+        /// 2026-12-05: the tiles whose holes would change are worked out first (RefreshPlan, per TerrainData) and listed
+        /// in the Console. When any would, it goes ahead only with @p allowOverwrite (a script's explicit option) or when
+        /// @p ask says so (the menu's dialog); batch mode (@p batchMode, default Application.isBatchMode) and a call
+        /// without either keep the holes and say so. R15: only the active scene's tiles (the map's, with a manifest), a
+        /// TerrainData that anything else also uses is refused, and the write is exactly the plan (ApplyPlannedHoles).
+        public static string ApplyHoles(bool allowOverwrite = false, Func<RefreshPlan, RefreshChoice> ask = null, bool? batchMode = null)
+        {
+            var scene = UnityEditor.SceneManagement.EditorSceneManager.GetActiveScene();
+            if (string.IsNullOrEmpty(scene.path)) return "terrain holes: the open scene is not saved in an export folder";
+            string root = Path.GetDirectoryName(scene.path).Replace('\\', '/');
+            bool hasManifest = File.Exists(root + "/manifest.json");
+            WorldManifest wm = null;
+            if (hasManifest)
+            {
+                try { wm = WorldManifest.Parse(File.ReadAllText(root + "/manifest.json")); }
+                catch (ManifestException ex) { return "terrain holes: " + root + "/manifest.json: " + ex.Message + ": nothing changed"; }
+            }
+            Terrain[] inScene = Object.FindObjectsOfType<Terrain>(true).Where(t => t.gameObject.scene == scene).ToArray();
+            var plan = new RefreshPlan();
+            if (hasManifest)
+            {
+                // Only this map's tiles (under GW2_<id>_Terrain or GW2_<id>, as the refresh's holes step picks them):
+                // another map's Terrain in the scene has tiles of the same names.
+                string prefix = "GW2_" + wm.MapFileId;
+                PlanManifestHoles(root, wm, inScene.Where(t => t.transform.root.name == prefix || t.transform.root.name.StartsWith(prefix + "_", StringComparison.Ordinal)), plan);
+            }
+            else PlanFolderHoles(root, inScene, plan);
+            foreach (string line in plan.Lines()) Debug.Log("CASTLEMIST holes plan: " + line);
+            RefreshChoice choice = RefreshPlan.Decide(plan, batchMode ?? Application.isBatchMode, allowOverwrite, ask, out string why);
+            string outcome = plan.Outcome(choice, why);
+            if (choice != RefreshChoice.ApplyAll || plan.Tiles.Count == 0)
+                return "terrain holes: " + outcome + (plan.Tiles.Count == 0 ? "; " + ApplyPlannedHoles(plan, new List<string>()) : "");
+            var warnings = new List<string>();
+            string report = ApplyPlannedHoles(plan, warnings);
+            AssetDatabase.SaveAssets();
+            UnityEditor.SceneManagement.EditorSceneManager.MarkSceneDirty(scene);
+            return report + " (" + outcome + ")" + (warnings.Count > 0 ? "; " + string.Join("; ", warnings) : "");
         }
 
         /// @p path (imported as a normal map) on the first layer of @p td, smoothness GroundSmoothness;
@@ -429,7 +480,7 @@ namespace Castlemist
             GameObject src;
             if (!modelPrefabs.TryGetValue(model, out src)) return null;
             // The first LOD0 mesh: never a "<name>_LOD<k>" object (Task 15b; details keep LOD0 only).
-            ICollection<string> far = LodGroups.EffectiveFar(src, m.Models[model].FarMeshes);
+            ICollection<string> far = LodGroups.EffectiveFar(src, m.Models[model].FarMeshes, m.Models[model].HiddenMeshes);
             MeshFilter mf = src.GetComponentsInChildren<MeshFilter>(true).FirstOrDefault(f => !LodGroups.IsLodObject(f.gameObject, far));
             MeshRenderer mr = mf != null ? mf.GetComponent<MeshRenderer>() : null;
             if (mf == null || mf.sharedMesh == null || mr == null)

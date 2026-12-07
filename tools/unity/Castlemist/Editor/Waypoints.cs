@@ -34,7 +34,9 @@ namespace Castlemist
         const string Api = "https://api.guildwars2.com/v2/";
 
         /// Map fileId (mapc) -> GW2 API map id. Add a map here to give it waypoints.
-        public static readonly Dictionary<long, int> ApiMapIds = new Dictionary<long, int> { { 191000, 50 }, { 2499169, 866 }, { 506592, 863 } };   // 2026-10-26: Mad King's Labyrinth, Ascent to Madness
+        /// API map id -> the floor whose map tiles to draw, where the map's own floor has none.
+        public static readonly Dictionary<int, int> TileFloors = new Dictionary<int, int> { { 1304, -32 } };
+        public static readonly Dictionary<long, int> ApiMapIds = new Dictionary<long, int> { { 191000, 50 }, { 2499169, 866 }, { 506592, 863 }, { 506739, 865 }, { 506539, 1304 }, { 3399578, 1558 }, { 3718508, 1596 } };   // 2026-11-11: Hearth's Glow, Comosus Isle (homesteads)   // 2026-11-09: Mad King's Clock Tower, Mad King's Raceway   // 2026-10-26: Mad King's Labyrinth, Ascent to Madness
 
         public static int Setup(GameObject mapRoot, WorldManifest m, string root, float unityScale, List<string> warnings)
         {
@@ -97,7 +99,9 @@ namespace Castlemist
                 SceneSetup.SetField(comp, "arriveSound", arrive);
             }
             SceneSetup.CopyProxyToUdon(comp);
-            try { WaypointMap.Build(group, comp, root, id, cont, floor, cr, names, kinds, coords, warnings); }
+            // 2026-11-09: the Raceway's floor (-34) has no map tiles; the same area is drawn on -32 (Reaper's Rumble)
+            int tileFloor = TileFloors.TryGetValue(id, out int tf) ? tf : floor;
+            try { WaypointMap.Build(group, comp, root, id, cont, tileFloor, cr, names, kinds, coords, warnings); }
             catch (Exception ex) { warnings.Add("waypoint map: " + (ex.InnerException ?? ex).Message); }
             warnings.Add("waypoints: " + points.Count + " point(s) from the GW2 API (map " + id + ") under " + GroupName + "; _TP<k> teleports for GMMenu buttons");
             return points.Count;
@@ -112,8 +116,15 @@ namespace Castlemist
         const float LedgeDrop = 40f;
         static float Ground(float x, float z)
         {
-            return Physics.Raycast(new Vector3(x, 3000f, z), Vector3.down, out RaycastHit hit, 6000f, ~0, QueryTriggerInteraction.Ignore) ? hit.point.y : float.NaN;
+            // 2026-11-11 (Hearth's Glow: the waypoint stood on a tree canopy 90 m up): the first surface that is not
+            // a tree's canopy or leaves (their mesh colliders sit high over the paths).
+            foreach (RaycastHit hit in Physics.RaycastAll(new Vector3(x, 3000f, z), Vector3.down, 6000f, ~0, QueryTriggerInteraction.Ignore).OrderBy(h => h.distance))
+                if (!IsCanopy(hit.collider)) return hit.point.y;
+            return float.NaN;
         }
+
+        static readonly System.Text.RegularExpressions.Regex CanopyName = new System.Text.RegularExpressions.Regex("canopy|leaves|leaf|foliage|branch", System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+        static bool IsCanopy(Collider c) { return c != null && CanopyName.IsMatch(c.name); }
 
         static float Stand(ref Vector3 w, float waterY)
         {
@@ -223,7 +234,7 @@ namespace Castlemist
             Vector3 c = sv != null ? sv.pivot : Vector3.zero;
             float y = Physics.Raycast(new Vector3(c.x, 3000f, c.z), Vector3.down, out RaycastHit hit, 6000f, ~0, QueryTriggerInteraction.Ignore) ? hit.point.y : c.y;
             var scene = UnityEditor.SceneManagement.EditorSceneManager.GetActiveScene();
-            GameObject mapRoot = scene.GetRootGameObjects().FirstOrDefault(g => g.name.StartsWith("GW2_", StringComparison.Ordinal) && !g.name.EndsWith("_Environment", StringComparison.Ordinal));
+            GameObject mapRoot = MapRoots.All(scene).FirstOrDefault(g => g.name.StartsWith("GW2_", StringComparison.Ordinal) && !g.name.EndsWith("_Environment", StringComparison.Ordinal));
             float scale = mapRoot != null ? mapRoot.transform.lossyScale.x : 0.0254f;
             var holder = new GameObject("GW2 Waypoint");
             holder.transform.position = new Vector3(c.x, y, c.z);

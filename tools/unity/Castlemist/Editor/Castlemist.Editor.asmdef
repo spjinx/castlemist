@@ -3,7 +3,8 @@
     "rootNamespace": "Castlemist",
     "references": [
         "Unity.Postprocessing.Runtime",
-        "UnityEngine.UI"
+        "UnityEngine.UI",
+        "Castlemist.Records"
     ],
     "includePlatforms": [
         "Editor"

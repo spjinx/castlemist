@@ -1,0 +1,140 @@
+{
+  "comment": "Castlemist transfer target (exhaustive-importer WP06): the Guildstone terrain project. Read by MapTransfer; nothing here is copied into the target. Coordinates: Syntri's Unity frame maps to Guildstone as X = x - 39.35, Z = z, Y = y (memory project-lanternhold).",
+  "targetProject": "C:/UnityProjects/2019WorldUDON-Migrated",
+  "scene": "Assets/Guildstone.unity",
+  "testScene": "Assets/GuildstoneBackup_transfer_test.unity",
+  "packageDir": "E:/cm_stage/transfer/{map}_{target}",
+  "backupDir": "GuildstoneBackup/{what}_{date}",
+  "copyRuntimeScripts": false,
+  "targetObjects": {
+    "sun": "Directional Light",
+    "camera": "Main Camera",
+    "sea": "Guildstone Sea",
+    "hazeMaterial": "Assets/Guildstone/FX/gw2_haze.mat",
+    "postProcessLayer": "PostProcess"
+  },
+  "ground": {
+    "comment": "the baked Unity Terrain heights (16 tiles 'Terrain x_z' of 768 m, 1025 samples each, TerrainData tile_x_z.asset) dumped with TransferTemplates/ground_dump_template.cs.txt and joined by verify_transfer.py ground; Assets/Guildstone/Terrain/syntri_full_height.png (R16 4096) is only the MicroVerse stamp input",
+    "dump": "E:/cm_stage/transfer/3415804_guildstone/target_ground.r16",
+    "res": 4097,
+    "size": 3072,
+    "originX": -1536,
+    "originZ": -1536,
+    "y0": -80,
+    "height": 520,
+    "tiles": 4,
+    "tileSize": 768,
+    "tileAsset": "Assets/Guildstone/Terrain/tile_{x}_{z}.asset",
+    "seaY": 0
+  },
+  "occlusion": {
+    "comment": "OcclusionTarget.Write (2026-11-21): the maps' rootNames get Occlusion's rules and give walkable areas; extraRoots adds more roots (e.g. Guildstone's own buildings) to both. Empty: only the Syntri props + the terrains.",
+    "extraRoots": []
+  },
+  "textureCaps": {
+    "colour": 512,
+    "normal": 512,
+    "quality": 50,
+    "never": ["lut", "clut", "waterdepth", "water_depth", "watermask", "water_mask", "terrainmask", "terrain_mask", "coastmask", "_holes", "splat", "/sky/", "/environment/", "/vrclightvolumes/",
+      "030e2e23e1bc1df70c4de1396b56a7b0722b1ae1", "7360ec97f60b271f5027fe895950d4ce2f9db057", "79178bf185166f7755d8fa81ea6804146b2c0508", "9220cbe9a7bee4d26a29877fe49cffe6d0692db1",
+      "a003528e456d8b13fabd91a1555c7ddafd0311eb", "d1bb20ab6c523f4791b3de6b7700a879520c7472", "fc8445d0b88498295bd7f16eeadba6d29a749671",
+      "6643efe5c535cbdd4dce2b91d2d64bd6cac50ce0", "82bb29fdb852f66f856966d058fa16407de24bfc", "9edd7b0b17b1ec2dc4a8f2e15b8537e79767a6e9"],
+    "neverComment": "2026-11-24: 'mask' was a bare substring and also matched 30 prop masks (_x-mask, _DecalMask, _EmissionMask), copying them uncrunched. Measured against uncrunched DXT (RMSE of 255): 20 stay under 3 at crunch 50 and take the default; the first 7 hashes above are crunched at 100 in the target (3-9.5 at 50) and the last 3 stay uncrunched (5-7 even at 100). Never-listed files keep whatever the target has, so the budget pass leaves them alone."
+  },
+  "textureBudget": {
+    "comment": "TextureBudget.cs + TransferTemplates/texture_budget_template.cs.txt (2026-11-21): caps per category in the target kit (colour, packed = _Packed channel masks, normal, atlasNear = Meshes/Proxies/Tile_*, atlasFar = Meshes/ProxiesBig/Tile_*), crunch quality, mipmap streaming. The never list is textureCaps.never (lower-cased path substrings) plus non-2D and Uncompressed textures, as the copier. A category cap is only lowered unless allowRaise. overrides: lower-cased path substring -> cap, applied as written (may raise; first match wins, e.g. 'proxiesbig/tile_3_-2.png': 1024 for one cliff tile). Crunch shrinks the download/build, not GPU memory; GPU memory follows max size and format. MapTransfer.Copy rewrites a changed texture's meta from the source (512 caps, streaming off): run the apply snippet again after every Copy.",
+    "caps": { "colour": 512, "packed": 512, "normal": 512, "atlasNear": 512, "atlasFar": 512 },
+    "quality": 50,
+    "crunchNormals": true,
+    "normalQuality": 75,
+    "streaming": true,
+    "allowRaise": false,
+    "overrides": {},
+    "batch": 60,
+    "seconds": 12
+  },
+  "rules": {
+    "Terrain": "NotApplicable|the target has its own Unity Terrain",
+    "Water": "NotApplicable|the target has its own sea (Guildstone Sea); raised water: WP09",
+    "Foliage": "Drop|the target grows its own grass (WP18 foliage transfer)",
+    "PropColliders": "Drop|demolishable prop collision (WP14)",
+    "GW2 Proxies": "Carry|far stand-ins: ProxiesTransfer (2026-11-20)",
+    "GW2 Cell Switcher": "CarryRebind|ProxiesTransfer rebuilds it against the package (2026-11-20)",
+    "GW2 Map Lights": "Drop|map lights: WP10 contributor (Guildstone Syntri Extras from 2026-11-18 stays)",
+    "LightVolumes": "CarryNeedsBake|light volumes: WP11 contributor",
+    "Light Volume": "CarryNeedsBake|light volumes: WP11 contributor",
+    "GW2 Zone": "Drop|zones: WP17 contributor (Guildstone Syntri Extras from 2026-11-18 stays)",
+    "GW2 Day Night": "Drop|day/night: WP17 contributor",
+    "Sun": "NotApplicable|the target keeps its own Directional Light",
+    "GW2 Haze": "NotApplicable|the target keeps its own haze (gw2_haze.mat)",
+    "GW2 Clouds": "Drop|clouds: WP17 contributor",
+    "GW2 Sky": "NotApplicable|the target keeps its own sky",
+    "GW2 Water": "NotApplicable|the target keeps its own sea; raised water surfaces: WP09",
+    "GW2 Particle Fields": "Drop|particles: WP14 contributor",
+    "GW2 Map Layers": "Drop|map layers: WP15 contributor",
+    "GW2 Waypoints": "Drop|waypoints: WP15 contributor",
+    "GW2 Ambience": "Drop|audio: WP16 contributor",
+    "GW2 Music": "Drop|audio: WP16 contributor",
+    "GW2 Streamer": "Drop|audio: WP16 contributor",
+    "GW2 Performance": "Drop|scene look: WP17 contributor",
+    "GMMenu": "Drop|the target has its own menu",
+    "Reflection Probe": "CarryNeedsBake|reflection probes: WP11 contributor"
+  },
+  "defaults": {
+    "placement": { "position": [0, 0, 0], "yaw": 0 },
+    "keep": { "mode": "ground", "tolerance": 2.0, "need": 7, "sourceStep": 2.0, "terrainColliderTolerance": 0.35 }
+  },
+  "maps": {
+    "3415804": {
+      "mapName": "Syntri",
+      "kitFolder": "Assets/Guildstone/SyntriKit",
+      "rootName": "Guildstone Syntri Props",
+      "placement": { "position": [-39.35, 0, 0], "yaw": 0 },
+      "keep": { "mode": "all", "previousMode": "mask (until 2026-11-20: the user asked for every Syntri prop, the ground test had dropped the rock pillars under kept props)", "colliderGrid": 0, "buriedMargin": 1.0, "tolerance": 2.0, "need": 7, "sourceStep": 2.0, "terrainColliderTolerance": 0.35,
+                "maskNote": "2026-11-19: Guildstone keeps exactly what the 11-18 hand mask (compareMask) kept, so content already placed does not change; the ground test still runs for the comparison and for new maps",
+                "comment": "2026-11-19 calibration on the 14,575 visible Syntri props: tolerance 1.0 m keeps 11,678 (88.5% agree with the 11-18 hand mask), 1.5 m 12,328 (92.9%), 2.0 m 12,599 (94.5%), 3.0 m 12,837 (95.8%); the hand mask kept 13,274" },
+      "compareMask": { "path": "Assets/Guildstone/Kit/syntri_keep_mask.png", "origin": -1536, "size": 3072 },
+      "terrainTrees": {
+        "comment": "2026-11-21 TerrainTreesTransfer: upright tree-wind units standing on the target ground become Unity Terrain trees (terrain_trees_*.cs.txt snippets in the package folder, run after the placement). Offline estimate from the manifest: of 1,748 tree-AMAT placements ~79 are within 2 deg of upright (~65 also within -6..+1 m of Guildstone's ground), ~222 within 5, ~509 within 10; GW2 tilts its trees (median ~20 deg) and a TreeInstance cannot.",
+        "enabled": false,
+        "enabledNote": "off for Syntri (2026-11-21): ~65 of 14,575 placements qualify (GW2 tilts its trees), no measurable frame gain",
+        "removeFromPackage": false,
+        "removeFromPackageNote": "off until terrain_trees_compare shows the trees on top of the props (yaw sign, scale, child transforms); then true and rebuild the package",
+        "yawSign": 1,
+        "maxSize": 25,
+        "maxTiltDeg": 2,
+        "groundBelow": 6,
+        "groundAbove": 1,
+        "uniformScaleTolerance": 0.01,
+        "extraModels": [],
+        "excludeModels": [],
+        "treeCrossFadeLength": 5,
+        "treeMaximumFullLODCount": 2000
+      },
+      "plantDetails": {
+        "comment": "PlantDetailsTransfer (2026-11-21): small plant props -> the tiles' Unity Terrain detail meshes (instanced). plantAmats: CastlemistMaterials.IsVegetation's AMATs plus the ones Syntri's small plants use (594478 leaf piles 3193372, 57644 ivy stand-in, 57714/57715 rosemary, 19911/70935/75035 leaves, 564875/57701 branches, 3374291 the poppies' and branches' second layer, 77876/189570/190650 the scatter grass/leaf AMATs, 71883 58654 57685 62080 3378615 foliage on trees). detailResolution: what the export assumes for its cell table; the snippet bins by the tile's own and says so. Survey: PlantDetailsTransfer.Survey(guildstone, 3415804).",
+        "enabled": false,
+        "enabledNote": "off for Syntri (2026-11-21): the offline estimate converts about 11 placements (one prototype) for no measurable gain, and with it on a package rebuild removes them until the tile snippets run; turn on per map where prop grass fields exist",
+        "maxHeight": 3.0,
+        "maxWidth": 8.0,
+        "maxTilt": 25,
+        "groundTolerance": 0.75,
+        "minPerPrototype": 3,
+        "detailResolution": 1024,
+        "tileName": "Terrain {x}_{z}",
+        "plantAmats": [56795, 69668, 47468, 57606, 78966, 77876, 189570, 190650, 594478, 57644, 57714, 57715, 19911, 70935, 75035, 564875, 57701, 3374291, 71883, 58654, 57685, 62080, 3378615],
+        "plantModels": [],
+        "excludeModels": []
+      }
+    },
+    "3414888": {
+      "comment": "Lowland Shore building subset, a test of a second map with yaw; placed by keep mode 'all' (no ground test). Not part of the Guildstone build yet.",
+      "mapName": "LowlandShore",
+      "kitFolder": "Assets/Guildstone/LowlandShoreKit",
+      "rootName": "Guildstone LowlandShore Test",
+      "placement": { "position": [600, 60, -500], "yaw": 35 },
+      "keep": { "mode": "all", "sourceStep": 2.0, "terrainColliderTolerance": 0.35 },
+      "subset": { "cells": [] }
+    }
+  }
+}

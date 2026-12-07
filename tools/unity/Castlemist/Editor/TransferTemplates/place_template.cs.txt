@@ -1,0 +1,22 @@
+using UnityEditor; using UnityEditor.SceneManagement; using UnityEngine; using UnityEngine.SceneManagement; using System.Linq; using System.Collections.Generic;
+public class CmTransferPlace { public static string Run(){
+  string P="@@SCENE@@", ROOT="@@ROOT@@", PREFAB="@@PREFAB@@"; bool SAVE=@@SAVE@@;
+  var asset=AssetDatabase.LoadAssetAtPath<GameObject>(PREFAB); if(asset==null) return "ABORT: prefab not found (copy the package first, let the editor import): "+PREFAB;
+  var sc=EditorSceneManager.GetSceneByPath(P); bool opened=false;
+  if(!sc.IsValid()||!sc.isLoaded){ if(P=="Assets/Guildstone.unity") return "ABORT: the live scene is not loaded; open it by hand first"; sc=EditorSceneManager.OpenScene(P,OpenSceneMode.Additive); opened=true; }
+  int removed=0; foreach(var g in sc.GetRootGameObjects().Where(g=>g.name==ROOT).ToList()){ Object.DestroyImmediate(g); removed++; }
+  var prevActive=SceneManager.GetActiveScene(); SceneManager.SetActiveScene(sc); var root=new GameObject(ROOT); SceneManager.SetActiveScene(prevActive); if(root.scene!=sc) SceneManager.MoveGameObjectToScene(root,sc); root.transform.position=new Vector3(@@PX@@,@@PY@@,@@PZ@@); root.transform.rotation=Quaternion.Euler(0,@@YAW@@,0);
+  var go=(GameObject)PrefabUtility.InstantiatePrefab(asset,sc); go.transform.SetParent(root.transform,false);
+  var binds="@@BINDINGS@@"; int bound=0; foreach(var b in binds.Split(new[]{';'},System.StringSplitOptions.RemoveEmptyEntries)){ var kv=b.Split('='); int li=LayerMask.NameToLayer(kv[1]); foreach(var t in go.GetComponentsInChildren<Transform>(true)) if(t.name==kv[0]){ t.gameObject.layer=li; bound++; } }
+  var cells=go.transform.Find("Cells"); int nc=0, np=0, nm=0, nmc=0; if(cells!=null) foreach(Transform c in cells){ nc++; var pr=c.Find("Props"); if(pr) np+=pr.childCount; var m=c.Find("GW2 Merged"); if(m) nm+=m.childCount; nmc+=c.GetComponentsInChildren<MeshCollider>(true).Count(x=>x.sharedMesh!=null); }
+  int missing=0, errsh=0; foreach(var t in go.GetComponentsInChildren<Transform>(true)) missing+=GameObjectUtility.GetMonoBehavioursWithMissingScriptCount(t.gameObject);
+  foreach(var r in go.GetComponentsInChildren<Renderer>(true)) foreach(var m in r.sharedMaterials) if(m==null||m.shader==null||m.shader.name=="Hidden/InternalErrorShader"||!m.shader.isSupported) errsh++;
+  Physics.SyncTransforms();
+  float[] R=new float[]{@@RAYS@@}; int rh=0, rn=0; var bad=new List<string>();
+  for(int i=0;i+3<R.Length;i+=4){ rn++; var o=new Vector3(R[i],R[i+1],R[i+2]); bool ok=false; foreach(var h in Physics.RaycastAll(o,Vector3.down,400f)){ if(h.collider is MeshCollider && h.collider.transform.IsChildOf(go.transform) && Mathf.Abs(h.point.y-R[i+3])<0.6f){ ok=true; break; } } if(ok) rh++; else if(bad.Count<5) bad.Add(o.ToString("F1")); }
+  float[] M=new float[]{@@MISS@@}; int mh=0, mn=0;
+  for(int i=0;i+2<M.Length;i+=3){ mn++; var o=new Vector3(M[i],M[i+1],M[i+2]); if(Physics.RaycastAll(o,Vector3.down,400f).Any(h=>h.collider is MeshCollider && h.collider.transform.IsChildOf(go.transform))) mh++; }
+  bool saved=false; if(SAVE && sc.path!="Assets/Guildstone.unity"){ saved=EditorSceneManager.SaveScene(sc); } else EditorSceneManager.MarkSceneDirty(sc);
+  string res="placed in "+sc.path+" (removed "+removed+" old root(s)): cells="+nc+"/@@E_CELLS@@ props="+np+"/@@E_PROPS@@ merged="+nm+"/@@E_MERGED@@ meshColliders="+nmc+"/@@E_COLLIDERS@@ missingScripts="+missing+" errorShaders="+errsh+" layerBindings="+bound+" rays hit prop colliders "+rh+"/"+rn+(bad.Count>0?" (missed at "+string.Join(" ",bad)+")":"")+" dropped-prop rays hitting "+mh+"/"+mn+" saved="+saved;
+  if(opened) EditorSceneManager.CloseScene(sc,true);
+  return res; }}

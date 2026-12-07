@@ -5,10 +5,25 @@
 // systems (their start colour: the GW2 particle shader multiplies the vertex colour in) and its glowing
 // materials (_EmissionColor in a property block, the material left shared). Byte order B, G, R, A (the
 // D3D colour layout; UNPROVEN). Setting, not multiplying: safe to run again.
+//
+// 2026-11-20 (Janthir Syntri's autumn trees 89185, bloodstone rocks 3399265 / 3399110 / 3398884, ivy 3193343 drew in their
+// base colours; GW2 shows them orange / red): the placement colour on the props' meshes too. The materials whose GW2 vertex
+// shader reads ModelColor (shader facts: a "ModelColor" uniform at stage vs, or at ps feeding the lit colour) get it as
+// albedo x ModelColor x 2: src/render/world_view.cpp's foliage read (65 Queensdale materials: the VS passes ModelColor, the
+// PS multiplies the albedo by it and doubles it) and 57644's ps 71 read (v5.rgb x 2, a runtime tint the mesh's COLOR_0
+// cannot be). That every vs-ModelColor AMAT applies it this way is UNPROVEN (the dat was locked by the running game: the
+// 56795 / 3378615 / 594478 vertex shaders were not disassembled). Per placement colour, a variant of the renderer's material
+// with _Color x tint (gamma, a Color property: Unity linearises it) under Materials/Tint/ (no property blocks: a renderer's
+// block is not saved with the scene, and the variants keep GPU instancing within a colour). 57644's _Color is castlemist's
+// ivy-green stand-in for that same tint: a placement colour replaces it. B, G, R order: 89185's 13 8D FF reads orange
+// (autumn), 3399265's 11 1E D0 red (bloodstone) and 3193343's 1E 46 40 olive (ivy, near the stand-in); R, G, B would make
+// them azure, blue and teal (consistent with B, G, R; still UNPROVEN). _Color tints the base layer only: a decal / interior
+// layer lerped over it stays untinted (UNPROVEN either way for those AMATs).
 
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Text.RegularExpressions;
 using UnityEditor;
 using UnityEditor.SceneManagement;
 using UnityEngine;
@@ -27,17 +42,32 @@ namespace Castlemist
             string manPath = root + "/manifest.json";
             if (!File.Exists(manPath)) return "prop colours: the open scene is not in a castlemist world export folder";
             WorldManifest m = WorldManifest.Parse(File.ReadAllText(manPath));
+            GameObject mapRoot = MapRoots.All(scene).FirstOrDefault(g => g.name == "GW2_" + m.MapFileId);
+            if (mapRoot == null) return "prop colours: no GW2_" + m.MapFileId + " root";
+            return ApplyTo(mapRoot, m);
+        }
+
+        /// WP14 (2026-11-20): the colours of @p m's placements on the props under @p root (a map root, or a homestead layer
+        /// root whose layer import had no colour step). Any rebuild of a prop's particle systems must end with this: their
+        /// start colour is where the placement's ModelColor lives (2026-11-19: Janthir Syntri's GlowCloud 2599381 went
+        /// white and huge after the 11-18 particle rebuild dropped it).
+        public static string ApplyTo(GameObject root, WorldManifest m)
+        {
+            var scene = root.scene;
             var tints = new Dictionary<string, Color>();
+            var tintBytes = new Dictionary<string, double[]>();
             foreach (WorldManifest.CellEntry c in m.Cells)
                 foreach (WorldManifest.InstanceEntry i in c.Instances)
                     if (i.Color != null && i.Model >= 0 && i.Model < m.Models.Count)
+                    {
                         tints[m.Models[i.Model].FileId + "_" + i.Prop] = Tint(i.Color);
+                        tintBytes[m.Models[i.Model].FileId + "_" + i.Prop] = i.Color;
+                    }
             if (tints.Count == 0) return "prop colours: the export has none (re-export with a castlemist from 2026-10-27 on)";
-            GameObject mapRoot = scene.GetRootGameObjects().FirstOrDefault(g => g.name == "GW2_" + m.MapFileId);
-            if (mapRoot == null) return "prop colours: no GW2_" + m.MapFileId + " root";
-            int props = 0, systems = 0, glows = 0;
+            int props = 0, systems = 0, glows = 0, meshProps = 0;
+            var mesh = new MeshTint(m);
             var mpb = new MaterialPropertyBlock();
-            foreach (Transform t in mapRoot.GetComponentsInChildren<Transform>(true))
+            foreach (Transform t in root.GetComponentsInChildren<Transform>(true))
             {
                 if (!tints.TryGetValue(t.name, out Color tint)) continue;
                 ++props;
@@ -58,10 +88,155 @@ namespace Castlemist
                     r.SetPropertyBlock(mpb);
                     ++glows;
                 }
+                if (mesh.Tint(t, tintBytes[t.name])) ++meshProps;
                 EditorUtility.SetDirty(t.gameObject);
             }
+            AssetDatabase.SaveAssets();
             EditorSceneManager.MarkSceneDirty(scene);
-            return "prop colours: " + props + " placed prop(s) tinted (" + systems + " particle system(s), " + glows + " glowing renderer(s))";
+            return "prop colours: " + props + " placed prop(s) tinted (" + systems + " particle system(s), " + glows + " glowing renderer(s), " +
+                   meshProps + " prop(s) with ModelColor meshes: " + mesh.Slots + " material slot(s), " + mesh.Made + " new tint variant(s))";
+        }
+
+        /// The mesh half (2026-11-20, see the header): material variants per placement colour.
+        sealed class MeshTint
+        {
+            readonly Dictionary<long, WorldManifest.ModelEntry> modelOf = new Dictionary<long, WorldManifest.ModelEntry>();
+            readonly Dictionary<string, MaterialsFile> filesOf = new Dictionary<string, MaterialsFile>();
+            readonly Dictionary<string, int> modeOf = new Dictionary<string, int>();   // base .mat path | model -> 0 none, 1 multiply, 2 replace
+            readonly Dictionary<string, Material> variants = new Dictionary<string, Material>();
+            public int Slots, Made;
+
+            public MeshTint(WorldManifest m)
+            {
+                foreach (WorldManifest.ModelEntry e in m.Models) modelOf[e.FileId] = e;
+            }
+
+            /// Gives @p t's mesh renderers the variants for colour @p c (B, G, R, A as stored); true when any slot reads ModelColor.
+            public bool Tint(Transform t, double[] c)
+            {
+                int us = t.name.IndexOf('_');
+                if (us <= 0 || !long.TryParse(t.name.Substring(0, us), out long fid) || !modelOf.TryGetValue(fid, out WorldManifest.ModelEntry model)) return false;
+                Color tint = PropColors.Tint(c);
+                string hex = ((int)c[2]).ToString("x2") + ((int)c[1]).ToString("x2") + ((int)c[0]).ToString("x2");
+                bool any = false;
+                foreach (Renderer r in t.GetComponentsInChildren<Renderer>(true))
+                {
+                    if (r is ParticleSystemRenderer) continue;
+                    Material[] mats = r.sharedMaterials;
+                    bool changed = false;
+                    for (int s = 0; s < mats.Length; ++s)
+                    {
+                        if (mats[s] == null) continue;
+                        Material baseMat = UntintedBase(mats[s]);
+                        int mode = Mode(baseMat, model);
+                        Material want = mode == 0 ? baseMat : Variant(baseMat, mode, tint, hex);
+                        if (mode != 0) { ++Slots; any = true; }
+                        if (want != null && want != mats[s]) { mats[s] = want; changed = true; }
+                    }
+                    if (changed) r.sharedMaterials = mats;
+                }
+                return any;
+            }
+
+            /// 0: the material's GW2 shader does not read ModelColor (or it is not a castlemist material of @p model); 1: x tint;
+            /// 2: 57644, whose _Color stands in for the tint.
+            int Mode(Material baseMat, WorldManifest.ModelEntry model)
+            {
+                string path = AssetDatabase.GetAssetPath(baseMat);
+                string ck = path + "|" + model.FileId;
+                if (modeOf.TryGetValue(ck, out int mode)) return mode;
+                mode = 0;
+                int mi = path.IndexOf("/Materials/", System.StringComparison.Ordinal);
+                if (mi > 0 && model.Materials != null && baseMat.HasProperty("_Color"))
+                {
+                    MaterialsFile f = Load(path.Substring(0, mi) + "/" + model.Materials.Replace('\\', '/'));
+                    string core = Regex.Replace(baseMat.name, "_b[0-9a-f]{8}$", "");   // a PropBlits variant: <base>_b<hash>
+                    MaterialsFile.MaterialEntry e = f == null ? null : f.Materials.FirstOrDefault(x => x.UsedByMeshes &&
+                        (core == Safe(x.FileName) || core.EndsWith("_" + Safe(x.FileName), System.StringComparison.Ordinal)));
+                    if (e != null && ReadsModelColor(e)) mode = e.Amat == 57644 ? 2 : 1;
+                }
+                modeOf[ck] = mode;
+                return mode;
+            }
+
+            MaterialsFile Load(string path)
+            {
+                if (filesOf.TryGetValue(path, out MaterialsFile f)) return f;
+                f = null;
+                if (File.Exists(path))
+                    try { f = MaterialsFile.Parse(File.ReadAllText(path), path); } catch (ManifestException) { f = null; }
+                filesOf[path] = f;
+                return f;
+            }
+
+            /// The exporter's shader facts: a ModelColor uniform in the vertex shader (passed on to the pixel shader), or in the
+            /// pixel shader feeding the lit colour. An export without facts (before WP07) tints nothing.
+            static bool ReadsModelColor(MaterialsFile.MaterialEntry e)
+            {
+                if (e.Facts == null || !e.Facts.TryGetValue("uniforms", out object uo) || !(uo is List<object> us)) return false;
+                foreach (object o in us)
+                {
+                    var u = o as Dictionary<string, object>;
+                    if (u == null || !u.TryGetValue("name", out object n) || n as string != "ModelColor") continue;
+                    string stage = u.TryGetValue("stage", out object so) ? so as string : null;
+                    if (stage == "vs") return true;
+                    if (stage == "ps" && u.TryGetValue("feeds", out object fo) && fo is List<object> feeds && feeds.Contains("lit")) return true;
+                }
+                return false;
+            }
+
+            Material Variant(Material baseMat, int mode, Color tint, string hex)
+            {
+                string basePath = AssetDatabase.GetAssetPath(baseMat);
+                string ck = basePath + "|" + mode + "|" + hex;
+                if (variants.TryGetValue(ck, out Material have)) return have;
+                int mi = basePath.IndexOf("/Materials/", System.StringComparison.Ordinal);
+                if (mi <= 0) { variants[ck] = baseMat; return baseMat; }
+                string dir = basePath.Substring(0, mi) + "/Materials/Tint";
+                if (!AssetDatabase.IsValidFolder(dir)) AssetDatabase.CreateFolder(basePath.Substring(0, mi) + "/Materials", "Tint");
+                string path = dir + "/" + baseMat.name + TintSuffix + hex + ".mat";
+                Material v = AssetDatabase.LoadAssetAtPath<Material>(path);
+                bool fresh = v == null;
+                if (fresh) v = new Material(baseMat);
+                else { v.shader = baseMat.shader; v.CopyPropertiesFromMaterial(baseMat); }
+                v.name = Path.GetFileNameWithoutExtension(path);
+                Color bc = baseMat.GetColor("_Color");
+                v.SetColor("_Color", mode == 2 ? new Color(tint.r, tint.g, tint.b, bc.a) : new Color(bc.r * tint.r, bc.g * tint.g, bc.b * tint.b, bc.a));
+                v.enableInstancing = baseMat.enableInstancing;
+                v.renderQueue = baseMat.renderQueue;
+                if (fresh) { AssetDatabase.CreateAsset(v, path); ++Made; }
+                else EditorUtility.SetDirty(v);
+                // the base's GUID in the variant's .meta (UntintedBase): a name alone is not unique (Materials/<fileId>/ folders)
+                AssetImporter imp = AssetImporter.GetAtPath(path);
+                string tag = BaseTag + AssetDatabase.AssetPathToGUID(basePath);
+                if (imp != null && imp.userData != tag) { imp.userData = tag; imp.SaveAndReimport(); }
+                variants[ck] = v;
+                return v;
+            }
+
+            static string Safe(string s)
+            {
+                if (s == null) return "";
+                foreach (char ch in Path.GetInvalidFileNameChars()) s = s.Replace(ch, '_');
+                return s.Replace('|', '_');
+            }
+        }
+
+        const string TintSuffix = "_c", BaseTag = "castlemist-tint-base:";
+
+        /// @p mat itself, or the material a tint variant (Materials/Tint/) was made from: a renderer re-tinted starts from it.
+        public static Material UntintedBase(Material mat)
+        {
+            if (mat == null) return null;
+            string p = AssetDatabase.GetAssetPath(mat);
+            if (!p.Contains("/Materials/Tint/")) return mat;
+            AssetImporter imp = AssetImporter.GetAtPath(p);
+            if (imp != null && imp.userData != null && imp.userData.StartsWith(BaseTag, System.StringComparison.Ordinal))
+            {
+                Material b = AssetDatabase.LoadAssetAtPath<Material>(AssetDatabase.GUIDToAssetPath(imp.userData.Substring(BaseTag.Length)));
+                if (b != null) return b;
+            }
+            return mat;
         }
 
         /// The stored bytes (B, G, R, A) as ModelColor x 2: 0x80 is 1.

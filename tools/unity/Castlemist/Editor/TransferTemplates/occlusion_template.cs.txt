@@ -1,0 +1,242 @@
+using UnityEditor; using UnityEditor.SceneManagement; using UnityEngine; using UnityEngine.SceneManagement; using System.Linq; using System.Collections.Generic;
+// castlemist occlusion for a transfer target (filled by OcclusionTarget.Write in GW2Porting; Occlusion.cs's rules, no Castlemist
+// script needed in the target). One mode per call, each well under 20 s; nothing is saved (the user saves).
+public class CmOcclusion {
+  static readonly string MODE="@@MODE@@"; static readonly int INDEX=@@INDEX@@;
+  const string SCENE="@@SCENE@@", ROOTS="@@ROOTS@@", HAZEMAT="@@HAZEMAT@@", HOLDER="GW2 Occlusion Areas";
+  const int CHUNK=@@CHUNK@@, TILES=@@TILES@@;
+  const float TILESIZE=@@TILESIZE@@f, OX=@@ORIGINX@@f, OZ=@@ORIGINZ@@f, CELL=@@CELL@@f, HEIGHT=@@HEIGHT@@f, MAXBOX=@@MAXBOX@@f, POINTBOX=@@POINTBOX@@f;
+  const float OCC=@@OCC@@f, OCCLARGE=@@OCCLARGE@@f, LARGEMAP=@@LARGEMAP@@f, HOLE=@@HOLE@@f, BACKFACE=@@BACKFACE@@f, BACKDROP=@@BACKDROP@@f;
+  const StaticEditorFlags OccF=StaticEditorFlags.OccluderStatic|StaticEditorFlags.OccludeeStatic;
+  static readonly string[] MovingTypes={"UdonBehaviour","GW2Demolishable","GW2ProximityDoor"};
+  static readonly string[] NotWalkLayers={"Pickup","PickupNoEnvironment","Player","PlayerLocal","MirrorReflection","UI","UiMenu","InternalUI"};
+  static Scene sc; static Material haze;
+
+  public static string Run(){
+    sc=SceneManager.GetActiveScene(); movingMemo.Clear(); haze=HAZEMAT.Length>0?AssetDatabase.LoadAssetAtPath<Material>(HAZEMAT):null;
+    if(sc.path!=SCENE||!sc.isLoaded) return "ABORT: the active scene is "+sc.path+", not "+SCENE+" (open it by hand first)";
+    if(StaticOcclusionCulling.isRunning&&MODE!="status"&&MODE!="check"&&MODE!="bake") return "ABORT: a bake is running; wait for status idle (or cancel it) before changing flags or areas | "+Status();
+    switch(MODE){
+      case "scene": return SceneWide(); case "flags": return Flags(); case "areas": return Areas(); case "spawn": return Spawn();
+      case "settings": return Settings(); case "check": return Check(); case "bake": return Bake(); case "status": return Status();
+    }
+    return "ABORT: unknown mode "+MODE;
+  }
+
+  static IEnumerable<GameObject> All(){ foreach(var g in sc.GetRootGameObjects()) foreach(var t in g.GetComponentsInChildren<Transform>(true)) yield return t.gameObject; }
+  static List<Transform> Roots(){ var names=ROOTS.Split('|'); return sc.GetRootGameObjects().Where(g=>names.Contains(g.name)).Select(g=>g.transform).ToList(); }
+  static void SetF(GameObject g, StaticEditorFlags f){ if(GameObjectUtility.GetStaticEditorFlags(g)==f) return; GameObjectUtility.SetStaticEditorFlags(g,f); if(PrefabUtility.IsPartOfPrefabInstance(g)) PrefabUtility.RecordPrefabInstancePropertyModifications(g); }
+  // "name (Full.Type)" -> "Type": the component's class name without reflection calls (the bridge's checks block type lookups).
+  static string TypeName(Object o){ string s=o.ToString(); int a=s.LastIndexOf(" ("); if(a<0||!s.EndsWith(")")) return ""; s=s.Substring(a+2,s.Length-a-3); int d=s.LastIndexOf('.'); return d<0?s:s.Substring(d+1); }
+
+  // Occlusion.cs LeftOut: the haze, the far stand-ins (switched at runtime), anything over BACKDROP across (ridges, sea, sky cards).
+  static bool LeftOut(Renderer r){
+    if(r.name=="GW2 Haze"||r.name=="GW2 Proxy") return true;
+    for(var p=r.transform.parent;p!=null;p=p.parent) if(p.name.StartsWith("GW2 Proxies")) return true;
+    if(haze!=null) foreach(var m in r.sharedMaterials) if(m==haze) return true;
+    var b=r.bounds; return Mathf.Max(b.size.x,b.size.z)>BACKDROP;
+  }
+  // SceneSetup.SeeThrough: queue >= 2450, a missing material, or a cut-out drawn earlier.
+  static bool SeeThrough(Renderer r){
+    foreach(var m in r.sharedMaterials){
+      if(m==null||m.renderQueue>=2450||m.IsKeywordEnabled("_ALPHATEST_ON")) return true;
+      if(m.HasProperty("_AlphaTest")&&m.GetFloat("_AlphaTest")>0.5f) return true;
+      if(m.HasProperty("_Mode")&&m.GetFloat("_Mode")>0.5f) return true;
+    }
+    return false;
+  }
+  static bool Plain(Renderer r){ return r!=null&&!(r is ParticleSystemRenderer)&&!(r is SkinnedMeshRenderer)&&!(r is TrailRenderer)&&!(r is LineRenderer); }
+  static HashSet<Renderer> SwitchedRenderers(){
+    var set=new HashSet<Renderer>();
+    foreach(var g in sc.GetRootGameObjects()) foreach(var c in g.GetComponentsInChildren<MonoBehaviour>(true)){
+      if(c==null||c.GetType().Name!="GW2CellSwitcher") continue;
+      var field=c.GetType().GetField("renderers"); var rs=field!=null?field.GetValue(c) as Renderer[]:null;
+      if(rs!=null) foreach(var r in rs) if(r!=null) set.Add(r);
+    }
+    return set;
+  }
+  static bool MovingComp(Component c){
+    if(c==null) return false;
+    if(c is Animator||c is Animation||c is ParticleSystem||c is SkinnedMeshRenderer||c is Rigidbody) return true;
+    string n=TypeName(c); return MovingTypes.Any(t=>n.StartsWith(t));
+  }
+  static Dictionary<Transform,bool> movingMemo=new Dictionary<Transform,bool>();
+  static bool Moving(Transform t){
+    if(t==null) return false; bool v; if(movingMemo.TryGetValue(t,out v)) return v;
+    v=t.GetComponents<Component>().Any(MovingComp)||Moving(t.parent); movingMemo[t]=v; return v;
+  }
+
+  // Whole scene, removals only (plus the terrains): backdrops / haze / stand-ins out of the bake, see-through never an occluder,
+  // BatchingStatic cleared everywhere (GPU instancing), every Terrain occluder + occludee. Other static objects keep their flags.
+  static string SceneWide(){
+    int left=0, seeThrough=0, batch=0, terr=0; var switched=SwitchedRenderers();
+    foreach(var g in All()){
+      var f=GameObjectUtility.GetStaticEditorFlags(g); var nf=f&~StaticEditorFlags.BatchingStatic; if(nf!=f) batch++;
+      if(g.GetComponent<Terrain>()!=null){ nf|=OccF; terr++; }
+      else { var r=g.GetComponent<Renderer>();
+        if(r!=null&&LeftOut(r)){ if((nf&OccF)!=0) left++; nf&=~OccF; }
+        else if(Plain(r)&&(nf&StaticEditorFlags.OccluderStatic)!=0&&(switched.Contains(r)||SeeThrough(r))){ nf&=~StaticEditorFlags.OccluderStatic; seeThrough++; } }
+      SetF(g,nf);
+    }
+    EditorSceneManager.MarkSceneDirty(sc);
+    return "occlusion scene pass: "+terr+" terrain(s) occluder+occludee, "+left+" haze / stand-in / backdrop renderer(s) taken out of the bake, "+seeThrough+" see-through renderer(s) no longer occluders, BatchingStatic cleared on "+batch;
+  }
+
+  // Occlusion.Resync's rules on the transforms [INDEX, INDEX+CHUNK) under the props root(s), in hierarchy order.
+  static string Flags(){
+    var list=new List<Transform>(); foreach(var r in Roots()) list.AddRange(r.GetComponentsInChildren<Transform>(true));
+    if(list.Count==0) return "ABORT: none of the roots "+ROOTS+" is in the scene (run the place snippet first)";
+    if(INDEX>=list.Count) return "occlusion flags: index "+INDEX+" past the end ("+list.Count+" transforms): nothing to do";
+    int end=Mathf.Min(list.Count,INDEX+CHUNK), occ=0, onlyee=0, moving=0, left=0; var switched=SwitchedRenderers();
+    var sw=System.Diagnostics.Stopwatch.StartNew();
+    for(int i=INDEX;i<end;i++){
+      var g=list[i].gameObject; var f=GameObjectUtility.GetStaticEditorFlags(g); var nf=f&~StaticEditorFlags.BatchingStatic;
+      var r=g.GetComponent<Renderer>();
+      if(Plain(r)){
+        if(Moving(g.transform)){ nf&=~OccF; moving++; }
+        else if(LeftOut(r)){ nf&=~OccF; left++; }
+        else if(switched.Contains(r)||SeeThrough(r)){ nf=(nf|StaticEditorFlags.OccludeeStatic)&~StaticEditorFlags.OccluderStatic; onlyee++; }
+        else { nf|=OccF; occ++; }
+      }
+      SetF(g,nf);
+    }
+    EditorSceneManager.MarkSceneDirty(sc);
+    return "occlusion flags "+INDEX+".."+end+" of "+list.Count+": "+occ+" occluder+occludee, "+onlyee+" occludee only (see-through), "+moving+" moving left out, "+left+" stand-in / backdrop left out ("+sw.Elapsed.TotalSeconds.ToString("F1")+" s) "+(end>=list.Count?"DONE":"MORE: run index "+end);
+  }
+
+  static bool Walkable(Collider c, HashSet<int> skipLayers, List<Transform> roots){
+    if(!c.enabled||c.isTrigger||!c.gameObject.activeInHierarchy||skipLayers.Contains(c.gameObject.layer)) return false;
+    if(c.attachedRigidbody!=null&&!c.attachedRigidbody.isKinematic) return false;
+    var b=c.bounds; if(Mathf.Max(b.size.x,b.size.z)>BACKDROP) return false;
+    if(c is TerrainCollider) return true;
+    foreach(var r in roots) if(c.transform.IsChildOf(r)) return true;
+    return false;
+  }
+  static readonly RaycastHit[] buf=new RaycastHit[64];
+  // The nearest hit on @c along the ray. Terrain: its own Raycast. Others: Physics.RaycastNonAlloc filtered to @c, as
+  // ImmersiveLighting.WalkableBoxes does (with queriesHitBackfaces on: castlemist's reversed colliders count either winding).
+  static bool Hit(Collider c,Ray ray,float len,out RaycastHit h){
+    if(c is TerrainCollider) return c.Raycast(ray,out h,len);
+    h=default(RaycastHit); bool any=false; int n=Physics.RaycastNonAlloc(ray,buf,len,~0,QueryTriggerInteraction.Ignore);
+    for(int i=0;i<n;i++) if(buf[i].collider==c&&(!any||buf[i].distance<h.distance)){ h=buf[i]; any=true; }
+    return any;
+  }
+  static int FloorDiv(int a,int b){ return a>=0?a/b:-((-a+b-1)/b); }
+
+  // Occlusion.Areas / ImmersiveLighting.WalkableBoxes for terrain tile INDEX (x = INDEX % TILES, z = INDEX / TILES): every
+  // walkable collider (terrain, props) sampled every CELL/4 m inside the tile (at least once per collider), each surface
+  // facing up or down within 45 degrees binned by (x, 2*HEIGHT storey band, z); per band the 4-connected bins boxed in
+  // tiles of at most MAXBOX, from 0.25 m over the lowest floor to HEIGHT over the highest. Replaces "Tile x_z" under HOLDER.
+  static string Areas(){
+    if(INDEX<0||INDEX>=TILES*TILES) return "ABORT: tile index "+INDEX+" outside 0.."+(TILES*TILES-1);
+    var sw=System.Diagnostics.Stopwatch.StartNew();
+    int tx=INDEX%TILES, tz=INDEX/TILES; float x0=OX+tx*TILESIZE, z0=OZ+tz*TILESIZE, x1=x0+TILESIZE, z1=z0+TILESIZE;
+    var roots=Roots(); var skip=new HashSet<int>(NotWalkLayers.Select(LayerMask.NameToLayer).Where(l=>l>=0));
+    var cols=new List<Collider>();
+    foreach(var g in sc.GetRootGameObjects()) foreach(var c in g.GetComponentsInChildren<Collider>(true)){
+      var b=c.bounds; if(b.max.x<x0||b.min.x>=x1||b.max.z<z0||b.min.z>=z1) continue;
+      if(Walkable(c,skip,roots)) cols.Add(c); }
+    var bins=new Dictionary<Vector3Int,Vector2>(); float step=CELL/4f; int rays=0;
+    bool back=Physics.queriesHitBackfaces; Physics.queriesHitBackfaces=true; Physics.SyncTransforms();
+    try{ foreach(var c in cols){
+      var b=c.bounds; float ax=Mathf.Max(b.min.x,x0), bx=Mathf.Min(b.max.x,x1), az=Mathf.Max(b.min.z,z0), bz=Mathf.Min(b.max.z,z1);
+      int nx=Mathf.Max(1,Mathf.CeilToInt((bx-ax)/step)), nz=Mathf.Max(1,Mathf.CeilToInt((bz-az)/step));
+      for(int i=0;i<nx;i++) for(int k=0;k<nz;k++){
+        float x=ax+(i+0.5f)*(bx-ax)/nx, z=az+(k+0.5f)*(bz-az)/nz; if(x<x0||x>=x1||z<z0||z>=z1) continue;
+        float top=b.max.y+1f, len=b.size.y+2f; RaycastHit h;
+        for(int s=0;s<8&&len>0f;s++){ rays++;
+          if(!Hit(c,new Ray(new Vector3(x,top,z),Vector3.down),len,out h)) break;
+          if(Mathf.Abs(h.normal.y)>=0.7f){ var key=new Vector3Int(Mathf.FloorToInt(h.point.x/CELL),Mathf.FloorToInt(h.point.y/(HEIGHT*2f)),Mathf.FloorToInt(h.point.z/CELL)); Vector2 v;
+            bins[key]=bins.TryGetValue(key,out v)?new Vector2(Mathf.Min(v.x,h.point.y),Mathf.Max(v.y,h.point.y)):new Vector2(h.point.y,h.point.y); }
+          float d=top-h.point.y+0.05f; top-=d; len-=d; } } } }
+    finally{ Physics.queriesHitBackfaces=back; }
+    var boxes=new List<Bounds>(); int tile=Mathf.Max(1,Mathf.FloorToInt(MAXBOX/CELL));
+    foreach(var band in bins.GroupBy(kv=>kv.Key.y)){
+      var left=new Dictionary<Vector2Int,Vector2>(); foreach(var kv in band) left[new Vector2Int(kv.Key.x,kv.Key.z)]=kv.Value;
+      while(left.Count>0){
+        var comp=new List<KeyValuePair<Vector2Int,Vector2>>(); var st=new Stack<Vector2Int>(); st.Push(left.Keys.First());
+        while(st.Count>0){ var q=st.Pop(); Vector2 v; if(!left.TryGetValue(q,out v)) continue; left.Remove(q); comp.Add(new KeyValuePair<Vector2Int,Vector2>(q,v));
+          st.Push(q+Vector2Int.right); st.Push(q+Vector2Int.left); st.Push(q+Vector2Int.up); st.Push(q+Vector2Int.down); }
+        foreach(var t in comp.GroupBy(c=>new Vector2Int(FloorDiv(c.Key.x,tile),FloorDiv(c.Key.y,tile)))){
+          var bb=new Bounds(); bb.SetMinMax(new Vector3(t.Min(c=>c.Key.x)*CELL,t.Min(c=>c.Value.x)+0.25f,t.Min(c=>c.Key.y)*CELL),
+                                            new Vector3((t.Max(c=>c.Key.x)+1)*CELL,t.Max(c=>c.Value.y)+HEIGHT,(t.Max(c=>c.Key.y)+1)*CELL));
+          boxes.Add(bb); } } }
+    var holder=Holder(); string name="Tile "+tx+"_"+tz; foreach(var o in holder.Cast<Transform>().Where(c=>c.name==name).ToList()) Object.DestroyImmediate(o.gameObject);
+    var tg=new GameObject(name); tg.transform.SetParent(holder,false);
+    for(int i=0;i<boxes.Count;i++) AddArea(tg.transform,"Area "+i,boxes[i]);
+    EditorSceneManager.MarkSceneDirty(sc);
+    return "occlusion areas tile "+tx+"_"+tz+" ("+INDEX+"/"+(TILES*TILES-1)+"): "+boxes.Count+" box(es) from "+cols.Count+" collider(s), "+bins.Count+" bin(s), "+rays+" ray(s) in "+sw.Elapsed.TotalSeconds.ToString("F1")+" s";
+  }
+  static Transform Holder(){ var h=sc.GetRootGameObjects().FirstOrDefault(g=>g.name==HOLDER); if(h==null){ h=new GameObject(HOLDER); if(h.scene!=sc) SceneManager.MoveGameObjectToScene(h,sc); } return h.transform; }
+  static void AddArea(Transform parent,string name,Bounds b){
+    var go=new GameObject(name); go.transform.SetParent(parent,false); go.transform.position=b.center;
+    var a=go.AddComponent<OcclusionArea>(); a.center=Vector3.zero; a.size=b.size;
+    var so=new SerializedObject(a); var p=so.FindProperty("m_IsViewVolume"); if(p!=null&&!p.boolValue){ p.boolValue=true; so.ApplyModifiedPropertiesWithoutUndo(); }
+  }
+  static List<Bounds> AreaBounds(){ var l=new List<Bounds>(); foreach(var g in sc.GetRootGameObjects()) foreach(var a in g.GetComponentsInChildren<OcclusionArea>(true)) l.Add(new Bounds(a.transform.TransformPoint(a.center),Vector3.Scale(a.size,a.transform.lossyScale))); return l; }
+
+  // The VRC scene descriptor's spawns (its own position without any), read by name and SerializedObject (no SDK types here).
+  static List<Vector3> SpawnPoints(){
+    var pts=new List<Vector3>();
+    foreach(var g in sc.GetRootGameObjects()) foreach(var mb in g.GetComponentsInChildren<MonoBehaviour>(true)){
+      if(mb==null||TypeName(mb)!="VRCSceneDescriptor") continue;
+      var p=new SerializedObject(mb).FindProperty("spawns"); int n=0;
+      if(p!=null&&p.isArray) for(int i=0;i<p.arraySize;i++){ var t=p.GetArrayElementAtIndex(i).objectReferenceValue as Transform; if(t!=null){ pts.Add(t.position); n++; } }
+      if(n==0) pts.Add(mb.transform.position); }
+    return pts;
+  }
+  // A POINTBOX cube (from 4 m under to HEIGHT over the point) around each spawn no area holds; replaces "Points" under HOLDER.
+  static string Spawn(){
+    var holder=Holder(); foreach(var o in holder.Cast<Transform>().Where(c=>c.name=="Points").ToList()) Object.DestroyImmediate(o.gameObject);
+    var areas=AreaBounds(); var pts=SpawnPoints(); if(pts.Count==0) return "occlusion spawn: no VRCSceneDescriptor in the scene";
+    var pg=new GameObject("Points"); pg.transform.SetParent(holder,false); int added=0;
+    foreach(var p in pts) if(!areas.Any(b=>b.Contains(p))){ AddArea(pg.transform,"Spawn "+added,new Bounds(p+Vector3.up*(HEIGHT*0.5f-2f),new Vector3(POINTBOX,HEIGHT+4f,POINTBOX))); added++; }
+    EditorSceneManager.MarkSceneDirty(sc);
+    return "occlusion spawn: "+pts.Count+" spawn point(s), "+added+" outside every area got a "+POINTBOX+" m cube";
+  }
+
+  static float MapSize(){
+    Bounds? b=null; System.Action<Bounds> add=x=>{ if(b==null) b=x; else { var y=b.Value; y.Encapsulate(x); b=y; } };
+    foreach(var g in sc.GetRootGameObjects()) foreach(var t in g.GetComponentsInChildren<Terrain>(true)) if(t.terrainData!=null) add(new Bounds(t.transform.position+t.terrainData.size*0.5f,t.terrainData.size));
+    foreach(var r in Roots()) foreach(var m in r.GetComponentsInChildren<MeshRenderer>(true)) if(!LeftOut(m)) add(m.bounds);
+    return b==null?0f:Mathf.Max(b.Value.size.x,b.Value.size.z);
+  }
+  static float WantOcc(float size){ return size>LARGEMAP?OCCLARGE:OCC; }
+  static string Settings(){
+    float size=MapSize(); StaticOcclusionCulling.smallestOccluder=WantOcc(size); StaticOcclusionCulling.smallestHole=HOLE; StaticOcclusionCulling.backfaceThreshold=BACKFACE;
+    return "occlusion settings (map "+size.ToString("F0")+" m across): smallest occluder "+StaticOcclusionCulling.smallestOccluder+" m, smallest hole "+HOLE+" m, backface threshold "+BACKFACE;
+  }
+  static bool SettingsOk(){ return Mathf.Approximately(StaticOcclusionCulling.smallestOccluder,WantOcc(MapSize()))&&Mathf.Approximately(StaticOcclusionCulling.smallestHole,HOLE)&&Mathf.Approximately(StaticOcclusionCulling.backfaceThreshold,BACKFACE); }
+  static int OtherLoaded(){ int n=0; for(int i=0;i<SceneManager.sceneCount;i++){ var s=SceneManager.GetSceneAt(i); if(s.isLoaded&&s!=sc) n++; } return n; }
+
+  static string Check(){
+    var fails=new List<string>(); int seeOcc=0, batch=0, backOcc=0, otherOcc=0; var roots=Roots();
+    foreach(var g in All()){
+      var f=GameObjectUtility.GetStaticEditorFlags(g); if((f&StaticEditorFlags.BatchingStatic)!=0) batch++;
+      if((f&StaticEditorFlags.OccluderStatic)==0) continue; var r=g.GetComponent<Renderer>(); if(!Plain(r)) continue;
+      if(SeeThrough(r)) seeOcc++; if(LeftOut(r)) backOcc++;
+      if(!roots.Any(x=>g.transform.IsChildOf(x))) otherOcc++; }
+    if(roots.Count==0) fails.Add("no props root ("+ROOTS+")");
+    if(seeOcc>0) fails.Add(seeOcc+" see-through occluder(s)"); if(backOcc>0) fails.Add(backOcc+" haze / stand-in / backdrop occluder(s)");
+    int switchedOcc=SwitchedRenderers().Count(r=>(GameObjectUtility.GetStaticEditorFlags(r.gameObject)&StaticEditorFlags.OccluderStatic)!=0);
+    if(switchedOcc>0) fails.Add(switchedOcc+" distance-switched occluder(s) (run scene / flags)");
+    if(batch>0) fails.Add(batch+" object(s) with BatchingStatic"); if(!SettingsOk()) fails.Add("bake settings off the chosen values (run settings)");
+    var areas=AreaBounds(); if(areas.Count==0) fails.Add("no occlusion areas");
+    int out_=areas.Count==0?0:SpawnPoints().Count(p=>!areas.Any(b=>b.Contains(p))); if(out_>0) fails.Add(out_+" spawn(s) outside every area (run spawn)");
+    float gx1=OX+TILES*TILESIZE, gz1=OZ+TILES*TILESIZE; int offGrid=0;
+    foreach(var r in roots) foreach(var c in r.GetComponentsInChildren<Collider>(true)){ var p=c.bounds.center; if(p.x<OX||p.x>=gx1||p.z<OZ||p.z>=gz1) offGrid++; }
+    if(OtherLoaded()>0) fails.Add(OtherLoaded()+" other scene(s) loaded (the bake would take them in)");
+    return "occlusion check: "+(fails.Count==0?"PASS":"FAIL: "+string.Join("; ",fails))+" | areas "+areas.Count+", static occluders outside the props root(s) left as they were: "+otherOcc+
+           ", props colliders off the terrain grid (no areas there): "+offGrid+" | "+Status();
+  }
+  static string Bake(){
+    if(StaticOcclusionCulling.isRunning) return "occlusion: a bake is already running | "+Status();
+    if(SwitchedRenderers().Any(r=>(GameObjectUtility.GetStaticEditorFlags(r.gameObject)&StaticEditorFlags.OccluderStatic)!=0)) return "ABORT: distance-switched objects are still occluders (run scene / flags first)";
+    if(AreaBounds().Count==0) return "ABORT: no occlusion areas (run areas for every tile and spawn first)";
+    if(!SettingsOk()) return "ABORT: bake settings off the chosen values (run settings first)";
+    if(OtherLoaded()>0) return "ABORT: close the other loaded scene(s) first: the bake takes every loaded scene in";
+    bool started=StaticOcclusionCulling.GenerateInBackground();
+    return "occlusion bake "+(started?"started in the background (save the scene when status says idle with data)":"did not start")+" | "+Status();
+  }
+  static string Status(){ return "occlusion: "+(StaticOcclusionCulling.isRunning?"baking":"idle")+", umbraDataSize "+StaticOcclusionCulling.umbraDataSize+" bytes"; }
+}

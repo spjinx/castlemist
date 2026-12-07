@@ -1,0 +1,44 @@
+if (EditorApplication.isPlayingOrWillChangePlaymode) return "refused: play mode";
+string D = "Assets/Guildstone/SyntriKit/Detail", F = D + "/Tinted", SP = System.IO.Path.GetDirectoryName(Application.dataPath) + "/GuildstoneBackup/det_flowers/";
+var sb = new System.Text.StringBuilder();
+// protos.json: parse minimal by hand (name, fid, tint, smin, smax)
+var txt = System.IO.File.ReadAllText(SP + "protos.json");
+var protos = new System.Collections.Generic.List<string[]>();
+foreach (System.Text.RegularExpressions.Match m in System.Text.RegularExpressions.Regex.Matches(txt, @"[{]""name"": ""([^""]+)"", ""fid"": ([0-9]+), ""tint"": [[]([^]]+)[]], ""n"": [0-9]+, ""smin"": ([0-9.e-]+), ""smax"": ([0-9.e-]+)[}]"))
+  protos.Add(new[] { m.Groups[1].Value, m.Groups[2].Value, m.Groups[3].Value, m.Groups[4].Value, m.Groups[5].Value });
+// 1. base detail prefab per model (bake from the kit FBX like the existing ones)
+foreach (var p in protos) { string fid = p[1]; string pp = D + "/" + fid + ".prefab"; if (AssetDatabase.LoadAssetAtPath<GameObject>(pp)) continue;
+  var fbx = AssetDatabase.LoadAssetAtPath<GameObject>("Assets/Guildstone/SyntriKit/models/" + fid + "/" + fid + ".fbx"); if (!fbx) { sb.Append("no fbx " + fid + "; "); continue; }
+  var cis = new System.Collections.Generic.List<CombineInstance>(); var mats = new System.Collections.Generic.List<Material>();
+  foreach (var mf in fbx.GetComponentsInChildren<MeshFilter>(true)) { var r = mf.GetComponent<MeshRenderer>(); if (!mf.sharedMesh || !r) continue;
+    for (int s = 0; s < mf.sharedMesh.subMeshCount; ++s) { cis.Add(new CombineInstance { mesh = mf.sharedMesh, subMeshIndex = s, transform = fbx.transform.worldToLocalMatrix * mf.transform.localToWorldMatrix }); mats.Add(r.sharedMaterials[Mathf.Min(s, r.sharedMaterials.Length - 1)]); } }
+  var mesh = new Mesh { name = "syntri_detail_" + fid }; mesh.CombineMeshes(cis.ToArray(), false, true); mesh.RecalculateBounds();
+  AssetDatabase.CreateAsset(mesh, D + "/" + fid + "_mesh.asset");
+  var go = new GameObject(fid); go.AddComponent<MeshFilter>().sharedMesh = mesh; go.AddComponent<MeshRenderer>().sharedMaterials = mats.ToArray();
+  PrefabUtility.SaveAsPrefabAsset(go, pp); Object.DestroyImmediate(go); sb.Append("baked " + fid + " v" + mesh.vertexCount + " subs " + mesh.subMeshCount + "; "); }
+// 2. variant prefabs
+var tmpl = Terrain.activeTerrains[0].terrainData.detailPrototypes[0];
+var newProtos = new System.Collections.Generic.Dictionary<string, DetailPrototype>();
+foreach (var p in protos) { string pp = F + "/" + p[0] + ".prefab"; var go = AssetDatabase.LoadAssetAtPath<GameObject>(pp);
+  if (!go) { var src = AssetDatabase.LoadAssetAtPath<GameObject>(D + "/" + p[1] + ".prefab"); if (!src) continue;
+    var t = System.Array.ConvertAll(p[2].Split(','), float.Parse); var tint = new Color(t[0], t[1], t[2], 1);
+    var sm = src.GetComponent<MeshRenderer>().sharedMaterials; var nm = new Material[sm.Length];
+    for (int i = 0; i < sm.Length; ++i) { if (tint == Color.white) { nm[i] = sm[i]; continue; } string mp = F + "/" + sm[i].name + "_" + p[0] + ".mat"; var mm = AssetDatabase.LoadAssetAtPath<Material>(mp); if (!mm) { mm = new Material(sm[i]); mm.SetColor("_Color", tint); AssetDatabase.CreateAsset(mm, mp); } nm[i] = mm; }
+    var inst = (GameObject)PrefabUtility.InstantiatePrefab(src); PrefabUtility.UnpackPrefabInstance(inst, PrefabUnpackMode.Completely, InteractionMode.AutomatedAction); inst.GetComponent<MeshRenderer>().sharedMaterials = nm; inst.name = p[0];
+    PrefabUtility.SaveAsPrefabAsset(inst, pp); Object.DestroyImmediate(inst); go = AssetDatabase.LoadAssetAtPath<GameObject>(pp); }
+  var dp = new DetailPrototype(tmpl); dp.prototype = go; dp.minWidth = dp.minHeight = float.Parse(p[3]) * 0.0254f; dp.maxWidth = dp.maxHeight = float.Parse(p[4]) * 0.0254f; newProtos[p[0]] = dp; }
+AssetDatabase.SaveAssets();
+// 3. tiles
+int tilesDone = 0, placed = 0;
+foreach (var t in Terrain.activeTerrains) { if (tilesDone >= 1) break; var parts = t.name.Split(' ')[1]; string tf = SP + "tile_" + parts + ".txt"; if (!System.IO.File.Exists(tf)) continue;
+  var td = t.terrainData; var names = System.Array.ConvertAll(System.IO.File.ReadAllText(tf).Split('\n'), q => q.Trim()); var raw = System.IO.File.ReadAllBytes(SP + "tile_" + parts + ".bin");
+  var ps = new System.Collections.Generic.List<DetailPrototype>(td.detailPrototypes); var have = new System.Collections.Generic.HashSet<string>(); foreach (var q in ps) have.Add(q.prototype.name);
+  int res = td.detailResolution; var oldLayers = new System.Collections.Generic.List<int[,]>(); for (int l = 0; l < ps.Count; ++l) oldLayers.Add(td.GetDetailLayer(0, 0, res, res, l));
+  var add = new System.Collections.Generic.List<KeyValuePair<int, int>>();
+  for (int n = 0; n < names.Length; ++n) { if (have.Contains(names[n]) || !newProtos.ContainsKey(names[n])) continue; ps.Add(newProtos[names[n]]); add.Add(new KeyValuePair<int, int>(ps.Count - 1, n)); }
+  if (add.Count == 0) continue;
+  Undo.RegisterCompleteObjectUndo(td, "Add flower details"); td.detailPrototypes = ps.ToArray();
+  for (int l = 0; l < oldLayers.Count; ++l) td.SetDetailLayer(0, 0, l, oldLayers[l]);
+  foreach (var kv in add) { var g = new int[res, res]; int off = kv.Value * 1024 * 1024; for (int y = 0; y < 1024; ++y) for (int x = 0; x < 1024; ++x) { int c = raw[off + y * 1024 + x]; g[y, x] = c; placed += c; } td.SetDetailLayer(0, 0, kv.Key, g); }
+  EditorUtility.SetDirty(td); AssetDatabase.SaveAssetIfDirty(td); ++tilesDone; }
+return "protos " + protos.Count + " tiles " + tilesDone + " instances " + placed + " | " + sb;

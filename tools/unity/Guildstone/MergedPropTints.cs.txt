@@ -1,0 +1,31 @@
+if (EditorApplication.isPlayingOrWillChangePlaymode) return "refused: play mode";
+bool write = SessionState.GetBool("cm_mtint_write", false);
+// GW2 placement colours (B,G,R stored; here RRGGBB), Guildstone world positions
+var cols = new System.Collections.Generic.Dictionary<string, System.Collections.Generic.List<KeyValuePair<Vector3, string>>>();
+foreach (var line in System.IO.File.ReadAllLines("C:/UnityProjects/GuildstoneBackup/prop_colours_syntri.txt")) { var a = line.Split('|'); var l = new System.Collections.Generic.List<KeyValuePair<Vector3, string>>();
+  foreach (var p in a[1].Split(';')) { var f = p.Split(','); l.Add(new KeyValuePair<Vector3, string>(new Vector3(float.Parse(f[0]), float.Parse(f[1]), float.Parse(f[2])), f[3])); } cols[a[0]] = l; }
+// bases with tint variants (their shader reads ModelColor)
+const string TF = "Assets/Guildstone/SyntriKit/Materials/Tint";
+var variants = new System.Collections.Generic.Dictionary<string, Material>(System.StringComparer.OrdinalIgnoreCase); var bases = new System.Collections.Generic.HashSet<string>(System.StringComparer.OrdinalIgnoreCase);
+var rx = new System.Text.RegularExpressions.Regex("^(.*)_c([0-9A-Fa-f]{6})$");
+foreach (var g in AssetDatabase.FindAssets("t:Material", new[] { TF })) { var m = AssetDatabase.LoadAssetAtPath<Material>(AssetDatabase.GUIDToAssetPath(g)); var mm = rx.Match(m.name); if (!mm.Success) continue; variants[m.name] = m; bases.Add(mm.Groups[1].Value); }
+int touched = 0; int subs = 0, changed = 0, mixed = 0, none = 0, created = 0; var sb = new System.Text.StringBuilder(); var byCol = new System.Collections.Generic.Dictionary<string, int>();
+if (write) Undo.SetCurrentGroupName("Merged prop tints");
+foreach (var r in Object.FindObjectsByType<MeshRenderer>(FindObjectsInactive.Include, FindObjectsSortMode.None)) { var mf = r.GetComponent<MeshFilter>(); if (!mf || !mf.sharedMesh) continue; bool inMerged = false; for (var tp = r.transform; tp != null; tp = tp.parent) if (tp.name.StartsWith("Merged")) { inMerged = true; break; } if (!inMerged) continue; var mats = r.sharedMaterials; bool dirty = false;
+  for (int s = 0; s < mats.Length && s < mf.sharedMesh.subMeshCount; ++s) { var m = mats[s]; if (!m || !bases.Contains(m.name)) continue; ++subs;
+    string fid = m.name.Split('_')[0]; if (!cols.TryGetValue(fid, out var pl)) { ++none; continue; }
+    var lb = mf.sharedMesh.GetSubMesh(s).bounds; var wb = new Bounds(r.transform.TransformPoint(lb.center), Vector3.zero);
+    for (int k = 0; k < 8; ++k) wb.Encapsulate(r.transform.TransformPoint(lb.center + Vector3.Scale(lb.extents, new Vector3((k & 1) == 0 ? -1 : 1, (k & 2) == 0 ? -1 : 1, (k & 4) == 0 ? -1 : 1))));
+    wb.Expand(1f); var cnt = new System.Collections.Generic.Dictionary<string, int>();
+    foreach (var kv in pl) if (wb.Contains(kv.Key)) { cnt.TryGetValue(kv.Value, out int c); cnt[kv.Value] = c + 1; }
+    if (cnt.Count == 0) { ++none; continue; } if (cnt.Count > 1) ++mixed;
+    string best = null; int bn = 0; foreach (var kv in cnt) if (kv.Value > bn) { bn = kv.Value; best = kv.Key; }
+    string vn = m.name + "_c" + best.ToLower(); byCol.TryGetValue(vn, out int bc); byCol[vn] = bc + 1;
+    if (!write) { ++changed; continue; }
+    if (!variants.TryGetValue(vn, out var v)) { if (AssetDatabase.LoadAssetAtPath<Material>(TF + "/" + vn + ".mat") != null || System.IO.File.Exists(TF + "/" + vn + ".mat")) { ++none; continue; } v = new Material(m) { name = vn }; var rgb = new Color(System.Convert.ToInt32(best.Substring(0, 2), 16) / 255f * 2, System.Convert.ToInt32(best.Substring(2, 2), 16) / 255f * 2, System.Convert.ToInt32(best.Substring(4, 2), 16) / 255f * 2, 1);
+      v.SetColor("_Color", rgb); AssetDatabase.CreateAsset(v, TF + "/" + vn + ".mat"); variants[vn] = v; ++created; }
+    mats[s] = v; dirty = true; ++changed; }
+  if (dirty) { r.sharedMaterials = mats; EditorUtility.SetDirty(r); if (++touched >= 20) break; } }
+if (write) { AssetDatabase.SaveAssets(); UnityEditor.SceneManagement.EditorSceneManager.MarkSceneDirty(UnityEditor.SceneManagement.EditorSceneManager.GetActiveScene()); }
+foreach (var kv in byCol) if (sb.Length < 2500) sb.Append(kv.Key + " x" + kv.Value + "; ");
+return "write " + write + " tintable submeshes " + subs + " tinted " + changed + " (mixed colours " + mixed + ") no coloured placement " + none + " variants created " + created + " | " + sb;

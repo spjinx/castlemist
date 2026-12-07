@@ -1,0 +1,108 @@
+"""Writes Castlemist/Shaders/GW2 Impostor Bake.shader from GW2.shader (2026-11-22).
+
+Amplify Impostors' custom baking (Bake Preset > Bake Shader): the baker copies each source material's
+properties onto a temporary material of the bake shader and draws its pass 0 with eight colour targets;
+target k becomes the preset's output k. Its default baker wants a deferred pass, which Castlemist/GW2
+does not have, so GW2 props baked black / untextured. This shader is the adapter: the GW2 Properties
+block verbatim (every material value carries over by name) and one pass that calls GW2Core's own
+CM_Surface / CM_Colours / CM_Emission, so UV selectors, the packed map, dyes, placement tints, detail
+mods and cut-outs bake as the map draws them. Outputs (the default preset's order, so Amplify's stock
+runtime shaders read them):
+    0 albedo (rgb), alpha      1 world normal x 0.5 + 0.5 (rgb), clip depth (a)
+    2 specular (rgb), smoothness (a)      3 occlusion (rgb; GW2 has none: 1)      4 emission (rgb)
+Wind (CM_Vegetation) and waves are left out of the bake's vertex stage: the pose is the rest pose.
+An _Unlit material bakes its drawn colour as emission. Run it after any change to GW2.shader:
+
+    python tools/unity/make_impostor_bake_shader.py
+"""
+import pathlib
+
+HERE = pathlib.Path(__file__).resolve().parent / "Castlemist" / "Shaders"
+SRC, DST = HERE / "GW2.shader", HERE / "GW2 Impostor Bake.shader"
+
+PASS = r'''    SubShader
+    {
+        Tags { "RenderType" = "Opaque" }
+
+        Pass
+        {
+            Name "Unlit"
+            ZWrite On
+            ZTest LEqual
+            Cull [_Cull]
+
+            CGPROGRAM
+            #pragma target 4.0
+            #pragma vertex vertBake
+            #pragma fragment fragBake
+            #pragma multi_compile_fwdbase
+            #pragma skip_variants DYNAMICLIGHTMAP_ON LIGHTMAP_ON DIRLIGHTMAP_COMBINED SHADOWS_SCREEN SHADOWS_SHADOWMASK LIGHTMAP_SHADOW_MIXING VERTEXLIGHT_ON LIGHTPROBE_SH
+            #define CM_PASS_FORWARDBASE
+            #include "GW2Core.cginc"
+
+            // GW2Core's vert without the wind, the waves, the outfit toggles and the mesh particle data: the rest pose.
+            v2f vertBake(appdata v)
+            {
+                v2f o;
+                UNITY_INITIALIZE_OUTPUT(v2f, o);
+                UNITY_SETUP_INSTANCE_ID(v);
+                UNITY_INITIALIZE_VERTEX_OUTPUT_STEREO(o);
+                o.pos = UnityObjectToClipPos(v.vertex);
+                o.worldPos = mul(unity_ObjectToWorld, v.vertex).xyz;
+                o.worldNormal = UnityObjectToWorldNormal(v.normal);
+                o.worldTangent = float4(UnityObjectToWorldDir(v.tangent.xyz), v.tangent.w * unity_WorldTransformParams.w);
+                CM_AnimatedUVs(v, o.uv01, o.uv23);
+                o.uv4 = float4(CM_Animate(v.uv4, _UVAnim4), 0, 0);
+                o.ptcA = 0;
+                o.color = v.color;
+                o.screenPos = ComputeScreenPos(o.pos);
+                COMPUTE_EYEDEPTH(o.screenPos.z);
+                return o;
+            }
+
+            void fragBake(v2f i, fixed facing : VFACE,
+                out half4 o0 : SV_Target0, out half4 o1 : SV_Target1, out half4 o2 : SV_Target2, out half4 o3 : SV_Target3,
+                out half4 o4 : SV_Target4, out half4 o5 : SV_Target5, out half4 o6 : SV_Target6, out half4 o7 : SV_Target7,
+                out float outDepth : SV_Depth)
+            {
+                // The bake's cameras are orthographic: the view direction is the frame's, not a ray from a point.
+                float3 viewDir = normalize(UNITY_MATRIX_V[2].xyz);
+                float f = facing > 0 ? 1.0 : -1.0;
+                CMSurface s = CM_Surface(i, f, viewDir);   // clips the cut-out and the alpha test itself
+                half3 specColor; half oneMinusReflectivity, outAlpha;
+                half3 diff = CM_Colours(s, specColor, oneMinusReflectivity, outAlpha);
+                half3 emission = CM_Emission(i.uv01, i.uv23);
+                if (_Unlit > 0.5) { emission = fragBaseInner(i, facing).rgb; diff = 0; specColor = 0; }
+                o0 = half4(diff, 1);
+                o1 = half4(normalize(s.normal) * 0.5 + 0.5, i.pos.z);
+                o2 = half4(specColor, s.smoothness);
+                o3 = half4(1, 1, 1, 0);
+                o4 = half4(emission, 0);
+                o5 = 0; o6 = 0; o7 = 0;
+                outDepth = i.pos.z;
+            }
+            ENDCG
+        }
+    }
+}
+'''
+
+
+def main() -> int:
+    s = SRC.read_text(encoding="utf-8")
+    nl = "\r\n" if "\r\n" in s else "\n"
+    s = s.replace("\r\n", "\n")
+    if s.count('Shader "Castlemist/GW2"') != 1 or s.count("\n    SubShader\n") != 1:
+        raise SystemExit("GW2.shader changed: expected one shader name and one SubShader")
+    head = s[s.index('Shader "Castlemist/GW2"'):s.index("\n    SubShader\n") + 1]
+    head = head.replace('Shader "Castlemist/GW2"', 'Shader "Hidden/Castlemist/GW2 Impostor Bake"')
+    out = ("// GENERATED by tools/unity/make_impostor_bake_shader.py from GW2.shader: do not edit.\n"
+           "// Amplify Impostors custom bake shader for Castlemist/GW2 materials (see the generator's header).\n\n"
+           + head + PASS)
+    DST.write_text(out.replace("\n", nl), encoding="utf-8", newline="")
+    print(f"wrote {DST} ({out.count(chr(10))} lines)")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

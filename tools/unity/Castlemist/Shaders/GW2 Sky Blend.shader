@@ -39,6 +39,7 @@ Shader "Castlemist/GW2 Sky Blend"
             }
             fixed4 frag(v2f i) : SV_Target
             {
+                UNITY_SETUP_STEREO_EYE_INDEX_POST_VERTEX(i);
                 float3 d = normalize(i.dir);
                 // Skybox/Panoramic's ToRadialCoords: longitude atan2(z, x), latitude acos(y)
                 float2 uv = float2(0.5 - atan2(d.z, d.x) / (2 * UNITY_PI), 1 - acos(clamp(d.y, -1, 1)) / UNITY_PI);

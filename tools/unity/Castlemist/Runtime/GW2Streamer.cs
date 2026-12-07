@@ -26,6 +26,10 @@ namespace Castlemist
         public float hysteresis = 4f;      // metres past the cell edge before switching
         public float checkInterval = 0.25f;
         public bool itemsOn = true;
+        // Set only on the exported build scene. Avoid unregistering every lamp and registering
+        // the spawn lamps again as the player joins.
+        public bool hasBuiltVisibility;
+        public int builtCell = -1;
 
         int current = -2;                  // -1: outside the grid
         int[] stamp;
@@ -35,6 +39,25 @@ namespace Castlemist
         void Start()
         {
             stamp = new int[items != null ? items.Length : 0];
+            if (cellsX <= 0 || cellsZ <= 0 || cellSize <= 0 || cellStart == null || cellItems == null ||
+                cellStart.Length != cellsX * cellsZ + 1 || cellStart[0] != 0 || cellStart[cellStart.Length - 1] != cellItems.Length)
+            {
+                for (int i = 0; i < stamp.Length; ++i) if (items[i] != null) items[i].SetActive(false);
+                stamp = null;
+                return;
+            }
+            if (hasBuiltVisibility && builtCell >= 0 && builtCell < cellsX * cellsZ)
+            {
+                tick = 1;
+                for (int k = cellStart[builtCell]; k < cellStart[builtCell + 1]; ++k)
+                {
+                    int i = cellItems[k];
+                    if (i >= 0 && i < stamp.Length) stamp[i] = tick;
+                }
+                current = builtCell;
+                nextCheck = 0f;
+                return;
+            }
             // Everything is saved on (the package registers what is active); off until a cell wants it.
             for (int i = 0; i < stamp.Length; ++i) if (items[i] != null) items[i].SetActive(false);
             current = -2;
@@ -78,6 +101,7 @@ namespace Castlemist
             for (int k = cellStart[cell]; k < cellStart[cell + 1]; ++k)
             {
                 int i = cellItems[k];
+                if (i < 0 || i >= stamp.Length) continue;
                 stamp[i] = tick;
                 if (items[i] != null && !items[i].activeSelf) items[i].SetActive(true);
             }
@@ -85,6 +109,7 @@ namespace Castlemist
                 for (int k = cellStart[current]; k < cellStart[current + 1]; ++k)
                 {
                     int i = cellItems[k];
+                    if (i < 0 || i >= stamp.Length) continue;
                     if (stamp[i] != tick && items[i] != null) items[i].SetActive(false);
                 }
             current = cell;

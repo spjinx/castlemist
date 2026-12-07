@@ -178,6 +178,68 @@ namespace Castlemist
             lods[n - 2].screenRelativeTransitionHeight = Mathf.Clamp(s, cull + 1e-6f, Mathf.Max(prev * 0.999f, cull + 2e-6f));
         }
 
+        /// 2026-11-11 (the user: "fix whatever lods you made- they all literally have holes in them"): off. The simplified
+        /// level keeps UV0 only, and the GW2 shader reads its masks and cut-outs from the other UV sets (uv1 from
+        /// TEXCOORD4), so the level cut holes; the textured cell proxies (CellProxies, from 60 m) do its job now.
+        public static bool Enabled = false;
+
+        [MenuItem("Castlemist/Remove Generated LOD Levels (in place)")]
+        static void StripMenu() { Debug.Log("CASTLEMIST " + StripAll()); }
+
+        /// Every generated level taken off: the prefabs of the open map and its homestead layers, and the scene's
+        /// placements. Merges and proxies built from them need rebuilding after. Safe to run again.
+        public static string StripAll()
+        {
+            int prefabs = 0, scene = 0;
+            // The scene first: a placement with its own LOD array (cull scaling, OVERRIDE_LOD) drops the level while its
+            // renderers still exist to recognise it; the objects themselves go with the prefab below.
+            LODGroup[] groups = Object.FindObjectsByType<LODGroup>(FindObjectsInactive.Include, FindObjectsSortMode.None);
+            foreach (LODGroup lg in groups)
+            {
+                LOD[] ls = lg.GetLODs();
+                if (GeneratedLevels(ls) == 0) continue;
+                var keep = new LOD[ls.Length - 1];
+                Array.Copy(ls, keep, keep.Length);
+                keep[keep.Length - 1].screenRelativeTransitionHeight = ls[ls.Length - 1].screenRelativeTransitionHeight;
+                lg.SetLODs(keep);
+                EditorUtility.SetDirty(lg);
+                ++scene;
+            }
+            foreach (string folder in BuildSize.OpenMapFolders())
+            {
+                if (!AssetDatabase.IsValidFolder(folder + "/Prefabs")) continue;
+                foreach (string g in AssetDatabase.FindAssets("t:Prefab", new[] { folder + "/Prefabs" }))
+                {
+                    string path = AssetDatabase.GUIDToAssetPath(g);
+                    var asset = AssetDatabase.LoadAssetAtPath<GameObject>(path);
+                    if (asset == null || !asset.GetComponentsInChildren<MeshRenderer>(true).Any(r => IsGenerated(r))) continue;
+                    GameObject contents = PrefabUtility.LoadPrefabContents(path);
+                    try
+                    {
+                        bool any = false;
+                        foreach (LODGroup lg in contents.GetComponentsInChildren<LODGroup>(true)) any |= Strip(lg.gameObject);
+                        if (any) { PrefabUtility.SaveAsPrefabAsset(contents, path); ++prefabs; }
+                    }
+                    finally { PrefabUtility.UnloadPrefabContents(contents); }
+                }
+            }
+            // Anything left with an emptied last level (its renderers gone with the prefab's): drop the level.
+            foreach (LODGroup lg in groups)
+            {
+                if (lg == null) continue;
+                LOD[] ls = lg.GetLODs();
+                if (ls.Length < 2 || ls[ls.Length - 1].renderers.Any(r => r != null)) continue;
+                var keep = new LOD[ls.Length - 1];
+                Array.Copy(ls, keep, keep.Length);
+                keep[keep.Length - 1].screenRelativeTransitionHeight = ls[ls.Length - 1].screenRelativeTransitionHeight;
+                lg.SetLODs(keep);
+                EditorUtility.SetDirty(lg);
+            }
+            EditorSceneManager.MarkSceneDirty(EditorSceneManager.GetActiveScene());
+            AssetDatabase.SaveAssets();
+            return "generated LOD levels removed from " + prefabs + " prefab(s) and " + scene + " scene placement(s)";
+        }
+
         /// Removes an earlier generated level and its objects from @p root; true when there was one.
         public static bool Strip(GameObject root)
         {
@@ -206,6 +268,7 @@ namespace Castlemist
         /// One simplified level after @p root's last (see the header); false when it has none to add.
         public static bool Extend(GameObject root, string exportRoot)
         {
+            if (!Enabled) return false;
             LODGroup lg = root.GetComponent<LODGroup>();
             if (lg == null) return false;
             LOD[] lods = lg.GetLODs();
@@ -251,13 +314,26 @@ namespace Castlemist
             ModelLods.LevelOf(r.name, out b);
             var go = new GameObject(b + "_LOD" + level);
             Transform t = go.transform;
-            t.SetParent(r.transform.parent, false);
-            t.localPosition = r.transform.localPosition;
-            t.localRotation = r.transform.localRotation;
-            t.localScale = r.transform.localScale;
+            if (r.transform.parent != null)
+            {
+                t.SetParent(r.transform.parent, false);
+                t.localPosition = r.transform.localPosition;
+                t.localRotation = r.transform.localRotation;
+                t.localScale = r.transform.localScale;
+            }
+            else
+            {
+                // 2026-11-10: the renderer is the prefab's root (GW1 single-mesh models): a parentless clone went
+                // into the open scene instead of the prefab, unscaled at the origin. Put it under the root itself.
+                t.SetParent(r.transform, false);
+                t.localPosition = Vector3.zero;
+                t.localRotation = Quaternion.identity;
+                t.localScale = Vector3.one;
+            }
             go.layer = r.gameObject.layer;
             go.tag = r.gameObject.tag;
-            GameObjectUtility.SetStaticEditorFlags(go, GameObjectUtility.GetStaticEditorFlags(r.gameObject));
+            // WP12 (2026-11-20): a generated lower LOD is only an occludee (a simplified mesh must not hide what the full one shows)
+            GameObjectUtility.SetStaticEditorFlags(go, GameObjectUtility.GetStaticEditorFlags(r.gameObject) & ~StaticEditorFlags.OccluderStatic & ~StaticEditorFlags.BatchingStatic);
             go.AddComponent<MeshFilter>().sharedMesh = low;
             var mr = go.AddComponent<MeshRenderer>();
             // Static flags include ContributeGI, but a new renderer defaults to Lightmaps.

@@ -38,7 +38,7 @@ namespace Castlemist
         {
             var scene = EditorSceneManager.GetActiveScene();
             string root = Path.GetDirectoryName(scene.path).Replace('\\', '/');
-            GameObject mapRoot = scene.GetRootGameObjects().FirstOrDefault(g => g.name.StartsWith("GW2_", StringComparison.Ordinal) && !g.name.EndsWith("_Environment", StringComparison.Ordinal));
+            GameObject mapRoot = MapRoots.All(scene).FirstOrDefault(g => g.name.StartsWith("GW2_", StringComparison.Ordinal) && !g.name.EndsWith("_Environment", StringComparison.Ordinal));
             if (mapRoot == null || !long.TryParse(mapRoot.name.Substring(4), out long mapId)) return "map markers: no GW2_<id> root";
             if (!WikiMaps.Maps.TryGetValue(mapId, out WikiMaps.MapInfo info)) return "map markers: map " + mapId + " has no map / continent rect (WikiMaps.Maps)";
             Transform panel = Object.FindObjectsOfType<Transform>(true).FirstOrDefault(t => t.name == WaypointMap.PanelName);

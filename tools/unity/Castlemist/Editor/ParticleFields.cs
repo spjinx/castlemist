@@ -51,6 +51,13 @@ namespace Castlemist
                 string name = Str(f, "name") ?? "field";
                 int count = (int)Num(f, "particleCount", 0);
                 if (count <= 0) continue;
+                // 2026-11-10: flag 0x10 picks the client's second shader table (0x14258af60, not read); drawn with the type-1/2
+                // billboard, Comosus Isle's Godrays_16 (type 0, 25-38 m cards) became sweeping white lines. Not built until read.
+                if (((int)Num(f, "flags", 0) & 0x10) != 0)
+                {
+                    warnings.Add("particle field " + name + ": flag 0x10 (the client's second shader table, not read): not built");
+                    continue;
+                }
                 string tex = texturePath(f);
                 Texture2D texture = tex != null ? AssetDatabase.LoadAssetAtPath<Texture2D>(tex) : null;
                 if (texture == null) { warnings.Add("particle field " + name + ": texture " + (tex ?? "null") + " not found: not built"); continue; }

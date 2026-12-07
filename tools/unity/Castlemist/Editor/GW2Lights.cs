@@ -17,6 +17,7 @@
 // Intensities and the falloff are castlemist's choices. Rerunning replaces what it made.
 using System.Collections.Generic;
 using System.IO;
+using System.Linq;
 using UnityEditor;
 using UnityEngine;
 
@@ -35,15 +36,21 @@ namespace Castlemist
             if (m.MapLights.Count == 0) return 0;
             var parent = new GameObject(MapLightsName);
             parent.transform.SetParent(mapRoot.transform, false);
-            int made = 0, subtractive = 0, twins = 0;
-            // 2026-10-27: Mad King's Labyrinth's lght stores every light twice (each of its 108 groups:
-            // two lights identical in every field); one Light each.
-            var seen = new HashSet<string>();
-            foreach (WorldManifest.MapLight l in m.MapLights)
+            int made = 0, subtractive = 0, zero = 0, twins = 0, outside = 0;
+            Dictionary<int, string> names = Names(m);
+            double[] bounds = MapBounds(m);
+            for (int idx = 0; idx < m.MapLights.Count; ++idx)
             {
-                if (!(l.Intensity > 0) || l.Far <= 0) { if (l.Intensity < 0) ++subtractive; continue; }
-                if (!seen.Add(TwinKey(l))) { ++twins; continue; }
-                var go = new GameObject(LightName(l, made));
+                WorldManifest.MapLight l = m.MapLights[idx];
+                if (!names.TryGetValue(idx, out string name))
+                {
+                    if (l.Intensity < 0) ++subtractive;
+                    else if (!(l.Intensity > 0) || l.Far <= 0) ++zero;
+                    else ++twins;
+                    continue;
+                }
+                if (OutOfBounds(l, bounds)) { ++outside; continue; }   // keeps its name: the numbering (layers) is unchanged
+                var go = new GameObject(name);
                 go.transform.SetParent(LayerParent(parent.transform, l.Layers), false);
                 go.transform.localPosition = new Vector3((float)l.Unity[0], (float)l.Unity[1], (float)l.Unity[2]);
                 var light = go.AddComponent<Light>();
@@ -61,7 +68,54 @@ namespace Castlemist
             if (subtractive > 0)
                 warnings.Add("lights: " + subtractive + " subtractive map light(s) skipped (negative intensity: no Unity counterpart)");
             if (twins > 0) warnings.Add("lights: " + twins + " map light(s) stored twice in the map file: placed once");
+            if (zero > 0) warnings.Add("lights: " + zero + " map light(s) with zero intensity or reach skipped");
+            if (outside > 0) warnings.Add("lights: " + outside + " map light(s) whose reach ends before the map's cells skipped");
             return made;
+        }
+
+        /// WP10 (2026-11-20): the map's cells in map-root-local Unity space (the MapLight.Unity frame): x0, z0, x1, z1; null without
+        /// cell rects. Syntri stores 2 lights far outside its map (its light streamer grid was 239 x 820 cells because of them).
+        public static double[] MapBounds(WorldManifest m)
+        {
+            double x0 = double.MaxValue, z0 = double.MaxValue, x1 = double.MinValue, z1 = double.MinValue;
+            foreach (WorldManifest.CellEntry c in m.Cells)
+            {
+                if (c.Rect == null) continue;
+                foreach (double[] corner in new[] { new[] { c.Rect[0], c.Rect[1], 0.0 }, new[] { c.Rect[2], c.Rect[3], 0.0 } })
+                {
+                    double[] u = m.MapToUnity(corner);
+                    x0 = System.Math.Min(x0, u[0]); x1 = System.Math.Max(x1, u[0]); z0 = System.Math.Min(z0, u[2]); z1 = System.Math.Max(z1, u[2]);
+                }
+            }
+            return x1 > x0 ? new[] { x0, z0, x1, z1 } : null;
+        }
+
+        /// True when @p l's reach (its far distance) ends before the map's cells.
+        public static bool OutOfBounds(WorldManifest.MapLight l, double[] b)
+        {
+            if (b == null || l.Unity == null) return false;
+            double x = l.Unity[0], z = l.Unity[2], r = System.Math.Max(l.Far, 0);
+            return x < b[0] - r || x > b[2] + r || z < b[1] - r || z > b[3] + r;
+        }
+
+        /// The name MapLights gives each manifest light it places, by its index in m.MapLights: "Point <k>" / "Spot <k>", k
+        /// counting the lights placed. Skipped: subtractive / zero lights, and twins (2026-10-27: Mad King's Labyrinth's lght
+        /// stores every light twice; each of its 108 groups is two lights identical in every field). WP10 (2026-11-20): the
+        /// one numbering; MapLayers replayed it without the twin skip, so on a map with twins every layered light after the
+        /// first twin was looked up under the wrong name (Lowland Shore: 8 layer lights in the wrong group).
+        public static Dictionary<int, string> Names(WorldManifest m)
+        {
+            var names = new Dictionary<int, string>();
+            var seen = new HashSet<string>();
+            int made = 0;
+            for (int idx = 0; idx < m.MapLights.Count; ++idx)
+            {
+                WorldManifest.MapLight l = m.MapLights[idx];
+                if (!(l.Intensity > 0) || l.Far <= 0) continue;
+                if (!seen.Add(TwinKey(l))) continue;
+                names[idx] = LightName(l, made++);
+            }
+            return names;
         }
 
         static string TwinKey(WorldManifest.MapLight l)
@@ -69,6 +123,52 @@ namespace Castlemist
             string V(double[] v) { return v == null ? "-" : string.Join(",", System.Array.ConvertAll(v, x => x.ToString("R"))); }
             return V(l.Unity) + "|" + V(l.Color) + "|" + l.Intensity.ToString("R") + "|" + l.Far.ToString("R") + "|" + l.Spot + "|" + V(l.UnityDirection) +
                    "|" + (l.Layers == null ? "-" : string.Join(",", l.Layers));
+        }
+
+        /// 2026-11-11: the decorations' effect lights on every homestead layer already in the open scene (layers
+        /// imported before ImportLayer had a lights step). The layer's export folder is found by its homestead.json
+        /// name. Returns a one-line report. Safe to run again (ModelLights replaces).
+        [MenuItem("Castlemist/Homestead Decoration Lights (in place)")]
+        static void LayerLightsMenu() { Debug.Log("CASTLEMIST " + HomesteadLayerLights()); }
+
+        public static string HomesteadLayerLights()
+        {
+            var parts = new List<string>();
+            var folderOf = new Dictionary<string, string>();
+            foreach (string f in AssetDatabase.GetSubFolders("Assets/Castlemist_Exports"))
+            {
+                string hj = f + "/homestead.json";
+                if (!File.Exists(hj)) continue;
+                if (MiniJson.Parse(File.ReadAllText(hj)) is Dictionary<string, object> d && d.TryGetValue("name", out object n) && n is string ns)
+                    folderOf[HomesteadLayers.Prefix + ns] = f;
+            }
+            var layers = Object.FindObjectsByType<Transform>(FindObjectsInactive.Include, FindObjectsSortMode.None)
+                .Where(t => t.name.StartsWith(HomesteadLayers.Prefix, System.StringComparison.Ordinal) && t.parent != null).ToList();   // before ModelLights destroys old lights
+            foreach (Transform layer in layers)
+            {
+                if (layer == null || !layer.name.StartsWith(HomesteadLayers.Prefix, System.StringComparison.Ordinal) || layer.parent == null) continue;
+                if (!folderOf.TryGetValue(layer.name, out string root) || !File.Exists(root + "/manifest.json")) { parts.Add(layer.name + ": no export folder"); continue; }
+                WorldManifest m = WorldManifest.Parse(File.ReadAllText(root + "/manifest.json"));
+                int made = 0;
+                foreach (WorldManifest.CellEntry c in m.Cells)
+                {
+                    Transform props = layer.Find("Cell_" + c.Id + "/Props");
+                    if (props == null) continue;
+                    foreach (WorldManifest.InstanceEntry i in c.Instances)
+                    {
+                        if (i.Model < 0 || i.Model >= m.Models.Count) continue;
+                        WorldManifest.ModelEntry e = m.Models[i.Model];
+                        if (e.Materials == null) continue;
+                        Transform inst = props.Find(e.FileId + "_" + i.Prop);
+                        if (inst == null) continue;
+                        string dir = Path.GetDirectoryName(root + "/" + e.Materials).Replace(Path.DirectorySeparatorChar, (char)47);
+                        made += ModelLights(inst.gameObject, ParticleEffects.SidecarFor(dir, e.FileId));
+                    }
+                }
+                parts.Add(layer.name.Substring(HomesteadLayers.Prefix.Length) + " " + made);
+            }
+            UnityEditor.SceneManagement.EditorSceneManager.MarkSceneDirty(UnityEditor.SceneManagement.EditorSceneManager.GetActiveScene());
+            return "homestead decoration lights: " + string.Join(", ", parts);
         }
 
         /// Adds @p inst's effect lights from its particle sidecar at their bones (replacing earlier

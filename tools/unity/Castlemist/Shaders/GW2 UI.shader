@@ -106,6 +106,7 @@ Shader "Castlemist/GW2 UI"
 
             fixed4 frag(v2f i) : SV_Target
             {
+                UNITY_SETUP_STEREO_EYE_INDEX_POST_VERTEX(i);
                 half4 tex = tex2D(_MainTex, i.texcoord) + _TextureSampleAdd;
                 if (_Stroke > 0.5) tex = half4(1, 1, 1, tex.r * tex.a);
                 half4 col = tex * i.color;
