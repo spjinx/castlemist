@@ -1,4 +1,18 @@
 ---
+id: gw2-texture-upload
+type: research
+title: "Texture upload"
+topics:
+  - textures
+  - materials-shaders
+confidence: unassessed
+validation: unassessed
+provenance:
+  - legacy research note (pre-vault); sources stated in the body
+implementation:
+  - tools/ida_restore_symbols.py
+  - tools/structs/gw2_ida_types.h
+samples: []
 name: gw2-texture-upload
 description: "Decoded pixels to GPU texture — BgfxTexture.cpp traced end to end, the DdiTexture layout with both format fields, and the lock/staging protocol"
 metadata:

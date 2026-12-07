@@ -1,0 +1,11 @@
+filters:
+  and:
+    - type == "sample"
+views:
+  - type: table
+    name: Reference samples
+    order:
+      - file.name
+      - kind
+      - archive_ids
+      - used_by

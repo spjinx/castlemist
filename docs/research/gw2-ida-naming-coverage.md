@@ -1,4 +1,20 @@
 ---
+id: gw2-ida-naming-coverage
+type: research
+title: "IDB naming coverage"
+topics:
+  - tooling
+confidence: unassessed
+validation: unassessed
+provenance:
+  - legacy research note (pre-vault); sources stated in the body
+implementation:
+  - tools/ida_restore_symbols.py
+  - tools/structs/gw2_ida_types.h
+  - tools/structs/gw2_ida_types_granny.h
+  - tools/structs/gw2_ida_types_subsystems.h
+  - tools/gw2_ida_symbols.json
+samples: []
 name: gw2-ida-naming-coverage
 description: "Exactly how far the IDB naming pass has got — what is finished, what is deliberately left, and the prioritised worklist for the remaining register temporaries"
 metadata:

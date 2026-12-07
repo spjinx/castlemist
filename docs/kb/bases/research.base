@@ -1,0 +1,21 @@
+filters:
+  and:
+    - type == "research"
+views:
+  - type: table
+    name: Research notes
+    order:
+      - file.name
+      - topics
+      - confidence
+      - validation
+      - implementation
+  - type: table
+    name: Needs assessment
+    filters:
+      or:
+        - confidence == "unassessed"
+        - validation == "unassessed"
+    order:
+      - file.name
+      - topics

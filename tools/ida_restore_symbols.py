@@ -32,6 +32,13 @@ upgraded and re-orders variables, re-export rather than trusting a stale file.
 import json
 import os
 import re
+import sys
+
+try:  # IDA-free file safety (atomic writes), beside this script
+    import ida_safe_io
+except ImportError:
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    import ida_safe_io
 
 import ida_dirtree
 import ida_funcs
@@ -224,7 +231,8 @@ def restore(path=JSON_PATH, do_lvars=True):
             n_lab += len(rec["labels"])
             cf = ida_hexrays.decompile(ea)   # re-read after the label edit
         lvars = list(cf.get_lvars())
-        for idx_s, name in rec["lvars"].items():
+        # a record may carry labels and no "lvars" map at all (T02-F11)
+        for idx_s, name in (rec.get("lvars") or {}).items():
             idx = int(idx_s)
             if idx >= len(lvars):
                 continue
@@ -469,26 +477,32 @@ def export_symbols(path=JSON_PATH):
             continue
         rec["name"] = idc.get_func_name(ea)
         rec["comment"] = ida_funcs.get_func_cmt(f, True) or ""
-        rec["lvars"] = {}
-        rec["labels"] = {}
+        # T02-F11: each map is replaced only once its new contents were read, so a decompilation
+        # that fails this time keeps the names and labels already backed up.
+        rec.setdefault("lvars", {})
+        rec.setdefault("labels", {})
         try:
             cf = ida_hexrays.decompile(ea)
         except Exception:
             continue
+        lvars = {}
         for i, v in enumerate(cf.get_lvars()):
             if v.name and not GENERIC.fullmatch(v.name):
-                rec["lvars"][str(i)] = v.name
+                lvars[str(i)] = v.name
                 n_lv += 1
+        rec["lvars"] = lvars
         # user labels are keyed by Hex-Rays label number; walk the stored map
+        labels = {}
         stored = ida_hexrays.restore_user_labels(ea)
         if stored:
             it = ida_hexrays.user_labels_begin(stored)
             while it != ida_hexrays.user_labels_end(stored):
                 num = ida_hexrays.user_labels_first(it)
                 name = ida_hexrays.user_labels_second(it)
-                rec["labels"][str(num)] = name
+                labels[str(num)] = name
                 n_lab += 1
                 it = ida_hexrays.user_labels_next(it)
+        rec["labels"] = labels
     for ea_s, rec in doc.get("data", {}).items():
         ea = int(ea_s, 16)
         rec["name"] = idc.get_name(ea)
@@ -496,8 +510,7 @@ def export_symbols(path=JSON_PATH):
     for ea_s in doc.get("inline_comments", {}):
         ea = int(ea_s, 16)
         doc["inline_comments"][ea_s] = idc.get_cmt(ea, 1) or idc.get_cmt(ea, 0) or ""
-    with open(path, "w", encoding="utf-8") as fh:
-        json.dump(doc, fh, indent=1, ensure_ascii=False)
+    ida_safe_io.write_json_atomic(path, doc, indent=1, ensure_ascii=False)   # never half-written (T02-F05)
     print(f"exported {len(doc['functions'])} functions ({added} newly discovered), "
           f"{n_lv} local variable names, {n_lab} labels -> {path}")
 

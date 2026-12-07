@@ -1,4 +1,18 @@
 ---
+id: gw2mcp-server
+type: research
+title: "gw2mcp-server"
+topics:
+  - textures
+  - archive-structures
+  - binary-formats
+  - tooling
+confidence: unassessed
+validation: unassessed
+provenance:
+  - legacy research note (pre-vault); sources stated in the body
+implementation: []
+samples: []
 name: gw2mcp-server
 description: gw2mcp/ is the MCP server wrapping the GW2 RE tooling (dat/decompress/atex/packfile)
 metadata: 
@@ -8,13 +22,19 @@ metadata:
   modified: 2026-07-24T13:06:17.885Z
 ---
 
-`gw2app/gw2mcp/` is a self-contained MCP server (built 2026-07-08, verified against the real 87 GB Gw2.dat) exposing the reverse-engineered GW2 tooling as Claude tools.
+`gw2app/gw2mcp/` is a self-contained MCP server (built 2026-07-08, verified against the real 87 GB Gw2.dat) exposing the reverse-engineered GW2 tooling as MCP tools.
 
 Architecture: heavy work stays in C++ via a headless CLI `native/gw2dat_cli.exe` (vendors gw2dat.cpp, cmp_decompress_method0.hpp, gw2_atex.hpp, BinaryParser.cpp); a thin FastMCP Python layer `server/server.py` shells out to it. 9 tools: gw2_info, gw2_list_entries, gw2_lookup, gw2_resolve, gw2_sniff, gw2_extract, gw2_decode_texture (ATEX→PNG), gw2_parse_packfile (uses templates/gw2_packfile.json), gw2_decode_strs. STRS decoding is Python (`server/strs.py`, ported from `strs_decode.py`) run over the C++-decompressed bytes.
 
 **Two ID namespaces that collide** (source of user confusion): `baseId` == physical MFT index (used directly, `--index`/`--base-id`); `fileId` == game logical id (resolved via table). Same number is often valid as both but points to different files. `gw2_resolve --id N` shows both readings. Most hand-curated ids are baseIds — prefer base_id first.
 
 **baseId is off-by-one from the MFT array index (2026-07, user-confirmed).** Correct data access from a fileId: fileId → baseId (lookup table) → real entry = **`mft_data_list[baseId - 1]`**. The fileId is the stable/correct locator; the baseId numbering is 1 higher than the MFT index where the bytes live. Verified: fileId 1793212 → baseId 222261 (=a MODL packfile!) but the real data (a DXT5 ATEX texture) is at index 222260 = baseId-1; fileId 3414834 → baseId 256755, real data at 256754. **Tool inconsistency:** `gw2_sniff`/`gw2_extract`/`gw2_decode_texture` apply the -1 and reach the right bytes; but `gw2_lookup`/`gw2_resolve` report the RAW baseId (no -1) — so resolve(1793212) mislabels it "MODL" (that's mft[222261], the neighbor). Fix those two tools to subtract 1. This was the cause of gw2gsviewer albedo decode `EXC`→black-silhouette for world models (slot0 read the wrong index); fixed in the shared DAT-access code.
+
+**Fixed 2026-12-04 (T02-F02, T08-F10).** `resolve` and `lookup` now use the same conversion as extract/sniff (`mft_row_of_base_id` / `mft_row_of_file_id` in gw2dat.h): `asBaseId`/`asFileId` read MFT row baseId - 1, `lookup --file-id` reports `mftIndex` = baseId - 1 (null when there is no row), and id 0 is rejected as a baseId and as a fileId. The "baseId == physical MFT index" sentence above is wrong; `index` is 0-based and `base_id` is 1-based.
+
+**Migration note: `lookup` JSON (2026-12-04, contract K2; CLI `lookup` and MCP `gw2_lookup`).** `mftIndex` used to repeat `baseId`; it is now the 0-based MFT row, `baseId - 1`, the value `--index` / `index=` takes. Clients must change three things: (1) a client that subtracted 1 from `mftIndex` now reads the previous entry and must stop; (2) a miss is `null`, not `0`, and `0` is a valid row (baseId 1); (3) where a baseId is meant, read `baseId`, not `mftIndex`. `lookup --file-id`: `found` is true when the fileId is in the file-id table; `found: true` with `mftIndex: null` means the table names a baseId this archive has no row for, so nothing can be extracted. `lookup --base-id` (0 refused) returns `fileIds` (possibly empty) and `mftIndex` (null when there is no row). `gw2dat_cli --help` prints the same note.
+
+**Id arguments (review I1, 2026-12-04).** Every fileId / baseId / index argument of `gw2dat_cli` (lookup, its suffix searches, resolve, extract, sniff, texture including `--full`, model, skybox, world-export and the rest) goes through one checked parser: decimal digits only, at most 4294967295. A larger value is an error (`out of range`) instead of being truncated to 32 bits: before, `--search-file-id 4294974297` answered as 7001 did. The MCP tools apply the same check before calling the CLI.
 
 Model pipeline (added 2026-07-08): `native/gw2model.hpp` walks GEOM chunk (ModelFileGeometryV1.meshes[]→ModelMeshDataV66.geometry→ModelMeshGeometryV1: verts{fvf,vertexCount,vertices[byte]}+indices[word]) and MODL materials (permutations[0].materials[].textures[].filename→fileId); decodes GrFvf per GW2_Vertex_FVF_Notes.md. CLI `model` command exports OBJ+JSON. Validated: vertexCount matches declared, OBJ bbox == minBound/maxBound. `viewer/gw2viewer.cpp` is a DX11 (MinGW, CINTERFACE+COBJMACROS, link -ld3d11 -ldxgi -ld3dcompiler -ldxguid) model viewer loading straight from the DAT; `--shot <png>` = headless one-frame capture. Renderer now does material-driven shading (notes sec.6 faithful reconstruction, NOT game DXBC): extractor reads full material (materialId/flags/sortLayer, per-texture token/flags/uvIndex, float4 constants) + tangent+bitangent from FVF tangent-frame. Roles by format heuristic (materialId/tokens are 0 on these legacy materials): 3DC/BC5→normal (tangent-space normal mapping), largest DXT→diffuse (tinted by constant), grayscale diffuse→effect (luminance→alpha, tint, alpha-blend, depth-write off). Verified: 291830 rock (surface, lit), 291982 billboard (surface), 291978 (effect, ethereal blended glow — was flat grey).
 

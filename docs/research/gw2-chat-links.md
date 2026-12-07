@@ -1,4 +1,15 @@
 ---
+id: gw2-chat-links
+type: research
+title: "gw2-chat-links"
+topics:
+  - binary-formats
+confidence: unassessed
+validation: unassessed
+provenance:
+  - legacy research note (pre-vault); sources stated in the body
+implementation: []
+samples: []
 name: gw2-chat-links
 description: "Chat link (&[base64]) decode path in Gw2.exe — Base64.cpp substrate + two link systems (classic header-dispatch vs MsgConn message-pack templates); struct for correct/complete ID extraction in castlemist"
 metadata: 

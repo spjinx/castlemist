@@ -1,3 +1,13 @@
+---
+id: plan-2026-10-22-skill-effects-stage1
+type: plan
+title: "Skill Effects, Stage 1 (castlemist export) Implementation Plan"
+topics:
+  - professions-skills
+  - visual-effects
+status: active
+---
+
 # Skill Effects, Stage 1 (castlemist export) Implementation Plan
 
 
@@ -25,9 +35,9 @@ docs/research/gw2-skill-effects.md.
   API, the arcdps skill table, Elite Insights' `EffectGUIDs.cs`, or the codename.
 - Missing data is reported (empty lists, `error` fields), never filled in.
 - Build env: `export PATH="/c/msys64/ucrt64/bin:$PATH"`, `TMP`/`TEMP` in the scratchpad;
-  configure with `-DCASTLEMIST_EXTERNAL_DIR=C:/Users/vital/Downloads/castlemist/castlemist/external`.
+  configure with `-DCASTLEMIST_EXTERNAL_DIR=<castlemist>/external`.
 - Real-dat steps use `--dat "E:/Games/gw2/Guild Wars 2/Gw2.dat"` and
-  `--index C:/Users/vital/Downloads/castlemist/castlemist/dumps/index/gw2_index.db`.
+  `--index <castlemist>/dumps/index/gw2_index.db`.
 - Spec deviations, both settled by the logs: (1) structural labels apply only to bundle
   slots (chapters get their names from the arcdps skill table); (2) the skill namespace
   comes from `--seed` skill ids (Firebrand: `44364,41714`), not from an API spec query.
@@ -222,7 +232,7 @@ docs/research/gw2-skill-effects.md.
     entry named `x` read identically.
 - [ ] **Step 2:** Run → FAIL. **Step 3:** Implement. **Step 4:** Run → PASS.
 - [ ] **Step 5:** Read the user's real log as a check:
-  `C:/Users/vital/Documents/Guild Wars 2/addons/arcdps/arcdps.cbtlogs/Standard Kitty Golem (16199)/20261022-065900.zevtc`
+  `<Documents>/Guild Wars 2/addons/arcdps/arcdps.cbtlogs/Standard Kitty Golem (16199)/20261022-065900.zevtc`
   (deflated). A temporary `CM_TEST` guarded by `std::filesystem::exists` must see build
   `"20261021"`, an agent with `elite == 62`, and at least 200 IDTOGUID events.
 - [ ] **Step 6:** Commit: `feat(skillfx): read arcdps evtc and zevtc logs`.

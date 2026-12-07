@@ -1,3 +1,12 @@
+---
+id: spec-2026-10-14-map-window-design
+type: spec
+title: "Map Window \u2014 Design (sub-project 2 of the World Engine)"
+topics:
+  - terrain-world
+status: active
+---
+
 # Map Window — Design (sub-project 2 of the World Engine)
 
 Date: 2026-10-14

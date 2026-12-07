@@ -1,4 +1,16 @@
 ---
+id: gw2-skeleton
+type: research
+title: "gw2-skeleton"
+topics:
+  - skeletons-rigs
+  - animation
+confidence: unassessed
+validation: unassessed
+provenance:
+  - legacy research note (pre-vault); sources stated in the body
+implementation: []
+samples: []
 name: gw2-skeleton
 description: GW2 model skeleton (bind pose) + embedded-animation extraction and the castlemist skeleton overlay
 metadata: 

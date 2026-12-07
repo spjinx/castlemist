@@ -1,3 +1,12 @@
+---
+id: plan-2026-10-29-unity-translation
+type: plan
+title: "Measured Unity Translation \u2014 Implementation Plan"
+topics:
+  - unity
+status: active
+---
+
 # Measured Unity Translation — Implementation Plan
 
 

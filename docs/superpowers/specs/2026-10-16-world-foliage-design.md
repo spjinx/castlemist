@@ -1,3 +1,12 @@
+---
+id: spec-2026-10-16-world-foliage-design
+type: spec
+title: "World Foliage \u2014 Design (sub-project 5 of the World Engine)"
+topics:
+  - terrain-world
+status: active
+---
+
 # World Foliage — Design (sub-project 5 of the World Engine)
 
 Date: 2026-10-16

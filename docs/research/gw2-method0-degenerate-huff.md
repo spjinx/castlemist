@@ -1,4 +1,17 @@
 ---
+id: gw2-method0-degenerate-huff
+type: research
+title: "gw2-method0-degenerate-huff"
+topics:
+  - archive-structures
+  - binary-formats
+  - tooling
+confidence: unassessed
+validation: unassessed
+provenance:
+  - legacy research note (pre-vault); sources stated in the body
+implementation: []
+samples: []
 name: gw2-method0-degenerate-huff
 description: "Method0 huffman: an all-zero code-length table decodes to symbol totalSymbolCount-1 in ZERO bits (CmpHuff.cpp) — fixed the 462 'huffman decode failed' entries"
 metadata: 

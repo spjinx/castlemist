@@ -1,3 +1,12 @@
+---
+id: spec-2026-10-29-unity-translation-design
+type: spec
+title: "Measured Unity Translation \u2014 Design (Particle Browser sub-project D)"
+topics:
+  - unity
+status: active
+---
+
 # Measured Unity Translation — Design (Particle Browser sub-project D)
 
 Date: 2026-10-29

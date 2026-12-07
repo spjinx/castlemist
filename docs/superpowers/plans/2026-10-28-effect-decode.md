@@ -1,3 +1,12 @@
+---
+id: plan-2026-10-28-effect-decode
+type: plan
+title: "Effect Decode, Complete \u2014 Implementation Plan"
+topics:
+  - binary-formats
+status: active
+---
+
 # Effect Decode, Complete — Implementation Plan
 
 
@@ -23,10 +32,10 @@
 Ghidra command (used by every RE step):
 ```
 JAVA_HOME="C:/Program Files/Eclipse Adoptium/jdk-21.0.1.12-hotspot" \
-"$GHIDRA/support/analyzeHeadless.bat" 'C:\Users\vital' gw2re -process Gw2-64.exe -noanalysis -readOnly \
+"$GHIDRA/support/analyzeHeadless.bat" "$USERPROFILE" gw2re -process Gw2-64.exe -noanalysis -readOnly \
   -scriptPath '<worktree>\tools\ghidra' -postScript DecompStringRefs.java OUT.c 8 <substr>...
 ```
-(`$GHIDRA` = `C:/Users/vital/Downloads/ghidra_12.1.3_PUBLIC_20260817/ghidra_12.1.3_PUBLIC`; a new `DecompAt.java` call takes addresses.)
+(`$GHIDRA` = `<ghidra install>`; a new `DecompAt.java` call takes addresses.)
 
 ## Review Focus
 

@@ -1,0 +1,55 @@
+WP01 ctest baseline (2026-11-19, build/debug, branch exhaustive-import, user's uncommitted WIP in tree, before any WP01 change)
+ctest -j 8: 42 of 43 passed.
+
+Failing ctest tests:
+  16 - exportgltf   (sub-test: variants_validate; 241 passed, 1 failed)
+
+Note: cm_test_dat ("dat", #8) passes here because GW2_TEST_DAT is unset, so its dat-backed sub-tests skip (the 13 known dat failures need the dat).
+
+Second baseline run with the dat-backed tests enabled (GW2_TEST_DAT=E:/Games/gw2/Guild Wars 2/Gw2.dat,
+GW2_TEST_TEMPLATE=dumps/packfile/gw2_packfile.json, GW2_TEST_INDEX_DB=dumps/index/gw2_index.db), ctest -j 4 -V:
+  93% tests passed, 3 tests failed out of 43
+Failing ctest tests:
+  8 - dat (Failed)
+  10 - world_dat (Failed)
+  16 - exportgltf (Failed)
+Failing sub-tests (binary#: name):
+  8:   FAIL  a_rigged_model_arrives_with_its_skeleton_and_clips
+  8:   FAIL  decodes_asnd_audio_into_a_playable_clip
+  8:   FAIL  decodes_atep_and_ateu_like_atex
+  8:   FAIL  decodes_atex_textures_to_rgba
+  8:   FAIL  decodes_png_and_webp_stills
+  8:   FAIL  decodes_strs_string_tables
+  8:   FAIL  effect_read_failures_stay_contained_1450970
+  8:   FAIL  passes_a_standalone_dds_through_in_its_native_format
+  8:   FAIL  recognises_a_cntc_content_datastore
+  8:   FAIL  recognises_models_and_builds_them_when_a_template_is_loaded
+  8:   FAIL  spirit_vale
+  8:   FAIL  spirit_vale_foliage
+  8:   FAIL  splits_an_abnk_bank_into_several_clips
+  8:   FAIL  texture_full_prefers_the_high_res_copy
+  10:   FAIL  collision_matches_reference
+  10:   FAIL  props_match_reference
+  10:   FAIL  zon2_reads_three_maps
+  10:   FAIL  zones_phase1_acceptance
+  16:   FAIL  variants_validate
+Per-binary totals:
+  1: 36 passed, 0 failed, 0 skipped
+  2: 39 passed, 0 failed, 0 skipped
+  3: 65 passed, 0 failed, 0 skipped
+  4: 48 passed, 0 failed, 0 skipped
+  5: 35 passed, 0 failed, 0 skipped
+  6: 8 passed, 0 failed, 0 skipped
+  7: 44 passed, 0 failed, 0 skipped
+  8: 31 passed, 14 failed, 5 skipped
+  9: 142 passed, 0 failed, 0 skipped
+  10: 30 passed, 4 failed, 1 skipped
+  11: 9 passed, 0 failed, 0 skipped
+  12: 40 passed, 0 failed, 0 skipped
+  13: 22 passed, 0 failed, 0 skipped
+  14: 21 passed, 0 failed, 0 skipped
+  15: 36 passed, 0 failed, 0 skipped
+  16: 241 passed, 1 failed, 0 skipped
+  40: 89 passed, 0 failed, 0 skipped
+  41: 104 passed, 0 failed, 0 skipped
+  42: 67 passed, 0 failed, 0 skipped

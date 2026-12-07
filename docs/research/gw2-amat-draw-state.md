@@ -1,4 +1,16 @@
 ---
+id: gw2-amat-draw-state
+type: research
+title: "AMAT effect selection and draw state, re-anchored"
+topics:
+  - materials-shaders
+confidence: unassessed
+validation: unassessed
+provenance:
+  - legacy research note (pre-vault); sources stated in the body
+implementation:
+  - tools/viewer/gw2bgfx/selftest.cpp
+samples: []
 name: gw2-amat-draw-state
 description: "Re-anchored effect selection and draw-state composition (BgfxShader.cpp / BgfxDraw.cpp) — the token chain, the quality walk, the uniform<->constants pairing rule, and four corrections to the older notes"
 metadata:

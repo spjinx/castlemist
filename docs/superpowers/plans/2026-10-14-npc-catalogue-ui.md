@@ -1,3 +1,12 @@
+---
+id: plan-2026-10-14-npc-catalogue-ui
+type: plan
+title: "NPC Catalogue \u2014 Stage 3 (UI) Implementation Plan"
+topics:
+  - binary-formats
+status: active
+---
+
 # NPC Catalogue — Stage 3 (UI) Implementation Plan
 
 

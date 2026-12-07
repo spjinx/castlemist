@@ -1,3 +1,12 @@
+---
+id: spec-2026-10-07-vrchat-model-export-design
+type: spec
+title: "Export for VRChat (Model) \u2014 Design"
+topics:
+  - vrchat-worlds
+status: active
+---
+
 # Export for VRChat (Model) — Design
 
 Date: 2026-10-07

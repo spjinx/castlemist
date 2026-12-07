@@ -1,4 +1,16 @@
 ---
+id: gw2-map-loader-gates
+type: research
+title: "gw2-map-loader-gates"
+topics:
+  - terrain-world
+  - tooling
+confidence: unassessed
+validation: unassessed
+provenance:
+  - legacy research note (pre-vault); sources stated in the body
+implementation: []
+samples: []
 name: gw2-map-loader-gates
 description: "CMapLoader (VdfLoad.cpp) state machine RE'd: 13 states, which ones are server-gated, and the exact patch points to force an offline map load without login"
 metadata: 

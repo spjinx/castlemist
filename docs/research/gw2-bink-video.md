@@ -1,6 +1,17 @@
 ---
+id: gw2-bink-video
+type: research
+title: "gw2-bink-video"
+topics:
+  - audio
+confidence: unassessed
+validation: unassessed
+provenance:
+  - legacy research note (pre-vault); sources stated in the body
+implementation: []
+samples: []
 name: gw2-bink-video
-description: "GW2 Bink cinematics (KB2i/KB2j) play in castlemist via the game's own bink2w64.dll + old 2.7d headers; single-keyframe encoding makes seeks expensive"
+description: "GW2 Bink cinematics (KB2i/KB2j) play in castlemist via the game's own bink2w64.dll + castlemist's own interop declarations; single-keyframe encoding makes seeks expensive"
 metadata: 
   node_type: memory
   type: project
@@ -10,9 +21,9 @@ metadata:
 
 **GW2 cinematics = Bink 2 in the dat.** Magic `KB2i` / `KB2j`, 1920x1080 @30 fps, 1 audio track, ~100 MB decompressed each. Samples: baseId 611275 (KB2i, 2674 f), 745724 (KB2j, 1135 f), 646122 (KB2j, 2246 f), 645137 (KB2j, 4689 f / 156 s). Bink header is the standard 44-byte layout: magic@0, size-8@4, frames@8, largestFrame@12, w@20, h@24, fpsNum@28, fpsDen@32, flags@36, tracks@40.
 
-**Old headers + new DLL WORKS (verified end to end).** Declarations from the Bink **2.7d** SDK (`bink_2_7d.h` + `radtypes_2_7d.h`, 2017, vendored to `castlemist/third_party/bink2/`); decoding by **`gw2app/gw2_dat_dlls/bink2w64.dll` = Bink 2.7p/1.3009 (2019)**, pulled out of Gw2.dat (BINARIES 'MZx', baseId 140117 / fileId 1247272). ABI is stable across the 2.7 series — `sizeof(BINK)==1744` for both — and only the newer runtime decodes the KB2i/KB2j revisions GW2 ships. **No .lib is linked**: `src/video_player.cpp` (`gw2vid`) resolves every entry point with GetProcAddress, so a missing DLL degrades to "no video preview" instead of a load failure. Search order: `$GW2_BINK_DLL` → exe dir → `gw2_dat_dlls/` → `../gw2_dat_dlls/` (a copy already sits next to castlemist.exe). Needs **`-I third_party/bink2` and `-lversion`** added to the build recipe in [[castlemist-app]].
+**2026-12-04 update:** the 2.7d SDK headers are gone from the repo. castlemist now declares the interface it calls in its own `src/media/bink_interop.h` (static_asserts pin `sizeof`==1744 and each read offset; proven identical to the 2.7d layout before removal, and decode output was byte-identical before/after). Historical note follows. **Old headers + new DLL WORKS (verified end to end).** Declarations from the Bink **2.7d** SDK (`bink_2_7d.h` + `radtypes_2_7d.h`, 2017, vendored to `castlemist/third_party/bink2/`); decoding by **`gw2app/gw2_dat_dlls/bink2w64.dll` = Bink 2.7p/1.3009 (2019)**, pulled out of Gw2.dat (BINARIES 'MZx', baseId 140117 / fileId 1247272). ABI is stable across the 2.7 series — `sizeof(BINK)==1744` for both — and only the newer runtime decodes the KB2i/KB2j revisions GW2 ships. **No .lib is linked**: `src/video_player.cpp` (`gw2vid`) resolves every entry point with GetProcAddress, so a missing DLL degrades to "no video preview" instead of a load failure. Search order: `$GW2_BINK_DLL` → exe dir → `gw2_dat_dlls/` → `../gw2_dat_dlls/` (a copy already sits next to castlemist.exe). At the time it needed `-I third_party/bink2` and `-lversion` in the direct-build recipe in [[castlemist-app]]; that recipe is historical. Today the CMake build (`docs/building.md`) needs no Bink headers, and the DLL is extracted from Gw2.dat to `dumps/binaries/` (`docs/generating-data.md`), which is where the player looks after `$GW2_BINK_DLL`.
 
-**Runtime facts.** `BINKFROMMEMORY` opens the already-decompressed `ExtractedEntry::decompressed` **in place** — no temp file, no second 100 MB copy; therefore the player MUST be closed before that buffer is replaced (`stop_video()` runs in apply_extracted_entry, on_entry_selected, do_open_file, and the failed-extract path). Sound: `BinkSetSoundSystem(BinkOpenXAudio2, 0)` succeeds (DirectSound/WaveOut are the fallbacks) + `BinkSetSoundTrack(1,&0)` + `BINKSNDTRACK`. Perf at 1080p: **~6.1 ms decode + ~2.3 ms BGRA convert per frame**, i.e. 90 frames play in exactly 3.00 s — huge headroom. `BinkWait()` is the clock, so `pump()` is non-blocking and a 8 ms WM_TIMER drives playback.
+**Runtime facts.** `BINKFROMMEMORY` opens the already-decompressed `ExtractedEntry::decompressed` **in place** — no temp file, no second 100 MB copy; therefore the player MUST be closed before that buffer is replaced (`stop_video()` runs in apply_extracted_entry, on_entry_selected, do_open_file, and the failed-extract path). Sound: XAudio2 is registered with `BinkSetSoundSystem2(BinkOpenXAudio2, 0, 0)` -- its selector takes two arguments, so the one-argument `BinkSetSoundSystem` must not be used for it (an earlier build did, and it happened to return success) -- with DirectSound/WaveOut through `BinkSetSoundSystem` as the fallbacks + `BinkSetSoundTrack(1,&0)` + `BINKSNDTRACK`. Perf at 1080p: **~6.1 ms decode + ~2.3 ms BGRA convert per frame**, i.e. 90 frames play in exactly 3.00 s — huge headroom. `BinkWait()` is the clock, so `pump()` is non-blocking and a 8 ms WM_TIMER drives playback.
 
 **SEEKING IS EXPENSIVE — and BINKGOTOQUICK is WRONG here.** ArenaNet encodes these with a **single key frame**: `BinkGetKeyFrame(n, BINKGETKEYPREVIOUS)` answers `1` for every n, `allkeys=0`. So an exact seek must replay the whole delta chain at **~3.2 ms/frame** (measured: frame 1337 of 2674 = 4.9 s; frame 2344 of 4689 = 7.0 s). `BINKGOTOQUICK` costs 5 ms but reconstructs against whatever is in the frame buffer — pixel-diffed against a full decode it was **47% of pixels wrong and showed a visibly different scene**; adding 30/120 catch-up frames only reached 15%/7.5% wrong, still obvious garbage. **Rejected — `BinkGoto(f+1, 0)` only.** The one honest saving: a FORWARD seek just decodes the in-between frames (cost ∝ distance); a backward seek restarts at the key frame. `seek_cost_estimate_ms()` drives a wait cursor + status text. `../archive-viewer/source/application/video_preview.cpp` (user's other Bink player, ImGui/OpenGL) does the same full `BinkGoto(frame, 0)`.
 

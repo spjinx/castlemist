@@ -1,3 +1,12 @@
+---
+id: spec-2026-10-08-skybox-export-design
+type: spec
+title: "Export Skybox (Map) \u2014 Design"
+topics:
+  - terrain-world
+status: active
+---
+
 # Export Skybox (Map) — Design
 
 Date: 2026-10-08

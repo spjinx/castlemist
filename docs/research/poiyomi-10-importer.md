@@ -1,4 +1,16 @@
 ---
+id: poiyomi-10-importer
+type: research
+title: "Poiyomi Toon 10 importer: research"
+topics:
+  - materials-shaders
+  - unity
+confidence: unassessed
+validation: unassessed
+provenance:
+  - legacy research note (pre-vault); sources stated in the body
+implementation: []
+samples: []
 name: poiyomi-10-importer
 description: "Facts for castlemist's Unity importer: Poiyomi Toon 10 shader name, VPM package, exact property names (preset, packed PBR map, emission 0-3, UV/pan), keywords and locking via ThryEditor, and the Unity editor APIs to build materials, remap the FBX and save a prefab"
 ---

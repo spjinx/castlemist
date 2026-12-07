@@ -1,4 +1,18 @@
 ---
+id: gw2-render-asset-pipeline
+type: research
+title: "Render asset pipeline \u2014 shaders, FVF, models, animation"
+topics:
+  - materials-shaders
+  - textures
+  - animation
+  - binary-formats
+confidence: unassessed
+validation: unassessed
+provenance:
+  - legacy research note (pre-vault); sources stated in the body
+implementation: []
+samples: []
 name: gw2-render-asset-pipeline
 description: "How GW2 loads shaders, models, textures and animation — the two shader sources (58 packages baked into the exe vs AMAT files from the dat) confirmed at the branch, plus the definitive GrFvf → bgfx::VertexLayout builder"
 metadata:

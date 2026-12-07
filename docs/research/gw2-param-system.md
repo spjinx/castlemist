@@ -1,4 +1,15 @@
 ---
+id: gw2-param-system
+type: research
+title: "gw2-param-system"
+topics:
+  - binary-formats
+confidence: unassessed
+validation: unassessed
+provenance:
+  - legacy research note (pre-vault); sources stated in the body
+implementation: []
+samples: []
 name: gw2-param-system
 description: "GW2 command-line param table RE'd (Param.cpp): 194 entries, 3 classes, exact storage globals + full name list; -map exists but is never read"
 metadata: 

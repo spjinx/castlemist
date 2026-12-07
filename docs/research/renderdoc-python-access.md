@@ -1,4 +1,15 @@
 ---
+id: renderdoc-python-access
+type: research
+title: "renderdoc-python-access"
+topics:
+  - tooling
+confidence: unassessed
+validation: unassessed
+provenance:
+  - legacy research note (pre-vault); sources stated in the body
+implementation: []
+samples: []
 name: renderdoc-python-access
 description: "RenderDoc replay scripting works via `qrenderdoc.exe --python`, NOT via importing renderdoc.pyd; wrapped as the local \"renderdoc\" MCP server"
 metadata: 

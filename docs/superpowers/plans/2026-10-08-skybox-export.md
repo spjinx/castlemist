@@ -1,3 +1,12 @@
+---
+id: plan-2026-10-08-skybox-export
+type: plan
+title: "Export Skybox (Map) Implementation Plan"
+topics:
+  - terrain-world
+status: active
+---
+
 # Export Skybox (Map) Implementation Plan
 
 

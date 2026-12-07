@@ -1,4 +1,15 @@
 ---
+id: gw2-login-flow
+type: research
+title: "gw2-login-flow"
+topics:
+  - tooling
+confidence: unassessed
+validation: unassessed
+provenance:
+  - legacy research note (pre-vault); sources stated in the body
+implementation: []
+samples: []
 name: gw2-login-flow
 description: "GW2 client login/account architecture: STS(NCSoft ticket)→Portal→AuthSrv 3-gate flow, where credentials are validated, and the offline-patch route to a login/char-select screen"
 metadata: 

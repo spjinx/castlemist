@@ -1,4 +1,16 @@
 ---
+id: gw2-amat-shader-roles
+type: research
+title: "gw2-amat-shader-roles"
+topics:
+  - materials-shaders
+  - terrain-world
+confidence: unassessed
+validation: unassessed
+provenance:
+  - legacy research note (pre-vault); sources stated in the body
+implementation: []
+samples: []
 name: gw2-amat-shader-roles
 description: An AMAT holds every frame-pass shader (normal prepass / depth / colour); picking the prepass is what renders models flat green — how to tell them apart
 metadata: 

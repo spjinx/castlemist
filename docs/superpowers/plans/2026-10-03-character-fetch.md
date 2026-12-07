@@ -1,3 +1,12 @@
+---
+id: plan-2026-10-03-character-fetch
+type: plan
+title: "Character Fetch Implementation Plan"
+topics:
+  - binary-formats
+status: active
+---
+
 # Character Fetch Implementation Plan
 
 
@@ -98,7 +107,7 @@ git add CMakeLists.txt tests/CMakeLists.txt .gitignore include/castlemist/charac
 git commit -m "character: new layer with plain-JSON API key store"
 ```
 
-- [ ] **Step 7 (controller only, not a subagent): seed the user's key**
+- [ ] **Step 7 (by hand): seed the user's key**
 
 Write `api_keys.json` at the repo root with one key named `Main` (the key the user supplied in the conversation). Confirm `git status` does not list it.
 

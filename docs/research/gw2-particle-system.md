@@ -1,4 +1,17 @@
 ---
+id: gw2-particle-system
+type: research
+title: "gw2-particle-system"
+topics:
+  - particles
+  - visual-effects
+confidence: unassessed
+validation: unassessed
+provenance:
+  - legacy research note (pre-vault); sources stated in the body
+implementation:
+  - src/fx/fx_math.cpp
+samples: []
 name: gw2-particle-system
 description: "GW2 baked particle clouds + effect lights live in MODL cloudData/lightData; emitter sim semantics (RE'd) + castlemist CPU billboard renderer"
 metadata: 

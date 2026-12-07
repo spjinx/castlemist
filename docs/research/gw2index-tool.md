@@ -1,4 +1,15 @@
 ---
+id: gw2index-tool
+type: research
+title: "gw2index-tool"
+topics:
+  - tooling
+confidence: unassessed
+validation: unassessed
+provenance:
+  - legacy research note (pre-vault); sources stated in the body
+implementation: []
+samples: []
 name: gw2index-tool
 description: gw2index — fast resumable multithreaded GW2 .dat indexer (SQLite) + query MCP
 metadata: 
@@ -51,7 +62,7 @@ Chunk walk: `pos=rd16(6)`; loop fourcc(4)+chunkSize=rd32(pos+4)+ver=rd16(pos+8),
 Schema: `entries`, `file_ids(file_id PK,base_id)`, `chunks(base_id,seq,fourcc,version,struct_variant,chunk_size)`, `meta`.
 
 **MCP** `gw2index/mcp/server.py` (FastMCP "gw2index", registered in `gw2app/.mcp.json`, env
-`GW2_INDEX_DB`→the db; **restart Claude Code to load**). Read-only SQLite. Tools:
+`GW2_INDEX_DB`→the db; **restart the MCP client to load**). Read-only SQLite. Tools:
 `idx_stats` (meta+counts+type/container histograms+compression-truth), `idx_lookup(file_id|base_id)`
 (full record+fileIds+chunks), `idx_query(type/container/compressed/false_compressed/has_error,limit,offset)`,
 `idx_find_chunk(fourcc,container?,version?)` (every entry with a chunk), `idx_chunk_variants`

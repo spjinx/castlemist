@@ -23,7 +23,7 @@ names an address, that is `Gw2-64.exe` with ASLR disabled, imagebase
 | [gw2-method0-degenerate-huff.md](gw2-method0-degenerate-huff.md) | an all-zero code-length table decodes to one symbol in **zero bits** -- this fixed 462 entries that had failed to decompress |
 | [gw2index-tool.md](gw2index-tool.md) | what the index records and why compression truth has to be verified rather than read off the flag |
 | [gw2mcp-server.md](gw2mcp-server.md) | the CLI/MCP split over the dat tooling |
-| [curated-test-ids.txt](curated-test-ids.txt) | known-good baseIds per format, the fixtures the `dat` test suite asserts against |
+| [curated-test-ids.txt](curated-test-ids.txt) | known-good fileIds per format, with their type, the fixtures the `dat` test suite asserts against |
 | [gw2-ida-naming-coverage.md](gw2-ida-naming-coverage.md) | how far the IDB naming pass got, what was deliberately left, and the prioritised worklist. Read before starting more RE |
 | [gw2-cmp-img-symbol-map.md](gw2-cmp-img-symbol-map.md) | named IDA symbols for the Compress and image-decode clusters, recovered from the binary's embedded Perforce source paths. **The addresses in the older notes are from a previous build and no longer resolve** |
 | [gw2-decode-walkthrough.md](gw2-decode-walkthrough.md) | plain-English tour of both stages, dat entry to pixels. Start here if you are not a reverse engineer |

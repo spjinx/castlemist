@@ -1,3 +1,12 @@
+---
+id: plan-2026-10-08-vrchat-stage-b-profile-fields
+type: plan
+title: "VRChat Export Stage B \u2014 Profile Fields Implementation Plan"
+topics:
+  - vrchat-worlds
+status: active
+---
+
 # VRChat Export Stage B — Profile Fields Implementation Plan
 
 

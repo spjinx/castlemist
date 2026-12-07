@@ -1,4 +1,15 @@
 ---
+id: transparency-bug
+type: research
+title: "transparency-bug"
+topics:
+  - binary-formats
+confidence: unassessed
+validation: unassessed
+provenance:
+  - legacy research note (pre-vault); sources stated in the body
+implementation: []
+samples: []
 name: castlemist-transparency-bug
 description: "castlemist's transparency failures and their two distinct root causes — the dead sortLayer gate (fixed) and the depth-test-less ground grid + StencilId-alpha blending (fixed 2026-07-29)"
 metadata:

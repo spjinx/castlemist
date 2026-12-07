@@ -1,3 +1,12 @@
+---
+id: plan-2026-10-08-world-data-core
+type: plan
+title: "World Data Core Implementation Plan"
+topics:
+  - terrain-world
+status: active
+---
+
 # World Data Core Implementation Plan
 
 

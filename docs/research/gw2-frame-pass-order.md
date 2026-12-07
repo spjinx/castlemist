@@ -1,4 +1,16 @@
 ---
+id: gw2-frame-pass-order
+type: research
+title: "gw2-frame-pass-order"
+topics:
+  - materials-shaders
+  - terrain-world
+confidence: unassessed
+validation: unassessed
+provenance:
+  - legacy research note (pre-vault); sources stated in the body
+implementation: []
+samples: []
 name: gw2-frame-pass-order
 description: "GW2 renders each model TWICE (normal prepass + material pass) linked by a screen-space light buffer at t14; opaque materials are alpha-CUTOUT at 0.25, never alpha-blended"
 metadata: 

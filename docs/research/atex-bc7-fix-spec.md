@@ -1,3 +1,17 @@
+---
+id: atex-bc7-fix-spec
+type: research
+title: "ATEX Decoder Fix Specification \u2014 `gw2_atex.hpp`"
+topics:
+  - textures
+confidence: unassessed
+validation: unassessed
+provenance:
+  - legacy research note (pre-vault); sources stated in the body
+implementation: []
+samples: []
+---
+
 # ATEX Decoder Fix Specification — `gw2_atex.hpp`
 
 **Target file:** `gw2_atex.hpp`

@@ -1,4 +1,17 @@
 ---
+id: gw2-material-channels
+type: research
+title: "gw2-material-channels"
+topics:
+  - materials-shaders
+  - textures
+  - vrchat-worlds
+confidence: unassessed
+validation: unassessed
+provenance:
+  - legacy research note (pre-vault); sources stated in the body
+implementation: []
+samples: []
 name: gw2-material-channels
 description: What each texture channel holds, per AMAT shader family, read off the game's own pixel shaders; the shader-profile table for the VRChat model export, and where the spec's default rules are wrong
 metadata:

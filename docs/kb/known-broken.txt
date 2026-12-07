@@ -1,0 +1,16 @@
+# Legacy broken links found when the vault was created (2026-12-04). Each line is an exact
+# validator message. Fix the link and delete the line; the validator warns when a line is no longer needed.
+# castlemist-app.md describes an older source layout (castlemist/, gw2mcp/) that no longer exists.
+docs/research/castlemist-app.md: broken link (castlemist/include/entry_extractor.h)
+docs/research/castlemist-app.md: broken link (gw2mcp/viewer/gw2viewer.cpp)
+docs/research/castlemist-app.md: broken link (gw2mcp/native/gw2model.hpp)
+docs/research/castlemist-app.md: broken link (castlemist/include/model_renderer.h)
+docs/research/castlemist-app.md: broken link (gw2mcp/viewer/gw2gsviewer.cpp)
+docs/research/castlemist-app.md: broken link (castlemist/src/entry_extractor.cpp)
+docs/research/castlemist-app.md: broken link (castlemist/include/entry_extractor.h)
+docs/research/castlemist-app.md: broken link (castlemist/src/model_renderer.cpp)
+docs/research/castlemist-app.md: broken link (castlemist/include/model_renderer.h)
+docs/research/castlemist-app.md: broken link (GW2CURATED.txt)
+docs/research/gw2-animation-banks.md: broken wikilink [[gw2-ida-source-path-anchors]]
+docs/research/gw2-uniform-hash.md: broken link (states)
+docs/superpowers/plans/wp07-results.md: broken wikilink [[...]]

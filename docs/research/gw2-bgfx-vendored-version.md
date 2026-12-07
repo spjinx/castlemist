@@ -1,4 +1,16 @@
 ---
+id: gw2-bgfx-vendored-version
+type: research
+title: "Which bgfx GW2 vendors"
+topics:
+  - binary-formats
+confidence: unassessed
+validation: unassessed
+provenance:
+  - legacy research note (pre-vault); sources stated in the body
+implementation:
+  - tools/ida_restore_symbols.py
+samples: []
 name: gw2-bgfx-vendored-version
 description: "Which bgfx GW2 actually vendors — commit a476c5b9, rev 8775, API 128 — and three offsets in the binary that pin it without trusting the SHA string"
 metadata:

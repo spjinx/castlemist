@@ -1,4 +1,16 @@
 ---
+id: gw2-granny-64bit
+type: research
+title: "gw2-granny-64bit"
+topics:
+  - skeletons-rigs
+  - animation
+confidence: unassessed
+validation: unassessed
+provenance:
+  - legacy research note (pre-vault); sources stated in the body
+implementation: []
+samples: []
 name: gw2-granny-64bit
 description: GW2 embeds granny animation blobs as 32- OR 64-bit; reader must switch pointer width or duration reads 0.0s
 metadata: 

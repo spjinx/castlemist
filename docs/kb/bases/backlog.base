@@ -1,0 +1,11 @@
+filters:
+  and:
+    - type == "question"
+views:
+  - type: table
+    name: Research backlog
+    order:
+      - file.name
+      - priority
+      - status
+      - topics

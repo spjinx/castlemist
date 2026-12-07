@@ -1,3 +1,18 @@
+---
+id: gw2-particle-fields
+type: research
+title: "GW2 map particle fields (the ambient motes)"
+topics:
+  - particles
+  - visual-effects
+confidence: unassessed
+validation: unassessed
+provenance:
+  - legacy research note (pre-vault); sources stated in the body
+implementation: []
+samples: []
+---
+
 # GW2 map particle fields (the ambient motes)
 
 2026-10-23. Static reading of Gw2-64.exe; nothing was run against the live client.

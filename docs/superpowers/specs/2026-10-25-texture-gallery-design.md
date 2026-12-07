@@ -1,3 +1,12 @@
+---
+id: spec-2026-10-25-texture-gallery-design
+type: spec
+title: "Texture Gallery (castlemist app) \u2014 design brief"
+topics:
+  - textures
+status: active
+---
+
 # Texture Gallery (castlemist app) — design brief
 
 Approved by the user on 2026-10-25 in the session that surveyed GW2's UI art for a GW2-styled

@@ -1,3 +1,19 @@
+---
+id: gw2-armor-skins-and-dyes
+type: research
+title: "Armor skins, race variants, the character atlas and dyes"
+topics:
+  - equipment
+  - materials-shaders
+confidence: unassessed
+validation: unassessed
+provenance:
+  - legacy research note (pre-vault); sources stated in the body
+implementation:
+  - tests/data/character/colors.json
+samples: []
+---
+
 # Armor skins, race variants, the character atlas and dyes
 
 Research for the character ripper's per-piece export (sub-project 2), done

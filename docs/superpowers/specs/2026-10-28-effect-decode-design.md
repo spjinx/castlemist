@@ -1,3 +1,12 @@
+---
+id: spec-2026-10-28-effect-decode-design
+type: spec
+title: "Effect Decode, Complete \u2014 Design (Particle Browser sub-project A)"
+topics:
+  - binary-formats
+status: active
+---
+
 # Effect Decode, Complete — Design (Particle Browser sub-project A)
 
 Date: 2026-10-28

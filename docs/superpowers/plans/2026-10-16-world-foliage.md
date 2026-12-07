@@ -1,3 +1,12 @@
+---
+id: plan-2026-10-16-world-foliage
+type: plan
+title: "World Foliage Implementation Plan"
+topics:
+  - terrain-world
+status: active
+---
+
 # World Foliage Implementation Plan
 
 
@@ -24,7 +33,6 @@
 **Spec:** docs/superpowers/specs/2026-10-16-world-foliage-design.md. It is the binding authority. Read it with this plan: section names here (M1-M6, D1-D11, Testing, Performance) are the spec's.
 
 **Execution model:**
-- Subagent-driven.
 - There are **no per-task reviews**, only **one whole-branch review at the end** (Task 16). This is the user's rule of 2026-10-15.
 - The tags only say how much weight a task carries:
   - `[review]` marks a task whose interfaces or numbers later tasks depend on. The final review reads these first.
@@ -44,10 +52,11 @@
 ## Global Constraints
 
 **Build and test**
+- Worktree root: `<worktree>`. Paths are relative to it.
 - **Build environment.** Put `C:/msys64/ucrt64/bin` first on PATH, and set `TMP` and `TEMP` to a scratchpad directory, or g++ fails silently:
   `export PATH="/c/msys64/ucrt64/bin:$PATH"; export TMP=<scratchpad>; export TEMP=<scratchpad>`.
 - **Configure.** `external/` in the worktree holds only the tracked glue, so configure with
-  `cmake --preset debug -DCASTLEMIST_EXTERNAL_DIR=C:/Users/vital/Downloads/castlemist/castlemist/external`. Build with `cmake --build --preset debug`.
+  `cmake --preset debug -DCASTLEMIST_EXTERNAL_DIR=<castlemist>/external`. Build with `cmake --build --preset debug`.
 - **Tests.** Run a suite as `build/debug/bin/cm_test_<suite>.exe <filter>`, where the filter is a `group.name` prefix. Run everything with `ctest --preset debug`.
 - **Baseline at base (cd71032).**
   - `ctest` passes 33/33.
@@ -57,7 +66,7 @@
 **The dat and the client**
 - **Gw2.dat is opened only by castlemist code** (tools and tests). Never read, grep or hex-dump it directly.
   - The dat is `E:/Games/gw2/Guild Wars 2/Gw2.dat`: `GW2_TEST_DAT` for tests, `GW2_DAT` for the app.
-  - The template is `C:/Users/vital/Downloads/castlemist/castlemist/dumps/packfile/gw2_packfile.json` (`GW2_TEST_TEMPLATE`).
+  - The template is `<castlemist>/dumps/packfile/gw2_packfile.json` (`GW2_TEST_TEMPLATE`).
   - Dat tests `SKIP` without the dat. A running Gw2-64.exe locks the dat.
 - **Static client only.** Static disassembly of `Gw2-64.exe` is allowed: the repo's IDB (`gw2decomp/Gw2-64.exe.i64`, `docs/research/gw2-ida-naming-coverage.md`), the Ghidra project (`~/gw2re.gpr`, `docs/research/emu-ghidra-migration.md`), or `objdump` on `Gw2-64-disable-aslr.exe` as `gw2-world-frame.md` §0 did. **Never launch, attach to, hook or inject into the game.** `tools/hook/` and `tools/host/` are off limits for this sub-project.
 
@@ -866,4 +875,4 @@ public static class TerrainBuilder { public static bool CheckFrame(Terrain[] til
 - [ ] **Step 5: Commit** `docs: world foliage testing, usage, research cross-links and spec amendments`.
 - [ ] **Step 6: Whole-branch review.**
   - Dispatch one reviewer on the most capable model over `master...world-foliage`, with the spec, this plan and its Review Focus.
-  - Fix what it finds in follow-up commits, then use superpowers:finishing-a-development-branch.
+  - Fix what it finds in follow-up commits, then finish the branch.

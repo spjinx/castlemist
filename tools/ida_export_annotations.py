@@ -14,9 +14,15 @@ rebasing.  Each function also carries a hash of its first bytes; the restore
 script uses it to skip functions whose code moved or changed, which is what
 happens after a game patch.
 """
-import json, hashlib, time, os
+import json, hashlib, time, os, sys
 
 import idaapi, idautils, idc
+
+try:  # IDA-free file safety (atomic writes, checkpoint identity), beside this script
+    import ida_safe_io
+except ImportError:
+    sys.path.insert(0, os.path.dirname(os.path.abspath(globals().get('__file__', '.'))))
+    import ida_safe_io
 import ida_funcs, ida_bytes, ida_name, ida_segment, ida_nalt
 import ida_typeinf, ida_frame, ida_dirtree
 
@@ -297,10 +303,21 @@ def main(budget_sec=None):
     partial state is checkpointed to OUT + '.part'; re-run to continue."""
     t0 = time.time()
     part = OUT + '.part'
-    state = None
-    if os.path.exists(part):
-        with open(part, encoding='utf-8') as fp:
-            state = json.load(fp)
+    # T02-F05: a checkpoint is resumed only for the same input, IDB and settings; a stale one from
+    # another database or scope is refused (and replaced by this run's), never merged.
+    identity = {
+        'module': idaapi.get_root_filename(),
+        'input_md5': ida_nalt.retrieve_input_file_md5().hex(),
+        'idb': os.path.abspath(idc.get_idb_path()),
+        'imagebase': BASE,
+        'scope': list(SCOPE) if SCOPE else None,
+        'comments_all': COMMENTS_ALL,
+        'auto_cmt_threshold': AUTO_CMT_THRESHOLD,
+    }
+    state, why = ida_safe_io.load_checkpoint(part, identity)
+    if why:
+        print("not resuming: " + why)
+    if state:
         print("resuming from checkpoint at rva 0x%x" % state['resume'])
 
     def drop_auto(cmts):
@@ -332,9 +349,8 @@ def main(budget_sec=None):
     raw_cmts = len(comments)
 
     if resume is not None:
-        with open(part, 'w', encoding='utf-8') as fp:
-            json.dump({'functions': funcs, 'data': data, 'labels': orphan,
-                       'comments': comments, 'resume': resume}, fp)
+        ida_safe_io.write_json_atomic(part, {'identity': identity, 'functions': funcs, 'data': data,
+                                             'labels': orphan, 'comments': comments, 'resume': resume})
         print("checkpoint: %d comments so far, resume at rva 0x%x -- re-run to continue"
               % (len(comments), resume))
         return
@@ -359,8 +375,7 @@ def main(budget_sec=None):
         'labels': orphan,
         'comments': comments,
     }
-    with open(OUT, 'w', encoding='utf-8') as fp:
-        json.dump(doc, fp, indent=1, ensure_ascii=False)
+    ida_safe_io.write_json_atomic(OUT, doc, indent=1, ensure_ascii=False)   # T02-F05: never half-written
     print("wrote %s" % OUT)
     print("  functions %d (with lvars %d, frame %d, labels %d, types %d)" % (
         len(funcs),

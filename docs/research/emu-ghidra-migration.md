@@ -1,3 +1,22 @@
+---
+id: emu-ghidra-migration
+type: research
+title: "Moving the emu tooling off IDA, onto Ghidra"
+topics:
+  - tooling
+confidence: unassessed
+validation: unassessed
+provenance:
+  - legacy research note (pre-vault); sources stated in the body
+implementation:
+  - tools/emu/patcher/patches.h
+  - tools/gw2_annotations.json
+  - tools/gw2_ida_symbols.json
+  - tools/strs/gw2_capture_textkeys.py
+  - tools/emu/ghidra/emu_anchors.py
+samples: []
+---
+
 # Moving the emu tooling off IDA, onto Ghidra
 
 Research notes, 2026-10-08. Scope: `tools/emu/` (gw2patch + gw2emu) and the IDA

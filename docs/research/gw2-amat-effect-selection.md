@@ -1,4 +1,15 @@
 ---
+id: gw2-amat-effect-selection
+type: research
+title: "gw2-amat-effect-selection"
+topics:
+  - materials-shaders
+confidence: unassessed
+validation: unassessed
+provenance:
+  - legacy research note (pre-vault); sources stated in the body
+implementation: []
+samples: []
 name: gw2-amat-effect-selection
 description: "RE'd AMAT effect selection + render-state composition (BgfxShader.cpp/BgfxDraw.cpp) — technique=quality, effect keyed by token64 (fallback 183330), shaderPassFlags = write-mask/depth bits, blend comes ONLY from effect.renderState"
 metadata: 
@@ -72,4 +83,4 @@ ColorDeferredRenderPass = **(0.25, 4.0, 1/128, 128)** — confirms
 builder `sub_140B744E0` is `0xFFFFFF00F` (write RGBA bits 0-3 + blend/equation
 bits 12-35), so write mask really is `state & 0xF`.
 
-See [[gw2-amat-shader-roles]], [[gw2-frame-pass-order]], [[castlemist-transparency-bug]].
+See [[gw2-amat-shader-roles]], [[gw2-frame-pass-order]], [[transparency-bug]].

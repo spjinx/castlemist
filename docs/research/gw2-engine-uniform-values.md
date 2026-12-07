@@ -1,4 +1,15 @@
 ---
+id: gw2-engine-uniform-values
+type: research
+title: "gw2-engine-uniform-values"
+topics:
+  - materials-shaders
+confidence: unassessed
+validation: unassessed
+provenance:
+  - legacy research note (pre-vault); sources stated in the body
+implementation: []
+samples: []
 name: gw2-engine-uniform-values
 description: "Measured values of GW2's engine-global shader uniforms (ScreenDims, LightBuffer, SH rig) — component ORDER matters and getting it wrong renders dark and flat"
 metadata: 

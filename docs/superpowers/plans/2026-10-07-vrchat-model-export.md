@@ -1,3 +1,12 @@
+---
+id: plan-2026-10-07-vrchat-model-export
+type: plan
+title: "Export for VRChat (Model) Implementation Plan"
+topics:
+  - vrchat-worlds
+status: active
+---
+
 # Export for VRChat (Model) Implementation Plan
 
 

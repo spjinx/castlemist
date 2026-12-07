@@ -1,4 +1,16 @@
 ---
+id: gw2-scene-video-subtitles
+type: research
+title: "Scene subtitles and video"
+topics:
+  - terrain-world
+  - audio
+confidence: unassessed
+validation: unassessed
+provenance:
+  - legacy research note (pre-vault); sources stated in the body
+implementation: []
+samples: []
 name: gw2-scene-video-subtitles
 description: "Subtitles are 'chatter lines', not captions — the ScnCliContext path, its per-type duration table, and how Bink movies stream out of the dat"
 metadata:

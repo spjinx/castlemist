@@ -1,4 +1,18 @@
 ---
+id: gw2-preview-render
+type: research
+title: "gw2-preview-render"
+topics:
+  - terrain-world
+  - materials-shaders
+confidence: unassessed
+validation: unassessed
+provenance:
+  - legacy research note (pre-vault); sources stated in the body
+implementation:
+  - src/render/detail/preview_rig.h
+  - tests/test_render_preview_rig.cpp
+samples: []
 name: gw2-preview-render
 description: "Equipment Preview / paper-doll is a SEPARATE renderer — own GrScene+GrCamera+ShLight+render target, a hardcoded 8-light studio rig in .rdata, off-centre projection into the widget rect, and ColorForwardRenderPass (not the world's deferred path)"
 metadata:

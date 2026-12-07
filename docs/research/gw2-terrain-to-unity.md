@@ -1,4 +1,19 @@
 ---
+id: gw2-terrain-to-unity
+type: research
+title: "GW2 ground layer to native Unity Terrain"
+topics:
+  - terrain-world
+  - unity
+  - vrchat-worlds
+confidence: unassessed
+validation: unassessed
+provenance:
+  - legacy research note (pre-vault); sources stated in the body
+implementation:
+  - include/castlemist/native/gw2model.hpp
+  - tools/blender/castlemist_world.py
+samples: []
 name: gw2-terrain-to-unity
 description: "How to turn a GW2 map's ground layer (trn heightfield, terrain blend, zon2 foliage scatter, prp2 trees, dcal decals) into native Unity Terrain for VRChat worlds (Unity 2022.3.22f1, Built-in RP, Poiyomi). What the dat holds and what castlemist decodes, the exact GW2 -> TerrainData mapping, how props split into Terrain trees / details / instances, a decal strategy, a staged pipeline for world / exportgltf / the Unity importer, and the risks. Research only; anything unproven is marked UNPROVEN."
 ---
@@ -491,7 +506,74 @@ amendments). Decal-like **props** also exist: materials on the `prop-decal`
 and `decal-glow` profiles (`gw2-material-channels.md`) and the dark-decal
 props the export flags in `darkDecalMaterials`.
 
-### 1.6 Holes and other terrain flags — NOT decoded, UNPROVEN
+### 1.6 Holes and other terrain flags — tile getter READ, hole rule MATCHED (2026-11-10)
+
+**Read from Gw2-64.exe (Ghidra, TrnMap / TrnCreate area):** the loader copies `tileFlagArray`
+(asserting count == dimX · dimY / 16) and keeps `chunkFlags` per chunk (bit 1 inverted, bits 2, 4,
+8, 0x20 kept). The tile getter reads `(flags[i >> 4] >> ((i & 15) · 2)) & 3` with `i = y · dimX + x`,
+**row-major from the north-west** (not chunk-tiled), and its one caller passes the code to the
+chunk's `surfaceIndexArray[code]`: the code is the tile's **surface** (footsteps etc.), not a hole.
+The terrain AMAT (198156 / 198157) has no hole mask: its two discards are a uniform fade test and a
+screen-space dither (LOD cross-fade).
+
+**Holes (MATCHED, not read):** tile code **2 or 3** in a chunk whose `chunkFlags` has bit 2 or 4
+(Comosus Isle: 6 of 143 chunks are 7, the rest 1). On Comosus this cuts exactly the terrain over a
+cave mouth the user cut by hand (code 2) and the terrain walls inside the Leyspire cave (code 3), and
+opens nothing on the seabed; every code-2 tile (any chunk) cut the seabed. The exporter cuts these tiles (TerrainChunk::holes: Unity holes PNG, cell mesh quads).
+**Proof still wanted:** the client code that reads the chunk flag bits.
+
+**WP07 (2026-11-19): diagnostics, rule still UNPROVEN.** The rule is unchanged (no Ghidra pass in WP07),
+and its output is now labelled so the consumers can tell padding from map holes and rule from proof:
+
+- `manifest.terrain.holes`: `rule`, `ruleStatus` "UNPROVEN", `read` (the rule ran) / `why`, the chunks
+  with hole tiles `[{chunk [cx, cy], tiles, chunkFlags, status "rule-derived-unconfirmed"}]`, `holeChunks`,
+  `holeTiles`, `chunkFlagsHistogram`, `tileCodes` and `tileCodesInFlaggedChunks` (tiles per 2-bit code),
+  and `transferDefault` "skip": the terrain-project transfer leaves rule-derived holes out until the rule
+  or the user confirms them (plan default). GW2Porting keeps cutting them.
+- `unityTerrain.tiles[]`: `holes` (unchanged: padding and map holes, black) plus `paddingTiles` and
+  `mapHoles` {`png` = `terrain/<tile>_maphole.png` (map holes alone, black, row 0 north), `tiles`,
+  `chunks`, `rule` "UNPROVEN", `status` "rule-derived-unconfirmed"} or null.
+- build_terrain names a tileFlagArray / chunkFlags pair whose sizes do not fit the chunk grid
+  ("terrain: hole tiles not read (...)") instead of cutting nothing silently.
+
+Measured on the WP07 re-exports: Janthir Syntri 3415804 has chunkFlags 1 ×597, 7 ×2, 0 ×1; the two
+7-chunks (4, 14) and (3, 17) hold 517 and 536 code-2|3 tiles (tiles t4_12 and t0_16), 1053 in all; tile
+codes over the map 149 356 / 111 298 / 99 855 / 253 891 (codes 0-3), and 265 / 730 / 157 / 896 inside the
+two flagged chunks, so the rule cuts 1053 of their 2048 tiles (about half), a blotchy pattern that looks like painting
+noise rather than caves (UNPROVEN either way). Lowland Shore 3414888 has no chunk with bit 2 or 4 and no
+hole tile (results in docs/superpowers/plans/wp07-results.md).
+
+**rg1 (2026-12-04): Spirit Vale's flagged words are floats, not codes — no holes cut there.** The rule had cut
+64 934 of Spirit Vale's (1151420) tiles: every one of its 122 flagged chunks (chunkFlags 7) about half cut, in
+6 319 pieces of which 3 047 single tiles; 382 132 of 512 000 cell terrain triangles were left. Measured
+against the game's own collision (`havk` instances, a vertical ray through every hole tile): 99.9 % of those
+tiles have no collision anywhere in their column (the chunks are the non-playable backdrop; 107 of the 122
+also have an all-0xFFFF `surfaceIndexArray`, so no surface lookup ever reads their codes). Their
+`tileFlagArray` words are float bit patterns: 80.9 % have an exponent byte of 0x70-0x88 (BF800000 = -1.0f,
+BF7E98FD, BF5DB3D8 ...), against 1.8 % on Comosus (3718508), 0.6 % on Lion's Arch (191000) and 2.3 % on
+Janthir (3415804), whose holes are coherent (Comosus 11 pieces, Lion's Arch 3, no single tiles; 99.98 % of
+Comosus's hole tiles have collision in their column). So build_terrain judges the flagged words first: when
+more than half of the (at least 1024) flagged tiles sit in float-like words the map's words are not tile
+codes, `holes.read` is false with that `why`, and nothing is cut (TerrainHoleStats::floatTilesFlagged).
+Comosus, Lion's Arch and Janthir keep 17 353 / 10 402 / 1 053 hole tiles. CollisionIndex::build now leaves
+hole tiles out of its terrain too, so the export and the scene's index agree wherever holes are cut. The rule
+itself is still UNPROVEN.
+
+**R13 (2026-12-04): judged per chunk, on the mask's shape.** The map-wide float vote above could keep a genuine
+packed mask out (0xBFAAAAAA reads as a float and as sixteen hole codes) and could not tell a mixed map's chunks
+apart. Measured per flagged chunk (4-connected pieces of the code-2|3 tiles, single-tile pieces): Comosus's 6,
+Lion's Arch's 11 and Janthir's 2 hole chunks have at most 10 pieces and 3 single tiles; every one of Spirit Vale's
+122 has at least 37 pieces and 12 single tiles. The float share does not separate them per chunk (Spirit Vale's
+8 chunks at rows 21-24 have no float words at all, and 4 of its chunks have surfaces assigned); collision does not
+either (Lion's Arch (18, 3), (0, 11) and (1, 11) are whole-chunk holes with no collision under them). So
+build_terrain leaves a flagged chunk solid when its mask has >= 16 pieces and >= 8 single tiles
+(TerrainHoleStats::noiseChunks / noiseTiles, manifest `terrain.holes.noise`), an inference from these four maps.
+`holes.read` is true again on Spirit Vale (the rule ran): 0 holes cut, 122 noise chunks (64 934 tiles). Every
+consumer asks terrain_tile_is_hole: the map window's draw (its own index buffer for a chunk with holes),
+CollisionIndex (walking, surface rays), the cell meshes, the Unity hole PNGs, the single-glb export and the
+manifest counts.
+
+Older notes:
 
 - `trn.tileFlagArray` holds `dimX · dimY / 16` dwords (Queensdale 34 048 =
   896 · 608 / 16; Lion's Arch 14 592; Spirit Vale 16 000), so **2 bits per
@@ -524,7 +606,7 @@ props the export flags in `darkDecalMaterials`.
 | foliage placements | `zon2` | native RLE walk, first model only, no jitter, not in `WorldScene` | own decoder from the template; `flags` low nibble; jitter, rotation, scale, probability, RNG |
 | foliage wind | foliage AMAT VS (`Wind`, `WindGust`, `VegPara`, vertex `COLOR`) | read 2026-10-23: two variants, grass (77876, 189570: xy sway by COLOR.a + an engine noise texture) and tree (56795, 69668, 47468, 57606, 78966: COLOR R/G/B/A branch, phase, edge, bend; VegPara = the material's grvegp); transcribed in GW2Core.cginc (_VegMode) | trace the client's Wind / WindGust from PackMapEnvDataWind (azimuth, elevation, noise, speed, gust, gustFreq, gustSpeed; exported raw as environment.wind) and the noise texture |
 | decals | `dcal` | not read | conform rule (`gridSize`, `surfaceBias`, `projection`), `flags`, UV fields |
-| holes | `trn.tileFlagArray`, `chunkFlags` | not read | §1.6 proof |
+| holes | `trn.tileFlagArray`, `chunkFlags` | read; cut by the matched rule, labelled UNPROVEN with per-tile map-hole masks (WP07) | §1.6 proof |
 | ground repeat | `uvScale` / `tiling` | 8, UNPROVEN | `gw2-world-materials.md` §1.6 proof |
 | height sentinels | `trn.heightMapArray` values 10000 / 4999.9995 | kept as stored | count and map them |
 | tree flag on props | `prp2 flags` | read, unnamed | bit census against VegPara models |

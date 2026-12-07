@@ -1,25 +1,79 @@
-FILETYPE BASE ID
-CTEU 86152
-CTEX 165505 167003 803070
-ATEX 2871  807183
-ATEU 2903 2896 
-ATEP 120115 120781
-DDS 18232 59753 
-PNG 38 2781 24 
-RIFF 101 109 108
-STRS 2925 2930 791216 635540 632438
-AMAT 3133 3177 3558
-MODL 291821 291830 291978 291982 
-ABNK 165780 166027 166634 166893
-ASND 2883 2878 2914 2924
-CNTC 58565 69824 89495 91746 132992
-TXTV 156894
-TXTM 58570
-TXTV 69220
-ASND(chunk) 228501 395051 441240
-
-
-filetype file id
-atex 50367 14096 14093 119106
-ateu 42685
-
+# Curated real-data test ids, by FILEID.
+#
+# A fileId is stable across game patches. A baseId is not: the MFT row is
+# baseId - 1, and both move whenever a patch reorders the archive. This list
+# used to give baseIds; by the 2026-10-03 index snapshot almost all of them had
+# moved to unrelated entries (MODL 291821 was a DDS, MODL 143917 an ASND), and
+# no snapshot kept is old enough to say which entry each originally meant.
+# Re-keyed 2026-12-04 (owner decision Q28) against the Gw2.dat with 820,774
+# MFT entries and dumps/index/gw2_index.db built from it.
+#
+# TYPE is the tag gw2_index.db and tests/framework/gw2_fixture.h use: a
+# packfile's container fourcc, otherwise the entry's leading magic.
+# Check one with:
+#   sqlite3 gw2_index.db "select e.base_id, e.container, e.magic from file_ids f
+#                          join entries e using(base_id) where f.file_id = <fileId>"
+#
+# How each was chosen (the "old" column is the id this list gave before):
+#   same    the old baseId still held an entry of this type; its fileId
+#   fileid  the old number was already a fileId of this type
+#   test    a replacement a test in tests/ uses, checked by that test
+#   pick    a replacement nothing tests yet: the lowest fileId of the type
+#           whose entry is unchanged (offset and size) since the 2026-10-03
+#           index; cntc/txtv/txtV/txtm change every patch, so lowest fileId
+#   gone    not recoverable, dropped (see the note on the row)
+#
+# TYPE  fileId   old      how
+CTEU    3592772  86152    test   the only CTEU in the dat (old baseId is an ATEX now)
+CTEX    3123736  165505   pick
+CTEX    3123737  167003   pick
+CTEX    3123738  803070   pick
+ATEX    50367    2871     test   also in the old fileId list (old baseId is a hvkC now)
+ATEX    119106   807183   test   also in the old fileId list (old baseId is a MODL now)
+ATEX    14096    14096    fileid
+ATEX    14093    14093    fileid
+ATEX    3171920  -        test   MODL 3171942's own texture, reduced member (512x512); new 2026-12-04
+ATEX    3171921  -        test   its full copy (1024x1024): the resolution-preference pair; new 2026-12-04
+ATEU    42685    2903     same   also in the old fileId list
+ATEU    42675    2896     pick
+ATEP    102163   120115   test
+ATEP    102165   120781   pick
+DDS     2688169  18232    test   the entry at old baseId 291821 ("MODL 291821")
+DDS     19808    59753    pick
+PNG     1789457  24       same   test
+PNG     1318586  38       pick   the PNG test used old baseId 38, a binary now
+PNG     1318588  2781     pick
+RIFF    1789531  101      same   test (RIFF/WebP)
+RIFF    1789544  109      same
+RIFF    1829813  108      same
+strs    2440813  2925     test   the entry at old baseId 3203
+strs    2440724  2930     pick
+strs    2440725  791216   pick
+strs    2440726  635540   pick
+strs    2440727  632438   pick
+AMAT    13361    3133     pick
+AMAT    13822    3177     pick
+AMAT    13831    3558     pick
+MODL    3171942  291821   test   weapon skin 11871; builds with meshes and its own textures
+MODL    1634661  291830   test   the 302-joint boss, docs/research/gw2-skeleton.md
+MODL    2163020  291978   test   Holographic Dawn greatsword; carries 64-bit texture tokens
+MODL    1837221  291982   same
+ABNK    165780   165780   fileid test
+ABNK    166027   166027   fileid
+ABNK    166634   166634   fileid
+ABNK    166893   166893   fileid
+ASND    8204     2878     same   test
+ASND    8192     2883     pick   the ASND test used old baseId 2883, a hvkC now
+ASND    8193     2914     pick
+ASND    8194     2924     pick
+cntc    1282837  58565    test   the first cntc by baseId
+cntc    1282830  69824    pick
+cntc    1282831  89495    pick
+cntc    1282832  91746    pick
+cntc    1282833  132992   pick
+txtV    198298   156894   pick   listed as TXTV; the dat has one txtV and one txtv
+txtv    198300   69220    pick   listed as TXTV
+txtm    110865   58570    pick   listed as TXTM; the only one
+ASND    1192533  395051   same   listed as "ASND(chunk)"
+-       -        228501   gone   listed as "ASND(chunk)": every ASND holds exactly one
+-       -        441240   gone   ASND chunk, so nothing says which entries were meant

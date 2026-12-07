@@ -1,4 +1,21 @@
 ---
+id: gw2-cmp-img-symbol-map
+type: research
+title: "Compress + image-decode symbol map (Gw2-64.exe, imagebase 0x140000000)"
+topics:
+  - textures
+  - archive-structures
+  - binary-formats
+  - tooling
+confidence: unassessed
+validation: unassessed
+provenance:
+  - legacy research note (pre-vault); sources stated in the body
+implementation:
+  - tools/ida_apply_cmp_img_names.py
+  - tools/gw2_ida_symbols.json
+  - tools/ida_restore_symbols.py
+samples: []
 name: gw2-cmp-img-symbol-map
 description: "Named IDA symbol map for the Compress (CmpApi/CmpDict/CmpHuff) and image-decode (ImgAtex/ImgDecode/ImgFmt) clusters, recovered from embedded Perforce source paths — supersedes the stale addresses in older notes"
 metadata:

@@ -1,3 +1,12 @@
+---
+id: spec-2026-10-15-world-export-design
+type: spec
+title: "World Export \u2014 Design (sub-project 4 of the World Engine)"
+topics:
+  - terrain-world
+status: active
+---
+
 # World Export — Design (sub-project 4 of the World Engine)
 
 Date: 2026-10-15

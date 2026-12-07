@@ -1,4 +1,16 @@
 ---
+id: gw2-strs-decrypt
+type: research
+title: "gw2-strs-decrypt"
+topics:
+  - binary-formats
+  - tooling
+confidence: unassessed
+validation: unassessed
+provenance:
+  - legacy research note (pre-vault); sources stated in the body
+implementation: []
+samples: []
 name: gw2-strs-decrypt
 description: "How GW2 encrypts \"packed\" strs strings — RC4 (CptRc4) keyed by a per-stringId 8-byte key from a runtime map; full TextDecode.cpp pipeline + IDA addresses"
 metadata: 

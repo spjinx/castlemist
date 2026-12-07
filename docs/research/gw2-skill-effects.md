@@ -1,4 +1,16 @@
 ---
+id: gw2-skill-effects
+type: research
+title: "gw2-skill-effects"
+topics:
+  - professions-skills
+  - visual-effects
+confidence: unassessed
+validation: unassessed
+provenance:
+  - legacy research note (pre-vault); sources stated in the body
+implementation: []
+samples: []
 name: gw2-skill-effects
 description: "How GW2 skills reach their visual effects in the cntc content datastore (type-183 effect objects), measured on Firebrand; mantras, tome bundles, and the unreferenced effects"
 metadata:

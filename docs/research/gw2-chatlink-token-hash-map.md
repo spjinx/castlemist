@@ -1,4 +1,16 @@
 ---
+id: gw2-chatlink-token-hash-map
+type: research
+title: "Chat links, Token, CRC and hashing \u2014 symbol map"
+topics:
+  - binary-formats
+  - tooling
+confidence: unassessed
+validation: unassessed
+provenance:
+  - legacy research note (pre-vault); sources stated in the body
+implementation: []
+samples: []
 name: gw2-chatlink-token-hash-map
 description: "Named IDA symbols for chat links (full 17-entry decoder table + 15 encoders), Base64, the two Token packing schemes, CRC-32/CRC-32C and Murmur2A — recovered from Perforce source-path anchors"
 metadata:

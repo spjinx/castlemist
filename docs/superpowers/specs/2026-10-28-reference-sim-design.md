@@ -1,3 +1,12 @@
+---
+id: spec-2026-10-28-reference-sim-design
+type: spec
+title: "Reference Sim \u2014 Design (Particle Browser sub-project B)"
+topics:
+  - binary-formats
+status: active
+---
+
 # Reference Sim — Design (Particle Browser sub-project B)
 
 Date: 2026-10-28

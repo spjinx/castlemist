@@ -1,3 +1,12 @@
+---
+id: spec-2026-10-16-npc-looks-design
+type: spec
+title: "NPC Looks \u2014 Design (stage 4 of the NPC catalogue)"
+topics:
+  - binary-formats
+status: active
+---
+
 # NPC Looks — Design (stage 4 of the NPC catalogue)
 
 Date: 2026-10-16

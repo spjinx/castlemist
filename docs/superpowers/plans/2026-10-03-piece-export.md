@@ -1,3 +1,12 @@
+---
+id: plan-2026-10-03-piece-export
+type: plan
+title: "Per-piece Export Implementation Plan"
+topics:
+  - binary-formats
+status: active
+---
+
 # Per-piece Export Implementation Plan
 
 

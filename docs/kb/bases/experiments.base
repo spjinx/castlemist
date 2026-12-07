@@ -1,0 +1,12 @@
+filters:
+  and:
+    - type == "experiment"
+views:
+  - type: table
+    name: Experiments
+    order:
+      - file.name
+      - status
+      - date
+      - topics
+      - hardware

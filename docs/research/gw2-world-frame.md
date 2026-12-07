@@ -1,4 +1,29 @@
 ---
+id: gw2-world-frame
+type: research
+title: "GW2 world frame: axes, units, bounds"
+topics:
+  - materials-shaders
+  - terrain-world
+  - unity
+confidence: unassessed
+validation: unassessed
+provenance:
+  - legacy research note (pre-vault); sources stated in the body
+implementation:
+  - include/castlemist/world/frame.h
+  - src/world/frame.cpp
+  - include/castlemist/extract/map_types.h
+  - include/castlemist/native/gw2model.hpp
+  - src/exportgltf/sky_bake.cpp
+  - include/castlemist/exportgltf/world_probe.h
+  - include/castlemist/world/terrain.h
+  - src/world/terrain.cpp
+  - tools/world/measure_terrain.cpp
+  - src/extract/game_shader.cpp
+  - tools/world/measure_materials.cpp
+  - src/world/props.cpp
+samples: []
 name: gw2-world-frame
 description: "The frame WorldScene keeps a GW2 map in (map space as stored): axes, handedness, Z sign, units, map bounds, the terrain chunk layout, terrain materials and blend pages, prop and collision placements, water and environment, and the exact map -> Unity / map -> Blender conversions. Source of truth for castlemist::world and every later world export; anything unproven is marked UNPROVEN."
 ---
@@ -935,6 +960,39 @@ vertically at their (x, y):
 So `Water::rivers` holds the centrelines as stored, and `attach_water`
 warns that river surfaces cannot be built and that whether a river is drawn
 as water is UNPROVEN.
+
+**WP07 (2026-11-19): exported raw.** `parseRivers` now also keeps each river's `guid` and its
+`properties` bag and every reach's (`reaches[].properties`): `{type (an unnamed hash), val (qword),
+strVal (filename -> fileId, 0 = none)}`, not decoded. The world export writes them to
+`manifest.water.data.rivers[]` {guid, name, points, properties, reaches} with 64-bit values as decimal
+strings. Janthir Syntri: 7 rivers (Western River 36 points / 59 properties / 35 reaches, Coastline 79 /
+21 / 78, SW Giant River 72 / 59 / 71, Southern Story River 39 / 59 / 38, three 2-point "Unnamed River"),
+strVal fileIds such as 13368, 196661, 285629, 1261910, 1262276, 187580, 194237, 980466, 980467. What the
+hash keys mean (width, material, flow, audio?) is UNPROVEN; nothing is built from them.
+
+**Issue 7 (2026-11-20): rivers built.** Bag layout read by analogy with v4's named structs (`MapRiver_CA240`
+xTiling, `MapRiverReach_CA0E0` width/curve/tessellation, `MapRiverMaterial_CA000` materialFile, textureFiles,
+constantTokens + float4 constantValues, textureMaps {scale, speedX, speedY, tiling}): river key 1513445702 strVal =
+material fileId, 3606461710 = texture fileIds, 1217373924 = a constant token followed by its float4 as four key-0
+entries, then three (speedX, speedY) pairs (rivers (0, -0.05/-0.15/-0.1): along; Coastline (-0.3/-0.2, 0): across).
+Measured on Syntri's colliders over all 144 reaches of the three named rivers: the ground is below the centreline z
+at 111 midpoints and above it on both sides at 0.75 width at 125, so z reads as the water level; wet width / reach
+key 3491751234 has median 0.93 (quartiles 0.68-1.14, 93 of 110 within 0.5-1.5x), so that key reads as the full width;
+point order runs downhill. Only 12 of the 144 segments have a water-material prop (falls, 81277, 85466 ...) within
+their width, so the rivers were genuinely undrawn, not drawn by props. Key 3024587102: 3 on the named
+rivers, 2 on Coastline (a shoreline wave strip at the sea, 1500 wide) and the 2-point unnamed ones, 0 on Lowland
+Shore's. All names UNPROVEN. Unity `GW2Rivers` (menu Castlemist > Rivers (in place)) builds kind-3 rivers as level
+ribbons on GW2 Water with `_FlowUV`; see its header.
+
+**havk `waterVolumes` (WP07).** Read by field name (`PackMapCollideWaterVolumeV16`: guid, name, flags,
+verticalRange float2, vertices float2[]) into `Water::volumes`; exported to `manifest.water.data.volumes`
+and `water.data.surfaceGuids` (watr waterSurfaces[].guid, parallel to `surfaces`). Janthir Syntri: 16
+volumes, all unnamed, flags 0, each verticalRange 499 units deep ([z, z + 499], map up = -Z, so from z
+downward). Its 2 watr surfaces each sit inside one volume's polygon (by centroid) with the surface z equal
+to that volume's verticalRange[0] exactly: evidence that a volume is the water body under a raised
+surface (a swim / underwater zone), still UNPROVEN as to what the client does with it. The other 14
+volumes have no watr surface (lakes and rivers drawn by props, or the sea; not checked). Lowland Shore:
+see docs/superpowers/plans/wp07-results.md.
 
 ### 6.4 Shore (`shor`)
 

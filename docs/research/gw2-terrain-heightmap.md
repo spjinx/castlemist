@@ -1,4 +1,15 @@
 ---
+id: gw2-terrain-heightmap
+type: research
+title: "gw2-terrain-heightmap"
+topics:
+  - terrain-world
+confidence: unassessed
+validation: unassessed
+provenance:
+  - legacy research note (pre-vault); sources stated in the body
+implementation: []
+samples: []
 name: gw2-terrain-heightmap
 description: GW2 mapc trn heightmap is CHUNK-TILED (not flat) — de-tile fix for castlemist terrain that rendered as a squeezed wavy mat
 metadata: 

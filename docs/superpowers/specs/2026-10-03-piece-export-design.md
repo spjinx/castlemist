@@ -1,3 +1,12 @@
+---
+id: spec-2026-10-03-piece-export-design
+type: spec
+title: "Per-piece Export \u2014 Design (sub-project 2 of the Character Ripper)"
+topics:
+  - binary-formats
+status: active
+---
+
 # Per-piece Export — Design (sub-project 2 of the Character Ripper)
 
 Date: 2026-10-03

@@ -1,4 +1,15 @@
 ---
+id: gw2-shaders-dxbc
+type: research
+title: "gw2-shaders-dxbc"
+topics:
+  - materials-shaders
+confidence: unassessed
+validation: unassessed
+provenance:
+  - legacy research note (pre-vault); sources stated in the body
+implementation: []
+samples: []
 name: gw2-shaders-dxbc
 description: GW2 bgfx DXBC shaders ARE in gw2.dat (AMAT files) and load in D3D11 — how to find/extract them
 metadata: 

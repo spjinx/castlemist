@@ -1,3 +1,13 @@
+---
+id: spec-2026-10-29-particle-browser-design
+type: spec
+title: "Particle Browser \u2014 Design (Particle Browser sub-project C)"
+topics:
+  - particles
+  - visual-effects
+status: active
+---
+
 # Particle Browser — Design (Particle Browser sub-project C)
 
 Date: 2026-10-29

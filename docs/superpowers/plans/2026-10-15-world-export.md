@@ -1,3 +1,12 @@
+---
+id: plan-2026-10-15-world-export
+type: plan
+title: "World Export Implementation Plan"
+topics:
+  - terrain-world
+status: active
+---
+
 # World Export Implementation Plan
 
 
@@ -31,11 +40,12 @@ Two importers ship with it, a Unity editor script and a Blender script. The old 
 **Build and test**
 - Build: `export PATH="/c/msys64/ucrt64/bin:$PATH"; cmake --build --preset debug`.
 - Tests: `build/debug/bin/cm_test_<suite>.exe <filter>`, where the filter is a `group.name` prefix, and `ctest --preset debug`.
+- Paths are relative to the worktree root `<worktree>`.
 
 **The dat**
 - Never read Gw2.dat directly. Only castlemist code opens it.
 - The dat is `E:/Games/gw2/Guild Wars 2/Gw2.dat`: `GW2_TEST_DAT` for tests, `GW2_DAT` for the app.
-- The template is `C:/Users/vital/Downloads/castlemist/castlemist/dumps/packfile/gw2_packfile.json` (`GW2_TEST_TEMPLATE` for tests).
+- The template is `<castlemist>/dumps/packfile/gw2_packfile.json` (`GW2_TEST_TEMPLATE` for tests).
 - Dat tests `SKIP` when the dat is absent.
 
 **Frame and layers**

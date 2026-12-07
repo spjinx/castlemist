@@ -1,4 +1,15 @@
 ---
+id: gw2-atex-atep-decode
+type: research
+title: "gw2-atex-atep-decode"
+topics:
+  - textures
+confidence: unassessed
+validation: unassessed
+provenance:
+  - legacy research note (pre-vault); sources stated in the body
+implementation: []
+samples: []
 name: gw2-atex-atep-decode
 description: ATEX-family (ATEX/ATEP/ATEU/ATET/ATEC/ATTX) texture decode; the container magic flag is write-only so ATEP decodes identically to ATEX
 metadata: 

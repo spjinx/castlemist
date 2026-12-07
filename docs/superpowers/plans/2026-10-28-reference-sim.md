@@ -1,3 +1,12 @@
+---
+id: plan-2026-10-28-reference-sim
+type: plan
+title: "Reference Sim \u2014 Implementation Plan"
+topics:
+  - binary-formats
+status: active
+---
+
 # Reference Sim — Implementation Plan
 
 

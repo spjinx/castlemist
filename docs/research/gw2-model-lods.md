@@ -1,4 +1,27 @@
 ---
+id: gw2-model-lods
+type: research
+title: "GW2 model LODs"
+topics:
+  - binary-formats
+  - unity
+confidence: unassessed
+validation: unassessed
+provenance:
+  - legacy research note (pre-vault); sources stated in the body
+implementation:
+  - tools/gw2_annotations.json
+  - include/castlemist/native/gw2model.hpp
+  - src/extract/model_preview.cpp
+  - include/castlemist/extract/model_types.h
+  - src/ripper/parts.cpp
+  - src/render/geometry.cpp
+  - src/render/detail/state.h
+  - src/ui/application.cpp
+  - include/castlemist/core/env.h
+  - include/castlemist/extract/map_types.h
+  - src/exportgltf/mesh_export.cpp
+samples: []
 name: gw2-model-lods
 description: How GW2 stores model LODs (index-buffer LODs in one MODL), where the switch distances live (prp2 lod1/lod2 + OVERRIDE_LOD flag, MODL lodOverride), what castlemist parses/renders/exports today, and how to export LODs for a Unity LODGroup
 metadata:

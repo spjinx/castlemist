@@ -1,3 +1,12 @@
+---
+id: spec-2026-10-04-character-assembly-design
+type: spec
+title: "Character Assembly \u2014 Design (sub-project 3 of the Character Ripper)"
+topics:
+  - binary-formats
+status: active
+---
+
 # Character Assembly — Design (sub-project 3 of the Character Ripper)
 
 Date: 2026-10-04

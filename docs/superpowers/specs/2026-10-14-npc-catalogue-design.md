@@ -1,3 +1,12 @@
+---
+id: spec-2026-10-14-npc-catalogue-design
+type: spec
+title: "NPC Catalogue \u2014 Design"
+topics:
+  - binary-formats
+status: active
+---
+
 # NPC Catalogue — Design
 
 Date: 2026-10-14

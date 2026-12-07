@@ -1,4 +1,16 @@
 ---
+id: gw2-exe-shaders
+type: research
+title: "gw2-exe-shaders"
+topics:
+  - materials-shaders
+  - terrain-world
+confidence: unassessed
+validation: unassessed
+provenance:
+  - legacy research note (pre-vault); sources stated in the body
+implementation: []
+samples: []
 name: gw2-exe-shaders
 description: "GW2 .exe embeds ~2275 bgfx shader blobs (material + engine camera/lighting/deferred/post/compute) beyond the 58 material AMATs — how they're ordered and where to find them"
 metadata: 

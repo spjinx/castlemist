@@ -1,4 +1,16 @@
 ---
+id: gw2-strs-crypt-symbol-map
+type: research
+title: "strs decrypt / encrypt \u2014 symbol map"
+topics:
+  - binary-formats
+  - tooling
+confidence: unassessed
+validation: unassessed
+provenance:
+  - legacy research note (pre-vault); sources stated in the body
+implementation: []
+samples: []
 name: gw2-strs-crypt-symbol-map
 description: "Named IDA symbols for the strs text pipeline — RC4 (CptRc4), the 8→20 byte key expansion, the bit-unpack record decoder and the runtime key map. Both retail hook signatures still match this build."
 metadata:

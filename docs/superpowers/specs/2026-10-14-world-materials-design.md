@@ -1,3 +1,13 @@
+---
+id: spec-2026-10-14-world-materials-design
+type: spec
+title: "World Materials and Motion \u2014 Design (sub-project 3 of the World Engine)"
+topics:
+  - materials-shaders
+  - terrain-world
+status: active
+---
+
 # World Materials and Motion — Design (sub-project 3 of the World Engine)
 
 Date: 2026-10-14

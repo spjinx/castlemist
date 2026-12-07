@@ -1,4 +1,15 @@
 ---
+id: gw2-cloth-system
+type: research
+title: "gw2-cloth-system"
+topics:
+  - character-assembly
+confidence: unassessed
+validation: unassessed
+provenance:
+  - legacy research note (pre-vault); sources stated in the body
+implementation: []
+samples: []
 name: gw2-cloth-system
 description: "GW2 GrCloth.cpp runtime = Verlet/PBD cloth solver (gravity+wind+inertia, distance+weld constraints, sphere/capsule collision); RE'd + C++ reconstruction"
 metadata: 

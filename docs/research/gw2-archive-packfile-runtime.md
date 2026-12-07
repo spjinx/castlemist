@@ -1,4 +1,19 @@
 ---
+id: gw2-archive-packfile-runtime
+type: research
+title: "Archive3 and Packfile, from the client side"
+topics:
+  - archive-structures
+  - binary-formats
+confidence: unassessed
+validation: unassessed
+provenance:
+  - legacy research note (pre-vault); sources stated in the body
+implementation:
+  - include/castlemist/native/gw2dat.h
+  - tools/structs/gw2_ida_types_subsystems.h
+  - tools/structs/dump_gw2_structs.py
+samples: []
 name: gw2-archive-packfile-runtime
 description: "The client's own view of Gw2.dat — Archive3's 24-byte MFT row (which is not what our on-disk MftData names it), and the PF packfile container every asset ships in"
 metadata:

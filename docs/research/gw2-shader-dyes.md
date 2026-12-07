@@ -1,4 +1,18 @@
 ---
+id: gw2-shader-dyes
+type: research
+title: "gw2-shader-dyes"
+topics:
+  - materials-shaders
+  - textures
+  - equipment
+confidence: unassessed
+validation: unassessed
+provenance:
+  - legacy research note (pre-vault); sources stated in the body
+implementation:
+  - tests/test_ripper_shader_dye.cpp
+samples: []
 name: gw2-shader-dyes
 description: Mounts dye in the pixel shader via a dyemask texture and twelve hsmnt* affine rows (MODL material constants); how castlemist overrides them, and what that implies for a material/shader editing UI
 metadata:

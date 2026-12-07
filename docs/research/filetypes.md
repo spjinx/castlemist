@@ -1,3 +1,18 @@
+---
+id: filetypes
+type: research
+title: "GW2 filetype research & castlemist support \u2014 handoff"
+topics:
+  - archive-structures
+  - binary-formats
+confidence: unassessed
+validation: unassessed
+provenance:
+  - legacy research note (pre-vault); sources stated in the body
+implementation: []
+samples: []
+---
+
 # GW2 filetype research & castlemist support — handoff
 
 Status snapshot for resuming after a context reset. Covers the file types added to

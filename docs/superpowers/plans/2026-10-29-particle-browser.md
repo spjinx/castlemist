@@ -1,3 +1,13 @@
+---
+id: plan-2026-10-29-particle-browser
+type: plan
+title: "Particle Browser Window \u2014 Implementation Plan"
+topics:
+  - particles
+  - visual-effects
+status: active
+---
+
 # Particle Browser Window — Implementation Plan
 
 

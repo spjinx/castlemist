@@ -11,7 +11,7 @@ function in memory, and decompile it. Run them with `-readOnly` so nothing is sa
 
 ```
 set JAVA_HOME=C:\Program Files\Eclipse Adoptium\jdk-21.0.1.12-hotspot
-support\analyzeHeadless.bat C:\Users\vital gw2re -process Gw2-64.exe -noanalysis -readOnly ^
+support\analyzeHeadless.bat %USERPROFILE% gw2re -process Gw2-64.exe -noanalysis -readOnly ^
     -scriptPath <castlemist>\tools\ghidra -postScript DecompBytes.java out.c 60 bab7000000
 ```
 

@@ -1,3 +1,13 @@
+---
+id: plan-2026-10-22-skill-effects-stage2
+type: plan
+title: "Skill Effects, Stage 2 (Unity prefab importer) Implementation Plan"
+topics:
+  - professions-skills
+  - visual-effects
+status: active
+---
+
 # Skill Effects, Stage 2 (Unity prefab importer) Implementation Plan
 
 

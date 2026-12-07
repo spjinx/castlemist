@@ -1,0 +1,12 @@
+filters:
+  and:
+    - type == "unknown-field"
+views:
+  - type: table
+    name: Unknown fields
+    order:
+      - file.name
+      - format
+      - field
+      - status
+      - confidence

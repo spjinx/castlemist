@@ -1,4 +1,15 @@
 ---
+id: castlemist-app
+type: research
+title: "libwebp decode: pure C, no deps. NB include root is src/ (headers at src/webp/)."
+topics:
+  - tooling
+confidence: unassessed
+validation: unassessed
+provenance:
+  - legacy research note (pre-vault); sources stated in the body
+implementation: []
+samples: []
 name: castlemist-app
 description: "castlemist Win32/D3D11 dat viewer — features, module map, and the direct-g++ build recipe"
 metadata: 
@@ -53,7 +64,9 @@ The single **Preview** tab swaps surface by detected type (`ExtractedEntry::kind
 
 Struct template (`gw2mcp/templates/gw2_packfile.json`, ~2.2MB) is auto-located at startup (struct_template.cpp `castlemist::tpl::auto_load`) or via **File → Load Struct JSON…**; without it, models show hex + a "load template" note. Model texture decode reloads the dat once per selection on the bg thread (safe, but adds latency).
 
-**Build** (no CMake build dir is used in practice — direct MinGW g++; cmake's "MinGW Makefiles" gen trips on sh.exe in PATH):
+**Historical build recipe -- do not follow it today.** It predates the CMake build and names paths that no longer exist (`third_party/bink2`, the sibling checkouts). Build with CMake instead (`cmake --preset debug`, see `docs/building.md`). No Bink headers or libraries are needed; the Bink runtime comes from your own Gw2.dat, extracted to `dumps/binaries/bink2w64.dll` as `docs/generating-data.md` section 4 describes.
+
+**Build, as it was then** (no CMake build dir was used in practice — direct MinGW g++; cmake's "MinGW Makefiles" gen trips on sh.exe in PATH):
 ```
 export PATH="/c/Users/Ridwan Hidayatullah/Documents/codeblocks-25.03mingw-nosetup/MinGW/bin:$PATH"
 cd castlemist && g++ -std=c++20 -O2 -DUNICODE -D_UNICODE -mwindows \

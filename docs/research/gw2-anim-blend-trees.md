@@ -1,4 +1,18 @@
 ---
+id: gw2-anim-blend-trees
+type: research
+title: "Animation state machine and blend trees"
+topics:
+  - animation
+confidence: unassessed
+validation: unassessed
+provenance:
+  - legacy research note (pre-vault); sources stated in the body
+implementation:
+  - tools/gw2_annotations.json
+  - tools/structs/gen_gw2_json_ghidra.py
+  - src/ripper/animator.cpp
+samples: []
 name: gw2-anim-blend-trees
 description: "GW2's animation state machine (anic/mach) and blend trees (content type 101, AnimBlendTreeDef): actionData is a 5-way tagged variant, not a dword; blend trees are flat BlendOp node lists referenced by GUID; clip ids are slot templates"
 metadata:

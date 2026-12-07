@@ -1,3 +1,13 @@
+---
+id: spec-2026-10-22-skill-effects-design
+type: spec
+title: "Skill Effects for VRChat Avatars \u2014 Design"
+topics:
+  - professions-skills
+  - visual-effects
+status: active
+---
+
 # Skill Effects for VRChat Avatars — Design
 
 Date: 2026-10-22

@@ -1,4 +1,15 @@
 ---
+id: gw2-text-pack
+type: research
+title: "gw2-text-pack"
+topics:
+  - binary-formats
+confidence: unassessed
+validation: unassessed
+provenance:
+  - legacy research note (pre-vault); sources stated in the body
+implementation: []
+samples: []
 name: gw2-text-pack
 description: GW2 text/localization subsystem — how cntc content names/voices resolve through the txtm/txtv/txtV packs
 metadata: 

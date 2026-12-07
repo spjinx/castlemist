@@ -1,4 +1,15 @@
 ---
+id: gw2-net-crypto
+type: research
+title: "gw2-net-crypto"
+topics:
+  - tooling
+confidence: unassessed
+validation: unassessed
+provenance:
+  - legacy research note (pre-vault); sources stated in the body
+implementation: []
+samples: []
 name: gw2-net-crypto
 description: "GW2 network packet encryption = per-connection RC4 stream over MsgConn, keyed via TlsRsa (RSA) handshake; chat/movement/map are app messages inside the encrypted channel"
 metadata: 

@@ -1,4 +1,21 @@
 ---
+id: gw2-sky
+type: research
+title: "GW2 sky: projection, layers and axes"
+topics:
+  - materials-shaders
+  - terrain-world
+  - unity
+confidence: unassessed
+validation: unassessed
+provenance:
+  - legacy research note (pre-vault); sources stated in the body
+implementation:
+  - tools/gw2_annotations.json
+  - tools/shaders/extract_exe_shaders.py
+  - include/castlemist/extract/map_types.h
+  - src/ripper/face_morphs.cpp
+samples: []
 name: gw2-sky
 description: "How GW2 draws its sky: the EnvHemicubeSkybox mesh behind skyModeTex NE/SW/T (a hemicube, not a panorama), the sky pixel shader's brightness/haze maths, which sky mode is day/night, the GW2 -> Unity axis map, the Unity face mapping of skyModeCubeTex, and (round 2) the star field, sky cards and cloud layers with their sampler formulas and the frame inputs they share. Source of truth for the skybox baker; anything unproven is marked UNPROVEN."
 ---

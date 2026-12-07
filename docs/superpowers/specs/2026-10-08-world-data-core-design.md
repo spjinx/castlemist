@@ -1,3 +1,12 @@
+---
+id: spec-2026-10-08-world-data-core-design
+type: spec
+title: "World Data Core \u2014 Design (sub-project 1 of the World Engine)"
+topics:
+  - terrain-world
+status: active
+---
+
 # World Data Core — Design (sub-project 1 of the World Engine)
 
 Date: 2026-10-08

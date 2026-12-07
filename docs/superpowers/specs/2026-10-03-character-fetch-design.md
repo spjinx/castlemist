@@ -1,3 +1,12 @@
+---
+id: spec-2026-10-03-character-fetch-design
+type: spec
+title: "Character Fetch \u2014 Design (sub-project 1 of the Character Ripper)"
+topics:
+  - binary-formats
+status: active
+---
+
 # Character Fetch — Design (sub-project 1 of the Character Ripper)
 
 Date: 2026-10-03

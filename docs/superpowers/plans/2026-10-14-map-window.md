@@ -1,3 +1,12 @@
+---
+id: plan-2026-10-14-map-window
+type: plan
+title: "Map Window Implementation Plan"
+topics:
+  - terrain-world
+status: active
+---
+
 # Map Window Implementation Plan
 
 
@@ -12,7 +21,7 @@
 ## Global Constraints
 
 - Build: `cmake --build --preset debug` with `C:\msys64\ucrt64\bin` on `PATH`; tests: `ctest --preset debug` or `build/debug/bin/cm_test_<suite>.exe <filter>`.
-- Configure (once per worktree): `cmake --preset debug -DCASTLEMIST_EXTERNAL_DIR=C:/Users/vital/Downloads/castlemist/castlemist/external`.
+- Configure (once per worktree): `cmake --preset debug -DCASTLEMIST_EXTERNAL_DIR=<castlemist>/external`.
 - Map space only: left-handed, +X east, +Y north, up = −Z (`include/castlemist/world/frame.h`). "Above" means smaller Z.
 - Layer rule: `world` depends on nothing above `extract`; `render` may now depend on `world`; nothing below `ui` includes a ui header; nothing below `render` mentions Direct3D.
 - Do NOT touch the old path's globals (`src/render/detail/state.h`, `detail/map_fly.h` state) from `WorldView`; it owns its own device.

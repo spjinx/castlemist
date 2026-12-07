@@ -1,4 +1,18 @@
 ---
+id: gw2-decode-walkthrough
+type: research
+title: "How GW2 gets from a file in Gw2.dat to pixels on screen"
+topics:
+  - textures
+  - archive-structures
+  - binary-formats
+  - tooling
+confidence: unassessed
+validation: unassessed
+provenance:
+  - legacy research note (pre-vault); sources stated in the body
+implementation: []
+samples: []
 name: gw2-decode-walkthrough
 description: "Plain-English walkthrough of how GW2 unpacks and decodes a texture — written for readers who are not reverse engineers; pairs with the IDA folders and renamed symbols"
 metadata:

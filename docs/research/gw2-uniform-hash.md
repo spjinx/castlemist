@@ -1,4 +1,16 @@
 ---
+id: gw2-uniform-hash
+type: research
+title: "gw2-uniform-hash"
+topics:
+  - materials-shaders
+  - tooling
+confidence: unassessed
+validation: unassessed
+provenance:
+  - legacy research note (pre-vault); sources stated in the body
+implementation: []
+samples: []
 name: gw2-uniform-hash
 description: GW2/bgfx uniform-name hash is Murmur2A seed0 (IDA-verified); AMAT constant token is NOT that hash — token namespace still open
 metadata: 

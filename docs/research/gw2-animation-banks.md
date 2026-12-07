@@ -1,4 +1,16 @@
 ---
+id: gw2-animation-banks
+type: research
+title: "Animation banks"
+topics:
+  - skeletons-rigs
+  - animation
+confidence: unassessed
+validation: unassessed
+provenance:
+  - legacy research note (pre-vault); sources stated in the body
+implementation: []
+samples: []
 name: gw2-animation-banks
 description: "The geometry<->animation link: a rigged MODL carries a zeropose and IMPORTS its locomotion from animation-only MODLs. ModelFileAnimationBank.imports, the inline-Granny shape of an animation-only file, the bank chain, and the rigid attach behind 'only part of the model animates'"
 metadata:

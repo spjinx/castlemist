@@ -1,3 +1,17 @@
+---
+id: vertex-fvf
+type: research
+title: "GW2 — Vertex Shader & GrFvf (Flexible Vertex Format) — Catatan Reverse Engineering"
+topics:
+  - binary-formats
+confidence: unassessed
+validation: unassessed
+provenance:
+  - legacy research note (pre-vault); sources stated in the body
+implementation: []
+samples: []
+---
+
 > **Addresses here are from an older build and no longer resolve (checked 2026-08-16).**
 > The analysis was re-verified and holds. Current symbols: [[gw2-render-asset-pipeline]] —
 > `GrFvf_BuildVertexLayout` @ `0x140B9C310`, `s_kTexCoordRemap` @ `0x141C94420`,

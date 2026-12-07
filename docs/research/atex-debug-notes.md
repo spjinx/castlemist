@@ -1,3 +1,17 @@
+---
+id: atex-debug-notes
+type: research
+title: "GW2 ATEX/ATEP/ATEU decoder \u2014 debugging handoff"
+topics:
+  - textures
+confidence: unassessed
+validation: unassessed
+provenance:
+  - legacy research note (pre-vault); sources stated in the body
+implementation: []
+samples: []
+---
+
 # GW2 ATEX/ATEP/ATEU decoder — debugging handoff
 
 ## Context
@@ -158,7 +172,7 @@ Once that's nailed down, re-run the same test harness
 - Whether the decoded image actually looks like map content (terrain/roads)
   rather than noise
 
-## Files to bring into Claude Code
+## Files to bring along
 
 - `gw2_atex.hpp` — current state, with `container_flags` added and the
   Premult hypothesis wired in, but `huff_tables()` reverted to the

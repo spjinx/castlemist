@@ -1,4 +1,22 @@
 ---
+id: gw2-world-materials
+type: research
+title: "GW2 world materials and motion"
+topics:
+  - materials-shaders
+  - textures
+  - animation
+  - terrain-world
+confidence: unassessed
+validation: unassessed
+provenance:
+  - legacy research note (pre-vault); sources stated in the body
+implementation:
+  - src/extract/game_shader.cpp
+  - src/render/lighting.cpp
+  - src/render/scene.cpp
+  - src/world/props.cpp
+samples: []
 name: gw2-world-materials
 description: "What a GW2 map's surfaces are painted and moved with: the terrain shaders' blend of the picker/modx pages and four ground textures (read off the game's DXBC), the UV routing per terrain AMAT, what pickerScale/pickerOffset/uvScale/tiling/uvData mean and what is still unknown, what the existing game-shader path would need to draw terrain, prop textures at map scale, UV scroll in MODL texTransforms, animated props' animSequence -> clip token, and what water the dat describes. Research for World Engine sub-project 3; anything unproven is marked UNPROVEN."
 ---
@@ -17,6 +35,7 @@ claim has its evidence, or is marked **UNPROVEN** with what would prove it.
 - **Test maps:** Queensdale 192711, Lion's Arch 191000, Spirit Vale 1151420
   (as `gw2-world-frame.md`).
 - **Only castlemist's own tools opened the dat.** Build used:
+  `build/debug/bin/gw2dat_cli.exe`
   (MinGW runtime from `C:\msys64\ucrt64\bin`), template
   `dumps/packfile/gw2_packfile.json`. Every output went to a scratch folder
   under `%TEMP%`; nothing derived from the dat is committed.
@@ -38,7 +57,7 @@ claim has its evidence, or is marked **UNPROVEN** with what would prove it.
   `matConstAnim`.
 - **Template** (`dumps/packfile/gw2_packfile.json`) for every struct named
   below; field names are quoted as the template spells them.
-- **T3D** (`C:\Users\vital\Downloads\t3d\t3d`, commit `b3428b2`, GPL-3) was
+- **T3D** (a local checkout, commit `b3428b2`, GPL-3) was
   read to compare behaviour only: `library/src/util/TerrainShader.ts`,
   `library/src/dataRenderer/TerrainRenderer.ts`. No code is copied.
 

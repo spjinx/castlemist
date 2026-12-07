@@ -1,3 +1,12 @@
+---
+id: spec-2026-10-05-character-look-design
+type: spec
+title: "Character Looks -- Design (sub-project 4 of the Character Ripper)"
+topics:
+  - binary-formats
+status: active
+---
+
 # Character Looks -- Design (sub-project 4 of the Character Ripper)
 
 Date: 2026-10-05

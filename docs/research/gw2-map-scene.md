@@ -1,4 +1,16 @@
 ---
+id: gw2-map-scene
+type: research
+title: "gw2-map-scene"
+topics:
+  - terrain-world
+confidence: unassessed
+validation: unassessed
+provenance:
+  - legacy research note (pre-vault); sources stated in the body
+implementation:
+  - src/render/detail/math.h
+samples: []
 name: gw2-map-scene
 description: GW2 map (mapc/area) prop-placement parsing + coordinated multi-model scene rendering in castlemist
 metadata: 
