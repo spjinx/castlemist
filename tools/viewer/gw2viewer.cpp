@@ -692,6 +692,20 @@ static std::string argval(int argc, char **argv, const char *key, const char *de
     return def;
 }
 
+// An id argument through gw2dat.h parse_id_text (review R4 I1): exits on a
+// malformed or out-of-range id instead of wrapping onto another entry.
+static uint32_t id_or_exit(const std::string &text, const char *flag)
+{
+    uint32_t id = 0;
+    std::string why;
+    if (!parse_id_text(text, id, why))
+    {
+        std::fprintf(stderr, "%s %s: %s\n", flag, why.c_str(), text.c_str());
+        std::exit(2);
+    }
+    return id;
+}
+
 int main(int argc, char **argv)
 {
     std::string dat = argval(argc, argv, "--dat");
@@ -706,17 +720,17 @@ int main(int argc, char **argv)
     if (!argval(argc, argv, "--file-id").empty())
     {
         selKind = "file";
-        sel = (uint32_t)std::stoul(argval(argc, argv, "--file-id"));
+        sel = id_or_exit(argval(argc, argv, "--file-id"), "--file-id");
     }
     else if (!argval(argc, argv, "--index").empty())
     {
         selKind = "base";
-        sel = (uint32_t)std::stoul(argval(argc, argv, "--index"));
+        sel = id_or_exit(argval(argc, argv, "--index"), "--index");
     }
     else if (!argval(argc, argv, "--base-id").empty())
     {
         selKind = "base";
-        sel = (uint32_t)std::stoul(argval(argc, argv, "--base-id"));
+        sel = id_or_exit(argval(argc, argv, "--base-id"), "--base-id");
     }
     else
     {

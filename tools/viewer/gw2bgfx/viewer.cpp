@@ -325,11 +325,25 @@ namespace
     }
 } // namespace
 
+// An id argument through gw2dat.h parse_id_text (review R4 I1): exits on a
+// malformed or out-of-range id instead of wrapping onto another entry.
+static uint32_t id_or_exit(const std::string &text, const char *flag)
+{
+    uint32_t id = 0;
+    std::string why;
+    if (!parse_id_text(text, id, why))
+    {
+        std::fprintf(stderr, "%s %s: %s\n", flag, why.c_str(), text.c_str());
+        std::exit(2);
+    }
+    return id;
+}
+
 int main(int argc, char **argv)
 {
     const std::string datPath = argOf(argc, argv, "--dat");
     const std::string tplPath = argOf(argc, argv, "--template", "dumps/packfile/gw2_packfile.json");
-    const uint32_t index = (uint32_t)std::stoul(argOf(argc, argv, "--index", "291977"));
+    const uint32_t index = id_or_exit(argOf(argc, argv, "--index", "291977"), "--index");
     const int maxQuality = std::stoi(argOf(argc, argv, "--quality", "4"));
     // Opaque render mode. See amat_effect.h: this is a render-mode token, not a
     // material id, and it is the one the paper-doll writes when not fading.

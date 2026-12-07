@@ -2,8 +2,10 @@
 //
 // GW2 ships its cinematics as Bink 2 streams inside Gw2.dat (magic "KB2i"/"KB2j",
 // 1920x1080 @30, one audio track). They are decoded by the very same runtime the
-// game uses: gw2_dat_dlls/bink2w64.dll (Bink 2.7p/1.3009), loaded lazily with
-// GetProcAddress -- no import library, and the app still starts fine without it.
+// game uses: bink2w64.dll (Bink 2.7p/1.3009), which ships inside the user's own
+// Gw2.dat and is extracted from there to dumps/binaries/ (or named by
+// GW2_BINK_DLL). It is loaded lazily and resolved with GetProcAddress -- no
+// import library, and the app still starts fine without it.
 //
 // Everything runs on the calling (UI) thread: pump() is non-blocking (it asks
 // BinkWait whether the next frame is due yet) so a WM_TIMER can drive playback.
@@ -46,6 +48,18 @@ bool probe(const uint8_t* data, size_t size, Info& out);
 /// Loads the DLL if it hasn't been loaded yet. Safe to call repeatedly; a failed
 /// load is remembered so we don't retry on every entry click.
 bool runtime_available();
+
+/// Outcome of the runtime search (loads it first if needed).
+enum class RuntimeState {
+    NotFound, ///< no file exists at GW2_BINK_DLL or any of the search paths
+    Rejected, ///< a file exists but is unusable (load failure, missing export); see last_error()
+    Loaded,   ///< loaded, and every required export resolved
+};
+RuntimeState runtime_state();
+
+/// The sound back-end registered with the runtime: "XAudio2", "DirectSound",
+/// "WaveOut", or "none" (also before the first open()).
+const char* sound_system();
 /// Full path of the DLL we loaded (empty if none), and its FileVersion string.
 const std::wstring& runtime_path();
 const std::string&  runtime_version();

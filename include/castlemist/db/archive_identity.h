@@ -1,0 +1,127 @@
+/// @file
+/// @brief Which revision of a Gw2.dat an index was built from (N10).
+///
+/// The older DatFingerprint (data_status.h) is the archive size plus where the MFT
+/// sits and how big it is. It is cheap to poll, but it is not proof of identity: two
+/// archives can share all three numbers and still differ in an entry or in the file-id
+/// table. The revision hashes the two inputs the index's routing depends on:
+///
+///  - every MFT row's (offset, size, compression flag, CRC), which is the same per-row
+///    fingerprint the builder resumes by; and
+///  - the canonical file-id mapping (fileId -> baseId) that load_dat_file leaves in
+///    mft_file_id_data_list: pairs with no MFT row dropped, a repeated fileId mapped to
+///    its highest baseId (gw2dat.h). That is the mapping native lookups, the index's
+///    file_ids table and this hash all use.
+///
+/// The revision is a SHA-256 over those two inputs, in a fixed order, plus the row
+/// count. It deliberately leaves out fields the index does not depend on (the MFT
+/// rows' `counter`/`entry_flag`, the header's CRC and flag words). Hashing ~820k rows
+/// and ~1.1M pairs is ~25 MB: well under a second, on top of the MFT load.
+///
+/// Scope (review R20 #5). The revision identifies the archive's MFT and file-id table,
+/// which is what a retail patch rewrites: every patched entry gets a new offset, size
+/// or CRC. It does NOT hash entry payloads (tens of GB), so it cannot see a same-size
+/// in-place edit of payload bytes that leaves the MFT alone (a damaged sector, a tool
+/// writing into the archive). Two cheaper guards cover part of that gap:
+///  - every payload the builder reads is checked against the archive's own periodic
+///    CRC32C framing (a mismatch fails the build), so damage is caught where a row is
+///    (re)read; rows reused by fingerprint are not re-checked;
+///  - the builder holds the archive open without delete sharing from its MFT read until
+///    publication, so the archive cannot be replaced (renamed over) underneath a build,
+///    and it re-reads the revision at the publication boundary.
+///
+/// No Win32, no UI.
+
+#pragma once
+
+#include <cstdint>
+#include <map>
+#include <optional>
+#include <string>
+
+struct Gw2Dat;
+
+namespace castlemist::db {
+
+/// @brief A verified archive revision.
+struct ArchiveIdentity {
+    uint64_t entries = 0;   ///< MFT rows (baseIds 1..entries).
+    uint64_t file_ids = 0;  ///< Pairs in the file-id table.
+    std::string sha256;     ///< 64 lowercase hex digits.
+
+    bool valid() const { return entries != 0 && sha256.size() == 64; }
+    /// "cmrev1:<entries>:<file_ids>:<sha256>". What the index's meta stores.
+    std::string to_string() const;
+    static std::optional<ArchiveIdentity> parse(const std::string& s);
+    bool operator==(const ArchiveIdentity&) const = default;
+};
+
+/// From an archive already loaded in memory (load_dat_file). Pure.
+ArchiveIdentity archive_identity_of(const Gw2Dat& dat);
+
+/// Re-reads the archive's header, MFT and file-id table from disk and hashes them.
+/// Used to revalidate a revision immediately before an index is published. nullopt
+/// (and @p err set) when the archive cannot be read.
+/// @p dat_path is narrow, as load_dat_file takes it.
+std::optional<ArchiveIdentity> read_archive_identity(const std::string& dat_path, std::string& err);
+
+// ---- generation stamps in an index's meta table
+
+/// meta keys written by the N10 builder (schema_version 2). Older keys (dat_path,
+/// dat_size, mft_entries, dat_fingerprint) are still written for older readers.
+inline constexpr const char* kMetaSchemaVersion = "schema_version";
+inline constexpr const char* kMetaGenerationState = "generation_state";  ///< "working" | "complete"
+inline constexpr const char* kMetaArchiveRevision = "archive_revision";  ///< ArchiveIdentity::to_string()
+/// Provenance of the rows (review R20 #6). Rows are reused only from a generation whose
+/// parser version matches; a different template only re-resolves struct variants.
+inline constexpr const char* kMetaParserVersion = "parser_version";
+inline constexpr const char* kMetaTemplateDigest = "template_digest";  ///< SHA-256 of the template file, or "none"
+/// Random per build: deferred publication names the generation it built.
+inline constexpr const char* kMetaGenerationId = "generation_id";
+inline constexpr const char* kMetaBuildKind = "build_kind";  ///< "full" | "incremental"
+inline constexpr const char* kIndexSchemaVersion = "2";
+/// What process_entry() records for a payload. Bump when classification, chunk parsing
+/// or the row columns change meaning: rows from another parser version are re-read.
+inline constexpr const char* kParserVersion = "1";
+/// template_digest when the build had no struct template.
+inline constexpr const char* kNoTemplate = "none";
+/// "1" in a complete stamp when the clue tables (clue_reads, model_textures, map_models;
+/// index_builder.h) cover every MODL and mapc entry. Absent otherwise: an index built
+/// before the tables existed, or without a clue reader or a struct template. Readers
+/// use the tables only when it is "1" and kMetaClueProvenance is set beside it. A
+/// separate key rather than a schema_version bump, so readers that require
+/// schema_version 2 keep accepting both kinds of index.
+inline constexpr const char* kMetaClueTables = "clue_tables";
+/// The clue provenance every clue_reads row of a stamped index carries: the clue
+/// reader's revision and the struct template's digest (review R25 H1). A clue_tables
+/// stamp without it (written by a builder that did not check each row's provenance) does
+/// not count.
+inline constexpr const char* kMetaClueProvenance = "clue_provenance";
+/// PRAGMA application_id of every index file this builder writes ('CMIX'): how it
+/// recognises its own working file before deleting anything at that name.
+inline constexpr int32_t kIndexApplicationId = 0x434D4958;
+
+/// @brief What an index's meta table says about it.
+enum class IndexGeneration {
+    Complete,  ///< A complete generation, bound to `revision`.
+    Working,   ///< A working (partial) generation: never usable for lookups.
+    Legacy,    ///< Written before generations existed: completeness and revision unverified.
+};
+
+struct GenerationInfo {
+    IndexGeneration state = IndexGeneration::Legacy;
+    std::optional<ArchiveIdentity> revision;
+    std::string parser_version;   ///< empty: not stamped (legacy, or before R20)
+    std::string template_digest;  ///< empty: not stamped
+    std::string generation_id;    ///< empty: not stamped
+    bool clue_tables = false;     ///< meta clue_tables == "1" with a clue_provenance (complete generations only)
+    std::string clue_provenance;  ///< meta clue_provenance when clue_tables, else empty
+};
+
+/// Pure. A "complete" stamp without a parseable revision counts as Working.
+GenerationInfo classify_generation(const std::map<std::string, std::string>& meta);
+
+/// SHA-256 of @p n bytes, lowercase hex. Exposed for the tests.
+std::string sha256_hex(const void* data, size_t n);
+
+} // namespace castlemist::db

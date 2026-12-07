@@ -173,9 +173,20 @@ uint32_t content_base_id(uint32_t content_type, uint32_t id);
 /// like content_base_id(), this is session-only and not part of the disk cache.
 const std::string& name_for_fileid(uint32_t file_id);
 
-/// Simple binary cache (magic + records). Lets the map survive across sessions.
+/// The archive revision (db::ArchiveIdentity::revision, "cmrev1:...") the map was built
+/// from; empty when unknown (never set, or loaded from a cache written before revisions
+/// were recorded). clear() resets it. Review R20 #9: a map from one Gw2.dat must not
+/// answer for another.
+const std::string& revision();
+void set_revision(const std::string& rev);
+
+/// Simple binary cache (magic + records + a revision trailer). Lets the map survive
+/// across sessions. save() writes revision() as the trailer. load() with a non-empty
+/// @p expected_revision refuses -- without touching the map -- a cache whose trailer
+/// names another revision or that has none (written before revisions were recorded);
+/// with an empty one it loads any cache and takes its revision (possibly empty).
 bool save(const std::wstring& path);
-bool load(const std::wstring& path);
+bool load(const std::wstring& path, const std::string& expected_revision = {});
 
 } // namespace castlemist::cmap
 

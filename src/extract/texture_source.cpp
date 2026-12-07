@@ -5,7 +5,10 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cmath>
 #include <cstring>
+#include <map>
+#include <mutex>
 #include <fstream>
 #include <span>
 #include <string>
@@ -145,13 +148,74 @@ static size_t find_entry_of_file(Gw2Dat& dat, uint32_t file_id) {
     return base == 0 ? SIZE_MAX : static_cast<size_t>(base - 1);
 }
 
+// An entry's picture as a gx x gy grid of RGBA cell means, from mip 0 (empty on failure). Not from a
+// small mip: compared at their small mips, 37 real pairs of the census textures (347481 / 347486, ...)
+// failed the test, which their mip 0 pass.
+static std::vector<float> coarse_grid(Gw2Dat& dat, size_t i0, int gx, int gy) {
+    std::vector<uint8_t> bytes;
+    if (!read_mft_atex_bytes(dat, i0, bytes)) return {};
+    try {
+        castlemist::atex::Texture t = castlemist::atex::parse(bytes.data(), bytes.size());
+        if (t.mips.empty()) return {};
+        castlemist::atex::Image im = castlemist::atex::decode(t, 0);
+        if (im.width <= 0 || im.height <= 0 || im.rgba.size() < static_cast<size_t>(im.width) * im.height * 4) return {};
+        std::vector<float> sum(static_cast<size_t>(gx) * gy * 4, 0.f), n(static_cast<size_t>(gx) * gy, 0.f);
+        for (int y = 0; y < im.height; ++y)
+            for (int x = 0; x < im.width; ++x) {
+                const int c = (y * gy / im.height) * gx + (x * gx / im.width);
+                const uint8_t* p = &im.rgba[(static_cast<size_t>(y) * im.width + x) * 4];
+                for (int k = 0; k < 4; ++k) sum[c * 4 + k] += p[k];
+                n[c] += 1.f;
+            }
+        for (int c = 0; c < gx * gy; ++c)
+            for (int k = 0; k < 4; ++k) sum[c * 4 + k] /= std::max(n[c], 1.f);
+        return sum;
+    } catch (const std::exception&) {
+        return {};
+    }
+}
+
+// Do two entries hold the same picture? A same-format, double-size texture at the next fileId is
+// not always the full copy: particle atlas 1692685 (256 x 256 DXT5, lightning / smoke cells, AMAT
+// 19116 of Engineer effect 1764172, MFT entry 58887) carries several fileIds; the F+1 of the first
+// is an unrelated 512 x 512 opaque hexagon (entry 58890), that of a later one the real copy (58894).
+// Taking the hexagon as the "full" atlas drew every cell as an opaque square (2026-11-07). Compared
+// on a grid of up to 16 x 16 cell means (mean |diff| per channel, 0..255): real pairs 0..13 (48760,
+// 151449, 151249, 2585044, 58887 / 58894), 58887 / 58890 98 (RGB) and over 200 (alpha).
+static bool same_picture(Gw2Dat& dat, size_t lo, size_t hi) {
+    static std::mutex m;
+    static std::map<std::pair<size_t, size_t>, bool> seen;   // decoded once per pair
+    {
+        std::lock_guard<std::mutex> g(m);
+        auto it = seen.find({lo, hi});
+        if (it != seen.end()) return it->second;
+    }
+    const bool same = [&] {
+        int w = 0, h = 0;
+        std::string f;
+        if (!peek_mft_atex(dat, lo, w, h, f)) return false;
+        const int gx = std::min(16, w), gy = std::min(16, h);   // an 8 x 8 texture: 8 x 8 cells, none empty
+        const std::vector<float> a = coarse_grid(dat, lo, gx, gy), b = coarse_grid(dat, hi, gx, gy);
+        if (a.empty() || a.size() != b.size()) return false;
+        double d[4] = {0, 0, 0, 0};
+        for (size_t i = 0; i < a.size(); ++i) d[i % 4] += std::abs(a[i] - b[i]);
+        const double cells = static_cast<double>(a.size() / 4);
+        for (double x : d)
+            if (x / cells > 24.0) return false;
+        return true;
+    }();
+    std::lock_guard<std::mutex> g(m);
+    seen[{lo, hi}] = same;
+    return same;
+}
+
 static size_t resolve_res_index(Gw2Dat& dat, size_t i0, bool wantFull) {
     int w0, h0; std::string f0;
     if (!peek_mft_atex(dat, i0, w0, h0, f0)) return i0;
     auto is_pair = [&](size_t lo, size_t hi) {  // lo reduced, hi full
         int wl, hl, wh, hh; std::string fl, fh;
         return peek_mft_atex(dat, lo, wl, hl, fl) && peek_mft_atex(dat, hi, wh, hh, fh) && fl == fh &&
-               wh == 2 * wl && hh == 2 * hl && consecutive_files(dat, lo, hi);
+               wh == 2 * wl && hh == 2 * hl && consecutive_files(dat, lo, hi) && same_picture(dat, lo, hi);
     };
     // The sibling by fileId: F+1 is the full copy of F, F-1 the reduced one of F.
     for (uint32_t fid : get_by_file_id(dat, static_cast<uint32_t>(i0 + 1))) {

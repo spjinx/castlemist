@@ -3,6 +3,7 @@
 
 #include "internal.h"
 #include "castlemist/extract/material_edit.h"
+#include "castlemist/extract/shader_recipe.h"
 
 #include <cstring>
 #include <map>
@@ -277,6 +278,35 @@ GameMaterial extract_game_material(Gw2Dat& dat, const nlohmann::json& tpl, const
     out.prepassTextureCutout = set.prepassTextureCutout;
     out.colourDiscard = set.psIndex >= 0 && size_t(set.psIndex) < set.shaders.size() &&
                         set.shaders[size_t(set.psIndex)].hasTextureDiscard;
+    // Facts from the drawn shaders (shader_recipe.h). Additive: nothing above reads it,
+    // and it can never fail the material (build_shader_recipe does not throw).
+    try {
+        std::vector<std::string> roles(m.textures.size());
+        for (size_t i = 0; i < m.textures.size(); ++i) {
+            const std::string role = castlemist::model::detokenizeName64(m.textures[i].token);
+            roles[i] = role.substr(0, role.find('_'));
+        }
+        std::vector<std::string> bound;
+        for (const auto& c : m.constants) {
+            std::string nm = decode_token(c.name);
+            if (!nm.empty()) bound.push_back(std::move(nm));
+        }
+        out.recipe = build_shader_recipe(set, vsIdx, psIdx, roles, bound, set.renderState, set.passFlags,
+                                         out.blendedEffect);
+        if (out.recipe && std::getenv("GW2_MATDBG")) {
+            const ShaderRecipe& r = *out.recipe;
+            std::string samp, disc, env;
+            for (const auto& s : r.samplers)
+                samp += " t" + std::to_string(s.slot) + "=" + (s.role.empty() ? s.global : s.role);
+            for (const auto& d : r.discard) disc += " " + d.pass + ":" + d.kind;
+            for (const auto& u : r.uniforms) if (u.name == "envcr" && u.stage == 1) env = u.components;
+            std::fprintf(stderr, "    recipe ps=%d decoded=%d alpha=%s diffuseAlpha=%s envcr=%s emission=%zu discard=[%s ] samplers=[%s ]\n",
+                         r.psIndex, int(r.decoded), r.alpha.output.c_str(), r.alpha.diffuseAlpha.c_str(), env.c_str(),
+                         r.emission.size(), disc.c_str(), samp.c_str());
+        }
+    } catch (...) {
+        out.recipe.reset();
+    }
     out.ok = true;
     return out;
 }

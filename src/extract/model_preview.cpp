@@ -1,6 +1,8 @@
 /// @file
 /// @brief MODL packfile to renderable ModelPreview.
 
+#include <cstdlib>
+#include <cstdio>
 #include "internal.h"
 #include "castlemist/extract/entry_extractor.h"
 
@@ -14,6 +16,7 @@
 
 #include <span>
 #include "castlemist/native/cmp_decompress_method0.hpp"
+#include "castlemist/native/granny_clips.hpp"
 #include "castlemist/core/packfile.h"
 #include "castlemist/core/text.h"
 #include "castlemist/format/struct_template.h"
@@ -67,7 +70,13 @@ void append_decoded_clips(const std::vector<castlemist::model::AnimClip>& clips,
     for (const auto& c : clips) {
         out.animationTokens.push_back(c.token);
         castlemist::granny::Anim clip = decode(c);
-        if (!clip.valid) continue;
+        if (!clip.valid) {
+            // N7: a malformed blob is reported and nothing of it is kept; an empty
+            // (no track groups) or absent one is simply nothing to play.
+            if (clip.status == castlemist::granny::Status::Malformed)
+                out.animClipErrors.push_back({c.token, c.bankFileId, clip.name, clip.error});
+            continue;
+        }
         std::vector<ModelMatConstAnimCPU> consts;   // before `clip` moves: its vector tracks
         for (const auto& m : c.matConstAnims) {
             ModelMatConstAnimCPU k;
@@ -115,6 +124,10 @@ void append_decoded_clips(const std::vector<castlemist::model::AnimClip>& clips,
         out.animClipEffectTracks.push_back(std::move(tracks));
         out.animClipUvs.push_back(std::move(uvs));
     }
+}
+
+void append_decoded_clips(const std::vector<castlemist::model::AnimClip>& clips, ModelPreview& out) {
+    append_decoded_clips(clips, out, castlemist::granny::decodeClip);
 }
 
 std::shared_ptr<ModelPreview> build_model_preview(const std::vector<uint8_t>& modl_bytes, Gw2Dat& dat,
@@ -234,6 +247,7 @@ std::shared_ptr<ModelPreview> build_model_preview(const std::vector<uint8_t>& mo
         std::vector<MaterialTextureSlot> slots;
         for (const auto& t : m.textures) {
             slots.push_back({t.fileId, castlemist::model::detokenizeName64(t.token), t.uvIndex, t.uvAnimId});
+            if (t.blitId && t.fileId) mat.blitSlots.push_back({t.fileId, castlemist::model::detokenizeName64(t.blitId)});
             if (t.fileId != 0) continue;
             if (slots.back().role == "diffuse") mat.atlasDiffuseUv = static_cast<int8_t>(t.uvIndex);
             else if (slots.back().role == "normal") mat.atlasNormalUv = static_cast<int8_t>(t.uvIndex);
@@ -254,7 +268,18 @@ std::shared_ptr<ModelPreview> build_model_preview(const std::vector<uint8_t>& mo
             if (!(sl.role == "perturb" || sl.role.find("ptrb") != std::string::npos ||
                   sl.role.rfind("distort", 0) == 0 || sl.role.rfind("flow", 0) == 0))
                 offsetOnlyFiles.erase(sl.fileId);
+        // 2026-11-05: the base colour by role. A slot the material names "diffuse" is it; a slot it
+        // names "normal" / "normalmap" never is, whatever its format. The size rule below took the
+        // Tome of Justice's V8U8 "normalmap" (1601536, not BC5, as big as the diffuse) for the base
+        // colour: effects drew their normal map as their colour.
+        std::set<uint32_t> diffuseRoleFiles, normalNamedFiles;
+        for (const auto& sl : slots) {
+            if (sl.role == "diffuse") diffuseRoleFiles.insert(sl.fileId);
+            if (sl.role == "normal" || sl.role == "normalmap") normalNamedFiles.insert(sl.fileId);
+        }
+        for (uint32_t fid : diffuseRoleFiles) normalNamedFiles.erase(fid);
         long bestDiffuseArea = -1, bestNormalArea = -1;
+        bool diffuseByRole = false;
         for (uint32_t fid : mat.textureFileIds) {
             if (layerFiles.count(fid)) continue;
             int ti = get_texture(fid);
@@ -266,7 +291,14 @@ std::shared_ptr<ModelPreview> build_model_preview(const std::vector<uint8_t>& mo
                 if (!normalRoleFiles.empty() && !normalRoleFiles.count(fid)) continue;
                 if (area > bestNormalArea) { bestNormalArea = area; mat.normalTex = ti; }
             } else {
-                if (area > bestDiffuseArea) { bestDiffuseArea = area; mat.diffuseTex = ti; }
+                if (normalNamedFiles.count(fid)) continue;
+                const bool named = diffuseRoleFiles.count(fid) > 0;
+                if (diffuseByRole && !named) continue;
+                if ((named && !diffuseByRole) || area > bestDiffuseArea) {
+                    bestDiffuseArea = area;
+                    mat.diffuseTex = ti;
+                    diffuseByRole = diffuseByRole || named;
+                }
             }
         }
         // MODL-side transparency hint for the RECONSTRUCTION path only (the
@@ -348,16 +380,27 @@ std::shared_ptr<ModelPreview> build_model_preview(const std::vector<uint8_t>& mo
             // actually treats as the base colour.
             int bestSlotTex = -1;
             int bestSlot = std::numeric_limits<int>::max();
+            // 2026-11-05: by role first: a sampler the material names "diffuse" is the albedo, one
+            // named "normal" / "normalmap" never is (1601525 binds its V8U8 normalmap at t0).
+            bool slotByRole = false;
             for (const auto& s : gm.samplers) {
                 if (s.global != 0 || s.gameTex < 0) continue;
                 const ModelTextureCPU& t = out->textures[s.gameTex];
-                if (t.isNormal) continue;
-                if (s.slot < bestSlot) { bestSlot = s.slot; bestSlotTex = s.gameTex; }
+                if (t.isNormal || s.role == "normal" || s.role == "normalmap") continue;
+                const bool named = s.role == "diffuse";
+                if (slotByRole && !named) continue;
+                if ((named && !slotByRole) || s.slot < bestSlot) {
+                    bestSlot = s.slot;
+                    bestSlotTex = s.gameTex;
+                    slotByRole = slotByRole || named;
+                }
             }
             if (bestSlotTex >= 0) mat.diffuseTex = bestSlotTex;
             mat.renderState = gm.renderState;
             mat.hasRenderState = true;
             mat.shaderDiscards = gm.prepassTextureCutout || gm.colourDiscard;
+            mat.recipe = gm.recipe;
+            mat.passFlags = gm.shaderPassFlags;
             // The real shader's own bgfx blend word is authoritative: nonzero =>
             // the material is genuinely drawn blended (glow / glass / foliage);
             // zero => it is opaque. Trust it in BOTH directions -- combined with
@@ -537,10 +580,7 @@ std::shared_ptr<ModelPreview> build_model_preview(const std::vector<uint8_t>& mo
         return load_modl_bytes_by_fileid(dat, fileId);
     });
 
-    append_decoded_clips(model.anim.clips, *out, [](const castlemist::model::AnimClip& c) {
-        if (c.rawGranny.empty()) return castlemist::granny::Anim{};
-        return castlemist::granny::parse(c.rawGranny.data(), c.rawGranny.size(), c.ptrSize);
-    });
+    append_decoded_clips(model.anim.clips, *out);
 
     // Particle clouds + effect lights. Resolve each bone token64 to a joint index
     // via the same name->token hash the skeleton uses, so emitters/lights attach
@@ -698,13 +738,21 @@ std::wstring describe_animation_only_modl(const std::vector<uint8_t>& modl_bytes
     std::wstring s = L"GW2 animation-only model (no mesh, no skeleton in this file)\r\n"
                       L"Its clip(s) drive bones by name in whichever character/mount model\r\n"
                       L"imports this file as an animation bank -- there is no rig here to pose.\r\n\r\n";
-    wchar_t line[256];
+    wchar_t line[96];
     for (const auto& c : model.anim.clips) {
         if (c.rawGranny.empty()) continue;
-        castlemist::granny::Anim clip = castlemist::granny::parse(c.rawGranny.data(), c.rawGranny.size(), c.ptrSize);
+        castlemist::granny::Anim clip = castlemist::granny::decodeClip(c);
+        if (clip.status == castlemist::granny::Status::Malformed) {
+            s += L"Clip -- MALFORMED Granny animation, not decoded: ";
+            s += castlemist::core::from_ascii(clip.error);
+            s += L"\r\n\r\n";
+            continue;
+        }
         if (!clip.valid) continue;
-        swprintf(line, 256, L"Clip \"%hs\" -- %.2fs, %zu bone track(s)\r\n",
-                 clip.name.empty() ? "(unnamed)" : clip.name.c_str(), clip.duration, clip.tracks.size());
+        // The name is appended as a string, not formatted into the fixed line: a
+        // long one used to overflow it and leave it unterminated (R19 H2).
+        s += L"Clip \"" + castlemist::core::utf8_label(clip.name, 256, L"(unnamed)") + L"\"";
+        swprintf(line, 96, L" -- %.2fs, %zu bone track(s)\r\n", clip.duration, clip.tracks.size());
         s += line;
         s += L"  bones: ";
         for (size_t i = 0; i < clip.tracks.size() && i < 24; ++i) {

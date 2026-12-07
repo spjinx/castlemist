@@ -97,20 +97,40 @@ def _run(args: list[str]) -> dict[str, Any]:
         return {"ok": False, "error": f"could not parse CLI output as JSON: {out[:500]}"}
 
 
+ID_MAX = 0xFFFFFFFF  # ids are 32-bit; the CLI's parse_id has the same bound
+
+
+def _id_arg(flag: str, value: Any) -> str:
+    """The MCP side of the CLI's parse_id (tools/gw2dat_cli/main.cpp): a fileId,
+    baseId or index must be an int from 0 to 4294967295. Anything else raises
+    ValueError with the same wording as the CLI, so an out-of-range id is
+    refused here, before the CLI runs, and never wraps onto another entry.
+    Returns the decimal text to pass as `flag`'s value.
+    """
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValueError(f"{flag} is not an id (decimal digits only): {value!r}")
+    if value < 0:
+        raise ValueError(f"{flag} is not an id (decimal digits only): \"{value}\"")
+    if value > ID_MAX:
+        raise ValueError(f"{flag} out of range (ids are 32-bit, at most 4294967295): {value}")
+    return str(value)
+
+
 def _target_flags(
     index: Optional[int], file_id: Optional[int], base_id: Optional[int] = None
 ) -> list[str]:
     """Turn an index/base_id/file_id selector into CLI flags (exactly one).
 
-    `index` and `base_id` are the same physical MFT index (see resolve/README);
-    `file_id` is the game's logical id, resolved via the file-id table.
+    `index` is the 0-based physical MFT index; `base_id` is 1-based and names
+    MFT index base_id - 1 (0 is never valid); `file_id` is the game's logical
+    id, mapped to a baseId by the file-id table. The CLI does each conversion.
     """
     if index is not None:
-        return ["--index", str(index)]
+        return ["--index", _id_arg("--index", index)]
     if base_id is not None:
-        return ["--base-id", str(base_id)]
+        return ["--base-id", _id_arg("--base-id", base_id)]
     if file_id is not None:
-        return ["--file-id", str(file_id)]
+        return ["--file-id", _id_arg("--file-id", file_id)]
     raise ValueError("provide one of `index` / `base_id` / `file_id`")
 
 
@@ -161,20 +181,37 @@ def gw2_lookup(
 ) -> dict[str, Any]:
     """Map between GW2 file-ids, base-ids, and MFT indices.
 
-    - `file_id`: resolve a fileId to its baseId (== MFT index for extraction).
-    - `base_id`: list the fileIds sharing a baseId.
+    - `file_id`: resolve a fileId to its baseId. Returns `fileId`, `baseId`
+      (0 when not in the table), `found` and `mftIndex`. `found` is true when
+      the fileId is in the file-id table; `mftIndex` is that baseId's 0-based
+      MFT index (baseId - 1), the value `index=` takes, or null when the
+      archive has no such row. So `found: true` with `mftIndex: null` means
+      the table names a baseId this archive has no entry for: nothing can be
+      extracted for that fileId.
+    - `base_id` (1-based; 0 is refused): returns `baseId`, `fileIds` (every
+      fileId that maps to this baseId; may be empty) and `mftIndex` (its
+      0-based MFT index, baseId - 1, or null when the archive has no such row).
     - `search_file_id` / `search_base_id`: suffix-search ids (ArenaNet style).
-    Provide exactly one.
+    Provide exactly one. Every id must be an int from 0 to 4294967295; a
+    larger one is refused (`ok: false`, "out of range"), never wrapped.
+
+    MIGRATION (2026-12-04, contract K2): `mftIndex` used to repeat `baseId`;
+    it is now the 0-based row, baseId - 1. A client that subtracted 1 from it
+    now reads the previous entry and must stop. A miss is null, not 0, and 0
+    is a valid row (baseId 1). Where a baseId is meant, read `baseId`.
     """
     dat = _dat(dat_path, local)
-    if file_id is not None:
-        return _run(["lookup", "--dat", dat, "--file-id", str(file_id)])
-    if base_id is not None:
-        return _run(["lookup", "--dat", dat, "--base-id", str(base_id)])
-    if search_file_id is not None:
-        return _run(["lookup", "--dat", dat, "--search-file-id", str(search_file_id)])
-    if search_base_id is not None:
-        return _run(["lookup", "--dat", dat, "--search-base-id", str(search_base_id)])
+    try:
+        if file_id is not None:
+            return _run(["lookup", "--dat", dat, "--file-id", _id_arg("--file-id", file_id)])
+        if base_id is not None:
+            return _run(["lookup", "--dat", dat, "--base-id", _id_arg("--base-id", base_id)])
+        if search_file_id is not None:
+            return _run(["lookup", "--dat", dat, "--search-file-id", _id_arg("--search-file-id", search_file_id)])
+        if search_base_id is not None:
+            return _run(["lookup", "--dat", dat, "--search-base-id", _id_arg("--search-base-id", search_base_id)])
+    except ValueError as e:
+        return {"ok": False, "error": str(e)}
     return {"ok": False, "error": "provide one of file_id / base_id / search_file_id / search_base_id"}
 
 
@@ -203,15 +240,21 @@ def gw2_sniff(
 def gw2_resolve(id: int, dat_path: Optional[str] = None, local: bool = False) -> dict[str, Any]:
     """Disambiguate a raw id by showing how it decodes under BOTH id namespaces.
 
-    GW2 ids live in two namespaces that can collide: `baseId` (== physical MFT
-    index, used directly) and `fileId` (game logical id, resolved via a table).
-    The same number is often valid as both but points to different files. This
-    returns `asBaseId` and `asFileId`, each with the resulting magic/type (and
-    containerType for packfiles), so you can tell which reading a curated id
-    was meant to be. Use it whenever a filetype label doesn't match what a tool
-    returns.
+    GW2 ids live in two namespaces that can collide: `baseId` (1-based; its
+    entry is MFT index baseId - 1; 0 is never valid) and `fileId` (game
+    logical id, mapped to a baseId by a table). The same number is often valid
+    as both but points to different files. This returns `asBaseId` and
+    `asFileId`, each with the resulting magic/type (and containerType for
+    packfiles) and the `mftIndex` it read, so you can tell which reading a
+    curated id was meant to be. Use it whenever a filetype label doesn't match
+    what a tool returns. `id` must be an int from 0 to 4294967295; a larger
+    one is refused (`ok: false`, "out of range"), never wrapped.
     """
-    return _run(["resolve", "--dat", _dat(dat_path, local), "--id", str(id)])
+    try:
+        flag = _id_arg("--id", id)
+    except ValueError as e:
+        return {"ok": False, "error": str(e)}
+    return _run(["resolve", "--dat", _dat(dat_path, local), "--id", flag])
 
 
 @mcp.tool()

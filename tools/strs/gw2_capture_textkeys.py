@@ -22,7 +22,9 @@ BASE      = 0x140000000
 BP_INSERT = BASE + 0x10DC7A0
 BP_BULK   = BASE + 0x10E7600
 TLSINDEX  = BASE + 0x28155C0     # dword TlsIndex
-OUT = r"C:\Users\Ridwan Hidayatullah\Documents\gw2app\textkeys.csv"
+import os
+# Re-verified 2026-11-04 against the Oct 22 Gw2-64.exe: SIG_INSERT/SIG_BULK each match once, at these RVAs.
+OUT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "dumps", "strs", "textkeys.csv")
 
 _seen = set()
 def _emit(tid, key8, tag):

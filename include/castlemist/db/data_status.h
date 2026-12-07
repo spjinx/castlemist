@@ -111,10 +111,14 @@ private:
 /// A file stamped by castlemist when it built it.
 Verdict judge_stamped(const std::optional<Stamp>& stamp, const DatFingerprint& now);
 
-/// The index: its meta table against the open dat. Indexes built before the
-/// fingerprint was stamped fall back to dat_size + mft_entries.
+/// The index: its meta table against the open dat. A complete generation (N10) is
+/// judged by its archive revision against @p now_revision (ArchiveIdentity::to_string()
+/// of the open dat; empty = not computed, then the weak fingerprint decides). A working
+/// generation is Stale. An index from before generations is at best Unknown
+/// ("unverified"): its stamp could survive a cancelled rebuild over partial rows, so a
+/// matching fingerprint no longer proves it current; a mismatching one still proves it stale.
 Verdict judge_index(const std::map<std::string, std::string>& meta, const DatFingerprint& now,
-                    size_t now_entries, const std::string& now_dat_path);
+                    size_t now_entries, const std::string& now_dat_path, const std::string& now_revision = {});
 
 /// A file only an outside tool writes, judged by modification time against
 /// when the current dat was first seen (0 = unknown).

@@ -25,6 +25,8 @@
 #include <windows.h>
 #include <cstdint>
 #include <cstdio>
+#include <cstdarg>
+#include <share.h>
 #include <cstring>
 #include <vector>
 #include <set>
@@ -128,7 +130,8 @@ static DWORD WINAPI Init(LPVOID) {
     wchar_t path[MAX_PATH]; GetModuleFileNameW(g_self, path, MAX_PATH);
     if (wchar_t* s = wcsrchr(path, L'\\')) s[1] = 0;
     wcscat_s(path, L"textkeys_hook.csv");
-    _wfopen_s(&g_fp, path, L"a");
+    // Allow the exporter and PowerShell to read the capture while it is running.
+    g_fp = _wfsopen(path, L"a", _SH_DENYNO);
     if (g_fp) fprintf(g_fp, "# session base=%p size=%zu\ntextId,key8_hex\n", (void*)g_base, g_size);
 
     uint8_t* pIns  = find_sig(SIG_INSERT);

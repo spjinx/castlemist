@@ -1,9 +1,12 @@
 #include "castlemist/format/content_map.h"
 
+#include "castlemist/core/write_atomic.h"
+
 #include <algorithm>
 #include <array>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
 #include <span>
 #include <string>
 #include <unordered_map>
@@ -112,6 +115,7 @@ struct PendingPalette {
 std::unordered_map<uint64_t, PaletteColor> g_colors_at;  // key(pack ordinal, offset), until finalize
 std::vector<PendingPalette> g_pending_palettes;
 std::unordered_map<uint32_t, Palette> g_palettes;  // palette dataId -> palette. Part of the disk cache.
+std::string g_revision;  // the archive revision the map was built from (R20 #9); part of the disk cache.
 std::vector<Edge> g_edges;
 std::vector<uint32_t> g_pack_file_ids;     // by pack ordinal; 0 = unknown
 uint32_t g_anchor_pack = UINT32_MAX;       // ordinal of the pack carrying fileRefs
@@ -542,7 +546,11 @@ void clear() {
     g_colors_at.clear();
     g_pending_palettes.clear();
     g_palettes.clear();
+    g_revision.clear();
 }
+
+const std::string& revision() { return g_revision; }
+void set_revision(const std::string& rev) { g_revision = rev; }
 
 size_t build(const std::string& dat_path, const std::vector<MftData>& cntc_entries,
              const std::vector<uint32_t>& file_ids, const std::function<void(size_t, size_t)>& progress) {
@@ -621,62 +629,89 @@ const std::string& name_for_fileid(uint32_t file_id) {
 // palettes: u32 count4, count4 * {u32 id, u8 base[3], u32 n, n * {u32 colour id,
 // u8 m, m * 5 floats}}. GC9N: same layout, skin tokens read past a skin's inline
 // array (GC8N had the array's first entry for those skins).
+// A revision trailer follows the palettes (R20 #9): the revision's bytes, u32 length,
+// u32 kRevisionTag. It sits at the end so load() can check it before reading anything,
+// and so caches written before it (no tag at the end) still parse -- they just carry
+// no revision, which a caller that expects one refuses.
 constexpr uint32_t kCacheMagic = 0x4E394347;  // 'GC9N' 
+constexpr uint32_t kRevisionTag = 0x31564552;  // 'REV1'
+
+// The revision trailer of the cache open on @p f, empty when it has none. Leaves @p f at
+// the start of the file.
+std::string read_revision_trailer(FILE* f) {
+    std::string rev;
+    uint32_t tail[2] = {0, 0};  // length, tag
+    if (_fseeki64(f, -8, SEEK_END) == 0 && std::fread(tail, 4, 2, f) == 2 && tail[1] == kRevisionTag &&
+        tail[0] <= 4096 && _fseeki64(f, -8 - static_cast<int64_t>(tail[0]), SEEK_END) == 0) {
+        rev.resize(tail[0]);
+        if (tail[0] && std::fread(rev.data(), 1, tail[0], f) != tail[0]) rev.clear();
+    }
+    _fseeki64(f, 0, SEEK_SET);
+    return rev;
+}
 bool save(const std::wstring& path) {
-    FILE* f = _wfopen(path.c_str(), L"wb");
-    if (!f) return false;
+    // The same bytes as before, built in memory and published through the shared atomic writer
+    // (core/write_atomic.h, T09b-F05): a crash or a full disk leaves the previous cache whole.
+    std::string f;
+    auto put = [&f](const void* p, size_t size, size_t count) { f.append(static_cast<const char*>(p), size * count); };
     uint32_t magic = kCacheMagic;
     uint32_t count = static_cast<uint32_t>(g_map.size());
-    std::fwrite(&magic, 4, 1, f);
-    std::fwrite(&count, 4, 1, f);
+    put(&magic, 4, 1);
+    put(&count, 4, 1);
     for (const auto& [k, v] : g_map) {
         uint8_t n = static_cast<uint8_t>(std::min<size_t>(v.size(), 255));
-        std::fwrite(&k, 8, 1, f);
-        std::fwrite(&n, 1, 1, f);
-        std::fwrite(v.data(), 4, n, f);
+        put(&k, 8, 1);
+        put(&n, 1, 1);
+        put(v.data(), 4, n);
     }
     uint32_t count2 = static_cast<uint32_t>(g_item_links.size());
-    std::fwrite(&count2, 4, 1, f);
+    put(&count2, 4, 1);
     for (const auto& [item, links] : g_item_links) {
         uint8_t n = static_cast<uint8_t>(std::min<size_t>(links.size(), 255));
-        std::fwrite(&item, 4, 1, f);
-        std::fwrite(&n, 1, 1, f);
+        put(&item, 4, 1);
+        put(&n, 1, 1);
         for (size_t i = 0; i < n; ++i) {
             uint32_t rec[3] = {links[i].type, links[i].id, links[i].via_item};
-            std::fwrite(rec, 4, 3, f);
+            put(rec, 4, 3);
         }
     }
     uint32_t count3 = static_cast<uint32_t>(g_skin_tokens.size());
-    std::fwrite(&count3, 4, 1, f);
+    put(&count3, 4, 1);
     for (const auto& [skin, token] : g_skin_tokens) {
-        std::fwrite(&skin, 4, 1, f);
-        std::fwrite(&token, 8, 1, f);
+        put(&skin, 4, 1);
+        put(&token, 8, 1);
     }
     uint32_t count4 = static_cast<uint32_t>(g_palettes.size());
-    std::fwrite(&count4, 4, 1, f);
+    put(&count4, 4, 1);
     for (const auto& [id, pal] : g_palettes) {
-        std::fwrite(&id, 4, 1, f);
-        std::fwrite(pal.base.data(), 1, 3, f);
+        put(&id, 4, 1);
+        put(pal.base.data(), 1, 3);
         uint32_t nc = static_cast<uint32_t>(pal.colors.size());
-        std::fwrite(&nc, 4, 1, f);
+        put(&nc, 4, 1);
         for (const PaletteColor& c : pal.colors) {
             uint8_t m = static_cast<uint8_t>(std::min<size_t>(c.materials.size(), 255));
-            std::fwrite(&c.id, 4, 1, f);
-            std::fwrite(&m, 1, 1, f);
+            put(&c.id, 4, 1);
+            put(&m, 1, 1);
             for (size_t i = 0; i < m; ++i) {
                 const ColorShift& s = c.materials[i];
                 const float v[5] = {s.brightness, s.contrast, s.hue, s.saturation, s.lightness};
-                std::fwrite(v, 4, 5, f);
+                put(v, 4, 5);
             }
         }
     }
-    std::fclose(f);
-    return true;
+    const uint32_t rev_len = static_cast<uint32_t>(std::min<size_t>(g_revision.size(), 4096));
+    put(g_revision.data(), 1, rev_len);
+    put(&rev_len, 4, 1);
+    put(&kRevisionTag, 4, 1);
+    std::string why;
+    return core::write_atomic(std::filesystem::path(path), f, why);
 }
 
-bool load(const std::wstring& path) {
+bool load(const std::wstring& path, const std::string& expected_revision) {
     FILE* f = _wfopen(path.c_str(), L"rb");
     if (!f) return false;
+    const std::string rev = read_revision_trailer(f);
+    if (!expected_revision.empty() && rev != expected_revision) { std::fclose(f); return false; }
     uint32_t magic = 0, count = 0;
     if (std::fread(&magic, 4, 1, f) != 1 || magic != kCacheMagic) { std::fclose(f); return false; }
     if (std::fread(&count, 4, 1, f) != 1) { std::fclose(f); return false; }
@@ -740,6 +775,7 @@ bool load(const std::wstring& path) {
         }
     }
     std::fclose(f);
+    g_revision = rev;
     return !g_map.empty() || !g_palettes.empty();
 }
 

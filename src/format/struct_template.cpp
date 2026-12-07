@@ -74,10 +74,12 @@ bool auto_load() {
     // The template is generated output, so it lives in dumps/packfile/ rather
     // than in the source tree -- see tools/structs. The exe runs from
     // build/<preset>/bin/, so climbing three levels reaches the repository root;
-    // the working-directory entries cover being run from the root itself.
+    // the working-directory entries cover being run from the root itself. An
+    // unzipped release keeps its dumps/ beside the exe.
     const std::string dir = exe_dir();
     const std::vector<std::string> candidates = {
         dir + "gw2_packfile.json",
+        dir + "dumps\\packfile\\gw2_packfile.json",
         dir + "..\\..\\..\\dumps\\packfile\\gw2_packfile.json",
         dir + "..\\..\\dumps\\packfile\\gw2_packfile.json",
         dir + "..\\dumps\\packfile\\gw2_packfile.json",

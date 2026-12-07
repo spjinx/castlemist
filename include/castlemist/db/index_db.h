@@ -4,7 +4,15 @@
 // Read-only accessor for a gw2index / gw2local SQLite index (see gw2index-tool).
 // Lets the browser navigate/filter a huge .dat by pre-computed type/container/
 // chunk metadata without re-scanning. Preview still extracts from the .dat.
+//
+// Thread safety: every function may be called from any thread, at any time. Each call
+// works on the index that was open when it started, start to finish; open() and close()
+// only change which index later calls see, and a replaced or closed index is released
+// once the last call still using it returns (also from inside a load_* callback).
 
+#include "castlemist/db/archive_identity.h"
+
+#include <atomic>
 #include <cstdint>
 #include <functional>
 #include <string>
@@ -12,14 +20,60 @@
 
 namespace castlemist::db {
 
+// Validation (N10). open() accepts any readable index, including a partial or a legacy
+// one, so it can always be inspected; status() says what it is. Once the process binds
+// the archive it reads entries from (bind_archive), every data query below answers
+// only from a complete index of exactly that revision, and answers nothing otherwise
+// -- an index of another revision would route lookups to the wrong entries. With no
+// archive bound (offline inspection, the tests' fixtures) queries answer from whatever
+// is open, and status() is how a caller says "unverified".
+//
+// The stamp is read once, at open(); the file can still change after that if it is a
+// builder's working file (index_builder.h: out.db.working, which a later build reuses
+// in place, perhaps for another archive; or the same file under another name). So with
+// an archive bound, every statement re-checks in the same SQLite snapshot as its rows
+// that the file still holds the generation open() saw (state, revision and generation
+// id), and answers nothing once it does not (review R25 H2). A published index is
+// never written in place, so for it nothing changes.
+
 bool open(const std::wstring& db_path, std::string& err);
 void close();
 bool is_open();
 std::wstring path();          // the open database file, empty when none is open
 
+/// @brief What the open index is, from its meta stamp.
+///
+/// Two different claims (review R20 #12): `generation == Complete` only says the file is
+/// STAMPED complete for `revision`; `matched` says that revision was compared with the
+/// archive this process has bound (bind_archive) and is the same. With no archive bound
+/// nothing is matched: an offline reader can trust the stamp, not the pairing.
+struct IndexStatus {
+    bool open = false;
+    IndexGeneration generation = IndexGeneration::Legacy;
+    std::string revision;  ///< meta.archive_revision; empty for a legacy index.
+    bool matched = false;  ///< Complete, and its revision is the bound archive's.
+    size_t rows = 0;       ///< entries in the file, counted at open (inspection only)
+    /// Complete and stamped with clue tables (kMetaClueTables): the clue queries below
+    /// can answer. False for an index built before them -- rebuilding adds them.
+    bool clue_tables = false;
+};
+IndexStatus status();
+
+/// The revision (ArchiveIdentity::to_string()) of the archive this process reads entries
+/// from; empty unbinds (offline inspection).
+void bind_archive(const std::string& revision);
+std::string bound_archive();
+
+/// Whether the data queries answer: no archive bound, or a complete index of the bound
+/// revision. @p why (optional) gets one sentence for the user when they do not.
+bool usable_for_archive(std::string* why = nullptr);
+
 std::wstring dat_path();      // meta.dat_path (the archive this index was built from)
+/// Entries, through the same gate as the data queries: 0 when !usable_for_archive().
+/// (status().rows is the file's own count, for inspection.)
 size_t       entry_count();
 
+// Data queries: empty when !usable_for_archive().
 std::vector<std::string> types();       // distinct entries.type,      sorted
 std::vector<std::string> containers();  // distinct non-empty container, sorted
 
@@ -79,6 +133,77 @@ struct EntryInfo {
     std::vector<std::string> chunks;  // "fourcc v# (variant)"
 };
 EntryInfo lookup(uint32_t base_id);
+
+// ---- the clue tables (index_builder.h ClueReader): clues for name guesses.
+// Through the same gate as the data queries, and empty unless status().clue_tables.
+//
+// The queries run on a connection of their own (one per open index, one query at a
+// time), inside one read transaction that first re-checks the stamp open() saw --
+// generation, revision, clue_tables and clue provenance -- so both lookups of a model
+// come from one snapshot of the generation the caller was told about (review R25 H2,
+// M5). They read rows through covering indexes and stop at their limits rather than
+// gather and sort, and a cancel flag or a work budget interrupts them on that
+// connection only.
+
+/// @brief A texture one model shares with few other models.
+struct TextureShare {
+    uint32_t texture_file_id = 0;  ///< as the model lists it (the lowest, when it lists several of one entry)
+    uint32_t texture_base_id = 0;  ///< the texture's entry (0: the fileId is in no entry)
+    uint32_t models = 0;           ///< MODL entries whose materials use the texture's entry, the model included
+    std::vector<uint32_t> others;  ///< those entries' baseIds but the model's own, ascending
+};
+
+/// The textures of model @p base_id that at most @p max_models models use in all (the
+/// model included; textures are compared by entry, so two fileIds of one texture are
+/// one texture), with the other models, by texture fileId. At most @p max_textures of
+/// the model's textures are looked at, lowest fileId first.
+std::vector<TextureShare> rare_texture_shares(uint32_t base_id, uint32_t max_models, size_t max_textures = 64);
+
+/// @brief A map that places a model.
+struct MapPlacement {
+    uint32_t map_base_id = 0;  ///< the mapc entry
+    uint32_t placements = 0;   ///< how many times its props place the model
+};
+
+/// The maps that place model @p base_id (any of its fileIds), most placements first, ties
+/// by baseId; at most @p max_maps. @p total, when given, gets how many maps place it.
+std::vector<MapPlacement> maps_placing(uint32_t base_id, size_t max_maps, size_t* total = nullptr);
+
+/// @brief How model_clues() came out.
+enum class ClueAnswer : uint8_t {
+    Answered,   ///< Both lookups ran on the generation the caller was told about.
+    NoTables,   ///< Nothing to ask: no index, not usable for the bound archive, or no clue tables.
+    Changed,    ///< The file no longer holds the generation open() saw: nothing was read.
+    Cancelled,  ///< The cancel flag was set.
+    Failed,     ///< A statement failed, or the work budget ran out: not an answer.
+};
+
+/// @brief model_clues()' bounds.
+struct ModelClueLimits {
+    uint32_t max_models = 10;     ///< rare_texture_shares' cap (the model included)
+    size_t max_textures = 32;     ///< the model's textures looked at, lowest fileId first
+    size_t max_maps = 16;         ///< maps returned (most placements first)
+    size_t max_map_rows = 8192;   ///< placement rows read; past it map_total is a lower bound
+    size_t max_texture_files = 64;  ///< fileIds of one texture entry followed
+    uint64_t max_steps = 20000000;  ///< SQLite VM steps in all (sqlite3_progress_handler)
+};
+
+/// @brief Both clue lookups of one model, from one snapshot.
+struct ModelClues {
+    ClueAnswer answer = ClueAnswer::NoTables;
+    std::vector<TextureShare> shares;  ///< as rare_texture_shares()
+    std::vector<MapPlacement> maps;    ///< as maps_placing()
+    size_t map_total = 0;              ///< maps placing the model (a lower bound when map_total_capped)
+    bool map_total_capped = false;
+    size_t rows_read = 0;              ///< clue rows stepped through (for the tests: the work done)
+};
+
+/// rare_texture_shares() and maps_placing() of model @p base_id together, on the clue
+/// connection, in one read transaction (see above). Only Answered results are answers;
+/// anything else must not be taken to mean "no clues". @p cancel is checked while the
+/// statements run.
+ModelClues model_clues(uint32_t base_id, const ModelClueLimits& limits = {},
+                       const std::atomic<bool>* cancel = nullptr);
 
 } // namespace castlemist::db
 

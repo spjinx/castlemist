@@ -303,10 +303,22 @@ static LRESULT CALLBACK WndProc(HWND h,UINT m,WPARAM w,LPARAM l){
     return DefWindowProc(h,m,w,l);
 }
 
+// An id argument through gw2dat.h parse_id_text (review R4 I1): exits on a
+// malformed or out-of-range id instead of wrapping onto another entry.
+static uint32_t id_or_exit(const std::string& text, const char* flag) {
+    uint32_t id = 0;
+    std::string why;
+    if (!parse_id_text(text, id, why)) {
+        std::fprintf(stderr, "%s %s: %s\n", flag, why.c_str(), text.c_str());
+        std::exit(2);
+    }
+    return id;
+}
+
 int main(int argc,char**argv){
     std::string datp=arg(argc,argv,"--dat"), tplp=arg(argc,argv,"--template"), shot=arg(argc,argv,"--shot","");
     bool headless=!shot.empty();   // --shot => render one frame to PNG and exit; else interactive window
-    uint32_t idx=(uint32_t)std::stoul(arg(argc,argv,"--index","291982"));
+    uint32_t idx=id_or_exit(arg(argc,argv,"--index","291982"),"--index");
     int W=1280,H=1024;
     nlohmann::json tpl; { std::ifstream f(tplp,std::ios::binary); if(!f)die("template"); f>>tpl; }
     Gw2Dat dat; load_dat_file(dat,datp);

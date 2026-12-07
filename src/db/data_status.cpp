@@ -1,4 +1,5 @@
 #include "castlemist/db/data_status.h"
+#include "castlemist/db/archive_identity.h"
 
 #include "castlemist/native/gw2dat.h"
 
@@ -143,12 +144,24 @@ Verdict judge_stamped(const std::optional<Stamp>& stamp, const DatFingerprint& n
 }
 
 Verdict judge_index(const std::map<std::string, std::string>& meta, const DatFingerprint& now, size_t now_entries,
-                    const std::string& now_dat_path) {
+                    const std::string& now_dat_path, const std::string& now_revision) {
     auto get = [&](const char* k) -> std::string {
         auto it = meta.find(k);
         return it == meta.end() ? std::string() : it->second;
     };
     if (!now.valid()) return {Freshness::Unknown, "Open Gw2.dat to compare."};
+    const GenerationInfo gen = classify_generation(meta);
+    if (gen.state == IndexGeneration::Working)
+        return {Freshness::Stale, "The index is an unfinished build. Build it again to finish it (it resumes)."};
+    if (gen.state == IndexGeneration::Complete && !now_revision.empty()) {
+        if (gen.revision->to_string() == now_revision)
+            return {Freshness::Ok, "Complete, and built from this revision of Gw2.dat (verified)."};
+        return {Freshness::Stale, "Built from another revision of Gw2.dat: the game has patched since. Rebuild "
+                                  "(only changed entries are re-read)."};
+    }
+    const bool legacy = gen.state == IndexGeneration::Legacy;
+    const char* unverified = "Unverified: an older castlemist built this index, so whether it is complete cannot be "
+                             "checked. Rebuild it (only changed entries are re-read).";
     const std::string built_path = get("dat_path");
     if (built_path.empty() && get("dat_size").empty())
         return {Freshness::Stale, "The index never finished building (it has no meta stamp)."};
@@ -165,13 +178,18 @@ Verdict judge_index(const std::map<std::string, std::string>& meta, const DatFin
         fs::path(norm(built_path)).filename() != fs::path(norm(now_dat_path)).filename())
         return {Freshness::Stale, "Built from a different archive (" + built_path + ")."};
     if (auto fp = DatFingerprint::parse(get("dat_fingerprint"))) {
-        if (*fp == now) return {Freshness::Ok, "Built from the current Gw2.dat."};
+        if (*fp == now) {
+            if (legacy) return {Freshness::Unknown, unverified};
+            return {Freshness::Ok, "Built from the current Gw2.dat."};
+        }
         return {Freshness::Stale, "Built from an older Gw2.dat: the game has patched since. Rebuild (only changed "
                                   "entries are re-read)."};
     }
     const std::string size = get("dat_size"), entries = get("mft_entries");
-    if (size == std::to_string(now.file_size) && entries == std::to_string(now_entries))
+    if (size == std::to_string(now.file_size) && entries == std::to_string(now_entries)) {
+        if (legacy) return {Freshness::Unknown, unverified};
         return {Freshness::Ok, "Archive size and entry count match the current Gw2.dat."};
+    }
     return {Freshness::Stale, "Archive size or entry count differ from the current Gw2.dat: the game has patched "
                               "since. Rebuild (only changed entries are re-read)."};
 }

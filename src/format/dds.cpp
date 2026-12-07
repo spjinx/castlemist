@@ -234,6 +234,33 @@ std::optional<DdsInfo> parse_dds(const uint8_t* data, size_t size) {
 }
 
 bool decode_rgba8(const uint8_t* data, size_t size, uint32_t& width, uint32_t& height, std::vector<uint8_t>& rgba) {
+    // 2026-11-05: a legacy V8U8 du/dv map (DDPF_BUMPDUDV, 16 bits, masks 0xff / 0xff00; the Tome of
+    // Justice's "normalmap" 1601536). bgfx (GW2's renderer) loads it as RG8S, sampled as signed
+    // [-1, 1]; kept losslessly as unsigned bytes s + 128 (u = s / 2 + 0.5 once read): a shader recovers
+    // the signed value as u x 2 - 1. B = 128 (0), A = 255.
+    if (size >= sizeof(uint32_t) + sizeof(DdsHeader)) {
+        DdsHeader h;
+        std::memcpy(&h, data + sizeof(uint32_t), sizeof(h));
+        const DdsPixelFormat& pf = h.pixel_format;
+        if (std::memcmp(data, "DDS ", 4) == 0 && (pf.flags & 0x80000u) && pf.rgb_bit_count == 16 &&
+            pf.r_bit_mask == 0xffu && pf.g_bit_mask == 0xff00u && h.width > 0 && h.height > 0) {
+            const size_t count = static_cast<size_t>(h.width) * h.height;
+            const size_t off = sizeof(uint32_t) + sizeof(DdsHeader);
+            if (off + count * 2 > size) return false;
+            width = h.width;
+            height = h.height;
+            rgba.resize(count * 4);
+            for (size_t i = 0; i < count; ++i) {
+                const uint8_t* src = data + off + i * 2;
+                uint8_t* d = &rgba[i * 4];
+                d[0] = static_cast<uint8_t>(static_cast<int8_t>(src[0]) + 128);
+                d[1] = static_cast<uint8_t>(static_cast<int8_t>(src[1]) + 128);
+                d[2] = 128;
+                d[3] = 255;
+            }
+            return true;
+        }
+    }
     const std::optional<DdsInfo> info = parse_dds(data, size);
     if (!info) return false;
     bool bgra = false, opaque = false;

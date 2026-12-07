@@ -14,20 +14,121 @@
 
 #include <atomic>
 #include <cstddef>
+#include <cstdint>
 #include <functional>
 #include <string>
+#include <utility>
+#include <vector>
+
+#include <nlohmann/json_fwd.hpp>
 
 namespace castlemist::db {
 
+/// @brief Seams for the data-free tests. Production callers leave this null.
+struct BuildTestHooks {
+    size_t batch_rows = 20000;    ///< Rows per working-index transaction.
+    size_t progress_every = 500;  ///< Rows between progress reports.
+    /// Called before each checked SQLite operation, with its site name ("insert_entry",
+    /// "commit_batch", "commit_complete", ...). Returning true makes that operation fail.
+    std::function<bool(const char* site)> fail;
+    /// Called at each named step of completion and promotion ("before_complete",
+    /// "before_revalidate", "before_prepare_target", "before_rename", "after_rename"),
+    /// and once per batch commit ("batch_committed").
+    /// Returning true stops the build right there, as a crash would: nothing after that
+    /// step runs and no file is cleaned up. The hook may also act (change the archive,
+    /// open a reader) and return false.
+    std::function<bool(const char* step)> stop;
+    /// The producer queue's payload cap in bytes (0: the production cap, kQueueBytes in
+    /// index_builder.cpp).
+    size_t queue_bytes = 0;
+    /// Called after each entry joins the writer's queue, with the payload bytes queued
+    /// then (that entry included). The tests' high-water mark.
+    std::function<void(size_t queued_bytes)> queued;
+};
+
+/// @brief What a clue reader made of one entry (the clue tables, below).
+enum class ClueRead : uint8_t {
+    Ok = 0,           ///< Read: its rows are all the entry has.
+    Unsupported = 1,  ///< The struct template lacks a type the reader needs: read again when it changes.
+    Failed = 2,       ///< Malformed, over the reader's budget or over a cap: no rows, and no point re-reading.
+};
+
+/// @brief One entry's rows in the clue tables.
+struct EntryClues {
+    ClueRead status = ClueRead::Failed;
+    /// MODL: the texture fileIds its materials list (model_textures).
+    std::vector<uint32_t> textures;
+    /// mapc: (model fileId, placements) for every model its props place (map_models).
+    std::vector<std::pair<uint32_t, uint32_t>> placements;
+};
+
+/// @brief Reads the clue rows of one decompressed packfile.
+///
+/// The clue tables record two things the name guesses use (castlemist::extract,
+/// name_guess.h) and nothing else needs:
+///   - clue_reads(base_id, status, fingerprint, provenance): which MODL and mapc entries
+///     the reader has seen, the entry fingerprint (offset|size|crc|flag of its MFT row)
+///     its bytes had then, and the reader revision and template digest that read them;
+///   - model_textures(base_id, texture_file_id): the textures each model's materials use;
+///   - map_models(base_id, model_file_id, placements): the models each map places.
+/// The reader lives above this layer (castlemist::extract::read_index_clues, which the
+/// app and gw2index pass in), so db stays free of the model and map parsers.
+///
+/// Called from the build's worker threads, concurrently, with @p container "MODL" or
+/// "mapc" and the entry's decompressed bytes. It must be pure. An exception it throws
+/// counts as ClueRead::Failed for that entry, never as a failed build.
+using ClueReader = std::function<void(const std::string& container, const std::vector<uint8_t>& bytes,
+                                      const nlohmann::json& tpl, EntryClues& out)>;
+
+/// The containers whose entries get clue rows.
+bool is_clue_container(const std::string& container);
+
+/// Per-entry caps on clue rows: an entry over one gets ClueRead::Failed and no rows.
+/// (castlemist::extract::index_clue_limits() stops the read as soon as one is passed.)
+inline constexpr size_t kMaxClueTextures = 4096;
+inline constexpr size_t kMaxCluePlacements = 65536;
+
 /// @brief What to index and how hard to work at it.
 struct BuildOptions {
-    std::string dat_path;       ///< Archive to read.
-    std::string db_path;        ///< SQLite file to create or update.
+    std::string dat_path;       ///< Archive to read (a narrow path, as load_dat_file takes it).
+    /// The published (complete) index, in UTF-8 (what sqlite3_open expects and what the
+    /// app passes; gw2index converts its wide command line, T09b-F12). The build itself
+    /// runs in working_index_path(db_path) and replaces this file only when complete.
+    std::string db_path;
     std::string template_path;  ///< gw2_packfile.json; empty = index without struct variants.
     int threads = 0;            ///< 0 = hardware_concurrency.
     /// Re-index every entry instead of skipping ones whose fingerprint is unchanged.
     /// A normal re-run after a game patch only touches what actually moved.
     bool full = false;
+    /// Recovery path for a damaged index (review R20 #3): normally an existing db_path
+    /// that is not a readable castlemist index is never replaced. With this set, one
+    /// that is a SQLite file SQLite reports as corrupt may be. Anything that is not a
+    /// SQLite database at all is still refused. gw2index --replace-damaged.
+    bool replace_damaged = false;
+    /// Fills the clue tables (ClueReader). Empty, or no template_path: the tables get no
+    /// new rows and the published index is not stamped clue_tables.
+    ///
+    /// With a reader and a template, every MODL and mapc entry whose clue_reads row is
+    /// missing, was read from other bytes (its fingerprint), or was read by another
+    /// reader revision or template (its provenance: clue_revision and the template's
+    /// digest) is read again; the other rows are reused as usual. So the first such build
+    /// over an index from before the tables re-reads only the models and maps, and so does
+    /// a build with another template or reader revision (review R25 H1: a template can
+    /// change what an entry's bytes decode to, so no clue row outlives the template it was
+    /// read with). The stamp is written only when every MODL and mapc row carries this
+    /// build's provenance, whatever other builds (with or without clues) ran in between.
+    ///
+    /// A build that finds the published index already complete for this archive,
+    /// parser version and template returns without rewriting it (BuildOutcome::Completed,
+    /// nothing read). Without a reader that is so whatever its clue tables hold: such a
+    /// request may return a published generation stamped clue_tables by an earlier
+    /// build. With a reader, the index must also carry this reader's clue provenance.
+    ClueReader clues;
+    /// The clue reader's revision (castlemist::extract::kIndexClueRevision): part of every
+    /// clue row's provenance. Change it whenever the reader can answer differently for
+    /// the same bytes and template.
+    std::string clue_revision;
+    const BuildTestHooks* hooks = nullptr;
 };
 
 /// @brief How far along a build is. Counts are cumulative and only grow.
@@ -37,25 +138,108 @@ struct BuildProgress {
     size_t skipped = 0;    ///< Entries whose fingerprint matched, so nothing was re-read.
     size_t written = 0;    ///< Rows committed so far.
     bool loading_mft = false;  ///< True during the initial MFT load, before totals are known.
+    bool publishing = false;   ///< True once every row is written: reconciling and publishing.
 };
 
-/// @brief Build or refresh an index.
+/// @brief How a build ended.
+enum class BuildOutcome {
+    Completed,         ///< The complete index is published at db_path.
+    Cancelled,         ///< Stopped on request. db_path is untouched; the working index resumes.
+    Failed,            ///< Stopped on an error. db_path is untouched.
+    /// The complete index is built and durable in the working file, but db_path could
+    /// not be replaced (another program, or this one, has it open). publish_index()
+    /// finishes the job without reprocessing anything, as does running the build again.
+    PendingPromotion,
+    /// db_path WAS replaced by the new generation, but reading it back to verify it kept
+    /// failing (review R20 #10). The old index is gone; the new one is probably fine but
+    /// unproven. Running the build again re-verifies it (and rebuilds only if it is not).
+    ReplacedUnverified,
+};
+
+const char* to_string(BuildOutcome o);
+
+struct BuildResult {
+    BuildOutcome outcome = BuildOutcome::Failed;
+    std::string message;  ///< Why, for anything but Completed.
+    /// The generation this build made (meta.generation_id), when it got as far as making
+    /// one. A deferred publish_index() passes it back so it publishes exactly that one.
+    std::string generation_id;
+    bool replaced() const { return outcome == BuildOutcome::Completed || outcome == BuildOutcome::ReplacedUnverified; }
+    bool ok() const { return outcome == BuildOutcome::Completed; }
+};
+
+/// Where the resumable working generation of @p db_path lives: "<db_path>.working".
+/// Same directory, so publishing it is a single rename on the same volume.
+std::string working_index_path(const std::string& db_path);
+
+/// @brief Build or refresh an index, and publish it once complete.
 ///
 /// Blocking -- run it on a worker thread if the caller has a UI to keep alive.
 ///
-/// @param opt         What to build.
+/// The protocol (N10/N9, hardened by review R20):
+///  0. One build or publication per destination at a time: a named mutex derived from the
+///     canonical db_path is held from before anything at db_path or its working file is
+///     probed until the published file has been verified. A second builder fails at once.
+///     db_path, its working file and their sidecars may not be the archive or the
+///     template (compared by file identity, so case, 8.3 names and links are seen
+///     through). An existing db_path must be a castlemist index; a damaged one is
+///     replaced only with BuildOptions::replace_damaged. A file at the working path is
+///     only reused or deleted if this builder wrote it (PRAGMA application_id 'CMIX').
+///  1. The archive is held open without delete sharing, so it cannot be replaced under
+///     the build, and its revision (archive_identity.h) is taken from the MFT it loads.
+///  2. Rows are written in batches to the working index (WAL, synchronous=FULL, both read
+///     back), never to db_path. Every statement, binding and commit is checked; a failed
+///     batch is rolled back and the build stops. Every payload read is checked against
+///     the archive's CRC32C framing; an archive read error or a CRC mismatch stops the
+///     build (no row is ever written for a payload that could not be read). Committed
+///     batches survive a crash or a cancel, and a later run resumes from them (each row
+///     carries its MFT fingerprint). A fresh working index is seeded from the published
+///     one, so a post-patch rebuild re-reads only what moved. Rows are reused only from a
+///     generation of the same parser version; a different struct template re-resolves
+///     variants without reading the archive; rows of a legacy index are validated, and
+///     the ones that fail (read errors, incomplete chunk lists) are re-read. With a clue
+///     reader and a template, every MODL and mapc entry also gets its clue rows
+///     (clue_reads, model_textures, map_models) in the same batch as its entry row;
+///     clue rows are reused, deleted and re-read with that row, and the models and maps
+///     whose clue_reads row is missing or carries another fingerprint or clue provenance
+///     (BuildOptions::clues) are re-read. The writer's queue holds a bounded payload: a
+///     producer waits while it is full, and stops waiting on a cancel or a writer error.
+///  3. When every row is written: the revision is re-read from disk and compared; then one
+///     transaction removes rows past the archive's end, rebuilds the file-id mapping from
+///     the archive, checks that every baseId 1..N is present with the current fingerprint
+///     and no recorded read error, and stamps generation_state=complete with the revision
+///     and provenance. Clue rows without a matching entry are removed, and clue_tables=1
+///     (with clue_provenance) is stamped only when clues were read and every MODL and
+///     mapc entry has its clue_reads row with its current fingerprint and this build's
+///     clue provenance; such an entry may still be Failed or Unsupported, with no clue
+///     rows. The WAL is checkpointed, the file switched to a self-contained
+///     rollback journal, and the connection closed, all checked.
+///  4. Publication: the revision is revalidated again; db_path's sidecars (-journal, -wal,
+///     -shm) are inventoried with checked results and any hot journal or WAL is recovered
+///     by SQLite itself, then the inventory is repeated immediately before one
+///     MoveFileEx(REPLACE_EXISTING | WRITE_THROUGH). The rename is the cancellation
+///     cutoff. The published file is then reopened and checked (with retries);
+///     ReplacedUnverified reports a replacement that could not be read back.
+///
+/// A crash at any step leaves either the old complete index or the new one at db_path,
+/// never a mixture; the next run resumes or publishes the working index.
+///
 /// @param on_progress Called periodically from the writer thread, never from the
-///                    workers. May be empty. Do not touch UI directly from it:
-///                    marshal to the UI thread.
-/// @param cancel      Polled by the workers and the writer; when it turns true the
-///                    build stops early and commits what it already has, leaving a
-///                    valid (partial) database that a later run can resume from.
-///                    May be null.
-/// @param err         Set on failure.
-/// @return True on success, including a clean cancellation.
-bool build_index(const BuildOptions& opt,
-                 const std::function<void(const BuildProgress&)>& on_progress,
-                 const std::atomic<bool>* cancel,
-                 std::string& err);
+///                    workers. May be empty. Marshal to the UI thread.
+/// @param cancel      Polled by the workers, the writer, reconciliation and publication,
+///                    up to the rename. May be null.
+BuildResult build_index(const BuildOptions& opt,
+                        const std::function<void(const BuildProgress&)>& on_progress,
+                        const std::atomic<bool>* cancel);
+
+/// Publishes a complete working index whose promotion was left pending (or interrupted):
+/// revalidates it against @p dat_path and replaces @p db_path. Does not reprocess rows.
+/// @p generation_id: the generation the caller built (BuildResult::generation_id); the
+/// working index is published only if it is that generation, and with no working index
+/// Completed means db_path already holds it, complete and verified. Empty = whichever
+/// complete generation is there.
+BuildResult publish_index(const std::string& db_path, const std::string& dat_path,
+                          const std::string& generation_id = {}, const BuildTestHooks* hooks = nullptr,
+                          const std::atomic<bool>* cancel = nullptr);
 
 } // namespace castlemist::db

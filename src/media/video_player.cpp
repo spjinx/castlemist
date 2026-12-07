@@ -1,16 +1,15 @@
 // video_player.cpp -- Bink playback via GW2's own bink2w64.dll.
 //
-// Old headers + new runtime. The declarations come from the Bink 2.7d SDK
-// (external/bink2-2.7d/bink_2_7d.h, 2017); the code that actually decodes is
-// bink2w64.dll 2.7p/1.3009 (2019) as shipped inside Gw2.dat. That pairing is
-// deliberate: the 2.7d *library* predates the "KB2i"/"KB2j" stream revisions GW2
-// uses today, but the API/ABI never moved inside the 2.7 series, so the old
-// headers describe the new DLL exactly (sizeof(BINK) == 1744 for both).
+// The decoder is bink2w64.dll 2.7p/1.3009 (2019) as shipped inside the user's
+// own Gw2.dat; castlemist neither links against it nor distributes it. Its
+// binary interface is declared in bink_interop.h (castlemist's own declarations,
+// pinned by static_asserts to the 2.7 runtime: sizeof(movie handle) == 1744).
 //
 // Verified against real dat entries before this file was written:
 //   baseId 611275 (KB2i, 1920x1080, 2674 frames) and 745724/646122/645137 (KB2j)
 //   all open, seek and decode; 90 frames of KB2j played in 3.00 s wall clock
 //   (exactly 30 fps) at ~6.1 ms decode + ~2.3 ms BGRA convert per 1080p frame.
+//   (baseIds as of that dat build; they move between game updates.)
 //
 // Nothing is linked against Bink: every entry point is resolved by name, so a
 // missing/mismatched DLL degrades to "no video preview" instead of a load failure.
@@ -19,11 +18,12 @@
 
 #include <algorithm>
 #include <cstring>
+#include <optional>
 #include <vector>
 #include <windows.h>
 
-#define __RADINSTATICLIB__ 1 // RADEXPFUNC -> nothing; we never import, only GetProcAddress
-#include "bink_2_7d.h"
+#include "bink_interop.h"
+#include "bink_search.h"
 
 #pragma comment(lib, "version.lib")
 
@@ -32,62 +32,23 @@ namespace {
 
 // ---------------------------------------------------------------- DLL binding
 
-typedef HBINK (RADEXPLINK* PFN_BinkOpen)(char const*, U32);
-typedef void  (RADEXPLINK* PFN_BinkClose)(HBINK);
-typedef S32   (RADEXPLINK* PFN_BinkDoFrame)(HBINK);
-typedef void  (RADEXPLINK* PFN_BinkNextFrame)(HBINK);
-typedef S32   (RADEXPLINK* PFN_BinkWait)(HBINK);
-typedef S32   (RADEXPLINK* PFN_BinkPause)(HBINK, S32);
-typedef S32   (RADEXPLINK* PFN_BinkCopyToBuffer)(HBINK, void*, S32, U32, U32, U32, U32);
-typedef void  (RADEXPLINK* PFN_BinkGoto)(HBINK, U32, S32);
-typedef char* (RADEXPLINK* PFN_BinkGetError)(void);
-typedef S32   (RADEXPLINK* PFN_BinkSetSoundSystem)(void*, UINTa);
-typedef void* (RADEXPLINK* PFN_BinkOpenWaveOut)(UINTa);
-typedef void* (RADEXPLINK* PFN_BinkOpenDirectSound)(UINTa);
-typedef void* (RADEXPLINK* PFN_BinkOpenXAudio2)(UINTa, UINTa);
-typedef S32   (RADEXPLINK* PFN_BinkSetSoundTrack)(U32, U32*);
-typedef void  (RADEXPLINK* PFN_BinkSetVolume)(HBINK, U32, S32);
-typedef S32   (RADEXPLINK* PFN_BinkSetSoundOnOff)(HBINK, S32);
-typedef void  (RADEXPLINK* PFN_BinkSetWillLoop)(HBINK, S32);
-typedef U32   (RADEXPLINK* PFN_BinkGetTrackID)(HBINK, U32);
-typedef U32   (RADEXPLINK* PFN_BinkGetTrackType)(HBINK, U32);
-typedef U32   (RADEXPLINK* PFN_BinkGetTrackMaxSize)(HBINK, U32);
-typedef HBINKTRACK (RADEXPLINK* PFN_BinkOpenTrack)(HBINK, U32);
-typedef void  (RADEXPLINK* PFN_BinkCloseTrack)(HBINKTRACK);
-typedef void  (RADEXPLINK* PFN_BinkFreeGlobals)(void);
+using namespace bink;
 
+// One typed member per export in bink_interop.h's inventory.
 struct Api {
-    PFN_BinkOpen            Open = nullptr;
-    PFN_BinkClose           Close = nullptr;
-    PFN_BinkDoFrame         DoFrame = nullptr;
-    PFN_BinkNextFrame       NextFrame = nullptr;
-    PFN_BinkWait            Wait = nullptr;
-    PFN_BinkPause           Pause = nullptr;
-    PFN_BinkCopyToBuffer    CopyToBuffer = nullptr;
-    PFN_BinkGoto            Goto = nullptr;
-    PFN_BinkGetError        GetError = nullptr;
-    PFN_BinkSetSoundSystem  SetSoundSystem = nullptr;
-    PFN_BinkOpenWaveOut     OpenWaveOut = nullptr;
-    PFN_BinkOpenDirectSound OpenDirectSound = nullptr;
-    PFN_BinkOpenXAudio2     OpenXAudio2 = nullptr;
-    PFN_BinkSetSoundTrack   SetSoundTrack = nullptr;
-    PFN_BinkSetVolume       SetVolume = nullptr;
-    PFN_BinkSetSoundOnOff   SetSoundOnOff = nullptr;
-    PFN_BinkSetWillLoop     SetWillLoop = nullptr;
-    PFN_BinkGetTrackID      GetTrackID = nullptr;
-    PFN_BinkGetTrackType    GetTrackType = nullptr;
-    PFN_BinkGetTrackMaxSize GetTrackMaxSize = nullptr;
-    PFN_BinkOpenTrack       OpenTrack = nullptr;
-    PFN_BinkCloseTrack      CloseTrack = nullptr;
-    PFN_BinkFreeGlobals     FreeGlobals = nullptr;
+#define CASTLEMIST_BINK_API_MEMBER(member, name, required) PFN_##name member = nullptr;
+    CASTLEMIST_BINK_EXPORTS(CASTLEMIST_BINK_API_MEMBER)
+#undef CASTLEMIST_BINK_API_MEMBER
 };
 
 HMODULE      g_dll = nullptr;
 bool         g_dll_tried = false;
+RuntimeState g_runtime_state = RuntimeState::NotFound;
 Api          g_api;
 std::wstring g_dll_path;
 std::string  g_dll_version;
 std::string  g_error;
+std::optional<std::vector<std::wstring>> g_search_roots;   // bink_search.h; nullopt = the default
 bool         g_sound_ready = false;
 const char*  g_sound_system = "none";
 
@@ -135,58 +96,43 @@ std::string file_version(const std::wstring& path) {
     return out;
 }
 
+// Validates and binds in one pass over the export inventory, so every name
+// that is checked is also the name its member is bound from.
 bool bind_all() {
-#define BIND(field, name)                                                              \
-    g_api.field = reinterpret_cast<PFN_##name>(GetProcAddress(g_dll, #name));          \
-    if (g_api.field == nullptr) {                                                      \
-        g_error = "bink2w64.dll is missing the export " #name;                         \
-        return false;                                                                  \
+    Api api;
+#define CASTLEMIST_BINK_BIND(member, name, required)                                     \
+    api.member = reinterpret_cast<PFN_##name>(GetProcAddress(g_dll, #name));          \
+    if ((required) && api.member == nullptr) {                                          \
+        g_error = "bink2w64.dll is missing the export " #name;                          \
+        return false;                                                                   \
     }
-    BIND(Open, BinkOpen)
-    BIND(Close, BinkClose)
-    BIND(DoFrame, BinkDoFrame)
-    BIND(NextFrame, BinkNextFrame)
-    BIND(Wait, BinkWait)
-    BIND(Pause, BinkPause)
-    BIND(CopyToBuffer, BinkCopyToBuffer)
-    BIND(Goto, BinkGoto)
-    BIND(GetError, BinkGetError)
-    BIND(SetSoundSystem, BinkSetSoundSystem)
-    BIND(SetSoundTrack, BinkSetSoundTrack)
-    BIND(SetVolume, BinkSetVolume)
-    BIND(SetSoundOnOff, BinkSetSoundOnOff)
-    BIND(SetWillLoop, BinkSetWillLoop)
-    BIND(GetTrackID, BinkGetTrackID)
-#undef BIND
-    // Optional: the sound back-ends and FreeGlobals. Missing ones just mean the
-    // corresponding capability is unavailable, not a failed load.
-    g_api.GetTrackType = reinterpret_cast<PFN_BinkGetTrackType>(GetProcAddress(g_dll, "BinkGetTrackType"));
-    g_api.GetTrackMaxSize = reinterpret_cast<PFN_BinkGetTrackMaxSize>(GetProcAddress(g_dll, "BinkGetTrackMaxSize"));
-    g_api.OpenTrack = reinterpret_cast<PFN_BinkOpenTrack>(GetProcAddress(g_dll, "BinkOpenTrack"));
-    g_api.CloseTrack = reinterpret_cast<PFN_BinkCloseTrack>(GetProcAddress(g_dll, "BinkCloseTrack"));
-    g_api.OpenWaveOut = reinterpret_cast<PFN_BinkOpenWaveOut>(GetProcAddress(g_dll, "BinkOpenWaveOut"));
-    g_api.OpenDirectSound = reinterpret_cast<PFN_BinkOpenDirectSound>(GetProcAddress(g_dll, "BinkOpenDirectSound"));
-    g_api.OpenXAudio2 = reinterpret_cast<PFN_BinkOpenXAudio2>(GetProcAddress(g_dll, "BinkOpenXAudio2"));
-    g_api.FreeGlobals = reinterpret_cast<PFN_BinkFreeGlobals>(GetProcAddress(g_dll, "BinkFreeGlobals"));
+    CASTLEMIST_BINK_EXPORTS(CASTLEMIST_BINK_BIND)
+#undef CASTLEMIST_BINK_BIND
+    g_api = api;
     return true;
 }
 
-// Where to look for the runtime, in priority order. The DLL is not shipped: it
-// is extracted from Gw2.dat (BINARIES 'MZx', baseId 140117) into
+// Where to look for the runtime, in priority order. The DLL is never shipped: it
+// is extracted from the user's own Gw2.dat (BINARIES 'MZx') into
 // dumps/binaries/, which is why the search climbs out of build/<preset>/bin/
-// towards the repository root. GW2_BINK_DLL overrides everything.
+// towards the repository root. GW2_BINK_DLL is tried first.
+//
+// A path with no file behind it is simply absent. A file that exists but cannot
+// be used (LoadLibrary fails, or a required export is missing) leaves
+// RuntimeState::Rejected, so callers and tests can tell "no runtime here" apart
+// from "a runtime that does not fit".
 bool load_runtime() {
     if (g_dll_tried) {
         return g_dll != nullptr;
     }
     g_dll_tried = true;
+    g_runtime_state = RuntimeState::NotFound;
 
     std::vector<std::wstring> candidates;
     wchar_t env[MAX_PATH * 2] = {0};
     if (GetEnvironmentVariableW(L"GW2_BINK_DLL", env, static_cast<DWORD>(std::size(env))) > 0) {
         candidates.emplace_back(env);
     }
-    const std::wstring dir = exe_dir();
     const wchar_t* rel[] = {
         L"bink2w64.dll",
         L"dumps\\binaries\\bink2w64.dll",
@@ -194,11 +140,17 @@ bool load_runtime() {
         L"..\\..\\dumps\\binaries\\bink2w64.dll",
         L"..\\..\\..\\dumps\\binaries\\bink2w64.dll",
     };
-    for (const wchar_t* r : rel) {
-        candidates.push_back(dir + r);
-    }
-    for (const wchar_t* r : rel) {
-        candidates.emplace_back(r); // also relative to the working directory
+    // The executable's folder, then the working directory ("" = relative to it), unless a
+    // test replaced the roots (bink_search.h).
+    const std::vector<std::wstring> roots =
+        g_search_roots ? *g_search_roots : std::vector<std::wstring>{exe_dir(), std::wstring()};
+    for (std::wstring root : roots) {
+        if (!root.empty() && root.back() != L'\\' && root.back() != L'/') {
+            root += L'\\';
+        }
+        for (const wchar_t* r : rel) {
+            candidates.push_back(root + r);
+        }
     }
 
     for (const std::wstring& c : candidates) {
@@ -207,6 +159,9 @@ bool load_runtime() {
         }
         HMODULE m = LoadLibraryW(c.c_str());
         if (m == nullptr) {
+            g_runtime_state = RuntimeState::Rejected;
+            g_error = "bink2w64.dll was found but could not be loaded (error " + std::to_string(GetLastError()) +
+                      ")";
             continue;
         }
         g_dll = m;
@@ -217,11 +172,18 @@ bool load_runtime() {
         if (!bind_all()) {
             FreeLibrary(m);
             g_dll = nullptr;
+            g_api = Api{};
             g_dll_path.clear();
             g_dll_version.clear();
+            g_runtime_state = RuntimeState::Rejected;
             return false;
         }
+        g_runtime_state = RuntimeState::Loaded;
+        g_error.clear();
         return true;
+    }
+    if (g_runtime_state == RuntimeState::Rejected) {
+        return false; // g_error names the load failure
     }
     g_error = "bink2w64.dll not found (looked next to castlemist.exe and in dumps/binaries/). "
               "Set GW2_BINK_DLL to its full path.";
@@ -235,12 +197,17 @@ void ensure_sound_system() {
         return;
     }
     g_sound_ready = true;
-    if (g_api.OpenXAudio2 && g_api.SetSoundSystem(reinterpret_cast<void*>(g_api.OpenXAudio2), 0)) {
+    // XAudio2's selector takes (IXAudio2*, mastering voice*), so it can only be
+    // registered through BinkSetSoundSystem2. It is passed 0, 0 (no caller-owned
+    // IXAudio2 or mastering voice); on the 2.7p runtime that registration was
+    // measured to succeed, and a sound track opened under it reported sound on.
+    // bink_interop.h's static_asserts keep the one-argument registrar from
+    // accepting it. Without BinkSetSoundSystem2 the XAudio2 path is skipped.
+    if (g_api.SetSoundSystem2 && g_api.OpenXAudio2 && g_api.SetSoundSystem2(g_api.OpenXAudio2, 0, 0)) {
         g_sound_system = "XAudio2";
-    } else if (g_api.OpenDirectSound &&
-               g_api.SetSoundSystem(reinterpret_cast<void*>(g_api.OpenDirectSound), 0)) {
+    } else if (g_api.OpenDirectSound && g_api.SetSoundSystem(g_api.OpenDirectSound, 0)) {
         g_sound_system = "DirectSound";
-    } else if (g_api.OpenWaveOut && g_api.SetSoundSystem(reinterpret_cast<void*>(g_api.OpenWaveOut), 0)) {
+    } else if (g_api.OpenWaveOut && g_api.SetSoundSystem(g_api.OpenWaveOut, 0)) {
         g_sound_system = "WaveOut";
     } else {
         g_sound_system = "none";
@@ -249,7 +216,7 @@ void ensure_sound_system() {
 
 // ------------------------------------------------------------------- playback
 
-HBINK                g_bink = nullptr;
+Movie*                g_bink = nullptr;
 Info                 g_info;
 std::vector<uint8_t> g_frame; // BGRA, width*height*4
 bool                 g_paused = true;
@@ -302,7 +269,7 @@ void probe_tracks(const uint8_t* data, uint32_t track_hint) {
     if (track_hint == 0 || g_api.Open == nullptr) {
         return;
     }
-    HBINK probe = g_api.Open(reinterpret_cast<char const*>(data), BINKFROMMEMORY);
+    Movie* probe = g_api.Open(reinterpret_cast<char const*>(data), kOpenFromMemory);
     if (probe == nullptr) {
         // Fall back to assuming ids 0..n-1 so a multi-track file is still usable.
         for (uint32_t i = 0; i < track_hint; ++i) {
@@ -310,28 +277,30 @@ void probe_tracks(const uint8_t* data, uint32_t track_hint) {
         }
         return;
     }
-    uint32_t n = probe->NumTracks < 0 ? 0 : static_cast<uint32_t>(probe->NumTracks);
+    uint32_t n = probe->num_tracks < 0 ? 0 : static_cast<uint32_t>(probe->num_tracks);
     for (uint32_t i = 0; i < n; ++i) {
         TrackInfo t;
         t.id = g_api.GetTrackID ? g_api.GetTrackID(probe, i) : i;
         t.type = g_api.GetTrackType ? g_api.GetTrackType(probe, i) : 0;
         t.max_size = g_api.GetTrackMaxSize ? g_api.GetTrackMaxSize(probe, i) : 0;
         if (g_api.OpenTrack && g_api.CloseTrack) {
-            if (HBINKTRACK ht = g_api.OpenTrack(probe, i)) {
-                // *** The one place the 2.7d header and the 2.7p runtime disagree. ***
-                // The header declares BINKTRACK as {Frequency, Bits, Channels, MaxSize},
-                // but dumping the real struct shows {Frequency, Channels, bufferSize, 0}:
-                //   [0]=48000 [1]=2 [2]=154624 [3]=0   (GW2 cinematic, 48 kHz stereo)
-                // Read via ht->Bits/ht->Channels you get "Bits=2, Channels=154624".
-                // So take the words positionally and don't trust the field names here.
-                // Bink 2 always decodes to 16-bit PCM, so Bits is simply gone.
-                const uint32_t* w = reinterpret_cast<const uint32_t*>(ht);
-                t.frequency = w[0];
-                t.channels = w[1];
-                t.bits = 16;
-                if (t.channels == 0 || t.channels > 8) {
-                    t.channels = 0; // don't report a value we clearly misread
+            if (Track* ht = g_api.OpenTrack(probe, i)) {
+                // The handle is opaque; its leading words are copied out
+                // byte-wise. Only the 2.7p runtime's layout is known
+                // ({frequency, channels, ...}; see bink_interop.h), so on any
+                // other build frequency and channels stay 0 (unknown) rather
+                // than being read from a layout that may not apply.
+                // Bink 2 always decodes to 16-bit PCM.
+                if (g_dll_version == kTrackPrefixRuntime) {
+                    TrackPrefix prefix{};
+                    std::memcpy(&prefix, ht, sizeof(prefix));
+                    t.frequency = prefix.frequency;
+                    t.channels = prefix.channels;
+                    if (t.channels == 0 || t.channels > 8) {
+                        t.channels = 0; // don't report a value we clearly misread
+                    }
                 }
+                t.bits = 16;
                 g_api.CloseTrack(ht);
             }
         }
@@ -346,8 +315,12 @@ void decode_current() {
         return;
     }
     g_api.DoFrame(g_bink);
-    g_api.CopyToBuffer(g_bink, g_frame.data(), static_cast<S32>(g_info.width * 4), g_info.height, 0, 0,
-                       g_info.has_alpha ? BINKSURFACE32BGRA : BINKSURFACE32BGRx);
+    // The return is not used as a success flag: the 2.7p runtime was measured
+    // returning 0 even for a null destination, so it cannot tell a failed copy
+    // from a good one. tests/test_media_bink_dat.cpp's golden frame checksums
+    // are what catch a copy that stops writing pixels.
+    g_api.CopyToBuffer(g_bink, g_frame.data(), static_cast<int32_t>(g_info.width * 4), g_info.height, 0, 0,
+                       g_info.has_alpha ? kSurface32BGRA : kSurface32BGRx);
     if (!g_info.has_alpha) {
         // 32BGRx leaves the 4th byte undefined; the preview shader may be in
         // alpha-aware mode, so force opaque rather than depend on it.
@@ -356,7 +329,7 @@ void decode_current() {
             p[i] = 0xFF;
         }
     }
-    g_shown_frame = g_bink->FrameNum > 0 ? g_bink->FrameNum - 1 : 0;
+    g_shown_frame = g_bink->frame_num > 0 ? g_bink->frame_num - 1 : 0;
 }
 
 } // namespace
@@ -400,7 +373,7 @@ bool probe(const uint8_t* data, size_t size, Info& out) {
     if (out.fps_den == 0) {
         out.fps_den = 1;
     }
-    out.has_alpha = (out.flags & BINKALPHA) != 0;
+    out.has_alpha = (out.flags & kOpenAlpha) != 0;
     out.seconds = static_cast<double>(out.frames) * out.fps_den / out.fps_num;
     out.codec = std::string(data[0] == 'K' ? "Bink 2 (" : "Bink 1 (") + out.fourcc + ")";
     out.ok = true;
@@ -411,6 +384,15 @@ bool probe(const uint8_t* data, size_t size, Info& out) {
 
 bool runtime_available() {
     return load_runtime();
+}
+
+RuntimeState runtime_state() {
+    load_runtime();
+    return g_runtime_state;
+}
+
+const char* sound_system() {
+    return g_sound_system;
 }
 
 const std::wstring& runtime_path() {
@@ -440,8 +422,8 @@ bool open(const uint8_t* data, size_t size) {
     }
     ensure_sound_system();
 
-    U32 flags = BINKFROMMEMORY;
-    std::vector<U32> ids;
+    uint32_t flags = kOpenFromMemory;
+    std::vector<uint32_t> ids;
     if (probed.tracks > 0 && std::strcmp(g_sound_system, "none") != 0) {
         probe_tracks(data, probed.tracks);
         // Open EVERY track, then let apply_volume() pick which one is audible.
@@ -449,8 +431,8 @@ bool open(const uint8_t* data, size_t size) {
             ids.push_back(t.id);
         }
         if (!ids.empty()) {
-            g_api.SetSoundTrack(static_cast<U32>(ids.size()), ids.data());
-            flags |= BINKSNDTRACK;
+            g_api.SetSoundTrack(static_cast<uint32_t>(ids.size()), ids.data());
+            flags |= kOpenSoundTrack;
         }
     } else {
         g_tracks.clear();
@@ -465,13 +447,13 @@ bool open(const uint8_t* data, size_t size) {
         }
     }
     if (probed.has_alpha) {
-        flags |= BINKALPHA;
+        flags |= kOpenAlpha;
     }
 
-    // BINKFROMMEMORY treats `name` as a pointer to the whole file image; Bink
+    // kOpenFromMemory treats `name` as a pointer to the whole file image; Bink
     // reads it in place, which is exactly what we want for an already-
     // decompressed dat entry (no temp file, no second 100 MB copy).
-    HBINK b = g_api.Open(reinterpret_cast<char const*>(data), flags);
+    Movie* b = g_api.Open(reinterpret_cast<char const*>(data), flags);
     if (b == nullptr) {
         const char* e = g_api.GetError ? g_api.GetError() : nullptr;
         g_error = std::string("BinkOpen failed: ") + ((e && *e) ? e : "unknown error");
@@ -481,12 +463,12 @@ bool open(const uint8_t* data, size_t size) {
     g_bink = b;
     g_info = probed;
     // Trust the opened stream over the raw header for the fields Bink normalizes.
-    g_info.width = b->Width;
-    g_info.height = b->Height;
-    g_info.frames = b->Frames;
-    g_info.fps_num = b->FrameRate;
-    g_info.fps_den = b->FrameRateDiv ? b->FrameRateDiv : 1;
-    g_info.tracks = static_cast<uint32_t>(b->NumTracks < 0 ? 0 : b->NumTracks);
+    g_info.width = b->width;
+    g_info.height = b->height;
+    g_info.frames = b->frames;
+    g_info.fps_num = b->frame_rate;
+    g_info.fps_den = b->frame_rate_div ? b->frame_rate_div : 1;
+    g_info.tracks = static_cast<uint32_t>(b->num_tracks < 0 ? 0 : b->num_tracks);
     g_info.seconds = static_cast<double>(g_info.frames) * g_info.fps_den / g_info.fps_num;
 
     g_frame.assign(static_cast<size_t>(g_info.width) * g_info.height * 4, 0);
@@ -535,11 +517,27 @@ void shutdown() {
     g_sound_ready = false;
     g_sound_system = "none";
     g_dll_tried = false;
+    g_runtime_state = RuntimeState::NotFound;
+    g_dll_path.clear();
+    g_dll_version.clear();
 }
 
 const Info& info() {
     return g_info;
 }
+
+namespace detail {
+
+void set_search_roots(std::optional<std::vector<std::wstring>> roots) {
+    shutdown();
+    g_search_roots = std::move(roots);
+}
+
+const std::optional<std::vector<std::wstring>>& search_roots() {
+    return g_search_roots;
+}
+
+} // namespace detail
 
 bool pump() {
     if (g_bink == nullptr || g_paused || g_finished) {
@@ -551,7 +549,7 @@ bool pump() {
         return false;
     }
 
-    const bool last = g_bink->FrameNum >= g_bink->Frames;
+    const bool last = g_bink->frame_num >= g_bink->frames;
     decode_current();
 
     if (last && !g_looping) {
@@ -652,7 +650,7 @@ double seek_cost_estimate_ms(uint32_t frame) {
         return 0.0;
     }
     uint32_t f = std::min(frame, g_info.frames - 1);
-    uint32_t cur = g_bink->FrameNum > 0 ? g_bink->FrameNum - 1 : 0;
+    uint32_t cur = g_bink->frame_num > 0 ? g_bink->frame_num - 1 : 0;
     uint32_t replay = (f >= cur) ? (f - cur) : f; // forward delta, else from the top
     return replay * kReplayMsPerFrame;
 }
@@ -662,7 +660,7 @@ void seek_frame(uint32_t frame) {
         return;
     }
     uint32_t f = std::min(frame, g_info.frames - 1);
-    uint32_t cur = g_bink->FrameNum > 0 ? g_bink->FrameNum - 1 : 0;
+    uint32_t cur = g_bink->frame_num > 0 ? g_bink->frame_num - 1 : 0;
 
     // ArenaNet encodes these cinematics with a SINGLE key frame -- frame 1;
     // BinkGetKeyFrame(n, BINKGETKEYPREVIOUS) answers 1 for every n. So the only
@@ -680,7 +678,7 @@ void seek_frame(uint32_t frame) {
     // key frame. Callers should use seek_cost_estimate_ms() to put up a wait
     // cursor -- a jump to the end of a 4700-frame movie really does take ~15 s.
     if (f >= cur) {
-        while (g_bink->FrameNum < f + 1) {
+        while (g_bink->frame_num < f + 1) {
             g_api.DoFrame(g_bink);
             g_api.NextFrame(g_bink);
         }
@@ -727,7 +725,7 @@ int active_track() {
 // What a Bink track ID means in GW2, decoded from Video.cpp (sub_140D78170):
 //
 //     BinkSetSoundTrack(2, { 0, language + 1 });
-//     BinkOpen(name, BINKIOPROCESSOR|BINKALPHA|BINKSNDTRACK|BINKNOFRAMEBUFFERS);
+//     BinkOpen(name, IOPROCESSOR | ALPHA | SNDTRACK | NOFRAMEBUFFERS);
 //
 // i.e. the game always plays track id 0 (the shared music/SFX bed) plus exactly
 // one voice track, chosen as `language + 1`. Confirmed against the dat: the four

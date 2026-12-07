@@ -178,9 +178,14 @@ std::shared_ptr<ModelPreview> build_model_preview(const std::vector<uint8_t>& mo
                                                   const nlohmann::json& tpl, const ModelLoadOptions& opts);
 
 /// @brief Record `clips` on `out`: animationTokens gets every clip; animClips,
-///        animClipBank and animClipTokens get the ones `decode` returns valid.
+///        animClipBank and animClipTokens get the ones `decode` returns valid;
+///        animClipErrors gets the ones it returns granny::Status::Malformed.
 void append_decoded_clips(const std::vector<castlemist::model::AnimClip>& clips, ModelPreview& out,
                           const std::function<castlemist::granny::Anim(const castlemist::model::AnimClip&)>& decode);
+
+/// @brief The production form: each clip decoded by granny::decodeClip (its blob at
+///        its own AnimClip::ptrSize, granny_clips.hpp), the decode "Game 1:1" uses too.
+void append_decoded_clips(const std::vector<castlemist::model::AnimClip>& clips, ModelPreview& out);
 
 /// @brief What the first bytes of an (uncompressed) ATEX say.
 struct AtexHeader {

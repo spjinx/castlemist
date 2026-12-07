@@ -6,6 +6,14 @@ the index, with NO dat re-scan, extract, or decompress.
 
 Point it at a database with the GW2_INDEX_DB env var or the `db` argument on
 any tool. The default is dumps/index/gw2_index.db in this repository.
+
+Trust (review R20 #12): every answer read from an index carries a `trust` block.
+`generation` is what the file says about itself -- "complete" (stamped complete for
+`archive_revision`), "working" (a partial build: rows may be missing or stale) or
+"legacy" (written before generations were stamped: neither completeness nor archive
+can be checked). This server reads the index offline and never opens a Gw2.dat, so
+`matched_to_archive` is always false: a "complete" stamp is the index's own claim,
+not a check against the archive you have. castlemist and gw2dat_cli --dat do match it.
 """
 from __future__ import annotations
 
@@ -35,6 +43,40 @@ def _conn(db: Optional[str]) -> sqlite3.Connection:
     return c
 
 
+_NOTE = ("read offline: the index was not compared with any Gw2.dat; "
+         "'complete' is the index's own stamp, not a match to your archive")
+
+
+def _trust(c: sqlite3.Connection) -> dict[str, Any]:
+    """What the index says about itself -- the same classification as castlemist's
+    db::classify_generation: complete needs a 'complete' stamp AND a cmrev1 revision."""
+    try:
+        meta = {r["key"]: r["value"] for r in c.execute(
+            "SELECT key,value FROM meta WHERE key IN ('generation_state','archive_revision',"
+            "'parser_version','template_digest','generation_id','build_kind')")}
+    except sqlite3.Error:
+        meta = {}
+    state = meta.get("generation_state")
+    rev = meta.get("archive_revision", "")
+    if state is None:
+        gen = "legacy"
+    elif state == "complete" and rev.startswith("cmrev1:"):
+        gen = "complete"
+    else:
+        gen = "working"
+    t: dict[str, Any] = {"generation": gen, "archive_revision": rev or None,
+                         "matched_to_archive": False, "note": _NOTE}
+    for k in ("parser_version", "template_digest", "generation_id", "build_kind"):
+        if k in meta:
+            t[k] = meta[k]
+    if gen == "working":
+        t["warning"] = "a partial build: rows may be missing or from an older archive"
+    elif gen == "legacy":
+        t["warning"] = ("built by an older castlemist: completeness and archive unverified; "
+                        "rebuild with gw2index --dat <Gw2.dat> --out <this file>")
+    return t
+
+
 def _entry(c: sqlite3.Connection, base_id: int) -> dict[str, Any]:
     row = c.execute("SELECT * FROM entries WHERE base_id=?", (base_id,)).fetchone()
     if not row:
@@ -62,7 +104,8 @@ def idx_stats(db: Optional[str] = None) -> dict[str, Any]:
             "SELECT comp_flag,actually_compressed,COUNT(*) n FROM entries GROUP BY comp_flag,actually_compressed")]
         false_comp = c.execute("SELECT COUNT(*) n FROM entries WHERE comp_flag!=0 AND actually_compressed=0").fetchone()["n"]
         errors = c.execute("SELECT COUNT(*) n FROM entries WHERE error!=''").fetchone()["n"]
-    return {"ok": True, "meta": meta, "entries": n, "file_ids": nf, "types": types,
+        trust = _trust(c)
+    return {"ok": True, "trust": trust, "meta": meta, "entries": n, "file_ids": nf, "types": types,
             "containers": conts, "compression": comp, "flagged_compressed_but_not": false_comp,
             "entries_with_errors": errors, "db": db or _DEFAULT_DB}
 
@@ -72,19 +115,28 @@ def idx_lookup(file_id: Optional[int] = None, base_id: Optional[int] = None,
                db: Optional[str] = None) -> dict[str, Any]:
     """Full indexed record for one entry -- by fileId or baseId. Returns the MFT
     header, verified compression truth, sizes (on-disk / stripped / decompressed),
-    type/container, all fileIds sharing the baseId, and its chunk list."""
+    type/container, all fileIds sharing the baseId, and its chunk list.
+    Ids are ints from 0 to 4294967295 (the gw2dat_cli parse_id rule); anything
+    else is refused with `ok: false`."""
+    for flag, value in (("file_id", file_id), ("base_id", base_id)):
+        if value is None:
+            continue
+        if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+            return {"ok": False, "error": f"{flag} is not an id (decimal digits only): {value!r}"}
+        if value > 0xFFFFFFFF:
+            return {"ok": False, "error": f"{flag} out of range (ids are 32-bit, at most 4294967295): {value}"}
     with _conn(db) as c:
         if file_id is not None:
             row = c.execute("SELECT base_id FROM file_ids WHERE file_id=?", (file_id,)).fetchone()
             if not row:
-                return {"ok": False, "error": f"fileId {file_id} not in index"}
+                return {"ok": False, "error": f"fileId {file_id} not in index", "trust": _trust(c)}
             base_id = row["base_id"]
         if base_id is None:
             return {"ok": False, "error": "provide file_id or base_id"}
         e = _entry(c, base_id)
         if not e:
-            return {"ok": False, "error": f"baseId {base_id} not in index"}
-        return {"ok": True, "entry": e}
+            return {"ok": False, "error": f"baseId {base_id} not in index", "trust": _trust(c)}
+        return {"ok": True, "trust": _trust(c), "entry": e}
 
 
 @mcp.tool()
@@ -112,7 +164,8 @@ def idx_query(type: Optional[str] = None, container: Optional[str] = None,
             f"comp_flag,actually_compressed,"
             f"type,container,magic,error FROM entries {w} ORDER BY base_id LIMIT ? OFFSET ?",
             (*args, limit, offset)).fetchall()
-    return {"ok": True, "total": total, "count": len(rows), "offset": offset,
+        trust = _trust(c)
+    return {"ok": True, "trust": trust, "total": total, "count": len(rows), "offset": offset,
             "entries": [dict(r) for r in rows]}
 
 
@@ -134,7 +187,8 @@ def idx_find_chunk(fourcc: str, container: Optional[str] = None, version: Option
             f"SELECT ch.base_id,e.container,ch.version,ch.struct_variant,ch.chunk_size "
             f"FROM chunks ch JOIN entries e ON e.base_id=ch.base_id {w} "
             f"ORDER BY ch.base_id LIMIT ? OFFSET ?", (*args, limit, offset)).fetchall()
-    return {"ok": True, "total": total, "count": len(rows), "hits": [dict(r) for r in rows]}
+        trust = _trust(c)
+    return {"ok": True, "trust": trust, "total": total, "count": len(rows), "hits": [dict(r) for r in rows]}
 
 
 @mcp.tool()
@@ -149,7 +203,8 @@ def idx_chunk_variants(db: Optional[str] = None) -> dict[str, Any]:
             "FROM chunks ch JOIN entries e ON e.base_id=ch.base_id "
             "GROUP BY e.container,ch.fourcc,ch.version,ch.struct_variant "
             "ORDER BY e.container,ch.fourcc,ch.version").fetchall()
-    return {"ok": True, "count": len(rows), "variants": [dict(r) for r in rows]}
+        trust = _trust(c)
+    return {"ok": True, "trust": trust, "count": len(rows), "variants": [dict(r) for r in rows]}
 
 
 if __name__ == "__main__":

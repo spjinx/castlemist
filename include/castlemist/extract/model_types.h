@@ -16,6 +16,7 @@
 #include "castlemist/extract/effect_types.h"
 
 namespace castlemist::model { struct Material; }
+namespace castlemist::extract { struct ShaderRecipe; }
 
 /// @defgroup extract extract -- MFT entry to previewable payload
 /// @brief Sniffs a decompressed .dat entry and builds whatever the UI can show.
@@ -121,6 +122,15 @@ struct ModelTexTransformCPU {
     float    fps = 0;
     float    scroll[2] = {0, 0}, scrollFreq[2] = {0, 0}, scale[2] = {0, 0}, scaleFreq[2] = {0, 0};
     float    rotate = 0, rotate2 = 0;
+};
+
+/// @brief A clip whose Granny blob the decoder rejected (granny::Status::Malformed).
+///        It is not decoded at all: no partial tracks reach @ref ModelPreview::animClips.
+struct ModelAnimClipError {
+    uint64_t token = 0;       ///< The clip's token64 (also in ModelPreview::animationTokens).
+    uint32_t bankFileId = 0;  ///< Source fileId, 0 = this model's own bank.
+    std::string name;         ///< Clip name from the blob header, when it could be read.
+    std::string message;      ///< The decoder's first fault ("<path>: <what>").
 };
 
 /// @brief One material constant a clip animates (ModelAnimationData.matConstAnim):
@@ -260,6 +270,9 @@ struct ModelMaterialCPU {
     ///        exporting them again afterward would be redundant, stale data --
     ///        except the glow layers, which the export makes its emissive.
     std::vector<ExtraTexture> extraTextures;
+    /// @brief The material's swappable textures (MatTexture::blitId != 0): (source fileId, blit name,
+    ///        e.g. "propmatf"). A map placement's blitTextures[] replaces them (world props, 2026-11-10).
+    std::vector<std::pair<uint32_t, std::string>> blitSlots;
     /// @brief The slots whose file is a plain DDS cubemap (e.g. the water 3121604's
     ///        "projection" / "reflect" 3124565), which no RGBA8 path decodes: texIndex
     ///        -1, the bytes in ModelPreview::cubeMaps under the fileId.
@@ -276,6 +289,12 @@ struct ModelMaterialCPU {
     ///        a `discard` after sampling a material texture, not the stipple fade;
     ///        GameMaterial::prepassTextureCutout / colourDiscard). Only with hasRenderState.
     bool shaderDiscards = false;
+    /// @brief What the material's own compiled shaders do (GameMaterial::recipe; facts only,
+    ///        shader_recipe.h). Null when game-shader extraction did not run or resolve.
+    std::shared_ptr<const castlemist::extract::ShaderRecipe> recipe;
+    /// @brief The picked effect's `shaderPassFlags` (GameMaterial::shaderPassFlags: write mask,
+    ///        depth test / write, decal bias). Only with hasRenderState.
+    uint32_t passFlags = 0;
 };
 
 /// @name Game-shader (real bgfx DXBC) material payload
@@ -363,6 +382,9 @@ struct GameMaterial {
     /// @brief The MODL material this was extracted from, kept so the material
     ///        editor can rebuild it with another AMAT or effect (material_edit.h).
     std::shared_ptr<const castlemist::model::Material> source;
+    /// @brief Facts read off these shaders (shader_recipe.h), shared between materials
+    ///        with the same shaders, bindings and roles. Null if not built.
+    std::shared_ptr<const castlemist::extract::ShaderRecipe> recipe;
 };
 /// @}
 
@@ -379,7 +401,7 @@ struct ModelMeshCPU {
     std::vector<uint32_t> indices;                 ///< LOD0 (full detail).
     std::vector<std::vector<uint32_t>> lodIndices; ///< LOD1..N, indexing the same vertices.
     uint32_t materialIndex = 0;                    ///< Index into ModelPreview::materials.
-    uint32_t meshFlags = 0;                        ///< ModelMeshDataV66.flags (0x4: LOD stand-in, world_lods.h).
+    uint32_t meshFlags = 0;                        ///< ModelMeshDataV66.flags (0x4, 0x1: LOD stand-ins, model_lod_view.h).
     uint32_t fvf = 0;                              ///< Source flexible-vertex-format word.
     uint32_t vertexCount = 0;                      ///< Vertex count as declared by the file.
     int stride = 0;                                ///< Decoded per-vertex byte stride (from the FVF).
@@ -597,6 +619,9 @@ struct ModelPreview {
     std::vector<uint32_t> animClipBank;
     /// @brief Parallel to @ref animClips: the token64 of each decoded clip (animationTokens lists every clip).
     std::vector<uint64_t> animClipTokens;
+    /// @brief Clips whose Granny blob is malformed. They are left out of @ref animClips (their
+    ///        tokens stay in @ref animationTokens) and the info panel lists them as warnings.
+    std::vector<ModelAnimClipError> animClipErrors;
     /// @brief Parallel to @ref animClips: ModelAnimationData.moveSpeed, the ground
     ///        speed the clip was authored at (GW2 units per second; 0 = in place).
     ///        The client plays a locomotion clip at movement speed / this.

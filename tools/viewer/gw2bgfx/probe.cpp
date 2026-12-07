@@ -73,14 +73,26 @@ static bool peekAtex(Gw2Dat& dat, size_t row, int& w, int& h, std::string& fmt) 
     } catch (const std::exception&) { return false; }
 }
 
+// An id argument through gw2dat.h parse_id_text (review R4 I1): exits on a
+// malformed or out-of-range id instead of wrapping onto another entry.
+static uint32_t id_or_exit(const std::string& text, const char* flag) {
+    uint32_t id = 0;
+    std::string why;
+    if (!parse_id_text(text, id, why)) {
+        std::fprintf(stderr, "%s %s: %s\n", flag, why.c_str(), text.c_str());
+        std::exit(2);
+    }
+    return id;
+}
+
 int main(int argc, char** argv) {
     const std::string datPath = arg(argc, argv, "--dat");
     const std::string tplPath = arg(argc, argv, "--template", "dumps/packfile/gw2_packfile.json");
-    uint32_t index = (uint32_t)std::stoul(arg(argc, argv, "--index", "291977"));
+    uint32_t index = id_or_exit(arg(argc, argv, "--index", "291977"), "--index");
     // --fileid takes the number the archive browser and the MODL references use;
     // --index takes a raw MFT row. They differ by the baseId indirection, which
     // is the same lookup gw2bgfx_view does before loading a rig.
-    const uint32_t fileId = (uint32_t)std::stoul(arg(argc, argv, "--fileid", "0"));
+    const uint32_t fileId = id_or_exit(arg(argc, argv, "--fileid", "0"), "--fileid");
     // The engine's quality cap. Ultra is the top tier; lowering it here shows
     // which technique the client would pick on lower settings.
     const int maxQuality = std::stoi(arg(argc, argv, "--quality", "4"));
