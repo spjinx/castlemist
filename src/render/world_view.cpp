@@ -11,6 +11,7 @@
 #include "castlemist/extract/map_types.h"
 #include "castlemist/extract/model_types.h"
 #include "castlemist/world/anim.h"
+#include "castlemist/world/terrain.h"
 #include "castlemist/world/terrain_mesh.h"
 #include "castlemist/world/zone_scatter.h"
 #include "castlemist/render/world_sky.h"
@@ -168,6 +169,12 @@ bool build_height_grid(const castlemist::world::Terrain& t, float planeZ, Height
 /// One uploaded terrain chunk.
 struct ChunkGPU {
     ComPtr<ID3D11Buffer> vb;
+    /// A chunk with hole tiles: its own index buffer without them (terrain_grid_indices, the decision
+    /// CollisionIndex and the exports use; null with ibCount 0 when every tile is one). ownIb false: the
+    /// shared full grid of its sample count.
+    ComPtr<ID3D11Buffer> ib;
+    UINT ibCount = 0;
+    bool ownIb = false;
     int samples = 0;
     float center[3] = {0, 0, 0};
     float radius = 0;
@@ -190,21 +197,12 @@ struct GridIB {
     UINT count = 0;
 };
 
-/// Two triangles per sample quad, row-major sample order (index j*n + i).
+/// Two triangles per sample quad, row-major sample order (index j*n + i): terrain_grid_indices of a chunk
+/// without holes. Split along b-c (NE-SW): the client's ground query (zone_scatter.cpp Ground::height, derived
+/// from 4535 / 4535 collider z; the renderer's own index buffer is UNPROVEN), the diagonal CollisionIndex walks
+/// and the world export writes (world_cell.cpp push_quad; final review I2).
 std::vector<uint32_t> grid_indices(int n) {
-    std::vector<uint32_t> idx;
-    idx.reserve(static_cast<size_t>(n - 1) * (n - 1) * 6);
-    for (int j = 0; j + 1 < n; ++j)
-        for (int i = 0; i + 1 < n; ++i) {
-            const uint32_t a = static_cast<uint32_t>(j * n + i), b = a + 1;
-            const uint32_t c = a + static_cast<uint32_t>(n), e = c + 1;
-            // Split along b-c (NE-SW): the client's ground query (zone_scatter.cpp
-            // Ground::height, derived from 4535 / 4535 collider z; the renderer's own
-            // index buffer is UNPROVEN), the diagonal CollisionIndex walks and the
-            // world export writes (world_cell.cpp push_quad; final review I2).
-            idx.insert(idx.end(), {a, c, b, b, c, e});
-        }
-    return idx;
+    return castlemist::world::terrain_grid_indices(castlemist::world::TerrainChunk{}, n);
 }
 
 } // namespace
@@ -786,12 +784,21 @@ struct WorldView::Impl {
         ctx->RSSetState(rs.Get());
     }
 
-    void draw_chunk(const ChunkGPU& g) {
+    /// The chunk's index buffer and count: its own (hole tiles left out) or the shared full grid. @p fullGrid:
+    /// the full grid even for a chunk with holes (capture_chunk_albedo: a texture covers the hole tiles too).
+    std::pair<ID3D11Buffer*, UINT> chunk_ib(const ChunkGPU& g, bool fullGrid = false) {
+        if (g.ownIb && !fullGrid) return {g.ib.Get(), g.ibCount};
         const GridIB& ib = ibs[g.samples];
+        return {ib.ib.Get(), ib.count};
+    }
+
+    void draw_chunk(const ChunkGPU& g, bool fullGrid = false) {
+        const auto [ib, count] = chunk_ib(g, fullGrid);
+        if (!ib || count == 0) return;   // every tile a hole
         const UINT stride = sizeof(TerrainVtx), offset = 0;
         ctx->IASetVertexBuffers(0, 1, g.vb.GetAddressOf(), &stride, &offset);
-        ctx->IASetIndexBuffer(ib.ib.Get(), DXGI_FORMAT_R32_UINT, 0);
-        ctx->DrawIndexed(ib.count, 0, 0);
+        ctx->IASetIndexBuffer(ib, DXGI_FORMAT_R32_UINT, 0);
+        ctx->DrawIndexed(count, 0, 0);
     }
 
     /// Materials and Shader both paint the Materials look (Shader then
@@ -1169,6 +1176,20 @@ struct WorldView::Impl {
         bd.BindFlags = D3D11_BIND_VERTEX_BUFFER;
         D3D11_SUBRESOURCE_DATA sd{v.data(), 0, 0};
         if (FAILED(dev->CreateBuffer(&bd, &sd, &g.vb))) return;
+        if (!c.holes.empty()) {
+            // Hole tiles are not drawn, as CollisionIndex (walking, surface rays) and the exports leave them out.
+            const std::vector<uint32_t> idx = castlemist::world::terrain_grid_indices(c);
+            g.ownIb = true;
+            g.ibCount = static_cast<UINT>(idx.size());
+            if (!idx.empty()) {
+                D3D11_BUFFER_DESC ibd{};
+                ibd.Usage = D3D11_USAGE_IMMUTABLE;
+                ibd.ByteWidth = static_cast<UINT>(idx.size() * sizeof(uint32_t));
+                ibd.BindFlags = D3D11_BIND_INDEX_BUFFER;
+                D3D11_SUBRESOURCE_DATA isd{idx.data(), 0, 0};
+                if (FAILED(dev->CreateBuffer(&ibd, &isd, &g.ib))) return;
+            }
+        }
         g.samples = n;
         g.center[0] = (x0 + x1) * 0.5f;
         g.center[1] = (y0 + y1) * 0.5f;
@@ -1301,7 +1322,7 @@ struct WorldView::Impl {
                 draw_chunk(g);
                 ++visible;
                 ++draws;
-                tris += ibs[g.samples].count / 3;
+                tris += chunk_ib(g).second / 3;
             }
         }
         if (cur == 1) unbind_terrain_textures();
@@ -1453,7 +1474,13 @@ WorldView::~WorldView() = default;
 
 bool WorldView::create(HWND surface) {
     d = std::make_unique<Impl>();
-    if (!surface) return false;
+    createFailure_ = CreateFailure{};
+    auto failed = [&](CreateStage stage, HRESULT why) {
+        d = std::make_unique<Impl>();
+        createFailure_ = CreateFailure{stage, static_cast<long>(why)};
+        return false;
+    };
+    if (!surface) return failed(CreateStage::Surface, S_OK);
     RECT rc{};
     GetClientRect(surface, &rc);
     d->w = std::max<int>(1, rc.right - rc.left);
@@ -1476,12 +1503,29 @@ bool WorldView::create(HWND surface) {
     if (FAILED(hr))
         hr = D3D11CreateDeviceAndSwapChain(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, 0, levels, ARRAYSIZE(levels),
                                            D3D11_SDK_VERSION, &sc, &d->swap, &d->dev, &got, &d->ctx);
-    if (FAILED(hr) || !d->create_targets() || !d->create_pipeline() || !d->game.create(d->dev.Get()) ||
-        !d->game.create_prepass(d->dev.Get())) {
-        d = std::make_unique<Impl>();
-        return false;
-    }
+    if (FAILED(hr)) return failed(CreateStage::Device, hr);
+    if (!d->create_targets()) return failed(CreateStage::Targets, S_OK);
+    if (!d->create_pipeline()) return failed(CreateStage::Pipeline, S_OK);
+    if (!d->game.create(d->dev.Get())) return failed(CreateStage::Game, S_OK);
+    if (!d->game.create_prepass(d->dev.Get())) return failed(CreateStage::Prepass, S_OK);
     return true;
+}
+
+WorldView::CreateFailure WorldView::create_failure() const {
+    return createFailure_;
+}
+
+const char* WorldView::stage_name(CreateStage s) {
+    switch (s) {
+    case CreateStage::None: return "none";
+    case CreateStage::Surface: return "surface";
+    case CreateStage::Device: return "device";
+    case CreateStage::Targets: return "targets";
+    case CreateStage::Pipeline: return "pipeline";
+    case CreateStage::Game: return "game";
+    case CreateStage::Prepass: return "prepass";
+    }
+    return "unknown";
 }
 
 void WorldView::resize(int w, int h) {
@@ -2167,7 +2211,7 @@ bool WorldView::capture_chunk_albedo(size_t chunk, int size, std::vector<uint8_t
     d->bind_terrain_state();
     d->use_terrain_pipeline(true);
     d->bind_chunk_material(g, true);
-    d->draw_chunk(g);
+    d->draw_chunk(g, true);   // the albedo of hole tiles too: the capture is a texture, not the drawn surface
     d->unbind_terrain_textures();
     d->ctx->OMSetRenderTargets(0, nullptr, nullptr);   // draw() binds the swap chain's targets again
     d->ctx->CopyResource(stg.Get(), rt.Get());

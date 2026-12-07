@@ -134,6 +134,13 @@ float animation_duration(int clip_index);
 ///        zeropose locally and import the rest, so this is usually non-zero.
 uint32_t animation_bank_file(int clip_index);
 
+/// @brief Clips of the loaded model whose Granny blob was malformed and so are
+///        not among the animation_count() playable ones (granny_clips.hpp).
+///        Each message is one line: "clip 0x<token> (bank <id>): <fault>". The
+///        first is also appended to last_status().
+int malformed_clip_count();
+const std::string& malformed_clip_message(int index);
+
 /// @brief Selects a clip. -1 = bind pose, which uploads an identity palette and
 ///        so leaves every vertex where the archive put it.
 void set_animation(int clip_index);

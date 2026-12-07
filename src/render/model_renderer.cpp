@@ -24,20 +24,22 @@ void zoom(float factor) { g_dist = std::clamp(g_dist * factor, 0.2f, 20.0f); }
 
 void reset_view() {
     g_rot = identity();
-    g_dist = 1.7f;
+    g_dist = kDefaultViewDist;
 }
 
 // Draws every scene instance at its world transform. Orbit camera around the
 // scene center (reusing g_rot/g_dist so the existing drag/zoom controls work).
 
-void render_game(ID3D11Buffer* vbUse) {
+// One copy of the model (render_game draws one per for_each_lod_copy).
+static void render_game_copy(ID3D11Buffer* vbUse) {
     g_ctx->RSSetState(g_rsSolid.Get());
 
     Vec3 eye; Mat4 view, proj;
     main_camera(eye, view, proj); // shared with the light pre-pass and the grid
     // Include the editable object (gizmo) transform so the game-shader mesh
-    // follows the gizmo just like the reconstruction path and skeleton overlay.
-    Mat4 model = gizmo_identity() ? giz_view_transform() : mul(object_matrix(), giz_view_transform());
+    // follows the gizmo just like the reconstruction path and skeleton overlay
+    // (and, side by side, this copy's offset).
+    Mat4 model = model_matrix();
     Mat4 vp = mul(view, proj);
     Mat4 mvp = mul(model, vp);
     Mat4 wv = mul(model, view);
@@ -56,19 +58,24 @@ void render_game(ID3D11Buffer* vbUse) {
     const Vec3 gEye = {eye.x + park.x, eye.y + park.y, eye.z + park.z};
 
     // bgfx uniforms are column-major -> store the transpose of each row-major matrix.
-    auto pM = [&](const char* n, const Mat4& m) {
-        Mat4 t{};
-        for (int i = 0; i < 4; i++) for (int j = 0; j < 4; j++) t.m[i * 4 + j] = m.m[j * 4 + i];
-        g_game_vals[n] = std::vector<float>(t.m, t.m + 16);
+    // Written in place under keys made once: this runs once per side-by-side copy, and
+    // neither a fresh vector nor a fresh long key string is allocated per call.
+    static const std::string kWorld = "World", kVp = "ViewProjection", kWvp = "WorldViewProjection",
+                             kWv = "WorldView", kView = "View", kEye = "CameraPosition", kDims = "ScreenDims",
+                             kTime = "Time";
+    auto pM = [&](const std::string& n, const Mat4& m) {
+        std::vector<float>& t = g_game_vals[n];
+        t.resize(16);
+        for (int i = 0; i < 4; i++) for (int j = 0; j < 4; j++) t[i * 4 + j] = m.m[j * 4 + i];
     };
-    pM("World", gWorld); pM("ViewProjection", gVp); pM("WorldViewProjection", mvp); pM("WorldView", wv);
+    pM(kWorld, gWorld); pM(kVp, gVp); pM(kWvp, mvp); pM(kWv, wv);
     // GW2's SKINNED vertex shaders declare `View` where the plain ones declare
     // `World` (same cbuffer offset). This path prefers a variant that does not
     // read `grbones`, so it normally binds the plain one -- but a material whose
     // every variant is skinned falls back to one that does, and then `View` was
     // simply never supplied. Feeding it costs nothing and removes the hole.
-    pM("View", gView);
-    g_game_vals["CameraPosition"] = std::vector<float>{gEye.x, gEye.y, gEye.z, 1};
+    pM(kView, gView);
+    g_game_vals[kEye].assign({gEye.x, gEye.y, gEye.z, 1});
     // ScreenDims = (1/w, 1/h, w, h) -- RECIPROCALS FIRST. Measured directly in the
     // capture: a 1344x756 frame binds (0.000744, 0.001323, 1344, 756) (sample1 eid
     // 1650, cb0[3]).
@@ -83,12 +90,11 @@ void render_game(ID3D11Buffer* vbUse) {
     // buffer -- one constant value for the whole model. That is what made these
     // materials render dark and flat, and it is the reason a 1.9x post exposure used
     // to be needed to make anything visible at all.
-    g_game_vals["ScreenDims"] =
-        std::vector<float>{1.0f / std::max(1, g_w), 1.0f / std::max(1, g_h), (float)g_w, (float)g_h};
+    g_game_vals[kDims].assign({1.0f / std::max(1, g_w), 1.0f / std::max(1, g_h), (float)g_w, (float)g_h});
     // Wall-clock time for animated material effects (scrolling lava/energy, etc.).
     double tsec = g_qpc_freq.QuadPart ? double(now_qpc() - g_qpc_start.QuadPart) / g_qpc_freq.QuadPart : 0.0;
     float tf = static_cast<float>(tsec);
-    g_game_vals["Time"] = std::vector<float>{tf, tf, tf, tf};
+    g_game_vals[kTime].assign({tf, tf, tf, tf});
 
     for (auto& g : g_game_mats) {
         if (!g.ok) continue;
@@ -106,9 +112,12 @@ void render_game(ID3D11Buffer* vbUse) {
     // textured approximation is the right answer for "this material has no game
     // shader", an invisible mesh never is.
     {
-        std::vector<const SubMesh*> fallback;
+        // Reused scratch (cleared per copy), so a side-by-side frame allocates nothing here.
+        static std::vector<const SubMesh*> fallback;
+        fallback.clear();
         for (const auto& s : g_subs)
-            if (s.matIndex >= g_game_mats.size() || !g_game_mats[s.matIndex].ok) fallback.push_back(&s);
+            if (s.visible && (s.matIndex >= g_game_mats.size() || !g_game_mats[s.matIndex].ok))
+                fallback.push_back(&s);
         if (!fallback.empty() && g_vs && g_ps && g_il) {
             UINT rstride = sizeof(GVertex), roff = 0;
             ID3D11Buffer* rvbs[] = {vbUse};
@@ -195,7 +204,7 @@ void render_game(ID3D11Buffer* vbUse) {
     // Opaque first, each with its own effect's write mask (see make_opaque_blend_state).
     g_ctx->OMSetDepthStencilState(g_dss.Get(), 0);
     for (const auto& s : g_subs) {
-        if (s.matIndex >= g_game_mats.size()) continue;
+        if (!s.visible || s.matIndex >= g_game_mats.size()) continue;
         const GameMatGPU& gm = g_game_mats[s.matIndex];
         if (!gm.ok || gm.blend) continue;
         g_ctx->OMSetBlendState(gm.opaqueBlend ? gm.opaqueBlend.Get() : g_blendOpaque.Get(), bf, 0xffffffff);
@@ -203,9 +212,11 @@ void render_game(ID3D11Buffer* vbUse) {
     }
 
     // Translucent back-to-front (blend from the AMAT bgfx state), depth read-only.
-    std::vector<const SubMesh*> tsubs;
+    static std::vector<const SubMesh*> tsubs;   // reused scratch, like `fallback`
+    tsubs.clear();
     for (const auto& s : g_subs)
-        if (s.matIndex < g_game_mats.size() && g_game_mats[s.matIndex].ok && g_game_mats[s.matIndex].blend)
+        if (s.visible && s.matIndex < g_game_mats.size() && g_game_mats[s.matIndex].ok &&
+            g_game_mats[s.matIndex].blend)
             tsubs.push_back(&s);
     if (!tsubs.empty()) {
         auto worldZ = [&](const SubMesh* s) {
@@ -230,6 +241,10 @@ void render_game(ID3D11Buffer* vbUse) {
         g_ctx->OMSetBlendState(g_blendOpaque.Get(), bf, 0xffffffff);
         g_ctx->OMSetDepthStencilState(g_dss.Get(), 0);
     }
+}
+
+void render_game(ID3D11Buffer* vbUse) {
+    for_each_lod_copy([&](int) { render_game_copy(vbUse); });
 }
 
 // Scene-wide world-normal light pre-pass for the map GameShader mode. Same idea
@@ -316,7 +331,12 @@ void render() {
     // the model additionally with its editable object transform on top.
     Mat4 vt = mul(translate({-g_center.x, -g_center.y, -g_center.z}), mul(g_rot, translate(g_center)));
     Mat4 gizMVP = mul(vt, mul(view, proj));
-    Mat4 model = gizmo_identity() ? vt : mul(object_matrix(), vt);
+    // `model` is the copy the single-copy overlays (skeleton, particles, cloth proxy)
+    // belong to: side by side the first level's, otherwise the model's own. Each
+    // level's mesh draw takes its own (for_each_lod_copy, model_matrix).
+    g_copy_offset_x = lod_primary_offset();
+    Mat4 model = model_matrix();
+    g_copy_offset_x = 0.0f;
     Mat4 mvp = mul(model, mul(view, proj));
     Vec3 L = recon_light_dir();                       // headlight travel dir (or fixed world)
     float lightMode = g_light_follow ? 1.0f : 0.0f;   // 1 => envLight uses the camera headlight
@@ -395,97 +415,104 @@ void render() {
         float viewDepthSq;
     };
     int passes = textured ? 2 : 1;
-    for (int pass = 0; pass < passes; ++pass) {
-        bool effectPass = textured && (pass == 1);
-        g_ctx->OMSetDepthStencilState(effectPass ? g_dssNoWrite.Get() : g_dss.Get(), 0);
-        if (!effectPass) g_ctx->OMSetBlendState(g_blendOpaque.Get(), bf, 0xffffffff);
+    // Side by side: the passes below once per level, each at its offset (one copy otherwise).
+    for_each_lod_copy([&](int) {
+        const Mat4 model = model_matrix();
+        const Mat4 mvp = mul(model, mul(view, proj));
+        for (int pass = 0; pass < passes; ++pass) {
+            bool effectPass = textured && (pass == 1);
+            g_ctx->OMSetDepthStencilState(effectPass ? g_dssNoWrite.Get() : g_dss.Get(), 0);
+            if (!effectPass) g_ctx->OMSetBlendState(g_blendOpaque.Get(), bf, 0xffffffff);
 
-        std::vector<EffectDraw> effectDraws;
-        for (const auto& s : g_subs) {
-            // File-driven cloth: hide the static submesh a cloth piece replaces
-            // (its animated proxy is drawn by render_cloth_proxy instead).
-            if (g_cloth_file_active && s.matIndex < g_cloth_hide_mat.size() && g_cloth_hide_mat[s.matIndex]) continue;
-            const MaterialGPU* mat = (s.matIndex < g_mats.size()) ? &g_mats[s.matIndex] : nullptr;
-            bool isEffect = mat && mat->isEffect;
-            if (textured && isEffect != effectPass) continue;
-            if (effectPass) {
-                Vec3 wp = transformPoint({s.center[0], s.center[1], s.center[2]}, model);
-                Vec3 d = sub(wp, eye);
-                effectDraws.push_back({&s, mat, dot(d, d)});
-                continue;
+            static std::vector<EffectDraw> effectDraws;   // reused scratch: one per copy and pass
+            effectDraws.clear();
+            for (const auto& s : g_subs) {
+                if (!s.visible) continue;   // not at the LOD view's level
+                // File-driven cloth: hide the static submesh a cloth piece replaces
+                // (its animated proxy is drawn by render_cloth_proxy instead).
+                if (g_cloth_file_active && s.matIndex < g_cloth_hide_mat.size() && g_cloth_hide_mat[s.matIndex]) continue;
+                const MaterialGPU* mat = (s.matIndex < g_mats.size()) ? &g_mats[s.matIndex] : nullptr;
+                bool isEffect = mat && mat->isEffect;
+                if (textured && isEffect != effectPass) continue;
+                if (effectPass) {
+                    Vec3 wp = transformPoint({s.center[0], s.center[1], s.center[2]}, model);
+                    Vec3 d = sub(wp, eye);
+                    effectDraws.push_back({&s, mat, dot(d, d)});
+                    continue;
+                }
+
+                CB cb{}; cb.exposure = g_light_intensity; cb.lightMode = lightMode;
+                cb.model = model;
+                cb.mvp = mvp;
+                cb.lx = L.x; cb.ly = L.y; cb.lz = L.z;
+                cb.hasSkin = (s.hasSkin && g_skin_ok) ? 1.0f : 0.0f;
+                if (textured) {
+                    cb.hasTex = (mat && mat->srv) ? 1.0f : 0.0f;
+                    cb.hasNormal = (mat && mat->srvNormal) ? 1.0f : 0.0f;
+                    cb.isEffect = isEffect ? 1.0f : 0.0f;
+                    cb.cutout = (mat && mat->cutout) ? 1.0f : 0.0f;
+                    cb.tintR = mat ? mat->tint[0] : 1.0f;
+                    cb.tintG = mat ? mat->tint[1] : 1.0f;
+                    cb.tintB = mat ? mat->tint[2] : 1.0f;
+                    cb.tintA = mat ? mat->tint[3] : 1.0f;
+                } else {
+                    cb.hasTex = 0.0f; cb.hasNormal = 0.0f; cb.isEffect = 0.0f; cb.cutout = 0.0f;
+                    cb.tintR = cb.tintG = cb.tintB = cb.tintA = 1.0f;
+                }
+                D3D11_MAPPED_SUBRESOURCE ms;
+                if (SUCCEEDED(g_ctx->Map(g_cb.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &ms))) {
+                    std::memcpy(ms.pData, &cb, sizeof cb);
+                    g_ctx->Unmap(g_cb.Get(), 0);
+                }
+                auto diff = mat ? (s.texReduced && mat->srvReduced ? mat->srvReduced.Get() : mat->srv.Get()) : nullptr;
+                auto nrm = mat ? (s.texReduced && mat->srvNormalReduced ? mat->srvNormalReduced.Get() : mat->srvNormal.Get()) : nullptr;
+                ID3D11ShaderResourceView* srvs[2] = {textured ? diff : nullptr, textured ? nrm : nullptr};
+                g_ctx->PSSetShaderResources(0, 2, srvs);
+                g_ctx->DrawIndexed(s.indexCount, s.indexStart, 0);
             }
 
-            CB cb{}; cb.exposure = g_light_intensity; cb.lightMode = lightMode;
-            cb.model = model;
-            cb.mvp = mvp;
-            cb.lx = L.x; cb.ly = L.y; cb.lz = L.z;
-            cb.hasSkin = (s.hasSkin && g_skin_ok) ? 1.0f : 0.0f;
-            if (textured) {
+            if (!effectPass) continue;
+
+            std::sort(effectDraws.begin(), effectDraws.end(),
+                      [](const EffectDraw& a, const EffectDraw& b) { return a.viewDepthSq > b.viewDepthSq; });
+
+            for (const auto& d : effectDraws) {
+                const MaterialGPU* mat = d.mat;
+                g_ctx->OMSetBlendState(mat && mat->blend ? mat->blend.Get() : g_blendAlpha.Get(), bf, 0xffffffff);
+                CB cb{}; cb.exposure = g_light_intensity; cb.lightMode = lightMode;
+                cb.model = model;
+                cb.mvp = mvp;
+                cb.lx = L.x; cb.ly = L.y; cb.lz = L.z;
+                cb.hasSkin = (d.sub->hasSkin && g_skin_ok) ? 1.0f : 0.0f;
                 cb.hasTex = (mat && mat->srv) ? 1.0f : 0.0f;
                 cb.hasNormal = (mat && mat->srvNormal) ? 1.0f : 0.0f;
-                cb.isEffect = isEffect ? 1.0f : 0.0f;
+                cb.isEffect = (mat && mat->isEffect) ? 1.0f : 0.0f;
                 cb.cutout = (mat && mat->cutout) ? 1.0f : 0.0f;
                 cb.tintR = mat ? mat->tint[0] : 1.0f;
                 cb.tintG = mat ? mat->tint[1] : 1.0f;
                 cb.tintB = mat ? mat->tint[2] : 1.0f;
                 cb.tintA = mat ? mat->tint[3] : 1.0f;
-            } else {
-                cb.hasTex = 0.0f; cb.hasNormal = 0.0f; cb.isEffect = 0.0f; cb.cutout = 0.0f;
-                cb.tintR = cb.tintG = cb.tintB = cb.tintA = 1.0f;
+                D3D11_MAPPED_SUBRESOURCE ms;
+                if (SUCCEEDED(g_ctx->Map(g_cb.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &ms))) {
+                    std::memcpy(ms.pData, &cb, sizeof cb);
+                    g_ctx->Unmap(g_cb.Get(), 0);
+                }
+                auto diff = mat ? (d.sub->texReduced && mat->srvReduced ? mat->srvReduced.Get() : mat->srv.Get()) : nullptr;
+                auto nrm = mat ? (d.sub->texReduced && mat->srvNormalReduced ? mat->srvNormalReduced.Get() : mat->srvNormal.Get()) : nullptr;
+                ID3D11ShaderResourceView* srvs[2] = {diff, nrm};
+                g_ctx->PSSetShaderResources(0, 2, srvs);
+                // Two-pass draw: far (back) facets first, then near (front) facets on
+                // top -> the near side layers over the far side instead of both smearing
+                // together (fixes "depan-belakang jadi satu"). Same triangles total as
+                // the old CULL_NONE draw, just ordered; harmless for additive materials.
+                g_ctx->RSSetState(g_rsCullFront.Get());
+                g_ctx->DrawIndexed(d.sub->indexCount, d.sub->indexStart, 0);
+                g_ctx->RSSetState(g_rsCullBack.Get());
+                g_ctx->DrawIndexed(d.sub->indexCount, d.sub->indexStart, 0);
             }
-            D3D11_MAPPED_SUBRESOURCE ms;
-            if (SUCCEEDED(g_ctx->Map(g_cb.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &ms))) {
-                std::memcpy(ms.pData, &cb, sizeof cb);
-                g_ctx->Unmap(g_cb.Get(), 0);
-            }
-            auto diff = mat ? (s.texReduced && mat->srvReduced ? mat->srvReduced.Get() : mat->srv.Get()) : nullptr;
-            auto nrm = mat ? (s.texReduced && mat->srvNormalReduced ? mat->srvNormalReduced.Get() : mat->srvNormal.Get()) : nullptr;
-            ID3D11ShaderResourceView* srvs[2] = {textured ? diff : nullptr, textured ? nrm : nullptr};
-            g_ctx->PSSetShaderResources(0, 2, srvs);
-            g_ctx->DrawIndexed(s.indexCount, s.indexStart, 0);
+            g_ctx->RSSetState(g_rsSolid.Get()); // restore two-sided for later passes
         }
-
-        if (!effectPass) continue;
-
-        std::sort(effectDraws.begin(), effectDraws.end(),
-                  [](const EffectDraw& a, const EffectDraw& b) { return a.viewDepthSq > b.viewDepthSq; });
-
-        for (const auto& d : effectDraws) {
-            const MaterialGPU* mat = d.mat;
-            g_ctx->OMSetBlendState(mat && mat->blend ? mat->blend.Get() : g_blendAlpha.Get(), bf, 0xffffffff);
-            CB cb{}; cb.exposure = g_light_intensity; cb.lightMode = lightMode;
-            cb.model = model;
-            cb.mvp = mvp;
-            cb.lx = L.x; cb.ly = L.y; cb.lz = L.z;
-            cb.hasSkin = (d.sub->hasSkin && g_skin_ok) ? 1.0f : 0.0f;
-            cb.hasTex = (mat && mat->srv) ? 1.0f : 0.0f;
-            cb.hasNormal = (mat && mat->srvNormal) ? 1.0f : 0.0f;
-            cb.isEffect = (mat && mat->isEffect) ? 1.0f : 0.0f;
-            cb.cutout = (mat && mat->cutout) ? 1.0f : 0.0f;
-            cb.tintR = mat ? mat->tint[0] : 1.0f;
-            cb.tintG = mat ? mat->tint[1] : 1.0f;
-            cb.tintB = mat ? mat->tint[2] : 1.0f;
-            cb.tintA = mat ? mat->tint[3] : 1.0f;
-            D3D11_MAPPED_SUBRESOURCE ms;
-            if (SUCCEEDED(g_ctx->Map(g_cb.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &ms))) {
-                std::memcpy(ms.pData, &cb, sizeof cb);
-                g_ctx->Unmap(g_cb.Get(), 0);
-            }
-            auto diff = mat ? (d.sub->texReduced && mat->srvReduced ? mat->srvReduced.Get() : mat->srv.Get()) : nullptr;
-            auto nrm = mat ? (d.sub->texReduced && mat->srvNormalReduced ? mat->srvNormalReduced.Get() : mat->srvNormal.Get()) : nullptr;
-            ID3D11ShaderResourceView* srvs[2] = {diff, nrm};
-            g_ctx->PSSetShaderResources(0, 2, srvs);
-            // Two-pass draw: far (back) facets first, then near (front) facets on
-            // top -> the near side layers over the far side instead of both smearing
-            // together (fixes "depan-belakang jadi satu"). Same triangles total as
-            // the old CULL_NONE draw, just ordered; harmless for additive materials.
-            g_ctx->RSSetState(g_rsCullFront.Get());
-            g_ctx->DrawIndexed(d.sub->indexCount, d.sub->indexStart, 0);
-            g_ctx->RSSetState(g_rsCullBack.Get());
-            g_ctx->DrawIndexed(d.sub->indexCount, d.sub->indexStart, 0);
-        }
-        g_ctx->RSSetState(g_rsSolid.Get()); // restore two-sided for later passes
-    }
+    });
     // File-driven cloth: draw the simulated proxy cape(s) last, using the
     // reconstruction VS/PS/input-layout still bound above.
     render_cloth_proxy(model, mvp, L);
@@ -503,35 +530,41 @@ void render() {
     // (not g_vb_skinned) mirror the reconstruction path's own GPU skinning, so
     // this works the same whether the game-shader or reconstruction path just
     // drew the frame.
-    if (g_highlight_submesh >= 0 && g_highlight_submesh < static_cast<int>(g_subs.size()) && g_hiVs && g_hiPs) {
-        const SubMesh& hs = g_subs[static_cast<size_t>(g_highlight_submesh)];
-        UINT hstride = sizeof(GVertex), hoff = 0;
-        ID3D11Buffer* hvbs[] = {g_vb.Get()};
-        g_ctx->IASetInputLayout(g_il.Get());
-        g_ctx->IASetVertexBuffers(0, 1, hvbs, &hstride, &hoff);
-        g_ctx->IASetIndexBuffer(g_ib.Get(), DXGI_FORMAT_R32_UINT, 0);
-        g_ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-        g_ctx->VSSetShader(g_hiVs.Get(), nullptr, 0);
-        g_ctx->PSSetShader(g_hiPs.Get(), nullptr, 0);
-        CB cb{};
-        cb.mvp = mvp;
-        cb.hasSkin = (hs.hasSkin && g_skin_ok) ? 1.0f : 0.0f;
-        cb.tintR = 1.0f; cb.tintG = 0.65f; cb.tintB = 0.0f; cb.tintA = 1.0f; // bright orange
-        D3D11_MAPPED_SUBRESOURCE ms;
-        if (SUCCEEDED(g_ctx->Map(g_cb.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &ms))) {
-            std::memcpy(ms.pData, &cb, sizeof cb);
-            g_ctx->Unmap(g_cb.Get(), 0);
-        }
-        ID3D11Buffer* hcbs[] = {g_cb.Get()};
-        g_ctx->VSSetConstantBuffers(0, 1, hcbs);
-        ID3D11ShaderResourceView* hbsrv[] = {g_bonePaletteSRV.Get()};
-        g_ctx->VSSetShaderResources(2, 1, hbsrv);
-        g_ctx->OMSetDepthStencilState(g_dssNoDepth.Get(), 0);
-        g_ctx->OMSetBlendState(g_blendOpaque.Get(), bf, 0xffffffff);
-        g_ctx->RSSetState(g_rsWire.Get());
-        g_ctx->DrawIndexed(hs.indexCount, hs.indexStart, 0);
-        g_ctx->RSSetState(g_rsSolid.Get());
-    }
+    //
+    // Only where its submesh is drawn: at the shown level, or side by side in each level
+    // that draws it. A submesh the LOD view hides (a stand-in at LOD 0) is not outlined
+    // over the meshes that are -- pick its level to see it.
+    if (g_highlight_submesh >= 0 && g_highlight_submesh < static_cast<int>(g_subs.size()) && g_hiVs && g_hiPs)
+        for_each_lod_copy([&](int) {
+            const SubMesh& hs = g_subs[static_cast<size_t>(g_highlight_submesh)];
+            if (!hs.visible) return;
+            UINT hstride = sizeof(GVertex), hoff = 0;
+            ID3D11Buffer* hvbs[] = {g_vb.Get()};
+            g_ctx->IASetInputLayout(g_il.Get());
+            g_ctx->IASetVertexBuffers(0, 1, hvbs, &hstride, &hoff);
+            g_ctx->IASetIndexBuffer(g_ib.Get(), DXGI_FORMAT_R32_UINT, 0);
+            g_ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+            g_ctx->VSSetShader(g_hiVs.Get(), nullptr, 0);
+            g_ctx->PSSetShader(g_hiPs.Get(), nullptr, 0);
+            CB cb{};
+            cb.mvp = mul(model_matrix(), mul(view, proj));
+            cb.hasSkin = (hs.hasSkin && g_skin_ok) ? 1.0f : 0.0f;
+            cb.tintR = 1.0f; cb.tintG = 0.65f; cb.tintB = 0.0f; cb.tintA = 1.0f; // bright orange
+            D3D11_MAPPED_SUBRESOURCE ms;
+            if (SUCCEEDED(g_ctx->Map(g_cb.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &ms))) {
+                std::memcpy(ms.pData, &cb, sizeof cb);
+                g_ctx->Unmap(g_cb.Get(), 0);
+            }
+            ID3D11Buffer* hcbs[] = {g_cb.Get()};
+            g_ctx->VSSetConstantBuffers(0, 1, hcbs);
+            ID3D11ShaderResourceView* hbsrv[] = {g_bonePaletteSRV.Get()};
+            g_ctx->VSSetShaderResources(2, 1, hbsrv);
+            g_ctx->OMSetDepthStencilState(g_dssNoDepth.Get(), 0);
+            g_ctx->OMSetBlendState(g_blendOpaque.Get(), bf, 0xffffffff);
+            g_ctx->RSSetState(g_rsWire.Get());
+            g_ctx->DrawIndexed(hs.indexCount, hs.indexStart, 0);
+            g_ctx->RSSetState(g_rsSolid.Get());
+        });
 
     // Skeleton overlay: bind-pose bones as green lines, drawn over the mesh with
     // depth test off so the rig stays visible regardless of orientation. Reuses

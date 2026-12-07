@@ -147,6 +147,27 @@ public:
     ///        fallback) and the pipeline. False when any of it fails. Resets
     ///        everything (world, layers, stats), so call it first.
     bool create(HWND surface);
+
+    /// @brief Where the last create() stopped, so a caller can tell a machine without a
+    ///        D3D11 device from a renderer that failed to initialise on one.
+    enum class CreateStage {
+        None,      ///< the last create() succeeded (or none was made)
+        Surface,   ///< no window was given
+        Device,    ///< D3D11CreateDeviceAndSwapChain failed on hardware and on WARP
+        Targets,   ///< render target or depth buffer
+        Pipeline,  ///< the view's own shaders, states and buffers
+        Game,      ///< the Game 1:1 shading resources
+        Prepass,   ///< the Game 1:1 depth prepass
+    };
+    struct CreateFailure {
+        CreateStage stage = CreateStage::None;
+        long hr = 0;   ///< the device call's HRESULT (WARP's, after hardware failed); 0 otherwise
+    };
+    /// @brief Why the last create() returned false ({None, 0} after a success).
+    CreateFailure create_failure() const;
+    /// @brief A stable name for @p s ("device", "pipeline", ...).
+    static const char* stage_name(CreateStage s);
+
     /// @brief Resizes the swap chain and depth buffer (no-op for w or h <= 0).
     void resize(int w, int h);
     /// @brief Uploads the scene's terrain (one vertex buffer per chunk),
@@ -326,6 +347,7 @@ public:
 private:
     struct Impl;
     std::unique_ptr<Impl> d;
+    CreateFailure createFailure_;
 };
 
 } // namespace castlemist::render

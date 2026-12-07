@@ -31,6 +31,10 @@ bool gizmo_identity() {
 Mat4 giz_view_transform() {
     return mul(translate({-g_center.x, -g_center.y, -g_center.z}), mul(g_rot, translate(g_center)));
 }
+Mat4 model_matrix() {
+    const Mat4 m = gizmo_identity() ? giz_view_transform() : mul(object_matrix(), giz_view_transform());
+    return g_copy_offset_x != 0.0f ? mul(m, translate({g_copy_offset_x, 0.0f, 0.0f})) : m;
+}
 Mat4 compute_giz_mvp() {
     Vec3 eye; Mat4 view, proj;
     main_camera(eye, view, proj);   // same matrices as the model draw -- see main_camera

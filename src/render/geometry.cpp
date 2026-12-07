@@ -46,6 +46,10 @@ void clear_model() {
     g_anim_playing = false;
     g_skin_ok = false;
     g_highlight_submesh = -1;
+    g_lod_levels.clear();
+    g_lod_cells.clear();
+    g_lod_saved.clear();
+    g_lod_level = 0;
     // NOTE: the map scene is deliberately NOT torn down here. Previewing a model
     // used to destroy a loaded map, so going back to the map meant re-extracting
     // and re-uploading the whole thing. Model and scene are independent now:
@@ -142,6 +146,8 @@ void set_model(const ModelPreview& model) {
         s.lod = 0;
         s.indexStart = s.lodRanges[0].first;
         s.indexCount = s.lodRanges[0].second;
+        s.view.sets = static_cast<int>(s.lodRanges.size());   // lod_view_meshes' count, by construction
+        s.view.flags = m.meshFlags;
         char lbl[96];
         std::snprintf(lbl, sizeof lbl, "mesh %d (mat%u, %u tris, %zu LOD%s)", meshOrdinal, m.materialIndex,
                       s.lodRanges[0].second / 3, s.lodRanges.size(), s.lodRanges.size() == 1 ? "" : "s");
@@ -151,6 +157,7 @@ void set_model(const ModelPreview& model) {
     }
     bool hasMesh = !verts.empty() && !indices.empty();
     if (!hasMesh) g_subs.clear();
+    init_lod_view();   // stand-ins hidden, LOD 0 shown (a stand-ins-only model: its stand-in)
 
     if (hasMesh) {
         D3D11_BUFFER_DESC bd{};

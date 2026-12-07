@@ -20,6 +20,7 @@
 #include <vector>
 #include <wrl/client.h>
 
+#include "castlemist/extract/model_lod_view.h"
 #include "castlemist/render/model_renderer.h"
 #include "castlemist/sim/cloth_sim.h"
 #include "castlemist/fxsim/sim.h"
@@ -72,6 +73,12 @@ struct SubMesh {
     // just copies the range into indexStart/indexCount so every draw loop follows.
     std::vector<std::pair<UINT, UINT>> lodRanges;
     int lod = 0;                 // selected LOD index (clamped to lodRanges)
+    // Drawn at the LOD view's level (lod_view.cpp). False hides the submesh from every
+    // draw loop, the selection highlight included: a stand-in mesh at LOD 0, an ordinary
+    // one at the stand-in level. Its index in g_subs never changes.
+    bool visible = true;
+    // What the LOD view knows of it: its index-set count and ModelMeshDataV66.flags.
+    castlemist::extract::LodViewMesh view;
     bool texReduced = false;     // per-submesh: bind the half-res ("reduced") texture
     uint32_t matIndex = 0;
     bool hasSkin = false;
@@ -307,6 +314,34 @@ inline std::vector<MaterialGPU> g_mats;
 inline std::vector<SubMesh> g_subs;
 inline bool g_has_model = false;
 
+// ---- LOD view (lod_view.cpp, castlemist/extract/model_lod_view.h) ----------
+// The loaded model's levels ("LOD 0".., "Far stand-in"..), the one shown, and the
+// side-by-side toggle that draws every level in a row instead. A level never draws
+// together with another on the same spot: stand-in meshes are copies of the whole
+// model, so drawing them with the full meshes put two models on top of each other.
+inline std::vector<castlemist::extract::LodViewLevel> g_lod_levels;
+inline int g_lod_level = 0;
+inline bool g_lod_side_by_side = false;   // kept across models, like the other view toggles
+// World x offset of the copy being drawn (side by side); 0 otherwise. model_matrix()
+// applies it after the orbit, so the row stays across the screen however the model turns.
+inline float g_copy_offset_x = 0.0f;
+// What each submesh draws at each level, worked out once at load (init_lod_view) so neither
+// a level change nor a side-by-side frame redoes the selection: the index set (-1 = not
+// drawn at that level) and its range. Level-major, g_lod_levels.size() x g_subs.size().
+struct LodCell {
+    int set = -1;
+    UINT start = 0, count = 0;
+};
+inline std::vector<LodCell> g_lod_cells;
+// Side by side: each submesh's own pick while the row is drawn, put back afterwards. Its
+// capacity is reserved at load, so a frame does not allocate.
+struct LodSaved {
+    int lod;
+    bool visible;
+    UINT start, count;
+};
+inline std::vector<LodSaved> g_lod_saved;
+
 // Game-shader (real DXBC) materials, indexed by material.index, + a shared
 // uniform environment (camera refilled each frame, lighting rig static).
 // Reuses g_samp (wrap linear), g_dss (depth write on) and g_dssNoWrite
@@ -424,7 +459,8 @@ inline int g_w = 1, g_h = 1;
 inline Vec3 g_center{0, 0, 0};
 inline float g_radius = 1.0f;
 inline Mat4 g_rot = identity(); // accumulated free-trackball model rotation
-inline float g_dist = 1.7f;     // camera distance in bounding-radius units (zoom)
+inline constexpr float kDefaultViewDist = 1.7f;   // g_dist after reset_view
+inline float g_dist = kDefaultViewDist;   // camera distance in bounding-radius units (zoom)
 inline RenderMode g_mode = RenderMode::Full;
 
 // THE single-model camera. Every pass that shares the depth buffer must project
@@ -443,13 +479,24 @@ inline RenderMode g_mode = RenderMode::Full;
 // The bracket is tight on purpose (a 1:2000 near:far ratio starves 24-bit depth and
 // coplanar surfaces z-fight), but the far plane must still clear the ground grid,
 // which reaches ~4.3r from the centre diagonally -- hence 6r rather than 3r.
+//
+// Side by side fits the camera to the row of levels instead (lod_row_camera,
+// extract::lod_view_row_camera): every copy's transformed bounding sphere inside the
+// horizontal and vertical frustum planes at the default zoom, scaled by the zoom like the
+// single view, with the near and far planes around the row.
+bool lod_row_camera(float aspect, float halfFovY, float& camDist, float& zn, float& zf);
+
+inline constexpr float kMainFovY = 0.9f;   // vertical field of view of main_camera, radians
+
 inline void main_camera(Vec3& eye, Mat4& view, Mat4& proj) {
+    const float aspect = static_cast<float>(g_w) / static_cast<float>(std::max(1, g_h));
     float camDist = g_radius * g_dist;
-    eye = Vec3{g_center.x, g_center.y, g_center.z - camDist};
-    view = lookAt(eye, g_center, {0, 1, 0});
     float zn = std::max(camDist - g_radius * 1.5f, g_radius * 0.05f);
     float zf = camDist + g_radius * 6.0f;
-    proj = perspective(0.9f, static_cast<float>(g_w) / std::max(1, g_h), zn, zf);
+    lod_row_camera(aspect, 0.5f * kMainFovY, camDist, zn, zf);   // side by side: the row's
+    eye = Vec3{g_center.x, g_center.y, g_center.z - camDist};
+    view = lookAt(eye, g_center, {0, 1, 0});
+    proj = perspective(kMainFovY, aspect, zn, zf);
 }
 
 // Baked effects: the model's clouds/emitters/lights, and the reference sim that runs them
@@ -539,6 +586,59 @@ void update_particles(float dt);
 void render_particles(const Mat4& mvp);
 bool effects_present();
 
+// lod_view.cpp
+/// Builds g_lod_levels and g_lod_cells from g_subs (set_model), marks the stand-in
+/// submeshes' labels and shows the default level (the first).
+void init_lod_view();
+/// Shows level @p level of g_lod_levels alone: every submesh's visibility and index set
+/// (from g_lod_cells).
+void apply_lod_level(int level);
+/// Side by side: the x offset of the first copy (LOD 0, or the model's first level), where
+/// the overlays that belong to one copy (skeleton, particles, cloth) are drawn; 0 otherwise.
+float lod_primary_offset();
+/// Side by side: the radius of one copy as drawn -- g_radius through the object (gizmo)
+/// transform and the orbit (extract::lod_view_scaled_radius) -- which spaces the row.
+float lod_copy_radius();
+
+/// @brief Calls @p fn(copy) once per copy of the model to draw this frame, with
+///        g_copy_offset_x and the submeshes set for it. Side by side (with two levels or
+///        more): once per level, left to right, each from g_lod_cells; every submesh's own
+///        pick (index set, visibility, range) is put back afterwards, and g_lod_level is
+///        never touched. Otherwise once, with the selection as it is. Allocates nothing.
+template <class F>
+void for_each_lod_copy(F&& fn) {
+    const size_t n = g_lod_levels.size(), m = g_subs.size();
+    if (!g_lod_side_by_side || n < 2 || g_lod_cells.size() != n * m) {
+        fn(0);
+        return;
+    }
+    g_lod_saved.clear();   // capacity m, reserved by init_lod_view
+    for (const SubMesh& s : g_subs) g_lod_saved.push_back({s.lod, s.visible, s.indexStart, s.indexCount});
+    const float radius = lod_copy_radius();
+    for (size_t i = 0; i < n; ++i) {
+        const LodCell* row = g_lod_cells.data() + i * m;
+        for (size_t k = 0; k < m; ++k) {
+            SubMesh& s = g_subs[k];
+            s.visible = row[k].set >= 0;
+            if (!s.visible) continue;
+            s.lod = row[k].set;
+            s.indexStart = row[k].start;
+            s.indexCount = row[k].count;
+        }
+        g_copy_offset_x = castlemist::extract::lod_view_offset(static_cast<int>(i), static_cast<int>(n), radius);
+        fn(static_cast<int>(i));
+    }
+    g_copy_offset_x = 0.0f;
+    for (size_t k = 0; k < m; ++k) {
+        SubMesh& s = g_subs[k];
+        const LodSaved& v = g_lod_saved[k];
+        s.lod = v.lod;
+        s.visible = v.visible;
+        s.indexStart = v.start;
+        s.indexCount = v.count;
+    }
+}
+
 // cloth_bridge.cpp
 ID3D11Buffer* cloth_step_and_upload();
 void render_cloth_proxy(const Mat4& model, const Mat4& mvp, const Vec3& L);
@@ -547,6 +647,9 @@ void render_cloth_proxy(const Mat4& model, const Mat4& mvp, const Vec3& L);
 Mat4 object_matrix();
 bool gizmo_identity();
 Mat4 giz_view_transform();
+/// The single model's world matrix: the object (gizmo) transform, the orbit, then the
+/// side-by-side offset of the copy being drawn (g_copy_offset_x).
+Mat4 model_matrix();
 Mat4 compute_giz_mvp();
 void build_gizmo_verts(std::vector<ColVtx>& v, size_t* gridVerts = nullptr);
 void draw_gizmo(const Mat4& gizMVP);

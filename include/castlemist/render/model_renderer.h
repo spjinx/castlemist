@@ -118,9 +118,32 @@ bool submesh_tex_reduced(int i);
 /// so a submesh picked in the UI (e.g. the submesh combo) is visually
 /// identifiable in the render, not just by name. -1 = no highlight. An
 /// out-of-range index (e.g. left over from a previously loaded model) is
-/// treated as -1 rather than left dangling.
+/// treated as -1 rather than left dangling. A submesh the LOD view does not draw
+/// at the shown level (submesh_visible false) is not outlined.
 void set_highlight_submesh(int sub);
 int highlight_submesh();
+
+/// --- LOD view (castlemist/extract/model_lod_view.h) -------------------------
+/// The model's levels, shown one at a time: "LOD 0".."LOD n-1" draw the ordinary
+/// meshes at that index set, "Far stand-in" / "Far stand-in 2" draw only the
+/// model's stand-in meshes (ModelMeshDataV66.flags 0x4 / 0x1). A freshly loaded
+/// model shows its first level -- LOD 0, the full-detail meshes without the
+/// stand-ins -- so two levels never sit on top of each other. A model without
+/// stand-ins offers the same LOD 0..n-1 the per-submesh selector always did.
+int lod_level_count();              // >= 1 once a model is loaded
+const char* lod_level_label(int i); // "LOD 0", "Far stand-in", ...
+/// Shows level @p level alone (clamped); resets every submesh's own LOD pick to it.
+void set_lod_level(int level);
+int lod_level();
+/// Whether submesh @p i is drawn at the shown level (false: a stand-in at LOD k, an
+/// ordinary mesh at a stand-in level, or out of range).
+bool submesh_visible(int i);
+/// Side by side: draws every level at once in a row along the screen's x axis, left
+/// to right in lod_level_label order, a bounding diameter and a margin apart -- the
+/// diameter as drawn, through the object transform's scale -- with the camera fitted
+/// so the whole row is in the frame at the default zoom. Kept across model loads.
+void set_lod_side_by_side(bool on);
+bool lod_side_by_side();
 
 /// Toggles the reconstructed deferred light pre-pass used by GameShader mode (real
 /// directional shading through the game's DXBC materials). Off = flat light-buffer

@@ -119,7 +119,8 @@ void render_light_prepass(ID3D11Buffer* vbUse) {
     main_camera(eye, view, proj);
     // Include the editable object (gizmo) transform so the normal/light buffer
     // tracks the mesh when it's moved/rotated/scaled -- must match render_game.
-    Mat4 model = gizmo_identity() ? giz_view_transform() : mul(object_matrix(), giz_view_transform());
+    // (Side by side, pass 1 below sets each copy's own; model_matrix.)
+    Mat4 model = model_matrix();
     Mat4 mvp = mul(model, mul(view, proj));
 
     // Fill CB (uMVP + uModel + uHasTex are read by the normal shader; hasTex is
@@ -165,28 +166,34 @@ void render_light_prepass(ID3D11Buffer* vbUse) {
     // Opaque submeshes only: translucent/coplanar planes (billboards, glass) must not
     // write the normal/depth buffer -- they SAMPLE the light buffer of the opaque
     // surface behind them. Writing them here just corrupts the light with z-fight.
-    for (const auto& s : g_subs) {
-        if (s.matIndex < g_game_mats.size() && g_game_mats[s.matIndex].ok && g_game_mats[s.matIndex].blend)
-            continue;
-        // Bind this submesh's albedo so PSNrm can run the game's alpha cutout, which
-        // the real prepass also does. srv[0] is the AMAT's ss0 = albedo, the same
-        // texture whose alpha the game's prepass PS tests.
-        ID3D11ShaderResourceView* dif = nullptr;
-        bool cut = false;
-        if (s.matIndex < g_game_mats.size() && g_game_mats[s.matIndex].ok) {
-            dif = g_game_mats[s.matIndex].srv[0].Get();
-            cut = g_game_mats[s.matIndex].cutout;
+    // Side by side: every copy at its own offset, all into the one buffer.
+    for_each_lod_copy([&](int) {
+        cb.model = model_matrix();
+        cb.mvp = mul(cb.model, mul(view, proj));
+        for (const auto& s : g_subs) {
+            if (!s.visible) continue;
+            if (s.matIndex < g_game_mats.size() && g_game_mats[s.matIndex].ok && g_game_mats[s.matIndex].blend)
+                continue;
+            // Bind this submesh's albedo so PSNrm can run the game's alpha cutout, which
+            // the real prepass also does. srv[0] is the AMAT's ss0 = albedo, the same
+            // texture whose alpha the game's prepass PS tests.
+            ID3D11ShaderResourceView* dif = nullptr;
+            bool cut = false;
+            if (s.matIndex < g_game_mats.size() && g_game_mats[s.matIndex].ok) {
+                dif = g_game_mats[s.matIndex].srv[0].Get();
+                cut = g_game_mats[s.matIndex].cutout;
+            }
+            cb.hasTex = (dif && cut) ? 1.0f : 0.0f;
+            cb.cutout = cut ? 1.0f : 0.0f;
+            if (SUCCEEDED(g_ctx->Map(g_cb.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &ms))) {
+                std::memcpy(ms.pData, &cb, sizeof cb);
+                g_ctx->Unmap(g_cb.Get(), 0);
+            }
+            ID3D11ShaderResourceView* dsrv[] = {dif};
+            g_ctx->PSSetShaderResources(0, 1, dsrv);
+            g_ctx->DrawIndexed(s.indexCount, s.indexStart, 0);
         }
-        cb.hasTex = (dif && cut) ? 1.0f : 0.0f;
-        cb.cutout = cut ? 1.0f : 0.0f;
-        if (SUCCEEDED(g_ctx->Map(g_cb.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &ms))) {
-            std::memcpy(ms.pData, &cb, sizeof cb);
-            g_ctx->Unmap(g_cb.Get(), 0);
-        }
-        ID3D11ShaderResourceView* dsrv[] = {dif};
-        g_ctx->PSSetShaderResources(0, 1, dsrv);
-        g_ctx->DrawIndexed(s.indexCount, s.indexStart, 0);
-    }
+    });
     ID3D11ShaderResourceView* nodif[] = {nullptr};
     g_ctx->PSSetShaderResources(0, 1, nodif); // t0 becomes an RTV again in pass 2
 

@@ -43,6 +43,8 @@ int animation_count() { return 0; }
 const char* animation_name(int) { return ""; }
 float animation_duration(int) { return 0.0f; }
 uint32_t animation_bank_file(int) { return 0; }
+int malformed_clip_count() { return 0; }
+const std::string& malformed_clip_message(int) { return kUnavailable; }
 void set_animation(int) {}
 int current_animation() { return -1; }
 void set_anim_time(float) {}
@@ -77,8 +79,10 @@ const std::string& last_status() { return kUnavailable; }
 #include <xatlas.h>
 
 #include "castlemist/extract/entry_extractor.h"
+#include "castlemist/extract/model_lod_view.h"
 #include "castlemist/format/struct_template.h"
 #include "castlemist/native/cmp_decompress_method0.hpp"
+#include "castlemist/native/granny_clips.hpp"
 #include "castlemist/native/granny_pose.hpp"
 #include "castlemist/native/gw2_atex.hpp"
 #include "castlemist/native/gw2model.hpp"
@@ -225,6 +229,13 @@ struct Draw {
     /// small enough (single-digit MB) that this is not worth avoiding.
     std::vector<uint8_t> vertexBytes;
     bgfx::VertexLayout layout;
+    /// The geoset's ModelMeshDataV66.flags (GeosetRaw::flags): 0x4 / 0x1 mark a LOD
+    /// stand-in (extract/model_lod_view.h).
+    uint32_t meshFlags = 0;
+    /// Not drawn: not at the model view's default level among the draws that BUILT
+    /// (extract::lod_view_default_shown) -- a stand-in beside full-detail draws, which
+    /// it would sit on top of. Still in the draw list, in order, so the bakes see it.
+    bool hidden = false;
     /// The state the client would compose for a single-sided surface -- the
     /// effect's cull bits included.
     uint64_t state = 0;
@@ -363,6 +374,10 @@ struct State {
     /// Parallel to `clips`: 0 = the model's own ANIM chunk, else the fileId of
     /// the imported animation bank the clip came from.
     std::vector<uint32_t> clipBank;
+    /// Clips whose blob decoded Malformed, one line each (granny::describe: token,
+    /// bank, fault). They are not in `clips`, so indices stay compact and match
+    /// the preview's; this is where the reason they are missing is kept.
+    std::vector<std::string> clipFaults;
     /// Track-name lookup for the selected clip; rebuilt on selection, not per
     /// frame (a 400-track rig would otherwise rehash every name every frame).
     std::unordered_map<std::string, int> trackByName;
@@ -426,6 +441,7 @@ void destroyDraws() {
     g.skel = mdl::Skeleton{};
     g.clips.clear();
     g.clipBank.clear();
+    g.clipFaults.clear();
     g.trackByName.clear();
     g.pose.clear();
     g.clipIndex = -1;
@@ -670,6 +686,11 @@ float animation_duration(int i) {
 uint32_t animation_bank_file(int i) {
     return (i >= 0 && i < (int)g.clipBank.size()) ? g.clipBank[i] : 0u;
 }
+int malformed_clip_count() { return (int)g.clipFaults.size(); }
+const std::string& malformed_clip_message(int i) {
+    static const std::string none;
+    return (i >= 0 && i < (int)g.clipFaults.size()) ? g.clipFaults[i] : none;
+}
 int current_animation() { return g.clipIndex; }
 
 void set_animation(int clip_index) {
@@ -816,15 +837,17 @@ bool set_model(Gw2Dat& dat, uint32_t mft_index, std::string& error) {
             if (base && base - 1 < dat.mft_data_list.size()) bytes = decomp(dat, base - 1);
             return bytes;
         });
-        for (const mdl::AnimClip& c : model.anim.clips) {
-            if (c.rawGranny.empty()) continue;
-            castlemist::granny::Anim a =
-                castlemist::granny::parse(c.rawGranny.data(), c.rawGranny.size(), c.ptrSize);
-            if (a.valid) {
-                g.clips.push_back(std::move(a));
-                g.clipBank.push_back(c.bankFileId);
-            }
+        // granny::decodeClips is the decode ModelPreview uses too (decodeClip per
+        // clip, malformed ones split out), so the playable list and its order are
+        // the same in both views. A malformed clip is not dropped silently: its
+        // token, bank and fault go to clipFaults and the status line.
+        castlemist::granny::DecodedClips decoded = castlemist::granny::decodeClips(model.anim.clips);
+        for (size_t i = 0; i < decoded.playable.size(); ++i) {
+            g.clips.push_back(std::move(decoded.playable[i]));
+            g.clipBank.push_back(model.anim.clips[decoded.source[i]].bankFileId);
         }
+        for (const castlemist::granny::ClipFault& f : decoded.faults)
+            g.clipFaults.push_back(castlemist::granny::describe(f));
     }
 
     // boneBindings token64 -> skeleton index, via the engine's own bone-name
@@ -1135,6 +1158,7 @@ bool set_model(Gw2Dat& dat, uint32_t mft_index, std::string& error) {
             d.passIndex = passIdx;
             d.vertexBytes = gs.vertexBytes;
             d.layout = layout;
+            d.meshFlags = gs.flags;
 
             const bgfx::Memory* vmem = bgfx::copy(gs.vertexBytes.data(), (uint32_t)gs.vertexBytes.size());
             d.vb = bgfx::createVertexBuffer(vmem, layout);
@@ -1153,9 +1177,27 @@ bool set_model(Gw2Dat& dat, uint32_t mft_index, std::string& error) {
         return false;
     }
 
+    // Which draws the model view's default level shows (extract/model_lod_view.h): the
+    // full-detail ones, not the LOD stand-ins on top of them; a model of stand-ins only
+    // shows its far stand-in. Chosen from the draws that built, not from the geosets:
+    // a level whose geosets all failed (layout, AMAT, shader) would leave nothing on
+    // screen. Every draw stays in g.draws, in order, for the bakes.
+    int hiddenDraws = 0;
+    {
+        std::vector<uint32_t> flags;
+        flags.reserve(g.draws.size());
+        for (const Draw& d : g.draws) flags.push_back(d.meshFlags);
+        const std::vector<bool> shown = castlemist::extract::lod_view_default_shown(flags);
+        for (size_t i = 0; i < g.draws.size(); ++i) {
+            g.draws[i].hidden = !shown[i];
+            if (g.draws[i].hidden) ++hiddenDraws;
+        }
+    }
+
     char buf[256];
-    std::snprintf(buf, sizeof(buf), "%zu draws from %zu geosets%s%s", g.draws.size(), geosets.size(),
+    std::snprintf(buf, sizeof(buf), "%zu draws from %zu geosets%s%s%s", g.draws.size(), geosets.size(),
                   skipped ? (" (" + std::to_string(skipped) + " skipped)").c_str() : "",
+                  hiddenDraws ? (", " + std::to_string(hiddenDraws) + " stand-in draws hidden").c_str() : "",
                   g.skel.bones.empty()
                       ? (g.clips.empty() ? "" : " -- clips present but no rig in this file")
                       : (" -- rig " + std::to_string(g.skel.bones.size()) + " bones, " +
@@ -1163,6 +1205,8 @@ bool set_model(Gw2Dat& dat, uint32_t mft_index, std::string& error) {
                          std::to_string(g.rigidDraws) + " rigid, " +
                          std::to_string(g.clips.size()) + " clips").c_str());
     g.status = buf;
+    if (!g.clipFaults.empty())   // e.g. "; 1 malformed clip(s): clip 0x... (bank 77): tg0.tt3.ori.data: ..."
+        g.status += "; " + std::to_string(g.clipFaults.size()) + " malformed clip(s): " + g.clipFaults.front();
     return true;
 }
 
@@ -1273,6 +1317,7 @@ void render() {
     std::vector<float> palette;
 
     for (const Draw& d : g.draws) {
+        if (d.hidden) continue;   // a LOD stand-in over the full-detail geosets
         // --------------------------------------------------------------
         // This draw's own world matrix.
         //
