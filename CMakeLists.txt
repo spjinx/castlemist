@@ -163,8 +163,14 @@ castlemist_add_layer(world DEPS castlemist::extract ext::json)
 # is for export_world_gltf, which writes a WorldScene (world never depends back).
 castlemist_add_layer(exportgltf DEPS castlemist::extract castlemist::world castlemist::fxsim ext::stb ext::json)
 # Recorded in the VRChat export's materials.json.
-target_compile_definitions(castlemist_exportgltf PRIVATE CASTLEMIST_VERSION_STRING="${PROJECT_VERSION}"
-    CASTLEMIST_AMAT_TWINS_JSON="${PROJECT_SOURCE_DIR}/tools/unity/Castlemist/Editor/Data/amat_twins.json")
+target_compile_definitions(castlemist_exportgltf PRIVATE CASTLEMIST_VERSION_STRING="${PROJECT_VERSION}")
+# The AMAT twin table is read from beside the exe first, then from this source tree. A release
+# package turns the fallback off, so no folder of the build machine is compiled into the exes.
+option(CASTLEMIST_SOURCE_TREE_TWINS "Fall back to the source tree's amat_twins.json" ON)
+if (CASTLEMIST_SOURCE_TREE_TWINS)
+    target_compile_definitions(castlemist_exportgltf PRIVATE
+        CASTLEMIST_AMAT_TWINS_JSON="${PROJECT_SOURCE_DIR}/tools/unity/Castlemist/Editor/Data/amat_twins.json")
+endif()
 
 # npc: NPC catalogue (cntc pack reader + catalogue) on top of extract/exportgltf.
 castlemist_add_layer(npc DEPS castlemist::extract castlemist::exportgltf castlemist::ripper ext::json)

@@ -9,12 +9,23 @@
 #include <algorithm>
 #include <atomic>
 #include <cstdlib>
+#include <filesystem>
 #include <fstream>
 #include <map>
 #include <memory>
 #include <mutex>
 #include <unordered_map>
 #include <vector>
+
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#endif
 
 namespace castlemist::exportgltf {
 
@@ -814,23 +825,42 @@ const ShaderProfile* legacy_untagged_row() {
 
 namespace {
 /// WP08: amat_twins.json (psHash -> the one tabled AMAT with that pixel shader; the ids tabled anywhere), read once.
-/// $CASTLEMIST_AMAT_TWINS overrides the source tree's copy; no file = no twins.
+/// $CASTLEMIST_AMAT_TWINS overrides; otherwise amat_twins.json beside the exe (the release package puts it
+/// there), then the source tree's copy when the build names one; no file = no twins.
 struct TwinTable {
     std::unordered_map<uint64_t, uint32_t> byHash;
     std::unordered_map<uint32_t, bool> tabled;
 };
+std::filesystem::path exe_side_twins() {
+#ifdef _WIN32
+    wchar_t buf[MAX_PATH];
+    const DWORD n = GetModuleFileNameW(nullptr, buf, MAX_PATH);
+    if (n == 0 || n >= MAX_PATH) return {};
+    return std::filesystem::path(buf).parent_path() / L"amat_twins.json";
+#else
+    return {};
+#endif
+}
 const TwinTable& twin_table() {
     static const TwinTable t = [] {
         TwinTable r;
+        std::vector<std::filesystem::path> paths;
         const char* env = std::getenv("CASTLEMIST_AMAT_TWINS");
+        if (env && *env) {
+            paths.emplace_back(env);
+        } else {
+            if (auto p = exe_side_twins(); !p.empty()) paths.push_back(std::move(p));
 #ifdef CASTLEMIST_AMAT_TWINS_JSON
-        const std::string path = env && *env ? env : CASTLEMIST_AMAT_TWINS_JSON;
-#else
-        const std::string path = env ? env : "";
+            paths.emplace_back(CASTLEMIST_AMAT_TWINS_JSON);
 #endif
-        if (path.empty()) return r;
-        std::ifstream in(path, std::ios::binary);
-        if (!in) return r;
+        }
+        std::ifstream in;
+        for (const auto& p : paths) {
+            in.open(p, std::ios::binary);
+            if (in.is_open()) break;
+            in.clear();
+        }
+        if (!in.is_open()) return r;
         const nlohmann::json j = nlohmann::json::parse(in, nullptr, false);
         if (j.is_discarded() || !j.is_object()) return r;
         if (j.contains("tabled") && j["tabled"].is_array())

@@ -139,7 +139,8 @@ with Windows 10 and 11, and `D3DCompiler_47.dll` (also part of Windows). Check
 a new build with `objdump -p <exe> | findstr "DLL Name"`: no `libstdc++-6`,
 `libgcc_s_seh-1` or `libwinpthread-1` may appear.
 
-Beside the three programs the zip holds `README.md`, `LICENSE`, the user guides
+Beside the three programs the zip holds `amat_twins.json` (the shader table the
+world export reads from beside the exe), `README.md`, `LICENSE`, the user guides
 from `docs/`, the release notes, `tools/structs/` (the struct-template scripts),
 `tools/blender/` and `tools/world/validate_manifest.py` with its schema (the
 exports run them through Blender, found next to the exe), and empty
@@ -147,3 +148,8 @@ exports run them through Blender, found next to the exe), and empty
 anything made from a `Gw2.dat` (`content_map.bin`, `content_names.tsv`,
 `npc_catalogue.json`, `data_stamps.json`, an index or a template), API keys or
 saved looks, `bink2w64.dll`, test programs or debug symbols.
+
+Configure the package build with `-DCASTLEMIST_SOURCE_TREE_TWINS=OFF`, and add
+`-ffile-prefix-map=<source folder>=.` (and the same for the external folder) to
+`CMAKE_C_FLAGS` and `CMAKE_CXX_FLAGS`, so no folder of the build machine ends up
+inside the programs. Check with `strings -a <exe>` and `strings -a -el <exe>`.
