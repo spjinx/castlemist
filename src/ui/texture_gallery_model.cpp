@@ -3,6 +3,8 @@
 
 #include "detail/texture_gallery.h"
 
+#include "castlemist/core/write_atomic.h"
+
 #include <algorithm>
 #include <cstring>
 #include <span>
@@ -440,25 +442,22 @@ constexpr uint32_t kHeaderVersion = 1;
 
 bool save_headers(const std::filesystem::path& path, const std::string& fingerprint,
                   const std::vector<std::pair<uint32_t, uint64_t>>& headers) {
-    const std::filesystem::path tmp = path.string() + ".tmp";
-    {
-        std::ofstream f(tmp, std::ios::binary | std::ios::trunc);
-        if (!f) return false;
-        auto u32 = [&](uint32_t v) { f.write(reinterpret_cast<const char*>(&v), 4); };
-        f.write(kHeaderMagic, 4);
-        u32(kHeaderVersion);
-        u32(static_cast<uint32_t>(fingerprint.size()));
-        f.write(fingerprint.data(), static_cast<std::streamsize>(fingerprint.size()));
-        u32(static_cast<uint32_t>(headers.size()));
-        for (const auto& [id, packed] : headers) {
-            u32(id);
-            f.write(reinterpret_cast<const char*>(&packed), 8);
-        }
-        if (!f) return false;
+    // The same bytes as before, published through the shared atomic writer (core/write_atomic.h,
+    // C2 item 3) instead of a fixed "<path>.tmp".
+    std::string f;
+    auto put = [&](const void* p, size_t n) { f.append(static_cast<const char*>(p), n); };
+    auto u32 = [&](uint32_t v) { put(&v, 4); };
+    put(kHeaderMagic, 4);
+    u32(kHeaderVersion);
+    u32(static_cast<uint32_t>(fingerprint.size()));
+    put(fingerprint.data(), fingerprint.size());
+    u32(static_cast<uint32_t>(headers.size()));
+    for (const auto& [id, packed] : headers) {
+        u32(id);
+        put(&packed, 8);
     }
-    std::error_code ec;
-    std::filesystem::rename(tmp, path, ec);
-    return !ec;
+    std::string why;
+    return castlemist::core::write_atomic(path, f, why);
 }
 
 bool load_headers(const std::filesystem::path& path, const std::string& fingerprint,

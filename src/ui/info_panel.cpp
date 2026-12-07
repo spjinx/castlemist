@@ -3,6 +3,7 @@
 #include <cwchar>
 #include <string>
 
+#include "castlemist/core/text.h"           // from_ascii
 #include "castlemist/native/gw2model.hpp" // castlemist::model::describeFvf
 #include "castlemist/db/index_db.h"   // pre-computed sizes/type from the gw2index SQLite
 
@@ -147,6 +148,18 @@ void append_model_info(std::wstring& text, const ExtractedEntry& entry) {
             if (++shown >= 8) break;
         }
         if (m.animClips.size() > 8) text += L"    ...\r\n";
+        if (!m.animClipErrors.empty()) {   // N7: a malformed clip is reported, never shown as decoded
+            swprintf(buf, 512, L"    WARNING: %zu clip(s) malformed, not decoded:\r\n", m.animClipErrors.size());
+            text += buf;
+            for (size_t i = 0; i < m.animClipErrors.size() && i < 4; ++i) {
+                const ModelAnimClipError& e = m.animClipErrors[i];
+                swprintf(buf, 512, L"      token %llu (bank %u): ", (unsigned long long)e.token, e.bankFileId);
+                text += buf;
+                text += castlemist::core::from_ascii(e.message);
+                text += L"\r\n";
+            }
+            if (m.animClipErrors.size() > 4) text += L"      ...\r\n";
+        }
         text += L"    Use the clip dropdown + Play to pose the skeleton.\r\n"
                 L"    (Embedded clips are usually the static \"zeropose\"; real\r\n"
                 L"     locomotion lives in separate external anim files.)\r\n";

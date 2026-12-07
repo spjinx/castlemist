@@ -163,6 +163,8 @@ void layout_children(int client_w, int client_h) {
     ShowWindow(g_app->hwnd_submesh_combo, (show_model && !show_map) ? SW_SHOW : SW_HIDE);
     ShowWindow(g_app->hwnd_lod_combo, (show_model && !show_map) ? SW_SHOW : SW_HIDE);
     ShowWindow(g_app->hwnd_tex_reduced, (show_model && !show_map) ? SW_SHOW : SW_HIDE);
+    ShowWindow(g_app->hwnd_lod_side, (show_model && !show_map) ? SW_SHOW : SW_HIDE);
+    update_lod_control_state();   // off on the Game 1:1 surface; the combo off side by side
     ShowWindow(g_app->hwnd_uv_map_btn, (show_model && !show_map) ? SW_SHOW : SW_HIDE);
     bool gizmo_ui = show_model && !show_map;
     ShowWindow(g_app->hwnd_gizmo_move, gizmo_ui ? SW_SHOW : SW_HIDE);
@@ -330,7 +332,8 @@ void layout_children(int client_w, int client_h) {
                 tb.push_back({g_app->hwnd_materials, 72, kButtonH, 0});
                 tb.push_back({g_app->hwnd_light_toggle, 70, kButtonH, 0});
                 tb.push_back({g_app->hwnd_submesh_combo, 190, comboH, 0});
-                tb.push_back({g_app->hwnd_lod_combo, 90, comboH, 0});
+                tb.push_back({g_app->hwnd_lod_combo, 110, comboH, 0});
+                tb.push_back({g_app->hwnd_lod_side, 86, kButtonH, 0});
                 tb.push_back({g_app->hwnd_tex_reduced, 100, kButtonH, 0});
                 tb.push_back({g_app->hwnd_uv_map_btn, 70, kButtonH, 0});
                 if (castlemist::texpanel::row_count(g_app->hwnd_tex_info) > 0)

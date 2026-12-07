@@ -143,7 +143,7 @@ void start_build(bool use_cache) {
         }).detach();
         return;
     }
-    if (!castlemist::cmap::built()) { set_status(L"The content map is not available - build it from the chat-link decoder."); return; }
+    if (!content_map_current()) { set_status(L"The content map is not available - build it from the chat-link decoder."); return; }
 
     std::vector<MftData> entries;
     std::vector<uint32_t> file_ids;
@@ -344,7 +344,7 @@ LRESULT CALLBACK NpcWndProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) {
         break;
     case WM_NOTIFY: return on_notify(reinterpret_cast<NMHDR*>(lparam));
     case WM_APP_CMAP_DONE:
-        if (castlemist::cmap::built()) start_build(true);
+        if (content_map_current()) start_build(true);
         else set_status(L"The content map build failed - see the chat-link decoder.");
         return 0;
     case WM_APP_NPC_NAMES: on_names(reinterpret_cast<NamesResult*>(lparam)); return 0;

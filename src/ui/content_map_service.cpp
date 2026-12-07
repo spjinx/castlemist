@@ -11,6 +11,7 @@
 #include <thread>
 #include <vector>
 
+#include "castlemist/db/index_db.h"
 #include "castlemist/format/content_map.h"
 
 namespace castlemist::ui {
@@ -66,16 +67,42 @@ std::wstring cmap_cache_path() {
     return p + L"content_map.bin";
 }
 
-// Ready when the map is in memory or its disk cache loads; otherwise starts the
-// one-time background build (parsing every cntc pack -- needs the main Gw2.dat
-// index loaded for the cntc list) and tells `notify` when it is done.
+// Review R20 #9: the map is keyed by the archive revision it was built from. Once an
+// archive is bound (db::bind_archive), a map of any other revision -- or of none, from a
+// cache written before revisions were recorded -- must not answer: its fileIds and
+// item links belong to another Gw2.dat.
+bool content_map_current() {
+    if (!castlemist::cmap::built()) return false;
+    const std::string bound = castlemist::db::bound_archive();
+    return bound.empty() || castlemist::cmap::revision() == bound;
+}
+
+bool content_map_usable() {
+    if (g_cmap_building) return false;
+    if (content_map_current()) return true;
+    if (castlemist::cmap::built()) {
+        if (g_cmap_readers > 0) return false;  // stale, but a fetch still reads it: retired on the next call
+        castlemist::cmap::clear();
+    }
+    // The disk cache needs no dat; with an archive bound it must be that archive's.
+    return castlemist::cmap::load(cmap_cache_path(), castlemist::db::bound_archive());
+}
+
+void retire_stale_content_map() {
+    if (g_cmap_building || g_cmap_readers > 0) return;  // the build / the last reader retires it
+    if (castlemist::cmap::built() && !content_map_current()) castlemist::cmap::clear();
+}
+
+// Ready when the map is in memory for the bound archive or its disk cache loads for it;
+// otherwise starts the one-time background build (parsing every cntc pack -- needs the
+// main Gw2.dat index loaded for the cntc list) and tells `notify` when it is done.
 CmapEnsure ensure_content_map(HWND notify) {
-    if (auto early = ensure_precheck(g_cmap_building, castlemist::cmap::built())) {
+    if (auto early = ensure_precheck(g_cmap_building, content_map_current())) {
         if (*early == CmapEnsure::Building) add_waiter(notify);
         return *early;
     }
-    // The disk cache needs no dat; only a fresh build reads the cntc packs.
-    if (castlemist::cmap::load(cmap_cache_path())) return CmapEnsure::Ready;
+    if (content_map_usable()) return CmapEnsure::Ready;
+    if (castlemist::cmap::built()) return CmapEnsure::InUse;  // another archive's map, still being read
     if (!g_app->dat_loaded) return CmapEnsure::NeedDat;
 
     std::vector<uint32_t> base_ids;
@@ -99,12 +126,20 @@ CmapEnsure ensure_content_map(HWND notify) {
     std::string dat_path = g_app->data_gw2.file_info.file_path;
     std::wstring cache = cmap_cache_path();
     const castlemist::db::DatFingerprint fp = castlemist::db::fingerprint_of(g_app->data_gw2);
+    const std::string rev = castlemist::db::bound_archive();
     g_cmap_building = true;
     add_waiter(notify);
     request_data_status_refresh();
-    std::thread([dat_path, entries, file_ids, cache, fp]() {
+    std::thread([dat_path, entries, file_ids, cache, fp, rev]() {
         castlemist::cmap::build(dat_path, entries, file_ids, nullptr);
-        if (castlemist::cmap::save(cache)) stamp_data_file("content_map", fp);
+        // Another Gw2.dat installed while this one was parsed: the map is of neither the
+        // old binding nor the new one, so it is dropped rather than labelled or saved.
+        if (castlemist::db::bound_archive() != rev) {
+            castlemist::cmap::clear();
+        } else {
+            castlemist::cmap::set_revision(rev);
+            if (castlemist::cmap::save(cache)) stamp_data_file("content_map", fp);
+        }
         g_cmap_building = false;
         notify_waiters();
         request_data_status_refresh();

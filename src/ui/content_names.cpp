@@ -10,6 +10,8 @@
 #include <algorithm>
 #include <atomic>
 #include <cstdio>
+#include <cstring>
+#include <string>
 #include <map>
 #include <mutex>
 #include <set>
@@ -19,6 +21,7 @@
 
 #include "castlemist/character/gw2_api.h"
 #include "castlemist/character/http.h"
+#include "castlemist/db/index_db.h"
 #include "castlemist/format/chat_link.h"
 
 namespace castlemist::ui {
@@ -100,6 +103,83 @@ bool name_matches(const std::string& name, const std::wstring& key) {
     return lower(utf8_to_wide(name)).find(key) != std::wstring::npos;
 }
 
+// ---- the name cache file
+
+bool load_name_cache(const std::wstring& path, std::unordered_map<uint64_t, std::string>& names) {
+    FILE* f = _wfopen(path.c_str(), L"rb");
+    if (!f) return false;
+    char line[1024];
+    while (std::fgets(line, sizeof line, f)) {
+        // A last line without its newline is a write cut short (a crash mid-append): not trusted.
+        const size_t len = std::strlen(line);
+        if ((len == 0 || line[len - 1] != '\n') && std::feof(f)) break;
+        unsigned type = 0, id = 0;
+        int used = 0;
+        if (std::sscanf(line, "%u\t%u\t%n", &type, &id, &used) < 2 || used == 0) continue;
+        std::string n = line + used;
+        while (!n.empty() && (n.back() == '\n' || n.back() == '\r')) n.pop_back();
+        names[content_name_key(type, id)] = n;
+    }
+    std::fclose(f);
+    return true;
+}
+
+bool append_name_cache(const std::wstring& path, const std::string& text, std::string* error) {
+    const auto failed = [&](const char* what) {
+        if (error) *error = std::string(what) + " (Win32 error " + std::to_string(GetLastError()) + ")";
+        return false;
+    };
+    HANDLE h = CreateFileW(path.c_str(), GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ, nullptr, OPEN_ALWAYS,
+                           FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return failed("cannot open the name cache");
+    struct Closer {
+        HANDLE h;
+        ~Closer() { CloseHandle(h); }
+    } closer{h};
+    LARGE_INTEGER end{};
+    if (!GetFileSizeEx(h, &end)) return failed("cannot size the name cache");
+    // R10: a torn last line (a crash mid-append) is cut back to the last newline, not ended with
+    // one: ending it would turn "123<TAB>456<TAB>Par" into a complete record of the wrong name.
+    if (end.QuadPart > 0) {
+        LONGLONG keep = end.QuadPart;
+        char buf[4096];
+        bool found = false;
+        while (keep > 0 && !found) {
+            const LONGLONG from = keep > LONGLONG(sizeof buf) ? keep - LONGLONG(sizeof buf) : 0;
+            const DWORD want = static_cast<DWORD>(keep - from);
+            LARGE_INTEGER at{};
+            at.QuadPart = from;
+            DWORD got = 0;
+            if (!SetFilePointerEx(h, at, nullptr, FILE_BEGIN) || !ReadFile(h, buf, want, &got, nullptr) || got != want)
+                return failed("cannot read the name cache");
+            for (DWORD i = want; i > 0; --i)
+                if (buf[i - 1] == '\n') {
+                    keep = from + i;
+                    found = true;
+                    break;
+                }
+            if (!found) keep = from;
+        }
+        if (keep != end.QuadPart) {
+            LARGE_INTEGER at{};
+            at.QuadPart = keep;
+            if (!SetFilePointerEx(h, at, nullptr, FILE_BEGIN) || !SetEndOfFile(h) || !FlushFileBuffers(h))
+                return failed("cannot cut the torn last line of the name cache");
+            end = at;
+        }
+    }
+    if (!SetFilePointerEx(h, end, nullptr, FILE_BEGIN)) return failed("cannot seek in the name cache");
+    DWORD wrote = 0;
+    if (WriteFile(h, text.data(), static_cast<DWORD>(text.size()), &wrote, nullptr) && wrote == text.size() &&
+        FlushFileBuffers(h))
+        return true;
+    failed("cannot append to the name cache");
+    // Back to the old end, so the lines already there stay whole.
+    if ((!SetFilePointerEx(h, end, nullptr, FILE_BEGIN) || !SetEndOfFile(h)) && error)
+        *error += "; nor cut it back (the torn line is cut off before the next append)";
+    return false;
+}
+
 // ---- the name cache
 
 namespace {
@@ -117,35 +197,30 @@ std::wstring names_cache_path() {
     return p.substr(0, p.find_last_of(L"\\/") + 1) + L"content_names.tsv";
 }
 
-// "type\tid\tname" lines. Call with g_names_mutex held.
+// Call with g_names_mutex held.
 void load_names_locked() {
     if (g_names_loaded) return;
     g_names_loaded = true;
-    FILE* f = _wfopen(names_cache_path().c_str(), L"rb");
-    if (!f) return;
-    char line[1024];
-    while (std::fgets(line, sizeof line, f)) {
-        unsigned type = 0, id = 0;
-        int used = 0;
-        if (std::sscanf(line, "%u\t%u\t%n", &type, &id, &used) < 2 || used == 0) continue;
-        std::string n = line + used;
-        while (!n.empty() && (n.back() == '\n' || n.back() == '\r')) n.pop_back();
-        g_names[content_name_key(type, id)] = n;
-    }
-    std::fclose(f);
+    load_name_cache(names_cache_path(), g_names);
 }
 
+// Appends `fresh` to the cache (append_name_cache). The cache stays an append-only log (a bulk
+// download appends a page at a time; rewriting the whole file each page would be quadratic).
+// Appenders (the names worker, the bulk download) take turns.
 void append_names(const std::vector<std::pair<uint64_t, std::string>>& fresh) {
-    FILE* f = _wfopen(names_cache_path().c_str(), L"ab");
-    if (!f) return;
+    if (fresh.empty()) return;
+    std::string text;
     for (const auto& [k, n] : fresh) {
         std::string clean = n;
         std::replace(clean.begin(), clean.end(), '\t', ' ');
         std::replace(clean.begin(), clean.end(), '\n', ' ');
         std::replace(clean.begin(), clean.end(), '\r', ' ');
-        std::fprintf(f, "%u\t%u\t%s\n", static_cast<unsigned>(k >> 32), static_cast<unsigned>(k), clean.c_str());
+        text += std::to_string(static_cast<unsigned>(k >> 32)) + '\t' + std::to_string(static_cast<unsigned>(k)) + '\t' +
+                clean + '\n';
     }
-    std::fclose(f);
+    static std::mutex append_mutex;
+    std::lock_guard<std::mutex> lock(append_mutex);
+    append_name_cache(names_cache_path(), text);   // on failure those names are fetched again next time
 }
 
 // Drains g_wanted a batch at a time, grouped by type (one endpoint each).
@@ -310,6 +385,7 @@ void download_all_names(HWND hwnd, bool quiet) {
 
 void on_main_cmap_done(HWND hwnd) {
     if (g_bulk_after_cmap) download_all_names(hwnd, true);
+    on_content_map_for_guesses();  // guesses whose clues waited for the map
 }
 
 void on_names_progress(size_t done, size_t total) {
@@ -342,7 +418,7 @@ std::vector<uint32_t> base_ids_matching_name(const std::wstring& key, size_t* na
     std::vector<uint32_t> out;
     std::wstring ignored;
     name_for_files({}, false, ignored);  // loads the content map from its cache if needed
-    if (!cmap::built()) return out;
+    if (!content_map_current()) return out;  // R20 #9: only the bound archive's map
 
     // The (type, id)s whose cached name matches, then the files any of them use.
     std::unordered_set<uint64_t> hits;
@@ -373,6 +449,34 @@ const std::string* cached_content_name(uint32_t type, uint32_t id) {
     return it == g_names.end() ? nullptr : &it->second;  // entries are never erased, so the pointer stays valid
 }
 
+std::optional<std::string> content_name_copy(uint32_t type, uint32_t id) {
+    std::lock_guard<std::mutex> lock(g_names_mutex);
+    load_names_locked();
+    auto it = g_names.find(content_name_key(type, id));
+    if (it == g_names.end()) return std::nullopt;
+    return it->second;  // copied under the lock: a fetch may replace the value meanwhile
+}
+
+std::vector<bool> content_names_cached(const std::vector<std::pair<uint32_t, uint32_t>>& keys) {
+    std::vector<bool> out(keys.size(), false);
+    std::lock_guard<std::mutex> lock(g_names_mutex);
+    load_names_locked();
+    for (size_t i = 0; i < keys.size(); ++i) out[i] = g_names.count(content_name_key(keys[i].first, keys[i].second)) != 0;
+    return out;
+}
+
+bool real_name_peek(const std::vector<uint32_t>& file_ids) {
+    if (content_map_building() || !content_map_current()) return false;
+    std::lock_guard<std::mutex> lock(g_names_mutex);
+    for (uint32_t fid : file_ids)
+        for (const cmap::ContentRef& r : cmap::users_of(fid)) {
+            if (!cmap::content_kind(r.type)) continue;
+            auto it = g_names.find(content_name_key(r.type, r.id));
+            if (it == g_names.end() || !it->second.empty()) return true;  // "..." or a name
+        }
+    return false;
+}
+
 void request_content_names(HWND notify, const std::vector<cmap::ContentRef>& refs) {
     std::lock_guard<std::mutex> lock(g_names_mutex);
     load_names_locked();
@@ -391,12 +495,16 @@ void request_content_names(HWND notify, const std::vector<cmap::ContentRef>& ref
 
 bool name_for_files(const std::vector<uint32_t>& file_ids, bool fetch, std::wstring& out) {
     // The map from its disk cache, tried once; a build in progress answers nothing yet.
+    // Tried once per bound archive (R20 #9): a map or cache of another Gw2.dat names nothing.
     static bool tried_load = false;
+    static std::string tried_for;
     if (content_map_building()) return false;
-    if (!cmap::built()) {
-        if (tried_load) return false;
+    if (!content_map_current()) {
+        const std::string bound = castlemist::db::bound_archive();
+        if (tried_load && tried_for == bound) return false;
         tried_load = true;
-        if (!cmap::load(cmap_cache_path())) return false;
+        tried_for = bound;
+        if (!content_map_usable()) return false;
     }
 
     // Users the API can name, in users_of() order (by type, then id).
@@ -429,8 +537,9 @@ bool name_for_files(const std::vector<uint32_t>& file_ids, bool fetch, std::wstr
 std::wstring content_links_text(uint32_t mft_index) {
     if (content_map_building())
         return L"\r\n--- Game content ---\r\nThe content map is being built; this fills in when it is done.\r\n";
-    if (!cmap::built() && !cmap::load(cmap_cache_path()))
-        return L"\r\n--- Game content ---\r\nNo content map yet: Tools > Decode Chat Link... > Resolve assets builds it once.\r\n";
+    if (!content_map_usable())
+        return L"\r\n--- Game content ---\r\nNo content map for this Gw2.dat yet: Tools > Decode Chat Link... > Resolve assets "
+               L"builds it once.\r\n";
 
     // The file's fileIds (one baseId can carry several); a cntc object selected
     // in the content browser shows that object instead.
@@ -467,7 +576,9 @@ void refresh_entry_info() {
     // Keep the reader's place: re-setting the text scrolls the edit to the top.
     const LRESULT first = SendMessageW(g_app->hwnd_info, EM_GETFIRSTVISIBLELINE, 0, 0);
     castlemist::info::show_entry_info(g_app->hwnd_info, g_app->data_gw2, g_app->current_mft_index,
-                                      g_app->current_entry, content_links_text(g_app->current_mft_index));
+                                      g_app->current_entry,
+                                      content_links_text(g_app->current_mft_index) +
+                                          name_guess_text(g_app->current_mft_index));
     SendMessageW(g_app->hwnd_info, EM_LINESCROLL, 0, first);
 }
 

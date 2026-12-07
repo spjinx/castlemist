@@ -400,12 +400,16 @@ void apply_extracted_entry(uint32_t mft_index, ExtractedEntry&& entry) {
                 SendMessageW(g_app->hwnd_anim_combo, CB_ADDSTRING, 0,
                              reinterpret_cast<LPARAM>(L"Bind pose (rest)"));
                 for (int i = 0; i < nclips; ++i) {
-                    wchar_t item[160];
+                    // The name comes out of the archive: checked UTF-8, cut to 95
+                    // units with an ellipsis, "clip" when empty or invalid (R19 H2;
+                    // a fixed buffer used to be passed on unterminated when the
+                    // conversion failed).
                     const char* nm = castlemist::render::animation_name(i);
-                    wchar_t wnm[96];
-                    MultiByteToWideChar(CP_UTF8, 0, (nm && *nm) ? nm : "clip", -1, wnm, 96);
-                    swprintf(item, 160, L"%ls  (%.2fs)", wnm, castlemist::render::animation_duration(i));
-                    SendMessageW(g_app->hwnd_anim_combo, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(item));
+                    std::wstring item = castlemist::core::utf8_label(nm ? nm : "", 95, L"clip");
+                    wchar_t dur[64];
+                    swprintf(dur, 64, L"  (%.2fs)", castlemist::render::animation_duration(i));
+                    item += dur;
+                    SendMessageW(g_app->hwnd_anim_combo, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(item.c_str()));
                 }
                 SendMessageW(g_app->hwnd_anim_combo, CB_SETCURSEL, 0, 0);
                 castlemist::render::set_animation(-1);
@@ -524,7 +528,7 @@ void apply_extracted_entry(uint32_t mft_index, ExtractedEntry&& entry) {
     }
 
     castlemist::info::show_entry_info(g_app->hwnd_info, g_app->data_gw2, mft_index, g_app->current_entry,
-                                      content_links_text(mft_index));
+                                      content_links_text(mft_index) + name_guess_text(mft_index));
     set_export_enabled(true);
     relayout(); // swap in the surface that matches this entry's type
     InvalidateRect(g_app->hwnd_preview, nullptr, FALSE);

@@ -13,6 +13,20 @@
 
 namespace castlemist::ui {
 
+// Closes the open index because it may not answer for the open archive, keeping its
+// path for Data Status. Every caller that checks for an index then sees none.
+void reject_open_index() {
+    g_app->rejected_index_path = castlemist::db::path();
+    castlemist::db::close();
+    g_app->index_loaded = false;
+    g_app->index_meta.clear();
+    g_app->index_usize.clear();
+    g_app->idx_type_names.clear();
+    g_app->idx_cont_names.clear();
+    on_index_changed_for_guesses();
+    request_data_status_refresh();
+}
+
 void finish_open_index(HWND hwnd, bool silent) {
     // Previews still come from the .dat -> auto-open the one this index was built
     // from, unless an archive is already loaded.
@@ -124,11 +138,38 @@ void finish_open_index(HWND hwnd, bool silent) {
     ShowWindow(g_app->hwnd_filter_content, SW_SHOW);
 
     g_app->index_loaded = true;
+    on_index_changed_for_guesses();
     request_data_status_refresh();
     InvalidateRect(g_app->hwnd_list, nullptr, TRUE);
 
-    wchar_t st[128];
-    swprintf(st, 128, L"Index loaded: %zu entries, %zu types, %zu containers",
+    // N10: with an archive open, the index answers only if it is a complete build of
+    // exactly that archive revision. Say so, and how to fix it, rather than going quiet.
+    std::string why;
+    if (!castlemist::db::usable_for_archive(&why)) {
+        reject_open_index();
+        const std::wstring w = utf8_to_wide(why);
+        SetWindowTextW(g_app->hwnd_status_label,
+                       (L"Index not used: " + w + L" Rebuild it with File > Build Index DB.").c_str());
+        if (!silent)
+            MessageBoxW(hwnd,
+                        (w + L"\n\nIts types, filters and lookups stay off until it is rebuilt: File > Build "
+                             L"Index DB from .dat, saved over the same file. The rebuild re-reads only the "
+                             L"entries that changed.")
+                            .c_str(),
+                        L"castlemist", MB_ICONWARNING | MB_OK);
+        SetCursor(oc);
+        return;
+    }
+    g_app->rejected_index_path.clear();
+    // Review R20 #12: "stamped complete" is what the file says about itself; only
+    // "matched" means its revision was compared with the Gw2.dat open here.
+    const castlemist::db::IndexStatus ist = castlemist::db::status();
+    const wchar_t* trust = ist.matched ? L"complete, matched to the open Gw2.dat"
+                           : ist.generation == castlemist::db::IndexGeneration::Complete
+                               ? L"stamped complete, not checked against an archive"
+                               : L"unverified: not stamped complete";
+    wchar_t st[256];
+    swprintf(st, 256, L"Index loaded (%ls): %zu entries, %zu types, %zu containers", trust,
              castlemist::db::entry_count(), g_app->idx_type_names.size(), g_app->idx_cont_names.size());
     SetWindowTextW(g_app->hwnd_status_label, st);
     SetCursor(oc);
@@ -168,8 +209,9 @@ void do_open_index(HWND hwnd) {
 
 // Startup: best-effort auto-open the index that tools/gw2index writes, so the
 // browser comes up already indexed. The exe runs from build/<preset>/bin/, so
-// the search climbs towards the repository root and dumps/index/. Silent on
-// absence -- File > Open Index DB still works.
+// the search climbs towards the repository root and dumps/index/ (an unzipped
+// release keeps its dumps/ beside the exe). Silent on absence -- File > Open
+// Index DB still works.
 std::vector<std::wstring> index_db_candidates() {
     wchar_t exe[MAX_PATH];
     DWORD n = GetModuleFileNameW(nullptr, exe, MAX_PATH);
@@ -178,6 +220,7 @@ std::vector<std::wstring> index_db_candidates() {
     dir = (slash == std::wstring::npos) ? std::wstring() : dir.substr(0, slash + 1);
     return {
         dir + L"gw2_index.db",
+        dir + L"dumps\\index\\gw2_index.db",
         dir + L"..\\..\\..\\dumps\\index\\gw2_index.db",
         dir + L"..\\..\\dumps\\index\\gw2_index.db",
         dir + L"..\\dumps\\index\\gw2_index.db",

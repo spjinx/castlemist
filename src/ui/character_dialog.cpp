@@ -7,6 +7,7 @@
 
 #include "detail/app_state.h"
 #include "detail/character_state.h"
+#include "detail/posted_result.h"
 
 #include <algorithm>
 #include <array>
@@ -16,6 +17,7 @@
 #include <filesystem>
 #include <fstream>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <set>
 #include <string>
@@ -23,6 +25,7 @@
 #include <vector>
 
 #include "castlemist/character/fetch.h"
+#include "castlemist/character/key_source.h"
 #include "castlemist/character/key_store.h"
 #include "castlemist/character/look_store.h"
 #include "castlemist/character/manifest_json.h"
@@ -74,10 +77,19 @@ HWND g_ch_vrchat_btn = nullptr;
 ch::KeyStore g_ch_keys;
 RipperState g_ch;                             // names / shown character / their key
 std::atomic<unsigned> g_ch_request{0};        // newest request id; stale results are dropped
+// R10: where workers post their results. Set when the dialog is made and cleared first thing in
+// WM_DESTROY; workers read only this, never g_ch_wnd (which the UI thread rewrites).
+std::atomic<HWND> g_ch_post_wnd{nullptr};
+// R12: held while a worker posts and while WM_DESTROY clears g_ch_post_wnd, so no post can land
+// after the close's final drain (a worker that read the handle before the clear has posted by the
+// time the clear runs, and the drain frees it).
+std::mutex g_ch_post_mutex;
+// R10: the key of the characters-list request in flight, kept on the UI thread; the completion
+// carries only the request id, so a result still queued when the dialog closes holds no key.
+PendingKey g_ch_pending_key;
 
 struct NamesDone {
     unsigned request = 0;
-    std::string key;
     std::vector<std::string> names;
     std::string error;
 };
@@ -113,7 +125,8 @@ void set_busy(bool busy) {
 // Posts `result` to the dialog, or frees it if the dialog is gone.
 template <typename T>
 void post_result(UINT msg, T* result) {
-    HWND w = g_ch_wnd;
+    std::lock_guard<std::mutex> lock(g_ch_post_mutex);   // PostMessageW does not wait for the UI thread
+    HWND w = g_ch_post_wnd.load();
     if (!w || !IsWindow(w) || !PostMessageW(w, msg, 0, reinterpret_cast<LPARAM>(result))) delete result;
 }
 
@@ -126,7 +139,15 @@ void refill_keys() {
         keep = buf;
     }
     SendMessageW(g_ch_key_combo, CB_RESETCONTENT, 0, 0);
-    if (!g_ch_keys.load(ch::default_key_file(), &err)) {
+    // KEY1: a plain api_keys.json moves into the protected store first (open_character_dialog asks
+    // before this runs). R12: while that move has failed, no saved key is listed.
+    if (!api_keys_ready()) {
+        g_ch_keys.clear();
+        set_status(L"Saved API keys are not available: moving them into encrypted storage failed. Open "
+                   L"Manage keys to try again.");
+        return;
+    }
+    if (!ch::load_keys(g_ch_keys, ui_key_paths(), &err)) {
         set_status(utf8_to_wide(err));
         return;
     }
@@ -224,13 +245,16 @@ void start_names_fetch() {
     }
     std::string key = k->key;
     unsigned req = ++g_ch_request;
+    // The UI keeps the key this request adopts on success (R10); the worker's own copy goes to
+    // Gw2Api, which wipes it (T09b-F04), and its result carries no key.
+    g_ch_pending_key.start(req, key);
     set_busy(true);
     set_status(L"Checking the key and fetching characters...");
-    std::thread([key, req]() {
-        auto* r = new NamesDone{req, key, {}, {}};
+    std::thread([key = std::move(key), req]() mutable {
+        auto* r = new NamesDone{req, {}, {}};
         try {
             ch::WinHttpClient http;
-            ch::Gw2Api api(http, key);
+            ch::Gw2Api api(http, std::move(key));
             std::vector<std::string> missing = ch::missing_scopes(api.token_info());
             if (!missing.empty()) {
                 std::string list;
@@ -263,11 +287,11 @@ void start_character_fetch(std::optional<int> tab) {
     set_status(L"Fetching " + utf8_to_wide(name) + L"...");
     // Hold the shared map for the whole fetch so a rebuild can't clear it under us.
     if (had_map) acquire_content_map_reader();
-    std::thread([key, name, tab, req, had_map]() {
+    std::thread([key = std::move(key), name, tab, req, had_map]() mutable {
         auto* r = new FetchDone{req, std::nullopt, {}, had_map};
         try {
             ch::WinHttpClient http;
-            ch::Gw2Api api(http, key);
+            ch::Gw2Api api(http, std::move(key));   // wiped with `api`
             ch::CmapAssetLookup cmap_assets;
             NoMapLookup no_map;
             const ch::AssetLookup& assets = had_map ? static_cast<const ch::AssetLookup&>(cmap_assets) : no_map;
@@ -282,8 +306,11 @@ void start_character_fetch(std::optional<int> tab) {
 
 void on_names_done(std::unique_ptr<NamesDone> r) {
     if (r->request != g_ch_request) return;
+    std::optional<std::string> key = g_ch_pending_key.take(r->request);
+    if (!key) return;   // not the request this dialog started (or it was closed since)
     set_busy(false);
-    g_ch.names_done(r->key, std::move(r->names), r->error);
+    g_ch.names_done(*key, std::move(r->names), r->error);
+    ch::secure_wipe(*key);
     fill_table();
     fill_tabs();
     SendMessageW(g_ch_char_combo, CB_RESETCONTENT, 0, 0);
@@ -434,7 +461,7 @@ void assemble_character_glb() {
         std::string err;
         ch::CharacterLook look;
         if (store.load(ch::default_look_file(), &err)) look = store.get(manifest.name).value_or(ch::CharacterLook{});
-        if (!content_map_building() && castlemist::cmap::built())
+        if (!content_map_building() && content_map_current())
             castlemist::ripper::apply_look(opt, look, manifest.race, manifest.gender);
         else
             opt.face = look.face, opt.hair = look.hair, opt.ears = look.ears, opt.pattern = look.pattern;
@@ -492,7 +519,7 @@ void export_vrchat() {
         std::string err;
         ch::CharacterLook look;
         if (store.load(ch::default_look_file(), &err)) look = store.get(manifest.name).value_or(ch::CharacterLook{});
-        if (!content_map_building() && castlemist::cmap::built())
+        if (!content_map_building() && content_map_current())
             castlemist::ripper::apply_look(opt, look, manifest.race, manifest.gender);
     }
     ++g_ch_request;
@@ -602,7 +629,10 @@ LRESULT CALLBACK CharacterWndProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lpa
     switch (msg) {
     case WM_COMMAND:
         switch (LOWORD(wparam)) {
-        case ID_CH_MANAGE: open_character_keys_dialog(hwnd, [] { refill_keys(); }); return 0;
+        case ID_CH_MANAGE:
+            open_character_keys_dialog(hwnd, [] { refill_keys(); });
+            refill_keys();   // R12: a migration that failed before may have gone through just now
+            return 0;
         case ID_CH_FETCH: start_names_fetch(); return 0;
         case ID_CH_CHAR_LIST:
             if (HIWORD(wparam) == CBN_SELCHANGE) start_character_fetch(std::nullopt);
@@ -640,9 +670,24 @@ LRESULT CALLBACK CharacterWndProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lpa
     case WM_CLOSE: DestroyWindow(hwnd); return 0;
     case WM_DESTROY:
         ++g_ch_request;  // drop any in-flight result
+        // R10: no worker posts here from now on, and results already queued (posted before the
+        // close, never dispatched) are freed here rather than leaked with the window.
+        {
+            std::lock_guard<std::mutex> lock(g_ch_post_mutex);
+            g_ch_post_wnd.store(nullptr);
+        }
+        drain_posted<NamesDone>(hwnd, WM_APP_CHAR_NAMES_DONE);
+        drain_posted<FetchDone>(hwnd, WM_APP_CHAR_FETCH_DONE);
+        drain_posted<ExportDone>(hwnd, WM_APP_CHAR_EXPORT_DONE);
+        drain_posted<VrchatDone>(hwnd, WM_APP_CHAR_VRCHAT_DONE);
+        drain_posted<AssembleDone>(hwnd, WM_APP_CHAR_ASSEMBLE_DONE);
+        g_ch_pending_key.clear();
         g_ch_wnd = g_ch_key_combo = g_ch_char_combo = g_ch_tab_combo = g_ch_table = g_ch_status = g_ch_fetch_btn =
             g_ch_build_btn = g_ch_export_btn = g_ch_assemble_btn = g_ch_combine_chk = g_ch_look_btn = g_ch_vrchat_btn = nullptr;
+        // T09b-F04: no key outlives the dialog; both are reloaded when it opens again.
+        ch::secure_wipe(g_ch.current_key);
         g_ch = RipperState{};
+        g_ch_keys.clear();
         return 0;
     }
     return DefWindowProcW(hwnd, msg, wparam, lparam);
@@ -671,6 +716,7 @@ void open_character_dialog(HWND owner) {
                                WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU, CW_USEDEFAULT, CW_USEDEFAULT, W, H, owner,
                                nullptr, g_hinstance, nullptr);
     if (!g_ch_wnd) return;
+    g_ch_post_wnd.store(g_ch_wnd);
 
     HFONT font = reinterpret_cast<HFONT>(GetStockObject(DEFAULT_GUI_FONT));
     auto mk = [&](const wchar_t* cls, const wchar_t* txt, DWORD style, int x, int y, int w, int h, UINT_PTR id) {
@@ -714,6 +760,7 @@ void open_character_dialog(HWND owner) {
     g_ch_combine_chk = mk(L"BUTTON", L"Combine into one file", BS_AUTOCHECKBOX, 588, H - 80, 140, 20, ID_CH_COMBINE);
     mk(L"BUTTON", L"Close", BS_PUSHBUTTON, W - 106, H - 84, 80, 28, ID_CH_CLOSE);
 
+    prepare_api_keys(owner);   // KEY1: any question goes over the visible main window, before this one shows
     refill_keys();
     if (!g_ch_keys.list().empty())
         set_status(L"Pick a key and click Fetch characters. (Goes online: api.guildwars2.com only.)");

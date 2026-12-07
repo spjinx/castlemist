@@ -53,6 +53,22 @@ void set_size_provider(HWND listview, SizeProvider provider);
 using NameProvider = std::function<bool(const std::vector<uint32_t>& file_ids, bool fetch, std::wstring& name)>;
 void set_name_provider(HWND listview, NameProvider provider);
 
+/// Optional provider for a GUESSED name (name_guess.h), asked only for rows the
+/// NameProvider leaves blank. The list shows it as "~ <text>" in the theme's
+/// subtle (grey) colour -- the selected or hot row keeps the control's own text
+/// colour -- and sorts guessed rows after named ones. `fetch` as above: false =
+/// answer from what is known, start no work. Return false to leave the cell blank.
+///
+/// `shown` is asked from custom draw, which must not start or load anything: true
+/// when the row's Name cell shows a guess, from cached state only.
+///
+/// Sorting by Name is a snapshot of what is known when the sort is applied: a
+/// guess (or name) that arrives later fills its cell in place, and the rows move
+/// only when the sort is applied again (click the header).
+using GuessProvider = std::function<bool(uint32_t base_id, bool fetch, std::wstring& text)>;
+using GuessShownPeek = std::function<bool(uint32_t base_id, const std::vector<uint32_t>& file_ids)>;
+void set_guess_provider(HWND listview, GuessProvider provider, GuessShownPeek shown);
+
 /// Forward WM_NOTIFY messages here from the parent window when
 /// notify->hwndFrom is this listview's HWND.
 LRESULT handle_notify(HWND listview, NMHDR* notify);

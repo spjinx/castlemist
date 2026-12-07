@@ -1,0 +1,746 @@
+/// @file
+/// @brief The bounded MODL reader behind name guesses (name_guess.h): mesh and
+///        material names, stored mesh bounds and skeleton traits, and nothing else.
+///
+/// The list asks for a guess whenever a model row scrolls into view, so this reads
+/// archive entries nobody chose to open. It therefore does not run the model
+/// extractor (castlemist::model::Extractor), which decodes vertices, tangent frames,
+/// cloth, animation and effects with reads that are not all checked (a follow-up
+/// item of review R23). This reader walks the struct template like the extractor
+/// does, but only to the fields a guess uses, and every read is checked against the
+/// data, every array span is checked before it is walked, and the whole walk has a
+/// work budget (GuessReadLimits).
+///
+/// The fields mirror the extractor's (parseGeometry, parseMesh, parseSkeleton,
+/// decodeFilenameAt), so on well-formed data both give the same clues; the
+/// real-data suite checks that on a sample of retail models.
+
+#include "castlemist/extract/name_guess.h"
+
+#include "castlemist/db/index_builder.h"
+#include "castlemist/native/cmp_decompress_method0.hpp"
+#include "castlemist/native/gw2model.hpp"  // detokenizeName64
+
+#include <algorithm>
+#include <cstring>
+#include <map>
+#include <set>
+#include <nlohmann/json.hpp>
+
+namespace castlemist::extract {
+
+namespace {
+
+using json = nlohmann::json;
+
+// Thrown inside the reader to end the walk with a status.
+struct Stop {
+    GuessRead why;
+};
+
+class GuessReader {
+public:
+    GuessReader(std::span<const uint8_t> data, const json& tpl, const GuessReadLimits& limits)
+        : d_(data.data()), n_(data.size()), tpl_(tpl), lim_(limits) {}
+
+    // The packfile header and the chunk table of a @p container packfile. Throws Stop.
+    void open(const char* container = "MODL") {
+        if (n_ < 12 || d_[0] != 'P' || d_[1] != 'F') throw Stop{GuessRead::NotModel};
+        if (std::memcmp(d_ + 8, container, 4) != 0) throw Stop{GuessRead::NotModel};
+        const auto types = tpl_.find("types");
+        if (types == tpl_.end() || !types->is_object()) throw Stop{GuessRead::Unsupported};
+        types_ = &*types;
+        ptr_ = (u16(2) & 4) ? 8 : 4;
+        container_ = container;
+        const size_t header = u16(6);
+        if (header < 12 || header > n_) throw Stop{GuessRead::Malformed};
+        size_t pos = header;
+        for (uint32_t i = 0; fits(pos, 16); ++i) {
+            if (i >= lim_.max_chunks) throw Stop{GuessRead::OverBudget};
+            Chunk c;
+            std::memcpy(c.fourcc, d_ + pos, 4);
+            const uint64_t size = u32(pos + 4);
+            c.version = u16(pos + 8);
+            const size_t hdr = u16(pos + 10);
+            const uint64_t next = static_cast<uint64_t>(pos) + 8 + size;
+            // A chunk that runs past the data: the stream is truncated.
+            if (next > n_ || hdr < 12 || hdr > 8 + size) throw Stop{GuessRead::Malformed};
+            c.data = pos + hdr;
+            c.end = static_cast<size_t>(next);
+            chunks_.push_back(c);
+            pos = static_cast<size_t>(next);
+        }
+    }
+
+    // GEOM meshes -> labels and bounds; SKEL -> bone count or rig reference.
+    void read_clues(NameClues& out) {
+        out = {};
+        float lo[3] = {0, 0, 0}, hi[3] = {0, 0, 0};
+        bool any = false;
+        uint32_t kept = 0;
+        if (const Chunk* g = find("GEOM")) {
+            const std::string root = chunk_type(*g);
+            const Field* meshes = root.empty() ? nullptr : field(root, "meshes");
+            if (meshes) {
+                const std::string mesh_type = element_struct(*meshes->def);
+                if (mesh_type.empty()) throw Stop{GuessRead::Unsupported};
+                const uint32_t count = u32(g->data + meshes->offset);
+                if (count > lim_.max_meshes) throw Stop{GuessRead::OverBudget};
+                const size_t base = follow(g->data + meshes->offset + 4);
+                if (base && count) {
+                    need(base, static_cast<uint64_t>(count) * ptr_);  // the pointer array, before walking it
+                    for (uint32_t i = 0; i < count; ++i) {
+                        MeshInfo m;
+                        // A mesh that points outside the data is skipped, as the
+                        // extractor skips a mesh it cannot parse; the budget still counts.
+                        try {
+                            if (!read_mesh(mesh_type, base + static_cast<size_t>(i) * ptr_, m)) continue;
+                        } catch (const Stop& stop) {
+                            if (stop.why != GuessRead::Malformed) throw;
+                            continue;
+                        }
+                        ++kept;
+                        out.mesh_names.push_back(std::move(m.mesh_name));
+                        out.material_names.push_back(std::move(m.material_name));
+                        if (m.vertex_count == 0) continue;
+                        for (int k = 0; k < 3; ++k) {
+                            lo[k] = any ? std::min(lo[k], m.min[k]) : m.min[k];
+                            hi[k] = any ? std::max(hi[k], m.max[k]) : m.max[k];
+                        }
+                        any = true;
+                    }
+                }
+            }
+        }
+        if (kept == 0) throw Stop{GuessRead::NoMeshes};
+        out.shape.known = true;
+        out.shape.meshes = kept;
+        if (any)
+            for (int k = 0; k < 3; ++k) out.shape.size[k] = hi[k] - lo[k];
+        // The skeleton is optional, as in the extractor: a malformed one is no skeleton.
+        Skeleton s;
+        try {
+            read_skeleton(s, false);
+        } catch (const Stop& stop) {
+            if (stop.why != GuessRead::Malformed) throw;
+        }
+        out.shape.external_rig = s.external_ref;
+        out.shape.inline_bones = s.external_ref ? 0 : s.bone_count;
+    }
+
+    // SKEL bone names -> the rig trait.
+    void read_rig(std::string& trait) {
+        Skeleton s;
+        read_skeleton(s, true);
+        trait = rig_trait_from_bones(s.bone_names);
+    }
+
+    // The texture fileIds the materials of permutation 0 list, as the extractor's
+    // parseMaterials reads them (MODL permutations[0].materials[i]->textures[j].filename).
+    // No MODL chunk, an absent field or an empty array: none. A chunk the template cannot
+    // name, or a nonempty array whose struct it does not define: Unsupported (review R25
+    // L2: never Ok with none). A nonempty array with a null pointer, or a root field
+    // past its chunk: Malformed. More distinct textures than max_clue_textures:
+    // OverBudget, as soon as they are seen (M4).
+    void read_textures(std::set<uint32_t>& out) {
+        out.clear();
+        const Chunk* c = find("MODL");
+        if (!c) return;
+        const std::string root = root_type(*c);
+        const Field* perms = field(root, "permutations");
+        if (!perms) return;
+        const size_t pf = root_field(*c, *perms);
+        if (u32(pf) == 0) return;
+        uint64_t perm_size = 0;
+        const std::string perm_type = element_type(*perms, perm_size);
+        // Only element 0 is read, so only it has to be there.
+        const size_t perm = span_at(pf, perm_size, UINT32_MAX, 1).base;
+        const Field* mats = field(perm_type, "materials");
+        if (!mats || u32(perm + mats->offset) == 0) return;
+        uint64_t mat_size = 0;
+        const std::string mat_type = element_type(*mats, mat_size);
+        const Span ms = span_at(perm + mats->offset, static_cast<uint64_t>(ptr_), lim_.max_meshes);
+        const Field* texs = field(mat_type, "textures");
+        if (!texs) return;
+        std::string tex_type;  // looked up once a material lists a texture
+        uint64_t stride = 0;
+        const Field* fname = nullptr;
+        for (uint32_t i = 0; i < ms.count; ++i) {
+            const size_t m = follow(ms.base + static_cast<size_t>(i) * ptr_);
+            if (!m) continue;  // a null material, which the extractor skips too
+            if (u32(m + texs->offset) == 0) continue;
+            if (tex_type.empty()) {
+                tex_type = element_type(*texs, stride);
+                fname = field(tex_type, "filename");
+            }
+            const Span ts = span_at(m + texs->offset, stride, lim_.max_meshes);
+            if (!fname) continue;
+            for (uint32_t t = 0; t < ts.count; ++t)
+                if (const uint32_t fid = filename_at(ts.base + static_cast<size_t>(t) * stride + fname->offset))
+                    if (out.insert(fid).second && out.size() > lim_.max_clue_textures)
+                        throw Stop{GuessRead::OverBudget};
+        }
+    }
+
+    // The models a map's props place, with how often, as the extractor's parseMapProps
+    // reads them (prp2 propArray, propAnimArray, propMetaArray, and propInstanceArray
+    // with its extra transforms; propToolArray and propVolumeArray are not drawn). No
+    // prp2 chunk: none. Unsupported, Malformed and OverBudget as read_textures(); more
+    // distinct models than max_clue_models stops the read as soon as it is seen.
+    void read_props(std::map<uint32_t, uint32_t>& out) {
+        out.clear();
+        const Chunk* c = find("prp2");
+        if (!c) return;
+        const std::string root = root_type(*c);
+        auto add = [&](uint32_t fid, uint64_t n) {
+            const auto [it, fresh] = out.try_emplace(fid, 0u);
+            if (fresh && out.size() > lim_.max_clue_models) throw Stop{GuessRead::OverBudget};
+            it->second = static_cast<uint32_t>(std::min<uint64_t>(UINT32_MAX, it->second + n));
+        };
+        // One root array of placement structs: false when the field is absent or empty.
+        auto array = [&](const char* name, std::string& type, Span& s) {
+            const Field* f = field(root, name);
+            if (!f) return false;
+            const size_t at = root_field(*c, *f);
+            if (u32(at) == 0) return false;
+            uint64_t size = 0;
+            type = element_type(*f, size);
+            s = span_at(at, size, lim_.max_placements);
+            return true;
+        };
+        for (const char* name : {"propArray", "propAnimArray", "propMetaArray"}) {
+            std::string type;
+            Span s;
+            if (!array(name, type, s)) continue;
+            const Field* fname = field(type, "filename");
+            if (!fname) continue;
+            for (uint32_t i = 0; i < s.count; ++i)
+                if (const uint32_t fid = filename_at(s.base + static_cast<size_t>(i) * s.stride + fname->offset))
+                    add(fid, 1);
+        }
+        std::string type;
+        Span s;
+        if (!array("propInstanceArray", type, s)) return;
+        const Field* fname = field(type, "filename");
+        if (!fname) return;
+        const Field* tf = field(type, "transforms");
+        std::string tr_type;  // looked up once an instance has transforms
+        uint64_t tr_size = 0;
+        for (uint32_t i = 0; i < s.count; ++i) {
+            const size_t e = s.base + static_cast<size_t>(i) * s.stride;
+            const uint32_t fid = filename_at(e + fname->offset);
+            if (!fid) continue;
+            uint64_t n = 1;  // the base placement
+            if (tf && u32(e + tf->offset) != 0) {
+                if (tr_type.empty()) tr_type = element_type(*tf, tr_size);
+                n += span_at(e + tf->offset, tr_size, lim_.max_placements).count;
+            }
+            add(fid, n);
+        }
+    }
+
+private:
+    struct Chunk {
+        char fourcc[5] = {0, 0, 0, 0, 0};
+        uint16_t version = 0;
+        size_t data = 0;
+        size_t end = 0;  // one past the chunk's last byte
+    };
+    struct Field {
+        size_t offset = 0;
+        const json* def = nullptr;
+    };
+    struct MeshInfo {
+        std::string mesh_name, material_name;
+        float min[3] = {0, 0, 0}, max[3] = {0, 0, 0};
+        uint32_t vertex_count = 0;
+    };
+    struct Skeleton {
+        uint32_t external_ref = 0;
+        uint32_t bone_count = 0;
+        std::vector<std::string> bone_names;
+    };
+
+    // ---- checked reads
+
+    void spend(uint64_t k = 1) {
+        work_ += k;
+        if (work_ > lim_.max_work) throw Stop{GuessRead::OverBudget};
+    }
+    // [pos, pos + k) lies inside the data, written so that it cannot overflow.
+    bool fits(size_t pos, uint64_t k) const { return k <= n_ && pos <= n_ - k; }
+    void need(size_t pos, uint64_t k) {
+        spend();
+        if (!fits(pos, k)) throw Stop{GuessRead::Malformed};
+    }
+    uint16_t u16(size_t p) {
+        need(p, 2);
+        return static_cast<uint16_t>(d_[p] | (d_[p + 1] << 8));
+    }
+    uint32_t u32(size_t p) {
+        need(p, 4);
+        return d_[p] | (d_[p + 1] << 8) | (d_[p + 2] << 16) | (static_cast<uint32_t>(d_[p + 3]) << 24);
+    }
+    uint64_t u64(size_t p) { return u32(p) | (static_cast<uint64_t>(u32(p + 4)) << 32); }
+    float f32(size_t p) {
+        const uint32_t u = u32(p);
+        float f;
+        std::memcpy(&f, &u, 4);
+        return f;
+    }
+    // A self-relative pointer field at p -> its absolute target inside the data, or
+    // 0 for null. A target outside the data is Malformed.
+    size_t follow(size_t p) {
+        need(p, static_cast<uint64_t>(ptr_));
+        uint64_t v = 0;
+        for (int i = 0; i < ptr_; ++i) v |= static_cast<uint64_t>(d_[p + i]) << (8 * i);
+        if (v == 0) return 0;
+        int64_t off;
+        if (ptr_ == 4)
+            off = static_cast<int32_t>(static_cast<uint32_t>(v));
+        else
+            std::memcpy(&off, &v, 8);
+        if (off < 0 ? static_cast<uint64_t>(-(off + 1)) + 1 > p : static_cast<uint64_t>(off) >= n_ - p)
+            throw Stop{GuessRead::Malformed};
+        return static_cast<size_t>(static_cast<int64_t>(p) + off);
+    }
+    // A C string at p: up to the first NUL, `cap` bytes or the end of the data.
+    std::string cstring(size_t p, size_t cap) {
+        need(p, 1);
+        const size_t limit = std::min(n_ - p, cap);
+        const void* nul = std::memchr(d_ + p, 0, limit);
+        const size_t len = nul ? static_cast<size_t>(static_cast<const uint8_t*>(nul) - (d_ + p)) : limit;
+        spend(1 + len / 64);
+        return std::string(reinterpret_cast<const char*>(d_ + p), len);
+    }
+
+    // ---- the struct template (as the extractor reads it: scalarSize, fieldSize, typeSize)
+
+    static int scalar_size(const std::string& k) {
+        static const std::pair<const char*, int> tbl[] = {
+            {"byte", 1},   {"byte3", 3},   {"byte4", 4},   {"byte16", 16}, {"word", 2},     {"word3", 6},
+            {"dword", 4},  {"dword2", 8},  {"dword4", 16}, {"qword", 8},   {"float", 4},    {"float2", 8},
+            {"float3", 12}, {"float4", 16}, {"double", 8}, {"token32", 4}, {"token64", 8}};
+        for (const auto& e : tbl)
+            if (k == e.first) return e.second;
+        return -1;
+    }
+    uint64_t field_size(const json& f, int depth) {
+        const std::string k = f.value("kind", std::string("dword"));
+        if (k == "ptr" || k == "char_ptr" || k == "wchar_ptr" || k == "filename" || k == "fileref") return ptr_;
+        if (k == "array_ptr" || k == "ptr_array_ptr" || k == "variant") return 4 + ptr_;
+        if (k == "struct") return type_size(f.value("type", std::string()), depth + 1);
+        if (k == "array") {
+            const uint64_t cnt = static_cast<uint64_t>(std::max(0, f.value("count", 0)));
+            const auto el = f.find("element");
+            int64_t es = 4;
+            if (el != f.end() && el->is_string())
+                es = scalar_size(el->get<std::string>());
+            else if (el != f.end() && el->is_object() && el->contains("struct"))
+                es = static_cast<int64_t>(type_size((*el)["struct"].get<std::string>(), depth + 1));
+            return cnt * static_cast<uint64_t>(es < 0 ? 4 : es);
+        }
+        const int s = scalar_size(k);
+        return s < 0 ? 4 : static_cast<uint64_t>(s);
+    }
+    const json* type_def(const std::string& name) const {
+        const auto t = types_->find(name);
+        if (t == types_->end() || !t->is_object()) return nullptr;
+        const auto f = t->find("fields");
+        return f != t->end() && f->is_array() ? &*f : nullptr;
+    }
+    uint64_t type_size(const std::string& name, int depth = 0) {
+        if (depth > 16) throw Stop{GuessRead::Unsupported};  // a template that nests itself
+        const json* fields = type_def(name);
+        if (!fields) return 0;
+        uint64_t total = 0;
+        for (const json& f : *fields) total += field_size(f, depth);
+        return total;
+    }
+    // Field `name` of struct `type`, laid out once per type.
+    const Field* field(const std::string& type, const char* name) {
+        auto it = layouts_.find(type);
+        if (it == layouts_.end()) {
+            std::vector<std::pair<std::string, Field>> layout;
+            if (const json* fields = type_def(type)) {
+                uint64_t o = 0;
+                for (const json& f : *fields) {
+                    layout.push_back({f.value("name", std::string()), Field{static_cast<size_t>(o), &f}});
+                    o += field_size(f, 0);
+                }
+            }
+            it = layouts_.emplace(type, std::move(layout)).first;
+        }
+        for (const auto& [n, f] : it->second)
+            if (n == name) return &f;
+        return nullptr;
+    }
+    static std::string element_struct(const json& f) {
+        const auto el = f.find("element");
+        return el != f.end() && el->is_object() ? el->value("struct", std::string()) : std::string();
+    }
+    static std::string target_struct(const json& f) {
+        const auto t = f.find("target");
+        return t != f.end() && t->is_object() ? t->value("struct", std::string()) : std::string();
+    }
+
+    // ---- chunks
+
+    const Chunk* find(const char* fourcc) const {
+        for (const Chunk& c : chunks_)
+            if (std::strcmp(c.fourcc, fourcc) == 0) return &c;
+        return nullptr;
+    }
+    // The extractor's chunkType(): fileTypes, then chunks, then strucTabs (a tab whose
+    // usedBy names this container or a chunk this file carries; else the first).
+    std::string chunk_type(const Chunk& c) const {
+        const std::string vs = std::to_string(c.version);
+        // j[a][b][v] (or j[a][v] with no b) when it is a string.
+        auto member = [](const json* j, const std::string& key) -> const json* {
+            if (!j || !j->is_object()) return nullptr;
+            const auto it = j->find(key);
+            return it == j->end() ? nullptr : &*it;
+        };
+        auto lookup = [&](const json& j, const std::string& a, const std::string& b, const std::string& v,
+                          std::string& out) {
+            const json* x = member(&j, a);
+            if (!b.empty()) x = member(x, b);
+            const json* z = member(x, v);
+            if (!z || !z->is_string()) return false;
+            out = z->get<std::string>();
+            return true;
+        };
+        std::string out;
+        if (const auto ft = tpl_.find("fileTypes"); ft != tpl_.end() && lookup(*ft, container_, c.fourcc, vs, out))
+            return out;
+        if (const auto ch = tpl_.find("chunks"); ch != tpl_.end() && lookup(*ch, c.fourcc, "", vs, out)) return out;
+        const auto st = tpl_.find("strucTabs");
+        if (st == tpl_.end() || !st->is_object()) return {};
+        const auto tabs = st->find(c.fourcc);
+        if (tabs == st->end() || !tabs->is_array()) return {};
+        const json* fallback = nullptr;
+        for (const json& tab : *tabs) {
+            const auto v = tab.find("versions");
+            if (v == tab.end() || !v->is_object() || !v->contains(vs) || !(*v)[vs].is_string()) continue;
+            if (!fallback) fallback = &tab;
+            const auto used = tab.find("usedBy");
+            if (used == tab.end() || !used->is_array()) continue;
+            for (const json& u : *used) {
+                if (!u.is_string()) continue;
+                const std::string un = u.get<std::string>();
+                bool hit = un == container_;
+                for (const Chunk& k : chunks_) hit = hit || un == k.fourcc;
+                if (hit) return (*v)[vs].get<std::string>();
+            }
+        }
+        return fallback ? (*fallback)["versions"][vs].get<std::string>() : std::string();
+    }
+
+    // ---- the index clue walkers' checks (review R25 L2)
+
+    // The struct a chunk's root is: named by the template and defined by it, else
+    // Unsupported.
+    std::string root_type(const Chunk& c) {
+        const std::string root = chunk_type(c);
+        if (root.empty() || !type_def(root)) throw Stop{GuessRead::Unsupported};
+        return root;
+    }
+    // A root field of chunk @p c: where it is, once its bytes are known to lie inside the
+    // chunk itself, not merely inside the file (an undersized chunk followed by another).
+    size_t root_field(const Chunk& c, const Field& f) {
+        spend();
+        const uint64_t size = field_size(*f.def, 0);
+        const uint64_t room = c.end > c.data ? c.end - c.data : 0;
+        if (f.offset > room || size > room - f.offset) throw Stop{GuessRead::Malformed};
+        return c.data + f.offset;
+    }
+    // The struct of a nonempty array's elements, with its size: named and defined by the
+    // template, else Unsupported.
+    std::string element_type(const Field& f, uint64_t& size) {
+        const std::string t = element_struct(*f.def);
+        size = t.empty() || !type_def(t) ? 0 : type_size(t);
+        if (!size) throw Stop{GuessRead::Unsupported};
+        return t;
+    }
+    struct Span {
+        uint32_t count = 0;
+        size_t base = 0;
+        uint64_t stride = 0;
+    };
+    // The {count, pointer} array at @p p. A count of 0 is an empty array, whatever the
+    // pointer. Over @p cap: OverBudget. A nonzero count with a null pointer: Malformed.
+    // Its first @p check elements (all of them by default) are checked to lie in the
+    // data before anything walks them.
+    Span span_at(size_t p, uint64_t stride, uint32_t cap, uint32_t check = UINT32_MAX) {
+        Span s;
+        s.count = u32(p);
+        if (s.count == 0) return s;
+        if (s.count > cap) throw Stop{GuessRead::OverBudget};
+        s.base = follow(p + 4);
+        if (!s.base) throw Stop{GuessRead::Malformed};
+        s.stride = stride;
+        need(s.base, static_cast<uint64_t>(std::min(s.count, check)) * stride);
+        return s;
+    }
+
+    // ---- GEOM
+
+    // One ModelMeshData* through the pointer at `slot`. False = skip it (null, as
+    // the extractor skips a mesh it cannot parse); a target outside the data throws.
+    bool read_mesh(const std::string& type, size_t slot, MeshInfo& m) {
+        const size_t s = follow(slot);
+        if (!s) return false;
+        need(s, type_size(type));
+        if (const Field* f = field(type, "meshName")) m.mesh_name = castlemist::model::detokenizeName64(u64(s + f->offset));
+        if (const Field* f = field(type, "materialName"))
+            if (const size_t at = follow(s + f->offset)) m.material_name = cstring(at, 256);
+        if (const Field* f = field(type, "minBound"))
+            for (int k = 0; k < 3; ++k) m.min[k] = f32(s + f->offset + 4 * k);
+        if (const Field* f = field(type, "maxBound"))
+            for (int k = 0; k < 3; ++k) m.max[k] = f32(s + f->offset + 4 * k);
+        // geometry -> verts.vertexCount only: no vertex, index or LOD data.
+        const Field* geometry = field(type, "geometry");
+        if (!geometry) return false;  // the extractor drops a mesh without one
+        const size_t geo = follow(s + geometry->offset);
+        if (!geo) return false;
+        const std::string geo_type = target_struct(*geometry->def);
+        const Field* verts = geo_type.empty() ? nullptr : field(geo_type, "verts");
+        if (!verts) return false;
+        const Field* vc = field(verts->def->value("type", std::string()), "vertexCount");
+        m.vertex_count = vc ? u32(geo + verts->offset + vc->offset) : 0;
+        return true;
+    }
+
+    // ---- SKEL
+
+    void read_skeleton(Skeleton& s, bool names) {
+        const Chunk* c = find("SKEL");
+        if (!c) return;
+        const std::string root = chunk_type(*c);
+        if (root.empty()) return;
+        if (const Field* f = field(root, "fileReference")) s.external_ref = filename_at(c->data + f->offset);
+        const Field* sdf = field(root, "skeletonData");
+        if (!sdf) return;
+        const std::string sd_type = target_struct(*sdf->def);
+        const size_t sd = follow(c->data + sdf->offset);
+        if (!sd || sd_type.empty()) return;  // no inline data (an external rig)
+        const Field* gmf = field(sd_type, "grannyModel");
+        if (!gmf) return;
+        const std::string gm_type = target_struct(*gmf->def);
+        const size_t gm = follow(sd + gmf->offset);
+        if (!gm || gm_type.empty()) return;
+        const Field* gsf = field(gm_type, "Skeleton");
+        if (!gsf) return;
+        const std::string gs_type = target_struct(*gsf->def);
+        const size_t gs = follow(gm + gsf->offset);
+        if (!gs || gs_type.empty()) return;
+        const Field* bf = field(gs_type, "Bones");
+        if (!bf) return;
+        const std::string bone_type = element_struct(*bf->def);
+        const uint64_t stride = bone_type.empty() ? 0 : type_size(bone_type);
+        if (!stride) return;
+        uint32_t count = u32(gs + bf->offset);
+        const size_t base = follow(gs + bf->offset + 4);
+        if (!base || !count) return;
+        count = std::min(count, lim_.max_bones);  // the extractor reads at most 4096 too
+        need(base, static_cast<uint64_t>(count) * stride);
+        s.bone_count = count;
+        if (!names) return;
+        const Field* nf = field(bone_type, "Name");
+        if (!nf) return;
+        s.bone_names.reserve(count);
+        for (uint32_t i = 0; i < count; ++i)
+            if (const size_t at = follow(base + static_cast<size_t>(i) * stride + nf->offset))
+                s.bone_names.push_back(cstring(at, 64));
+    }
+
+    // The extractor's decodeFilenameAt(): a "filename" field -> fileId (0 = none).
+    uint32_t filename_at(size_t p) {
+        const size_t t = follow(p);
+        if (!t) return 0;
+        const uint16_t lo = u16(t), hi = u16(t + 2);
+        const uint16_t third = fits(t + 4, 2) ? u16(t + 4) : 0;
+        const uint16_t fourth = fits(t + 6, 2) ? u16(t + 6) : 0;
+        if (lo < 0x100 || hi < 0x100 || (third != 0 && (third < 0x100 || fourth != 0))) return 0;
+        // Unsigned 32-bit throughout (review R25 M2): 0xFF00 * 0xFFFF + 0xFFFF fits, and
+        // with both words >= 0x100 the result is at least 1, so nothing wraps. `long` is
+        // 32 bits on Windows, where 0xFF00L * hi overflowed for hi >= 0x8081.
+        return 0xFF00u * static_cast<uint32_t>(hi) + static_cast<uint32_t>(lo) - 0xFF00FFu;
+    }
+
+    const uint8_t* d_;
+    size_t n_;
+    const json& tpl_;
+    const GuessReadLimits& lim_;
+    const json* types_ = nullptr;
+    int ptr_ = 8;
+    std::string container_;
+    uint64_t work_ = 0;
+    std::vector<Chunk> chunks_;
+    std::map<std::string, std::vector<std::pair<std::string, Field>>> layouts_;
+};
+
+template <class F>
+GuessRead guarded(F&& f) {
+    try {
+        f();
+        return GuessRead::Ok;
+    } catch (const Stop& s) {
+        return s.why;
+    } catch (const std::bad_alloc&) {
+        return GuessRead::TooLarge;
+    } catch (const std::exception&) {
+        return GuessRead::Unsupported;  // a template value of the wrong JSON type
+    }
+}
+
+} // namespace
+
+const char* guess_read_name(GuessRead r) {
+    switch (r) {
+    case GuessRead::Ok: return "ok";
+    case GuessRead::NotModel: return "not a model";
+    case GuessRead::NoMeshes: return "no meshes";
+    case GuessRead::TooLarge: return "too large";
+    case GuessRead::Malformed: return "malformed";
+    case GuessRead::OverBudget: return "over budget";
+    case GuessRead::Unsupported: return "unsupported template";
+    case GuessRead::ReadFailed: return "read failed";
+    case GuessRead::Cancelled: return "cancelled";
+    }
+    return "?";
+}
+
+GuessRead read_guess_clues(std::span<const uint8_t> modl, const nlohmann::json& tpl, NameClues& out,
+                           const GuessReadLimits& limits) {
+    NameClues c;
+    const GuessRead r = guarded([&] {
+        GuessReader rd(modl, tpl, limits);
+        rd.open();
+        rd.read_clues(c);
+    });
+    out = r == GuessRead::Ok ? std::move(c) : NameClues{};
+    return r;
+}
+
+GuessRead read_guess_rig_trait(std::span<const uint8_t> modl, const nlohmann::json& tpl, std::string& trait,
+                               const GuessReadLimits& limits) {
+    std::string t;
+    const GuessRead r = guarded([&] {
+        GuessReader rd(modl, tpl, limits);
+        rd.open();
+        rd.read_rig(t);
+    });
+    trait = r == GuessRead::Ok ? std::move(t) : std::string();
+    return r;
+}
+
+GuessRead read_model_textures(std::span<const uint8_t> modl, const nlohmann::json& tpl, std::vector<uint32_t>& out,
+                              const GuessReadLimits& limits) {
+    std::set<uint32_t> t;
+    const GuessRead r = guarded([&] {
+        GuessReader rd(modl, tpl, limits);
+        rd.open("MODL");
+        rd.read_textures(t);
+    });
+    out.clear();
+    if (r == GuessRead::Ok) out.assign(t.begin(), t.end());
+    return r;
+}
+
+GuessRead read_map_models(std::span<const uint8_t> mapc, const nlohmann::json& tpl,
+                          std::vector<std::pair<uint32_t, uint32_t>>& out, const GuessReadLimits& limits) {
+    std::map<uint32_t, uint32_t> m;
+    const GuessRead r = guarded([&] {
+        GuessReader rd(mapc, tpl, limits);
+        rd.open("mapc");
+        rd.read_props(m);
+    });
+    out.clear();
+    if (r == GuessRead::Ok) out.assign(m.begin(), m.end());
+    return r;
+}
+
+GuessReadLimits index_clue_limits() {
+    GuessReadLimits l;
+    // The builder already holds the whole decompressed entry, so there is no size cap
+    // here; the walk is bounded by the counts and the work budget. The largest map of a
+    // retail Gw2.dat places 2,585 models 59,988 times (2026-12-06): a few reads each.
+    l.max_raw_bytes = UINT64_MAX;
+    l.max_decompressed_bytes = UINT64_MAX;
+    l.max_work = 8000000;
+    l.max_clue_textures = static_cast<uint32_t>(castlemist::db::kMaxClueTextures);
+    l.max_clue_models = static_cast<uint32_t>(castlemist::db::kMaxCluePlacements);
+    return l;
+}
+
+void read_index_clues(const std::string& container, const std::vector<uint8_t>& bytes, const nlohmann::json& tpl,
+                      castlemist::db::EntryClues& out) {
+    out = {};
+    GuessRead r = GuessRead::NotModel;
+    if (container == "MODL")
+        r = read_model_textures(bytes, tpl, out.textures, index_clue_limits());
+    else if (container == "mapc")
+        r = read_map_models(bytes, tpl, out.placements, index_clue_limits());
+    switch (r) {
+    case GuessRead::Ok: out.status = castlemist::db::ClueRead::Ok; break;
+    case GuessRead::Unsupported: out.status = castlemist::db::ClueRead::Unsupported; break;
+    default: out.status = castlemist::db::ClueRead::Failed; break;
+    }
+    if (out.status != castlemist::db::ClueRead::Ok) {
+        out.textures.clear();
+        out.placements.clear();
+    }
+}
+
+GuessRead decompress_for_guess(std::span<const uint8_t> raw, bool compressed, std::vector<uint8_t>& out,
+                               const GuessReadLimits& limits) {
+    out.clear();
+    if (raw.size() > limits.max_raw_bytes) return GuessRead::TooLarge;
+    if (!compressed) {
+        if (raw.size() > limits.max_decompressed_bytes) return GuessRead::TooLarge;
+        out.assign(raw.begin(), raw.end());
+        return GuessRead::Ok;
+    }
+    // The declared size is the stream's own header (bytes 4..7, before the first CRC
+    // at 0xFFFC), checked before decompress_method0 reserves it.
+    if (raw.size() < 8) return GuessRead::Malformed;
+    const uint32_t declared = raw[4] | (raw[5] << 8) | (raw[6] << 16) | (static_cast<uint32_t>(raw[7]) << 24);
+    if (declared > limits.max_decompressed_bytes) return GuessRead::TooLarge;
+    try {
+        const std::vector<uint8_t> stripped = castlemist::cmp::strip_crc32(raw);
+        if (stripped.size() < 8) return GuessRead::Malformed;
+        out = castlemist::cmp::decompress_method0(std::span<const uint8_t>(stripped).subspan(8), declared);
+        return GuessRead::Ok;
+    } catch (const std::bad_alloc&) {
+        out.clear();
+        return GuessRead::TooLarge;
+    } catch (const std::exception&) {
+        out.clear();
+        return GuessRead::ReadFailed;
+    }
+}
+
+GuessRead read_entry_for_guess(const std::string& dat_path, const MftData& entry, std::vector<uint8_t>& out,
+                               const GuessReadLimits& limits, const std::atomic<bool>* cancel) {
+    out.clear();
+    auto cancelled = [&] { return cancel && cancel->load(std::memory_order_relaxed); };
+    if (entry.size == 0) return GuessRead::NotModel;
+    if (entry.size > limits.max_raw_bytes) return GuessRead::TooLarge;  // before read_entry_bytes allocates it
+    if (cancelled()) return GuessRead::Cancelled;
+    std::vector<uint8_t> raw;
+    try {
+        raw = read_entry_bytes(dat_path, entry);
+    } catch (const std::exception&) {
+        return GuessRead::ReadFailed;
+    }
+    if (cancelled()) return GuessRead::Cancelled;
+    const GuessRead r = decompress_for_guess(raw, entry.compression_flag != 0, out, limits);
+    if (r == GuessRead::Ok && cancelled()) {
+        out.clear();
+        return GuessRead::Cancelled;
+    }
+    return r;
+}
+
+} // namespace castlemist::extract

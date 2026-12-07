@@ -201,6 +201,16 @@ void sync_bgfx_view() {
     // mft_index is the archive row; the view wants exactly that (baseId - 1).
     if (!castlemist::gw2bgfxview::set_model(g_app->data_gw2, g_app->current_mft_index, error)) {
         castlemist::gw2bgfxview::clear_model();
+    } else if (const int bad = castlemist::gw2bgfxview::malformed_clip_count(); bad > 0) {
+        // Game 1:1 decodes the clips itself (with the imports it resolves); a
+        // malformed one is left out of its list, so say which and why (R19 M4).
+        std::wstring note = L"\r\n\r\nGame 1:1: " + std::to_wstring(bad) + L" malformed clip(s), not decoded:\r\n";
+        for (int i = 0; i < bad && i < 4; ++i)
+            note += L"  " + castlemist::core::from_ascii(castlemist::gw2bgfxview::malformed_clip_message(i)) + L"\r\n";
+        if (bad > 4) note += L"  ...\r\n";
+        const int len = GetWindowTextLengthW(g_app->hwnd_text_preview);
+        SendMessageW(g_app->hwnd_text_preview, EM_SETSEL, len, len);
+        SendMessageW(g_app->hwnd_text_preview, EM_REPLACESEL, FALSE, reinterpret_cast<LPARAM>(note.c_str()));
     }
     g_app->bgfx_model_loaded = true;
     InvalidateRect(g_app->hwnd_model_bgfx, nullptr, FALSE);
@@ -635,6 +645,12 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) 
         g_app->hwnd_tex_reduced =
             CreateWindowExW(0, L"BUTTON", L"Reduced tex", WS_CHILD | BS_AUTOCHECKBOX | BS_PUSHLIKE, 0, 0, 0, 0, hwnd,
                              reinterpret_cast<HMENU>(ID_TEX_REDUCED), g_hinstance, nullptr);
+        // Every LOD level at once, in a row (the LOD combo's order, left to right).
+        g_app->hwnd_lod_side =
+            CreateWindowExW(0, L"BUTTON", L"Side by side", WS_CHILD | BS_AUTOCHECKBOX | BS_PUSHLIKE, 0, 0, 0, 0, hwnd,
+                             reinterpret_cast<HMENU>(ID_LOD_SIDE_BY_SIDE), g_hinstance, nullptr);
+        SendMessageW(g_app->hwnd_lod_side, BM_SETCHECK,
+                     castlemist::render::lod_side_by_side() ? BST_CHECKED : BST_UNCHECKED, 0);
         // Opens a popup showing the UV0 wireframe of whichever submesh the combo
         // above has selected -- for cross-referencing against Blender's UV editor
         // when an export's textures don't look like castlemist's own preview.
@@ -1104,7 +1120,7 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) 
         return 0;
     }
     case WM_APP_INDEX_DONE:
-        on_index_build_done(hwnd, wparam != 0);
+        on_index_build_done(hwnd, static_cast<int>(wparam));
         return 0;
     case WM_APP_GLTF_EXPORT_DONE:
         // lparam != 0: Export World (Map)'s report; 0: a model glTF export.
@@ -1132,7 +1148,11 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) 
     case WM_APP_NAMES_BULK_DONE:
         on_names_bulk_done(wparam != 0, static_cast<size_t>(lparam));
         return 0;
+    case WM_APP_NAME_GUESSES_DONE:
+        on_name_guesses_done();
+        return 0;
     case WM_APP_CONTENT_NAMES_DONE:
+        on_content_names_for_guesses();
         InvalidateRect(g_app->hwnd_list, nullptr, FALSE);  // the main list's Name column
         refresh_content_names();
         refresh_entry_info();
@@ -1284,9 +1304,20 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) 
         case ID_LOD_COMBO:
             if (HIWORD(wparam) == CBN_SELCHANGE) {
                 int lod = static_cast<int>(SendMessageW(g_app->hwnd_lod_combo, CB_GETCURSEL, 0, 0));
-                castlemist::render::set_submesh_lod(lod_target_submesh(), lod);
+                // "All submeshes" picks a model level (LOD k or a stand-in level, shown
+                // alone); one submesh picks that submesh's own index set.
+                if (lod_target_submesh() < 0)
+                    castlemist::render::set_lod_level(lod);
+                else
+                    castlemist::render::set_submesh_lod(lod_target_submesh(), lod);
                 InvalidateRect(g_app->hwnd_model, nullptr, FALSE);
             }
+            return 0;
+        case ID_LOD_SIDE_BY_SIDE:
+            castlemist::render::set_lod_side_by_side(
+                SendMessageW(g_app->hwnd_lod_side, BM_GETCHECK, 0, 0) == BST_CHECKED);
+            update_lod_control_state();   // the LOD combo is off while the row is up
+            InvalidateRect(g_app->hwnd_model, nullptr, FALSE);
             return 0;
         case ID_TEX_REDUCED: {
             bool on = SendMessageW(g_app->hwnd_tex_reduced, BM_GETCHECK, 0, 0) == BST_CHECKED;
@@ -1631,14 +1662,20 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) 
     case WM_CLOSE:
         // Closing during Export World would leave a half-written folder and,
         // before the job object, an orphaned Blender: ask first (review I5).
-        if (world_export_running()) {
-            const int a = MessageBoxW(hwnd,
-                                      L"A world export is still running.\n\nQuit anyway? The export stops and its folder "
-                                      L"is left incomplete (no manifest.json, or no .fbx files if Blender was "
-                                      L"converting).",
-                                      L"castlemist", MB_ICONWARNING | MB_YESNO | MB_DEFBUTTON2);
+        // A skybox export likewise (R24 M1): it may be waiting out a file
+        // another program holds.
+        if (world_export_running() || skybox_export_running()) {
+            const wchar_t* q =
+                world_export_running()
+                    ? L"A world export is still running.\n\nQuit anyway? The export stops and its folder "
+                      L"is left incomplete (no manifest.json, or no .fbx files if Blender was "
+                      L"converting)."
+                    : L"A skybox export is still running.\n\nQuit anyway? The export stops and its folder "
+                      L"is left marked incomplete: export it again.";
+            const int a = MessageBoxW(hwnd, q, L"castlemist", MB_ICONWARNING | MB_YESNO | MB_DEFBUTTON2);
             if (a != IDYES) return 0;
             cancel_world_export();
+            cancel_skybox_export();
         }
         DestroyWindow(hwnd);
         return 0;
@@ -1657,6 +1694,9 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) 
         castlemist::gfx::shutdown();
         castlemist::render::shutdown();
         castlemist::gw2bgfxview::shutdown();
+        // The guess worker posts to this window and reads the archive: stop it and
+        // wait for it (its read in flight is bounded and cancelled) before g_app goes.
+        stop_name_guesses();
         delete g_app;
         g_app = nullptr;
         PostQuitMessage(0);

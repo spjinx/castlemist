@@ -21,6 +21,7 @@
 #include "castlemist/character/gw2_api.h"
 #include "castlemist/character/http.h"
 #include "castlemist/character/key_store.h"
+#include "castlemist/character/key_vault.h"
 #include "castlemist/character/look_store.h"
 #include "castlemist/db/data_status.h"
 #include "castlemist/db/index_db.h"
@@ -102,6 +103,7 @@ struct Inputs {
     bool dat_loaded = false;
     fs::path dat_path;
     castlemist::db::DatFingerprint fp;
+    std::string revision;  // the open dat's archive revision (N10), bound at load
     size_t entries = 0;
     fs::path index_path;
     fs::path cmap_path, names_path, strs_keys_path;
@@ -116,8 +118,10 @@ Inputs snapshot(bool check_keys) {
         in.dat_path = from_ansi(g_app->data_gw2.file_info.file_path);
         in.fp = castlemist::db::fingerprint_of(g_app->data_gw2);
         in.entries = g_app->data_gw2.mft_data_list.size();
+        in.revision = castlemist::db::bound_archive();
     }
     if (g_app && g_app->index_loaded) in.index_path = castlemist::db::path();
+    else if (g_app) in.index_path = g_app->rejected_index_path;
     in.cmap_path = cmap_cache_path();
     in.names_path = in.cmap_path.parent_path() / L"content_names.tsv";
     in.strs_keys_path = loaded_string_keys_path();
@@ -205,7 +209,7 @@ std::vector<DataRow> evaluate(const Inputs& in) {
                            {Freshness::Missing, "Not open. File > Build Index DB from .dat."}, DataFix::BuildIndex));
     } else {
         Verdict v = castlemist::db::judge_index(castlemist::db::index_meta(in.index_path), in.fp, in.entries,
-                                                wide_to_utf8(in.dat_path.wstring()));
+                                                wide_to_utf8(in.dat_path.wstring()), in.revision);
         rows.push_back(row(L"Index (gw2_index.db)", L"Builds the content map; type filters", in.index_path, v,
                            v.state == Freshness::Ok ? DataFix::None : DataFix::BuildIndex));
     }
@@ -280,16 +284,25 @@ std::vector<DataRow> evaluate(const Inputs& in) {
                            DataFix::DownloadNames));
     }
 
-    // ---- API keys
+    // ---- API keys (KEY1: the protected store, or the plain file when opted in). Read-only here: this
+    // runs on a worker thread, so a plain file waiting to be moved is only reported, never imported
+    // or read (prepare_api_keys does that on the UI thread).
     {
-        const fs::path keys_file = ch::default_key_file();
+        const ch::KeyPaths key_paths = ui_key_paths();
+        const fs::path keys_file = key_paths.active();
+        const wchar_t* label = key_paths.plain_mode ? L"API keys (api_keys.json, plain text)" : L"API keys (encrypted)";
         ch::KeyStore keys;
         std::string err;
-        if (!keys.load(keys_file, &err)) {
-            rows.push_back(row(L"API keys (api_keys.json)", L"Character Ripper", keys_file,
+        if (ch::key_store_state(key_paths) == ch::KeyStoreState::MigrationPending) {
+            rows.push_back(row(label, L"Character Ripper", key_paths.plain_file,
+                               {Freshness::Stale, "Saved in plain text; opening Manage keys or the Character Ripper "
+                                                  "moves them into the encrypted store."},
+                               DataFix::ManageKeys));
+        } else if (!ch::load_keys(keys, key_paths, &err)) {
+            rows.push_back(row(label, L"Character Ripper", keys_file,
                                {Freshness::Stale, "Cannot be read: " + err}, DataFix::ManageKeys));
         } else if (keys.list().empty()) {
-            rows.push_back(row(L"API keys (api_keys.json)", L"Character Ripper", keys_file,
+            rows.push_back(row(label, L"Character Ripper", keys_file,
                                {Freshness::Missing, "No key saved; the ripper needs one."}, DataFix::ManageKeys));
         } else {
             Verdict v;
@@ -304,7 +317,7 @@ std::vector<DataRow> evaluate(const Inputs& in) {
                 else
                     v = {Freshness::Ok, std::to_string(keys.list().size()) + " saved (not checked online yet)."};
             }
-            rows.push_back(row(L"API keys (api_keys.json)", L"Character Ripper", keys_file, v,
+            rows.push_back(row(label, L"Character Ripper", keys_file, v,
                                v.state == Freshness::Ok ? DataFix::CheckKeys : DataFix::ManageKeys));
         }
     }

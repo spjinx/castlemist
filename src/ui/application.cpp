@@ -23,6 +23,7 @@
 #include "castlemist/ui/application.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cstdlib>
 #include <cstdio>
 #include <cwchar>
@@ -196,6 +197,7 @@ int run(HINSTANCE hInstance, int cmd_show) {
         try {
             load_dat_file(g_app->data_gw2,
                           "C:\\Program Files (x86)\\Steam\\steamapps\\common\\Guild Wars 2\\Gw2.dat");
+            on_archive_installed();  // R20 #9: the one binding transition
             g_app->dat_loaded = true;
             uint32_t idx = static_cast<uint32_t>(atoi(sc));
             ExtractedEntry e = extract_entry(g_app->data_gw2, idx);
@@ -236,6 +238,7 @@ int run(HINSTANCE hInstance, int cmd_show) {
         try {
             load_dat_file(g_app->data_gw2,
                           "C:\\Program Files (x86)\\Steam\\steamapps\\common\\Guild Wars 2\\Gw2.dat");
+            on_archive_installed();  // R20 #9: the one binding transition
             uint32_t idx = static_cast<uint32_t>(atoi(at));
             ExtractedEntry e = extract_entry(g_app->data_gw2, idx);
             bool isAudio = (e.kind == PreviewKind::Audio) && !e.audio_clips.empty();
@@ -268,6 +271,7 @@ int run(HINSTANCE hInstance, int cmd_show) {
         try {
             load_dat_file(g_app->data_gw2,
                           "C:\\Program Files (x86)\\Steam\\steamapps\\common\\Guild Wars 2\\Gw2.dat");
+            on_archive_installed();  // R20 #9: the one binding transition
             std::string ids(pt);
             size_t start = 0;
             while (start < ids.size()) {
@@ -342,6 +346,7 @@ int run(HINSTANCE hInstance, int cmd_show) {
         try {
             load_dat_file(g_app->data_gw2,
                           "C:\\Program Files (x86)\\Steam\\steamapps\\common\\Guild Wars 2\\Gw2.dat");
+            on_archive_installed();  // R20 #9: the one binding transition
             std::string ids(vt);
             size_t start = 0;
             int which = 0;
@@ -475,6 +480,7 @@ int run(HINSTANCE hInstance, int cmd_show) {
         FILE* lf = std::fopen(dump_path("pimgtest.txt").c_str(), "w");
         try {
             load_dat_file(g_app->data_gw2, "C:\\Program Files (x86)\\Steam\\steamapps\\common\\Guild Wars 2\\Gw2.dat");
+            on_archive_installed();  // R20 #9: the one binding transition
             uint32_t idx = static_cast<uint32_t>(atoi(pt));
             ExtractedEntry e = extract_entry(g_app->data_gw2, idx);
             if (lf) std::fprintf(lf, "index=%u kind=%d is_image=%d %ux%u fmt=%s pxbytes=%zu textlen=%zu\n",
@@ -570,6 +576,7 @@ int run(HINSTANCE hInstance, int cmd_show) {
                           dat_env && *dat_env
                               ? dat_env
                               : "C:\\Program Files (x86)\\Steam\\steamapps\\common\\Guild Wars 2\\Gw2.dat");
+            on_archive_installed();  // R20 #9: the one binding transition
             g_app->dat_loaded = true;
             uint32_t idx = static_cast<uint32_t>(atoi(al));
             ExtractedEntry e = extract_entry(g_app->data_gw2, idx);
@@ -724,7 +731,7 @@ int run(HINSTANCE hInstance, int cmd_show) {
                 // 0 cloth .. 3 fur) re-dyes armor or a mount in place, as the Dyes window does,
                 // and writes shot_dyed{,_shader,_game11}.bmp.
                 if (const char* dy = std::getenv("GW2_DYES")) {
-                    if (!castlemist::cmap::built()) castlemist::cmap::load(cmap_cache_path());
+                    content_map_usable();
                     std::string spec = dy;
                     size_t ch = 0, at = 0;
                     while (ch < 4 && at <= spec.size()) {
@@ -790,6 +797,7 @@ int run(HINSTANCE hInstance, int cmd_show) {
                               dat_env && *dat_env
                                   ? dat_env
                                   : "C:\\Program Files (x86)\\Steam\\steamapps\\common\\Guild Wars 2\\Gw2.dat");
+                on_archive_installed();  // R20 #9: the one binding transition
                 g_app->dat_loaded = true;
             }
             // As in the viewer: the Materials window is already open when the body loads.
@@ -873,6 +881,7 @@ int run(HINSTANCE hInstance, int cmd_show) {
                               dat_env && *dat_env
                                   ? dat_env
                                   : "C:\\Program Files (x86)\\Steam\\steamapps\\common\\Guild Wars 2\\Gw2.dat");
+                on_archive_installed();  // R20 #9: the one binding transition
                 g_app->dat_loaded = true;
             }
             open_map_window(hwnd, static_cast<uint32_t>(std::strtoul(mw, nullptr, 10)), &h);
@@ -920,16 +929,30 @@ int run(HINSTANCE hInstance, int cmd_show) {
             DispatchMessageW(&msg);
         }
     }
+    // The guess worker was stopped and joined in WM_DESTROY; again here (a no-op
+    // then) so no return path below can reach static teardown with it running.
+    stop_name_guesses();
     // Map window threads stop once the window's WM_DESTROY bumps the
     // generation (model workers between models); give them a moment so none
     // is still running into process teardown.
     const bool workers_done = mapwin_wait_workers(3000);
-    // A world export is cancelled (WM_CLOSE asked first) and given a moment to
-    // stop; one still inside load_world or Blender's last file cannot be, so
-    // the process ends below without CRT teardown, which also closes Blender's
-    // kill-on-close job (review I5).
+    // A world or skybox export is cancelled (WM_CLOSE asked first) and given a
+    // moment to stop, one deadline for both; a world export still inside
+    // load_world or Blender's last file cannot be, so the process ends below
+    // without CRT teardown, which also closes Blender's kill-on-close job
+    // (review I5). A skybox export stops at its next file or wait for a held
+    // one (R24 M1), so in the normal case it is joined here.
     cancel_world_export();
-    const bool export_done = wait_world_export(5000);
+    cancel_skybox_export();
+    const auto export_deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(5000);
+    const auto ms_left = [&] {
+        return static_cast<int>(std::max<long long>(
+            0, std::chrono::duration_cast<std::chrono::milliseconds>(export_deadline - std::chrono::steady_clock::now())
+                   .count()));
+    };
+    const bool world_done = wait_world_export(ms_left());
+    const bool sky_done = wait_skybox_export(ms_left());
+    const bool export_done = world_done && sky_done;
     OleUninitialize();
     if (!workers_done || !export_done) {
         // A Map window thread is still inside load_world (or one model load),

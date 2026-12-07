@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <functional>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #include "castlemist/format/content_map.h"
@@ -42,5 +43,17 @@ std::wstring name_query_key(const std::wstring& text);
 
 /// Whether the UTF-8 game name contains `key` (from name_query_key), ignoring case.
 bool name_matches(const std::string& name, const std::wstring& key);
+
+/// The name cache file (content_names.tsv, "type<TAB>id<TAB>name" lines): every
+/// complete line of @p path into @p names; a last line without its newline is a
+/// write cut short and is skipped. False when the file cannot be opened.
+bool load_name_cache(const std::wstring& path, std::unordered_map<uint64_t, std::string>& names);
+
+/// Append @p text (whole lines) to the name cache at @p path, in one checked
+/// write (T09b-F05, R10). A torn last line left by a crash is cut off first
+/// (back to the last newline), so it can never be completed into a valid
+/// looking record; a write that fails or comes up short is cut back to where
+/// it started. False with @p error on any failure.
+bool append_name_cache(const std::wstring& path, const std::string& text, std::string* error = nullptr);
 
 } // namespace castlemist::ui

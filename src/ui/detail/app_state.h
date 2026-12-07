@@ -28,6 +28,7 @@
 #include "castlemist/native/gw2dat.h"
 #include "castlemist/ui/theme.h"
 
+#include "castlemist/character/key_vault.h"
 #include "castlemist/character/manifest.h"
 #include "castlemist/db/data_status.h"
 #include "castlemist/db/index_db.h"
@@ -266,6 +267,7 @@ constexpr UINT_PTR ID_CHANNEL_A = ID_CHANNEL_RGB + 4;
 constexpr UINT_PTR ID_SUBMESH_COMBO = 2062;
 constexpr UINT_PTR ID_LOD_COMBO = 2063;
 constexpr UINT_PTR ID_TEX_REDUCED = 2064;
+constexpr UINT_PTR ID_LOD_SIDE_BY_SIDE = 2242;  // single model: every LOD level in a row
 constexpr UINT_PTR ID_EFFECTS_TOGGLE = 2065;
 constexpr UINT_PTR ID_LIGHT_SLIDER = 2081;   // model light intensity trackbar
 constexpr UINT_PTR ID_LIGHT_ANGLE = 2090;    // model headlight angle trackbar
@@ -356,7 +358,7 @@ constexpr UINT WM_APP_CMAP_DONE = WM_APP + 2;
 /// Progress has to cross threads by message: the builder runs off the UI thread
 /// and must never touch a window handle itself.
 constexpr UINT WM_APP_INDEX_PROGRESS = WM_APP + 3;
-/// Posted when the build finishes; wparam = 1 on success, 0 on failure/cancel.
+/// Posted when the build (or its deferred publication) ends; wparam = castlemist::db::BuildOutcome.
 constexpr UINT WM_APP_INDEX_DONE = WM_APP + 4;
 /// Posted when a background glTF export finishes; result is in g_gltf_export_result.
 constexpr UINT WM_APP_GLTF_EXPORT_DONE = WM_APP + 5;
@@ -389,6 +391,8 @@ constexpr UINT WM_APP_MAPWIN_COLLISION = WM_APP + 22;
 constexpr UINT WM_APP_MAPWIN_TEXTURES = WM_APP + 23;
 constexpr UINT WM_APP_MAPWIN_SKY = WM_APP + 24;
 constexpr UINT WM_APP_MAPWIN_SHADER = WM_APP + 25;
+// name_guesses.cpp -> main window: guessed names (models the API cannot name) are ready.
+constexpr UINT WM_APP_NAME_GUESSES_DONE = WM_APP + 26;
 
 enum class MiddleTab { Compressed = 0, Decompressed = 1, Structure = 2, Preview = 3 };
 
@@ -430,6 +434,10 @@ struct AppState {
     // Type/Container columns + filters. index_meta maps base_id -> interned
     // (typeIdx<<16 | contIdx) so 800k rows cost ~3MB, not per-cell SQL.
     bool index_loaded = false;
+    // N10: an index refused for the open archive (unverified, unfinished, or another
+    // revision) is closed, so nothing mistakes "no answer" for "no entries"; its path
+    // is kept so Data Status can still show it and offer the rebuild.
+    std::wstring rejected_index_path;
     std::vector<std::string> idx_type_names, idx_cont_names;
     std::unordered_map<uint32_t, uint32_t> index_meta;
     // Real decompressed size per base_id, straight from the index. base_ids are
@@ -549,6 +557,7 @@ struct AppState {
     HWND hwnd_submesh_combo = nullptr; // LOD/texture target: "All submeshes" + each submesh
     HWND hwnd_lod_combo = nullptr;     // LOD level selector
     HWND hwnd_tex_reduced = nullptr;   // reduced (half-res) texture toggle
+    HWND hwnd_lod_side = nullptr;      // "Side by side": every LOD level in a row
     HWND hwnd_uv_map_btn = nullptr;    // opens the UV map viewer popup
     HWND hwnd_audio_play = nullptr;
     HWND hwnd_audio_stop = nullptr;
@@ -675,6 +684,21 @@ void relayout();
 
 // ---- view_controls.cpp -- toolbar commands and the model-view controls
 void set_export_enabled(bool enabled);
+/// Which model LOD controls do anything right now. Neither does on the "Game 1:1"
+/// surface: they drive the Direct3D 11 view hidden behind it. While "Side by side" draws
+/// every level, the LOD combo's pick (a level, or one submesh's index set) is not what
+/// the row shows, so it is off until the row is.
+struct LodControlState {
+    bool combo = true;
+    bool sideBySide = true;
+};
+inline LodControlState lod_control_state(bool gameView, bool sideBySide) {
+    LodControlState st;
+    st.sideBySide = !gameView;
+    st.combo = !gameView && !sideBySide;
+    return st;
+}
+
 void show_loading(bool loading, uint32_t mft_index);
 void zoom_by(float factor);
 void rotate_90();
@@ -685,6 +709,9 @@ void update_gizmo_readout();
 void set_gizmo_mode_ui(castlemist::render::GizmoMode m);
 int lod_target_submesh();
 void refresh_lod_controls();
+/// Enables the LOD combo and "Side by side" per lod_control_state for the surface and
+/// toggle as they are now (layout_children, the toggle, refresh_lod_controls).
+void update_lod_control_state();
 void populate_lod_controls();
 
 // ---- audio_ui.cpp -- the audio transport and the strs table
@@ -734,6 +761,11 @@ void on_entry_selected(uint32_t mft_index);
 
 // ---- file_ops.cpp -- open, export, load template/keys, search and filters
 bool load_dat_path(HWND hwnd, const wchar_t* path);
+/// The one binding transition for g_app->data_gw2 (review R20 #9): every path that puts
+/// an archive there calls this right after. Binds its revision (index queries then answer
+/// only from a complete index of it), retires a content map of another revision, closes
+/// an open index that may not answer for it, and refreshes the Data status window.
+void on_archive_installed();
 void do_open_file(HWND hwnd);
 void do_load_template(HWND hwnd);
 void load_keys_from(const std::wstring& csv_path);
@@ -754,6 +786,13 @@ void do_export_vrchat_model(HWND hwnd);
 void on_vrchat_model_done(HWND hwnd, LPARAM lparam);
 void do_export_skybox_map(HWND hwnd);
 void on_skybox_export_done(HWND hwnd, LPARAM lparam);
+bool skybox_export_running();
+/// Asks a running skybox export to stop (the app is closing; R24 M1).
+void cancel_skybox_export();
+/// Waits up to @p ms for the skybox export thread to finish and joins it;
+/// true when none runs. When it is still running then, it is detached and
+/// false returned: the caller ends the process without CRT teardown.
+bool wait_skybox_export(int ms);
 /// Modal preview of the bake's below-horizon fill; false when cancelled.
 bool run_sky_ground_preview(HWND owner, const castlemist::exportgltf::sky::SkyInputs& in,
                             castlemist::exportgltf::sky::GroundOptions& ground);
@@ -763,7 +802,8 @@ void apply_filters();
 void do_open_loose_file(HWND hwnd);
 void do_build_index(HWND hwnd);
 bool load_index_path(HWND hwnd, const wchar_t* path);
-void on_index_build_done(HWND hwnd, bool ok);
+void on_index_build_done(HWND hwnd, int outcome);
+void reject_open_index();
 void do_search();
 void do_clear_search();
 /// A map entry's preview text (world_summary on a private Gw2Dat); preview.cpp. Never throws.
@@ -812,10 +852,26 @@ CmapEnsure ensure_content_map(HWND notify);
 /// rebuild_precheck() refuses, in which case nothing is touched.
 CmapEnsure rebuild_content_map(HWND notify);
 bool content_map_building();
+/// The map is in memory for the bound archive (any map when none is bound). Review R20 #9.
+bool content_map_current();
+/// content_map_current(), or makes it so: retires a map of another revision when no
+/// reader holds it, then loads the disk cache only if it was written for the bound
+/// archive. False while a build runs, while a stale map is still read, or with no cache.
+bool content_map_usable();
+/// Drops a map of another revision unless a build or a reader still uses it.
+void retire_stale_content_map();
 
 // ---- content_names.cpp -- game names + chat links for what uses a file
 /// The cached game name of a content object: nullptr = not fetched yet, "" = none.
 const std::string* cached_content_name(uint32_t type, uint32_t id);
+/// The same, copied under the cache's lock (a fetch may replace a value while it is read).
+std::optional<std::string> content_name_copy(uint32_t type, uint32_t id);
+/// For each (type, dataId): whether its name (or "none") is cached. One lock.
+std::vector<bool> content_names_cached(const std::vector<std::pair<uint32_t, uint32_t>>& keys);
+/// Whether name_for_files() would show a name (or "...") for these fileIds, from
+/// what is already in memory only: never loads the map, its cache or the name file,
+/// and never fetches. For paint code.
+bool real_name_peek(const std::vector<uint32_t>& file_ids);
 /// Queue names not cached yet for a background fetch from the public GW2 API;
 /// `notify` gets WM_APP_CONTENT_NAMES_DONE as they arrive.
 void request_content_names(HWND notify, const std::vector<castlemist::cmap::ContentRef>& refs);
@@ -842,6 +898,35 @@ void on_names_bulk_done(bool ok, size_t total);
 std::vector<uint32_t> base_ids_matching_name(const std::wstring& key, size_t* named_total);
 /// Re-show the current entry's info panel (e.g. once names or the map arrive).
 void refresh_entry_info();
+
+// ---- name_guesses.cpp -- guessed names for models the API cannot name (session only)
+/// The main list's mft::GuessProvider: the guess for a row the index says is a model.
+/// `fetch` queues the row for a background read when nothing is known yet. Never throws.
+bool guess_for_row(uint32_t base_id, bool fetch, std::wstring& text);
+/// The main list's mft::GuessShownPeek, for custom draw: whether the Name cell of
+/// this row shows a guess. Looks only at what is cached; starts and loads nothing.
+bool guess_shown_peek(uint32_t base_id, const std::vector<uint32_t>& file_ids);
+/// WM_APP_NAME_GUESSES_DONE: take the worker's results and redraw the list.
+void on_name_guesses_done();
+/// WM_APP_CONTENT_NAMES_DONE: guesses whose clues waited for names resolve again
+/// (a batch at a time, on a timer).
+void on_content_names_for_guesses();
+/// The content map is ready: guesses whose clues waited for it resolve again.
+void on_content_map_for_guesses();
+/// Forget every guess (another archive: base_ids now mean other entries).
+void reset_name_guesses();
+/// Another index was opened or the open one let go: its clue tables (shared textures,
+/// map props) may differ, so every guess is redone and the visible cells ask again.
+void on_index_changed_for_guesses();
+/// A struct template was installed: guesses made with the old one, failed ones
+/// included, are forgotten and the visible Name cells ask again.
+void on_struct_template_installed();
+/// Stop the guess worker for good: nothing more is queued or posted, and its thread
+/// has ended when this returns (WM_DESTROY, and again after the message loop).
+void stop_name_guesses();
+/// The info panel's "Name guess" section for the selected model entry, or "" when it
+/// is not a model or has a real (or pending) game name.
+std::wstring name_guess_text(uint32_t mft_index);
 
 /// Point the main browser at a dat fileId (file-id search) and bring it forward.
 void navigate_to_file_id(uint32_t fid);
@@ -883,6 +968,17 @@ std::wstring loaded_string_keys_path();
 // ---- character_dialog.cpp / character_keys_dialog.cpp -- Character Ripper
 void open_character_dialog(HWND owner);
 void open_character_keys_dialog(HWND owner, std::function<void()> on_changed);
+/// KEY1: where the API keys are kept (character::default_key_paths: the
+/// protected store, or the plain file when CASTLEMIST_PLAIN_KEYS=1).
+castlemist::character::KeyPaths ui_key_paths();
+/// KEY1, UI thread only: the first time keys are needed, move a plain
+/// api_keys.json into the protected store and ask (a message box owned by
+/// @p owner, at most once per session) whether to delete the plain file.
+/// R12: false while the move has failed (the user was told why); it is tried
+/// again on the next call, and callers then show no key editor or key list.
+bool prepare_api_keys(HWND owner);
+/// R12: true once the migration succeeded or was not needed this session.
+bool api_keys_ready();
 // look_dialog.cpp -- Character Ripper > Edit look...
 void open_look_dialog(HWND owner, const castlemist::character::CharacterManifest& manifest);
 

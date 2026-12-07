@@ -1,5 +1,7 @@
 #include "castlemist/ui/mft_listview.h"
 
+#include "castlemist/ui/theme.h"
+
 #include <algorithm>
 #include <commctrl.h>
 #include <cwchar>
@@ -22,6 +24,10 @@ struct MftListState {
     MetadataProvider meta_provider;    // Type/Container columns (from an index DB)
     SizeProvider size_provider;        // real Uncompressed size (from an index DB)
     NameProvider name_provider;        // in-game names (content map + GW2 API)
+    GuessProvider guess_provider;      // guessed names, for rows with no in-game name
+    GuessShownPeek guess_shown;        // custom draw: does the row's Name cell show a guess
+    COLORREF item_text = CLR_DEFAULT;  // the row's own text colour, restored after a guess cell
+    bool item_plain = false;           // the row is selected or hot: no grey on it
 };
 
 MftListState* get_state(HWND listview) {
@@ -80,20 +86,39 @@ void apply_string_sort(MftListState& state, int column, bool ascending) {
     });
 }
 
+// The Name cell of one row: the in-game name, else a guess (`guessed` set). False = blank.
+bool row_name(const MftListState& state, const MftBaseIdData& e, bool fetch, std::wstring& text, bool& guessed) {
+    guessed = false;
+    if (state.name_provider && state.name_provider(e.file_id, fetch, text)) return true;
+    if (state.guess_provider && state.guess_provider(e.base_id, fetch, text)) {
+        guessed = true;
+        return true;
+    }
+    return false;
+}
+
 // Name (9): each row's name worked out once, then sorted -- named rows A-Z (or
-// Z-A), every unnamed row after them in archive order, in either direction.
+// Z-A), then guessed ones A-Z (or Z-A, compared without their "~"), then every
+// unnamed row in archive order, in either direction. Only what is already known
+// counts: nothing is fetched or guessed for the sort. The order is a snapshot: a
+// name or guess that arrives later is drawn where its row already is, and the rows
+// move only when the sort is applied again (mft_listview.h, GuessProvider).
 void apply_name_sort(MftListState& state, bool ascending) {
     const auto& list = state.data_gw2->mft_base_id_data_list;
     std::vector<std::wstring> names(list.size());
+    std::vector<uint8_t> rank(list.size(), 2);  // 0 named, 1 guessed, 2 blank
     for (size_t i = 0; i < list.size(); ++i) {
         std::wstring n;
-        if (state.name_provider(list[i].file_id, false, n) && n != L"\x2026") names[i] = std::move(n);
+        bool guessed = false;
+        if (row_name(state, list[i], false, n, guessed) && n != L"\x2026" && !n.empty()) {
+            names[i] = std::move(n);
+            rank[i] = guessed ? 1 : 0;
+        }
     }
     std::stable_sort(state.display_order.begin(), state.display_order.end(), [&](size_t a, size_t b) {
-        const std::wstring& na = names[a];
-        const std::wstring& nb = names[b];
-        if (na.empty() || nb.empty()) return !na.empty() && nb.empty();
-        int c = _wcsicmp(na.c_str(), nb.c_str());
+        if (rank[a] != rank[b]) return rank[a] < rank[b];
+        if (rank[a] == 2) return false;
+        int c = _wcsicmp(names[a].c_str(), names[b].c_str());
         return ascending ? (c < 0) : (c > 0);
     });
 }
@@ -106,7 +131,7 @@ void apply_sort(MftListState& state) {
     bool ascending = state.sort_ascending;
     if (column == 9) {
         std::sort(state.display_order.begin(), state.display_order.end());  // stable base for the unnamed
-        if (state.name_provider) apply_name_sort(state, ascending);
+        if (state.name_provider || state.guess_provider) apply_name_sort(state, ascending);
         return;
     }
     if ((column == 7 || column == 8) && state.meta_provider) {
@@ -216,7 +241,9 @@ void fill_disp_info(MftListState& state, NMLVDISPINFOW& info) {
     }
     case 9: {
         std::wstring name;
-        if (state.name_provider && state.name_provider(base_entry.file_id, true, name)) {
+        bool guessed = false;
+        if (row_name(state, base_entry, true, name, guessed)) {
+            if (guessed) name = L"~ " + name;  // a guess, never mistaken for a name (and greyed: on_custom_draw)
             wcsncpy(info.item.pszText, name.c_str(), static_cast<size_t>(info.item.cchTextMax) - 1);
             info.item.pszText[info.item.cchTextMax - 1] = L'\0';
         }
@@ -224,6 +251,40 @@ void fill_disp_info(MftListState& state, NMLVDISPINFOW& info) {
     }
     default:
         break;
+    }
+}
+
+// Greys a guessed Name cell. Every subitem gets a colour (the row's own one
+// otherwise), or the grey would carry over into the cells drawn after it. A
+// selected or hot row keeps the control's own text colour, which is the one that
+// reads on its highlight; the "~" still marks the guess. Paint only asks the
+// side-effect-free peek: no provider runs, nothing loads or allocates here.
+LRESULT on_custom_draw(MftListState& state, NMLVCUSTOMDRAW& cd) {
+    switch (cd.nmcd.dwDrawStage) {
+    case CDDS_PREPAINT:
+        return state.guess_shown ? CDRF_NOTIFYITEMDRAW : CDRF_DODEFAULT;
+    case CDDS_ITEMPREPAINT: {
+        state.item_text = cd.clrText;
+        const int row = static_cast<int>(cd.nmcd.dwItemSpec);
+        // uItemState's CDIS_SELECTED is not reliable for a list view: ask the control.
+        state.item_plain = (cd.nmcd.uItemState & CDIS_HOT) != 0 ||
+                           (ListView_GetItemState(cd.nmcd.hdr.hwndFrom, row, LVIS_SELECTED) & LVIS_SELECTED) != 0;
+        return CDRF_NOTIFYSUBITEMDRAW;
+    }
+    case CDDS_ITEMPREPAINT | CDDS_SUBITEM: {
+        cd.clrText = state.item_text;
+        const int row = static_cast<int>(cd.nmcd.dwItemSpec);
+        if (cd.iSubItem == 9 && !state.item_plain && row >= 0 && static_cast<size_t>(row) < row_count(state)) {
+            const size_t base_index = row_to_base_index(state, row);
+            if (base_index < state.data_gw2->mft_base_id_data_list.size()) {
+                const MftBaseIdData& e = state.data_gw2->mft_base_id_data_list[base_index];
+                if (state.guess_shown(e.base_id, e.file_id)) cd.clrText = castlemist::ui::kColSubtle;
+            }
+        }
+        return CDRF_NEWFONT;
+    }
+    default:
+        return CDRF_DODEFAULT;
     }
 }
 
@@ -351,6 +412,15 @@ void set_name_provider(HWND listview, NameProvider provider) {
     }
 }
 
+void set_guess_provider(HWND listview, GuessProvider provider, GuessShownPeek shown) {
+    MftListState* state = get_state(listview);
+    if (state != nullptr) {
+        state->guess_provider = std::move(provider);
+        state->guess_shown = std::move(shown);
+        InvalidateRect(listview, nullptr, TRUE);
+    }
+}
+
 void set_size_provider(HWND listview, SizeProvider provider) {
     MftListState* state = get_state(listview);
     if (state != nullptr) {
@@ -385,6 +455,10 @@ LRESULT handle_notify(HWND listview, NMHDR* notify) {
     if (notify->code == LVN_GETDISPINFOW) {
         fill_disp_info(*state, *reinterpret_cast<NMLVDISPINFOW*>(notify));
         return 0;
+    }
+
+    if (notify->code == NM_CUSTOMDRAW) {
+        return on_custom_draw(*state, *reinterpret_cast<NMLVCUSTOMDRAW*>(notify));
     }
 
     if (notify->code == LVN_ITEMCHANGED) {

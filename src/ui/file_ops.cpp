@@ -18,11 +18,14 @@
 #include <optional>
 #include <thread>
 
+#include "castlemist/db/archive_identity.h"
 #include "castlemist/db/index_builder.h"
+#include "castlemist/db/index_db.h"
 #include "castlemist/exportgltf/gltf_export.h"
 #include "castlemist/exportgltf/sky_export.h"
 #include "castlemist/exportgltf/world_dat_source.h"
 #include "castlemist/exportgltf/world_folder.h"
+#include "castlemist/extract/name_guess.h"
 #include "castlemist/format/struct_template.h"
 #include "castlemist/format/strs_keys.h"
 #include "castlemist/render/gw2bgfx_view.h"
@@ -31,6 +34,29 @@
 #include "castlemist/world/load_world.h"
 
 namespace castlemist::ui {
+
+void on_archive_installed() {
+    // Every index lookup from now on must come from a complete index of exactly this
+    // revision (N10): bind it, so an index of another archive or an unverified one
+    // stops answering instead of routing lookups to the wrong entries.
+    castlemist::db::bind_archive(castlemist::db::archive_identity_of(g_app->data_gw2).to_string());
+    // The content map is keyed the same way: one built from another archive stops
+    // answering (now, or on its next use once the fetch still reading it ends).
+    retire_stale_content_map();
+    // Guessed names are keyed by base_id, which means another entry in another archive.
+    reset_name_guesses();
+    // An index already open for another archive revision must not keep labelling
+    // this archive's entries from its cached maps.
+    std::string why;
+    if (g_app->index_loaded && !castlemist::db::usable_for_archive(&why)) {
+        reject_open_index();
+        if (g_app->hwnd_status_label)
+            SetWindowTextW(g_app->hwnd_status_label,
+                           (L"Index not used: " + utf8_to_wide(why) + L" Rebuild it with File > Build Index DB.")
+                               .c_str());
+    }
+    request_data_status_refresh();
+}
 
 bool load_dat_path(HWND hwnd, const wchar_t* path) {
     HCURSOR old_cursor = SetCursor(LoadCursorW(nullptr, IDC_WAIT));
@@ -48,9 +74,11 @@ bool load_dat_path(HWND hwnd, const wchar_t* path) {
         g_app->current_entry = ExtractedEntry{};
         g_app->has_loaded_entry = false;
         g_app->dat_loaded = true;
+        on_archive_installed();
 
         castlemist::mft::set_source(g_app->hwnd_list, g_app->data_gw2);
         castlemist::mft::set_name_provider(g_app->hwnd_list, name_for_files);
+        castlemist::mft::set_guess_provider(g_app->hwnd_list, guess_for_row, guess_shown_peek);
         castlemist::hex::set_data(g_app->hwnd_hex_before, nullptr, 0);
         castlemist::hex::set_data(g_app->hwnd_hex_after, nullptr, 0);
         castlemist::structtree::clear(g_app->hwnd_struct_tree);
@@ -67,8 +95,9 @@ bool load_dat_path(HWND hwnd, const wchar_t* path) {
         wchar_t title[512];
         swprintf(title, 512, L"castlemist - %ls (%zu assets)", path, g_app->data_gw2.mft_base_id_data_list.size());
         SetWindowTextW(hwnd, title);
+        // on_archive_installed() may have put "Index not used: ..." in the status label;
+        // nothing below overwrites it.
         ok = true;
-        request_data_status_refresh();
     } catch (const std::exception& e) {
         MessageBoxA(hwnd, e.what(), "Failed to load .dat", MB_ICONERROR);
     }
@@ -164,6 +193,9 @@ std::atomic<bool> g_index_cancel{false};
 std::atomic<bool> g_index_running{false};
 std::wstring g_index_out_path;
 std::string g_index_error;
+std::string g_index_db_utf8, g_index_dat_path;  // for a deferred publication
+std::string g_index_generation;  // the generation the build made: a deferred publication presents only it (R20 #2)
+bool g_index_publish_retried = false;
 
 void do_build_index(HWND hwnd) {
     if (g_index_running.load()) {
@@ -193,7 +225,12 @@ void do_build_index(HWND hwnd) {
         dat_w = path;
     }
 
+    // Default to the index this window has (or just refused) so a rebuild lands on it.
     wchar_t out[MAX_PATH] = L"gw2_index.db";
+    {
+        std::wstring def = castlemist::db::is_open() ? castlemist::db::path() : g_app->rejected_index_path;
+        if (!def.empty() && def.size() < MAX_PATH) wcsncpy_s(out, def.c_str(), _TRUNCATE);
+    }
     OPENFILENAMEW sfn{};
     sfn.lStructSize = sizeof(sfn);
     sfn.hwndOwner = hwnd;
@@ -219,15 +256,24 @@ void do_build_index(HWND hwnd) {
     // builds, it just cannot name each chunk's struct variant -- worth saying so
     // rather than silently producing a thinner index than the CLI would.
     opt.template_path = castlemist::tpl::source_path();
+    // The clue tables the name guesses read (shared textures, map props); they need the
+    // template too.
+    opt.clues = castlemist::extract::read_index_clues;
+    opt.clue_revision = castlemist::extract::kIndexClueRevision;
 
     g_index_out_path = out;
+    g_index_db_utf8 = opt.db_path;
+    g_index_dat_path = opt.dat_path;
+    g_index_publish_retried = false;
     g_index_error.clear();
+    g_index_generation.clear();
     g_index_cancel.store(false);
     g_index_running.store(true);
 
     if (opt.template_path.empty())
         SetWindowTextW(g_app->hwnd_status_label,
-                       L"Index build started (no struct template - chunk variants will be blank)...");
+                       L"Index build started (no struct template - chunk variants will be blank, and no name-guess "
+                       L"clues)...");
     else
         SetWindowTextW(g_app->hwnd_status_label, L"Index build started...");
 
@@ -236,33 +282,83 @@ void do_build_index(HWND hwnd) {
             PostMessageW(hwnd, WM_APP_INDEX_PROGRESS,
                          static_cast<WPARAM>(p.processed + p.skipped), static_cast<LPARAM>(p.total));
         };
-        std::string err;
-        bool ok = castlemist::db::build_index(opt, on_progress, &g_index_cancel, err);
-        g_index_error = ok ? std::string() : err;
+        const castlemist::db::BuildResult r = castlemist::db::build_index(opt, on_progress, &g_index_cancel);
+        g_index_error = r.message;
+        g_index_generation = r.generation_id;
         g_index_running.store(false);
-        PostMessageW(hwnd, WM_APP_INDEX_DONE, ok ? 1 : 0, 0);
+        PostMessageW(hwnd, WM_APP_INDEX_DONE, static_cast<WPARAM>(r.outcome), 0);
     }).detach();
 }
 
-void on_index_build_done(HWND hwnd, bool ok) {
-    if (!ok) {
-        std::wstring msg = L"Index build failed.";
-        if (!g_index_error.empty()) {
-            msg += L"\n\n";
-            msg.append(g_index_error.begin(), g_index_error.end());
-        }
-        SetWindowTextW(g_app->hwnd_status_label, L"Index build failed.");
-        MessageBoxW(hwnd, msg.c_str(), L"castlemist", MB_ICONERROR | MB_OK);
+void on_index_build_done(HWND hwnd, int outcome_raw) {
+    using castlemist::db::BuildOutcome;
+    const auto outcome = static_cast<BuildOutcome>(outcome_raw);
+    auto wide = [](const std::string& s) { return utf8_to_wide(s); };
+    // The complete index is built, but this window is one of the readers holding the
+    // file it replaces (Windows will not replace an open file). Let go of it and
+    // publish once; the index comes back from the new file.
+    bool reopen = false;
+    if (outcome == BuildOutcome::PendingPromotion && !g_index_publish_retried && castlemist::db::is_open() &&
+        _wcsicmp(castlemist::db::path().c_str(), g_index_out_path.c_str()) == 0) {
+        g_index_publish_retried = true;
+        castlemist::db::close();
+        g_app->index_loaded = false;
+        g_index_running.store(true);
+        SetWindowTextW(g_app->hwnd_status_label, L"Index built; publishing it...");
+        g_index_cancel.store(false);
+        std::thread([hwnd, db = g_index_db_utf8, dat = g_index_dat_path, gen = g_index_generation]() {
+            // Only the generation this build made; another builder's must not be presented
+            // under this build's name. Cancellable up to the rename.
+            const castlemist::db::BuildResult r = castlemist::db::publish_index(db, dat, gen, nullptr, &g_index_cancel);
+            g_index_error = r.message;
+            g_index_running.store(false);
+            PostMessageW(hwnd, WM_APP_INDEX_DONE, static_cast<WPARAM>(r.outcome), 0);
+        }).detach();
         return;
     }
-    if (g_index_cancel.load()) {
+    reopen = g_index_publish_retried;
+    switch (outcome) {
+    case BuildOutcome::Completed: break;
+    case BuildOutcome::Cancelled:
         SetWindowTextW(g_app->hwnd_status_label,
-                       L"Index build cancelled - partial index saved, re-run to resume.");
+                       L"Index build cancelled - the published index is untouched; build again to resume.");
+        if (reopen) load_index_path(hwnd, g_index_out_path.c_str());
+        request_data_status_refresh();
         return;
+    case BuildOutcome::ReplacedUnverified: {
+        // The new index is in place but could not be read back: do not claim the old one is
+        // untouched, and do not call the new one good. Opening it re-checks it.
+        SetWindowTextW(g_app->hwnd_status_label, L"Index replaced but not verified - build again to re-check it.");
+        std::wstring msg = L"The new index replaced the old one, but it could not be read back to verify it.";
+        if (!g_index_error.empty()) msg += L"\n\n" + wide(g_index_error);
+        msg += L"\n\nRun File > Build Index DB again on the same file: it re-checks the index and reads nothing "
+               L"it does not need to.";
+        MessageBoxW(hwnd, msg.c_str(), L"castlemist", MB_ICONWARNING | MB_OK);
+        if (reopen) load_index_path(hwnd, g_index_out_path.c_str());
+        request_data_status_refresh();
+        return;
+    }
+    case BuildOutcome::PendingPromotion: {
+        SetWindowTextW(g_app->hwnd_status_label, L"Index built but not published: the file is in use.");
+        std::wstring msg = wide(g_index_error);
+        MessageBoxW(hwnd, msg.c_str(), L"castlemist", MB_ICONWARNING | MB_OK);
+        if (reopen) load_index_path(hwnd, g_index_out_path.c_str());  // the old one is still there
+        request_data_status_refresh();
+        return;
+    }
+    case BuildOutcome::Failed: {
+        std::wstring msg = L"Index build failed. The published index is untouched.";
+        if (!g_index_error.empty()) msg += L"\n\n" + wide(g_index_error);
+        SetWindowTextW(g_app->hwnd_status_label, L"Index build failed.");
+        MessageBoxW(hwnd, msg.c_str(), L"castlemist", MB_ICONERROR | MB_OK);
+        if (reopen) load_index_path(hwnd, g_index_out_path.c_str());
+        request_data_status_refresh();
+        return;
+    }
     }
     SetWindowTextW(g_app->hwnd_status_label, L"Index build finished.");
     request_data_status_refresh();
-    if (MessageBoxW(hwnd, L"Index built. Open it now?", L"castlemist", MB_ICONQUESTION | MB_YESNO) == IDYES)
+    if (reopen || MessageBoxW(hwnd, L"Index built. Open it now?", L"castlemist", MB_ICONQUESTION | MB_YESNO) == IDYES)
         load_index_path(hwnd, g_index_out_path.c_str());
     // Then the game names for the Name column and name search (content map first, if it isn't built yet).
     download_all_names(hwnd, true);
@@ -288,6 +384,8 @@ void do_load_template(HWND hwnd) {
     }
     SetWindowTextW(g_app->hwnd_status_label, L"Struct template loaded.");
     request_data_status_refresh();
+    // Guesses made with the old template, and rows it could not read, are asked again.
+    on_struct_template_installed();
 
     // The "Structure" tab is a pure function of (current bytes, current
     // template) -- unlike the model/map surfaces it needs no re-extraction,
@@ -843,6 +941,32 @@ void on_vrchat_model_done(HWND hwnd, LPARAM lparam) {
 
 // Only one skybox export at a time.
 std::atomic<bool> g_skybox_export_running{false};
+/// Set when the app closes during a skybox export (R24 M1): write_skybox stops
+/// at its next file, or its next wait for a file another program holds.
+std::atomic<bool> g_skybox_export_cancel{false};
+/// The skybox export's worker (R24 M1): tracked, not detached, so the close
+/// prompt and the shutdown wait cover it and a normal exit joins it.
+std::thread g_skybox_export_thread;
+
+bool skybox_export_running() { return g_skybox_export_running.load(); }
+
+void cancel_skybox_export() { g_skybox_export_cancel = true; }
+
+bool wait_skybox_export(int ms) {
+    const auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(ms);
+    while (g_skybox_export_running.load()) {
+        if (std::chrono::steady_clock::now() >= until) {
+            // Still writing: the process ends without CRT teardown (application.cpp);
+            // a joinable std::thread must not reach a destructor then.
+            if (g_skybox_export_thread.joinable()) g_skybox_export_thread.detach();
+            return false;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    // The flag is the worker's last action: the join returns at once.
+    if (g_skybox_export_thread.joinable()) g_skybox_export_thread.join();
+    return true;
+}
 
 // "Export Skybox (Map)...": the dat stage (parse the env chunk, decode the sky
 // textures) runs here on the UI thread, which owns g_app->data_gw2; the bake and
@@ -914,25 +1038,37 @@ void do_export_skybox_map(HWND hwnd) {
 
     const std::string parentUtf8 = wide_to_utf8(parent), nameUtf8 = wide_to_utf8(stem);
     SetWindowTextW(g_app->hwnd_status_label, L"Baking the skybox...");
+    // The previous worker has finished (its flag is clear): join it before reuse.
+    if (g_skybox_export_thread.joinable()) g_skybox_export_thread.join();
+    g_skybox_export_cancel = false;
+    opt.cancel = &g_skybox_export_cancel;
     g_skybox_export_running = true;
-    std::thread([hwnd, inputs, parentUtf8, nameUtf8, opt]() {
-        sky::SkyExportReport rep;
+    g_skybox_export_thread = std::thread([hwnd, inputs, parentUtf8, nameUtf8, opt]() {
+        // Nothing may reach std::terminate from the worker.
         try {
-            rep = sky::write_skybox(*inputs, parentUtf8, nameUtf8, opt);
-        } catch (const std::exception& e) {
-            rep = {};
-            rep.error = e.what();
+            sky::SkyExportReport rep;
+            try {
+                rep = sky::write_skybox(*inputs, parentUtf8, nameUtf8, opt);
+            } catch (const std::exception& e) {
+                rep = {};
+                rep.error = e.what();
+            }
+            auto* result = new sky::SkyExportReport(std::move(rep));
+            if (!PostMessageW(hwnd, WM_APP_SKYBOX_EXPORT_DONE, 0, reinterpret_cast<LPARAM>(result))) delete result;
+        } catch (...) {
         }
-        auto* result = new sky::SkyExportReport(std::move(rep));
-        if (!PostMessageW(hwnd, WM_APP_SKYBOX_EXPORT_DONE, 0, reinterpret_cast<LPARAM>(result))) delete result;
-        g_skybox_export_running = false;
-    }).detach();
+        g_skybox_export_running = false;   // the last thing the worker does (wait_skybox_export)
+    });
 }
 
 void on_skybox_export_done(HWND hwnd, LPARAM lparam) {
     std::unique_ptr<castlemist::exportgltf::sky::SkyExportReport> owned(
         reinterpret_cast<castlemist::exportgltf::sky::SkyExportReport*>(lparam));
     const auto& r = *owned;
+    if (r.cancelled) {   // the app is closing (R24 M1): no dialog
+        SetWindowTextW(g_app->hwnd_status_label, L"Skybox export cancelled.");
+        return;
+    }
     if (!r.ok) {
         SetWindowTextW(g_app->hwnd_status_label, L"Skybox export failed.");
         const std::string why = r.error == "no sky" ? std::string("This map has no sky to export.") : r.error;

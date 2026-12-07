@@ -152,22 +152,35 @@ int lod_target_submesh() {
 }
 
 // Repopulate the LOD combo + reduced-tex checkbox to reflect the current submesh
-// selection ("All" shows the max LOD range and an unchecked box as a neutral start).
+// selection. "All" lists the model's levels (LOD 0.., then "Far stand-in"..; one
+// shown at a time) with the shown one selected, and an unchecked box as a neutral
+// start; one submesh lists its own index sets.
 void refresh_lod_controls() {
     if (g_app == nullptr) return;
     int sub = lod_target_submesh();
-    int nlod = (sub < 0) ? castlemist::render::max_lod_count() : castlemist::render::submesh_lod_count(sub);
+    int nlod = (sub < 0) ? castlemist::render::lod_level_count() : castlemist::render::submesh_lod_count(sub);
     if (nlod < 1) nlod = 1;
     SendMessageW(g_app->hwnd_lod_combo, CB_RESETCONTENT, 0, 0);
     for (int i = 0; i < nlod; ++i) {
-        wchar_t b[24];
-        swprintf(b, 24, L"LOD %d", i);
+        wchar_t b[48];
+        if (sub < 0 && i < castlemist::render::lod_level_count())
+            MultiByteToWideChar(CP_UTF8, 0, castlemist::render::lod_level_label(i), -1, b, 48);
+        else
+            swprintf(b, 48, L"LOD %d", i);
         SendMessageW(g_app->hwnd_lod_combo, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(b));
     }
-    int curLod = (sub < 0) ? 0 : castlemist::render::submesh_lod(sub);
+    int curLod = (sub < 0) ? castlemist::render::lod_level() : castlemist::render::submesh_lod(sub);
     SendMessageW(g_app->hwnd_lod_combo, CB_SETCURSEL, std::min(curLod, nlod - 1), 0);
     bool reduced = (sub >= 0) && castlemist::render::submesh_tex_reduced(sub);
     SendMessageW(g_app->hwnd_tex_reduced, BM_SETCHECK, reduced ? BST_CHECKED : BST_UNCHECKED, 0);
+    update_lod_control_state();
+}
+
+void update_lod_control_state() {
+    if (g_app == nullptr) return;
+    const LodControlState st = lod_control_state(g_app->bgfx_view_active, castlemist::render::lod_side_by_side());
+    if (g_app->hwnd_lod_combo) EnableWindow(g_app->hwnd_lod_combo, st.combo ? TRUE : FALSE);
+    if (g_app->hwnd_lod_side) EnableWindow(g_app->hwnd_lod_side, st.sideBySide ? TRUE : FALSE);
 }
 
 // Rebuild the submesh selector for a freshly loaded model.

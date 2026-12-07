@@ -4,6 +4,7 @@
 #include "detail/particle_browser.h"
 #include "detail/texture_gallery.h"
 
+#include "castlemist/core/write_atomic.h"
 #include "castlemist/fx/fx_math.h"
 
 #include <cctype>
@@ -80,23 +81,20 @@ const char* spawn_shape_meaning(uint8_t s) {
 
 bool save_index(const std::filesystem::path& path, const std::string& fingerprint, uint32_t scannedUpTo,
                 const std::vector<ModelRow>& rows) {
-    const std::filesystem::path tmp = path.string() + ".tmp";
-    {
-        std::ofstream f(tmp, std::ios::binary | std::ios::trunc);
-        if (!f) return false;
-        auto u32 = [&](uint32_t v) { f.write(reinterpret_cast<const char*>(&v), 4); };
-        f.write(kIndexMagic, 4);
-        u32(kIndexVersion);
-        u32(static_cast<uint32_t>(fingerprint.size()));
-        f.write(fingerprint.data(), static_cast<std::streamsize>(fingerprint.size()));
-        u32(scannedUpTo);
-        u32(static_cast<uint32_t>(rows.size()));
-        for (const ModelRow& r : rows) f.write(reinterpret_cast<const char*>(&r), sizeof r);
-        if (!f) return false;
-    }
-    std::error_code ec;
-    std::filesystem::rename(tmp, path, ec);
-    return !ec;
+    // The same bytes as before, published through the shared atomic writer (core/write_atomic.h,
+    // C2 item 3) instead of a fixed "<path>.tmp".
+    std::string f;
+    auto put = [&](const void* p, size_t n) { f.append(static_cast<const char*>(p), n); };
+    auto u32 = [&](uint32_t v) { put(&v, 4); };
+    put(kIndexMagic, 4);
+    u32(kIndexVersion);
+    u32(static_cast<uint32_t>(fingerprint.size()));
+    put(fingerprint.data(), fingerprint.size());
+    u32(scannedUpTo);
+    u32(static_cast<uint32_t>(rows.size()));
+    for (const ModelRow& r : rows) put(&r, sizeof r);
+    std::string why;
+    return castlemist::core::write_atomic(path, f, why);
 }
 
 bool load_index(const std::filesystem::path& path, const std::string& fingerprint, uint32_t& scannedUpTo,

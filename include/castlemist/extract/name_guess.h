@@ -1,0 +1,307 @@
+/// @file
+/// @brief A guessed name for a model the game's API cannot name.
+/// @ingroup extract
+///
+/// Most models in a Gw2.dat are not the asset of any item, skin or other object
+/// the public API names, so the main list's Name column is blank for them. The
+/// files still carry clues: artist-authored material and mesh labels, the rig a
+/// piece binds to, its size. guess_model_name() turns those clues into a short
+/// label and says what it was based on.
+///
+/// A guess is never a name. Callers mark it as one wherever it is shown (the list
+/// prefixes "~" and greys it) and never store it with real names (the API name
+/// cache, exports).
+///
+/// Clue priority, strongest first (guess_model_name() takes the first that yields
+/// something; a clue that yields only generic tokens yields nothing):
+///   1. Artist labels: material and mesh names, minus generic tool tokens
+///      (AmatShader12, polysurface, lod, pasted__, ...). A sibling (2) never replaces
+///      a label: when one passes the N = kSiblingMaxModels cutoff the text shows both,
+///      "bow (like: Verdant Bow)" (owner decision on review R25 M3).
+///   2. Sibling: another model, named by a skin or mount skin, that shares rarely
+///      shared textures with this one ("like: Astralaria"). From the index's
+///      model_textures table, one candidate per other model, ranked by how many of
+///      the model's texture entries it shares and how rare they are (best_sibling).
+///      Without a label it must pass kSiblingRule. Never skills, which share generic
+///      effect textures; the cheap form (an API object listing the texture itself)
+///      only ever found those.
+///   3. Map usage: the maps that place this model ("prop from Lion's Arch", or "prop
+///      in 4 maps"), from the index's map_models table. Map files of one API map
+///      count once; when not every map file was looked at the count is of map
+///      entries, and says so.
+///   4. Shape: what the geometry and rig say ("worn piece (female body rig)",
+///      "rigged model (146 bones)", "large prop"). Only the bone count separates a
+///      rigged model from a prop: whether a mesh counts as skinned differs between
+///      the parse and the preview (the preview binds rigid meshes to bone 0).
+/// No clue that survives filtering means no guess: an empty text, never filler.
+///
+/// The file's own clues come from one producer, read_guess_clues(): a bounded reader
+/// of the MODL metadata (mesh and material names, stored mesh bounds, the skeleton's
+/// bone count or rig reference), never the full model extractor. The list's
+/// background worker and the selected model both use it, so selecting a row never
+/// changes its guess except to add the rig trait the preview has already loaded.
+/// The sibling and map clues come from the index (the same reader fills its tables
+/// at build time: read_index_clues()); guess_with_index_clues() ranks them against
+/// the file's own guess.
+
+#pragma once
+
+#include <atomic>
+#include <cstdint>
+#include <span>
+#include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
+
+#include <nlohmann/json_fwd.hpp>
+
+#include "castlemist/native/gw2dat.h"
+
+namespace castlemist::db {
+struct EntryClues;
+}
+
+namespace castlemist::extract {
+
+
+/// What a guess was based on.
+enum class GuessSource { None, Sibling, ArtistLabel, MapUsage, Shape, LabelAndSibling };
+
+/// Another model that shares texture entries with this one, and the API name of the
+/// object that names it: one per other model (review R25 M3 -- two models that share
+/// one texture each are two candidates, never one "two-texture" match).
+struct GuessSibling {
+    std::string name;      ///< The object's API name (UTF-8); empty entries are ignored.
+    std::string kind;      ///< "Skin", "Mount skin", ... for the reason text.
+    uint32_t model = 0;    ///< The other model's baseId (the tie-break; 0 = not given).
+    /// Per distinct texture entry the two models share: how many models use it in all
+    /// (both included, so >= 2). Entries used by more than the cutoff are left out.
+    std::vector<uint32_t> users;
+    uint32_t texture_file_id = 0;  ///< The rarest shared texture, for the reason (0 = not given).
+    uint32_t name_order = 0;       ///< Last tie-break: the caller's order of the names.
+};
+
+/// The sibling tier's N: a texture counts only when at most this many models use it
+/// (the model included). Chosen on the retail index by leave-one-out over the models a
+/// skin already names (docs: the cm/index-clues reports).
+inline constexpr uint32_t kSiblingMaxModels = 10;
+
+/// When a sibling may name a model that has no artist label (review R25 M3).
+enum class SiblingRule : uint8_t {
+    /// One shared texture entry at most kSiblingMaxModels models use.
+    AnyRare,
+    /// Two or more shared texture entries (each used by <= kSiblingMaxModels) of which
+    /// one is used by <= 3 models; or one texture entry only the two models use.
+    Strict,
+};
+
+/// The rule for models without a label, chosen on the held-out analysis
+/// (index_clues_dat.sibling_tier_analysis, retail archive 2026-12-06, all 200,398
+/// models, N = 10): of the 4,324 models a skin or mount skin names that have no label,
+/// AnyRare guessed 2,448 (56.6%) and named the model's own object in 43.7% of them;
+/// Strict guessed 1,083 (25.0%) at 31.1%. Of the 126,650 unnamed models without a
+/// label, AnyRare reaches 1.3% and Strict 0.1%. Strict is both less precise and far
+/// narrower, so AnyRare it is. With a label, a sibling only has to pass AnyRare to be
+/// shown beside it.
+inline constexpr SiblingRule kSiblingRule = SiblingRule::AnyRare;
+
+/// Whether @p s passes @p rule.
+bool sibling_passes(const GuessSibling& s, SiblingRule rule);
+
+/// The strongest sibling that passes @p rule, or nullptr: the most shared texture
+/// entries, then the rarest one, then the fewest uses in all, then the lowest model
+/// baseId, then name_order. Deterministic for any input order. Siblings without a
+/// usable name are skipped.
+const GuessSibling* best_sibling(const std::vector<GuessSibling>& siblings, SiblingRule rule);
+
+/// A map that places the model.
+struct GuessMap {
+    std::string name;       ///< The map's API name, or a stand-in ("map file 12345").
+    bool named = false;     ///< `name` is the map's API name, not a stand-in.
+    uint32_t placements = 1;  ///< How many times the map places the model.
+    /// The map's API id when named: map files of one map count as one map (review R25
+    /// L1). 0 = not known.
+    uint32_t map_id = 0;
+    uint32_t entry = 0;     ///< The map file's baseId: an unnamed one counts on its own.
+};
+
+/// What the geometry and rig say about a model.
+struct ModelShape {
+    bool known = false;            ///< False when nothing below was measured.
+    uint32_t meshes = 0;           ///< Submeshes.
+    uint32_t inline_bones = 0;     ///< Bones of the model's own skeleton.
+    uint32_t external_rig = 0;     ///< fileId of the rig it binds to (0 = none).
+    /// Bounding-box extent in model units (~inches), from the meshes' stored bounds.
+    float size[3] = {0, 0, 0};
+    /// What the external rig's bones show, when it was read: "female body",
+    /// "male body", "tail"; empty when unknown.
+    std::string rig_trait;
+};
+
+/// Everything guess_model_name() looks at. Strings are as the file or API gave
+/// them; the rules clean and filter them.
+struct NameClues {
+    std::vector<GuessSibling> siblings;
+    std::vector<std::string> material_names;  ///< ModelMeshDataV66.materialName per mesh.
+    std::vector<std::string> mesh_names;      ///< ModelMeshDataV66.meshName per mesh (detokenized).
+    std::vector<GuessMap> maps;               ///< Map files that place the model (some of them).
+    uint32_t map_total = 0;                   ///< Map files that place it in all (0 = maps.size()).
+    bool map_total_capped = false;            ///< map_total is a lower bound.
+    ModelShape shape;
+};
+
+/// A guess: the label to show (without any marker) and why.
+struct NameGuess {
+    GuessSource source = GuessSource::None;
+    std::string text;    ///< Empty = no guess.
+    std::string reason;  ///< e.g. "material name 'KiteCityBoat_02:PlankGreen'".
+    bool empty() const { return text.empty(); }
+};
+
+/// The rules (see the file comment). Pure: no I/O, no globals.
+NameGuess guess_model_name(const NameClues& clues);
+
+/// The guess once the index's clues are known: @p file_guess is guess_model_name() of
+/// the file's own clues (labels, shape), and the siblings and maps rank around it as
+/// in guess_model_name(): a label (with a sibling beside it when one passes AnyRare),
+/// else a sibling that passes kSiblingRule, else a map, else the shape. Equal to
+/// guess_model_name() of all the clues together.
+NameGuess guess_with_index_clues(const NameGuess& file_guess, const std::vector<GuessSibling>& siblings,
+                                 const std::vector<GuessMap>& maps, uint32_t map_total = 0,
+                                 bool map_total_capped = false);
+
+/// Content types whose API name may name a sibling: skins and mount skins, the objects
+/// that name one model's look. Items and outfits (which list many models), skills
+/// (which share generic effect textures), maps and achievements may not. In the retail
+/// leave-one-out the models a sibling could be checked against were all named by
+/// these two kinds.
+bool sibling_kind_allowed(uint32_t content_type);
+
+/// One material name as a readable label ("KiteCityBoat_02:PlankGreen" ->
+/// "Kite City Boat"), or empty when it is only generic tool output, empty,
+/// non-ASCII or otherwise not text.
+///
+/// Input contract (both label functions): @p raw is the bytes the file stores. An
+/// embedded NUL ends it (the file stores C strings), and only the first 256 bytes
+/// are read: a longer input is judged by its first 256 bytes, not rejected. Maya
+/// and tool defaults (pCube1, polySurface12, lambert3, blinn1, phong2,
+/// initialShadingGroup, ...) yield nothing in any letter case or digit suffix.
+std::string material_label(std::string_view raw);
+
+/// One detokenized mesh name as a label ("ballooncrate"), or empty when generic
+/// ("polysurface", "lod", "clothstaticw", ...) or not lowercase letters. Same input
+/// contract as material_label().
+std::string mesh_label(std::string_view raw);
+
+/// What a rig's bone names show: "female body" (a Breasts bone), "male body" (a
+/// Beard bone), "tail", or empty. Names may carry the "bone:" prefix.
+std::string rig_trait_from_bones(const std::vector<std::string>& bone_names);
+
+// ---- the bounded MODL reader (the only clue producer)
+
+/// Limits of the guess reader. The size caps hold before anything is allocated.
+/// Measured on the 200,398 MODL entries of a retail Gw2.dat index (2026-12-05):
+/// stored size median 15 KB, p99 0.93 MB, p99.99 9.5 MB, largest 21.2 MB;
+/// decompressed median 32 KB, p99 1.7 MB, p99.95 7.7 MB, largest 37.2 MB. 8 MiB for
+/// both keeps all but the 83 largest entries (0.04%), whose rows get no guess; their
+/// own selection still gets one from the bytes the preview already holds. The cap
+/// also bounds a read in flight, which closing the window waits for (decompression
+/// cannot be interrupted): read and decompress take about 0.2 s at 4.2 MB, 0.6 s at
+/// 8.3 MB and 1.1-1.2 s at 15.2 MB (release build, 2026-12-05), and peak memory is
+/// about three times the cap (stored, CRC-stripped and decompressed copies).
+struct GuessReadLimits {
+    uint64_t max_raw_bytes = 8ull << 20;           ///< Stored entry size (MftData::size).
+    uint64_t max_decompressed_bytes = 8ull << 20;  ///< Size the stream header declares.
+    uint32_t max_chunks = 64;     ///< Retail MODLs carry at most 8 chunks.
+    uint32_t max_meshes = 4096;   ///< GEOM meshes walked (count above: rejected).
+    uint32_t max_bones = 4096;    ///< Bones walked (as the extractor: more are not read).
+    uint64_t max_work = 200000;   ///< Checked reads in all; past it the read stops.
+    uint32_t max_placements = 1000000;  ///< Elements of one map prop array (index clues).
+    /// Distinct rows one clue read may gather: texture fileIds of a model, models of a
+    /// map. Checked as they accumulate (review R25 M4), so an entry over it stops early
+    /// (OverBudget) instead of building the whole set first.
+    uint32_t max_clue_textures = UINT32_MAX;
+    uint32_t max_clue_models = UINT32_MAX;
+};
+
+/// What a guess read came to.
+enum class GuessRead {
+    Ok,          ///< Clues read.
+    NotModel,    ///< Not a PF packfile of type MODL.
+    NoMeshes,    ///< A MODL without GEOM meshes (an animation bank, ...): nothing to guess from.
+    TooLarge,    ///< A size over GuessReadLimits, refused before allocating.
+    Malformed,   ///< A span, pointer, count or chunk that runs past the data.
+    OverBudget,  ///< More meshes or reads than GuessReadLimits allows.
+    Unsupported, ///< The struct template lacks a type the reader needs.
+    ReadFailed,  ///< The archive read or the decompression failed.
+    Cancelled,   ///< Stopped by the caller's cancel flag.
+};
+
+/// A short word for a GuessRead ("ok", "too large", ...), for logs and tests.
+const char* guess_read_name(GuessRead r);
+
+/// The clues of one decompressed MODL: mesh and material names per mesh, the
+/// union of the meshes' stored bounds (meshes with vertices only), and the
+/// skeleton's bone count or external rig. No vertex, index, cloth, animation,
+/// effect or material data is read; every read is bounds-checked; the walk stops at
+/// @p limits. @p tpl is the struct template (castlemist::tpl). Pure: no I/O.
+GuessRead read_guess_clues(std::span<const uint8_t> modl, const nlohmann::json& tpl, NameClues& out,
+                           const GuessReadLimits& limits = {});
+
+/// The rig trait (rig_trait_from_bones) of one decompressed rig MODL, read like
+/// read_guess_clues(): only the bone names (64 bytes of each).
+GuessRead read_guess_rig_trait(std::span<const uint8_t> modl, const nlohmann::json& tpl, std::string& trait,
+                               const GuessReadLimits& limits = {});
+
+// ---- the index's clue reader (db::ClueReader): textures and map props
+
+/// The revision of read_index_clues() (db::BuildOptions::clue_revision). Every clue row
+/// records it with the struct template's digest; a build whose reader or template differs
+/// reads those entries again (review R25 H1). Bump it whenever the reader can answer
+/// differently for the same bytes and template.
+inline constexpr const char* kIndexClueRevision = "2";
+
+/// The texture fileIds (distinct, ascending) the materials of a decompressed MODL list:
+/// permutation 0's materials' textures, as the model extractor reads them. Same reader
+/// and checks as read_guess_clues(); a MODL without materials is Ok with none.
+///
+/// A template that names the chunk but not a struct a nonempty array needs is
+/// Unsupported (not Ok with none); a nonempty array whose pointer is null, or a root
+/// field past the end of its own chunk, is Malformed (review R25 L2). An absent field
+/// or an empty array is Ok with none.
+GuessRead read_model_textures(std::span<const uint8_t> modl, const nlohmann::json& tpl, std::vector<uint32_t>& out,
+                              const GuessReadLimits& limits = {});
+
+/// The models a decompressed mapc's props place, as (model fileId, placements) ascending
+/// by fileId: prp2's propArray, propAnimArray and propMetaArray (one each) and
+/// propInstanceArray (one plus its extra transforms), as Extractor::parseMapProps reads
+/// them. A map without a prp2 chunk is Ok with none. Missing structs, null arrays and
+/// root fields past the chunk as read_model_textures().
+GuessRead read_map_models(std::span<const uint8_t> mapc, const nlohmann::json& tpl,
+                          std::vector<std::pair<uint32_t, uint32_t>>& out, const GuessReadLimits& limits = {});
+
+/// The limits the index build reads clues with: no size caps (it holds the decompressed
+/// entry already), a larger work budget for big maps, and the builder's per-entry row
+/// caps (db::kMaxClueTextures, db::kMaxCluePlacements) enforced while reading.
+GuessReadLimits index_clue_limits();
+
+/// The clue reader the index builder runs (castlemist::db::ClueReader): textures of a
+/// "MODL", placements of a "mapc", status Ok / Unsupported (the template lacks the
+/// chunk's struct) / Failed (anything else), never throws.
+void read_index_clues(const std::string& container, const std::vector<uint8_t>& bytes, const nlohmann::json& tpl,
+                      castlemist::db::EntryClues& out);
+
+/// An archive entry's stored bytes -> its decompressed bytes, refusing a declared
+/// size over @p limits before allocating it. @p compressed is the entry's
+/// compression flag. Pure: no I/O.
+GuessRead decompress_for_guess(std::span<const uint8_t> raw, bool compressed, std::vector<uint8_t>& out,
+                               const GuessReadLimits& limits = {});
+
+/// Read and decompress one entry for a guess: refuses a stored size over the cap
+/// before reading, then decompress_for_guess(). Opens its own file handle, so it is
+/// safe on any thread. @p cancel, when given, is checked between the steps.
+GuessRead read_entry_for_guess(const std::string& dat_path, const MftData& entry, std::vector<uint8_t>& out,
+                               const GuessReadLimits& limits = {}, const std::atomic<bool>* cancel = nullptr);
+
+} // namespace castlemist::extract

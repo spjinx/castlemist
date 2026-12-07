@@ -90,7 +90,7 @@ uint32_t& colour_of(int which) {
 }
 
 const castlemist::cmap::Palette* palette_of(int which) {
-    if (!g_lk || content_map_building() || !castlemist::cmap::built()) return nullptr;
+    if (!g_lk || content_map_building() || !content_map_current()) return nullptr;
     const rp::RacePalettes p = rp::race_palettes(g_lk->manifest.race, g_lk->manifest.gender);
     const uint32_t uid = which == 0 ? p.skin : which <= 2 ? p.hair : which == 3 ? p.eye : which == 4 ? p.pattern : p.glow;
     return uid ? castlemist::cmap::palette(uid) : nullptr;
@@ -175,7 +175,7 @@ void start_thumbs() {
     const int tab = g_lk->tab;
     // Colours resolve here: palettes are read on the UI thread only.
     rp::AssemblyOptions opt;
-    if (!content_map_building() && castlemist::cmap::built())
+    if (!content_map_building() && content_map_current())
         rp::apply_look(opt, g_lk->look, g_lk->manifest.race, g_lk->manifest.gender);
     else
         opt.face = g_lk->look.face, opt.hair = g_lk->look.hair, opt.ears = g_lk->look.ears;
