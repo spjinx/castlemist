@@ -29,6 +29,8 @@
 
 #include <nlohmann/json.hpp>
 
+#include "castlemist/native/dxbc_ir.hpp"
+
 namespace castlemist::model {
 
 using nlohmann::json;
@@ -52,7 +54,7 @@ struct Mesh {
     uint32_t materialIndex = 0;
     // ModelMeshDataV66.flags. Bit 2 (0x4) is set on every mesh named "lod" (token 0x11EC)
     // measured (2026-10-21, 10 Mists models): a low-detail stand-in covering the model's
-    // bounds, textured from a shared atlas -- see world_lods.h kMeshFlagLodProxy.
+    // bounds, textured from a shared atlas -- see extract/model_lod_view.h kMeshFlagLodProxy.
     uint32_t flags = 0;
     bool hasTangents = false;
     std::vector<Vertex> vertices;
@@ -154,6 +156,9 @@ struct MatTexture {
     uint32_t flags = 0;     // textureFlags
     uint8_t  uvIndex = 0;   // uvPSInputIndex (which UV channel)
     uint8_t  uvAnimId = 0;  // uvAnimId: the clips' uvAnimData entry that moves this texture's UVs
+    // blitId (token64 name, "propmata".."propmatf" on map props, 0 = not replaceable): a map placement's
+    // blitTextures[] swaps this texture (2026-11-10, Comosus Isle's rock tops; see MapProp::blit)
+    uint64_t blitId = 0;
 };
 struct MatConstant {
     uint32_t name = 0;      // token32 hash of the constant name
@@ -712,6 +717,8 @@ struct GeosetRaw {
     uint32_t fvf = 0;
     uint32_t vertexCount = 0;
     uint32_t materialIndex = 0;
+    /// @brief ModelMeshDataV66.flags, as Mesh::flags (0x4, 0x1: LOD stand-ins).
+    uint32_t flags = 0;
     /// @brief `vertexCount * DDI_STRIDE(fvf)` bytes, verbatim.
     std::vector<uint8_t> vertexBytes;
     /// @brief LOD0 indices, 16-bit as stored. Index 0 of ::lodIndices.
@@ -1200,6 +1207,24 @@ inline void classifyShader(AmatShader& sh) {
     sh.hasDiscard = dxbcHasDiscard(d.data() + p, cs);
     sh.hasTextureDiscard = sh.hasDiscard && dxbcHasTextureDiscard(d.data() + p, cs);
     sh.alphaIsConstant = dxbcAlphaIsConstant(d.data() + p, cs);
+}
+
+/// classifyShader with the four DXBC flags taken from the native decoder (dxbc_ir.hpp,
+/// legacy* predicates) instead of the raw token scanners above, which stay the reference.
+/// Proven equal to classifyShader over 1865 distinct shaders (every shader of 31 AMATs plus loose
+/// blobs on disk; not dat-wide) (WP01, 2026-11-19: 0 disagreements on any flag; tests/test_native_dxbc_ir.cpp re-checks the
+/// fixtures). NOT the live path yet: extractAmat still calls classifyShader, so effect
+/// selection is unchanged; switching is a one-line change once a dat-wide census agrees.
+/// Returns false (and keeps the scanner answers) when the decoder stops on an unhandled opcode.
+inline bool classifyShaderIR(AmatShader& sh) {
+    classifyShader(sh);  // uniform-table facts, and the scanner flags as the fallback
+    castlemist::dxbc::Program p = castlemist::dxbc::decodeBgfx(sh.dxbc.data(), sh.dxbc.size());
+    if (!p.complete) return false;
+    sh.writesNormalEncode = castlemist::dxbc::legacyWritesNormalEncode(p);
+    sh.hasDiscard = castlemist::dxbc::legacyHasDiscard(p);
+    sh.hasTextureDiscard = sh.hasDiscard && castlemist::dxbc::legacyHasTextureDiscard(p);
+    sh.alphaIsConstant = castlemist::dxbc::legacyAlphaIsConstant(p);
+    return true;
 }
 
 // --------------------------------------------------------------------------
@@ -1866,6 +1891,43 @@ public:
         float innerAngle = 0, outerAngle = 0;           ///< as stored (spot)
         uint64_t group = 0;                             ///< its light group's guid
         int curve = -1;                                 ///< index into MapLights::curves of its group's first curve
+        // WP07: the rest of the record, as stored.
+        int groupIndex = -1;                            ///< index into MapLights::groups
+        uint32_t textureFile = 0;                       ///< spot `textureName` (fileId, 0 = none)
+        uint32_t shadowFile = 0;                        ///< spot `shadowData->shadowFilename` (fileId, 0 = none)
+        /// spot `lodData[2]` (PackMapSpotLod*), as stored; meaning UNPROVEN.
+        struct Lod { float distance = 0; uint32_t flags = 0, lightFlags = 0; uint8_t color[3] = {};
+                     float intensity = 0, nearDist = 0, farDist = 0, innerAngle = 0, outerAngle = 0; };
+        std::vector<Lod> lods;
+    };
+    /// @brief A `lght` point or spot light group (WP07): its guid (the key `laye` lights[] names),
+    ///        broadId, its curves (a range of MapLights::curves) and its lights.
+    struct MapLightGroup {
+        uint64_t guid = 0;
+        bool spot = false;
+        uint32_t broadId = 0;
+        int firstCurve = -1, curveCount = 0;
+        uint32_t lights = 0;
+    };
+    /// @brief One `lght` portal light (PackMapPortalLight*), as stored (WP07; meaning UNPROVEN).
+    struct MapPortalLight {
+        uint64_t guid = 0;
+        uint32_t broadId = 0;
+        std::vector<float> points;                      ///< x,y,z triples, map space
+        struct Data { float fadeCamera = 0, fadeLight = 0, lighten = 0, darken = 0; };
+        std::vector<Data> data;
+    };
+    /// @brief One `lght` volume light (PackMapVolumeLight*), as stored (WP07; meaning UNPROVEN).
+    ///        The images' pixel bytes are not kept (only their size).
+    struct MapVolumeLight {
+        uint64_t guid = 0;
+        std::string name;
+        float position[3] = {}, extents[3] = {}, rotation[3] = {};
+        float intensities[2] = {}, pack[4] = {};
+        uint32_t flags = 0, broadId = 0;
+        std::vector<float> floodPoints;                 ///< x,y,z triples, map space
+        struct Image { uint32_t file = 0; uint32_t dims[2] = {0, 0}; uint32_t format = 0; uint32_t bytes = 0; };
+        std::vector<Image> images;
     };
     /// @brief The map's `lght` chunk (2026-10-25): point and spot lights by group, each group
     ///        with its flicker curves. Portal and volume lights are counted, not read.
@@ -1874,6 +1936,10 @@ public:
         std::vector<MapPointLight> lights;
         std::vector<MapLightCurve> curves;
         uint32_t portalLights = 0, volumeLights = 0;
+        std::vector<MapLightGroup> groups;              ///< WP07: point groups, then spot groups
+        std::vector<MapPortalLight> portals;            ///< WP07
+        std::vector<MapVolumeLight> volumes;            ///< WP07
+        uint32_t maxBroadId = 0, maxLightVsConstants = 0;   ///< WP07, as stored
     };
 
     /// @brief The map's `laye` chunk (PackMapLayers*, 2026-10-25): the layer ids of props (by prp2
@@ -1930,6 +1996,76 @@ public:
         out.portalLights = fieldArray(root, "portalLights", h).n;
         out.volumeLights = fieldArray(root, "volumeLights", h).n;
         auto f3 = [&](size_t p, float v[3]) { for (int k = 0; k < 3; ++k) v[k] = rdf(p + 4ull * k); };
+        // A word / dword field by name (0 when absent).
+        auto rdWordOrDword = [&](const std::string& t, const char* name, size_t base) -> uint32_t {
+            size_t o; json wf;
+            if (!fieldOffset(t, name, o, wf)) return 0;
+            const std::string k = wf.value("kind", std::string());
+            return k == "word" ? rd16(base + o) : k == "dword" ? rd32(base + o) : 0;
+        };
+        out.maxBroadId = rdWordOrDword(root, "maxBroadId", h);
+        out.maxLightVsConstants = rdWordOrDword(root, "maxLightVsConstants", h);
+        auto qword = [&](const std::string& t, const char* name, size_t base) -> uint64_t {
+            size_t o; json qf;
+            return fieldOffset(t, name, o, qf) && qf.value("kind", std::string()) == "qword" ? rd64(base + o) : 0;
+        };
+        auto float3s = [&](const std::string& t, const char* name, size_t base, std::vector<float>& dst) {
+            const FieldArray a = fieldArray(t, name, base);
+            if (a.stride == 12)
+                for (uint32_t k = 0; k < 3 * a.n && k < 3000000; ++k) dst.push_back(rdf(a.base + 4ull * k));
+        };
+        {   // WP07: portal lights, as stored
+            const FieldArray pl = fieldArray(root, "portalLights", h);
+            for (uint32_t i = 0; i < pl.n && i < 100000; ++i) {
+                const size_t e = pl.base + (size_t)i * pl.stride;
+                MapPortalLight P;
+                P.guid = qword(pl.type, "guid", e);
+                P.broadId = rdWordOrDword(pl.type, "broadId", e);
+                float3s(pl.type, "points", e, P.points);
+                const FieldArray pd = fieldArray(pl.type, "portalData", e);
+                for (uint32_t k = 0; k < pd.n && k < 4096; ++k) {
+                    const size_t de = pd.base + (size_t)k * pd.stride;
+                    P.data.push_back({rdFloat1(pd.type, "fadeCamera", de), rdFloat1(pd.type, "fadeLight", de),
+                                      rdFloat1(pd.type, "lighten", de), rdFloat1(pd.type, "darken", de)});
+                }
+                out.portals.push_back(std::move(P));
+            }
+        }
+        {   // WP07: volume lights, as stored (image pixels not kept)
+            const FieldArray vl = fieldArray(root, "volumeLights", h);
+            for (uint32_t i = 0; i < vl.n && i < 100000; ++i) {
+                const size_t e = vl.base + (size_t)i * vl.stride;
+                MapVolumeLight V;
+                V.guid = qword(vl.type, "guid", e);
+                size_t o; json vf;
+                if (fieldOffset(vl.type, "name", o, vf) && vf.value("kind", std::string()) == "wchar_ptr")
+                    V.name = readWString(follow(e + o));
+                if (fieldOffset(vl.type, "position", o, vf)) f3(e + o, V.position);
+                if (fieldOffset(vl.type, "extents", o, vf)) f3(e + o, V.extents);
+                if (fieldOffset(vl.type, "rotation", o, vf)) f3(e + o, V.rotation);
+                if (fieldOffset(vl.type, "intensities", o, vf)) { V.intensities[0] = rdf(e + o); V.intensities[1] = rdf(e + o + 4); }
+                if (fieldOffset(vl.type, "pack", o, vf)) for (int k = 0; k < 4; ++k) V.pack[k] = rdf(e + o + 4 * k);
+                V.flags = rdWordOrDword(vl.type, "flags", e);
+                V.broadId = rdWordOrDword(vl.type, "broadId", e);
+                float3s(vl.type, "floodPoints", e, V.floodPoints);
+                const FieldArray im = fieldArray(vl.type, "images", e);
+                for (uint32_t k = 0; k < im.n && k < 4096; ++k) {
+                    const size_t ie = im.base + (size_t)k * im.stride;
+                    MapVolumeLight::Image I;
+                    if (fieldOffset(im.type, "filename", o, vf) && vf.value("kind", std::string()) == "filename")
+                        I.file = decodeFilenameAt(ie + o);
+                    if (fieldOffset(im.type, "dims", o, vf)) { I.dims[0] = rd32(ie + o); I.dims[1] = rd32(ie + o + 4); }
+                    I.format = rdWordOrDword(im.type, "format", ie);
+                    {   // the pixel array's length only (byte elements; fieldArray needs a known stride)
+                        size_t io; json ij;
+                        if (fieldOffset(im.type, "image", io, ij) && ij.value("kind", std::string()) == "array_ptr")
+                            I.bytes = rd32(ie + io);
+                    }
+                    V.images.push_back(I);
+                }
+                out.volumes.push_back(std::move(V));
+            }
+        }
         for (const auto& [arrayName, spot] : {std::pair<const char*, bool>{"pointLights", false}, {"spotLights", true}}) {
             const FieldArray groups = fieldArray(root, arrayName, h);
             size_t oGuid = 0; json fj;
@@ -1937,6 +2073,10 @@ public:
             for (uint32_t g = 0; g < groups.n && g < 100000; ++g) {
                 const size_t ge = groups.base + (size_t)g * groups.stride;
                 const int firstCurve = int(out.curves.size());
+                MapLightGroup G;
+                G.guid = hGuid ? rd64(ge + oGuid) : 0;
+                G.spot = spot;
+                G.broadId = rdWordOrDword(groups.type, "broadId", ge);
                 const FieldArray cs = fieldArray(groups.type, "curves", ge);
                 for (uint32_t c = 0; c < cs.n && c < 64; ++c) {
                     const size_t ce = cs.base + (size_t)c * cs.stride;
@@ -1952,11 +2092,17 @@ public:
                     out.curves.push_back(k);
                 }
                 const FieldArray ls = fieldArray(groups.type, "lights", ge);
+                G.firstCurve = cs.n ? firstCurve : -1;
+                G.curveCount = int(out.curves.size()) - firstCurve;
+                G.lights = ls.n;
+                const int groupIndex = int(out.groups.size());
+                out.groups.push_back(G);
                 for (uint32_t i = 0; i < ls.n && i < 100000; ++i) {
                     const size_t e = ls.base + (size_t)i * ls.stride;
                     MapPointLight L;
                     L.spot = spot;
                     L.group = hGuid ? rd64(ge + oGuid) : 0;
+                    L.groupIndex = groupIndex;
                     L.curve = cs.n ? firstCurve : -1;
                     size_t o;
                     if (fieldOffset(ls.type, "position", o, fj)) f3(e + o, L.position);
@@ -1970,10 +2116,640 @@ public:
                         if (fieldOffset(ls.type, "upDirection", o, fj)) f3(e + o, L.upDirection);
                         L.innerAngle = rdFloat1(ls.type, "innerAngle", e);
                         L.outerAngle = rdFloat1(ls.type, "outerAngle", e);
+                        // WP07: the spot's texture, shadow file and LOD records, as stored.
+                        if (fieldOffset(ls.type, "textureName", o, fj) && fj.value("kind", std::string()) == "filename")
+                            L.textureFile = decodeFilenameAt(e + o);
+                        if (fieldOffset(ls.type, "shadowData", o, fj) && fj.value("kind", std::string()) == "ptr" &&
+                            fj.contains("target") && fj["target"].is_object()) {
+                            const std::string st = fj["target"].value("struct", std::string());
+                            const size_t sp = follow(e + o);
+                            size_t so; json sf;
+                            if (sp && fieldOffset(st, "shadowFilename", so, sf)) L.shadowFile = decodeFilenameAt(sp + so);
+                        }
+                        if (fieldOffset(ls.type, "lodData", o, fj) && fj.value("kind", std::string()) == "array" &&
+                            fj.contains("element") && fj["element"].is_object()) {
+                            const std::string lt = fj["element"].value("struct", std::string());
+                            const int lsz = typeSize(lt), cnt = fj.value("count", 0);
+                            for (int k = 0; lsz > 0 && k < cnt && k < 16; ++k) {
+                                const size_t le = e + o + (size_t)k * lsz;
+                                MapPointLight::Lod d;
+                                d.distance = rdFloat1(lt, "distance", le);
+                                d.flags = rdWordOrDword(lt, "flags", le);
+                                d.lightFlags = rdWordOrDword(lt, "lightFlags", le);
+                                size_t co; json cf;
+                                if (fieldOffset(lt, "color", co, cf)) for (int c = 0; c < 3; ++c) d.color[c] = d_[le + co + c];
+                                d.intensity = rdFloat1(lt, "intensity", le);
+                                d.nearDist = rdFloat1(lt, "nearDist", le);
+                                d.farDist = rdFloat1(lt, "farDist", le);
+                                d.innerAngle = rdFloat1(lt, "innerAngle", le);
+                                d.outerAngle = rdFloat1(lt, "outerAngle", le);
+                                L.lods.push_back(d);
+                            }
+                        }
                     }
                     out.lights.push_back(L);
                 }
             }
+        }
+        return out;
+    }
+
+    /// @brief The map's `cube` chunk (PackMapCubeMapV*, WP07): the map's own cubemap samples and the
+    ///        params array, as stored. Field meaning beyond the names is UNPROVEN; samples and params
+    ///        are kept as two arrays (how a sample picks its params is not read).
+    struct MapCubeMaps {
+        bool present = false;                  ///< the map has a cube chunk with a template root
+        uint16_t version = 0;
+        struct Sample {
+            float position[3] = {};            ///< map space
+            /// fileIds (0 = none): day/night x default/script x normal/hiRes, the `filename*` fields
+            uint32_t dayDefault = 0, nightDefault = 0, dayScript = 0, nightScript = 0;
+            uint32_t dayDefaultHiRes = 0, nightDefaultHiRes = 0, dayScriptHiRes = 0, nightScriptHiRes = 0;
+            uint64_t envId = 0;                ///< `envID` as stored
+        };
+        struct Params {
+            uint32_t modulateColor = 0;        ///< dword as stored (byte order UNPROVEN)
+            float brightness = 0, contrast = 0;
+            uint32_t blurPasses = 0;
+            std::string envVolume;             ///< `envVolume` wchar string
+        };
+        std::vector<Sample> samples;
+        std::vector<Params> params;
+    };
+
+    MapCubeMaps parseMapCubeMaps() {
+        MapCubeMaps out;
+        std::string root; uint16_t ver = 0;
+        const size_t c = findChunk("cube", &root, &ver);
+        if (!c || root.empty()) return out;
+        out.present = true;
+        out.version = ver;
+        json fj;
+        auto file = [&](const std::string& t, const char* name, size_t base) -> uint32_t {
+            size_t o;
+            return fieldOffset(t, name, o, fj) && fj.value("kind", std::string()) == "filename" ? decodeFilenameAt(base + o) : 0;
+        };
+        const FieldArray sa = fieldArray(root, "sampleArray", c);
+        for (uint32_t i = 0; i < sa.n && i < 100000; ++i) {
+            const size_t e = sa.base + (size_t)i * sa.stride;
+            MapCubeMaps::Sample s;
+            size_t o;
+            if (fieldOffset(sa.type, "position", o, fj) && fj.value("kind", std::string()) == "float3")
+                for (int k = 0; k < 3; ++k) s.position[k] = rdf(e + o + 4 * k);
+            s.dayDefault = file(sa.type, "filenameDayDefault", e);
+            s.nightDefault = file(sa.type, "filenameNightDefault", e);
+            s.dayScript = file(sa.type, "filenameDayScript", e);
+            s.nightScript = file(sa.type, "filenameNightScript", e);
+            s.dayDefaultHiRes = file(sa.type, "filenameDayDefaultHiRes", e);
+            s.nightDefaultHiRes = file(sa.type, "filenameNightDefaultHiRes", e);
+            s.dayScriptHiRes = file(sa.type, "filenameDayScriptHiRes", e);
+            s.nightScriptHiRes = file(sa.type, "filenameNightScriptHiRes", e);
+            if (fieldOffset(sa.type, "envID", o, fj) && fj.value("kind", std::string()) == "qword") s.envId = rd64(e + o);
+            out.samples.push_back(s);
+        }
+        const FieldArray pa = fieldArray(root, "paramsArray", c);
+        for (uint32_t i = 0; i < pa.n && i < 100000; ++i) {
+            const size_t e = pa.base + (size_t)i * pa.stride;
+            MapCubeMaps::Params p;
+            p.modulateColor = rdDword(pa.type, "modulateColor", e);
+            p.brightness = rdFloat1(pa.type, "brightness", e);
+            p.contrast = rdFloat1(pa.type, "contrast", e);
+            p.blurPasses = rdDword(pa.type, "blurPasses", e);
+            size_t o;
+            if (fieldOffset(pa.type, "envVolume", o, fj) && fj.value("kind", std::string()) == "wchar_ptr")
+                p.envVolume = readWString(follow(e + o));
+            out.params.push_back(std::move(p));
+        }
+        return out;
+    }
+
+    // ---- WP13: the map chunks dcal, msn, area, audi, surf and the env spawn lists, read by template name, as
+    //      stored. Every meaning beyond the field names is UNPROVEN (docs/research/gw2-map-audio.md). ----
+
+    /// @brief A filename array (array_ptr of `filename`): the fileIds (0 = a null entry), at most @p cap.
+    std::vector<uint32_t> filenameArray(const std::string& t, const char* name, size_t base, uint32_t cap = 4096) {
+        std::vector<uint32_t> out;
+        size_t o; json fj;
+        if (!fieldOffset(t, name, o, fj) || fj.value("kind", std::string()) != "array_ptr") return out;
+        uint32_t n = 0;
+        const size_t a = arrayAt(base + o, n);
+        if (!a || (uint64_t)a + (uint64_t)n * ptr_ > n_) return out;
+        for (uint32_t k = 0; k < n && k < cap; ++k) out.push_back(decodeFilenameAt(a + (size_t)k * ptr_));
+        return out;
+    }
+    /// @brief A `filename` field's fileId (0 when absent or null).
+    uint32_t filenameField(const std::string& t, const char* name, size_t base) {
+        size_t o; json fj;
+        return fieldOffset(t, name, o, fj) && fj.value("kind", std::string()) == "filename" ? decodeFilenameAt(base + o) : 0;
+    }
+    /// @brief A float2 / float3 field by name into @p v (left unchanged when absent).
+    void rdFloatN(const std::string& t, const char* name, size_t base, float* v, int n) const {
+        size_t o; json fj;
+        if (fieldOffset(t, name, o, fj)) for (int k = 0; k < n; ++k) v[k] = rdf(base + o + 4ull * k);
+    }
+    /// @brief A qword field by name (0 when absent).
+    uint64_t rdQword(const std::string& t, const char* name, size_t base) const {
+        size_t o; json fj;
+        return fieldOffset(t, name, o, fj) && fj.value("kind", std::string()) == "qword" ? rd64(base + o) : 0;
+    }
+    /// @brief A byte field by name (0 when absent).
+    uint8_t rdByteField(const std::string& t, const char* name, size_t base) const {
+        size_t o; json fj;
+        return fieldOffset(t, name, o, fj) && fj.value("kind", std::string()) == "byte" ? rd8(base + o) : 0;
+    }
+    /// @brief A wchar_ptr field by name ("" when absent or null).
+    std::string rdWName(const std::string& t, const char* name, size_t base) const {
+        size_t o; json fj;
+        return fieldOffset(t, name, o, fj) && fj.value("kind", std::string()) == "wchar_ptr" ? readWString(follow(base + o)) : std::string();
+    }
+
+    /// @brief The `dcal` chunk (PackMapDecals*, WP13): the map's projected decals, as stored.
+    struct MapDecals {
+        bool present = false;
+        uint16_t version = 0;
+        struct Decal {
+            float position[3] = {}, extents[3] = {}, rotation[3] = {};
+            float uvScale0[2] = {1, 1}, uvOffset0[2] = {}, uvScale1[2] = {1, 1}, uvOffset1[2] = {}, gridSize[2] = {};
+            uint32_t material = 0;                  ///< materialFilename (AMAT fileId)
+            std::vector<uint32_t> textures;         ///< textureFilenames, in stored order
+            uint32_t flags = 0;
+            float animTranslation[2] = {}, animScaleRangeX[2] = {}, animScaleRangeY[2] = {}, animScaleSpeed[2] = {};
+            float animRotation = 0, surfaceBias = 0;
+            std::vector<std::pair<uint32_t, std::array<float, 4>>> constants;   ///< constantTokens[k], constantValues[k]
+            std::vector<float> positions, normals;  ///< vertices[] position / normal (xyz each), as stored
+            std::vector<uint16_t> indices;
+            std::vector<uint64_t> propIds;
+            uint8_t projection = 0;
+            uint64_t surfaceId = 0, id = 0;
+        };
+        std::vector<Decal> decals;
+    };
+
+    MapDecals parseMapDecals() {
+        MapDecals out;
+        std::string root; uint16_t ver = 0;
+        const size_t c = findChunk("dcal", &root, &ver);
+        if (!c || root.empty()) return out;
+        out.present = true;
+        out.version = ver;
+        const FieldArray da = fieldArray(root, "decals", c);
+        for (uint32_t i = 0; i < da.n && i < 200000; ++i) {
+            const size_t e = da.base + (size_t)i * da.stride;
+            const std::string& t = da.type;
+            MapDecals::Decal d;
+            rdFloatN(t, "position", e, d.position, 3);
+            rdFloatN(t, "extents", e, d.extents, 3);
+            rdFloatN(t, "rotation", e, d.rotation, 3);
+            rdFloatN(t, "textureScaleUV0", e, d.uvScale0, 2);
+            rdFloatN(t, "textureOffsetUV0", e, d.uvOffset0, 2);
+            rdFloatN(t, "textureScaleUV1", e, d.uvScale1, 2);
+            rdFloatN(t, "textureOffsetUV1", e, d.uvOffset1, 2);
+            rdFloatN(t, "gridSize", e, d.gridSize, 2);
+            d.material = filenameField(t, "materialFilename", e);
+            d.textures = filenameArray(t, "textureFilenames", e, 64);
+            d.flags = rdDword(t, "flags", e);
+            rdFloatN(t, "animTranslation", e, d.animTranslation, 2);
+            rdFloatN(t, "animScaleRangeX", e, d.animScaleRangeX, 2);
+            rdFloatN(t, "animScaleRangeY", e, d.animScaleRangeY, 2);
+            rdFloatN(t, "animScaleSpeed", e, d.animScaleSpeed, 2);
+            d.animRotation = rdFloat1(t, "animRotation", e);
+            d.surfaceBias = rdFloat1(t, "surfaceBias", e);
+            {
+                const FieldArray tk = fieldArray(t, "constantTokens", e), tv = fieldArray(t, "constantValues", e);
+                for (uint32_t k = 0; k < tk.n && k < tv.n && k < 256 && tk.stride == 4 && tv.stride == 16; ++k) {
+                    std::array<float, 4> v{};
+                    for (int q = 0; q < 4; ++q) v[q] = rdf(tv.base + 16ull * k + 4ull * q);
+                    d.constants.emplace_back(rd32(tk.base + 4ull * k), v);
+                }
+            }
+            {
+                const FieldArray va = fieldArray(t, "vertices", e);
+                size_t po = 0, no = 0; json fj;
+                const bool hp = fieldOffset(va.type, "position", po, fj), hn = fieldOffset(va.type, "normal", no, fj);
+                for (uint32_t k = 0; hp && k < va.n && k < 65536; ++k) {
+                    const size_t ve = va.base + (size_t)k * va.stride;
+                    for (int q = 0; q < 3; ++q) d.positions.push_back(rdf(ve + po + 4ull * q));
+                    for (int q = 0; q < 3; ++q) d.normals.push_back(hn ? rdf(ve + no + 4ull * q) : 0.f);
+                }
+                const FieldArray ia = fieldArray(t, "indices", e);
+                for (uint32_t k = 0; ia.stride == 2 && k < ia.n && k < 3u * 65536u; ++k) d.indices.push_back(rd16(ia.base + 2ull * k));
+                const FieldArray pa = fieldArray(t, "propIds", e);
+                for (uint32_t k = 0; pa.stride == 8 && k < pa.n && k < 4096; ++k) d.propIds.push_back(rd64(pa.base + 8ull * k));
+            }
+            d.projection = rdByteField(t, "projection", e);
+            d.surfaceId = rdQword(t, "surfaceId", e);
+            d.id = rdQword(t, "id", e);
+            out.decals.push_back(std::move(d));
+        }
+        return out;
+    }
+
+    /// @brief The `msn` chunk (MapMission*, WP13): interestPoint[] {position, forward, description}, as stored.
+    struct MapMission {
+        bool present = false;
+        uint16_t version = 0;
+        struct Point { float position[3] = {}, forward[3] = {}; std::string description; };
+        std::vector<Point> points;
+    };
+
+    MapMission parseMapMission() {
+        MapMission out;
+        std::string root; uint16_t ver = 0;
+        const size_t c = findChunk("msn", &root, &ver);
+        if (!c || root.empty()) return out;
+        out.present = true;
+        out.version = ver;
+        const FieldArray pa = fieldArray(root, "interestPoint", c);
+        for (uint32_t i = 0; i < pa.n && i < 100000; ++i) {
+            const size_t e = pa.base + (size_t)i * pa.stride;
+            MapMission::Point p;
+            rdFloatN(pa.type, "position", e, p.position, 3);
+            rdFloatN(pa.type, "forward", e, p.forward, 3);
+            p.description = rdWName(pa.type, "description", e);
+            out.points.push_back(std::move(p));
+        }
+        return out;
+    }
+
+    /// @brief The `area` chunk (PackMapAreas*, WP13): areas {token, type, floor, flags, polygon {points, height},
+    ///        volume {portals, position, extents, pointInterior, pointExterior}} and areaTools, as stored.
+    struct MapAreas {
+        bool present = false;
+        uint16_t version = 0;
+        struct Portal { float position[3] = {}, extents[3] = {}, rotation[3] = {}; };
+        struct Area {
+            uint64_t token = 0; uint8_t type = 0, floor = 0; uint32_t flags = 0;
+            std::vector<float> points;              ///< polygon.points, xyz triples
+            float height = 0;                       ///< polygon.height
+            std::vector<Portal> portals;            ///< volume.portals
+            float position[3] = {}, extents[3] = {}, pointInterior[3] = {}, pointExterior[3] = {};   ///< volume.*
+        };
+        struct Tool { std::string annotation; float renderOffset = 0; };
+        std::vector<Area> areas;
+        std::vector<Tool> tools;
+    };
+
+    MapAreas parseMapAreas() {
+        MapAreas out;
+        std::string root; uint16_t ver = 0;
+        const size_t c = findChunk("area", &root, &ver);
+        if (!c || root.empty()) return out;
+        out.present = true;
+        out.version = ver;
+        const FieldArray aa = fieldArray(root, "areas", c);
+        for (uint32_t i = 0; i < aa.n && i < 100000; ++i) {
+            const size_t e = aa.base + (size_t)i * aa.stride;
+            const std::string& t = aa.type;
+            MapAreas::Area a;
+            a.token = rdQword(t, "token", e);
+            a.type = rdByteField(t, "type", e);
+            a.floor = rdByteField(t, "floor", e);
+            a.flags = rdDword(t, "flags", e);
+            size_t o; json fj;
+            if (fieldOffset(t, "polygon", o, fj) && fj.value("kind", std::string()) == "struct") {
+                const std::string pt = fj.value("type", std::string());
+                const FieldArray pp = fieldArray(pt, "points", e + o);
+                for (uint32_t k = 0; pp.stride == 12 && k < pp.n && k < 100000; ++k)
+                    for (int q = 0; q < 3; ++q) a.points.push_back(rdf(pp.base + 12ull * k + 4ull * q));
+                a.height = rdFloat1(pt, "height", e + o);
+            }
+            if (fieldOffset(t, "volume", o, fj) && fj.value("kind", std::string()) == "struct") {
+                const std::string vt = fj.value("type", std::string());
+                const size_t v = e + o;
+                const FieldArray pa = fieldArray(vt, "portals", v);
+                for (uint32_t k = 0; k < pa.n && k < 10000; ++k) {
+                    const size_t pe = pa.base + (size_t)k * pa.stride;
+                    MapAreas::Portal p;
+                    rdFloatN(pa.type, "position", pe, p.position, 3);
+                    rdFloatN(pa.type, "extents", pe, p.extents, 3);
+                    rdFloatN(pa.type, "rotation", pe, p.rotation, 3);
+                    a.portals.push_back(p);
+                }
+                rdFloatN(vt, "position", v, a.position, 3);
+                rdFloatN(vt, "extents", v, a.extents, 3);
+                rdFloatN(vt, "pointInterior", v, a.pointInterior, 3);
+                rdFloatN(vt, "pointExterior", v, a.pointExterior, 3);
+            }
+            out.areas.push_back(std::move(a));
+        }
+        const FieldArray ta = fieldArray(root, "areaTools", c);
+        for (uint32_t i = 0; i < ta.n && i < 100000; ++i) {
+            const size_t e = ta.base + (size_t)i * ta.stride;
+            out.tools.push_back({rdWName(ta.type, "annotation", e), rdFloat1(ta.type, "renderOffset", e)});
+        }
+        return out;
+    }
+
+    /// @brief The `audi` chunk (MapAudio*, WP13): the four ambient AMSPs, the audio regions and the deps, as stored.
+    struct MapAudio {
+        bool present = false;
+        uint16_t version = 0;
+        uint32_t ambientDaySurface = 0, ambientDayUnderwater = 0, ambientNightSurface = 0, ambientNightUnderwater = 0;
+        struct Region {
+            uint32_t regionType = 0, overrideMode = 0;
+            uint32_t sourceDay = 0, ambientDay = 0, sourceNight = 0, ambientNight = 0, interior = 0;   ///< AMSP fileIds
+            float exteriorVolume = 0; uint32_t priority = 0;
+            std::vector<float> points;              ///< xyz triples
+            float position[3] = {}, orientation[3] = {};
+            float fadeBand = 0, height = 0, radius = 0;
+            uint64_t guid = 0; uint32_t flags = 0;
+        };
+        std::vector<Region> regions;
+        std::vector<std::string> regionTools;       ///< audioRegionTools[].annotation
+        std::vector<std::pair<uint32_t, uint32_t>> deps;   ///< audioDepArray (dependency fileId, flags)
+    };
+
+    MapAudio parseMapAudio() {
+        MapAudio out;
+        std::string root; uint16_t ver = 0;
+        const size_t c = findChunk("audi", &root, &ver);
+        if (!c || root.empty()) return out;
+        out.present = true;
+        out.version = ver;
+        out.ambientDaySurface = filenameField(root, "filenameAmbientDaySurface", c);
+        out.ambientDayUnderwater = filenameField(root, "filenameAmbientDayUnderwater", c);
+        out.ambientNightSurface = filenameField(root, "filenameAmbientNightSurface", c);
+        out.ambientNightUnderwater = filenameField(root, "filenameAmbientNightUnderwater", c);
+        const FieldArray ra = fieldArray(root, "audioRegions", c);
+        for (uint32_t i = 0; i < ra.n && i < 100000; ++i) {
+            const size_t e = ra.base + (size_t)i * ra.stride;
+            const std::string& t = ra.type;
+            MapAudio::Region r;
+            r.regionType = rdDword(t, "regionType", e);
+            r.overrideMode = rdDword(t, "overrideMode", e);
+            r.sourceDay = filenameField(t, "filenameSourceDay", e);
+            r.ambientDay = filenameField(t, "filenameAmbientDay", e);
+            r.sourceNight = filenameField(t, "filenameSourceNight", e);
+            r.ambientNight = filenameField(t, "filenameAmbientNight", e);
+            r.interior = filenameField(t, "filenameInterior", e);
+            r.exteriorVolume = rdFloat1(t, "exteriorVolume", e);
+            r.priority = rdDword(t, "priority", e);
+            const FieldArray pp = fieldArray(t, "points", e);
+            for (uint32_t k = 0; pp.stride == 12 && k < pp.n && k < 100000; ++k)
+                for (int q = 0; q < 3; ++q) r.points.push_back(rdf(pp.base + 12ull * k + 4ull * q));
+            rdFloatN(t, "position", e, r.position, 3);
+            rdFloatN(t, "orientation", e, r.orientation, 3);
+            r.fadeBand = rdFloat1(t, "fadeBand", e);
+            r.height = rdFloat1(t, "height", e);
+            r.radius = rdFloat1(t, "radius", e);
+            r.guid = rdQword(t, "guid", e);
+            r.flags = rdDword(t, "flags", e);
+            out.regions.push_back(std::move(r));
+        }
+        const FieldArray ta = fieldArray(root, "audioRegionTools", c);
+        for (uint32_t i = 0; i < ta.n && i < 100000; ++i) out.regionTools.push_back(rdWName(ta.type, "annotation", ta.base + (size_t)i * ta.stride));
+        const FieldArray dp = fieldArray(root, "audioDepArray", c);
+        for (uint32_t i = 0; i < dp.n && i < 100000; ++i) {
+            const size_t e = dp.base + (size_t)i * dp.stride;
+            out.deps.emplace_back(filenameField(dp.type, "dependency", e), rdDword(dp.type, "flags", e));
+        }
+        return out;
+    }
+
+    /// @brief The `surf` chunk (MapSurfaces*, WP13, report-only): attributes {Id, Sound, flags}, the tools' names
+    ///        and the terrain / prop override counts, as stored. The sound token -> AMSP link is UNPROVEN.
+    struct MapSurfaces {
+        bool present = false;
+        uint16_t version = 0;
+        struct Attribute { uint64_t id = 0, sound = 0; uint32_t flags = 0; std::string name, category; };
+        std::vector<Attribute> attributes;          ///< attributeData[k] with toolData[k]'s name / category when present
+        uint32_t terrainOverrides = 0, propOverrides = 0;
+    };
+
+    MapSurfaces parseMapSurfaces() {
+        MapSurfaces out;
+        std::string root; uint16_t ver = 0;
+        const size_t c = findChunk("surf", &root, &ver);
+        if (!c || root.empty()) return out;
+        out.present = true;
+        out.version = ver;
+        const FieldArray aa = fieldArray(root, "attributeData", c);
+        const FieldArray ta = fieldArray(root, "toolData", c);
+        for (uint32_t i = 0; i < aa.n && i < 100000; ++i) {
+            const size_t e = aa.base + (size_t)i * aa.stride;
+            MapSurfaces::Attribute a;
+            a.id = rdQword(aa.type, "Id", e);
+            a.sound = rdQword(aa.type, "Sound", e);
+            a.flags = rdDword(aa.type, "flags", e);
+            if (i < ta.n) {
+                const size_t te = ta.base + (size_t)i * ta.stride;
+                a.name = rdWName(ta.type, "name", te);
+                a.category = rdWName(ta.type, "category", te);
+            }
+            out.attributes.push_back(std::move(a));
+        }
+        out.terrainOverrides = fieldArray(root, "terrainArray", c).n;
+        out.propOverrides = fieldArray(root, "propArray", c).n;
+        return out;
+    }
+
+    /// @brief The env chunk's spawn lists and audio tokens per env block (WP13): dataGlobal, each dataLocalArray
+    ///        entry and each dataOverrideArray entry. spawns -> spawnGroups[] -> spawns[] (PackMapEnvDataSpawnModelData*)
+    ///        and spawns -> targets[]; audio[] -> token. As stored; what the client spawns from them is UNPROVEN.
+    struct MapEnvSpawns {
+        bool present = false;                       ///< an env chunk with a template root
+        uint16_t envVersion = 0;
+        struct Model {
+            uint32_t spawnRange[2] = {}, lifeSpan[2] = {};
+            float scaleRange[2] = {}, heightRange[2] = {}, rotXRange[2] = {}, rotYRange[2] = {}, rotZRange[2] = {};
+            float probability = 0, delay = 0;
+            uint32_t flags = 0;
+            uint64_t animSequence = 0;
+            uint32_t modelFile = 0;
+            uint32_t maxConcurrent = 0;
+        };
+        struct Block {
+            std::string kind;                       ///< "global" | "local" | "override"
+            int index = 0;                          ///< position in its array (0 for global)
+            std::string name;                       ///< the block's `name`
+            std::vector<std::vector<Model>> groups; ///< spawnGroups[g].spawns
+            std::vector<uint64_t> targets;          ///< spawns.targets
+            std::vector<uint64_t> audio;            ///< audio[k].token
+        };
+        std::vector<Block> blocks;                  ///< only blocks with spawn groups, targets or audio tokens
+    };
+
+    MapEnvSpawns parseMapEnvSpawns() {
+        MapEnvSpawns out;
+        std::string root; uint16_t ver = 0;
+        const size_t env = findChunk("env", &root, &ver);
+        if (!env || root.empty()) return out;
+        out.present = true;
+        out.envVersion = ver;
+        auto subType = [](const json& fj, const char* key) -> std::string {
+            return (fj.contains(key) && fj[key].is_object()) ? fj[key].value("struct", std::string()) : std::string();
+        };
+        auto readBlock = [&](const std::string& bt, size_t b, MapEnvSpawns::Block& B) {
+            B.name = rdWName(bt, "name", b);
+            size_t o; json fj;
+            if (fieldOffset(bt, "spawns", o, fj) && fj.value("kind", std::string()) == "ptr") {
+                const std::string st = subType(fj, "target");
+                const size_t s = st.empty() ? 0 : follow(b + o);
+                if (s) {
+                    const FieldArray ga = fieldArray(st, "spawnGroups", s);
+                    for (uint32_t g = 0; g < ga.n && g < 4096; ++g) {
+                        const size_t ge = ga.base + (size_t)g * ga.stride;
+                        const FieldArray ma = fieldArray(ga.type, "spawns", ge);
+                        std::vector<MapEnvSpawns::Model> models;
+                        for (uint32_t k = 0; k < ma.n && k < 4096; ++k) {
+                            const size_t me = ma.base + (size_t)k * ma.stride;
+                            const std::string& mt = ma.type;
+                            MapEnvSpawns::Model m;
+                            size_t fo; json ff;
+                            if (fieldOffset(mt, "spawnRange", fo, ff)) { m.spawnRange[0] = rd32(me + fo); m.spawnRange[1] = rd32(me + fo + 4); }
+                            if (fieldOffset(mt, "lifeSpan", fo, ff)) { m.lifeSpan[0] = rd32(me + fo); m.lifeSpan[1] = rd32(me + fo + 4); }
+                            rdFloatN(mt, "scaleRange", me, m.scaleRange, 2);
+                            rdFloatN(mt, "heightRange", me, m.heightRange, 2);
+                            rdFloatN(mt, "rotXRange", me, m.rotXRange, 2);
+                            rdFloatN(mt, "rotYRange", me, m.rotYRange, 2);
+                            rdFloatN(mt, "rotZRange", me, m.rotZRange, 2);
+                            m.probability = rdFloat1(mt, "probability", me);
+                            m.delay = rdFloat1(mt, "delay", me);
+                            m.flags = rdDword(mt, "flags", me);
+                            m.animSequence = rdQword(mt, "animSequence", me);
+                            m.modelFile = filenameField(mt, "modelFile", me);
+                            if (fieldOffset(mt, "maxConcurrent", fo, ff))
+                                m.maxConcurrent = ff.value("kind", std::string()) == "word" ? rd16(me + fo) : rd32(me + fo);
+                            models.push_back(m);
+                        }
+                        B.groups.push_back(std::move(models));
+                    }
+                    const FieldArray ta = fieldArray(st, "targets", s);
+                    for (uint32_t k = 0; ta.stride == 8 && k < ta.n && k < 4096; ++k) B.targets.push_back(rd64(ta.base + 8ull * k));
+                }
+            }
+            if (fieldOffset(bt, "audio", o, fj) && fj.value("kind", std::string()) == "ptr_array_ptr") {
+                const std::string at = subType(fj, "element");
+                uint32_t n = 0;
+                const size_t base = arrayAt(b + o, n);
+                for (uint32_t k = 0; base && !at.empty() && k < n && k < 64 && base + (uint64_t)(k + 1) * ptr_ <= n_; ++k) {
+                    const size_t e = follow(base + (size_t)k * ptr_);
+                    if (e) B.audio.push_back(rdQword(at, "token", e));
+                }
+            }
+        };
+        auto keep = [&](MapEnvSpawns::Block&& B) {
+            if (!B.groups.empty() || !B.targets.empty() || !B.audio.empty()) out.blocks.push_back(std::move(B));
+        };
+        size_t o; json fj;
+        if (fieldOffset(root, "dataGlobal", o, fj)) {
+            const std::string gt = subType(fj, "target");
+            const size_t g = gt.empty() ? 0 : follow(env + o);
+            if (g) { MapEnvSpawns::Block B; B.kind = "global"; readBlock(gt, g, B); keep(std::move(B)); }
+        }
+        for (const auto& [arr, kind] : {std::pair<const char*, const char*>{"dataLocalArray", "local"}, {"dataOverrideArray", "override"}}) {
+            const FieldArray a = fieldArray(root, arr, env);
+            for (uint32_t i = 0; i < a.n && i < 4096; ++i) {
+                MapEnvSpawns::Block B;
+                B.kind = kind;
+                B.index = int(i);
+                readBlock(a.type, a.base + (size_t)i * a.stride, B);
+                keep(std::move(B));
+            }
+        }
+        return out;
+    }
+
+    /// @brief The global audio settings of an AMSP (ScriptFileData.audioSettings -> AudioSettingsData*, WP13):
+    ///        distanceScale and the music playlists, as stored. present = false when the script has none.
+    struct AudioSettings {
+        bool present = false;
+        float distanceScale = 1;
+        struct Playlist {
+            uint64_t name = 0, category = 0, primary = 0, secondary = 0;
+            struct File { uint32_t fileId = 0; float weight = 1, volume = 1; };
+            std::vector<File> files;
+            float fadeIn = 0, fadeOut = 0;
+            uint32_t flags = 0;
+            float initialSilence[2] = {}, intervalSilence[2] = {}, maxPlayLength[2] = {};
+            float volume = 1;
+            uint8_t iterateMode = 0;
+        };
+        std::vector<Playlist> playlists;
+        std::vector<uint64_t> musicConditions;      ///< names only (bytecode not decoded)
+    };
+
+    AudioSettings parseAudioSettings() {
+        AudioSettings out;
+        std::string root;
+        const size_t s = findChunk("AMSP", &root);
+        if (!s || root.empty()) return out;
+        size_t o; json fj;
+        if (!fieldOffset(root, "audioSettings", o, fj) || fj.value("kind", std::string()) != "ptr") return out;
+        const std::string at = (fj.contains("target") && fj["target"].is_object()) ? fj["target"].value("struct", std::string()) : std::string();
+        const size_t a = at.empty() ? 0 : follow(s + o);
+        if (!a) return out;
+        out.present = true;
+        out.distanceScale = rdFloat1(at, "distanceScale", a, 1);
+        auto range = [&](const std::string& t, const char* n, size_t b, float mm[2]) {
+            size_t ro; json rf;
+            if (!fieldOffset(t, n, ro, rf) || rf.value("kind", std::string()) != "struct") return;
+            const std::string rt = rf.value("type", std::string());
+            mm[0] = rdFloat1(rt, "min", b + ro);   // the first "min" is the float (a byte follows)
+            mm[1] = rdFloat1(rt, "max", b + ro);
+        };
+        const FieldArray pl = fieldArray(at, "musicPlaylist", a);
+        for (uint32_t i = 0; i < pl.n && i < 100000; ++i) {
+            const size_t e = pl.base + (size_t)i * pl.stride;
+            const std::string& t = pl.type;
+            AudioSettings::Playlist p;
+            p.name = rdQword(t, "name", e);
+            p.category = rdQword(t, "category", e);
+            p.primary = rdQword(t, "primaryPlaylistId", e);
+            p.secondary = rdQword(t, "secondaryPlaylistId", e);
+            const FieldArray fa = fieldArray(t, "fileName", e);
+            for (uint32_t k = 0; k < fa.n && k < 4096; ++k) {
+                const size_t fe = fa.base + (size_t)k * fa.stride;
+                AudioSettings::Playlist::File f;
+                f.fileId = filenameField(fa.type, "fileName", fe);
+                f.weight = rdFloat1(fa.type, "weight", fe, 1);
+                f.volume = rdFloat1(fa.type, "volume", fe, 1);
+                if (f.fileId) p.files.push_back(f);
+            }
+            p.fadeIn = rdFloat1(t, "fadeInTime", e);
+            p.fadeOut = rdFloat1(t, "fadeOutTime", e);
+            p.flags = rdDword(t, "flags", e);
+            range(t, "initialSilence", e, p.initialSilence);
+            range(t, "intervalSilence", e, p.intervalSilence);
+            range(t, "maxPlayLength", e, p.maxPlayLength);
+            if (fieldOffset(t, "volume", o, fj) && fj.value("kind", std::string()) == "struct")
+                p.volume = rdFloat1(fj.value("type", std::string()), "value", e + o, 1);
+            p.iterateMode = rdByteField(t, "fileIterateMode", e);
+            out.playlists.push_back(std::move(p));
+        }
+        const FieldArray mc = fieldArray(at, "musicCondition", a);
+        for (uint32_t i = 0; i < mc.n && i < 100000; ++i) out.musicConditions.push_back(rdQword(mc.type, "name", mc.base + (size_t)i * mc.stride));
+        return out;
+    }
+
+    /// @brief The map-level fields of an AMSP the model sidecar does not carry (WP13): musicCue, scriptRef[]
+    ///        {name, fileName} and every handler's byteCode bytes, as stored.
+    struct ScriptLinks {
+        bool present = false;
+        uint64_t musicCue = 0;
+        std::vector<std::pair<uint64_t, uint32_t>> scriptRefs;
+        std::vector<std::pair<uint64_t, std::vector<uint8_t>>> handlerCode;   ///< (handler name, byteCode)
+    };
+
+    ScriptLinks parseScriptLinks() {
+        ScriptLinks out;
+        std::string root;
+        const size_t s = findChunk("AMSP", &root);
+        if (!s || root.empty()) return out;
+        out.present = true;
+        out.musicCue = rdQword(root, "musicCue", s);
+        const FieldArray sr = fieldArray(root, "scriptRef", s);
+        for (uint32_t i = 0; i < sr.n && i < 100000; ++i) {
+            const size_t e = sr.base + (size_t)i * sr.stride;
+            out.scriptRefs.emplace_back(rdQword(sr.type, "name", e), filenameField(sr.type, "fileName", e));
+        }
+        const FieldArray hd = fieldArray(root, "handler", s);
+        for (uint32_t i = 0; i < hd.n && i < 100000; ++i) {
+            const size_t e = hd.base + (size_t)i * hd.stride;
+            const FieldArray bc = fieldArray(hd.type, "byteCode", e);
+            std::vector<uint8_t> bytes;
+            if (bc.stride == 1 && bc.n) bytes.assign(d_ + bc.base, d_ + bc.base + bc.n);
+            out.handlerCode.emplace_back(rdQword(hd.type, "name", e), std::move(bytes));
         }
         return out;
     }
@@ -2015,16 +2791,22 @@ public:
     // slot 0 (the client's daytime slot) when it has a lit light, else the brightest
     // preset (the one whose dominant light is strongest).
     MapEnvLight parseMapEnv(int preset = -1) {
-        MapEnvLight out;
         std::string root; uint16_t ver = 0;
         size_t env = findChunk("env", &root, &ver);
-        if (!env || root.empty()) return out;
+        if (!env || root.empty()) return {};
         size_t off; json f;
-        if (!fieldOffset(root, "dataGlobal", off, f)) return out;
+        if (!fieldOffset(root, "dataGlobal", off, f)) return {};
         size_t g = follow(env + off);
-        if (!g) return out;
-        std::string globalType = resolveVariant("PackMapEnvDataGlobal", ver);
-        if (globalType.empty() || !fieldOffset(globalType, "lighting", off, f)) return out;
+        if (!g) return {};
+        return lightingFrom(resolveVariant("PackMapEnvDataGlobal", ver), g, preset);
+    }
+
+    /// The lighting rig of env block @p g (type @p globalType: dataGlobal, a dataLocalArray zone, ...): as
+    /// parseMapEnv (2026-11-10, generalised for the zones).
+    MapEnvLight lightingFrom(const std::string& globalType, size_t g, int preset = -1) {
+        MapEnvLight out;
+        size_t off; json f;
+        if (globalType.empty() || !g || !fieldOffset(globalType, "lighting", off, f)) return out;
         std::string lightingType = f["element"].value("struct", std::string());
         int lightingSize = typeSize(lightingType);
         uint32_t nPresets = 0; size_t lbase = arrayAt(g + off, nPresets);
@@ -2254,6 +3036,13 @@ public:
         std::vector<MapHaze> haze;                          // as stored, slot 0 day, 1 night, 2 alternate
         std::vector<std::vector<std::array<float, 2>>> shapes;   // shapeArray[k].vertexArray (x, y)
         float area = 0;                                     // summed shoelace area of the shapes
+        // per shape (as `shapes`): center (map space), height (map units, vertical extent around center.z),
+        // fadeHorizInner / fadeHorizOuter / fadeVertical (map units) and shapeType, as stored (2026-11-10)
+        struct ShapeInfo { float center[3] = {0, 0, 0}; float height = 0, fadeInner = 0, fadeOuter = 0, fadeVertical = 0; uint32_t type = 0; };
+        std::vector<ShapeInfo> shapeInfo;
+        std::vector<MapEnvEffect> effect;                   // its effect[] (same slots), empty = the parent's
+        std::vector<MapEnvLight> lighting;                  // its lighting[k], k = 0..2; present false = none
+        uint64_t token = 0;                                 // dataOverrideArray: its `token`, as stored
     };
     struct MapSky {
         bool present = false;                    // env chunk + dataGlobal found
@@ -2281,6 +3070,8 @@ public:
         std::vector<MapParticleFieldCutout> particleFieldCutouts;
         // dataLocalArray[]: per-zone blocks (haze and shapes only).
         std::vector<MapEnvZone> zones;
+        // dataOverrideArray[]: named whole-map presets (no shapes; `token` names them)
+        std::vector<MapEnvZone> overrides;
         // parm.rect (x0, y0, x1, y1), the map's extent; all 0 without a parm chunk.
         float mapRect[4] = {0, 0, 0, 0};
         // dataGlobal->lighting[k] for k = 0..2, read like parseMapEnv(k) (colour
@@ -2537,8 +3328,8 @@ public:
                 out.wind.push_back(w);
             }
         } catch (const std::exception&) { out.wind.clear(); }
-        // Effect: a ptr_array_ptr of PackMapEnvDataEffect*, like haze.
-        try {
+        // Effect: a ptr_array_ptr of PackMapEnvDataEffect*, like haze (any env block: dataGlobal, a zone).
+        auto readEffects = [&](const std::string& gt, size_t g, std::vector<MapEnvEffect>& effOut) {
             size_t o; json fj;
             const std::string et = fieldOffset(gt, "effect", o, fj) ? subType(fj, "element") : std::string();
             uint32_t n = 0;
@@ -2577,9 +3368,10 @@ public:
                 size_t a; json cf;
                 if (fOff(et, "flags", e, a, cf)) { x.flags = rd32(a); x.has |= F::Flags; }
                 if (fOff(et, "clutTexturePath", e, a, cf)) { x.clutFile = decodeFilenameAt(a); x.has |= F::Clut; }
-                out.effect.push_back(x);
+                effOut.push_back(x);
             }
-        } catch (const std::exception&) { out.effect.clear(); }
+        };
+        try { readEffects(gt, g, out.effect); } catch (const std::exception&) { out.effect.clear(); }
         // Particle fields: a ptr_array_ptr of PackMapEnvDataPField*, like effect.
         try {
             size_t o; json fj;
@@ -2646,6 +3438,12 @@ public:
                         MapEnvZone z;
                         try { z.name = nameAt(zt, "name", e); } catch (const std::exception&) {}
                         try { readHaze(zt, e, z.haze); } catch (const std::exception&) { z.haze.clear(); }
+                        // 2026-11-10: the zone's own post effect and lighting (Comosus Isle's cave: a purple rig and
+                        // its own clut); the slots as dataGlobal's
+                        try { readEffects(zt, e, z.effect); } catch (const std::exception&) { z.effect.clear(); }
+                        for (int k = 0; k < 3; ++k) {
+                            try { z.lighting.push_back(lightingFrom(zt, e, k)); } catch (const std::exception&) { z.lighting.push_back({}); }
+                        }
                         try {
                             Arr shapes = arrayField(zt, "shapeArray", e);
                             for (uint32_t k = 0; k < shapes.n && k < 256; ++k) {
@@ -2665,9 +3463,45 @@ public:
                                 }
                                 z.area += (float)(std::fabs(a2) * 0.5);
                                 z.shapes.push_back(std::move(poly));
+                                MapEnvZone::ShapeInfo si;
+                                try {
+                                    size_t a; json cf;
+                                    if (fOff(shapes.type, "center", se, a, cf)) for (int c = 0; c < 3; ++c) si.center[c] = rdf(a + 4 * c);
+                                    if (fOff(shapes.type, "height", se, a, cf)) si.height = rdf(a);
+                                    if (fOff(shapes.type, "fadeHorizInner", se, a, cf)) si.fadeInner = rdf(a);
+                                    if (fOff(shapes.type, "fadeHorizOuter", se, a, cf)) si.fadeOuter = rdf(a);
+                                    if (fOff(shapes.type, "fadeVertical", se, a, cf)) si.fadeVertical = rdf(a);
+                                    if (fOff(shapes.type, "shapeType", se, a, cf)) si.type = rd32(a);
+                                } catch (const std::exception&) {}
+                                z.shapeInfo.push_back(si);
                             }
                         } catch (const std::exception&) {}
                         out.zones.push_back(std::move(z));
+                    }
+                }
+            }
+        } catch (const std::exception&) {}
+        // dataOverrideArray[] (2026-11-10): whole-map env presets switched on by name (Comosus Isle's homestead
+        // atmospheres: Foggy Forest, Mad King, Aurora, Blazing Lands, Rainbow): name, token, haze, effect, lighting.
+        try {
+            size_t oo; json ofj;
+            if (fieldOffset(root, "dataOverrideArray", oo, ofj)) {
+                const std::string ot = subType(ofj, "element");
+                const int os = typeSize(ot);
+                uint32_t no = 0;
+                size_t obase = arrayAt(env + oo, no);
+                if (obase && os > 0 && no <= 256 && obase + (uint64_t)no * os <= n_) {
+                    for (uint32_t i = 0; i < no; ++i) {
+                        const size_t e = obase + (size_t)i * os;
+                        MapEnvZone z;
+                        try { z.name = nameAt(ot, "name", e); } catch (const std::exception&) {}
+                        try { size_t a; json cf; if (fOff(ot, "token", e, a, cf)) z.token = rd64(a); } catch (const std::exception&) {}
+                        try { readHaze(ot, e, z.haze); } catch (const std::exception&) { z.haze.clear(); }
+                        try { readEffects(ot, e, z.effect); } catch (const std::exception&) { z.effect.clear(); }
+                        for (int k = 0; k < 3; ++k) {
+                            try { z.lighting.push_back(lightingFrom(ot, e, k)); } catch (const std::exception&) { z.lighting.push_back({}); }
+                        }
+                        out.overrides.push_back(std::move(z));
                     }
                 }
             }
@@ -2762,6 +3596,12 @@ public:
         // not both 0 (Gw2-64.exe 0x140cb3f05; docs/research/gw2-model-lods.md).
         float lod1 = 0, lod2 = 0;
         uint32_t flags = 0;
+        // `blitTextures` (array of filename), as stored: per-placement texture swaps for the model's textures whose
+        // blitId names a slot (2026-11-10, read from Comosus Isle: rock 1831435 "propmatf" = its projector takes slot 6,
+        // 1831528 "propmate" its projector slot 5, "propmata".."propmatd" (diffuse / normal / decal / decal normal)
+        // slots 0..3; Gw2-64.exe not read: the letter -> slot table is UNPROVEN beyond those). 0 = no swap.
+        uint32_t blit[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+        uint32_t blitCount = 0;
         // The prp2 array this placement came from: "propArray", "propAnimArray",
         // "propMetaArray" or "propInstanceArray" (a base placement or one of its transforms).
         std::string group;
@@ -2776,6 +3616,13 @@ public:
         std::vector<float> heights;       // row-major height samples
         float rect[4] = {0, 0, 0, 0};     // map world rect (x0,y0,x1,y1) from the parm chunk
         bool hasRect = false;
+        // `tileFlagArray`: 2 bits per tile, 16 tiles a dword, row-major over dimX x dimY from the north-west
+        // (Gw2-64.exe's getter: (flags[i >> 4] >> ((i & 15) * 2)) & 3, i = y * dimX + x; read 2026-11-10). The
+        // code picks the tile's entry in its chunk's surfaceIndexArray (the client's next call).
+        std::vector<uint32_t> tileFlags;
+        // chunkArray[].chunkFlags, chunk order (row-major from the north-west), as stored (the client keeps bits
+        // 2, 4, 8 and 0x20 and inverts bit 1; world/terrain.cpp reads holes from them).
+        std::vector<uint32_t> chunkFlags;
     };
 
     /// @brief Every chunk in the packfile, in file order, as (fourcc, version).
@@ -2817,6 +3664,20 @@ public:
             if (n > 16u * 1024 * 1024) n = 16u * 1024 * 1024;
             out.heights.reserve(n);
             for (uint32_t i = 0; base && i < n; ++i) out.heights.push_back(rdf(base + 4u * i));
+        }
+        if (fieldOffset(root, "tileFlagArray", off, f)) {
+            uint32_t n = 0; size_t base = arrayAt(trn + off, n);
+            if (n > 16u * 1024 * 1024) n = 16u * 1024 * 1024;
+            out.tileFlags.reserve(n);
+            for (uint32_t i = 0; base && i < n; ++i) out.tileFlags.push_back(rd32(base + 4u * i));
+        }
+        if (fieldOffset(root, "chunkArray", off, f)) {
+            uint32_t n = 0; size_t base = arrayAt(trn + off, n);
+            const std::string ct = f["element"].value("struct", std::string());
+            const int cs = typeSize(ct);
+            size_t fo; json ff;
+            if (cs > 0 && fieldOffset(ct, "chunkFlags", fo, ff))
+                for (uint32_t i = 0; base && i < n && i < 65536; ++i) out.chunkFlags.push_back(rd32(base + (size_t)i * cs + fo));
         }
         out.present = !out.heights.empty() && out.dimX > 0 && out.dimY > 0;
         return out;
@@ -3031,6 +3892,7 @@ public:
         float z = 0;
         uint32_t flags = 0;
         std::vector<float> points;  // x,y pairs, at height `z` in map space
+        uint64_t guid = 0;          ///< `guid` as stored (WP07; 0 where the version has none)
     };
     struct MapWater {
         bool present = false;                 ///< at least one surface was read
@@ -3082,6 +3944,10 @@ public:
             MapWaterSurface s;
             s.z = rdf(se + zo);
             s.flags = rd32(se + flo);
+            {
+                size_t go; json gf;
+                if (fieldOffset(st, "guid", go, gf) && gf.value("kind", std::string()) == "qword") s.guid = rd64(se + go);
+            }
             uint32_t vn = 0; size_t vbase = arrayAt(se + vo, vn);
             if (vn > 1000000) vn = 1000000;
             for (uint32_t k = 0; vbase && k < vn; ++k) {
@@ -3167,11 +4033,21 @@ public:
     }
 
     /// @brief The `havk` chunk's water fields (docs/research/gw2-world-frame.md §6).
+    /// @brief One havk `waterVolumes` element (PackMapCollideWaterVolumeV*), as stored (WP07). What it
+    ///        drives (a swim / underwater volume?) is UNPROVEN.
+    struct MapWaterVolume {
+        uint64_t guid = 0;
+        std::string name;
+        uint32_t flags = 0;
+        float verticalRange[2] = {0, 0};      ///< as stored, map-space z (order UNPROVEN)
+        std::vector<float> vertices;          ///< x,y pairs, map space
+    };
     struct MapHavokWater {
         bool present = false;                 ///< the map has a havk chunk
         bool hasSurfaceZ = false;             ///< the version has `waterSurfaceZ` (15+)
         float surfaceZ = 0;                   ///< `waterSurfaceZ` as stored, map-space z
-        uint32_t waterVolumes = 0;            ///< `waterVolumes` count (15+; not read further)
+        uint32_t waterVolumes = 0;            ///< `waterVolumes` count (15+)
+        std::vector<MapWaterVolume> volumes;  ///< the elements, read by field name (WP07)
     };
 
     /// @brief Read havk's water height and water-volume count by field name,
@@ -3187,15 +4063,40 @@ public:
             out.surfaceZ = rdf(h + off);
             out.hasSurfaceZ = true;
         }
-        out.waterVolumes = fieldArray(root, "waterVolumes", h).n;
+        const FieldArray wv = fieldArray(root, "waterVolumes", h);
+        out.waterVolumes = wv.n;
+        json fj;
+        size_t oG = 0, oN = 0, oF = 0, oR = 0;
+        const bool hG = fieldOffset(wv.type, "guid", oG, fj) && fj.value("kind", std::string()) == "qword";
+        const bool hN = fieldOffset(wv.type, "name", oN, fj) && fj.value("kind", std::string()) == "wchar_ptr";
+        const bool hF = fieldOffset(wv.type, "flags", oF, fj);
+        const bool hR = fieldOffset(wv.type, "verticalRange", oR, fj) && fj.value("kind", std::string()) == "float2";
+        for (uint32_t i = 0; i < wv.n && i < 100000; ++i) {
+            const size_t e = wv.base + (size_t)i * wv.stride;
+            MapWaterVolume v;
+            if (hG) v.guid = rd64(e + oG);
+            if (hN) v.name = readWString(follow(e + oN));
+            if (hF) v.flags = rd32(e + oF);
+            if (hR) { v.verticalRange[0] = rdf(e + oR); v.verticalRange[1] = rdf(e + oR + 4); }
+            const FieldArray vx = fieldArray(wv.type, "vertices", e);
+            if (vx.stride == 8)
+                for (uint32_t k = 0; k < 2 * vx.n && k < 2000000; ++k) v.vertices.push_back(rdf(vx.base + 4ull * k));
+            out.volumes.push_back(std::move(v));
+        }
         return out;
     }
 
     /// @brief River centrelines from the `rive` chunk (docs/research/gw2-world-frame.md §6.3).
     struct MapRivers {
+        /// One `properties` entry (PackMapRiverPropertyV*), as stored (WP07): `type` is an unnamed hash
+        /// (what it keys is UNPROVEN), `val` a qword, `strVal` a filename (its fileId, 0 = none).
+        struct Property { uint32_t type = 0; uint64_t val = 0; uint32_t strVal = 0; };
         struct River {
             std::string name;                 ///< `name` ("" where the version has none)
             std::vector<float> points;        ///< `points`: x,y,z triples, map space
+            uint64_t guid = 0;                ///< `guid` as stored (WP07; 0 where the version has none)
+            std::vector<Property> properties; ///< the river's `properties` bag, as stored (WP07)
+            std::vector<std::vector<Property>> reaches;   ///< `reaches[].properties`, as stored (WP07)
         };
         bool present = false;                 ///< at least one river was read
         uint16_t version = 0;
@@ -3221,6 +4122,29 @@ public:
             size_t o; json fj;
             if (fieldOffset(rv.type, "name", o, fj) && fj.value("kind", std::string()) == "wchar_ptr")
                 river.name = readWString(follow(e + o));
+            if (fieldOffset(rv.type, "guid", o, fj) && fj.value("kind", std::string()) == "qword") river.guid = rd64(e + o);
+            // WP07: the properties bags (river and reaches), raw: the hash keys are not decoded.
+            auto bag = [&](const std::string& type, size_t at) {
+                std::vector<MapRivers::Property> out;
+                const FieldArray pa = fieldArray(type, "properties", at);
+                size_t oT = 0, oV = 0, oS = 0; json pj;
+                const bool hT = fieldOffset(pa.type, "type", oT, pj);
+                const bool hV = fieldOffset(pa.type, "val", oV, pj) && pj.value("kind", std::string()) == "qword";
+                const bool hS = fieldOffset(pa.type, "strVal", oS, pj) && pj.value("kind", std::string()) == "filename";
+                for (uint32_t k = 0; k < pa.n && k < 4096; ++k) {
+                    const size_t pe = pa.base + (size_t)k * pa.stride;
+                    MapRivers::Property q;
+                    if (hT) q.type = rd32(pe + oT);
+                    if (hV) q.val = rd64(pe + oV);
+                    if (hS) q.strVal = decodeFilenameAt(pe + oS);
+                    out.push_back(q);
+                }
+                return out;
+            };
+            river.properties = bag(rv.type, e);
+            const FieldArray reaches = fieldArray(rv.type, "reaches", e);
+            for (uint32_t k = 0; k < reaches.n && k < 4096; ++k)
+                river.reaches.push_back(bag(reaches.type, reaches.base + (size_t)k * reaches.stride));
             const FieldArray pts = fieldArray(rv.type, "points", e);
             if (pts.stride == 12) {
                 river.points.reserve(3ull * pts.n);
@@ -3604,6 +4528,12 @@ public:
             if (fieldOffset(objType, "lod1", o, f)) p.lod1 = rdf(e+o);
             if (fieldOffset(objType, "lod2", o, f)) p.lod2 = rdf(e+o);
             if (fieldOffset(objType, "flags", o, f) && f.value("kind", std::string()) == "dword") p.flags = rd32(e+o);
+            if (fieldOffset(objType, "blitTextures", o, f)) {
+                uint32_t n = 0;
+                const size_t b = arrayAt(e + o, n);
+                p.blitCount = b ? std::min<uint32_t>(n, 8) : 0;
+                for (uint32_t k = 0; k < p.blitCount; ++k) p.blit[k] = decodeFilenameAt(b + (size_t)k * ptr_);
+            }
         };
 
         size_t off; json fj;
@@ -3648,6 +4578,8 @@ public:
                         MapProp q; q.fileId = p.fileId; q.group = p.group;
                         q.lod1 = p.lod1; q.lod2 = p.lod2; q.flags = p.flags;   // the transform struct has none
                         q.guid = p.guid;   // nor a guid: the laye chunk's layers are the base record's (2026-10-26)
+                        std::copy(std::begin(p.blit), std::end(p.blit), std::begin(q.blit));   // nor blits: the base's
+                        q.blitCount = p.blitCount;
                         size_t o; json f;
                         if (fieldOffset(trType, "position", o, f)) for (int k=0;k<3;++k) q.pos[k] = rdf(te+o+4*k);
                         if (fieldOffset(trType, "rotation", o, f)) for (int k=0;k<3;++k) q.rot[k] = rdf(te+o+4*k);
@@ -4250,6 +5182,7 @@ private:
         GeosetRaw g;
         size_t off; json fj;
         if (fieldOffset(meshType, "materialIndex", off, fj)) g.materialIndex = rd32(s + off);
+        if (fieldOffset(meshType, "flags", off, fj)) g.flags = rd32(s + off);
         if (fieldOffset(meshType, "minBound", off, fj)) for (int i=0;i<3;++i) g.minB[i]=rdf(s+off+4*i);
         if (fieldOffset(meshType, "maxBound", off, fj)) for (int i=0;i<3;++i) g.maxB[i]=rdf(s+off+4*i);
         if (fieldOffset(meshType, "boneBindings", off, fj)) {
@@ -4840,6 +5773,7 @@ private:
                     if (fieldOffset(texType, "textureFlags", so, sfj)) mt.flags = rd32(texElem + so);
                     if (fieldOffset(texType, "uvPSInputIndex", so, sfj)) mt.uvIndex = (uint8_t)d_[texElem + so];
                     if (fieldOffset(texType, "uvAnimId", so, sfj)) mt.uvAnimId = d_[texElem + so];
+                    if (fieldOffset(texType, "blitId", so, sfj)) mt.blitId = rd64(texElem + so);
                     mat.textures.push_back(mt);
                 }
             }
@@ -5510,6 +6444,36 @@ private:
         });
     }
 
+    // A clip's uvAnimData (AnimClip::UvAnim): {uvAnimId, uvTransformData: ModelTrackTypeData[]}.
+    void readUvAnims(const std::string& clipType, size_t clip, AnimClip& c) {
+        size_t o; json f;
+        if (!fieldOffset(clipType, "uvAnimData", o, f)) return;
+        const std::string ut = f.contains("element") ? f["element"].value("struct", std::string()) : std::string();
+        const int us = ut.empty() ? 0 : typeSize(ut);
+        uint32_t un = 0; size_t ub = arrayAt(clip + o, un);
+        for (uint32_t k = 0; ub && us > 0 && k < un && k < 256; ++k) {
+            const size_t e = ub + (size_t)k * us;
+            size_t fo; json ff;
+            uint32_t id = 0;
+            if (fieldOffset(ut, "uvAnimId", fo, ff)) id = rd32(e + fo);
+            if (!fieldOffset(ut, "uvTransformData", fo, ff)) continue;
+            const std::string tt = ff.contains("element") ? ff["element"].value("struct", std::string()) : std::string();
+            const int ts = tt.empty() ? 0 : typeSize(tt);
+            uint32_t tn = 0; size_t tb = arrayAt(e + fo, tn);
+            for (uint32_t q = 0; tb && ts > 0 && q < tn && q < 64; ++q) {
+                const size_t te = tb + (size_t)q * ts;
+                AnimClip::UvAnim u;
+                u.uvAnimId = id;
+                size_t go; json gf;
+                if (fieldOffset(tt, "type", go, gf)) u.type = rd8(te + go);
+                if (fieldOffset(tt, "trackGroupIndex", go, gf)) u.trackGroup = rd32(te + go);
+                if (fieldOffset(tt, "vectorTrackIndex", go, gf)) u.vectorTrack = rd32(te + go);
+                if (fieldOffset(tt, "initialValue", go, gf)) for (int w = 0; w < 4; ++w) u.initial[w] = rdf(te + go + 4 * w);
+                c.uvAnims.push_back(u);
+            }
+        }
+    }
+
     void parseAnim(Model& out) {
         std::string root; uint16_t ver = 0;
         size_t anim = findChunk("ANIM", &root, &ver);
@@ -5583,32 +6547,8 @@ private:
                 }
                 // optional research data: a failed read keeps the clip and the clips after it
                 try { readEffectTracks(clipType, clip, c); } catch (const std::exception&) { c.effectTracks.clear(); }
-                if (fieldOffset(clipType, "uvAnimData", o, f)) {
-                    const std::string ut = f.contains("element") ? f["element"].value("struct", std::string()) : std::string();
-                    const int us = ut.empty() ? 0 : typeSize(ut);
-                    uint32_t un = 0; size_t ub = arrayAt(clip + o, un);
-                    for (uint32_t k = 0; ub && us > 0 && k < un && k < 256; ++k) {
-                        const size_t e = ub + (size_t)k * us;
-                        size_t fo; json ff;
-                        uint32_t id = 0;
-                        if (fieldOffset(ut, "uvAnimId", fo, ff)) id = rd32(e + fo);
-                        if (!fieldOffset(ut, "uvTransformData", fo, ff)) continue;
-                        const std::string tt = ff.contains("element") ? ff["element"].value("struct", std::string()) : std::string();
-                        const int ts = tt.empty() ? 0 : typeSize(tt);
-                        uint32_t tn = 0; size_t tb = arrayAt(e + fo, tn);
-                        for (uint32_t q = 0; tb && ts > 0 && q < tn && q < 64; ++q) {
-                            const size_t te = tb + (size_t)q * ts;
-                            AnimClip::UvAnim u;
-                            u.uvAnimId = id;
-                            size_t go; json gf;
-                            if (fieldOffset(tt, "type", go, gf)) u.type = d_[te + go];
-                            if (fieldOffset(tt, "trackGroupIndex", go, gf)) u.trackGroup = rd32(te + go);
-                            if (fieldOffset(tt, "vectorTrackIndex", go, gf)) u.vectorTrack = rd32(te + go);
-                            if (fieldOffset(tt, "initialValue", go, gf)) for (int w = 0; w < 4; ++w) u.initial[w] = rdf(te + go + 4 * w);
-                            c.uvAnims.push_back(u);
-                        }
-                    }
-                }
+                // uvAnimData's entries are ModelTrackTypeData too: the same containment
+                try { readUvAnims(clipType, clip, c); } catch (const std::exception&) { c.uvAnims.clear(); }
                 // data (PackGrannyAnimationType*) -> raw granny blob + fixup table
                 if (fieldOffset(clipType, "data", o, f)) readGrannyBlob(f.value("type", std::string()), clip + o, c);
                 // animLod -> the full clip's file, and the reduced clip as a stand-in

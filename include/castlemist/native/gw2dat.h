@@ -109,10 +109,37 @@ std::vector<uint8_t> extract_compressed_data(Gw2Dat& data_gw2, uint32_t mft_inde
 std::vector<uint32_t> search_by_base_id(Gw2Dat& data_gw2, uint32_t base_id);
 // get_by_base_id / get_by_file_id binary-search the two lists, so they require
 // mft_file_id_data_list sorted by file_id and mft_base_id_data_list sorted by
-// base_id -- exactly how load_dat_file leaves them. Returns 0 / empty on a miss;
-// with repeated file_ids, get_by_base_id returns the first equal entry.
+// base_id -- exactly how load_dat_file leaves them. Returns 0 / empty on a miss.
+// load_dat_file canonicalizes the file-id table (N10): pairs with baseId 0 are
+// dropped and a repeated fileId keeps its highest baseId that has an MFT row (its
+// highest baseId when none has one), so each fileId appears once -- the same mapping
+// the index's file_ids table stores.
 uint32_t get_by_base_id(Gw2Dat& data_gw2, uint32_t file_id);
 std::vector<uint32_t> get_by_file_id(Gw2Dat& data_gw2, uint32_t base_id);
 std::vector<uint32_t> search_by_file_id(Gw2Dat& data_gw2, uint32_t file_id);
+
+// Id kinds (contract K2, step 1). A baseId is 1-based and 0 is never valid;
+// an MFT row is the 0-based index into mft_data_list, and row = baseId - 1
+// (parse_mft_data keeps mft_entry_size - 1 rows, so row i holds baseId i + 1).
+// A fileId is the game's logical id, mapped to a baseId by the file-id table;
+// fileId 0 is the null reference and is never valid. These two functions are
+// the one conversion; callers do not subtract 1 themselves.
+
+// baseId -> MFT row. False for baseId 0 or a baseId with no row.
+bool mft_row_of_base_id(const Gw2Dat& data_gw2, uint64_t base_id, uint32_t& row);
+
+// fileId -> baseId (file-id table) -> MFT row. @p base_id gets the table's
+// baseId, 0 when fileId is 0, above 32 bits or not in the table. False when
+// there is no baseId or that baseId has no row.
+bool mft_row_of_file_id(Gw2Dat& data_gw2, uint64_t file_id, uint32_t& base_id, uint32_t& row);
+
+// The one checked parser for a fileId / baseId / MFT row typed by a user
+// (review R4 I1): the whole of @p text must be decimal digits and the value
+// at most 4294967295. No sign, space, hex or trailing text, and never a
+// wrap-around (std::stoul("4294974297") cast to 32 bits is 7001). False with
+// @p why ("is not an id (decimal digits only)" or "out of range (ids are
+// 32-bit, at most 4294967295)") otherwise. 0 parses; whether 0 is a valid id
+// is the caller's rule. Used by gw2dat_cli, the viewers and the research tools.
+bool parse_id_text(const std::string& text, uint32_t& id, std::string& why);
 
 #endif // GW2DAT_H

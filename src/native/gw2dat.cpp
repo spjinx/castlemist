@@ -84,8 +84,33 @@ void parse_mft_file_id_data(Gw2Dat& data_gw2) {
         read_from_file(data_gw2.dat_file, data_gw2.mft_file_id_data_list[i].base_id);
     }
 
-    std::sort(data_gw2.mft_file_id_data_list.begin(), data_gw2.mft_file_id_data_list.end(),
-              [](const MftFileIdData& a, const MftFileIdData& b) { return a.file_id < b.file_id; });
+    // The canonical mapping (N10, review R20 #7): one rule shared by every lookup here,
+    // by the index builder's file_ids table and by the archive revision hash.
+    //  - A pair with baseId 0 is dropped: baseIds start at 1. The retail table carries
+    //    one such pair, (0, 0).
+    //  - A fileId listed more than once maps to its highest baseId that has an MFT row;
+    //    only when none of its baseIds has a row does it keep the highest of them. A
+    //    fileId whose baseId is past the last row stays "found, not valid" (gw2dat_cli
+    //    resolve/lookup, contract K2), not silently unknown.
+    // So get_by_base_id, the SQL file_ids table and archive_identity_of() all describe
+    // the same mapping, independent of the order the pairs are stored in.
+    auto& list = data_gw2.mft_file_id_data_list;
+    const uint64_t rows = data_gw2.mft_data_list.size();
+    list.erase(std::remove_if(list.begin(), list.end(), [](const MftFileIdData& p) { return p.base_id == 0; }),
+               list.end());
+    std::sort(list.begin(), list.end(), [rows](const MftFileIdData& a, const MftFileIdData& b) {
+        if (a.file_id != b.file_id) return a.file_id < b.file_id;
+        const bool ra = a.base_id <= rows, rb = b.base_id <= rows;
+        if (ra != rb) return !ra;  // pairs with a row sort last, so they win
+        return a.base_id < b.base_id;
+    });
+    // Keep the last pair of each run of equal fileIds (the highest baseId with a row).
+    size_t keep = 0;
+    for (size_t i = 0; i < list.size(); ++i) {
+        if (i + 1 < list.size() && list[i + 1].file_id == list[i].file_id) continue;
+        list[keep++] = list[i];
+    }
+    list.resize(keep);
 
     std::unordered_map<uint32_t, std::vector<uint32_t>> base_to_files;
     for (const auto& entry : data_gw2.mft_file_id_data_list) {
@@ -224,4 +249,45 @@ std::vector<uint32_t> search_by_file_id(Gw2Dat& data_gw2, uint32_t file_id) {
 
     std::sort(results.begin(), results.end());
     return results;
+}
+
+bool mft_row_of_base_id(const Gw2Dat& data_gw2, uint64_t base_id, uint32_t& row) {
+    if (base_id == 0 || base_id - 1 >= data_gw2.mft_data_list.size()) {
+        return false;
+    }
+    row = static_cast<uint32_t>(base_id - 1);
+    return true;
+}
+
+bool mft_row_of_file_id(Gw2Dat& data_gw2, uint64_t file_id, uint32_t& base_id, uint32_t& row) {
+    base_id = 0;
+    if (file_id == 0 || file_id > UINT32_MAX) {
+        return false;
+    }
+    base_id = get_by_base_id(data_gw2, static_cast<uint32_t>(file_id));
+    return mft_row_of_base_id(data_gw2, base_id, row);
+}
+
+bool parse_id_text(const std::string& text, uint32_t& id, std::string& why) {
+    why.clear();
+    if (text.empty()) {
+        why = "is not an id (decimal digits only)";
+        return false;
+    }
+    uint64_t v = 0;
+    for (const char c : text) {
+        if (c < '0' || c > '9') {
+            why = "is not an id (decimal digits only)";
+            return false;
+        }
+    }
+    for (const char c : text) {
+        v = v * 10 + static_cast<uint64_t>(c - '0');
+        if (v > UINT32_MAX) {
+            why = "out of range (ids are 32-bit, at most 4294967295)";
+            return false;
+        }
+    }
+    id = static_cast<uint32_t>(v);
+    return true;
 }
