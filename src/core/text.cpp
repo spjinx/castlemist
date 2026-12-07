@@ -4,6 +4,7 @@
 #include "castlemist/core/text.h"
 
 #include <algorithm>
+#include <climits>
 #include <cstdio>
 
 #include <windows.h>
@@ -41,6 +42,30 @@ std::wstring bytes_to_wide(const std::vector<uint8_t>& data, size_t max_bytes) {
 
     std::wstring w(static_cast<size_t>(need), L'\0');
     MultiByteToWideChar(cp, cp == CP_UTF8 ? MB_ERR_INVALID_CHARS : 0, p, len, w.data(), need);
+    return w;
+}
+
+std::wstring utf8_label(std::string_view utf8, size_t max_chars, std::wstring_view fallback) {
+    std::wstring w;
+    if (!utf8.empty() && utf8.size() <= static_cast<size_t>(INT_MAX)) {
+        const int len = static_cast<int>(utf8.size());
+        const int need = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, utf8.data(), len, nullptr, 0);
+        if (need > 0) {
+            w.resize(static_cast<size_t>(need));
+            if (MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, utf8.data(), len, w.data(), need) != need)
+                w.clear();
+        }
+    }
+    const size_t nul = w.find(L'\0');           // a view may carry embedded NULs: stop at the first
+    if (nul != std::wstring::npos) w.resize(nul);
+    if (w.empty()) w.assign(fallback.begin(), fallback.end());
+    if (max_chars == 0) return {};
+    if (w.size() > max_chars) {
+        size_t keep = max_chars - 1;
+        if (keep > 0 && IS_HIGH_SURROGATE(w[keep - 1])) --keep;   // never half a pair
+        w.resize(keep);
+        w.push_back(L'\u2026');
+    }
     return w;
 }
 

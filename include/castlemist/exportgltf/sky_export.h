@@ -10,6 +10,7 @@
 ///
 /// Output, under `<parentDir>/<name>/`:
 ///
+///     .castlemist-sky                       ownership marker (kSkyOwnerMarker)
 ///     sky.json
 ///     <mode>/baked/equirect.png             Skybox/Panoramic
 ///     <mode>/baked/{px,nx,py,ny,pz,nz}.png  Skybox/6 Sided, baked
@@ -26,6 +27,7 @@
 
 #include <nlohmann/json.hpp>
 
+#include <atomic>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -97,18 +99,66 @@ struct SkyExportOptions {
     bool noHaze = false;
     /// Approximate sky: scale on the flow-fire material cards' opacity.
     float cardOpacity = 1;
+    /// Set (by another thread) to stop the export (review R24 M1: the
+    /// application is closing, or the world export it belongs to was
+    /// cancelled). Checked between files, before each retry of a file another
+    /// program holds and after each wait, and before the export is recorded
+    /// as complete. A cancelled export removes its temporary file, leaves its
+    /// marker saying incomplete (the files it wrote recorded, so the next
+    /// export replaces them), writes no sky.json after it is cancelled, and
+    /// reports cancelled.
+    const std::atomic<bool>* cancel = nullptr;
 };
 
 struct SkyExportReport {
+    /// False also when images were written but sky.json or the ownership
+    /// marker could not be, or when any image a mode needed failed to write
+    /// (an I/O failure; sky.json then lists it in that mode's "notWritten" and
+    /// says so in its warnings): the export is incomplete, and error says
+    /// which. A mode the inputs cannot make (a missing face or layer) and a
+    /// name taken by a file that is not the export's -- also one that appears
+    /// there while the file is being written (R21 M2) -- stay warnings.
     bool ok = false;
     std::string error;          ///< "no sky" when the map has nothing to write
     std::string folder;         ///< <parentDir>/<name>
     int modesWritten = 0;       ///< modes with their own folder (aliases excluded)
     int rawSkyboxes = 0;        ///< modes whose stored cube went out as skybox/
     std::vector<std::string> warnings;
+    /// SkyExportOptions::cancel stopped the export (ok false, error "export cancelled").
+    bool cancelled = false;
 };
 
-/// Write the export folder `<parentDir>/<name>`, replacing it if it exists.
+/// The ownership marker write_skybox() keeps in its folder (contract K8b,
+/// T09b-F02, review R4 S1): `{"format":"castlemist-sky-export","version":2,
+/// "complete":bool,"files":[{"path","size","fnv1a64"[,"pending":true]}],
+/// "dirs":[...]}`, the files and folders that export generation created
+/// (relative '/' paths). It is written before any content and updated as
+/// files are written; a file is recorded as pending, with the size and hash
+/// of the bytes about to be written, before it is written (review R8-1). A
+/// version-1 marker (no file list), a record without size and hash, or a
+/// pending record in a marker marked complete grants nothing.
+inline constexpr const char* kSkyOwnerMarker = ".castlemist-sky";
+
+/// Write the export folder `<parentDir>/<name>`.
+/// @p name must be one plain folder name (not empty, `.`, `..`, a path, a drive,
+/// a device name such as CON, or a name safe_file_name would change); anything
+/// else is refused with an error and nothing is touched. An existing
+/// `<parentDir>/<name>` is used only when it is empty or a previous skybox
+/// export (it holds one valid kSkyOwnerMarker, found in any letter case, a
+/// plain file with no other hard link). Replacing a previous export deletes
+/// exactly the files its marker lists, when each holds the recorded bytes
+/// (size and FNV-1a hash; a pending record too); folders are left in place,
+/// even empty ones (review R8-3). Anything else in the folder is kept, and a
+/// name the new export would write that is taken is not overwritten (a
+/// warning). A listed file that differs from its record refuses the
+/// replacement before anything is deleted, and is kept. A file, a link or
+/// junction, a non-empty folder without a valid marker is refused and left
+/// as it is. One export at a time per folder (review R8-2): the export holds
+/// the lock file `.castlemist-sky.lock` inside the folder from inspection to
+/// its last marker write, and stops with "busy or stale lock: <path>" when
+/// that name is taken.
+/// parentDir and the folders above it may be links (resolved once); all work
+/// inside the folder is done relative to a held handle (owned_dir.h).
 /// Writes nothing (and leaves an existing folder alone) when there is no sky.
 SkyExportReport write_skybox(const SkyInputs& in, const std::string& parentDir,
                              const std::string& name, const SkyExportOptions& opt = {});

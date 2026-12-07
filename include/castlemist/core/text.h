@@ -6,6 +6,7 @@
 
 #include <cstdint>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace castlemist::core {
@@ -27,6 +28,18 @@ std::wstring from_ascii(const std::string& ascii);
 /// (`MB_ERR_INVALID_CHARS`); only if that rejects the buffer is it re-read as
 /// ANSI, which cannot fail and therefore must never be tried first.
 std::wstring bytes_to_wide(const std::vector<uint8_t>& data, size_t max_bytes = 1u << 22);
+
+/// @brief A display label from a UTF-8 string, safe to hand to a fixed-size UI field.
+/// @param utf8      Name as stored (GW2 names are not guaranteed to be valid UTF-8).
+/// @param max_chars Most UTF-16 units the label may hold. A longer name keeps its first
+///                  `max_chars - 1` units and ends in an ellipsis (U+2026); a surrogate
+///                  pair is never split. 0 returns an empty label.
+/// @param fallback  Used, under the same limit, when @p utf8 is empty or not valid
+///                  UTF-8 (strict conversion: `MB_ERR_INVALID_CHARS`).
+///
+/// The conversion is checked: the result is always complete and terminated, never a
+/// partly written buffer.
+std::wstring utf8_label(std::string_view utf8, size_t max_chars, std::wstring_view fallback);
 
 /// @brief Heuristic: does @p data look like human-readable text rather than a binary blob?
 ///

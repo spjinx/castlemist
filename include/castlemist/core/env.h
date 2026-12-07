@@ -45,6 +45,9 @@ namespace castlemist::core {
 /// | `GW2_EFFECTS`, `GW2_FXINTENSITY`, `GW2_WIND`, `GW2_WINDDIR` | effect rig |
 /// | `GW2_LIGHTPREPASS`       | toggle the deferred light pre-pass |
 /// | `GW2_MATDBG`, `GW2_CONSTDBG`, `GW2_EXPDBG`, `GW2_TEXDBG` | verbose logs |
+/// | `GW2_API_KEY=<key>`      | not a debug hook: `gw2dat_cli character`'s API key when no key flag is given; read with character::take_env_secret (key_source.h), which removes it from the environment |
+/// | `CASTLEMIST_PLAIN_KEYS=1` | not a debug hook: keep the API keys in the plain `api_keys.json` instead of the DPAPI store (character/key_vault.h, KEY1), app and CLI |
+/// | `CASTLEMIST_KEY_DIR=<dir>` | not a debug hook: both key files (`api_keys.dpapi`, `api_keys.json`) in that folder; the tests' seam (key_vault.h) |
 namespace env {
 
 /// @brief True when @p name is set to anything at all (presence-only flag).
