@@ -1,0 +1,44 @@
+{
+  "format": "castlemist-perf",
+  "version": 1,
+  "tier": "A",
+  "status": "complete",
+  "fixture": true,
+  "map": { "fileId": 3415804, "name": "Janthir Syntri", "scene": "Assets/Castlemist_Exports/map_3415804_fixture/map_3415804_fixture.unity" },
+  "profile": "fixture-before",
+  "when": "2000-01-01 00:00",
+  "thresholdMs": 8,
+  "frameBudgetMs": null,
+  "environment": { "note": "SYNTHETIC TEST FIXTURE for perf_compare.py and validate_perf.py; none of these numbers is a measurement" },
+  "sources": {
+    "mainThreadMs": { "source": "ProfilerRecorder", "marker": "Main Thread", "category": "Internal" },
+    "playerLoopMs": { "source": "ProfilerRecorder", "marker": "PlayerLoop", "category": "PlayerLoop" },
+    "gpuMs": { "source": "FrameTimingManager.gpuFrameTime" },
+    "batches": { "source": "ProfilerRecorder", "marker": "Batches Count", "category": "Render" }
+  },
+  "poses": [
+    { "name": "hotspot0", "frames": 300,
+      "requested": { "position": [613, 13, 194], "yaw": 182, "pitch": 0, "height": "player-eye", "settleSeconds": 8, "frames": 300 },
+      "actual": { "position": [613, 14.6, 194], "yaw": 182, "pitch": 0 }, "placement": "clientsim-player", "status": "complete", "problems": [],
+      "series": {
+        "mainThreadMs": { "n": 300, "avg": 10, "median": 10, "p95": 12, "max": 20, "overThreshold": 280 },
+        "playerLoopMs": { "n": 300, "avg": 8, "median": 8, "p95": 9, "max": 15, "overThreshold": 120 },
+        "gpuMs": "unavailable"
+      },
+      "counts": { "batches": { "n": 300, "avg": 1000, "median": 1000, "p95": 1000, "max": 1000 } },
+      "visibleRenderers": 500,
+      "unavailable": { "gpuMs": "fixture" } },
+    { "name": "hotspot1", "frames": 300,
+      "requested": { "position": [43, 22, 293], "yaw": 199, "pitch": 0, "height": "player-eye", "settleSeconds": 8, "frames": 300 },
+      "actual": { "position": [43, 23.6, 293], "yaw": 199, "pitch": 0 }, "placement": "clientsim-player", "status": "complete", "problems": [],
+      "series": {
+        "mainThreadMs": { "n": 300, "avg": 5, "median": 5, "p95": 6, "max": 7, "overThreshold": 0 },
+        "playerLoopMs": { "n": 300, "avg": 4, "median": 4, "p95": 5, "max": 6, "overThreshold": 0 },
+        "gpuMs": "unavailable"
+      },
+      "counts": { "batches": { "n": 300, "avg": 400, "median": 400, "p95": 400, "max": 400 } } },
+    { "name": "onlyInA", "frames": 300,
+      "series": { "mainThreadMs": { "n": 300, "avg": 1, "median": 1, "p95": 1, "max": 1, "overThreshold": 0 } } }
+  ],
+  "limitations": ["synthetic fixture"]
+}

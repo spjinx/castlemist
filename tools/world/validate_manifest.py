@@ -247,6 +247,12 @@ def _check_lods(mod, p, errors):
         errors.append("ERROR %s.lods.triangles: a coarser level has more triangles: %s" % (p, tris))
     if isinstance(mod.get("triangles"), int) and tris and tris[0] != mod["triangles"]:
         errors.append("ERROR %s.lods.triangles: LOD0 %d != triangles %d" % (p, tris[0], mod["triangles"]))
+    # R13-3: a model of stand-ins only draws them as LOD0 in Unity (LodGroups.EffectiveFar), so its LOD0 count
+    # is its farTriangles; 0 with stand-ins present undercounts the cell budget and the foliage patch size.
+    far = lods.get("farTriangles")
+    if isinstance(far, int) and far > 0 and tris and tris[0] == 0:
+        errors.append("ERROR %s.lods.triangles: LOD0 is 0 but the model has %d stand-in triangles, which Unity "
+                      "draws as LOD0 when it has no other mesh" % (p, far))
 
 
 def semantic(m, root):

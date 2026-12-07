@@ -47,6 +47,23 @@ TerrainLayout terrain_layout(uint32_t dimX, uint32_t dimY, uint32_t vertsPerChun
 ///        message in @p warnings.
 Terrain build_terrain(const castlemist::model::Extractor::MapTerrain& t, std::vector<std::string>& warnings);
 
+/// @brief The one terrain-hole decision every consumer uses: true when tile (@p i, @p j) of @p c (column i
+///        from the west edge, row j from the north edge, 0 .. samples - 2) is a hole (TerrainChunk::holes;
+///        build_terrain decides, per chunk). The map window's terrain draw, its walking and picking
+///        index (CollisionIndex::build), the world cell meshes, the Unity terrain hole PNGs, the single-glb
+///        world export and the manifest's hole counts all ask this, so none of them can disagree.
+inline bool terrain_tile_is_hole(const TerrainChunk& c, int i, int j) {
+    const int seg = c.samples - 1;
+    if (seg < 1 || i < 0 || j < 0 || i >= seg || j >= seg || c.holes.size() != (size_t)seg * (size_t)seg) return false;
+    return c.holes[(size_t)j * (size_t)seg + (size_t)i] != 0;
+}
+
+/// @brief Triangle indices over @p c's samples (vertex j * samples + i), two per tile that is not a hole
+///        (terrain_tile_is_hole), split NE-SW (the client's ground query), counter-clockwise seen from
+///        +Z map space as the map window draws them: {a, c, b, b, c, e} for the tile's north-west a,
+///        north-east b, south-west c and south-east e. @p n overrides the sample count when > 0.
+std::vector<uint32_t> terrain_grid_indices(const TerrainChunk& c, int n = 0);
+
 /// @brief The terrain height (map-space Z, as stored) at map-space (x, y):
 ///        bilinear over the samples of the chunk that contains the point (§3.4).
 /// @param inside set to false, and NaN returned, when (x, y) is outside every

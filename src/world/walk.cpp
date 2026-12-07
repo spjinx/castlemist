@@ -2,6 +2,7 @@
 /// @brief CollisionIndex: XY grid over map-space triangles, DDA ray cast.
 
 #include "castlemist/world/collision.h"
+#include "castlemist/world/terrain.h"
 #include "castlemist/world/walk.h"
 
 #include <algorithm>
@@ -42,6 +43,9 @@ void add_terrain(const WorldScene& scene, std::vector<float>& out) {
         };
         for (int j = 0; j + 1 < n; ++j) {
             for (int i = 0; i + 1 < n; ++i) {
+                // a hole tile is not drawn (world_view.cpp) nor exported (world_cell.cpp): no ground. The
+                // same predicate decides all three (terrain_tile_is_hole).
+                if (terrain_tile_is_hole(c, i, j)) continue;
                 float p00[3], p10[3], p01[3], p11[3];
                 at(i, j, p00); at(i + 1, j, p10); at(i, j + 1, p01); at(i + 1, j + 1, p11);
                 // NE-SW, the client's ground query (zone_scatter.cpp Ground::height:

@@ -10,6 +10,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <unordered_map>
 
@@ -75,26 +76,67 @@ int write_skin(GltfWriter& w, const ModelPreview& model, const std::vector<Joint
     return w.add_skin(std::move(skin));
 }
 
-void write_animations(GltfWriter& w, const ModelPreview& model, const std::vector<JointExportInfo>& joints, int fps) {
-    if (!model.hasAnimation || model.animClips.empty() || joints.empty()) return;
+bool clip_emits_animation(const ModelPreview& model, size_t clip) {
+    if (!model.hasAnimation || model.joints.empty() || clip >= model.animClips.size()) return false;
+    const castlemist::granny::Anim& c = model.animClips[clip];
+    if (!c.valid || c.duration <= 0.0f) return false;
+    for (const ModelJoint& j : model.joints)
+        for (const castlemist::granny::Track& t : c.tracks)
+            if (t.name == j.name) return true;
+    return false;
+}
+
+static_assert(kMaxExportFrames >= static_cast<size_t>(castlemist::granny::kMaxClipDuration) * kMaxExportFps + 2,
+              "every clip the decoder accepts exports at up to kMaxExportFps");
+
+size_t export_frame_count(double ceiled) {
+    if (!(ceiled > -1.0) || ceiled > static_cast<double>(kMaxExportFrames - 1)) return 0;   // NaN fails both
+    return static_cast<size_t>(ceiled < 0.0 ? 0.0 : ceiled) + 1;
+}
+
+std::vector<float> animation_sample_times(float duration, int fps) {
+    if (fps < 1) fps = 30;
+    if (!(duration > 0.0f) || !std::isfinite(duration)) return {0.0f};
+    // Frames at `fps`, and always a last sample at the exact duration: a GW2 loop returns to
+    // its first pose there, and an animation that stops a fraction of a frame early makes
+    // every cycle skip that bit -- a visible hitch at each loop. The count is bounded
+    // before it is converted or allocated (a decoded clip is at most kMaxClipDuration).
+    const size_t frames = export_frame_count(std::ceil(static_cast<double>(duration) * fps - 1e-4));
+    if (frames == 0) return {0.0f};
+    const int frameCount = std::max(1, static_cast<int>(frames));
+    // The frame grid (that count, so a duration a hair past a frame does not add one), kept
+    // strictly increasing and strictly before the duration, from 0: a duration a float rounding
+    // past a whole frame count must not repeat it (glTF wants strictly increasing input), and one
+    // shorter than the epsilon still starts at 0. For every other clip this is the old grid.
+    std::vector<float> sampleTimes;
+    sampleTimes.reserve(static_cast<size_t>(frameCount));
+    sampleTimes.push_back(0.0f);
+    for (int f = 1; f + 1 < frameCount; ++f) {
+        const float t = static_cast<float>(f) / static_cast<float>(fps);
+        if (t > sampleTimes.back() && t < duration) sampleTimes.push_back(t);
+    }
+    sampleTimes.push_back(duration);
+    return sampleTimes;
+}
+
+std::vector<GltfEmittedAnimation> write_animations(GltfWriter& w, const ModelPreview& model,
+                                                   const std::vector<JointExportInfo>& joints, int fps) {
+    std::vector<GltfEmittedAnimation> written;
+    if (!model.hasAnimation || model.animClips.empty() || joints.empty()) return written;
     if (fps < 1) fps = 30;
 
     for (size_t clipIdx = 0; clipIdx < model.animClips.size(); ++clipIdx) {
         const castlemist::granny::Anim& clip = model.animClips[clipIdx];
         if (!clip.valid || clip.duration <= 0.0f) continue;
+        // Decided up front by the shared predicate; the times accessor below is still written
+        // for a clip that animates no joint, as it always was (the bytes must not change).
+        const bool emits = clip_emits_animation(model, clipIdx);
 
         std::unordered_map<std::string, size_t> trackByName;
         for (size_t i = 0; i < clip.tracks.size(); ++i) trackByName[clip.tracks[i].name] = i;
 
-        // Frames at `fps`, and always a last sample at the exact duration: a GW2 loop returns to
-        // its first pose there, and an animation that stops a fraction of a frame early makes
-        // every cycle skip that bit -- a visible hitch at each loop.
-        int frameCount = std::max(1, static_cast<int>(std::ceil(static_cast<double>(clip.duration) * fps - 1e-4)) + 1);
-        std::vector<float> sampleTimes(static_cast<size_t>(frameCount));
-        for (int f = 0; f < frameCount; ++f) {
-            sampleTimes[static_cast<size_t>(f)] = std::min(clip.duration, static_cast<float>(f) / static_cast<float>(fps));
-        }
-        sampleTimes.back() = clip.duration;
+        const std::vector<float> sampleTimes = animation_sample_times(clip.duration, fps);
+        const int frameCount = static_cast<int>(sampleTimes.size());
         int timesAcc = w.add_accessor(sampleTimes.data(), sampleTimes.size() * sizeof(float), kFloat, "SCALAR",
                                       sampleTimes.size(), 0);
 
@@ -137,11 +179,14 @@ void write_animations(GltfWriter& w, const ModelPreview& model, const std::vecto
             add_channel("scale", svals, "VEC3");
         }
 
-        if (!channels.empty()) {
+        if (emits != !channels.empty()) std::abort();  // the predicate and the channels must agree
+        if (emits) {
             std::string clipName = sanitize_name(clip.name.empty() ? ("Clip_" + std::to_string(clipIdx)) : clip.name);
+            written.push_back({clipIdx, clipName});
             w.add_animation(json{{"name", clipName}, {"channels", channels}, {"samplers", samplers}});
         }
     }
+    return written;
 }
 
 } // namespace castlemist::exportgltf

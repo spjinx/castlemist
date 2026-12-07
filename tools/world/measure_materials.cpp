@@ -101,6 +101,18 @@ double colDiff(const Img& a, int ca, const Img& b, int cb) {
 
 } // namespace
 
+// An id argument through gw2dat.h parse_id_text (review R4 I1): exits on a
+// malformed or out-of-range id instead of wrapping onto another entry.
+static uint32_t id_or_exit(const std::string& text, const char* flag) {
+    uint32_t id = 0;
+    std::string why;
+    if (!parse_id_text(text, id, why)) {
+        std::fprintf(stderr, "%s %s: %s\n", flag, why.c_str(), text.c_str());
+        std::exit(2);
+    }
+    return id;
+}
+
 int main(int argc, char** argv) {
     if (argc < 4) {
         std::fprintf(stderr, "usage: measure_materials <Gw2.dat> <template.json> <mapFileId>...\n");
@@ -114,7 +126,7 @@ int main(int argc, char** argv) {
     Gw2Dat dat;
     load_dat_file(dat, argv[1]);
     for (int ai = 3; ai < argc; ++ai) {
-        const uint32_t id = (uint32_t)std::stoul(argv[ai]);
+        const uint32_t id = id_or_exit(argv[ai], "map fileId");
         auto mb = bytes(dat, id);
         if (mb.empty()) {
             std::printf("== map %u: not in the dat\n", id);

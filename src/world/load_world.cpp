@@ -18,6 +18,7 @@
 #include <algorithm>
 #include <exception>
 #include <functional>
+#include <map>
 #include <memory>
 #include <optional>
 #include <set>
@@ -75,18 +76,32 @@ void build_water(const WaterSources& in, WorldScene& out) {
     if (w.hasPlane && w.hasHavkSurfaceZ && w.planeZ != w.havkSurfaceZ)
         warn.push_back("water: watr waterPlaneZ " + num(w.planeZ) + " differs from havk waterSurfaceZ " +
                        num(w.havkSurfaceZ) + "; both kept, which one the game draws is UNPROVEN");
-    if (in.havk.waterVolumes)
-        warn.push_back("havk: " + std::to_string(in.havk.waterVolumes) +
-                       " waterVolumes not read (named polygons with a vertical range; no test map has one)");
+    // WP07: the waterVolumes are read by field name (guid, name, flags, verticalRange, vertices) and kept as
+    // stored; what the game does with them (swim / underwater volumes?) is UNPROVEN.
+    w.volumes = in.havk.volumes;
+    if (in.havk.waterVolumes && w.volumes.size() != in.havk.waterVolumes)
+        warn.push_back("havk: " + std::to_string(in.havk.waterVolumes - std::min<size_t>(in.havk.waterVolumes, w.volumes.size())) +
+                       " of " + std::to_string(in.havk.waterVolumes) + " waterVolumes not read");
+    if (!w.volumes.empty())
+        warn.push_back("havk: " + std::to_string(w.volumes.size()) +
+                       " waterVolumes read as stored (named polygons with a vertical range); what they drive is UNPROVEN");
 
-    // rive (§6.3).
-    for (const auto& r : in.rivers.rivers) w.rivers.push_back(River{r.name, r.points});
+    // rive (§6.3). WP07: guid and the properties bags (river and reaches) kept raw.
+    for (const auto& r : in.rivers.rivers) {
+        River rv;
+        rv.name = r.name;
+        rv.points = r.points;
+        rv.guid = r.guid;
+        rv.properties = r.properties;
+        rv.reaches = r.reaches;
+        w.rivers.push_back(std::move(rv));
+    }
     if (!w.rivers.empty())
         warn.push_back("rive: " + std::to_string(w.rivers.size()) +
-                       " rivers read as centrelines only; width, tessellation and materials (a properties bag "
-                       "keyed by unnamed hashes in rive v" + std::to_string(in.rivers.version) +
-                       ") are not read, so no river surface can be built; whether a river is drawn as water is "
-                       "UNPROVEN (note §6.3)");
+                       " rivers read as centrelines with their properties bags kept raw (keyed by unnamed hashes in "
+                       "rive v" + std::to_string(in.rivers.version) +
+                       "); width, tessellation and materials are not decoded from them, so no river surface can be "
+                       "built; whether a river is drawn as water is UNPROVEN (note §6.3)");
     if (in.rivers.droppedPoints)
         warn.push_back("rive: " + std::to_string(in.rivers.droppedPoints) +
                        " rivers' points not read (element size is not 12 bytes / float3)");
@@ -186,12 +201,46 @@ void run_section(std::vector<std::string>& warnings, const char* name, const std
     }
 }
 
+namespace {
+
+// The chunks the sections read, by the findChunk calls of their readers: parm and trn
+// (parseTerrain, parseTerrainMaterials), prp2 (parseMapProps), havk (parseHavok,
+// parseHavokWater), watr, shor, rive (parseWater, parseShore, parseRivers), env
+// (parseMapSky, parseMapEnv, countEnv, countEnvWaterPresets), zon2 (parseZon2), and
+// (WP07) laye (parseMapLayers), lght (parseMapLights) and cube (parseMapCubeMaps).
+const std::set<std::string>& read_chunks() {
+    // WP13: dcal (parseMapDecals), msn (parseMapMission), area (parseMapAreas), audi (parseMapAudio) and surf
+    // (parseMapSurfaces, report-only).
+    static const std::set<std::string> kRead = {"parm", "trn",  "prp2", "havk", "watr", "shor", "rive", "env",
+                                                "zon2", "laye", "lght", "cube", "dcal", "msn",  "area", "audi",
+                                                "surf"};
+    return kRead;
+}
+
+} // namespace
+
+std::vector<ChunkCoverage> chunk_coverage(const std::vector<std::pair<std::string, uint16_t>>& chunks) {
+    // The plan's owners for chunks nobody reads yet (docs/superpowers/plans/2026-11-19-exhaustive-importer.md):
+    // WP13 reads dcal, msn, area, audi and (report-only) surf (now in kRead, so "load_world"). The rest have no owner.
+    static const std::map<std::string, std::string> kOwner = {
+        {"dcal", "WP13"}, {"msn", "WP13"}, {"area", "WP13"}, {"audi", "WP13"}, {"surf", "WP13"}};
+    std::vector<ChunkCoverage> out;
+    std::set<std::pair<std::string, uint16_t>> seen;
+    for (const auto& [fourcc, ver] : chunks) {
+        if (!seen.insert({fourcc, ver}).second) continue;
+        ChunkCoverage c;
+        c.fourcc = fourcc;
+        c.version = ver;
+        c.status = read_chunks().count(fourcc) ? "read" : "unread";
+        if (c.status == "read") c.owner = "load_world";
+        else if (const auto it = kOwner.find(fourcc); it != kOwner.end()) c.owner = it->second;
+        out.push_back(std::move(c));
+    }
+    return out;
+}
+
 std::vector<std::string> unread_chunk_warnings(const std::vector<std::pair<std::string, uint16_t>>& chunks) {
-    // The chunks the sections read, by the findChunk calls of their readers: parm and trn
-    // (parseTerrain, parseTerrainMaterials), prp2 (parseMapProps), havk (parseHavok,
-    // parseHavokWater), watr, shor, rive (parseWater, parseShore, parseRivers), env
-    // (parseMapSky, parseMapEnv, countEnv, countEnvWaterPresets) and zon2 (parseZon2).
-    static const std::set<std::string> kRead = {"parm", "trn", "prp2", "havk", "watr", "shor", "rive", "env", "zon2"};
+    const std::set<std::string>& kRead = read_chunks();
     std::vector<std::string> out;
     std::set<std::string> seen;
     for (const auto& [fourcc, ver] : chunks) {
@@ -215,7 +264,7 @@ std::vector<std::string> absent_chunk_warnings(const std::vector<std::pair<std::
     return out;
 }
 
-WorldScene load_world(Gw2Dat& dat, uint32_t mapFileId, const nlohmann::json& tpl) {
+WorldScene load_world(Gw2Dat& dat, uint32_t mapFileId, const nlohmann::json& tpl, const LoadWorldOptions& opts) {
     using Ex = castlemist::model::Extractor;
     const std::string id = std::to_string(mapFileId);
 
@@ -284,12 +333,20 @@ WorldScene load_world(Gw2Dat& dat, uint32_t mapFileId, const nlohmann::json& tpl
         if (has("havk") && !havok.present) w.warnings.push_back("collision: havk chunk present but not read");
         build_collision(havok, w);
     });
+    // WP07 --scatter-water-test (default off): water before the zone scatter, so the scatter's water test
+    // (pack flag 0x1000, UNPROVEN) has a water height. Off keeps the old order: zones, then water.
+    w.scatterWaterTest = opts.scatterWaterTest;
+    if (opts.scatterWaterTest) {
+        section("water", [&] { attach_water(*ex, w); });
+        w.warnings.push_back("zone: --scatter-water-test: water loaded before the zone scatter, so its water test "
+                             "(pack flag 0x1000) runs; UNPROVEN, off by default");
+    }
     section("zones", [&] {
         build_zones(ex->parseZon2(), havok, props, w);
         // Phase 2 (world foliage spec D5): the placements without a collider, by the rule in force.
         scatter_instances(w, zone_scatter_rule_in_force());
     });
-    section("water", [&] { attach_water(*ex, w); });
+    if (!opts.scatterWaterTest) section("water", [&] { attach_water(*ex, w); });
     section("environment", [&] { attach_environment(*ex, w); });
     section("layers", [&] {
         w.environment.layers = ex->parseMapLayers();
@@ -298,7 +355,95 @@ WorldScene load_world(Gw2Dat& dat, uint32_t mapFileId, const nlohmann::json& tpl
     section("lights", [&] {
         w.environment.lights = ex->parseMapLights();
         if (has("lght") && !w.environment.lights.present) w.warnings.push_back("lights: lght chunk present but not read");
+        const auto& L = w.environment.lights;
+        if (L.present)
+            w.warnings.push_back("lights: " + std::to_string(L.lights.size()) + " point/spot lights in " +
+                                 std::to_string(L.groups.size()) + " groups, " + std::to_string(L.portals.size()) +
+                                 " portal and " + std::to_string(L.volumes.size()) +
+                                 " volume lights read as stored; colour byte order (read B, G, R), the flag bits, "
+                                 "the curve units and the portal / volume records' meaning are UNPROVEN");
     });
+    // WP07: the map's own cubemap samples (cube chunk), as stored.
+    section("cubemaps", [&] {
+        w.environment.cubemaps = ex->parseMapCubeMaps();
+        const auto& C = w.environment.cubemaps;
+        if (has("cube") && !C.present) w.warnings.push_back("cubemaps: cube chunk present but not read");
+        if (C.present)
+            w.warnings.push_back("cubemaps: " + std::to_string(C.samples.size()) + " cube samples and " +
+                                 std::to_string(C.params.size()) + " params read as stored (cube v" +
+                                 std::to_string(C.version) + "); which params a sample uses and the "
+                                 "default/script/hiRes choice are UNPROVEN");
+    });
+    // WP13: the map chunks dcal, msn, area, audi, surf and the env spawn lists, as stored (meanings UNPROVEN).
+    section("decals", [&] {
+        auto& D = w.extras.decals;
+        D = ex->parseMapDecals();
+        if (has("dcal") && !D.present) w.warnings.push_back("decals: dcal chunk present but not read");
+        if (D.present) {
+            size_t meshes = 0;
+            for (const auto& d : D.decals) meshes += (!d.positions.empty() && d.indices.size() >= 3) ? 1 : 0;
+            w.warnings.push_back("decals: " + std::to_string(D.decals.size()) + " decals read as stored (dcal v" +
+                                 std::to_string(D.version) + "), " + std::to_string(meshes) +
+                                 " with stored vertices and indices; projection modes, flag bits and the UV rule are UNPROVEN");
+        }
+    });
+    section("interest points", [&] {
+        auto& M = w.extras.mission;
+        M = ex->parseMapMission();
+        if (has("msn") && !M.present) w.warnings.push_back("interest points: msn chunk present but not read");
+        if (M.present)
+            w.warnings.push_back("interest points: " + std::to_string(M.points.size()) +
+                                 " msn interestPoint entries read as stored (position, forward, description); what "
+                                 "they mark in game is UNPROVEN (waypoints, vistas and hearts are not in this chunk)");
+    });
+    section("areas", [&] {
+        auto& A = w.extras.areas;
+        A = ex->parseMapAreas();
+        if (has("area") && !A.present) w.warnings.push_back("areas: area chunk present but not read");
+        if (A.present)
+            w.warnings.push_back("areas: " + std::to_string(A.areas.size()) + " areas and " +
+                                 std::to_string(A.tools.size()) +
+                                 " areaTools read as stored; type, floor, flags and the polygon / volume semantics are UNPROVEN");
+    });
+    section("audio", [&] {
+        auto& U = w.extras.audio;
+        U = ex->parseMapAudio();
+        if (has("audi") && !U.present) w.warnings.push_back("audio: audi chunk present but not read");
+        if (U.present) {
+            const int slots = (U.ambientDaySurface != 0) + (U.ambientDayUnderwater != 0) + (U.ambientNightSurface != 0) +
+                              (U.ambientNightUnderwater != 0);
+            w.warnings.push_back("audio: audi v" + std::to_string(U.version) + " read: " + std::to_string(slots) +
+                                 " of 4 ambient slots, " + std::to_string(U.regions.size()) + " audio regions, " +
+                                 std::to_string(U.deps.size()) +
+                                 " deps; regionType, overrideMode, flags and the region shape rule are UNPROVEN");
+        }
+    });
+    section("surfaces", [&] {
+        auto& F = w.extras.surfaces;
+        F = ex->parseMapSurfaces();
+        if (has("surf") && !F.present) w.warnings.push_back("surfaces: surf chunk present but not read");
+        if (F.present)
+            w.warnings.push_back("surfaces: surf v" + std::to_string(F.version) + " read report-only: " +
+                                 std::to_string(F.attributes.size()) + " attributes, " +
+                                 std::to_string(F.terrainOverrides) + " terrain and " + std::to_string(F.propOverrides) +
+                                 " prop overrides (the per-chunk bit arrays are not decoded; sound token -> AMSP UNPROVEN)");
+    });
+    section("env spawns", [&] {
+        auto& P = w.extras.spawns;
+        P = ex->parseMapEnvSpawns();
+        size_t groups = 0, models = 0, tokens = 0;
+        for (const auto& b : P.blocks) {
+            groups += b.groups.size();
+            tokens += b.audio.size();
+            for (const auto& g : b.groups) models += g.size();
+        }
+        if (P.present)
+            w.warnings.push_back("env spawns: " + std::to_string(groups) + " spawn groups (" + std::to_string(models) +
+                                 " spawn models) and " + std::to_string(tokens) + " env audio tokens in " +
+                                 std::to_string(P.blocks.size()) +
+                                 " env blocks, read as stored; what the client spawns from them is UNPROVEN");
+    });
+    w.chunks = chunk_coverage(chunks);
 
     for (std::string& line : absent_chunk_warnings(chunks)) w.warnings.push_back(std::move(line));
     for (std::string& line : unread_chunk_warnings(chunks)) w.warnings.push_back(std::move(line));
@@ -352,6 +497,19 @@ nlohmann::json world_summary(const WorldScene& w) {
                   {"planeZ", w.water.hasPlane ? json(w.water.planeZ) : json(nullptr)},
                   {"surfaces", w.water.surfaces.size()},
                   {"rivers", w.water.rivers.size()}};
+    {   // WP13
+        const auto& X = w.extras;
+        size_t decalMeshes = 0, spawnGroups = 0;
+        for (const auto& d : X.decals.decals) decalMeshes += (!d.positions.empty() && d.indices.size() >= 3) ? 1 : 0;
+        for (const auto& b : X.spawns.blocks) spawnGroups += b.groups.size();
+        j["extras"] = {{"decals", X.decals.decals.size()}, {"decalMeshes", decalMeshes},
+                       {"interestPoints", X.mission.points.size()}, {"areas", X.areas.areas.size()},
+                       {"audio", {{"present", X.audio.present}, {"regions", X.audio.regions.size()}, {"deps", X.audio.deps.size()},
+                                  {"ambient", {X.audio.ambientDaySurface, X.audio.ambientDayUnderwater,
+                                               X.audio.ambientNightSurface, X.audio.ambientNightUnderwater}}}},
+                       {"surfaces", X.surfaces.attributes.size()}, {"spawnGroups", spawnGroups},
+                       {"envBlocksWithSpawnsOrAudio", X.spawns.blocks.size()}};
+    }
     j["sky"] = {{"present", w.environment.sky.present}, {"modes", w.environment.sky.modes.size()},
                 {"clouds", w.environment.sky.clouds.size()}, {"lightPresent", w.environment.light.present}};
     j["warnings"] = w.warnings;

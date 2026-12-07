@@ -78,8 +78,21 @@ void run_section(std::vector<std::string>& warnings, const char* name, const std
 
 /// @brief One "chunk <fourcc> v<ver> not read" warning per distinct chunk in
 ///        @p chunks (fourcc, version) that no section reads. The chunks that
-///        are read: parm, trn, prp2, havk, watr, shor, rive, env, zon2.
+///        are read: parm, trn, prp2, havk, watr, shor, rive, env, zon2, laye,
+///        lght and cube (WP07: laye and lght were read before but listed as not read).
 std::vector<std::string> unread_chunk_warnings(const std::vector<std::pair<std::string, uint16_t>>& chunks);
+
+/// @brief WP07: every distinct (fourcc, version) of @p chunks in file order, with status "read" (a
+///        load_world section reads it; owner "load_world") or "unread" (owner: the work package the
+///        plan gives it, or ""). The manifest's `chunks` block.
+std::vector<ChunkCoverage> chunk_coverage(const std::vector<std::pair<std::string, uint16_t>>& chunks);
+
+/// @brief WP07: load_world switches; default-constructed, the behaviour before WP07.
+struct LoadWorldOptions {
+    /// --scatter-water-test: load the water before the zone scatter so the scatter's water test
+    /// (pack flag 0x1000, UNPROVEN) runs. Off (the default): zones first, as before.
+    bool scatterWaterTest = false;
+};
 
 /// @brief The warnings for a map that lacks a section's chunk: "props: no prp2
 ///        chunk; map has no props" and "collision: no havk chunk; map has no
@@ -109,7 +122,7 @@ std::vector<std::string> absent_chunk_warnings(const std::vector<std::pair<std::
 ///         `prp2` or `havk` chunk (`"file <id> is not a map packfile"`). Bad
 ///         map data never throws; a secondary file that does not decompress
 ///         or parse is a section warning.
-WorldScene load_world(Gw2Dat& dat, uint32_t mapFileId, const nlohmann::json& tpl);
+WorldScene load_world(Gw2Dat& dat, uint32_t mapFileId, const nlohmann::json& tpl, const LoadWorldOptions& opts = {});
 
 /// @brief A compact JSON description of a scene (no geometry):
 ///        {map, bounds ([x0, y0, x1, y1] or null), terrain:{present,

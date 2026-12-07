@@ -256,7 +256,7 @@ json write_unity_terrain(const UnityTerrainInput& in, const std::string& dirUtf8
                 spreads.push_back(std::fabs(a + e - b - d) * 0.5);
             }
 
-        // Holes (edge tiles only): row 0 north.
+        // Holes: the padding and the map's own hole tiles (TerrainChunk::holes, 2026-11-10); row 0 north.
         json holes = nullptr;
         if (std::find(hf.real.begin(), hf.real.end(), uint8_t(0)) != hf.real.end()) {
             std::vector<uint8_t> px(size_t(q) * q);
@@ -265,6 +265,42 @@ json write_unity_terrain(const UnityTerrainInput& in, const std::string& dirUtf8
             const std::string name = id + "_holes.png";
             if (!write(name, encode_png_pixels(q, q, 1, px))) return fail("cannot write " + utf8(tdir / name));
             holes = "terrain/" + name;
+        }
+        // WP07: the holes PNG split into what it is made of. Padding: quads outside the map's chunk grid.
+        // Map holes: hole tiles of the map's own chunks (TerrainChunk::holes), written alone to
+        // <tile>_maphole.png (white = no map hole, black = map hole, row 0 north). The rule that made them
+        // (tile code 2|3 in a chunk with chunkFlags & 6) is UNPROVEN, so every map hole is "rule-derived,
+        // unconfirmed": GW2Porting cuts them, the terrain-project transfer skips them by default.
+        size_t paddingTiles = 0, mapHoleTiles = 0;
+        std::map<std::pair<int, int>, size_t> holeChunks;   // (cx, cy) -> map hole tiles in this tile
+        std::vector<uint8_t> mapHolePx(size_t(q) * q, 255);
+        {
+            const int I0 = cx0 * seg, J0 = cy0 * seg, maxI = seg * t.chunksX, maxJ = seg * t.chunksY;
+            for (int y = 0; y < q; ++y)   // y = row from the north
+                for (int x = 0; x < q; ++x) {
+                    const int I = I0 + x, J = J0 + y;
+                    if (I < 0 || J < 0 || I >= maxI || J >= maxJ) { ++paddingTiles; continue; }
+                    const int kcx = I / seg, kcy = J / seg;
+                    const cw::TerrainChunk& k = t.chunks[size_t(kcy) * t.chunksX + kcx];
+                    if (k.samples != seg + 1 || k.heights.size() != size_t(k.samples) * k.samples) { ++paddingTiles; continue; }
+                    if (!cw::terrain_tile_is_hole(k, I - kcx * seg, J - kcy * seg)) continue;
+                    ++mapHoleTiles;
+                    ++holeChunks[{kcx, kcy}];
+                    mapHolePx[size_t(y) * q + x] = 0;
+                }
+        }
+        json mapHoles = nullptr;
+        if (mapHoleTiles) {
+            const std::string name = id + "_maphole.png";
+            if (!write(name, encode_png_pixels(q, q, 1, mapHolePx))) return fail("cannot write " + utf8(tdir / name));
+            json hc = json::array();
+            for (const auto& [c, nTiles] : holeChunks) {
+                const size_t ci = size_t(c.second) * t.chunksX + c.first;
+                hc.push_back({{"chunk", {c.first, c.second}}, {"tiles", nTiles},
+                              {"chunkFlags", ci < t.chunkFlags.size() ? json(t.chunkFlags[ci]) : json(nullptr)}});
+            }
+            mapHoles = {{"png", "terrain/" + name}, {"tiles", mapHoleTiles}, {"chunks", hc},
+                        {"rule", "UNPROVEN"}, {"status", "rule-derived-unconfirmed"}};
         }
 
         // Albedo: the block's cells, pixel-exact; padded chunks mid-grey (the bake's default).
@@ -396,6 +432,8 @@ json write_unity_terrain(const UnityTerrainInput& in, const std::string& dirUtf8
                          {"size", {tileW, range, tileH}},
                          {"heights", "terrain/" + id + ".r16"},
                          {"holes", holes},
+                         {"paddingTiles", paddingTiles},
+                         {"mapHoles", mapHoles},
                          {"albedo", "terrain/" + albedo},
                          {"albedoSize", {A, A}},
                          {"normal", normalName.empty() ? json(nullptr) : json("terrain/" + normalName)},

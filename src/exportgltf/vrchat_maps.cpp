@@ -157,7 +157,8 @@ public:
         // uniforms (gw2-material-channels.md section 8.3 table), though the table matches them only
         // as the default profile.
         const bool envScalar = profile_.maskTintsReflection != Channel::None || mat_.materialFile == 3576632 ||
-                               mat_.materialFile == 3576633 || mat_.materialFile == 3121869;
+                               mat_.materialFile == 3576633 || mat_.materialFile == 3121869 ||
+                               derived_env_scalar();
         if (const auto v = vec("envcr"))
             out_.reflectionTint = tint(*v, envScalar);
         else if (const auto w = vec("envcp"))
@@ -310,6 +311,16 @@ private:
             out_.warnings.push_back("diffuse alpha is uniform (" + std::to_string(a) +
                                     "): read as unused, not shine (default profile)");
         }
+    }
+
+    /// WP04 gated use (opt-in, set_use_derived_profiles): a default-profile material whose own PS reads
+    /// envcr.x only, when the audit gate lets envScalar through.
+    bool derived_env_scalar() const {
+        if (!isDefault_ || !use_derived_profiles() || !mat_.recipe) return false;
+        const auto& g = derived_gate_fields();
+        if (std::find(g.begin(), g.end(), "envScalar") == g.end()) return false;
+        const DerivedProfile d = derive_profile(mat_);
+        return d.is_known("envScalar") && d.envScalar;
     }
 
     /// True when every texel of the layer has the same alpha (a placeholder always does).
@@ -602,15 +613,11 @@ private:
         } else if (mr) {
             ch[0] = {Src::MrMetal, 2, 0};
             out_.metalSource = "metalRough.B";
-        } else if (const auto c = constant("conduct");
-                   c && profile_.name != "default" && profile_.maskTintsReflection == Channel::None) {
-            // Not for the default profile (an AMAT the table does not have) nor a profile whose
-            // tint is the mask's: `conduct` only tints the specular and reflection toward the
-            // albedo in the shaders read (gw2-material-channels.md, 561567), never the diffuse,
-            // so as full PBR metal it turned props near black (the Mists vault, conduct 1).
-            ch[0].value = to_byte(*c);
-            out_.metalSource = "conduct";
         }
+        // `conduct` is not metal (2026-11-10): it only tints the specular and reflection toward the albedo
+        // (0.5 + conduct (0.6 albedo - 0.3); gw2-material-channels.md, 561567) and never the diffuse, so as
+        // PBR metal it blacked lit props with nothing to reflect (the Mists vault; Comosus Isle's Magical
+        // Nature Grove rocks 3429816, 510615 conduct 1.5). Packed R stays 0 for it.
 
         if (mask && profile_.maskGloss != Channel::None) {
             ch[1] = {Src::Mask, static_cast<int>(profile_.maskGloss), 0};
@@ -1145,7 +1152,8 @@ private:
     bool emissionTaken_ = false;            ///< a glow source owns the emission slots
     bool decalGlowBake_ = false;            ///< emission is a decal glow: bake map x mask x colour
     std::vector<std::string> failedRoles_;  ///< roles of layers that failed to decode
-    const bool isDefault_ = &profile_ == &default_profile() || &profile_ == &default_cutout_profile();
+    // By name (WP04): with set_use_derived_profiles a default match is an interned copy still named "default".
+    const bool isDefault_ = profile_.name == "default";
     bool alphaIsOpacity_ = false;  ///< default profile, blended preset: alpha is opacity (I4)
     bool alphaUnused_ = false;     ///< default profile, uniform alpha: no shine data (R8)
 };

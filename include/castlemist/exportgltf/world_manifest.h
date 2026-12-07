@@ -79,6 +79,8 @@ struct WorldFolderOptions {
     /// When set and it becomes true, export_world_folder stops at the next
     /// model, cell or stage with error "export cancelled" and no manifest.json
     /// (review I5: the GUI sets it when the app is closed during an export).
+    /// The sky stage gets it too (SkyExportOptions::cancel, R24 M1), so a
+    /// sky file another program holds is not waited out after it is set.
     const std::atomic<bool>* cancel = nullptr;
 };
 
@@ -161,6 +163,9 @@ struct WorldManifestInput {
     nlohmann::json cardTextures;
     /// The water preset's textures written (fileId string -> "environment/water_<fileId>.png"), 2026-10-25.
     nlohmann::json waterTextures;
+    /// WP07: the cube chunk's cubemap files written: {"<fileId>": {file: path relative to the folder or null,
+    /// format: "dds-cube" | the first four bytes | null}}, or null.
+    nlohmann::json cubemapFiles;
 };
 
 /// @brief The manifest's `environment` (null without an env chunk): slot
@@ -222,7 +227,7 @@ nlohmann::json world_manifest_json(const WorldManifestInput& in);
 /// @brief After the Blender FBX step (Task 11): sets `cells[].fbx`, `models[].fbx`
 ///        and `frameProbe.fbx` to the relative path of each .fbx that exists next
 ///        to its .glb (same stem), and to null where none does; rewrites
-///        `<exportDir>/manifest.json` atomically (manifest.json.tmp, then rename).
+///        `<exportDir>/manifest.json` atomically (core/write_atomic.h).
 ///        Returns the count set. 0, and nothing written, when there is no
 ///        readable manifest or the write fails.
 /// @param exportDirUtf8 The export folder, UTF-8.

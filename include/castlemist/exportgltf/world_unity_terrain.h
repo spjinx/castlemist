@@ -11,7 +11,13 @@
 ///   up = -z and hMin / hMax the map-wide range (world::terrain_up_range). They
 ///   are vertex samples: no triangle split is assumed (terrainColliderDiagonal).
 /// - `<tile>_holes.png`: (n-1) x (n-1) 8-bit grey, white = surface, row 0 north;
-///   edge tiles only (the padded quads are black).
+///   written for any tile with a quad that is not drawn: the padding quads past the
+///   map's chunk grid and the map's own hole tiles (TerrainChunk::holes), both black.
+/// - `<tile>_maphole.png` (WP07): the same size and rows, the map's own hole tiles
+///   alone (black; white = not a map hole, padding included); only for tiles that
+///   have one. The manifest tile's `mapHoles` {png, tiles, chunks [{chunk [cx, cy],
+///   tiles, chunkFlags}], rule "UNPROVEN", status "rule-derived-unconfirmed"} and
+///   `paddingTiles` say which is which.
 /// - `<tile>_albedo.png`: the block's cell albedos assembled pixel-exact
 ///   (texelsPerChunk per chunk, row 0 north; padded chunks mid-grey).
 /// - `<tile>_d<k>.png`: detailResolution^2 8-bit counts of detail prototype k,

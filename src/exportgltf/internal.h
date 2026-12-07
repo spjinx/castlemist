@@ -132,6 +132,8 @@ public:
     /// @brief The image URI texture @p textureIndex samples; empty for an embedded
     ///        image or a bad index.
     std::string texture_uri(int textureIndex) const;
+    /// @brief The image a texture samples (its `source`); -1 when out of range.
+    int texture_image(int textureIndex) const;
     /// @brief The first image file write failure since construction; empty when none.
     const std::string& image_error() const { return imageError_; }
     /// @brief Records @p e as ::image_error unless one is already recorded.
@@ -228,9 +230,15 @@ MaterialShading material_shading(const ModelMaterialCPU& mat);
 inline constexpr double kAlphaCutoff = 0.25;
 
 /// @brief One material as written to `materials[]`; index parallels `model.materials`.
+/// @param slotSources When set: per model material, each glTF texture slot it
+///        wrote ("baseColor", "metallicRoughness", "normal", "occlusion",
+///        "emissive") -> the model map that fills it ("diffuse", "normal",
+///        "emissive", "metalRough", "extra<i>", or "generated" for a texture
+///        made here). Recording it changes nothing written.
 /// @return The glTF material index for each `ModelMaterialCPU`.
 std::vector<int> write_materials(GltfWriter& w, const ModelPreview& model,
-                                 const std::vector<int>& texIndices);
+                                 const std::vector<int>& texIndices,
+                                 std::vector<std::map<std::string, std::string>>* slotSources = nullptr);
 
 // ======================================================================== mesh ==
 
@@ -239,6 +247,9 @@ struct MeshExportInfo {
     int meshIndex = -1;
     uint32_t materialIndex = 0;
     size_t sourceIndex = 0; // index into ModelPreview::meshes (write_meshes skips empty ones)
+    /// The morph targets the glTF mesh carries (extras.targetNames), in target order: the
+    /// source mesh's morphs minus any whose delta does not match the vertex count.
+    std::vector<std::string> morphTargets;
     /// (level, glTF mesh) for each level 1.. whose index set is the mesh's own
     /// (world_lods.h mesh_lod_source); levels it repeats are left out. Empty
     /// unless write_meshes was given lodLevels > 1.
@@ -291,8 +302,10 @@ int write_skin(GltfWriter& w, const ModelPreview& model, const std::vector<Joint
 ///        sampling `castlemist::granny::sample()` at `fps` and writing dense
 ///        per-joint T/R/S keyframes (seconds, no tick conversion; quaternions
 ///        copied as-is, no Euler conversion).
-void write_animations(GltfWriter& w, const ModelPreview& model,
-                      const std::vector<JointExportInfo>& joints, int fps);
+///        A clip is written exactly when clip_emits_animation accepts it.
+/// @return The animations written, in glTF order (source clip index, name as written).
+std::vector<GltfEmittedAnimation> write_animations(GltfWriter& w, const ModelPreview& model,
+                                                   const std::vector<JointExportInfo>& joints, int fps);
 
 // =================================================================== particles ==
 
@@ -306,5 +319,24 @@ void write_animations(GltfWriter& w, const ModelPreview& model,
 ///         effects (nothing is written) or the file couldn't be opened.
 std::string write_particle_sidecar(const ModelPreview& model, const std::vector<int>& glMaterialIndices,
                                    const std::string& glbPath);
+
+// ================================================================= frame counts ==
+//
+// Every exporter that samples a clip on a frame grid sizes the grid here first
+// (R19 M2). The caller still computes its own ceil(duration * fps ...) exactly as
+// before, as a double, and hands it over unconverted; this bounds it before it
+// becomes an integer or sizes an allocation.
+
+/// Highest export frame rate the bound is sized for.
+constexpr int kMaxExportFps = 240;
+/// Most frames one clip may export: the decoder's longest clip
+/// (granny::kMaxClipDuration, 3600 s) at kMaxExportFps, plus the closing sample
+/// and one for rounding (static_assert in skeleton_anim_export.cpp).
+constexpr size_t kMaxExportFrames = size_t{3600} * kMaxExportFps + 2;
+
+/// `ceiled + 1`: the frame count of a grid whose last frame index is `ceiled`
+/// (a ceil() result, so integral or -0). 0 when it is not finite, is -1 or below,
+/// or the count would pass kMaxExportFrames; the caller then exports no grid.
+size_t export_frame_count(double ceiled);
 
 } // namespace castlemist::exportgltf

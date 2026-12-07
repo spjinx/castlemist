@@ -6,8 +6,10 @@
 
 #include "internal.h"
 #include "long_path.h"
+#include "sha1.h"
 
 #include "castlemist/exportgltf/vrchat_maps.h"
+#include "castlemist/extract/shader_recipe.h"
 
 #include <algorithm>
 #include <cmath>
@@ -44,6 +46,15 @@ std::string constant_token_name(uint32_t token) {
 // value sampled at kConstAnimFps over the clip, or its initial value alone when it has no track
 // (the clip holds it). Keyed by the clip's glTF animation name (skeleton_anim_export.cpp).
 constexpr float kConstAnimFps = 30.0f;
+// Samples of one constant/UV track over a clip: every 1/kConstAnimFps and the end
+// (at least 2), or 1 when there is no track (or the duration gives no bounded grid:
+// the initial value is held). The count goes through export_frame_count before it
+// is an int, so a corrupt duration cannot overflow it or size a huge loop.
+int const_anim_sample_count(bool hasTrack, float duration) {
+    if (!hasTrack) return 1;
+    const size_t frames = export_frame_count(std::ceil(duration * kConstAnimFps));
+    return frames ? std::max(2, static_cast<int>(frames)) : 1;
+}
 nlohmann::json const_anims_json(const ModelPreview& model, const ModelMaterialCPU& mat) {
     nlohmann::json out = nlohmann::json::array();
     for (size_t c = 0; c < model.animClips.size() && c < model.animClipConsts.size(); ++c) {
@@ -53,7 +64,7 @@ nlohmann::json const_anims_json(const ModelPreview& model, const ModelMaterialCP
             if (k.materialId != mat.materialId) continue;
             const int dim = k.hasTrack && k.curve.dim > 0 ? std::min(k.curve.dim, 4) : 4;
             nlohmann::json times = nlohmann::json::array(), values = nlohmann::json::array();
-            const int n = k.hasTrack ? std::max(2, static_cast<int>(std::ceil(clip.duration * kConstAnimFps)) + 1) : 1;
+            const int n = const_anim_sample_count(k.hasTrack, clip.duration);
             for (int i = 0; i < n; ++i) {
                 const float t = n > 1 ? clip.duration * static_cast<float>(i) / static_cast<float>(n - 1) : 0.0f;
                 float v[16] = {k.initial[0], k.initial[1], k.initial[2], k.initial[3]};
@@ -95,7 +106,7 @@ nlohmann::json uv_anims_json(const ModelPreview& model, const ModelMaterialCPU& 
             if (maps.empty()) continue;
             const int dim = k.hasTrack && k.curve.dim > 0 ? std::min(k.curve.dim, 4) : 4;
             nlohmann::json times = nlohmann::json::array(), values = nlohmann::json::array();
-            const int n = k.hasTrack ? std::max(2, static_cast<int>(std::ceil(clip.duration * kConstAnimFps)) + 1) : 1;
+            const int n = const_anim_sample_count(k.hasTrack, clip.duration);
             for (int i = 0; i < n; ++i) {
                 const float t = n > 1 ? clip.duration * static_cast<float>(i) / static_cast<float>(n - 1) : 0.0f;
                 float v[16] = {k.initial[0], k.initial[1], k.initial[2], k.initial[3]};
@@ -302,6 +313,10 @@ private:
 std::string key_input(const json& entry, const nlohmann::json& world) {
     nlohmann::json j = nlohmann::json::parse(entry.dump(-1, ' ', false, json::error_handler_t::replace));
     for (const char* k : {"name", "fileName", "usedByMeshes", "warnings"}) j.erase(k);
+    // WP04 (docs/research/gw2-shader-facts.md "Reserved, and key_input"): the shader facts and the Unity
+    // routing record never enter the key, so adding them does not churn the Unity material cache.
+    // WP07: nor the shaderFacts reference that replaced the inline object.
+    for (const char* k : {"shaderFacts", "shaderFactsRef", "route", "drawnAs"}) j.erase(k);
     j["world"] = world;
     return j.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace);
 }
@@ -312,6 +327,31 @@ json blend_json(const ModelMaterialCPU& mat, const BlendInfo& b) {
                 {"op", b.eqRgb},      {"eqRgb", b.eqRgb},   {"eqA", b.eqA}};
 }
 
+/// WP04: materials.json `shaderFacts` (v1, docs/research/gw2-shader-facts.md) with how the profile
+/// was chosen and, for a material the table leaves at default, the profile its own shader derives to.
+/// Never part of the material key (key_input erases it).
+json shader_facts_entry(const ModelMaterialCPU& mat, const ShaderProfile& used) {
+    const ProfileMatch pm = profile_match(mat, mat.renderState);
+    const bool tabled = pm.how == ProfileMatch::How::ById || pm.how == ProfileMatch::How::ByTrait ||
+                        pm.how == ProfileMatch::How::ByTwin;
+    json f;
+    DerivedProfile d;
+    if (mat.recipe) {
+        f = castlemist::extract::shader_facts_json(*mat.recipe);
+        d = derive_profile(*mat.recipe);
+        f["source"] = tabled ? "table" : d.derivable ? "dataflow" : "facts";
+    } else {
+        f = json{{"version", 1}, {"source", "none"}, {"decoded", false}};
+    }
+    f["profileMatch"] = {{"how", profile_how_name(pm.how)},
+                         {"tier", tabled ? json(profile_source_name(pm.source)) : json()},
+                         {"aliasOf", pm.aliasOf ? json(pm.aliasOf) : json()},
+                         {"profile", used.name}};
+    if (!tabled && mat.recipe)
+        f["derivedProfile"] = derived_profile_json(d, used, table_env_scalar(used, mat.materialFile));
+    return f;
+}
+
 json panning_json(const ModelMaterialCPU& mat) {
     const auto u = named_constant(mat, "intscru");
     const auto v = named_constant(mat, "intscrv");
@@ -320,6 +360,28 @@ json panning_json(const ModelMaterialCPU& mat) {
 }
 
 }  // namespace
+
+std::string ShaderFactsTable::add(const std::string& factsCompactJson) {
+    const std::string ref = sha1_hex(factsCompactJson.data(), factsCompactJson.size());
+    std::lock_guard<std::mutex> lk(mu_);
+    facts_.emplace(ref, factsCompactJson);
+    return ref;
+}
+
+std::string ShaderFactsTable::dump() const {
+    nlohmann::ordered_json facts = nlohmann::ordered_json::object();
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        for (const auto& [ref, text] : facts_) facts[ref] = nlohmann::ordered_json::parse(text);
+    }
+    const nlohmann::ordered_json doc{{"format", "castlemist-shader-facts"}, {"version", 1}, {"facts", std::move(facts)}};
+    return doc.dump(2, ' ', false, nlohmann::ordered_json::error_handler_t::replace) + "\n";
+}
+
+size_t ShaderFactsTable::size() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    return facts_.size();
+}
 
 std::string safe_file_name(const std::string& s) {
     std::string out;
@@ -371,6 +433,9 @@ VrchatFolderResult write_vrchat_folder(const ModelPreview& model, const std::str
     }
     r.folder = utf8(folder);
     const std::string modelName = safe_file_name(name);
+    // WP07: the shaderFacts table (the shared one, else this model's own sidecar).
+    const std::shared_ptr<ShaderFactsTable> facts_table =
+        opts.shaderFacts ? opts.shaderFacts : std::make_shared<ShaderFactsTable>();
 
     // Per-material triangle use: materials no mesh draws with (most blended
     // weapon materials draw the particle effects) stay in the JSON, unused.
@@ -552,8 +617,20 @@ VrchatFolderResult write_vrchat_folder(const ModelPreview& model, const std::str
             // ... and some texture UVs (ModelAnimationData.uvAnimData): 499261's vines grow in.
             {"uvAnims", uv_anims_json(model, mat)},
             {"cloth", cloth_json(model, i)},
+            // 2026-11-10: the textures a map placement may swap (blit name -> the fileId it replaces; the
+            // manifest's instances[].blit gives the swaps)
+            {"blit", [&] {
+                 json b = json::object();
+                 for (const auto& [fid, name] : mat.blitSlots) b[name] = fid;
+                 return b;
+             }()},
             {"warnings", warnings},
         };
+        // WP07: the facts go to the shared table (world export) or the model's sidecar; the entry names them.
+        {
+            const std::string facts = shader_facts_entry(mat, profile).dump(-1, ' ', false, json::error_handler_t::replace);
+            m["shaderFactsRef"] = facts_table->add(facts);
+        }
         materials.push_back(std::move(m));
         for (const std::string& w : warnings) r.warnings.push_back(matName + ": " + w);
     }
@@ -583,6 +660,16 @@ VrchatFolderResult write_vrchat_folder(const ModelPreview& model, const std::str
     json animations = json::array();
     for (const auto& clip : model.animClips) animations.push_back(clip.name);
 
+    // WP07: the shaderFacts table this materials.json's "shaderFactsRef"s name: the shared one, or the sidecar.
+    std::string factsFile = opts.shaderFactsFile;
+    if (!opts.shaderFacts) {
+        factsFile = modelName + "_shaderfacts.json";
+        const std::string text = facts_table->dump();
+        if (!write_file(folder / u8path(factsFile), std::vector<uint8_t>(text.begin(), text.end()))) {
+            r.error = "Could not write '" + utf8(folder / u8path(factsFile)) + "'.";
+            return r;
+        }
+    }
     const json doc{
         {"castlemist", CASTLEMIST_VERSION_STRING},
         {"model", modelFileId},
@@ -590,6 +677,7 @@ VrchatFolderResult write_vrchat_folder(const ModelPreview& model, const std::str
         {"materials", std::move(materials)},
         {"animations", std::move(animations)},
         {"particles", g.particlesJsonPath.empty() ? json() : json(utf8(u8path(g.particlesJsonPath).filename()))},
+        {"shaderFactsFile", factsFile},
     };
     const fs::path jsonPath = folder / "materials.json";
     const std::string text = doc.dump(2, ' ', false, json::error_handler_t::replace) + "\n";

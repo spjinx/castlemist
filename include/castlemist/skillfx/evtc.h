@@ -51,6 +51,8 @@ constexpr uint8_t kIdToGuid = 46;        ///< CBTS_IDTOGUID: content id -> GUID
 constexpr uint8_t kEffectOld2 = 51;      ///< CBTS_EFFECT2_DEFUNC (builds before 2025-05-26)
 constexpr uint8_t kEffectGround = 60;    ///< CBTS_EFFECTGROUNDCREATE
 constexpr uint8_t kEffectAgent = 62;     ///< CBTS_EFFECTAGENTCREATE
+constexpr uint8_t kPosition = 19;        ///< CBTS_POSITION: (float*)&dst_agent is x/y/z
+constexpr uint8_t kFacing = 21;          ///< CBTS_FACING: (float*)&dst_agent is x/y
 constexpr uint8_t kAnimationStart = 67;  ///< CBTS_ANIMATIONSTART: skill_id = the cast
 constexpr uint8_t kBuffApply = 69;       ///< CBTS_BUFFAPPLY
 }  // namespace evtc

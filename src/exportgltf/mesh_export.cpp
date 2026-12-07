@@ -172,6 +172,7 @@ std::vector<MeshExportInfo> write_meshes(GltfWriter& w, const ModelPreview& mode
         }
 
         json meshJson{{"primitives", json::array()}};
+        std::vector<std::string> emittedTargets;
         // Blend shapes: one POSITION-delta target each; Blender names its shape
         // keys from extras.targetNames, and mesh.weights are their defaults.
         if (!mesh.morphs.empty()) {
@@ -192,6 +193,7 @@ std::vector<MeshExportInfo> write_meshes(GltfWriter& w, const ModelPreview& mode
                                          kArrayBuffer, &mn, &mx);
                 targets.push_back({{"POSITION", acc}});
                 names.push_back(mt.name);
+                emittedTargets.push_back(mt.name);
                 weightsJson.push_back(mt.weight);
             }
             if (!targets.empty()) {
@@ -208,6 +210,7 @@ std::vector<MeshExportInfo> write_meshes(GltfWriter& w, const ModelPreview& mode
         info.meshIndex = meshIdx;
         info.materialIndex = mesh.materialIndex;
         info.sourceIndex = mi;
+        info.morphTargets = std::move(emittedTargets);
         // World export LODs (world_lods.h): one glTF mesh per level with its own set.
         for (int level = 1, prev = -1; level < lodLevels; ++level) {
             const int src = mesh_lod_source(mesh, level);

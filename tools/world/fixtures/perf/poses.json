@@ -1,0 +1,14 @@
+{
+  "format": "castlemist-perf-poses",
+  "version": 1,
+  "map": { "fileId": 3415804, "name": "Janthir Syntri" },
+  "frameBudgetMs": null,
+  "poses": [
+    { "name": "hotspot0", "position": [613, 13, 194], "yaw": 182, "pitch": 0, "height": "player-eye", "settleSeconds": 8, "frames": 300,
+      "note": "Seed: stage 0 of the owner's CpuHotspotBenchFinalCodeB61 (Assets/Guildstone.unity, TeleportTo, 8 s settle). Confirm it stands on the current Syntri import before trusting a run." },
+    { "name": "hotspot1", "position": [43, 22, 293], "yaw": 199, "pitch": 0, "height": "player-eye", "settleSeconds": 8, "frames": 300,
+      "note": "Seed: stage 1 of CpuHotspotBenchFinalCodeB61." },
+    { "name": "hotspot2", "position": [124, 20, 348], "yaw": 265, "pitch": 0, "height": "player-eye", "settleSeconds": 8, "frames": 300,
+      "note": "Seed: stage 2 of CpuHotspotBenchFinalCodeB61." }
+  ]
+}

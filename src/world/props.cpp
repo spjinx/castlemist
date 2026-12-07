@@ -55,6 +55,8 @@ void build_props(const std::vector<castlemist::model::Extractor::MapProp>& in, W
         inst.lod2 = p.lod2;
         inst.flags = p.flags;
         inst.guid = p.guid;
+        inst.blitCount = p.blitCount;
+        for (int k = 0; k < 8; ++k) inst.blit[k] = p.blit[k];
         client_world_matrix(p.pos, p.rot, p.scale, inst.world);
         if (p.group == "propAnimArray") out.motion.animatedProps.push_back((uint32_t)out.props.size());
         out.props.push_back(std::move(inst));

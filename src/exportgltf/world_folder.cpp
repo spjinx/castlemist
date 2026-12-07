@@ -2,7 +2,10 @@
 /// @brief export_world_folder: the world export's orchestrator
 ///        (docs/superpowers/specs/2026-10-15-world-export-design.md,
 ///        "Order of work", "Output folder", "Error handling").
+#include "castlemist/core/write_atomic.h"
 #include "castlemist/exportgltf/world_folder.h"
+
+#include "castlemist/world/frame.h"
 
 #include "castlemist/exportgltf/vrchat_export.h"
 #include "castlemist/exportgltf/sound_export.h"
@@ -12,6 +15,7 @@
 #include "castlemist/exportgltf/world_lods.h"
 #include "castlemist/exportgltf/world_probe.h"
 #include "castlemist/exportgltf/world_unity_terrain.h"
+#include "castlemist/extract/shader_recipe.h"
 #include "castlemist/format/struct_template.h"
 #include "castlemist/world/anim.h"
 #include "castlemist/world/cells.h"
@@ -29,9 +33,12 @@
 #include <chrono>
 #include <cctype>
 #include <cstdint>
+#include <cstring>
 #include <exception>
 #include <filesystem>
+#include <cmath>
 #include <fstream>
+#include <map>
 #include <mutex>
 #include <set>
 #include <string>
@@ -119,19 +126,87 @@ struct ModelOut {
     std::vector<uint64_t> clipTokens, allTokens;       ///< animClipTokens, animationTokens
     bool empty = false;                                ///< loaded, but no drawable meshes
     std::vector<VrchatFolderResult::MaterialKey> materialKeys;   ///< per materials.json entry (Task 15d)
+    /// WP04: per material, {amat, how, tier, source, derivable, unhandled, differs} for the materialFacts rollup.
+    json facts = json::array();
 };
+
+/// WP04: one material's line in the materialFacts rollup (the same reading as its materials.json shaderFacts).
+json material_fact_line(const ModelMaterialCPU& mat) {
+    const ProfileMatch pm = profile_match(mat, mat.renderState);
+    const bool tabled = pm.how == ProfileMatch::How::ById || pm.how == ProfileMatch::How::ByTrait ||
+                        pm.how == ProfileMatch::How::ByTwin;
+    json f{{"amat", mat.materialFile}, {"how", profile_how_name(pm.how)},
+           {"tier", tabled ? json(profile_source_name(pm.source)) : json()}};
+    if (!mat.recipe) {
+        f["source"] = "none";
+        return f;
+    }
+    const DerivedProfile d = derive_profile(*mat.recipe);
+    f["source"] = tabled ? "table" : d.derivable ? "dataflow" : "facts";
+    if (!tabled) {
+        f["derivable"] = d.derivable;
+        f["unhandled"] = mat.recipe->unhandled;
+        const json dj = derived_profile_json(d, *pm.p, table_env_scalar(*pm.p, mat.materialFile));
+        json differs = json::array();
+        for (const auto& [k, v] : dj["differs"].items()) differs.push_back(k);
+        f["differs"] = std::move(differs);
+    }
+    return f;
+}
+
+/// WP04: the manifest's materialFacts block over every written model's materials.
+json material_facts_json(const std::vector<ModelOut>& mouts) {
+    std::map<std::string, size_t> bySource, byHow, byTier;
+    struct Def { size_t materials = 0; bool derivable = false; std::set<std::string> unhandled, differs; };
+    std::map<uint32_t, Def> defaults;
+    size_t n = 0;
+    for (const ModelOut& o : mouts) {
+        if (!o.mm.ok) continue;
+        for (const json& f : o.facts) {
+            ++n;
+            ++bySource[f.value("source", std::string("none"))];
+            ++byHow[f.value("how", std::string("?"))];
+            if (f.contains("tier") && f["tier"].is_string()) ++byTier[f["tier"].get<std::string>()];
+            if (f["tier"].is_null()) {
+                Def& d = defaults[f.value("amat", 0u)];
+                ++d.materials;
+                d.derivable = d.derivable || f.value("derivable", false);
+                if (f.contains("unhandled"))
+                    for (const auto& u : f["unhandled"]) d.unhandled.insert(u.get<std::string>());
+                if (f.contains("differs"))
+                    for (const auto& u : f["differs"]) d.differs.insert(u.get<std::string>());
+            }
+        }
+    }
+    json defs = json::array();
+    for (const auto& [amat, d] : defaults)
+        defs.push_back({{"amat", amat}, {"materials", d.materials}, {"derivable", d.derivable},
+                        {"unhandled", std::vector<std::string>(d.unhandled.begin(), d.unhandled.end())},
+                        {"derivedDiffers", std::vector<std::string>(d.differs.begin(), d.differs.end())}});
+    return {{"version", 1}, {"materials", n}, {"bySource", bySource}, {"byHow", byHow}, {"byTier", byTier},
+            {"derivedProfilesApplied", use_derived_profiles()}, {"gatedFields", derived_gate_fields()},
+            {"defaultAmats", std::move(defs)}};
+}
 
 /// The pools of one export: dat textures by fileId (W8) and generated images
 /// and Poiyomi maps by content (Task 15d), both under textures/.
 struct Pools {
     std::shared_ptr<SharedImagePool> dat, generated;
+    /// WP07: every written model's shaderFacts, once each (shader_facts.json at the folder root).
+    std::shared_ptr<ShaderFactsTable> facts = std::make_shared<ShaderFactsTable>();
 };
+
+/// WP07: writes the shared shaderFacts table as <dir>/shader_facts.json; false on a failed write.
+bool write_shader_facts(const fs::path& dir, const ShaderFactsTable& t) {
+    const std::string text = t.dump();
+    return write_bytes(dir / "shader_facts.json", std::vector<uint8_t>(text.begin(), text.end()));
+}
 
 /// Fills the preview's textures from the capped decode, measures it, writes
 /// models/<fileId>/ and releases it. A null load or a failed write fails the
 /// model only; world::DatIoError reaches the pool (fatal).
 void export_one_model(const cw::WorldScene& scene, uint32_t mi, ModelSource& src, const fs::path& dir,
-                      const WorldFolderOptions& opts, const Pools& pools, ModelOut& out) {
+                      const WorldFolderOptions& opts, const Pools& pools, ModelOut& out, bool materialsOnly = false) {
     const uint32_t fileId = scene.models[mi].fileId;
     ManifestModel& mm = out.mm;
     mm.index = mi;
@@ -173,10 +248,15 @@ void export_one_model(const cw::WorldScene& scene, uint32_t mi, ModelSource& src
         }
         for (const auto& [id, b] : out.texBytes) mm.textureBytes += b;
 
-        for (const ModelMeshCPU& mesh : m->meshes) mm.triangles += mesh.indices.size() / 3;
         // Task 15b: levels, switch distances, triangles per level; the stand-in meshes by the
         // node names models/<fileId>/<fileId>.glb gives them.
         mm.lods = model_lods_json(*m, std::to_string(fileId));
+        // models[].triangles is LOD0, as lods.triangles[0] counts it (model_lod_triangles): the
+        // drawable meshes less the far stand-ins (lods.farTriangles), which only the last LOD
+        // draws and the foliage patches leave out (FoliagePatches.PartsOf) -- or, for a model of
+        // stand-ins only, its far stand-ins, which Unity draws as LOD0 (R13-3). Cell budgets
+        // (CellStats::modelTriangles) and foliage patch sizes use this count.
+        mm.triangles = model_lod_triangles(*m, 1)[0];
         for (const auto& clip : m->animClips) mm.clips.push_back(clip.name);
         out.clipTokens = m->animClipTokens;
         out.allTokens = m->animationTokens;
@@ -204,6 +284,7 @@ void export_one_model(const cw::WorldScene& scene, uint32_t mi, ModelSource& src
         // Task 15d: per material, the key input the importers act on beside materials.json:
         // its dark-decal switch and its uvScroll entry. Both go by material name
         // (models[].darkDecalMaterials, uvScroll), so every material of that name has them.
+        for (const ModelMaterialCPU& mat : m->materials) out.facts.push_back(material_fact_line(mat));   // WP04
         std::vector<json> keyExtras;
         for (const ModelMaterialCPU& mat : m->materials) {
             const std::string name = material_name(mat);
@@ -238,16 +319,23 @@ void export_one_model(const cw::WorldScene& scene, uint32_t mi, ModelSource& src
         vo.generatedMapsPrefix = "../../textures/gen/";
         vo.materialKeys = true;
         vo.materialKeyExtras = std::move(keyExtras);
+        vo.shaderFacts = pools.facts;                     // WP07: shader_facts.json, one table per export
+        vo.shaderFactsFile = "../../shader_facts.json";
         const VrchatFolderResult r = write_vrchat_folder(*m, utf8(folder), id, fileId, vo);
         // 2026-10-25: the model's sounds (its AMSP sound script) beside the glb.
         std::string sounds;
-        if (r.ok && opts.sounds && m->soundScript)
+        if (r.ok && opts.sounds && !materialsOnly && m->soundScript)
             if (const auto tpl = castlemist::tpl::get_or_auto_load()) {
                 std::vector<std::string> sw;
                 sounds = write_model_sounds(*m, [&](uint32_t f) { return src.file(f); }, *tpl, utf8(folder), id, sw);
                 for (const std::string& w : sw) out.warnings.push_back("models: " + id + ": " + w);
             }
         m.reset();   // the preview is released once written
+        // WP04 --materials-only: the glb was built for the material keys only; the target keeps its own.
+        if (materialsOnly && r.ok && !r.glb.empty()) {
+            std::error_code rec;
+            fs::remove(long_path(u8path(r.glb)), rec);
+        }
         for (const std::string& w : r.warnings) out.warnings.push_back("models: " + id + ": " + w);
         if (!r.ok) {
             mm.error = r.error.empty() ? "VRChat folder not written" : r.error;
@@ -331,7 +419,7 @@ std::vector<uint8_t> foliage_bytes(const std::vector<FoliageRecord>& recs) {
 void export_one_cell(const cw::WorldScene& s, const cw::Cell& c, const cw::TextureLookup& lookup,
                      const std::unordered_map<int64_t, size_t>& chunkAt, const fs::path& dir,
                      const WorldFolderOptions& opts, const FoliageCtx& fol, const std::vector<char>& ownCollider,
-                     Fatal& fatal, CellOut& out) {
+                     Fatal& fatal, CellOut& out, const std::vector<CellDecal>* decals = nullptr) {
     const CellMesh terrain = build_cell_terrain(s.terrain, c, &out.warnings);
     const CellMesh water = build_cell_water(s, c, opts.waterTexelsPerChunk);
     // 2026-10-25: a prop whose model can be demolished (@p ownCollider, by scene.models index)
@@ -353,7 +441,8 @@ void export_one_cell(const cw::WorldScene& s, const cw::Cell& c, const cw::Textu
         }
     }
     out.records = cell_foliage_kept(s, c, fol, out);
-    if (terrain.vertices() == 0 && water.vertices() == 0 && colliders.empty() && c.props.empty() && out.records.empty())
+    if (terrain.vertices() == 0 && water.vertices() == 0 && colliders.empty() && c.props.empty() && out.records.empty() &&
+        (!decals || decals->empty()))
         return;
 
     const fs::path cellsDir = dir / "cells";
@@ -434,7 +523,7 @@ void export_one_cell(const cw::WorldScene& s, const cw::Cell& c, const cw::Textu
     out.mc.colliderParts = colliders.size();
     std::string err;
     if (!write_cell_gltf(utf8(cellsDir / (c.id + ".glb")), c, terrain, water.vertices() ? &water : nullptr, colliders,
-                         img, &err, &propColliders)) {
+                         img, &err, &propColliders, decals)) {
         fatal.set("cannot write " + utf8(cellsDir / (c.id + ".glb")) + ": " + err);
         return;
     }
@@ -447,9 +536,11 @@ bool prepare_dir(const fs::path& d, const std::string& dirUtf8, bool overwrite, 
     const fs::path ld = long_path(d, true);   // the clear walks children that may be past MAX_PATH
     if (fs::exists(ld, ec)) {
         if (!fs::is_directory(ld, ec)) { error = "output folder not empty: " + dirUtf8; return false; }
-        const bool empty = fs::directory_iterator(ld, ec) == fs::directory_iterator();
-        if (ec) { error = "cannot read output folder " + dirUtf8 + ": " + ec.message(); return false; }
-        if (!empty) {
+        // list_entries (Win32), never directory_iterator: past MAX_PATH the latter
+        // lists the current folder's names instead (B02-F01, long_path.h).
+        std::vector<fs::path> entries;
+        if (!list_entries(d, entries, ec)) { error = "cannot read output folder " + dirUtf8 + ": " + ec.message(); return false; }
+        if (!entries.empty()) {
             if (!overwrite) { error = "output folder not empty: " + dirUtf8; return false; }
             if (!is_world_export_folder(dirUtf8)) {
                 error = "output folder not empty: " + dirUtf8 +
@@ -462,10 +553,7 @@ bool prepare_dir(const fs::path& d, const std::string& dirUtf8, bool overwrite, 
             // describing a folder that is half gone.
             fs::remove(ld / "manifest.json", ec);
             if (ec) { error = "cannot clear " + utf8(d / "manifest.json") + ": " + ec.message(); return false; }
-            std::vector<fs::path> entries;
-            for (auto it = fs::directory_iterator(ld, ec); !ec && it != fs::directory_iterator(); it.increment(ec))
-                entries.push_back(it->path());
-            if (ec) { error = "cannot read output folder " + dirUtf8 + ": " + ec.message(); return false; }
+            if (!list_entries(d, entries, ec)) { error = "cannot read output folder " + dirUtf8 + ": " + ec.message(); return false; }
             for (const fs::path& p : entries)
                 if (!remove_tree(p, ec)) {
                     error = "cannot clear " + utf8(d / p.filename()) + ": " + ec.message();
@@ -581,6 +669,241 @@ namespace {
 
 /// The export itself; may throw (export_world_folder catches). @p manifestWritten
 /// is set once manifest.json exists, so a later exception can remove it.
+json file_or_null(uint32_t f) { return f ? json(f) : json(nullptr); }
+
+/// WP13: "" when every number in @p v is finite, else the path of the first one that is not.
+std::string first_non_finite_value(const json& v, const std::string& path = "") {
+    if (v.is_number_float()) return std::isfinite(v.get<double>()) ? std::string() : (path.empty() ? std::string("value") : path);
+    if (v.is_array()) {
+        for (size_t i = 0; i < v.size(); ++i) {
+            const std::string b = first_non_finite_value(v[i], path + "[" + std::to_string(i) + "]");
+            if (!b.empty()) return b;
+        }
+    } else if (v.is_object()) {
+        for (auto it = v.begin(); it != v.end(); ++it) {
+            const std::string b = first_non_finite_value(it.value(), path + "." + it.key());
+            if (!b.empty()) return b;
+        }
+    }
+    return {};
+}
+
+/// WP13: the manifest `audio` block, writing audio/<script>/ and music/<playlist>/ (see the 7i step).
+json map_audio_json(const cw::WorldScene& scene, ModelSource& src, const fs::path& dir, const WorldFolderOptions& opts,
+                    std::vector<std::string>& warnings) {
+    namespace cm = castlemist::model;
+    const auto& A = scene.extras.audio;
+    const auto tpl = castlemist::tpl::get_or_auto_load();
+    auto readFile = [&](uint32_t f) { return src.file(f); };
+    auto tokenJson = [](uint64_t t) { return json{{"id", std::to_string(t)}, {"name", cm::detokenizeName64(t)}}; };
+
+    // The scripts and how each was found.
+    json scripts = json::object();
+    std::vector<cm::Extractor::ScriptLinks> mapLinks;   // the ambient and region scripts' links (music)
+    std::set<uint32_t> done;
+    std::vector<std::pair<uint32_t, int>> queue;          // (script, depth)
+    auto want = [&](uint32_t f, int depth) { if (f && !done.count(f)) { done.insert(f); queue.emplace_back(f, depth); } };
+
+    // Ambient slots: audi, else the content objects' fields 56 (surface) / 64 (underwater) for day and night.
+    const uint32_t audiSlots[4] = {A.ambientDaySurface, A.ambientDayUnderwater, A.ambientNightSurface, A.ambientNightUnderwater};
+    const bool audiAmbient = audiSlots[0] || audiSlots[1] || audiSlots[2] || audiSlots[3];
+    uint32_t objSurface = 0, objUnderwater = 0, objDataId = 0;
+    std::set<uint32_t> objSurfaces, objUnderwaters;
+    for (const auto& o : scene.mapDef.objects) {
+        if (o.ambientSurface) objSurfaces.insert(o.ambientSurface);
+        if (o.ambientUnderwater) objUnderwaters.insert(o.ambientUnderwater);
+        if (!objSurface && !objUnderwater && (o.ambientSurface || o.ambientUnderwater)) {
+            objSurface = o.ambientSurface;
+            objUnderwater = o.ambientUnderwater;
+            objDataId = o.dataId;
+        }
+    }
+    if (objSurfaces.size() > 1 || objUnderwaters.size() > 1)
+        warnings.push_back("audio: the map content objects name different ambience scripts; the first object's (" +
+                           std::to_string(objDataId) + ") is used");
+    json ambient = json::object();
+    const char* slotNames[4] = {"daySurface", "dayUnderwater", "nightSurface", "nightUnderwater"};
+    for (int k = 0; k < 4; ++k) {
+        uint32_t f = audiSlots[k];
+        json slot = nullptr;
+        if (f) slot = {{"script", f}, {"source", "audi"}};
+        else if (!audiAmbient) {
+            f = (k == 0 || k == 2) ? objSurface : objUnderwater;
+            if (f) slot = {{"script", f}, {"source", "contentObject"}, {"contentObject", objDataId},
+                           {"field", (k == 0 || k == 2) ? 56 : 64}};
+        }
+        ambient[slotNames[k]] = slot;
+        want(f, 0);
+    }
+    if (!audiAmbient)
+        warnings.push_back(objSurface || objUnderwater
+                               ? "audio: audi has no ambient scripts; the map content object " + std::to_string(objDataId) +
+                                     "'s fields 56 / 64 are used for day and night (that the client does so is UNPROVEN)"
+                               : std::string("audi: no map ambience (falls back to the map content object), and no content "
+                                             "object names one") +
+                                     (scene.mapDef.source.empty() ? " (content objects not read: pass --cmap or an index DB)" : ""));
+
+    json regions = json::array();
+    for (const auto& r : A.regions) {
+        for (uint32_t f : {r.sourceDay, r.ambientDay, r.sourceNight, r.ambientNight, r.interior}) want(f, 0);
+        float pu[3], ou[3];
+        cw::map_to_unity(r.position, pu);
+        cw::map_to_unity(r.orientation, ou);
+        json pts = json::array(), upts = json::array();
+        for (size_t i = 0; i + 2 < r.points.size(); i += 3) {
+            float u[3];
+            cw::map_to_unity(&r.points[i], u);
+            pts.push_back({r.points[i], r.points[i + 1], r.points[i + 2]});
+            upts.push_back({u[0], u[1], u[2]});
+        }
+        json j = {{"guid", std::to_string(r.guid)}, {"regionType", r.regionType}, {"overrideMode", r.overrideMode},
+                  {"sourceDay", file_or_null(r.sourceDay)}, {"ambientDay", file_or_null(r.ambientDay)},
+                  {"sourceNight", file_or_null(r.sourceNight)}, {"ambientNight", file_or_null(r.ambientNight)},
+                  {"interior", file_or_null(r.interior)}, {"exteriorVolume", r.exteriorVolume}, {"priority", r.priority},
+                  {"points", pts}, {"unityPoints", upts}, {"map", {r.position[0], r.position[1], r.position[2]}},
+                  {"unity", {pu[0], pu[1], pu[2]}}, {"orientation", {r.orientation[0], r.orientation[1], r.orientation[2]}},
+                  {"fadeBand", r.fadeBand}, {"height", r.height}, {"radius", r.radius}, {"flags", r.flags}};
+        if (!first_non_finite_value(j).empty()) { warnings.push_back("audio: region " + std::to_string(r.guid) + " left out: a non-finite number"); continue; }
+        regions.push_back(std::move(j));
+    }
+
+    // Write each script (and its scriptRef[] scripts, depth 2).
+    size_t written = 0, files = 0;
+    for (size_t qi = 0; qi < queue.size() && qi < 256; ++qi) {
+        const auto [f, depth] = queue[qi];
+        json sj = {{"sidecar", nullptr}, {"sounds", 0}, {"read", false}, {"depth", depth}};
+        if (tpl && opts.sounds) {
+            std::vector<std::string> sw;
+            const fs::path folder = dir / "audio" / std::to_string(f);
+            const ScriptSounds ss = write_script_sounds(f, readFile, *tpl, utf8(folder), sw);
+            for (const std::string& w : sw) warnings.push_back(w.rfind("audio:", 0) == 0 ? w : "audio: " + std::to_string(f) + ": " + w);
+            sj["read"] = ss.read;
+            sj["sounds"] = ss.sounds;
+            if (!ss.sidecar.empty()) {
+                sj["sidecar"] = "audio/" + std::to_string(f) + "/" + ss.sidecar;
+                ++written;
+                std::error_code ec;
+                std::vector<DirEntry> sounds;   // list_entries, not directory_iterator (B02-F01)
+                if (list_entries(folder / "sounds", sounds, ec))
+                    for (const DirEntry& e : sounds) files += e.kind == EntryKind::File ? 1 : 0;
+            }
+            sj["musicCue"] = ss.links.musicCue ? tokenJson(ss.links.musicCue) : json(nullptr);
+            json refs = json::array(), handlers = json::array();
+            for (const auto& [name, file] : ss.links.scriptRefs) {
+                refs.push_back({{"name", cm::detokenizeName64(name)}, {"script", file_or_null(file)}});
+                if (depth < 2) want(file, depth + 1);
+            }
+            for (const auto& [name, code] : ss.links.handlerCode) handlers.push_back({{"name", cm::detokenizeName64(name)}, {"byteCodeBytes", code.size()}});
+            sj["scriptRefs"] = refs;
+            sj["handlers"] = handlers;
+            if (depth == 0 && ss.read) mapLinks.push_back(ss.links);
+        }
+        scripts[std::to_string(f)] = sj;
+    }
+    if (!queue.empty())
+        warnings.push_back("audio: " + std::to_string(written) + " of " + std::to_string(queue.size()) +
+                           " map scripts written to audio/<script>/ (" + std::to_string(files) + " sound files)" +
+                           (opts.sounds ? "" : "; --no-sounds: none written"));
+
+    // env blocks' audio tokens (PackMapEnvDataAudio*.token), as stored.
+    json envTokens = json::array();
+    for (const auto& b : scene.extras.spawns.blocks) {
+        if (b.audio.empty()) continue;
+        json t = json::array();
+        for (uint64_t a : b.audio) t.push_back(tokenJson(a));
+        envTokens.push_back({{"block", b.kind}, {"index", b.index}, {"name", b.name}, {"tokens", t}});
+    }
+
+    // Music.
+    json music = json::array();
+    json settings = nullptr;
+    float distanceScale = 1;
+    if (scene.audioSettingsScript && tpl) {
+        cm::Extractor::AudioSettings S;
+        const std::vector<uint8_t> bytes = src.file(scene.audioSettingsScript);
+        try {
+            if (!bytes.empty()) S = cm::Extractor(bytes, *tpl).parseAudioSettings();
+        } catch (const std::exception& e) {
+            warnings.push_back("music: audio settings " + std::to_string(scene.audioSettingsScript) + ": " + e.what());
+        }
+        settings = {{"script", scene.audioSettingsScript}, {"present", S.present}, {"playlists", S.playlists.size()},
+                    {"musicConditions", S.musicConditions.size()}};
+        if (!S.present) {
+            warnings.push_back("music: AMSP " + std::to_string(scene.audioSettingsScript) +
+                               " has no audioSettings (the global settings AMSP moves with patches: pass --audio-settings <id>)");
+        } else {
+            distanceScale = std::isfinite(S.distanceScale) ? S.distanceScale : 1.0f;
+            std::vector<std::string> names;
+            for (const auto& o : scene.mapDef.objects) for (const std::string& n : o.strings) names.push_back(n);
+            const std::vector<MusicPick> picks = resolve_map_music(S, mapLinks, names);
+            if (picks.empty()) warnings.push_back("music: no playlist found");
+            for (const MusicPick& pk : picks) {
+                const auto& P = S.playlists[pk.playlist];
+                const std::string name = cm::detokenizeName64(P.name);
+                json fl = json::array();
+                size_t ok = 0;
+                for (const auto& f : P.files) {
+                    std::string path;
+                    if (opts.sounds) {
+                        std::vector<std::string> mw;
+                        const std::string fn = write_audio_file(f.fileId, readFile, utf8(dir / "music" / name), mw);
+                        for (const std::string& w : mw) warnings.push_back("music: " + name + ": " + w);
+                        if (!fn.empty()) { path = "music/" + name + "/" + fn; ++ok; }
+                    }
+                    fl.push_back({{"fileId", f.fileId}, {"path", path.empty() ? json(nullptr) : json(path)},
+                                  {"weight", f.weight}, {"volume", f.volume}});
+                }
+                json m = {{"playlist", name}, {"token", std::to_string(P.name)}, {"index", pk.playlist},
+                          {"when", pk.when}, {"resolvedBy", pk.resolvedBy},
+                          {"status", pk.resolvedBy == "musicCue" ? "stored" : "UNPROVEN"},
+                          {"files", fl}, {"initialSilence", {P.initialSilence[0], P.initialSilence[1]}},
+                          {"intervalSilence", {P.intervalSilence[0], P.intervalSilence[1]}},
+                          {"maxPlayLength", {P.maxPlayLength[0], P.maxPlayLength[1]}},
+                          {"fadeIn", P.fadeIn}, {"fadeOut", P.fadeOut}, {"volume", P.volume},
+                          {"iterateMode", P.iterateMode}, {"flags", P.flags}};
+                if (!first_non_finite_value(m).empty()) { warnings.push_back("music: " + name + " left out: a non-finite number"); continue; }
+                music.push_back(std::move(m));
+                warnings.push_back("music: playlist " + name + " (" + pk.when + ", by " + pk.resolvedBy + "): " +
+                                   std::to_string(ok) + " of " + std::to_string(P.files.size()) + " files written");
+            }
+        }
+    } else if (!scene.audioSettingsScript) {
+        warnings.push_back("music: no audio settings script (--audio-settings 0)");
+    }
+
+    json surfaces = nullptr;
+    if (scene.extras.surfaces.present) {
+        const auto& F = scene.extras.surfaces;
+        json attrs = json::array();
+        for (const auto& a : F.attributes)
+            attrs.push_back({{"id", std::to_string(a.id)}, {"sound", tokenJson(a.sound)}, {"flags", a.flags},
+                             {"name", a.name}, {"category", a.category}});
+        surfaces = {{"version", F.version}, {"attributes", attrs}, {"terrainOverrides", F.terrainOverrides},
+                    {"propOverrides", F.propOverrides}, {"status", "report-only"}};
+    }
+    json deps = json::array();
+    for (const auto& [f, fl] : A.deps) deps.push_back({{"fileId", f}, {"flags", fl}});
+
+    return {{"present", A.present},
+            {"version", A.version},
+            {"ambient", ambient},
+            {"regions", regions},
+            {"regionTools", A.regionTools},
+            {"deps", deps},
+            {"scripts", scripts},
+            {"envTokens", envTokens},
+            {"settings", settings},
+            {"distanceScale", distanceScale},
+            {"music", music},
+            {"surfaces", surfaces},
+            {"status", "UNPROVEN"},
+            {"note", "audi chunk as stored; an empty audi falls back to the map content objects' fields 56 / 64 "
+                     "(ambient.*.source). Each script is audio/<script>/<script>_sounds.json (the model sidecar format) "
+                     "+ sounds/; music files are music/<playlist>/<fileId>.<ext>. Region semantics (regionType, "
+                     "overrideMode, prism vs sphere), day/night use of the content-object scripts and every music "
+                     "resolution but musicCue are UNPROVEN"}};
+}
+
 WorldFolderReport export_world_folder_impl(const cw::WorldScene& scene, ModelSource& src, const sky::SkyInputs* sky,
                                            const std::string& dirUtf8, const WorldFolderOptions& opts,
                                            bool& manifestWritten) {
@@ -647,6 +970,26 @@ WorldFolderReport export_world_folder_impl(const cw::WorldScene& scene, ModelSou
     lap("models");
     if (fatal.stopped()) { rep.error = fatal.error; return rep; }
 
+    // 2026-11-10: the placements' texture swaps (prp2 blitTextures; manifest instances[].blit) into the shared
+    // pool as textures/<fileId>.png, decoded as the models' own textures are (capped at maxTextureSize).
+    {
+        std::set<uint32_t> blits;
+        for (const cw::PropInstance& p : scene.props)
+            for (uint32_t f : p.blit)
+                if (f) blits.insert(f);
+        size_t failedBlits = 0;
+        for (uint32_t id : blits) {
+            const auto tex = src.texture(id, opts.maxTextureSize);
+            const int w = tex ? tex->width : 0, h = tex ? tex->height : 0;
+            if (!tex || tex->mips.empty() || w <= 0 || h <= 0 || tex->mips[0].size() < size_t(w) * h * 4) { ++failedBlits; continue; }
+            std::string err;
+            if (!pool->ensure(id, [&] { return encode_png_pixels(w, h, 4, tex->mips[0]); }, &err)) ++failedBlits;
+        }
+        if (failedBlits)
+            warnings.push_back("props: " + std::to_string(failedBlits) + " of " + std::to_string(blits.size()) +
+                               " blit textures did not decode; their swaps keep the model's texture");
+    }
+
     // 3. partition_cells from the measurements.
     cw::CellStats st;
     st.modelTriangles.assign(scene.models.size(), 0);
@@ -706,6 +1049,63 @@ WorldFolderReport export_world_folder_impl(const cw::WorldScene& scene, ModelSou
         return it == texById.end() ? nullptr : it->second;
     };
 
+    // 4b. WP13: the map's decals (dcal). Their textures go into the shared pool (textures/<fileId>.png, as the
+    //     blits); each decal whose position (x, y) lies in a kept cell's rect becomes a Decal_<id> node of that
+    //     cell's glb (stored mesh, else a +-extents box; UNPROVEN). Materials: the raw AMAT, textures and
+    //     constants in the manifest (cells[].decals[].material); materials.json does not carry them.
+    const auto& decalList = scene.extras.decals.decals;
+    std::vector<std::vector<CellDecal>> cellDecals(plan.cells.size());
+    std::vector<std::vector<size_t>> cellDecalIdx(plan.cells.size());
+    std::vector<std::string> decalNode(decalList.size());
+    std::vector<char> decalStored(decalList.size(), 0);
+    std::map<uint32_t, bool> decalTexOk;
+    size_t decalsOutside = 0, decalsEmpty = 0;
+    {
+        std::map<uint64_t, size_t> idCount;
+        for (const auto& d : decalList) ++idCount[d.id];
+        for (size_t k = 0; k < decalList.size(); ++k) {
+            const auto& d = decalList[k];
+            decalNode[k] = (d.id && idCount[d.id] == 1) ? "Decal_" + std::to_string(d.id) : "Decal_i" + std::to_string(k);
+            for (uint32_t f : d.textures) {
+                if (!f || decalTexOk.count(f)) continue;
+                const auto tex = src.texture(f, opts.maxTextureSize);
+                const int w = tex ? tex->width : 0, h = tex ? tex->height : 0;
+                bool ok = tex && !tex->mips.empty() && w > 0 && h > 0 && tex->mips[0].size() >= size_t(w) * h * 4;
+                std::string err;
+                if (ok) ok = pool->ensure(f, [&] { return encode_png_pixels(w, h, 4, tex->mips[0]); }, &err);
+                decalTexOk[f] = ok;
+            }
+            size_t cell = SIZE_MAX;
+            for (size_t ci = 0; ci < plan.cells.size() && cell == SIZE_MAX; ++ci) {
+                const cw::Cell& c = plan.cells[ci];
+                if (c.all || (d.position[0] >= c.rect[0] && d.position[0] < c.rect[2] && d.position[1] >= c.rect[1] &&
+                              d.position[1] < c.rect[3]))
+                    cell = ci;
+            }
+            if (cell == SIZE_MAX) { ++decalsOutside; continue; }
+            bool stored = false;
+            CellDecal cd;
+            cd.mesh = build_decal_mesh(d, plan.cells[cell], &stored);
+            if (cd.mesh.vertices() == 0) { ++decalsEmpty; continue; }
+            decalStored[k] = stored ? 1 : 0;
+            cd.node = decalNode[k];
+            cd.material = "Decal_" + std::to_string(d.material);
+            const uint32_t first = d.textures.empty() ? 0 : d.textures.front();
+            if (first && decalTexOk[first]) cd.textureUri = "../textures/" + SharedImagePool::file_name(first);
+            cellDecals[cell].push_back(std::move(cd));
+            cellDecalIdx[cell].push_back(k);
+        }
+        size_t badTex = 0;
+        for (const auto& [f, ok] : decalTexOk) badTex += ok ? 0 : 1;
+        if (!decalList.empty())
+            warnings.push_back("decals: " + std::to_string(decalList.size() - decalsOutside - decalsEmpty) + " of " +
+                               std::to_string(decalList.size()) + " decals written as cell nodes (" +
+                               std::to_string(decalsOutside) + " outside the kept cells, " + std::to_string(decalsEmpty) +
+                               " with non-finite numbers), " + std::to_string(decalTexOk.size() - badTex) + " of " +
+                               std::to_string(decalTexOk.size()) + " decal textures written");
+    }
+    lap("decals");
+
     // 5. Bake and write each cell, and its foliage records (world-foliage spec D7).
     FoliageCtx fol;
     fol.mode = scene.zones.present ? opts.foliage : FoliageExport::Off;
@@ -740,7 +1140,7 @@ WorldFolderReport export_world_folder_impl(const cw::WorldScene& scene, ModelSou
         }
     std::vector<CellOut> couts(plan.cells.size());
     run_pool(plan.cells.size(), threads, fatal, [&](size_t k) {
-        export_one_cell(scene, plan.cells[k], lookup, chunkAt, dir, opts, fol, ownCollider, fatal, couts[k]);
+        export_one_cell(scene, plan.cells[k], lookup, chunkAt, dir, opts, fol, ownCollider, fatal, couts[k], &cellDecals[k]);
     });
     lap("cells");
     if (fatal.stopped()) { rep.error = fatal.error; return rep; }
@@ -830,6 +1230,7 @@ WorldFolderReport export_world_folder_impl(const cw::WorldScene& scene, ModelSou
     } else {
         sky::SkyExportOptions so;
         so.approximate = opts.skyApproximate;
+        so.cancel = opts.cancel;   // R24 M1: a held sky file must not outlast the app's shutdown wait
         // 2026-10-25: the texture sky cards go to manifest.environment.skyCards, which the Unity
         // importer draws turning (GW2SkyCards); the bake leaves them out so they do not show twice.
         // Material cards (no Unity port) stay in the bake.
@@ -839,6 +1240,7 @@ WorldFolderReport export_world_folder_impl(const cw::WorldScene& scene, ModelSou
                                    [](const castlemist::model::Extractor::MapSkyCard& k) { return k.materialFile == 0; }),
                     cards.end());
         const sky::SkyExportReport sr = sky::write_skybox(baked, utf8(dir), "sky", so);
+        if (sr.cancelled && fatal.stopped()) { rep.error = fatal.error; return rep; }   // "export cancelled"
         if (!sr.ok && sr.error.rfind("cannot ", 0) == 0) { rep.error = "sky: " + sr.error; return rep; }
         for (const std::string& w : sr.warnings) warnings.push_back("sky: " + w);
         if (sr.ok) skyJson = sky_block(dir);
@@ -882,38 +1284,57 @@ WorldFolderReport export_world_folder_impl(const cw::WorldScene& scene, ModelSou
     //     last row) so that Unity, which puts a PNG's first row at v = 1, sees
     //     green rise with v as its LUT strips do. Whether the client samples it
     //     that way is UNPROVEN (the effect import is not traced).
+    // The env effects' colour LUTs (environment/clut_<fileId>.png): dataGlobal's (effect slot 0) as `clut`, and
+    // (2026-11-10) every zone's (dataLocalArray effect slots) under clut["zones"][fileId].
+    std::string clutError;
+    auto writeClut = [&](uint32_t id) -> json {
+        const auto tex = src.texture(id, 4096);
+        const int w = tex ? tex->width : 0, h = tex ? tex->height : 0;
+        if (!tex || tex->mips.empty() || w <= 0 || h <= 0 || tex->mips[0].size() < size_t(w) * h * 4) {
+            warnings.push_back("environment: clut " + std::to_string(id) + " did not decode; effect.clut: null");
+            return nullptr;
+        }
+        std::vector<uint8_t> flipped(size_t(w) * h * 4);
+        for (int y = 0; y < h; ++y)
+            std::copy_n(tex->mips[0].begin() + ptrdiff_t(size_t(h - 1 - y) * w * 4), size_t(w) * 4,
+                        flipped.begin() + ptrdiff_t(size_t(y) * w * 4));
+        const bool strip = w == h * h;
+        const std::string name = "clut_" + std::to_string(id) + ".png";
+        std::error_code ec;
+        make_dirs(dir / "environment", ec);
+        const std::vector<uint8_t> png = encode_png_pixels(w, h, 4, flipped);
+        if (ec || png.empty() || !write_bytes(dir / "environment" / name, png)) {
+            clutError = "cannot write " + utf8(dir / "environment" / name);
+            return nullptr;
+        }
+        if (!strip)
+            warnings.push_back("environment: clut " + std::to_string(id) + " is " + std::to_string(w) + " x " +
+                               std::to_string(h) + ", not a size^2 x size strip; written as is");
+        return {{"fileId", id},
+                {"path", "environment/" + name},
+                {"layout", {{"width", w}, {"height", h}, {"size", strip ? json(h) : json(nullptr)},
+                            {"kind", strip ? "strip" : "2d"}, {"greenZero", "bottom"}}}};
+    };
     json clut = nullptr;
     {
         const auto& fx = scene.environment.sky.effect;
         const auto* e = fx.empty() ? nullptr : &fx.front();
-        const uint32_t id = e ? e->clutFile : 0;
-        if (id) {
-            const auto tex = src.texture(id, 4096);
-            const int w = tex ? tex->width : 0, h = tex ? tex->height : 0;
-            if (!tex || tex->mips.empty() || w <= 0 || h <= 0 || tex->mips[0].size() < size_t(w) * h * 4) {
-                warnings.push_back("environment: clut " + std::to_string(id) + " did not decode; effect.clut: null");
-            } else {
-                std::vector<uint8_t> flipped(size_t(w) * h * 4);
-                for (int y = 0; y < h; ++y)
-                    std::copy_n(tex->mips[0].begin() + ptrdiff_t(size_t(h - 1 - y) * w * 4), size_t(w) * 4,
-                                flipped.begin() + ptrdiff_t(size_t(y) * w * 4));
-                const bool strip = w == h * h;
-                const std::string name = "clut_" + std::to_string(id) + ".png";
-                std::error_code ec;
-                make_dirs(dir / "environment", ec);
-                const std::vector<uint8_t> png = encode_png_pixels(w, h, 4, flipped);
-                if (ec || png.empty() || !write_bytes(dir / "environment" / name, png)) {
-                    rep.error = "cannot write " + utf8(dir / "environment" / name);
-                    return rep;
-                }
-                clut = {{"fileId", id},
-                        {"path", "environment/" + name},
-                        {"layout", {{"width", w}, {"height", h}, {"size", strip ? json(h) : json(nullptr)},
-                                    {"kind", strip ? "strip" : "2d"}, {"greenZero", "bottom"}}}};
-                if (!strip)
-                    warnings.push_back("environment: clut " + std::to_string(id) + " is " + std::to_string(w) + " x " +
-                                       std::to_string(h) + ", not a size^2 x size strip; written as is");
+        if (e && e->clutFile) clut = writeClut(e->clutFile);
+        if (!clutError.empty()) { rep.error = clutError; return rep; }
+        json zc = json::object();
+        std::vector<const castlemist::model::Extractor::MapEnvZone*> blocks;
+        for (const auto& z : scene.environment.sky.zones) blocks.push_back(&z);
+        for (const auto& z : scene.environment.sky.overrides) blocks.push_back(&z);
+        for (const auto* zp : blocks)
+            for (const auto& ze : zp->effect) {
+                const std::string key = std::to_string(ze.clutFile);
+                if (!ze.clutFile || zc.contains(key)) continue;
+                zc[key] = writeClut(ze.clutFile);
+                if (!clutError.empty()) { rep.error = clutError; return rep; }
             }
+        if (!zc.empty()) {
+            if (!clut.is_object()) clut = json::object();
+            clut["zones"] = zc;
         }
     }
 
@@ -1032,6 +1453,58 @@ WorldFolderReport export_world_folder_impl(const cw::WorldScene& scene, ModelSou
             warnings.push_back(std::string("environment: map icon ") + name + " not written");
     }
 
+    // 7h. WP07: the cube chunk's cubemap files (every slot of every sample, once each), written as stored when
+    //     the file is a plain DDS cubemap (DDSCAPS2_CUBEMAP, the check of extract::read_dds_cube_by_fileid):
+    //     environment/cubemaps/cube_<fileId>.dds. Anything else is named by its first four bytes, not written.
+    json cubemapFiles = json::object();
+    {
+        const auto& C = scene.environment.cubemaps;
+        std::set<uint32_t> ids;
+        for (const auto& s : C.samples)
+            for (uint32_t f : {s.dayDefault, s.nightDefault, s.dayScript, s.nightScript, s.dayDefaultHiRes,
+                               s.nightDefaultHiRes, s.dayScriptHiRes, s.nightScriptHiRes})
+                if (f) ids.insert(f);
+        size_t written = 0, other = 0, missing = 0;
+        for (uint32_t id : ids) {
+            const std::vector<uint8_t> bytes = src.file(id);
+            const std::string key = std::to_string(id);
+            if (bytes.size() < 4) { ++missing; cubemapFiles[key] = {{"file", nullptr}, {"format", nullptr}}; continue; }
+            uint32_t caps2 = 0;
+            if (bytes.size() >= 128) std::memcpy(&caps2, bytes.data() + 112, 4);
+            if (std::memcmp(bytes.data(), "DDS ", 4) != 0 || !(caps2 & 0x200u)) {
+                std::string magic;
+                for (int k = 0; k < 4; ++k) magic += (bytes[k] >= 0x20 && bytes[k] < 0x7F) ? char(bytes[k]) : '?';
+                ++other;
+                cubemapFiles[key] = {{"file", nullptr}, {"format", magic}};
+                continue;
+            }
+            const std::string name = "cube_" + key + ".dds";
+            std::error_code ec;
+            make_dirs(dir / "environment" / "cubemaps", ec);
+            if (ec || !write_bytes(dir / "environment" / "cubemaps" / name, bytes)) {
+                rep.error = "cannot write " + utf8(dir / "environment" / "cubemaps" / name);
+                return rep;
+            }
+            ++written;
+            cubemapFiles[key] = {{"file", "environment/cubemaps/" + name}, {"format", "dds-cube"}};
+        }
+        if (!ids.empty())
+            warnings.push_back("cubemaps: " + std::to_string(written) + " of " + std::to_string(ids.size()) +
+                               " cube files written as stored DDS cubemaps" +
+                               (other ? ", " + std::to_string(other) + " not a DDS cubemap (not written)" : std::string()) +
+                               (missing ? ", " + std::to_string(missing) + " not read" : std::string()));
+    }
+    lap("cubemaps");
+
+    // 7i. WP13: the map's audio. Ambient scripts from the audi chunk, else the map content objects' fields 56 / 64
+    //     (scene.mapDef, read by the CLI); the audio regions' scripts; every script they name in scriptRef[]
+    //     (depth 2). Each is written like a model's sound script: audio/<script>/<script>_sounds.json + sounds/.
+    //     Music: the global audio settings AMSP (scene.audioSettingsScript) and resolve_map_music.
+    // A homestead layer (--homestead-only) has none of these: no audio block.
+    const bool anyAudio = scene.extras.audio.present || !scene.mapDef.objects.empty() || scene.audioSettingsScript;
+    json audioBlock = anyAudio ? map_audio_json(scene, src, dir, opts, warnings) : json(nullptr);
+    lap("audio");
+
     // 8. The manifest, last (not once cancelled).
     if (fatal.stopped()) { rep.error = fatal.error; return rep; }
     size_t animated = 0, resolved = 0, failedDecode = 0;
@@ -1056,6 +1529,80 @@ WorldFolderReport export_world_folder_impl(const cw::WorldScene& scene, ModelSou
             }
         }
 
+    // WP13: each written cell's decals (attached to man["cells"] below) and the decals block.
+    std::map<std::string, json> cellDecalJson;
+    json decalsBlock = nullptr;
+    {
+        std::unordered_map<uint64_t, int> propGuids;   // instances[].guid -> 1 (written)
+        for (const cw::PropInstance& p : scene.props)
+            if (p.guid) propGuids[p.guid] = 1;
+        size_t matched = 0, unmatched = 0, nodes = 0, storedMeshes = 0;
+        for (size_t ci = 0; ci < plan.cells.size(); ++ci) {
+            if (cellDecalIdx[ci].empty() || !couts[ci].written) continue;
+            json arr = json::array();
+            for (size_t k : cellDecalIdx[ci]) {
+                const auto& d = decalList[k];
+                json textures = json::array();
+                for (uint32_t f : d.textures)
+                    textures.push_back({{"fileId", f},
+                                        {"path", f && decalTexOk[f] ? json("textures/" + SharedImagePool::file_name(f)) : json(nullptr)}});
+                json constants = json::array();
+                for (const auto& [tok, v] : d.constants) constants.push_back({{"token", tok}, {"value", {v[0], v[1], v[2], v[3]}}});
+                json propIds = json::array();
+                for (uint64_t g : d.propIds) {
+                    propIds.push_back(std::to_string(g));
+                    (propGuids.count(g) ? matched : unmatched) += 1;
+                }
+                float pu[3];
+                cw::map_to_unity(d.position, pu);
+                json j = {{"id", std::to_string(d.id)},
+                          {"node", decalNode[k]},
+                          {"mesh", decalStored[k] ? "stored" : "extentsBox"},
+                          {"map", {d.position[0], d.position[1], d.position[2]}},
+                          {"unity", {pu[0], pu[1], pu[2]}},
+                          {"extents", {d.extents[0], d.extents[1], d.extents[2]}},
+                          {"rotation", {d.rotation[0], d.rotation[1], d.rotation[2]}},
+                          {"uv0", {{"scale", {d.uvScale0[0], d.uvScale0[1]}}, {"offset", {d.uvOffset0[0], d.uvOffset0[1]}}}},
+                          {"uv1", {{"scale", {d.uvScale1[0], d.uvScale1[1]}}, {"offset", {d.uvOffset1[0], d.uvOffset1[1]}}}},
+                          {"gridSize", {d.gridSize[0], d.gridSize[1]}},
+                          {"material", {{"amat", d.material ? json(d.material) : json(nullptr)},
+                                        {"textures", textures}, {"constants", constants}}},
+                          {"flags", d.flags},
+                          {"projection", d.projection},
+                          {"surfaceBias", d.surfaceBias},
+                          {"surfaceId", std::to_string(d.surfaceId)},
+                          {"anim", {{"translation", {d.animTranslation[0], d.animTranslation[1]}},
+                                    {"scaleRangeX", {d.animScaleRangeX[0], d.animScaleRangeX[1]}},
+                                    {"scaleRangeY", {d.animScaleRangeY[0], d.animScaleRangeY[1]}},
+                                    {"scaleSpeed", {d.animScaleSpeed[0], d.animScaleSpeed[1]}},
+                                    {"rotation", d.animRotation}}},
+                          {"propIds", propIds}};
+                const std::string bad = first_non_finite_value(j);
+                if (!bad.empty()) { warnings.push_back("decals: " + decalNode[k] + " left out of the manifest: non-finite " + bad); continue; }
+                ++nodes;
+                storedMeshes += decalStored[k] ? 1 : 0;
+                arr.push_back(std::move(j));
+            }
+            cellDecalJson[plan.cells[ci].id] = std::move(arr);
+        }
+        if (scene.extras.decals.present) {
+            decalsBlock = {{"version", scene.extras.decals.version},
+                             {"count", decalList.size()},
+                             {"written", nodes},
+                             {"storedMeshes", storedMeshes},
+                             {"extentsBoxes", nodes - storedMeshes},
+                             {"outsideCells", decalsOutside},
+                             {"propIdsMatched", matched},
+                             {"propIdsUnmatched", unmatched},
+                             {"status", "UNPROVEN"},
+                             {"note", "dcal as stored. Each written decal is a node cells[].decals[].node of its cell's glb "
+                                      "(under \"Cell\"): the stored mesh (map space) or a box of +-extents placed with the "
+                                      "prop rotation rule; uv0 = the box's local x / y times uv0.scale plus uv0.offset. "
+                                      "Projection modes, flag bits, extents as half sizes, the rotation rule and the UV rule "
+                                      "are UNPROVEN. material.amat is the decal's AMAT (not in materials.json); "
+                                      "propIds are prp2 guids (cells[].instances[].guid)"}};
+        }
+    }
     WorldManifestInput in;
     in.scene = &scene;
     WorldFolderOptions manOpts = opts;
@@ -1070,6 +1617,7 @@ WorldFolderReport export_world_folder_impl(const cw::WorldScene& scene, ModelSou
     in.cloudTextures = cloudTextures;
     in.cardTextures = cardTextures;
     in.waterTextures = waterTextures;
+    in.cubemapFiles = cubemapFiles;
     in.counts = {{"chunksUnbaked", unbaked}, {"animated", animated}, {"animatedResolved", resolved},
                  {"clipsFailedDecode", failedDecode},
                  {"foliage", {{"scatter", folScatter}, {"density", folDensity}, {"skipped", folSkipped},
@@ -1083,18 +1631,36 @@ WorldFolderReport export_world_folder_impl(const cw::WorldScene& scene, ModelSou
         const auto it = clipOf.find(pi);
         return it == clipOf.end() ? std::string() : it->second;
     };
-    const json man = world_manifest_json(in);
-    {
-        const fs::path tmp = dir / "manifest.json.tmp";
-        {
-            std::ofstream f(long_path(tmp), std::ios::binary);
-            f << man.dump(2) << '\n';
-            f.close();   // check after the final flush (disk full), never before
-            if (f.fail()) { rep.error = "cannot write " + utf8(tmp); return rep; }
+    json man = world_manifest_json(in);
+    // WP13: the audio block, the decals block and each written cell's decals.
+    if (!audioBlock.is_null()) man["audio"] = audioBlock;
+    if (!decalsBlock.is_null()) man["decals"] = decalsBlock;
+    if (man["cells"].is_array())
+        for (json& c : man["cells"]) {
+            const auto it = cellDecalJson.find(c.value("id", std::string()));
+            if (it != cellDecalJson.end()) c["decals"] = it->second;
         }
-        std::error_code ec;
-        fs::rename(long_path(tmp), long_path(dir / "manifest.json"), ec);
-        if (ec) { rep.error = "cannot rename " + utf8(tmp) + ": " + ec.message(); return rep; }
+    man["materialFacts"] = material_facts_json(mouts);   // WP04
+    // WP07: the materials' shaderFacts, out of materials.json into one content-addressed table.
+    if (!write_shader_facts(dir, *pools.facts)) { rep.error = "cannot write " + utf8(dir / "shader_facts.json"); return rep; }
+    man["shaderFactsTable"] = {{"file", "shader_facts.json"}, {"entries", pools.facts->size()}};
+    rep.materialFacts = man["materialFacts"];
+    {
+        // The shared atomic writer (core/write_atomic.h, C2 item 3).
+        std::string why;
+        bool published = false;
+        if (!core::write_atomic(dir / "manifest.json", man.dump(2) + '\n', why, {}, &published)) {
+            // R10: a failure after publishing (closing the file) is still a failed export, and a
+            // failed export leaves no manifest.json, as on every other error path.
+            if (published) {
+                std::error_code rec;
+                fs::remove(long_path(dir / "manifest.json"), rec);
+                why += rec ? "; the manifest.json it published could not be removed (" + rec.message() + ")"
+                           : std::string("; the manifest.json it published was removed");
+            }
+            rep.error = why;
+            return rep;
+        }
         manifestWritten = true;
     }
     lap("manifest");
@@ -1147,6 +1713,184 @@ WorldFolderReport export_world_folder(const cw::WorldScene& scene, ModelSource& 
     return rep;
 }
 
+namespace {
+
+/// export_world_materials' folder rule: absent, empty, or (overwrite) a previous materials-only folder.
+bool prepare_materials_dir(const fs::path& d, const std::string& dirUtf8, bool overwrite, std::string& error) {
+    std::error_code ec;
+    const fs::path ld = long_path(d, true);
+    if (fs::exists(ld, ec)) {
+        if (!fs::is_directory(ld, ec)) { error = "output folder not empty: " + dirUtf8; return false; }
+        std::vector<fs::path> entries;   // list_entries, not directory_iterator (B02-F01)
+        if (!list_entries(d, entries, ec)) { error = "cannot read output folder " + dirUtf8 + ": " + ec.message(); return false; }
+        if (!entries.empty()) {
+            bool ours = false;
+            if (std::ifstream in(ld / "materials_manifest.json", std::ios::binary); in) {
+                const json j = json::parse(in, nullptr, false);
+                ours = !j.is_discarded() && j.is_object() && j.value("format", std::string()) == "castlemist-world-materials";
+            }
+            if (!overwrite || !ours) {
+                error = "output folder not empty: " + dirUtf8 +
+                        (ours ? "" : " (not a previous --materials-only folder, so it is not replaced)");
+                return false;
+            }
+            fs::remove(ld / "materials_manifest.json", ec);
+            for (const char* sub : {"models", "textures"})
+                if (!remove_tree(d / sub, ec)) { error = "cannot clear " + utf8(d / sub) + ": " + ec.message(); return false; }
+        }
+    }
+    make_dirs(d / "models", ec);
+    if (!ec) make_dirs(d / "textures", ec);
+    if (ec) { error = "cannot create " + dirUtf8 + ": " + ec.message(); return false; }
+    return true;
+}
+
+WorldFolderReport export_world_materials_impl(const cw::WorldScene& scene, ModelSource& src, const std::string& dirUtf8,
+                                              const WorldFolderOptions& optsIn, const std::string& targetDirUtf8) {
+    WorldFolderReport rep;
+    rep.dir = dirUtf8;
+    auto t = Clock::now();
+    auto lap = [&](const char* stage) {
+        const auto now = Clock::now();
+        rep.seconds[stage] = std::chrono::duration<double>(now - t).count();
+        t = now;
+    };
+    const fs::path dir = u8path(dirUtf8), target = u8path(targetDirUtf8);
+    std::error_code ec;
+    if (targetDirUtf8.empty()) { rep.error = "--materials-only needs the target export (--materials-target)"; return rep; }
+    if (fs::exists(dir, ec) && fs::equivalent(dir, target, ec)) {
+        rep.error = "--materials-only writes a side folder: the output may not be the target export";
+        return rep;
+    }
+    json tman;
+    {
+        std::ifstream in(long_path(target / "manifest.json"), std::ios::binary);
+        if (!in) { rep.error = "cannot read " + utf8(target / "manifest.json"); return rep; }
+        tman = json::parse(in, nullptr, false);
+        if (tman.is_discarded() || !tman.is_object() || tman.value("format", std::string()) != "castlemist-world") {
+            rep.error = utf8(target / "manifest.json") + " is not a castlemist world export";
+            return rep;
+        }
+    }
+    WorldFolderOptions opts = optsIn;
+    opts.sounds = false;
+    std::vector<std::string> warnings;
+    if (tman.contains("settings") && tman["settings"].contains("maxTextureSize")) {
+        const json& v = tman["settings"]["maxTextureSize"];
+        const json& x = v.is_object() ? v["value"] : v;
+        if (x.is_number_integer() && x.get<int>() != opts.maxTextureSize) {
+            warnings.push_back("materials-only: texture cap " + std::to_string(x.get<int>()) +
+                               " from the target's settings (not " + std::to_string(opts.maxTextureSize) + ")");
+            opts.maxTextureSize = x.get<int>();
+        }
+    }
+    if (tman.contains("map") && tman["map"].contains("fileId") && tman["map"]["fileId"].is_number_unsigned() &&
+        tman["map"]["fileId"].get<uint32_t>() != scene.mapFileId)
+        warnings.push_back("materials-only: the target is map " + std::to_string(tman["map"]["fileId"].get<uint32_t>()) +
+                           ", this scene is map " + std::to_string(scene.mapFileId));
+
+    // The target's written models, by fileId -> this scene's model index.
+    std::unordered_map<uint32_t, uint32_t> indexOf;
+    for (uint32_t i = 0; i < scene.models.size(); ++i) indexOf.emplace(scene.models[i].fileId, i);
+    std::vector<uint32_t> needed;
+    std::unordered_map<uint32_t, size_t> targetCount;   // fileId -> materials in the target's materials.json
+    for (const json& tm : tman.value("models", json::array())) {
+        if (tm.value("status", std::string()) != "ok" && !tm.contains("materials")) continue;
+        if (!tm.contains("materials") || !tm["materials"].is_string()) continue;
+        const uint32_t fid = tm.value("fileId", 0u);
+        const auto it = indexOf.find(fid);
+        if (it == indexOf.end()) { warnings.push_back("materials-only: model " + std::to_string(fid) + " is not in this scene"); continue; }
+        needed.push_back(it->second);
+        if (tm.contains("materialKeys") && tm["materialKeys"].is_array()) targetCount[fid] = tm["materialKeys"].size();
+    }
+    if (needed.empty()) { rep.error = "the target export lists no written models"; return rep; }
+    if (!prepare_materials_dir(dir, dirUtf8, opts.overwrite, rep.error)) return rep;
+    lap("world-cells");
+
+    const unsigned threads = opts.threads > 0 ? static_cast<unsigned>(opts.threads)
+                                              : std::max(1u, std::thread::hardware_concurrency());
+    Fatal fatal;
+    fatal.cancel = opts.cancel;
+    Pools pools;
+    pools.dat = std::make_shared<SharedImagePool>(utf8(dir / "textures"));
+    pools.generated = std::make_shared<SharedImagePool>(utf8(dir / "textures" / "gen"));
+    std::vector<ModelOut> mouts(needed.size());
+    run_pool(needed.size(), threads, fatal,
+             [&](size_t k) { export_one_model(scene, needed[k], src, dir, opts, pools, mouts[k], true); });
+    src.release_textures();
+    lap("models");
+    if (fatal.stopped()) { rep.error = fatal.error; return rep; }
+
+    json models = json::array();
+    for (const ModelOut& o : mouts) {
+        for (const std::string& w : o.warnings) warnings.push_back(w);
+        if (!o.mm.ok) {
+            ++rep.modelsFailed;
+            warnings.push_back("materials-only: model " + std::to_string(o.mm.fileId) + " failed: " + o.mm.error);
+            continue;
+        }
+        ++rep.modelsWritten;
+        const auto tc = targetCount.find(o.mm.fileId);
+        if (tc != targetCount.end() && tc->second != o.mm.materialKeys.size()) {
+            ++rep.materialsOnlyCountMismatches;
+            warnings.push_back("materials-only: model " + std::to_string(o.mm.fileId) + " has " +
+                               std::to_string(o.mm.materialKeys.size()) + " materials, the target " +
+                               std::to_string(tc->second));
+        }
+        models.push_back({{"fileId", o.mm.fileId}, {"index", o.mm.index}, {"materials", o.mm.materials},
+                          {"materialKeys", o.mm.materialKeys}, {"darkDecalMaterials", o.mm.darkDecalMaterials},
+                          {"uvScroll", o.mm.uvScroll}});
+    }
+    rep.materialsOnlyModels = rep.modelsWritten;
+    rep.materialFacts = material_facts_json(mouts);
+    if (!write_shader_facts(dir, *pools.facts)) { rep.error = "cannot write " + utf8(dir / "shader_facts.json"); return rep; }
+    const json man{{"format", "castlemist-world-materials"},
+                   {"version", 1},
+                   {"map", {{"fileId", scene.mapFileId}}},
+                   {"target", targetDirUtf8},
+                   {"settings", {{"maxTextureSize", opts.maxTextureSize}}},
+                   {"models", std::move(models)},
+                   {"sharedMaterials", shared_materials_json(mouts, *pools.generated)},
+                   {"textures", {{"dir", "textures"}, {"count", pools.dat->written()}}},
+                   {"materialFacts", rep.materialFacts},
+                   {"shaderFactsTable", {{"file", "shader_facts.json"}, {"entries", pools.facts->size()}}},
+                   {"counts", {{"models", rep.modelsWritten}, {"modelsFailed", rep.modelsFailed},
+                               {"materialCountMismatches", rep.materialsOnlyCountMismatches}}},
+                   {"warnings", warnings}};
+    {
+        std::ofstream f(long_path(dir / "materials_manifest.json"), std::ios::binary);
+        f << man.dump(2) << '\n';
+        f.close();
+        if (f.fail()) { rep.error = "cannot write " + utf8(dir / "materials_manifest.json"); return rep; }
+    }
+    lap("manifest");
+    rep.ok = true;
+    rep.manifest = utf8(dir / "materials_manifest.json");
+    rep.warnings = std::move(warnings);
+    rep.bytes = folder_bytes(dir);
+    rep.bytes["generated-maps"] = pools.generated->bytes_written();
+    return rep;
+}
+
+}  // namespace
+
+WorldFolderReport export_world_materials(const cw::WorldScene& scene, ModelSource& src, const std::string& dirUtf8,
+                                         const WorldFolderOptions& opts, const std::string& targetDirUtf8) {
+    try {
+        return export_world_materials_impl(scene, src, dirUtf8, opts, targetDirUtf8);
+    } catch (const std::exception& e) {
+        WorldFolderReport rep;
+        rep.dir = dirUtf8;
+        rep.error = std::string("materials-only export: ") + e.what();
+        return rep;
+    } catch (...) {
+        WorldFolderReport rep;
+        rep.dir = dirUtf8;
+        rep.error = "materials-only export: unknown exception";
+        return rep;
+    }
+}
+
 bool is_world_export_folder(const std::string& dirUtf8) {
     std::error_code ec;
     const fs::path p = long_path(u8path(dirUtf8) / "manifest.json");
@@ -1176,7 +1920,8 @@ json report_json(const WorldFolderReport& r) {
                   {"foliage", r.foliage}}},
                 {"seconds", r.seconds},
                 {"bytes", r.bytes},
-                {"warnings", r.warnings}};
+                {"warnings", r.warnings},
+                {"materialFacts", r.materialFacts}};
 }
 
 } // namespace castlemist::exportgltf

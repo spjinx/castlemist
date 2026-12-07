@@ -5,6 +5,7 @@
 ///        given an image folder (GltfExportOptions::imageDirUtf8, used by the
 ///        world export's model files): then they are PNG files beside it.
 
+#include "castlemist/core/write_atomic.h"
 #include "internal.h"
 #include "long_path.h"
 #include "sha1.h"
@@ -255,7 +256,7 @@ bool SharedImagePool::ensure_file(const std::string& name, const std::function<s
         }
     } guard{p, name, err, published, bytes ? *bytes : 0};
     const fs::path dir = fs::path(std::u8string(p.dir.begin(), p.dir.end()));
-    const fs::path dst = dir / name, tmp = dir / (name + ".tmp");
+    const fs::path dst = dir / name;
     std::vector<uint8_t> png;
     try {
         png = encodePng();
@@ -267,17 +268,10 @@ bool SharedImagePool::ensure_file(const std::string& name, const std::function<s
     } else {
         std::error_code ec;
         make_dirs(dir, ec);
-        {
-            std::ofstream out(long_path(tmp), std::ios::binary);
-            if (out) out.write(reinterpret_cast<const char*>(png.data()), static_cast<std::streamsize>(png.size()));
-            out.close();
-            if (!out) err = "Could not write image '" + p.dir + "/" + name + ".tmp'.";
-        }
-        if (err.empty()) {
-            fs::rename(long_path(tmp), long_path(dst), ec);
-            if (ec) err = "Could not rename image '" + p.dir + "/" + name + "': " + ec.message();
-        }
-        if (!err.empty()) fs::remove(long_path(tmp), ec);
+        // The shared atomic writer (core/write_atomic.h, C2 item 3): exclusive temp, flushed, renamed.
+        std::string why;
+        if (!core::write_atomic(dst, png.data(), png.size(), why))
+            err = "Could not write image '" + p.dir + "/" + name + "': " + why;
     }
     published = err.empty();
     if (!published && error) *error = err;

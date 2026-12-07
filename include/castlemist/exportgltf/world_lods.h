@@ -24,6 +24,7 @@
 /// @ingroup exportgltf
 #pragma once
 
+#include "castlemist/extract/model_lod_view.h"
 #include "castlemist/extract/model_types.h"
 
 #include <cstdint>
@@ -42,20 +43,11 @@ inline constexpr float kLodDefaultDistance[2] = {3500.0f, 7500.0f};
 inline constexpr float kLodMaxDistance = 100000.0f;
 /// LOD0..LOD2: the client selects from two distances.
 inline constexpr int kMaxLodLevels = 3;
-/// ModelMeshDataV66.flags bit 2: a LOD stand-in mesh. Measured 2026-10-21 on ten
-/// Mists models (3132914, 3132801, 3413761, 3135444, 3132862, 3135004, 3124756,
-/// 3132869, 1790913, 3124820, 3133039): every mesh named "lod" (token 0x11EC) has it,
-/// no other mesh does; it covers the model's bounds at a fraction of the triangles,
-/// textured from a shared 64 x 64 atlas (AMAT 27352). When the client draws it is
-/// UNPROVEN (not traced): the export makes it the model's last level only
-/// (settings.lodFarMeshes).
-inline constexpr uint32_t kMeshFlagLodProxy = 0x4;
-/// ModelMeshDataV66.flags bit 0: a second stand-in, named "lod01" (3132865, 3132869:
-/// beside a flag-4 "lod", with fewer triangles). Measured 2026-10-21; UNPROVEN like bit 2.
-inline constexpr uint32_t kMeshFlagLodProxy2 = 0x1;
-
-/// @brief True for a stand-in mesh (kMeshFlagLodProxy or kMeshFlagLodProxy2).
-bool mesh_is_lod_proxy(const ModelMeshCPU& m);
+/// The stand-in flags and test live with the mesh type (extract/model_lod_view.h), so the
+/// model viewer shares them; re-exported here for the export's callers.
+using castlemist::extract::kMeshFlagLodProxy;
+using castlemist::extract::kMeshFlagLodProxy2;
+using castlemist::extract::mesh_is_lod_proxy;
 
 /// @brief Appends the model's authored cloth pieces (ModelPreview::clothPieces) as static
 ///        meshes named "cloth" in their rest shape, as the client draws them (a vendor
@@ -111,8 +103,13 @@ int mesh_lod_source(const ModelMeshCPU& m, int level);
 ///        kMaxLodLevels; 1 = no LODs. Stand-in meshes (kMeshFlagLodProxy) are not counted.
 int model_lod_levels(const ModelPreview& m);
 
+/// @brief True when every drawable mesh of @p m is a stand-in (kMeshFlagLodProxy or kMeshFlagLodProxy2) and
+///        there is at least one: Unity then draws its far stand-ins as LOD0 (LodGroups.EffectiveFar).
+bool model_is_standins_only(const ModelPreview& m);
+
 /// @brief Triangles drawn at each of @p levels levels (mesh_lod_source per mesh),
-///        stand-in meshes left out (model_lods_json's farTriangles).
+///        stand-in meshes left out (model_lods_json's farTriangles) -- unless the model is stand-ins only
+///        (model_is_standins_only): then every level is its farTriangles, what Unity draws (R13-3).
 std::vector<uint64_t> model_lod_triangles(const ModelPreview& m, int levels);
 
 /// @brief The manifest's models[].lods: {levels, distances [2], distanceSource

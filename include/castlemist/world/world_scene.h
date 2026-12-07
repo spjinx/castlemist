@@ -8,6 +8,7 @@
 #include "castlemist/world/zones.h"
 
 #include <cstdint>
+#include <utility>
 #include <string>
 #include <vector>
 
@@ -60,6 +61,34 @@ struct TerrainChunk {
     /// sample (i, j) sits at (x0 + i*(x1-x0)/(samples-1), y1 - j*(y1-y0)/(samples-1)).
     std::vector<float> heights;
     TerrainMaterial material;
+    /// (samples-1)^2 tiles, row 0 north, column 0 west: 1 = a hole (no terrain drawn or collided); empty = none.
+    /// Read from trn: tile code 2 or 3 (tileFlagArray) in a chunk whose chunkFlags has bit 2 or 4 (2026-11-10).
+    /// The client's tile getter and chunk-flag copy are read (Gw2-64.exe); which code / bit means "hole" is not:
+    /// matched on Comosus Isle (a hand-cut cave mouth: code 2; the Leyspire cave's terrain walls: code 3; no
+    /// seabed opened elsewhere). UNPROVEN. Not cut in a chunk whose rule mask is scattered noise (many pieces and
+    /// single tiles, TerrainHoleStats::noiseChunks; all of Spirit Vale's). Every consumer asks
+    /// terrain_tile_is_hole (terrain.h): the map window's draw and CollisionIndex, the exports and the manifest.
+    std::vector<uint8_t> holes;
+};
+
+/// @brief WP07: what build_terrain saw of the hole data (diagnostics; the rule stays UNPROVEN,
+///        docs/research/gw2-terrain-to-unity.md §1.6).
+struct TerrainHoleStats {
+    /// tileFlags and chunkFlags were present and the grid matched: the rule ran (per chunk; see noiseChunks)
+    bool read = false;
+    bool gridOk = false;                    ///< tileFlagArray size and dims agree with the chunk grid
+    std::string why;                        ///< why the hole rule did not run ("" when it did)
+    std::vector<std::pair<uint32_t, uint32_t>> chunkFlags;   ///< (chunkFlags value, chunks), ascending value
+    uint64_t tileCodes[4] = {0, 0, 0, 0};   ///< tiles per 2-bit code, over the whole grid
+    uint64_t tileCodesFlagged[4] = {0, 0, 0, 0};   ///< the same, in chunks with chunkFlags & 6 only
+    uint64_t holeChunks = 0, holeTiles = 0; ///< chunks with a hole tile, and hole tiles, by the rule
+    /// Flagged chunks whose rule mask is noise (R13-1, an inference: at least 16 pieces with at least 8 single
+    /// tiles; genuine masks on Comosus, Lion's Arch and Janthir have at most 10 and 3), and their code-2|3 tiles,
+    /// left solid. Decided per chunk, so a map may mix cut and uncut flagged chunks.
+    uint64_t noiseChunks = 0, noiseTiles = 0;
+    /// Tiles in flagged chunks whose tileFlagArray word reads as a float (exponent byte 0x70-0x88): diagnostics
+    /// only (Spirit Vale 80.9 %, the others 0.6-2.3 %); it decides nothing, as a word can read as both.
+    uint64_t floatTilesFlagged = 0;
 };
 
 /// @brief The map's terrain as a grid of chunks.
@@ -68,6 +97,9 @@ struct Terrain {
     int chunksX = 0, chunksY = 0;
     float swapDistance = 0;                 ///< trn.swapDistance as stored
     std::vector<TerrainChunk> chunks;
+    /// chunkArray[].chunkFlags by chunk index (cy * chunksX + cx), as stored (WP07; empty when not read).
+    std::vector<uint32_t> chunkFlags;
+    TerrainHoleStats holeStats;             ///< WP07
 };
 
 /// @brief A distinct prop model, referenced by PropInstance::model.
@@ -86,6 +118,8 @@ struct PropInstance {
     uint32_t flags = 0;
     std::string group;                      ///< "propArray" | "propAnimArray" | "propMetaArray" | "propInstanceArray"
     uint64_t guid = 0;                      ///< prp2 `guid`, as stored (a propInstanceArray transform: its base record's)
+    uint32_t blit[8] = {};                  ///< prp2 `blitTextures`, as stored (0 = no swap; MapProp::blit)
+    uint32_t blitCount = 0;
 };
 
 /// @brief A collision mesh in local space.
@@ -105,6 +139,10 @@ struct Collision { std::vector<CollisionMesh> meshes; std::vector<CollisionInsta
 struct River {
     std::string name;                       ///< `name` as stored ("" where the version has none)
     std::vector<float> points;              ///< x,y,z triples, map space (up = -Z)
+    uint64_t guid = 0;                      ///< WP07: `guid` as stored
+    /// WP07: the `properties` bag and each reach's, raw (hash keys not decoded; meaning UNPROVEN).
+    std::vector<castlemist::model::Extractor::MapRivers::Property> properties;
+    std::vector<std::vector<castlemist::model::Extractor::MapRivers::Property>> reaches;
 };
 
 /// @brief The map's water as the dat describes it (docs/research/gw2-world-frame.md §6).
@@ -121,6 +159,8 @@ struct Water {
     std::vector<castlemist::model::Extractor::MapWaterSurface> surfaces;   ///< `watr` V1 `waterSurfaces`
     std::vector<River> rivers;
     castlemist::model::Extractor::MapShore shore;
+    /// WP07: `havk` waterVolumes, as stored (what they drive is UNPROVEN).
+    std::vector<castlemist::model::Extractor::MapWaterVolume> volumes;
 };
 
 struct Environment {
@@ -132,6 +172,47 @@ struct Environment {
     castlemist::model::Extractor::MapLights lights;
     /// The `laye` chunk (2026-10-25): which layers each prop / light group is on, and the layers.
     castlemist::model::Extractor::MapLayers layers;
+    /// WP07: the `cube` chunk's cubemap samples and params, as stored.
+    castlemist::model::Extractor::MapCubeMaps cubemaps;
+};
+
+/// @brief WP07: one packfile chunk and whether load_world reads it (the manifest's `chunks` block).
+struct ChunkCoverage {
+    std::string fourcc;
+    uint16_t version = 0;
+    std::string status;                     ///< "read" | "counted" | "unread"
+    std::string owner;                      ///< the work package or area planned to read it ("" = none)
+};
+
+/// @brief WP13: one map content object (cntc type 45) that lists the map file among its assets: its dataId
+///        (the GW2 API map id: 866, 1558 and the Janthir instances checked against /v2/maps, 2026-11-19), its
+///        strings and file slots by byte offset. Fields 56 / 64 hold the surface / underwater ambience AMSPs
+///        (Ambience.cs, Labyrinth / Mad realm / homesteads; UNPROVEN in general).
+struct MapDefObject {
+    uint32_t dataId = 0;
+    uint32_t mapField = 0;                          ///< the byte offset whose file slot is the map file (0 = unknown)
+    std::vector<std::string> strings;               ///< the object's string slots, in order
+    std::vector<std::pair<uint32_t, uint32_t>> files;   ///< (field offset, fileId), in order
+    uint32_t ambientSurface = 0, ambientUnderwater = 0;  ///< fields 56 / 64 (0 = none)
+};
+
+/// @brief WP13: the map's content objects, read once by the CLI (world-export) from the content packs or the
+///        content map; empty when neither is available. `source` names where they came from.
+struct MapDef {
+    std::string source;                             ///< "contentPacks" | "contentMap" | "" (not read)
+    std::vector<MapDefObject> objects;
+    std::vector<uint32_t> cliApiMapIds;             ///< --api-map-id values, appended by the CLI
+    std::vector<std::string> warnings;
+};
+
+/// @brief WP13: the map chunks read as stored (dcal, msn, area, audi, surf) and the env spawn lists.
+struct MapExtras {
+    castlemist::model::Extractor::MapDecals decals;
+    castlemist::model::Extractor::MapMission mission;
+    castlemist::model::Extractor::MapAreas areas;
+    castlemist::model::Extractor::MapAudio audio;
+    castlemist::model::Extractor::MapSurfaces surfaces;
+    castlemist::model::Extractor::MapEnvSpawns spawns;
 };
 
 /// @brief Animated content.
@@ -149,6 +230,11 @@ struct WorldScene {
     Environment environment;
     Motion motion;
     ZoneScatter zones;                      ///< zon2 scatter and the zone collider trees (zones.h)
+    std::vector<ChunkCoverage> chunks;      ///< WP07: every chunk of the map file, file order, deduplicated
+    bool scatterWaterTest = false;          ///< WP07: water was loaded before the zone scatter (--scatter-water-test)
+    MapExtras extras;                       ///< WP13: dcal, msn, area, audi, surf and the env spawn lists
+    MapDef mapDef;                          ///< WP13: the map content objects (filled by the CLI, not load_world)
+    uint32_t audioSettingsScript = 0;       ///< WP13: the global audio settings AMSP (--audio-settings; 0 = no music)
     std::vector<std::string> warnings;
 };
 

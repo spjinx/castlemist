@@ -14,6 +14,9 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <map>
+#include <memory>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -32,6 +35,22 @@ struct VrchatFolderResult {
     /// its key (as in materials.json), display name and usedByMeshes.
     struct MaterialKey { std::string key, name; bool usedByMeshes = false; };
     std::vector<MaterialKey> materialKeys;
+};
+
+/// WP07: the materials' `shaderFacts` (docs/research/gw2-shader-facts.md), content-addressed: one entry
+/// per distinct facts object, keyed by the SHA-1 (40 lower-case hex) of its compact JSON. materials.json
+/// entries name theirs as "shaderFactsRef"; the table file is {"format": "castlemist-shader-facts",
+/// "version": 1, "facts": {ref: shaderFacts}}. Thread-safe.
+class ShaderFactsTable {
+public:
+    /// Adds @p factsCompactJson (a JSON object, compact dump) and returns its ref.
+    std::string add(const std::string& factsCompactJson);
+    /// The table file's JSON text (refs sorted), indented by 2.
+    std::string dump() const;
+    size_t size() const;
+private:
+    mutable std::mutex mu_;
+    std::map<std::string, std::string> facts_;   ///< ref -> compact JSON
 };
 
 /// Options for write_vrchat_folder. Default-constructed, the folder is exactly
@@ -57,6 +76,13 @@ struct VrchatFolderOptions {
     /// Per model material, more key input (the world export's dark-decal flag and
     /// uvScroll entry); missing entries count as null.
     std::vector<nlohmann::json> materialKeyExtras;
+    /// WP07: where the materials' shaderFacts go. Set (the world export): into this shared table, which
+    /// the caller writes as one file, named in materials.json as "shaderFactsFile" = @ref shaderFactsFile
+    /// (relative to the folder, e.g. "../../shader_facts.json"). Null (the default): a per-model sidecar
+    /// "<name>_shaderfacts.json" in the folder, the same format. Either way each materials.json entry
+    /// carries "shaderFactsRef" instead of the inline object (never part of the material key).
+    std::shared_ptr<ShaderFactsTable> shaderFacts;
+    std::string shaderFactsFile;
 };
 
 /// Write `<folder>/<name>.glb`, `<folder>/materials.json` and

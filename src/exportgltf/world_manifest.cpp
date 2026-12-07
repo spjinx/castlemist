@@ -3,6 +3,7 @@
 ///        docs/superpowers/specs/2026-10-15-world-export-design.md
 ///        "manifest.json (version 1)", D3, D5, D7).
 
+#include "castlemist/core/write_atomic.h"
 #include "castlemist/exportgltf/world_manifest.h"
 #include "castlemist/exportgltf/world_lods.h"
 
@@ -12,6 +13,7 @@
 #include "castlemist/exportgltf/world_unity_terrain.h"
 #include "castlemist/world/frame.h"
 #include "castlemist/world/surface_rules.h"
+#include "castlemist/world/terrain.h"
 #include "castlemist/world/terrain_bake.h"
 #include "castlemist/world/zone_scatter.h"
 #include "long_path.h"
@@ -22,6 +24,7 @@
 #include <cstddef>
 #include <filesystem>
 #include <fstream>
+#include <set>
 #include <string>
 #include <unordered_map>
 
@@ -49,6 +52,12 @@ json vec(const float* v, size_t n) {
 }
 
 json str_or_null(const std::string& s) { return s.empty() ? json(nullptr) : json(s); }
+
+/// WP07: a 64-bit id (guid, envID, qword value) as a decimal string, so no double-based JSON reader rounds it.
+json u64_str(uint64_t v) { return std::to_string(v); }
+
+/// A fileId, or null for 0.
+json file_or_null(uint32_t f) { return f ? json(f) : json(nullptr); }
 
 /// Rows of the 3x3 matrix of a frame.h vector conversion (row i = output axis i).
 json conversion_rows(void (*conv)(const float*, float*)) {
@@ -156,6 +165,44 @@ json terrain_json(const cw::Terrain& t, const cw::ChunkRegion& r, std::vector<st
         j["chunkSize"] = vec(size, 2);
     else
         warnings.push_back("manifest: non-finite number at terrain.chunkSize; chunkSize left out");
+    // WP07: the hole diagnostics. Every hole comes from the UNPROVEN rule (tile code 2|3 in a chunk with
+    // chunkFlags & 6, docs/research/gw2-terrain-to-unity.md §1.6): status "rule-derived-unconfirmed", and the
+    // terrain-project transfer skips them by default (transferDefault "skip").
+    const cw::TerrainHoleStats& hs = t.holeStats;
+    json flags = json::array();
+    for (const auto& [v, n] : hs.chunkFlags) flags.push_back({{"flags", v}, {"chunks", n}});
+    json chunks = json::array();
+    for (const cw::TerrainChunk& c : t.chunks) {
+        size_t n = 0;
+        for (int j = 0; j + 1 < c.samples; ++j)
+            for (int i = 0; i + 1 < c.samples; ++i) n += cw::terrain_tile_is_hole(c, i, j);
+        if (n == 0) continue;
+        const size_t ci = size_t(c.cy) * size_t(t.chunksX) + size_t(c.cx);
+        chunks.push_back({{"chunk", {c.cx, c.cy}}, {"tiles", n},
+                          {"chunkFlags", ci < t.chunkFlags.size() ? json(t.chunkFlags[ci]) : json(nullptr)},
+                          {"status", "rule-derived-unconfirmed"}});
+    }
+    j["holes"] = {{"rule", "tile code 2|3 (tileFlagArray) in a chunk with chunkFlags & 6"},
+                  {"ruleStatus", "UNPROVEN"},
+                  {"source", "docs/research/gw2-terrain-to-unity.md \xc2\xa7" "1.6"},
+                  {"read", hs.read},
+                  {"why", str_or_null(hs.why)},
+                  {"chunks", chunks},
+                  {"holeChunks", hs.holeChunks},
+                  {"holeTiles", hs.holeTiles},
+                  {"chunkFlagsHistogram", flags},
+                  {"tileCodes", {hs.tileCodes[0], hs.tileCodes[1], hs.tileCodes[2], hs.tileCodes[3]}},
+                  {"tileCodesInFlaggedChunks",
+                   {hs.tileCodesFlagged[0], hs.tileCodesFlagged[1], hs.tileCodesFlagged[2], hs.tileCodesFlagged[3]}},
+                  {"transferDefault", "skip"}};
+    // R13-1: flagged chunks whose rule mask was judged noise and left solid (an inference; only when some were,
+    // so a map without any keeps its manifest as before).
+    if (hs.noiseChunks)
+        j["holes"]["noise"] = {{"chunks", hs.noiseChunks},
+                               {"tiles", hs.noiseTiles},
+                               {"basis", "inferred: a flagged chunk whose code-2|3 tiles fall into >= 16 pieces with "
+                                         ">= 8 single tiles is left solid (genuine masks on Comosus, Lion's Arch and "
+                                         "Janthir: <= 10 pieces, <= 3 single tiles)"}};
     return j;
 }
 
@@ -182,6 +229,26 @@ json map_lights_json(const castlemist::model::Extractor::MapLights& L, const cas
             j["outerAngle"] = l.outerAngle;
         }
         if (const auto gl = groupLayers.find(l.group); l.group && gl != groupLayers.end()) j["layers"] = *gl->second;
+        // WP07: the light's group (laye lights[] names groups by this guid; mapLights.groups[groupIndex]).
+        j["group"] = u64_str(l.group);
+        j["groupIndex"] = l.groupIndex;
+        if (l.spot) {
+            float uu[3];
+            cw::map_to_unity(l.upDirection, uu);
+            if (finite_all(uu, 3)) j["unityUp"] = vec(uu, 3);
+            j["texture"] = file_or_null(l.textureFile);
+            j["shadowTexture"] = file_or_null(l.shadowFile);
+            json lods = json::array();
+            for (const auto& d : l.lods) {
+                const float f[6] = {d.distance, d.intensity, d.nearDist, d.farDist, d.innerAngle, d.outerAngle};
+                if (!finite_all(f, 6)) { lods.push_back(nullptr); continue; }
+                lods.push_back({{"distance", d.distance}, {"flags", d.flags}, {"lightFlags", d.lightFlags},
+                                {"colorBytes", {d.color[0], d.color[1], d.color[2]}}, {"intensity", d.intensity},
+                                {"near", d.nearDist}, {"far", d.farDist}, {"innerAngle", d.innerAngle},
+                                {"outerAngle", d.outerAngle}});
+            }
+            j["lods"] = lods;
+        }
         if (l.curve >= 0 && size_t(l.curve) < L.curves.size()) {
             const auto& c = L.curves[size_t(l.curve)];
             j["curve"] = {{"gust", c.gust}, {"gustFreq", c.gustFreq}, {"noise", c.noise}, {"phase", c.phase},
@@ -192,9 +259,275 @@ json map_lights_json(const castlemist::model::Extractor::MapLights& L, const cas
     return {{"present", L.present}, {"lights", lights}, {"portalLights", L.portalLights}, {"volumeLights", L.volumeLights}};
 }
 
+/// WP07: the rest of the `lght` chunk, as stored, attached to mapLights after its own finite check: the
+/// groups (guid, broadId, every curve), the portal and volume lights. Map space except `unity`; an
+/// entry with a non-finite number is left out and named in @p notes. Meanings are UNPROVEN.
+json map_lights_extra_json(const castlemist::model::Extractor::MapLights& L, std::vector<std::string>& notes) {
+    size_t dropped = 0;
+    auto keep = [&](json& arr, json item) {
+        if (first_non_finite(item, "").empty()) arr.push_back(std::move(item));
+        else ++dropped;
+    };
+    json groups = json::array();
+    for (const auto& g : L.groups) {
+        json curves = json::array();
+        for (int k = 0; k < g.curveCount; ++k) {
+            const size_t ci = size_t(g.firstCurve + k);
+            if (g.firstCurve < 0 || ci >= L.curves.size()) break;
+            const auto& c = L.curves[ci];
+            curves.push_back({{"gust", c.gust}, {"gustFreq", c.gustFreq}, {"noise", c.noise}, {"phase", c.phase},
+                              {"offset", c.offset}, {"amplitude", c.amplitude}, {"type", c.curveType}});
+        }
+        keep(groups, {{"guid", u64_str(g.guid)}, {"spot", g.spot}, {"broadId", g.broadId}, {"lights", g.lights},
+                      {"curves", curves}});
+    }
+    json portals = json::array();
+    for (const auto& p : L.portals) {
+        json data = json::array();
+        for (const auto& d : p.data)
+            data.push_back({{"fadeCamera", d.fadeCamera}, {"fadeLight", d.fadeLight}, {"lighten", d.lighten},
+                            {"darken", d.darken}});
+        keep(portals, {{"guid", u64_str(p.guid)}, {"broadId", p.broadId}, {"points", p.points}, {"data", data}});
+    }
+    json volumes = json::array();
+    for (const auto& v : L.volumes) {
+        float pu[3];
+        cw::map_to_unity(v.position, pu);
+        json images = json::array();
+        for (const auto& im : v.images)
+            images.push_back({{"file", file_or_null(im.file)}, {"dims", {im.dims[0], im.dims[1]}}, {"format", im.format},
+                              {"bytes", im.bytes}});
+        keep(volumes, {{"guid", u64_str(v.guid)}, {"name", v.name}, {"position", vec(v.position, 3)},
+                       {"unity", vec(pu, 3)}, {"extents", vec(v.extents, 3)}, {"rotation", vec(v.rotation, 3)},
+                       {"intensities", vec(v.intensities, 2)}, {"pack", vec(v.pack, 4)}, {"flags", v.flags},
+                       {"broadId", v.broadId}, {"floodPoints", v.floodPoints}, {"images", images}});
+    }
+    if (dropped) notes.push_back("manifest: " + std::to_string(dropped) + " mapLights groups / portals / volumes with a non-finite number left out");
+    return {{"groups", groups}, {"portals", portals}, {"volumes", volumes},
+            {"maxBroadId", L.maxBroadId}, {"maxLightVsConstants", L.maxLightVsConstants},
+            {"unproven", "colour byte order (read B, G, R), flags, curve units, broadId, portal and volume records, spot lods"}};
+}
+
+/// WP07: the water data beyond the surfaces and the preset, as stored (map space, up = -Z), attached to
+/// `water` after its own finite check: the rive rivers (guid, centreline, raw properties bags), the havk
+/// waterVolumes and the shor chains. Everything here is UNPROVEN in meaning; nothing is built from it.
+/// An entry with a non-finite number is left out and named in @p notes.
+json water_extra_json(const cw::WorldScene& s, std::vector<std::string>& notes) {
+    size_t dropped = 0;
+    auto keep = [&](json& arr, json item) {
+        if (first_non_finite(item, "").empty()) arr.push_back(std::move(item));
+        else ++dropped;
+    };
+    auto bag = [](const std::vector<castlemist::model::Extractor::MapRivers::Property>& props) {
+        json a = json::array();
+        for (const auto& p : props) a.push_back({{"type", p.type}, {"val", u64_str(p.val)}, {"strVal", file_or_null(p.strVal)}});
+        return a;
+    };
+    json rivers = json::array();
+    for (const cw::River& r : s.water.rivers) {
+        json reaches = json::array();
+        for (const auto& rp : r.reaches) reaches.push_back(bag(rp));
+        keep(rivers, {{"guid", u64_str(r.guid)}, {"name", r.name}, {"points", r.points},
+                      {"properties", bag(r.properties)}, {"reaches", reaches}});
+    }
+    json volumes = json::array();
+    for (const auto& v : s.water.volumes)
+        keep(volumes, {{"guid", u64_str(v.guid)}, {"name", v.name}, {"flags", v.flags},
+                       {"verticalRange", vec(v.verticalRange, 2)}, {"vertices", v.vertices}});
+    json shore = json::array();
+    for (const auto& c : s.water.shore.chains)
+        keep(shore, {{"offset", c.offsetDist}, {"opacity", c.opacity}, {"animationSpeed", c.animationSpeed},
+                     {"edgeSize", vec(c.edgeSize, 2)}, {"flags", c.flags}, {"points", c.points},
+                     {"material", file_or_null(c.materialFileId)}, {"textures", c.textureFileIds}});
+    json surfaceGuids = json::array();
+    for (const auto& sf : s.water.surfaces) surfaceGuids.push_back(u64_str(sf.guid));
+    if (dropped) notes.push_back("manifest: " + std::to_string(dropped) + " water rivers / volumes / shore chains with a non-finite number left out");
+    return {{"rivers", rivers}, {"volumes", volumes}, {"shore", shore}, {"surfaceGuids", surfaceGuids},
+            {"havkSurfaceZ", s.water.hasHavkSurfaceZ && std::isfinite(s.water.havkSurfaceZ) ? json(s.water.havkSurfaceZ) : json(nullptr)},
+            {"unproven",
+             {{"rivers", "rive centrelines and raw properties bags (hash keys not decoded); the visible rivers are props"},
+              {"volumes", "havk waterVolumes: polygons with a vertical range; whether they are swim / underwater volumes is UNPROVEN"},
+              {"shore", "shor chains, field names after T3D's SHOR.ts"},
+              {"surfaceGuids", "watr waterSurfaces[].guid, parallel to surfaces[]"}}}};
+}
+
+/// WP07: the map's own cubemap samples (cube chunk) and params, as stored, with the written files
+/// (@p cubeFiles: fileId -> {file, format}). Samples are map space plus `unity`; envID is a string.
+json cubemaps_json(const castlemist::model::Extractor::MapCubeMaps& C, const json& cubeFiles, std::vector<std::string>& notes) {
+    if (!C.present) return nullptr;
+    auto slot = [&](uint32_t f) -> json {
+        if (!f) return nullptr;
+        const std::string key = std::to_string(f);
+        json j = {{"fileId", f}, {"file", nullptr}, {"format", nullptr}};
+        if (cubeFiles.is_object() && cubeFiles.contains(key)) {
+            j["file"] = cubeFiles[key].value("file", json(nullptr));
+            j["format"] = cubeFiles[key].value("format", json(nullptr));
+        }
+        return j;
+    };
+    json samples = json::array();
+    size_t dropped = 0;
+    for (const auto& s : C.samples) {
+        float pu[3];
+        cw::map_to_unity(s.position, pu);
+        if (!finite_all(s.position, 3)) { ++dropped; continue; }
+        samples.push_back({{"map", vec(s.position, 3)}, {"unity", vec(pu, 3)}, {"envId", u64_str(s.envId)},
+                           {"day", {{"default", slot(s.dayDefault)}, {"script", slot(s.dayScript)},
+                                    {"defaultHiRes", slot(s.dayDefaultHiRes)}, {"scriptHiRes", slot(s.dayScriptHiRes)}}},
+                           {"night", {{"default", slot(s.nightDefault)}, {"script", slot(s.nightScript)},
+                                      {"defaultHiRes", slot(s.nightDefaultHiRes)}, {"scriptHiRes", slot(s.nightScriptHiRes)}}}});
+    }
+    json params = json::array();
+    for (const auto& p : C.params) {
+        const float f[2] = {p.brightness, p.contrast};
+        if (!finite_all(f, 2)) { ++dropped; continue; }
+        params.push_back({{"modulateColor", p.modulateColor}, {"brightness", p.brightness}, {"contrast", p.contrast},
+                          {"blurPasses", p.blurPasses}, {"envVolume", p.envVolume}});
+    }
+    if (dropped) notes.push_back("manifest: " + std::to_string(dropped) + " cubemaps samples / params with a non-finite number left out");
+    return {{"version", C.version}, {"samples", samples}, {"params", params},
+            {"status", "UNPROVEN"},
+            {"note", "cube chunk as stored: samples and params are separate arrays (how a sample picks its params is not "
+                     "read); file = environment/cubemaps/cube_<fileId>.dds as stored when the file is a DDS cubemap"}};
+}
+
+/// WP13: the map content objects (map.contentObjects, map.apiMapIds): each type-45 object's dataId, strings
+/// and file slots by field offset; apiMapIds = their dataIds, then the CLI's --api-map-id values.
+void map_def_json(const cw::MapDef& d, json& map) {
+    json objects = json::array(), ids = json::array();
+    std::set<uint32_t> seen;
+    for (const auto& o : d.objects) {
+        json files = json::array();
+        for (const auto& [field, f] : o.files) files.push_back({{"field", field}, {"fileId", f}});
+        objects.push_back({{"dataId", o.dataId}, {"mapField", o.mapField ? json(o.mapField) : json(nullptr)},
+                           {"strings", o.strings}, {"files", files},
+                           {"ambientSurface", file_or_null(o.ambientSurface)},
+                           {"ambientUnderwater", file_or_null(o.ambientUnderwater)}});
+        if (seen.insert(o.dataId).second) ids.push_back(o.dataId);
+    }
+    json cli = json::array();
+    for (uint32_t id : d.cliApiMapIds) {
+        cli.push_back(id);
+        if (seen.insert(id).second) ids.push_back(id);
+    }
+    map["apiMapIds"] = ids;
+    map["apiMapIdsFromCli"] = cli;
+    map["contentObjects"] = objects;
+    map["contentObjectsSource"] = str_or_null(d.source);
+    map["contentObjectsNote"] =
+        "cntc type-45 objects whose file slots list this map file (field 104 on the Janthir maps); dataId is the GW2 "
+        "API map id (checked against /v2/maps for 866, 1558 and the Janthir instances, 2026-11-19); one map file "
+        "can serve several API maps (story instances); fields 56 / 64 = surface / underwater ambience AMSP "
+        "(UNPROVEN beyond the Mad realm, homestead and Janthir objects)";
+}
+
+/// WP13: the msn chunk's interest points (top-level interestPoints): map / unity position, forward, description.
+json interest_points_json(const castlemist::model::Extractor::MapMission& M, std::vector<std::string>& notes) {
+    if (!M.present) return nullptr;
+    json pts = json::array();
+    size_t dropped = 0;
+    for (const auto& p : M.points) {
+        if (!finite_all(p.position, 3) || !finite_all(p.forward, 3)) { ++dropped; continue; }
+        float pu[3], fu[3];
+        cw::map_to_unity(p.position, pu);
+        cw::map_to_unity(p.forward, fu);
+        pts.push_back({{"map", vec(p.position, 3)}, {"unity", vec(pu, 3)}, {"forward", vec(p.forward, 3)},
+                       {"unityForward", vec(fu, 3)}, {"description", p.description}});
+    }
+    if (dropped) notes.push_back("manifest: " + std::to_string(dropped) + " interest points with a non-finite number left out");
+    return {{"version", M.version}, {"points", pts}, {"status", "UNPROVEN"},
+            {"note", "msn interestPoint[] as stored; what a point marks in game is UNPROVEN. Waypoints, vistas, hearts "
+                     "and hero points are not in the map file (server / API content)"}};
+}
+
+/// WP13: the area chunk (top-level areas): token, type, floor, flags, polygon {points, height}, volume.
+json areas_json(const castlemist::model::Extractor::MapAreas& A, std::vector<std::string>& notes) {
+    if (!A.present) return nullptr;
+    json areas = json::array();
+    size_t dropped = 0;
+    for (const auto& a : A.areas) {
+        json pts = json::array(), upts = json::array();
+        bool ok = finite_all(a.points.data(), a.points.size());
+        for (size_t i = 0; ok && i + 2 < a.points.size(); i += 3) {
+            float u[3];
+            cw::map_to_unity(&a.points[i], u);
+            pts.push_back(vec(&a.points[i], 3));
+            upts.push_back(vec(u, 3));
+        }
+        json portals = json::array();
+        for (const auto& p : a.portals) {
+            ok = ok && finite_all(p.position, 3) && finite_all(p.extents, 3) && finite_all(p.rotation, 3);
+            portals.push_back({{"map", vec(p.position, 3)}, {"extents", vec(p.extents, 3)}, {"rotation", vec(p.rotation, 3)}});
+        }
+        const float h[1] = {a.height};
+        ok = ok && finite_all(h, 1) && finite_all(a.position, 3) && finite_all(a.extents, 3) &&
+             finite_all(a.pointInterior, 3) && finite_all(a.pointExterior, 3);
+        if (!ok) { ++dropped; continue; }
+        float vu[3];
+        cw::map_to_unity(a.position, vu);
+        areas.push_back({{"token", u64_str(a.token)}, {"type", a.type}, {"floor", a.floor}, {"flags", a.flags},
+                         {"polygon", {{"points", pts}, {"unityPoints", upts}, {"height", a.height}}},
+                         {"volume", {{"map", vec(a.position, 3)}, {"unity", vec(vu, 3)}, {"extents", vec(a.extents, 3)},
+                                     {"pointInterior", vec(a.pointInterior, 3)}, {"pointExterior", vec(a.pointExterior, 3)},
+                                     {"portals", portals}}}});
+    }
+    if (dropped) notes.push_back("manifest: " + std::to_string(dropped) + " areas with a non-finite number left out");
+    json tools = json::array();
+    for (const auto& t : A.tools) tools.push_back({{"annotation", t.annotation}, {"renderOffset", std::isfinite(t.renderOffset) ? t.renderOffset : 0.f}});
+    return {{"version", A.version}, {"areas", areas}, {"tools", tools}, {"status", "UNPROVEN"},
+            {"note", "area chunk as stored (map space plus unity); type, floor, flags, the polygon (points + height "
+                     "prism?) and volume / portal meaning are UNPROVEN"}};
+}
+
+/// WP13: the env chunk's spawn lists (environment.spawns): per env block with spawn groups.
+json env_spawns_json(const castlemist::model::Extractor::MapEnvSpawns& P, std::vector<std::string>& notes) {
+    json blocks = json::array();
+    size_t dropped = 0;
+    for (const auto& b : P.blocks) {
+        if (b.groups.empty() && b.targets.empty()) continue;
+        json groups = json::array();
+        for (const auto& g : b.groups) {
+            json models = json::array();
+            for (const auto& m : g) {
+                json j = {{"modelFile", file_or_null(m.modelFile)},
+                          {"animSequence", {{"id", u64_str(m.animSequence)}, {"name", castlemist::model::detokenizeName64(m.animSequence)}}},
+                          {"spawnRange", {m.spawnRange[0], m.spawnRange[1]}}, {"lifeSpan", {m.lifeSpan[0], m.lifeSpan[1]}},
+                          {"scaleRange", vec(m.scaleRange, 2)}, {"heightRange", vec(m.heightRange, 2)},
+                          {"rotXRange", vec(m.rotXRange, 2)}, {"rotYRange", vec(m.rotYRange, 2)}, {"rotZRange", vec(m.rotZRange, 2)},
+                          {"probability", m.probability}, {"delay", m.delay}, {"flags", m.flags},
+                          {"maxConcurrent", m.maxConcurrent}};
+                if (!first_non_finite(j, "").empty()) { ++dropped; continue; }
+                models.push_back(std::move(j));
+            }
+            groups.push_back({{"spawns", models}});
+        }
+        json targets = json::array();
+        for (uint64_t t : b.targets) targets.push_back(u64_str(t));
+        blocks.push_back({{"block", b.kind}, {"index", b.index}, {"name", b.name}, {"groups", groups}, {"targets", targets}});
+    }
+    if (dropped) notes.push_back("manifest: " + std::to_string(dropped) + " env spawn models with a non-finite number left out");
+    return {{"blocks", blocks}, {"status", "UNPROVEN"},
+            {"note", "env spawns -> spawnGroups[].spawns[] per env block (global, dataLocalArray[index] = environment.zones "
+                     "order, dataOverrideArray[index]) as stored; zone = the block. Report-only: what the client spawns "
+                     "(ambient critters, birds, fish) and the range units are UNPROVEN"}};
+}
+
+/// WP07: the `chunks` coverage block: every chunk of the map file and whether load_world reads it.
+json chunks_json(const std::vector<cw::ChunkCoverage>& chunks) {
+    json a = json::array();
+    for (const auto& c : chunks)
+        a.push_back({{"fourcc", c.fourcc}, {"version", c.version}, {"status", c.status}, {"owner", str_or_null(c.owner)}});
+    return a;
+}
+
 json water_json(const cw::WorldScene& s, const json& waterTextures) {
-    if (!s.water.hasPlane) return {{"plane", false}};
-    json w = {{"plane", true}, {"z", s.water.planeZ}};
+    // 2026-11-11 (Comosus Isle's two hillside pools, the user: "there's supposed to be water here"): the `watr` V1
+    // waterSurfaces as stored, map space: z, waterSurfaceFlags (meaning UNPROVEN) and the outline's x,y pairs. That they
+    // are drawn as flat water at z over their outline is castlemist's reading (UNPROVEN; it matches the pools' banks).
+    json surfaces = json::array();
+    for (const auto& sf : s.water.surfaces) surfaces.push_back({{"z", sf.z}, {"flags", sf.flags}, {"points", sf.points}});
+    if (!s.water.hasPlane) return {{"plane", false}, {"surfaces", surfaces}};
+    json w = {{"plane", true}, {"z", s.water.planeZ}, {"surfaces", surfaces}};
     if (cw::water_has_preset(s)) {
         const int pi = s.environment.light.presetIndex;
         const auto& p = s.environment.water[size_t(pi)];
@@ -437,6 +770,13 @@ std::vector<ManifestSetting> world_export_settings(const WorldFolderOptions& o, 
     v.insert(v.end(), foliage.begin(), foliage.end());
     v.insert(v.end(), exactRows.begin(), exactRows.end());
     v.insert(v.end(), foliageTail.begin(), foliageTail.end());
+    // WP07: --scatter-water-test (default off): water loaded before the zone scatter, so its water test runs.
+    const bool waterTest = scene && scene->scatterWaterTest;
+    v.push_back({"scatterWaterTest", waterTest, waterTest ? kU : kC,
+                 waterTest ? "--scatter-water-test: the zone scatter's water test (pack flag 0x1000) ran against the "
+                             "water height; transcribed, UNPROVEN (plan WP07 default: off)"
+                           : "off (the default): the zone scatter runs before the water is loaded, so its water test is "
+                             "skipped (plan WP07 default)"});
     return v;
 }
 
@@ -553,9 +893,10 @@ json world_environment_json(const castlemist::model::Extractor::MapSky& sky, int
     }
     env["night"] = night;
 
-    json effect = nullptr;
-    if (const E* e = slot_or_first(sky.effect, daySlot)) {
-        effect = json::object();
+    // One effect block as JSON; its clut path from @p cl ({fileId, path, layout}) when the fileIds match.
+    auto effect_json = [&](const E* e, const json& cl) -> json {
+        if (!e) return nullptr;
+        json effect = json::object();
         auto put4 = [&](const char* k, uint32_t bit, const float* v) { if (e->has & bit) effect[k] = vec(v, 4); };
         auto put1 = [&](const char* k, uint32_t bit, float v) { if (e->has & bit) effect[k] = v; };
         put4("glow", E::Glow, e->glow);
@@ -574,14 +915,15 @@ json world_environment_json(const castlemist::model::Extractor::MapSky& sky, int
         put1("ssaoSunScale", E::SsaoSunScale, e->ssaoSunScale);
         if (e->has & E::Flags) effect["flags"] = e->flags;
         if (e->has & E::Clut) {
-            const bool ok = e->clutFile && clut.is_object() && clut.value("fileId", 0u) == e->clutFile &&
-                            clut.contains("path") && clut["path"].is_string();
+            const bool ok = e->clutFile && cl.is_object() && cl.value("fileId", 0u) == e->clutFile &&
+                            cl.contains("path") && cl["path"].is_string();
             effect["clutFileId"] = e->clutFile ? json(e->clutFile) : json(nullptr);
-            effect["clut"] = ok ? clut["path"] : json(nullptr);
-            effect["clutLayout"] = ok && clut.contains("layout") ? clut["layout"] : json(nullptr);
+            effect["clut"] = ok ? cl["path"] : json(nullptr);
+            effect["clutLayout"] = ok && cl.contains("layout") ? cl["layout"] : json(nullptr);
         }
-    }
-    env["effect"] = effect;
+        return effect;
+    };
+    env["effect"] = effect_json(slot_or_first(sky.effect, daySlot), clut);
 
     // Per-zone haze (dataLocalArray): the zone's own slot (else its slot 0) and
     // the Unity-frame (x, z) box of its shapes; zones without haze or shapes are left out.
@@ -600,9 +942,89 @@ json world_environment_json(const castlemist::model::Extractor::MapSky& sky, int
                 b[2] = std::max(b[2], v[0]); b[3] = std::max(b[3], v[1]);
             }
         if (!any) continue;
-        zones.push_back({{"name", z.name}, {"haze", haze_json(*zh)}, {"boundsUnity", vec(b, 4)}});
+        json zj = {{"name", z.name}, {"haze", haze_json(*zh)}, {"boundsUnity", vec(b, 4)}};
+        // 2026-11-10: the zone's own night haze, post effect, lights and shapes (Comosus Isle's cave: a purple
+        // rig, its own clut). shapes: the polygons as boundsUnity (Unity x = map x, Unity z = map y, map units).
+        zj["hazeNight"] = z.haze.size() > 1 ? haze_json(z.haze[1]) : json(nullptr);
+        auto zclut = [&](const E* e) -> json {
+            if (!e || !clut.is_object() || !clut.contains("zones")) return nullptr;
+            const std::string key = std::to_string(e->clutFile);
+            return clut["zones"].contains(key) ? clut["zones"][key] : json(nullptr);
+        };
+        const E* zd = slot_or_first(z.effect, daySlot);
+        const E* zn = z.effect.size() > 1 ? &z.effect[1] : nullptr;
+        zj["effect"] = effect_json(zd, zclut(zd));
+        zj["effectNight"] = effect_json(zn, zclut(zn));
+        auto lights_json = [&](size_t k) -> json {
+            if (k >= z.lighting.size() || !z.lighting[k].present) return nullptr;
+            json ls = json::array();
+            for (const auto& l : z.lighting[k].lights) {
+                float d[3] = {l.direction[0], l.direction[1], l.direction[2]}, uf[3];
+                const float len = std::sqrt(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]);
+                if (len > 1e-6f) for (float& c : d) c /= len;
+                cw::map_to_unity(d, uf);
+                ls.push_back({{"color", vec(l.color, 3)}, {"intensity", l.intensity}, {"unityForward", vec(uf, 3)}});
+            }
+            return ls;
+        };
+        zj["lights"] = lights_json(0);
+        zj["lightsNight"] = lights_json(1);
+        // shapes: {points [[x, y], ...] map units, Unity x = map x / z = map y; yRange [lo, hi] Unity up in map units
+        // (center.z -/+ height / 2, up = -z); fadeInner / fadeOuter / fadeVertical map units; type}
+        json shapes = json::array();
+        for (size_t k = 0; k < z.shapes.size(); ++k) {
+            json pj = json::array();
+            for (const auto& v : z.shapes[k])
+                if (std::isfinite(v[0]) && std::isfinite(v[1])) pj.push_back({v[0], v[1]});
+            if (pj.size() < 3) continue;
+            json sj = {{"points", pj}};
+            if (k < z.shapeInfo.size()) {
+                const auto& si = z.shapeInfo[k];
+                const float up = -si.center[2], half = 0.5f * si.height;
+                if (std::isfinite(up) && std::isfinite(half) && half > 0) sj["yRange"] = {up - half, up + half};
+                sj["fadeInner"] = std::isfinite(si.fadeInner) ? si.fadeInner : 0.f;
+                sj["fadeOuter"] = std::isfinite(si.fadeOuter) ? si.fadeOuter : 0.f;
+                sj["fadeVertical"] = std::isfinite(si.fadeVertical) ? si.fadeVertical : 0.f;
+                sj["type"] = si.type;
+            }
+            shapes.push_back(std::move(sj));
+        }
+        zj["shapes"] = shapes;
+        zones.push_back(std::move(zj));
     }
     env["zones"] = zones;
+
+    // 2026-11-10: dataOverrideArray, whole-map presets switched on by name (Comosus Isle's homestead atmospheres):
+    // their haze, effect (clut from clut["zones"]) and lighting rig, day and night slots, as the zones'.
+    json overrides = json::array();
+    for (const auto& o : sky.overrides) {
+        auto oclut = [&](const E* e) -> json {
+            if (!e || !clut.is_object() || !clut.contains("zones")) return nullptr;
+            const std::string key = std::to_string(e->clutFile);
+            return clut["zones"].contains(key) ? clut["zones"][key] : json(nullptr);
+        };
+        auto olights = [&](size_t k) -> json {
+            if (k >= o.lighting.size() || !o.lighting[k].present) return nullptr;
+            json ls = json::array();
+            for (const auto& l : o.lighting[k].lights) {
+                float d[3] = {l.direction[0], l.direction[1], l.direction[2]}, uf[3];
+                const float len = std::sqrt(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]);
+                if (len > 1e-6f) for (float& c : d) c /= len;
+                cw::map_to_unity(d, uf);
+                ls.push_back({{"color", vec(l.color, 3)}, {"intensity", l.intensity}, {"unityForward", vec(uf, 3)}});
+            }
+            return ls;
+        };
+        const E* od = slot_or_first(o.effect, daySlot);
+        const E* on = o.effect.size() > 1 ? &o.effect[1] : nullptr;
+        const auto* oh = slot_or_first(o.haze, daySlot);
+        overrides.push_back({{"name", o.name}, {"token", std::to_string(o.token)},
+                             {"haze", oh ? haze_json(*oh) : json(nullptr)},
+                             {"hazeNight", o.haze.size() > 1 ? haze_json(o.haze[1]) : json(nullptr)},
+                             {"effect", effect_json(od, oclut(od))}, {"effectNight", effect_json(on, oclut(on))},
+                             {"lights", olights(0)}, {"lightsNight", olights(1)}});
+    }
+    env["overrides"] = overrides;
 
     // Ambient particle fields (dataGlobal; docs/research/gw2-particle-fields.md): raw values,
     // pairs {min, max}; the direction also in the Unity frame; the texture as @p fieldTextures
@@ -713,6 +1135,7 @@ json world_manifest_json(const WorldManifestInput& in) {
     const bool boundsOk = s.hasBounds && finite_all(s.bounds, 4);
     if (s.hasBounds && !boundsOk) notes.push_back("manifest: non-finite number at map.bounds; bounds written as null");
     man["map"] = {{"fileId", s.mapFileId}, {"bounds", boundsOk ? vec(s.bounds, 4) : json(nullptr)}};
+    map_def_json(s.mapDef, man["map"]);   // WP13
 
     const auto root = map_to_gltf_root(1);
     man["frame"] = {
@@ -834,8 +1257,16 @@ json world_manifest_json(const WorldManifestInput& in) {
             const bool unset = !p.color[0] && !p.color[1] && !p.color[2] && !p.color[3];
             if (!neutral && !unset)
                 instances.back()["color"] = {p.color[0], p.color[1], p.color[2], p.color[3]};
+            // 2026-11-10: the placement's texture swaps (prp2 blitTextures, fileIds, 0 = none) when any; the
+            // files are in textures/<fileId>.png (world_folder.cpp), the model's materials.json "blit" names them.
+            if (std::any_of(std::begin(p.blit), std::end(p.blit), [](uint32_t f) { return f != 0; }))
+                instances.back()["blit"] = std::vector<uint32_t>(p.blit, p.blit + std::max<uint32_t>(p.blitCount, 1));
             // 2026-10-25: the laye chunk's layers of this prop (festivals, story states), as stored.
             if (const auto pl = propLayers.find(p.guid); p.guid && pl != propLayers.end()) instances.back()["layers"] = *pl->second;
+            // WP07: the prp2 placement's flags (MapPropFlags, when non-zero) and guid (a decimal string; the key laye
+            // props[] and havk propModels' token use), as stored.
+            if (p.flags) instances.back()["flags"] = p.flags;
+            if (p.guid) instances.back()["guid"] = u64_str(p.guid);
             ++written;
         }
         json foliage = nullptr;
@@ -873,6 +1304,7 @@ json world_manifest_json(const WorldManifestInput& in) {
         in.unityTerrain.is_object() ? finite_or_null(in.unityTerrain, "unityTerrain", notes) : json(nullptr);
     if (unityTerrain.is_object()) man["unityTerrain"] = unityTerrain;
     man["water"] = finite_or_null(water_json(s, in.waterTextures), "water", notes);
+    if (man["water"].is_object()) man["water"]["data"] = water_extra_json(s, notes);   // WP07
 
     // sky: only the schema's keys (json, default: strings; equirect: string or null).
     json sky = nullptr;
@@ -919,6 +1351,13 @@ json world_manifest_json(const WorldManifestInput& in) {
     }
     man["spawn"] = spawn;
     man["mapLights"] = finite_or_null(map_lights_json(s.environment.lights, s.environment.layers), "mapLights", notes);
+    if (man["mapLights"].is_object()) man["mapLights"]["data"] = map_lights_extra_json(s.environment.lights, notes);   // WP07
+    man["cubemaps"] = cubemaps_json(s.environment.cubemaps, in.cubemapFiles, notes);                                  // WP07
+    man["chunks"] = chunks_json(s.chunks);                                                                            // WP07
+    man["interestPoints"] = interest_points_json(s.extras.mission, notes);                                           // WP13
+    man["areas"] = areas_json(s.extras.areas, notes);                                                                // WP13
+    if (man["environment"].is_object() && s.extras.spawns.present)
+        man["environment"]["spawns"] = env_spawns_json(s.extras.spawns, notes);                                      // WP13
     // 2026-10-25: the laye chunk's layers: id, metaData as stored, and how many props / light
     // groups name each (instances[].layers, mapLights.lights[].layers).
     {
@@ -1051,23 +1490,9 @@ size_t set_manifest_fbx(const std::string& exportDirUtf8) {
             for (json& b : man[list]) fill(b);
     if (man.contains("frameProbe")) fill(man["frameProbe"]);
 
-    const fs::path tmp = dir / "manifest.json.tmp";
-    {
-        std::ofstream f(long_path(tmp), std::ios::binary);
-        f << man.dump(2) << '\n';
-        f.close();
-        if (f.fail()) {
-            std::error_code ec;
-            fs::remove(long_path(tmp), ec);
-            return 0;
-        }
-    }
-    std::error_code ec;
-    fs::rename(long_path(tmp), long_path(dir / "manifest.json"), ec);
-    if (ec) {
-        fs::remove(long_path(tmp), ec);
-        return 0;
-    }
+    // The shared atomic writer (core/write_atomic.h, C2 item 3).
+    std::string why;
+    if (!core::write_atomic(dir / "manifest.json", man.dump(2) + '\n', why)) return 0;
     return set;
 }
 

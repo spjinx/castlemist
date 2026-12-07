@@ -1,0 +1,131 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "castlemist-perf.schema.json",
+  "title": "castlemist perf result (G3-T2)",
+  "description": "One frame-time bench run: CastlemistReports/<mapFileId>/perf/<profile>_<yyyy-MM-dd-HHmmss>[_<k>].json (the bench never overwrites a report: a taken name gets the next free suffix k >= 2). \"status\" says whether every requested pose was measured as asked; only a complete run is a result (the import report and perf_compare.py say so for any other). Tier A is written by Castlemist/Editor/PerfBench.cs (Editor play mode, ClientSim, mono); tiers B and C follow the same shape (tools/unity/CHECKLIST.md). A series is either a statistics object or the string \"unavailable\" (never a zero for something that was not measured); validate_perf.py checks that. Times are in ms. A Tier C subtractive estimate (kind subtractive-estimate) holds signed world-minus-empty differences per statistic, not a distribution: validate_perf.py checks it under its own rules. Only the keywords validate_manifest.py's checker supports are used.",
+  "type": "object",
+  "required": ["format", "version", "tier", "map", "profile", "when", "thresholdMs", "frameBudgetMs", "environment", "sources", "poses", "limitations"],
+  "additionalProperties": false,
+  "properties": {
+    "format": { "const": "castlemist-perf" },
+    "version": { "const": 1 },
+    "tier": { "enum": ["A", "B", "C"], "description": "A: Editor play mode (ClientSim), mono. B: render-only standalone stereo build. C: VRChat client, PresentMon, subtractive against an empty world." },
+    "status": {
+      "enum": ["complete", "incomplete", "aborted"],
+      "description": "complete: every requested pose has its frames with the view held as requested. incomplete: a pose is missing frames, was not held, or was placed differently. aborted: the run ended early (Play mode left, timeout, error, domain reload, batch deadline); the poses it reached are kept for diagnosis. A batch run exits 0 only when complete. Absent in legacy v1 files written before it existed: a reader takes a missing status as \"unknown\" (validate_perf.py accepts the file, perf_compare.py compares it with a warning, and neither the import report nor --subtract ever takes it as a complete run or a successful baseline)."
+    },
+    "kind": {
+      "enum": ["capture", "subtractive-estimate"],
+      "description": "capture (the default when absent): measured distributions. subtractive-estimate (tier C only): each statistic is the world capture's minus the empty-world capture's, signed; not a distribution."
+    },
+    "subtractedFrom": {
+      "type": "object",
+      "required": ["world", "reference"],
+      "additionalProperties": false,
+      "description": "kind subtractive-estimate: the two raw tier C captures (file names) the estimate was computed from.",
+      "properties": { "world": { "type": "string" }, "reference": { "type": "string" } }
+    },
+    "fixture": { "type": "boolean", "description": "True only in synthetic test fixtures: the numbers are not measurements." },
+    "map": {
+      "type": "object",
+      "required": ["fileId"],
+      "properties": {
+        "fileId": { "type": "integer", "minimum": 1, "maximum": 4294967295 },
+        "name": { "type": "string" },
+        "scene": { "type": "string" },
+        "exportFolder": { "type": "string" },
+        "poses": { "type": "string" }
+      }
+    },
+    "profile": { "type": "string", "description": "The quality profile label the run was made under (an argument, or the QualitySettings level name)." },
+    "when": { "type": "string" },
+    "thresholdMs": { "type": "number", "minimum": 0, "description": "Time series count frames above this (overThreshold)." },
+    "frameBudgetMs": { "type": ["number", "null"], "description": "Copied from poses.json; when a number, time series also count overBudget." },
+    "environment": { "type": "object", "description": "Hardware, Unity version, graphics API, quality settings: whatever the tier can read." },
+    "sources": {
+      "type": "object",
+      "description": "Per series key: where its numbers come from (source, marker, category, resolved).",
+      "additionalProperties": { "type": "object", "required": ["source"], "properties": { "source": { "type": "string" } } }
+    },
+    "poses": {
+      "type": "array",
+      "minItems": 1,
+      "items": { "$ref": "#/$defs/pose" }
+    },
+    "limitations": { "type": "array", "items": { "type": "string" } }
+  },
+  "$defs": {
+    "stats": {
+      "type": ["object", "string"],
+      "required": ["n", "avg", "median", "p95", "max"],
+      "properties": {
+        "n": { "type": "integer", "minimum": 1 },
+        "avg": { "type": "number" },
+        "median": { "type": "number" },
+        "p95": { "type": "number" },
+        "max": { "type": "number" },
+        "overThreshold": { "type": "integer", "minimum": 0 },
+        "overBudget": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "pose": {
+      "type": "object",
+      "required": ["name", "frames", "series"],
+      "properties": {
+        "name": { "type": "string" },
+        "requested": { "type": "object" },
+        "actual": { "type": ["object", "null"] },
+        "placement": { "type": "string" },
+        "frames": { "type": "integer", "minimum": 0 },
+        "status": { "enum": ["complete", "incomplete"], "description": "complete: all requested frames, the view held on each, the requested placement, no abort." },
+        "problems": { "type": "array", "items": { "type": "string" }, "description": "Why the pose is not complete; empty when it is." },
+        "hold": {
+          "type": ["object", "null"],
+          "required": ["frames", "uncontrolled", "maxPositionDeltaM", "maxAngleDeltaDeg", "held"],
+          "description": "The view the benchmark camera rendered in each sampled frame (paired with that frame's recorder values by frame number), against the requested pose. Camera pose (reference requested-camera): every view within 0.05 m and 1 degree of the requested camera pose. Player-eye (reference requested-feet): in every frame the player's feet within 0.05 m and 1 degree of the requested feet position and yaw, the eye looking along the requested yaw from above them, and the views within 0.05 m and 1 degree of the first placed one. Held when every frame was controlled (a post-render of the benchmark camera, no other camera replacing its output) and placed. Files from before misplaced/reference existed lack them; their player-eye reference was the first sampled view.",
+          "properties": {
+            "frames": { "type": "integer", "minimum": 0 },
+            "uncontrolled": { "type": "integer", "minimum": 0 },
+            "misplaced": { "type": "integer", "minimum": 0, "description": "Player-eye frames not at the requested feet and yaw." },
+            "reference": { "enum": ["requested-camera", "requested-feet", "first-view"] },
+            "maxFeetDeltaM": { "type": "number", "minimum": 0 },
+            "maxFeetYawDeltaDeg": { "type": "number", "minimum": 0 },
+            "maxPositionDeltaM": { "type": "number", "minimum": 0 },
+            "maxAngleDeltaDeg": { "type": "number", "minimum": 0 },
+            "held": { "type": "boolean" }
+          }
+        },
+        "ftmFrames": {
+          "type": ["object", "null"],
+          "description": "FrameTimingManager records attributed to this pose by their capture time (frameStartTimestamp within a sampled frame's post-render interval): accepted (a sampled frame with a verified view), unverified (a sampled frame whose view was not verified; not used), unattributed (inside the sampled span but not tied to a frame; not used), whether the drain after the last sample saw a later record, and the drain limit. attribution unavailable (with unavailableReason) when the timestamps could not be compared with the bench's clock: the FTM series are then unavailable. Files written before this carry discardedPoseChange and guardFrames instead (update-first-seen attribution). alignment (R6, optional; absent in older files): whether the run showed the FTM and bench clocks agree within a bound (shown), broke it (contradicted) or could not show it (not-shown, e.g. a uniformly steady run); attribution is unavailable unless shown somewhere in the run and contradicted nowhere. alignmentDetail says why.",
+          "properties": {
+            "attribution": { "enum": ["capture-timestamp", "unavailable"] },
+            "accepted": { "type": "integer", "minimum": 0 },
+            "unverified": { "type": "integer", "minimum": 0 },
+            "unattributed": { "type": "integer", "minimum": 0 },
+            "maxDrainFrames": { "type": "integer", "minimum": 0 },
+            "unavailableReason": { "type": "string" },
+            "alignment": { "enum": ["shown", "not-shown", "contradicted"] },
+            "alignmentDetail": { "type": "string" },
+            "discardedPoseChange": { "type": "integer", "minimum": 0 },
+            "drained": { "type": "boolean" },
+            "guardFrames": { "type": "integer", "minimum": 0 }
+          }
+        },
+        "cameras": {
+          "type": "object",
+          "description": "The benchmark camera (name, output: a display or a render texture, depth, how it was chosen) and every other game camera seen during the pose with its role: competing (same output, depth >= the benchmark camera's, clears colour: that frame is not controlled; sameDepth when the order is undefined), overlay (same output, on top, clears depth only: recorded, the frame stays controlled), below, or other-output.",
+          "properties": {
+            "view": { "type": ["object", "null"] },
+            "others": { "type": "array", "items": { "type": "object" } }
+          }
+        },
+        "series": { "type": "object", "additionalProperties": { "$ref": "#/$defs/stats" } },
+        "counts": { "type": "object", "additionalProperties": { "$ref": "#/$defs/stats" } },
+        "visibleRenderers": { "type": ["integer", "string"] },
+        "unavailable": { "type": "object", "additionalProperties": { "type": "string" } },
+        "notes": { "type": "array", "items": { "type": "string" } }
+      }
+    }
+  }
+}

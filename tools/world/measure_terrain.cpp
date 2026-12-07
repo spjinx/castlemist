@@ -28,6 +28,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <cstdio>
 #include <fstream>
 #include <iostream>
@@ -78,11 +79,27 @@ bool height(const Grid& g, const Hyp& H, float x, float y, float& out) {
 
 } // namespace
 
+// An id argument through gw2dat.h parse_id_text (review R8-6): exits on a
+// malformed or out-of-range id ("123junk", 4294967297) instead of reading
+// another map.
+static uint32_t id_or_exit(const std::string& text, const char* what) {
+    uint32_t id = 0;
+    std::string why;
+    if (!parse_id_text(text, id, why)) {
+        std::fprintf(stderr, "%s %s: %s\n", what, why.c_str(), text.c_str());
+        std::exit(2);
+    }
+    return id;
+}
+
 int main(int argc, char** argv) {
     if (argc < 4) {
         std::fprintf(stderr, "usage: measure_terrain <Gw2.dat> <template.json> <mapFileId>...\n");
         return 2;
     }
+    // Every map id first, before the template or the dat is read.
+    std::vector<uint32_t> ids;
+    for (int a = 3; a < argc; ++a) ids.push_back(id_or_exit(argv[a], "map fileId"));
     json tpl;
     {
         std::ifstream f(argv[2]);
@@ -90,8 +107,7 @@ int main(int argc, char** argv) {
     }
     Gw2Dat dat;
     load_dat_file(dat, argv[1]);
-    for (int a = 3; a < argc; ++a) {
-        const uint32_t id = (uint32_t)std::stoul(argv[a]);
+    for (const uint32_t id : ids) {
         auto bytes = castlemist::world::read_file_bytes(dat, id);
         if (!bytes) {
             std::cout << "=== map " << id << ": not in the dat\n";

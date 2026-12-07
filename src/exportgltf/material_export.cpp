@@ -55,11 +55,18 @@ MaterialShading material_shading(const ModelMaterialCPU& mat) {
     return s;
 }
 
-std::vector<int> write_materials(GltfWriter& w, const ModelPreview& model, const std::vector<int>& texIndices) {
+std::vector<int> write_materials(GltfWriter& w, const ModelPreview& model, const std::vector<int>& texIndices,
+                                 std::vector<std::map<std::string, std::string>>* slotSources) {
     std::vector<int> out;
     out.reserve(model.materials.size());
+    if (slotSources) slotSources->assign(model.materials.size(), {});
 
     for (const ModelMaterialCPU& mat : model.materials) {
+        // Which model map each glTF slot ends up with (research metadata only).
+        std::map<std::string, std::string> from;
+        auto extra = [&](const ModelMaterialCPU::ExtraTexture* ex) {
+            return "extra" + std::to_string(ex - mat.extraTextures.data());
+        };
         json pbr{
             {"baseColorFactor", {mat.tint[0], mat.tint[1], mat.tint[2], mat.tint[3]}},
             // Real per-material values when the MODL declared them (see
@@ -88,6 +95,7 @@ std::vector<int> write_materials(GltfWriter& w, const ModelPreview& model, const
                 json baseColorTex{{"index", texIndices[static_cast<size_t>(colourLayer->texIndex)]}};
                 if (colourLayer->uvIndex != 0) baseColorTex["texCoord"] = colourLayer->uvIndex;
                 pbr["baseColorTexture"] = std::move(baseColorTex);
+                from["baseColor"] = extra(colourLayer);
             }
         } else if (colourRole.empty() && mat.diffuseTex >= 0 &&
                    mat.diffuseTex < static_cast<int>(texIndices.size()) &&
@@ -99,10 +107,12 @@ std::vector<int> write_materials(GltfWriter& w, const ModelPreview& model, const
             // must exist too; write_meshes() emits it for exactly this case.
             if (mat.diffuseUv != 0) baseColorTex["texCoord"] = mat.diffuseUv;
             pbr["baseColorTexture"] = std::move(baseColorTex);
+            from["baseColor"] = "diffuse";
         }
         if (mat.metalRoughTex >= 0 && mat.metalRoughTex < static_cast<int>(texIndices.size()) &&
             texIndices[static_cast<size_t>(mat.metalRoughTex)] >= 0) {
             pbr["metallicRoughnessTexture"] = {{"index", texIndices[static_cast<size_t>(mat.metalRoughTex)]}};
+            from["metallicRoughness"] = "metalRough";
             pbr["metallicFactor"] = 1.0;
             pbr["roughnessFactor"] = 1.0;
         }
@@ -115,6 +125,7 @@ std::vector<int> write_materials(GltfWriter& w, const ModelPreview& model, const
             json normalTex{{"index", texIndices[static_cast<size_t>(mat.normalTex)]}};
             if (mat.normalUv != 0) normalTex["texCoord"] = mat.normalUv;
             material["normalTexture"] = std::move(normalTex);
+            from["normal"] = "normal";
         }
 
         // Decal/detail/mask textures the material references beyond
@@ -158,6 +169,7 @@ std::vector<int> write_materials(GltfWriter& w, const ModelPreview& model, const
                 json occTex{{"index", texIndices[static_cast<size_t>(ex0.texIndex)]}};
                 if (ex0.uvIndex != 0) occTex["texCoord"] = ex0.uvIndex;
                 material["occlusionTexture"] = std::move(occTex);
+                from["occlusion"] = extra(occLayer);
             }
         }
 
@@ -206,18 +218,21 @@ std::vector<int> write_materials(GltfWriter& w, const ModelPreview& model, const
                 if (bakeUv != 0) ref["texCoord"] = bakeUv;
                 material["emissiveTexture"] = std::move(ref);
                 material["emissiveFactor"] = {1.0, 1.0, 1.0};
+                from["emissive"] = "generated";
             }
         }
 
         json maskRef = glowMask ? texRef(*glowMask) : json();
         if (!maskRef.is_null()) {
             material["emissiveTexture"] = std::move(maskRef);
+            from["emissive"] = extra(glowMask);
             material["emissiveFactor"] = glowLayer ? glow_colour_json(model, glowLayer->texIndex) : json{1.0, 1.0, 1.0};
         } else if (glowLayer) {
             json ref = texRef(*glowLayer);
             if (!ref.is_null()) {
                 material["emissiveTexture"] = std::move(ref);
                 material["emissiveFactor"] = {1.0, 1.0, 1.0};
+                from["emissive"] = extra(glowLayer);
             }
         }
 
@@ -226,6 +241,7 @@ std::vector<int> write_materials(GltfWriter& w, const ModelPreview& model, const
             texIndices[static_cast<size_t>(mat.emissiveTex)] >= 0) {
             material["emissiveTexture"] = {{"index", texIndices[static_cast<size_t>(mat.emissiveTex)]}};
             material["emissiveFactor"] = {1.0, 1.0, 1.0};
+            from["emissive"] = "emissive";
         }
 
         // The Poiyomi packed map (R metal, G smooth) as glTF's metallicRoughness
@@ -251,6 +267,7 @@ std::vector<int> write_materials(GltfWriter& w, const ModelPreview& model, const
                     json ref{{"index", w.add_or_reuse_texture(0, png, name + "_metalRough")}};
                     if (maps.packed.uv != 0) ref["texCoord"] = maps.packed.uv;
                     material["pbrMetallicRoughness"]["metallicRoughnessTexture"] = std::move(ref);
+                    from["metallicRoughness"] = "generated";
                     material["pbrMetallicRoughness"]["metallicFactor"] = 1.0;
                     material["pbrMetallicRoughness"]["roughnessFactor"] = 1.0;
                 }
@@ -272,6 +289,7 @@ std::vector<int> write_materials(GltfWriter& w, const ModelPreview& model, const
         }
         if (!extras.empty()) material["extras"] = std::move(extras);
 
+        if (slotSources) (*slotSources)[out.size()] = std::move(from);
         out.push_back(w.add_material(std::move(material)));
     }
     return out;

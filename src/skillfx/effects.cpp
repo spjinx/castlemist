@@ -28,6 +28,51 @@ void add_unique(std::vector<uint32_t>& v, uint32_t id) {
 
 }  // namespace
 
+Effect read_effect(const cntc::PackSet& s, size_t pack, const cntc::Object& o, const ContainerOf& container);
+
+namespace {
+
+using Seen = std::set<std::pair<const cntc::Pack*, uint32_t>>;
+
+// Leaves of `o` (itself when not a compound); compounds' leaves carry the outermost group. With `reached`,
+// every node walked (root, nested compounds, leaves) is recorded before `seen` skips a repeat: a node seen
+// before had its whole subtree recorded then.
+std::vector<Effect> expand_into(const cntc::PackSet& s, size_t pack, const cntc::Object& o, const ContainerOf& container,
+                                Seen& seen, std::set<Guid>* reached = nullptr) {
+    std::vector<Effect> out;
+    std::string group;
+    Guid group_guid{};
+    std::function<void(size_t, const cntc::Object&)> walk = [&](size_t pi, const cntc::Object& x) {
+        if (reached) reached->insert(guid_of(s.packs[pi], x));
+        if (!seen.insert({&s.packs[pi], x.begin}).second) return;
+        if (!is_compound_kind(x.data_id)) {
+            Effect e = read_effect(s, pi, x, container);
+            e.group = group;
+            e.group_guid = group_guid;
+            out.push_back(std::move(e));
+            return;
+        }
+        if (group.empty()) {
+            group = codename(x);
+            group_guid = guid_of(s.packs[pi], x);
+            if (group.empty()) group = "?";
+        }
+        for (const cntc::Ref& r : x.refs) {
+            auto [tp, to] = s.resolve(pi, r);
+            if (tp && to && to->type == kEffectType) walk(static_cast<size_t>(tp - s.packs.data()), *to);
+        }
+    };
+    walk(pack, o);
+    return out;
+}
+
+}  // namespace
+
+std::vector<Effect> expand_effect(const cntc::PackSet& s, size_t pack, const cntc::Object& o, const ContainerOf& container) {
+    Seen seen;
+    return expand_into(s, pack, o, container, seen);
+}
+
 EffectClass effect_class_of_kind(uint32_t kind) {
     switch (kind) {
         case 0: return EffectClass::Audio;
@@ -63,6 +108,17 @@ std::string codename(const cntc::Object& o) {
     return {};
 }
 
+/// The letters of a token64 name (gw2model.hpp's detokenizeName64: 5 bits a letter, LSB first).
+static std::string token_letters(uint64_t tok) {
+    std::string out;
+    for (int i = 0; i < 60; i += 5) {
+        const uint64_t v = (tok >> i) & 0x1Full;
+        if (v == 0) break;
+        if (v <= 26) out.push_back(static_cast<char>('a' + v - 1));
+    }
+    return out;
+}
+
 Guid guid_of(const cntc::Pack& p, const cntc::Object& o) {
     Guid g{};
     if (static_cast<uint64_t>(o.begin) + g.size() <= p.content.size())
@@ -76,6 +132,12 @@ Effect read_effect(const cntc::PackSet& s, size_t pack, const cntc::Object& o, c
     e.cls = effect_class_of_kind(o.data_id);
     e.codename = codename(o);
     e.guid = guid_of(s.packs[pack], o);
+    if (o.data_id == 6) {
+        e.attach_token = s.packs[pack].u64(o, 96);
+        e.clip_token = s.packs[pack].u64(o, 136);
+        e.attach = token_letters(e.attach_token);
+        e.clip = token_letters(e.clip_token);
+    }
     const std::vector<uint32_t>& refs = s.shared_file_refs();
     for (const auto& [field, idx] : o.files) {
         const uint32_t fid = idx < refs.size() ? refs[idx] : 0;
@@ -113,26 +175,61 @@ std::vector<EffectRow> effect_rows(const cntc::PackSet& s, const ContainerOf& co
 SkillLinks find_effects(const cntc::PackSet& s, size_t pack, const cntc::Object& skill, const ContainerOf& container) {
     SkillLinks out;
     std::set<std::pair<const cntc::Pack*, uint32_t>> seen;
-    // A compound effect (kind 1 or 11) is a group: its type-183 targets replace it, recursively.
-    std::function<void(size_t, const cntc::Object&, uint32_t)> add = [&](size_t pi, const cntc::Object& o, uint32_t field) {
-        if (!seen.insert({&s.packs[pi], o.begin}).second) return;
-        if (!is_compound_kind(o.data_id)) {
-            Effect e = read_effect(s, pi, o, container);
+    auto pidx = [&](const cntc::Pack* p) { return static_cast<size_t>(p - s.packs.data()); };
+    // A compound effect (kind 1 or 11) is a group: its type-183 targets replace it, recursively. Each
+    // reference is recorded in `reached` even when its effect rows were already emitted (R3).
+    auto add = [&](size_t pi, const cntc::Object& o, uint32_t field, const char* source, uint32_t via) {
+        for (Effect& e : expand_into(s, pi, o, container, seen, &out.reached)) {
             e.field = field;
+            e.source = source;
+            e.via = via;
             out.effects.push_back(std::move(e));
-            return;
         }
+    };
+    // Asset carriers: any type but skills, effects, buffs, facts and bars that holds a MODL or
+    // AMSP. Their effects come along; their refs are followed one more hop.
+    std::set<std::pair<const cntc::Pack*, uint32_t>> visited;
+    std::function<void(size_t, const cntc::Object&, uint32_t, int)> visit = [&](size_t pi, const cntc::Object& o,
+                                                                               uint32_t field, int hop) {
+        if (!visited.insert({&s.packs[pi], o.begin}).second) return;
+        Asset a;
+        a.field = field;
+        a.type = o.type;
+        a.data_id = o.data_id;
+        a.codename = codename(o);
+        const std::vector<uint32_t>& refs = s.shared_file_refs();
+        for (const auto& [f, idx] : o.files) {
+            const uint32_t fid = idx < refs.size() ? refs[idx] : 0;
+            if (!fid) continue;
+            const std::string c = container ? container(fid) : std::string();
+            if (c == "MODL" && !a.model) a.model = fid;
+            if (c == "AMSP" && !a.sound) a.sound = fid;
+        }
+        if (o.type == kAnimSetType) std::swap(a.anim_set, a.model);
+        if (a.model || a.sound || a.anim_set) out.assets.push_back(a);
         for (const cntc::Ref& r : o.refs) {
             auto [tp, to] = s.resolve(pi, r);
-            if (tp && to && to->type == kEffectType) add(static_cast<size_t>(tp - s.packs.data()), *to, field);
+            if (!tp || !to) continue;
+            if (to->type == kEffectType) add(pidx(tp), *to, field, "asset", o.data_id);
+            else if (hop < 2 && to->type != kSkillType && to->type != kBuffType && to->type != kFactType &&
+                     to->type != kBarType)
+                visit(pidx(tp), *to, field, hop + 1);
         }
     };
     for (const cntc::Ref& r : skill.refs) {
         auto [tp, to] = s.resolve(pack, r);
         if (!tp || !to) continue;
-        if (to->type == kEffectType) add(static_cast<size_t>(tp - s.packs.data()), *to, r.field);
+        if (to->type == kEffectType) add(pidx(tp), *to, r.field, "content", 0);
         else if (to->type == kSkillType && to->data_id < kFirstOwnSkillId) add_unique(out.applies, to->data_id);
         else if (to->type == kSkillType) add_unique(out.related_skills, to->data_id);
+        else if (to->type == kBuffType) {
+            for (const cntc::Ref& br : to->refs) {
+                auto [bp, bo] = s.resolve(pidx(tp), br);
+                if (bp && bo && bo->type == kEffectType) add(pidx(bp), *bo, r.field, "buff", to->data_id);
+            }
+        } else if (to->type != kFactType && to->type != kBarType) {
+            visit(pidx(tp), *to, r.field, 1);
+        }
     }
     return out;
 }

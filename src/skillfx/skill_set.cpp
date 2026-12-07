@@ -102,6 +102,83 @@ SkillSet build_skill_set(const cntc::PackSet& s, const std::vector<uint32_t>& se
     return out;
 }
 
+NamespaceLinks namespace_links(const cntc::PackSet& s, const ContainerOf& container) {
+    NamespaceLinks out;
+    for (size_t pi = 0; pi < s.packs.size(); ++pi)
+        for (const cntc::Object& o : s.packs[pi].objects) {
+            if (o.type != kSkillType) continue;
+            const std::string sn = prefix_of(codename(o));
+            if (sn.empty()) continue;
+            for (const Effect& e : find_effects(s, pi, o, container).effects)
+                if (std::string en = prefix_of(e.codename); !en.empty()) ++out[en][sn];
+        }
+    return out;
+}
+
+std::map<Guid, std::set<uint32_t>> native_owners(const cntc::PackSet& s, const ContainerOf& container) {
+    std::map<Guid, std::set<uint32_t>> out;
+    for (size_t pi = 0; pi < s.packs.size(); ++pi)
+        for (const cntc::Object& o : s.packs[pi].objects) {
+            if (o.type != kSkillType) continue;
+            for (const Guid& g : find_effects(s, pi, o, container).reached) out[g].insert(o.data_id);
+        }
+    return out;
+}
+
+std::vector<std::string> owned_namespaces(const NamespaceLinks& links, const std::set<std::string>& skill_namespaces,
+                                          double share) {
+    std::vector<std::string> out;
+    for (const auto& [en, by] : links) {
+        size_t mine = 0, all = 0;
+        for (const auto& [sn, n] : by) {
+            all += n;
+            if (skill_namespaces.count(sn)) mine += n;
+        }
+        if (mine > 0 && static_cast<double>(mine) >= share * static_cast<double>(all)) out.push_back(en);
+    }
+    return out;
+}
+
+ProfessionSet build_profession_set(const cntc::PackSet& s, const std::string& name, const std::vector<SpecSeeds>& specs,
+                                   const ContainerOf& container, double share) {
+    ProfessionSet out;
+    out.name = name;
+    out.specs = specs;
+    std::set<std::string> skill_ns;
+    std::set<Guid> linked;
+    for (const SpecSeeds& sp : specs) {
+        SkillSet set = build_skill_set(s, sp.seeds, container);
+        set.unlinked.clear();
+        if (!set.skill_namespace.empty()) skill_ns.insert(set.skill_namespace);
+        for (const SkillEntry& e : set.skills)
+            for (const Effect& f : e.links.effects) {
+                linked.insert(f.guid);
+                if (!f.group.empty()) linked.insert(f.group_guid);
+            }
+        out.sets.push_back(std::move(set));
+    }
+    out.effect_namespaces = owned_namespaces(namespace_links(s, container), skill_ns, share);
+    const std::set<std::string> owned(out.effect_namespaces.begin(), out.effect_namespaces.end());
+    // Roots: owned effects no compound (of any namespace) contains; each expanded to its leaves.
+    std::set<std::pair<const cntc::Pack*, uint32_t>> children;
+    for (size_t pi = 0; pi < s.packs.size(); ++pi)
+        for (const cntc::Object& o : s.packs[pi].objects) {
+            if (o.type != kEffectType || !is_compound_kind(o.data_id)) continue;
+            for (const cntc::Ref& r : o.refs) {
+                auto [tp, to] = s.resolve(pi, r);
+                if (tp && to && to->type == kEffectType && to != &o) children.insert({tp, to->begin});
+            }
+        }
+    for (size_t pi = 0; pi < s.packs.size(); ++pi)
+        for (const cntc::Object& o : s.packs[pi].objects) {
+            if (o.type != kEffectType || !owned.count(prefix_of(codename(o)))) continue;
+            if (children.count({&s.packs[pi], o.begin}) || linked.count(guid_of(s.packs[pi], o))) continue;
+            for (Effect& f : expand_effect(s, pi, o, container))
+                if (!linked.count(f.guid)) out.unlinked.push_back(std::move(f));
+        }
+    return out;
+}
+
 std::map<Guid, std::pair<size_t, const cntc::Object*>> effect_index(const cntc::PackSet& s) {
     std::map<Guid, std::pair<size_t, const cntc::Object*>> out;
     for (size_t pi = 0; pi < s.packs.size(); ++pi)

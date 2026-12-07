@@ -188,6 +188,13 @@ std::string GltfWriter::texture_uri(int textureIndex) const {
     return im.contains("uri") && im["uri"].is_string() ? im["uri"].get<std::string>() : std::string();
 }
 
+int GltfWriter::texture_image(int textureIndex) const {
+    if (textureIndex < 0 || !doc_.contains("textures") || static_cast<size_t>(textureIndex) >= doc_["textures"].size())
+        return -1;
+    const json& t = doc_["textures"][static_cast<size_t>(textureIndex)];
+    return t.contains("source") && t["source"].is_number_integer() ? t["source"].get<int>() : -1;
+}
+
 int GltfWriter::add_node(json node) {
     doc_["nodes"].push_back(std::move(node));
     return static_cast<int>(doc_["nodes"].size()) - 1;

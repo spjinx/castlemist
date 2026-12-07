@@ -18,7 +18,28 @@
       "properties": {
         "fileId": { "type": "integer", "minimum": 0 },
         "bounds": { "description": "parm rect x0, y0, x1, y1 in map space, or null.",
-                    "type": ["array", "null"], "items": { "type": "number" }, "minItems": 4, "maxItems": 4 }
+                    "type": ["array", "null"], "items": { "type": "number" }, "minItems": 4, "maxItems": 4 },
+        "apiMapIds": { "description": "WP13 (optional): GW2 API map ids: the content objects' dataIds, then the --api-map-id values (one map file can serve several API maps, e.g. story instances).", "type": "array", "items": { "type": "integer", "minimum": 0 } },
+        "apiMapIdsFromCli": { "description": "WP13 (optional): the --api-map-id values.", "type": "array", "items": { "type": "integer", "minimum": 0 } },
+        "contentObjects": {
+          "description": "WP13 (optional): the cntc type-45 map content objects whose file slots list this map file: dataId (API map id), mapField (the slot's byte offset, null from the content map), strings, files [{field, fileId}] (field 0 from the content map), ambientSurface / ambientUnderwater (fields 56 / 64, AMSP fileIds, or null).",
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["dataId", "mapField", "strings", "files", "ambientSurface", "ambientUnderwater"],
+            "properties": {
+              "dataId": { "type": "integer", "minimum": 0 },
+              "mapField": { "type": ["integer", "null"], "minimum": 0 },
+              "strings": { "type": "array", "items": { "type": "string" } },
+              "files": { "type": "array", "items": { "type": "object" } },
+              "ambientSurface": { "type": ["integer", "null"], "minimum": 1 },
+              "ambientUnderwater": { "type": ["integer", "null"], "minimum": 1 }
+            }
+          }
+        },
+        "contentObjectsSource": { "description": "WP13 (optional): 'contentPacks' (index DB), 'contentMap', or null (not read).", "type": ["string", "null"] },
+        "contentObjectsNote": { "type": "string" }
       }
     },
     "frame": {
@@ -125,7 +146,8 @@
         "terrainTreeYawSign": { "$ref": "#/$defs/setting" },
         "detailPlacement": { "$ref": "#/$defs/setting" },
         "terrainHeightRowOrder": { "$ref": "#/$defs/setting" },
-        "terrainColliderDiagonal": { "$ref": "#/$defs/setting" }
+        "terrainColliderDiagonal": { "$ref": "#/$defs/setting" },
+        "scatterWaterTest": { "description": "WP07 (optional): --scatter-water-test, water loaded before the zone scatter (default off).", "$ref": "#/$defs/setting" }
       }
     },
     "terrain": {
@@ -139,7 +161,51 @@
         "chunksY": { "type": "integer", "minimum": 0 },
         "chunkSize": { "type": "array", "items": { "type": "number" }, "minItems": 2, "maxItems": 2 },
         "segments": { "type": "integer", "minimum": 0 },
-        "region": { "description": "Inclusive chunk rect cx0, cy0, cx1, cy1.", "$ref": "#/$defs/int4" }
+        "region": { "description": "Inclusive chunk rect cx0, cy0, cx1, cy1.", "$ref": "#/$defs/int4" },
+        "holes": {
+          "description": "WP07 (optional): the terrain hole diagnostics. rule / ruleStatus 'UNPROVEN' (tile code 2|3 in a chunk with chunkFlags & 6, docs/research/gw2-terrain-to-unity.md §1.6); read (the rule ran) and why (when not); noise (flagged chunks left solid as noise, R13-1); chunks [{chunk [cx, cy], tiles, chunkFlags, status 'rule-derived-unconfirmed'}]; holeChunks, holeTiles; chunkFlagsHistogram [{flags, chunks}]; tileCodes / tileCodesInFlaggedChunks (tiles per 2-bit code 0..3); transferDefault 'skip' (the terrain-project transfer leaves rule-derived holes out unless confirmed).",
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["rule", "ruleStatus", "read", "chunks", "holeChunks", "holeTiles", "transferDefault"],
+          "properties": {
+            "rule": { "type": "string" },
+            "ruleStatus": { "type": "string" },
+            "source": { "type": "string" },
+            "read": { "type": "boolean" },
+            "why": { "type": ["string", "null"] },
+            "chunks": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["chunk", "tiles", "chunkFlags", "status"],
+                "properties": {
+                  "chunk": { "type": "array", "items": { "type": "integer", "minimum": 0 }, "minItems": 2, "maxItems": 2 },
+                  "tiles": { "type": "integer", "minimum": 0 },
+                  "chunkFlags": { "type": ["integer", "null"], "minimum": 0 },
+                  "status": { "type": "string" }
+                }
+              }
+            },
+            "holeChunks": { "type": "integer", "minimum": 0 },
+            "holeTiles": { "type": "integer", "minimum": 0 },
+            "chunkFlagsHistogram": { "type": "array", "items": { "type": "object" } },
+            "tileCodes": { "type": "array", "items": { "type": "integer", "minimum": 0 }, "minItems": 4, "maxItems": 4 },
+            "tileCodesInFlaggedChunks": { "type": "array", "items": { "type": "integer", "minimum": 0 }, "minItems": 4, "maxItems": 4 },
+            "transferDefault": { "type": "string", "enum": ["skip", "transfer"] },
+            "noise": {
+              "description": "R13-1 (optional, present only when non-zero): flagged chunks whose rule mask was judged scattered noise and left solid, decided per chunk (an inference from Comosus, Lion's Arch, Janthir and Spirit Vale, not a known client rule); basis says how.",
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["chunks", "tiles"],
+              "properties": {
+                "chunks": { "type": "integer", "minimum": 1 },
+                "tiles": { "type": "integer", "minimum": 0 },
+                "basis": { "type": "string" }
+              }
+            }
+          }
+        }
       }
     },
     "models": { "type": "array", "items": { "$ref": "#/$defs/model" } },
@@ -152,6 +218,16 @@
       "properties": {
         "plane": { "type": "boolean" },
         "z": { "type": "number" },
+        "surfaces": {
+          "description": "watr V1 waterSurfaces as stored (2026-11-11), map space: each {z, flags (meaning UNPROVEN), points: x,y pairs (the outline)}; drawn by the importer as flat water at z (UNPROVEN).",
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["z", "flags", "points"],
+            "properties": { "z": { "type": "number" }, "flags": { "type": "integer" }, "points": { "type": "array", "items": { "type": "number" } } }
+          }
+        },
         "preset": { "type": ["integer", "null"], "minimum": 0 },
         "shallow": { "$ref": "#/$defs/rgba" },
         "deep": { "$ref": "#/$defs/rgba" },
@@ -161,7 +237,21 @@
           "type": "object"
         },
         "flatColour": { "$ref": "#/$defs/rgba" },
-        "note": { "type": "string" }
+        "note": { "type": "string" },
+        "data": {
+          "description": "WP07 (optional): water data as stored, map space (up = -Z), meaning UNPROVEN; nothing is built from it. rivers [{guid (decimal string), name, points (x,y,z triples), properties [{type (unnamed hash), val (qword, decimal string), strVal (fileId or null)}], reaches [[property]]}] (rive); volumes [{guid, name, flags, verticalRange [2], vertices (x,y pairs)}] (havk waterVolumes); shore [{offset, opacity, animationSpeed, edgeSize [2], flags, points (x,y pairs), material (fileId or null), textures [fileId]}] (shor); surfaceGuids (watr waterSurfaces[].guid, parallel to surfaces); havkSurfaceZ (or null); unproven {key: note}. An entry with a non-finite number is left out (warned).",
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["rivers", "volumes", "shore", "surfaceGuids"],
+          "properties": {
+            "rivers": { "type": "array", "items": { "type": "object" } },
+            "volumes": { "type": "array", "items": { "type": "object" } },
+            "shore": { "type": "array", "items": { "type": "object" } },
+            "surfaceGuids": { "type": "array", "items": { "type": "string" } },
+            "havkSurfaceZ": { "type": ["number", "null"] },
+            "unproven": { "type": "object" }
+          }
+        }
       }
     },
     "sky": {
@@ -220,6 +310,36 @@
         }
       }
     },
+    "materialFacts": {
+      "description": "Optional (WP04, 2026-11-19). A rollup of the shader facts every written model's materials.json entry names (WP07: by shaderFactsRef into shader_facts.json; WP04 wrote them inline) as `shaderFacts` (schema v1: docs/research/gw2-shader-facts.md; with shaderFacts.profileMatch {how: id | trait | defaultCutout | default, tier: read | alias | signature | null, aliasOf, profile} and, for a material the hand table leaves at default, shaderFacts.derivedProfile {derivable, fields, evidence, gated, differs}). shaderFacts, route and drawnAs never enter a material key. materials: every materials.json entry of a written model; bySource: shaderFacts.source counts (table = the hand table chose the profile, dataflow = default with a derivable recipe, facts = default without one, none = no game shader); byHow / byTier: how the profile was chosen and the tabled materials' tiers; derivedProfilesApplied: world-export --derived-profiles (the gated derived fields applied to default materials; off = recorded only); gatedFields: the fields the audit lets a derived profile apply (docs/superpowers/plans/wp04-audit.md); defaultAmats: per default-profile AMAT its material count, whether its recipe is derivable, the union of its recipes' unhandled lists, and the derived fields that differ from the profile used.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["version", "materials", "bySource", "byHow", "byTier", "derivedProfilesApplied", "gatedFields", "defaultAmats"],
+      "properties": {
+        "version": { "const": 1 },
+        "materials": { "$ref": "#/$defs/count" },
+        "bySource": { "type": "object" },
+        "byHow": { "type": "object" },
+        "byTier": { "type": "object" },
+        "derivedProfilesApplied": { "type": "boolean" },
+        "gatedFields": { "type": "array", "items": { "type": "string" } },
+        "defaultAmats": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["amat", "materials", "derivable", "unhandled", "derivedDiffers"],
+            "properties": {
+              "amat": { "type": "integer", "minimum": 0 },
+              "materials": { "type": "integer", "minimum": 1 },
+              "derivable": { "type": "boolean" },
+              "unhandled": { "type": "array", "items": { "type": "string" } },
+              "derivedDiffers": { "type": "array", "items": { "type": "string" } }
+            }
+          }
+        }
+      }
+    },
     "foliage": {
       "description": "Optional (world-foliage spec D7, 'manifest.json additions'). Zone scatter foliage. Each cell's records are in cells[].foliage.file, layout castlemist-foliage-1: recordBytes (100) bytes per record, little-endian, no padding, sorted by (model, placement): offset 0 u32 model (index into models[]); 4 u16 layer (index into foliage.layers[], 0xFFFF for a collider linked by geometry only); 6 u16 flags (bit 0 has a collider; bits 1-2 source: 0 collider, 1 scatter, 2 density; bit 3 Unity Terrain tree; bit 4 outside the terrain, bucketed by clamping as props are); 8 u32 placement (index into the map's zone placements, 0xFFFFFFFF for a geometry-only collider; the thinning key fmix32(placement)); 12 f32[12] m (map-space 3 x 4, column-major, absolute: columns 0-2 the 3 x 3, column 3 the translation); 60 f32[3] unity.t (local to the cell node, map units, before unityScale); 72 f32[4] unity.r (quaternion x, y, z, w); 88 f32 unity.s (uniform scale); 92 f32 unityYaw (radians about Unity +Y, sign UNPROVEN: terrainTreeYawSign); 96 f32 tiltDeg (degrees between the instance's up and map up).",
       "type": "object",
@@ -257,6 +377,17 @@
       "properties": {
         "preset": { "type": "integer", "minimum": 0 },
         "hazeEffectPreset": { "type": "integer", "minimum": 0 },
+        "spawns": {
+          "description": "WP13 (optional): the env spawn lists, as stored: blocks [{block 'global' | 'local' | 'override', index, name, groups [{spawns [{modelFile, animSequence {id, name}, spawnRange, lifeSpan, scaleRange, heightRange, rotXRange, rotYRange, rotZRange, probability, delay, flags, maxConcurrent}]}], targets (decimal strings)}] (only blocks with spawn groups or targets), status 'UNPROVEN', note. Report-only.",
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["blocks", "status"],
+          "properties": {
+            "blocks": { "type": "array", "items": { "type": "object" } },
+            "status": { "type": "string" },
+            "note": { "type": "string" }
+          }
+        },
         "night": {
           "description": "2026-10-25: dataGlobal lighting slot 1's lights (as `lights`) and haze slot 1 (as `haze`), the night of a day / night cycle (haze: the client's t = 0 slot, gw2-sky.md A.2; the lights' slot UNPROVEN). Null without a slot 1.",
           "type": ["object", "null"]
@@ -336,7 +467,7 @@
           }
         },
         "zones": {
-          "description": "dataLocalArray blocks with haze and shapes: their haze slot (else slot 0) and the Unity-frame box of their shapes, [minX, minZ, maxX, maxZ] in map units.",
+          "description": "dataLocalArray blocks with haze and shapes: their haze slot (else slot 0) and the Unity-frame box of their shapes, [minX, minZ, maxX, maxZ] in map units; (2026-11-10) their night haze, effect, lights and shape polygons.",
           "type": "array",
           "items": {
             "type": "object",
@@ -345,9 +476,20 @@
             "properties": {
               "name": { "type": "string" },
               "haze": { "$ref": "#/$defs/envHaze" },
-              "boundsUnity": { "$ref": "#/$defs/vec4" }
+              "boundsUnity": { "$ref": "#/$defs/vec4" },
+              "hazeNight": { "description": "The zone's haze slot 1 (night), null when it has none.", "type": ["object", "null"] },
+              "effect": { "description": "The zone's effect slot 0 (day), as environment.effect; null = the parent's.", "type": ["object", "null"] },
+              "effectNight": { "description": "The zone's effect slot 1 (night), as environment.effect; null when absent.", "type": ["object", "null"] },
+              "lights": { "description": "The zone's lighting slot 0 rig, as environment.lights ({color, intensity, unityForward}); null = the parent's.", "type": ["array", "null"] },
+              "lightsNight": { "description": "The zone's lighting slot 1 rig; null when absent.", "type": ["array", "null"] },
+              "shapes": { "description": "shapeArray polygons, [[x, y], ...] in map units (Unity x = map x, Unity z = map y), as boundsUnity.", "type": "array" }
             }
           }
+        },
+        "overrides": {
+          "description": "dataOverrideArray: whole-map env presets switched on by name (2026-11-10): name, token (decimal string), haze / hazeNight, effect / effectNight (as environment.effect), lights / lightsNight (as environment.lights), each null when absent.",
+          "type": "array",
+          "items": { "type": "object" }
         },
         "particleFields": {
           "description": "dataGlobal->particleFields: the ambient particle tiles GW2 wraps around the camera (docs/research/gw2-particle-fields.md). Raw values, pairs {min, max}; texture is the written PNG (relative to the folder) or null.",
@@ -549,11 +691,121 @@
               "unityDirection": { "$ref": "#/$defs/vec3" },
               "innerAngle": { "type": "number" },
               "outerAngle": { "type": "number" },
-              "curve": { "description": "The light group's first flicker curve, as stored.", "type": "object" }
+              "curve": { "description": "The light group's first flicker curve, as stored.", "type": "object" },
+              "group": { "description": "WP07: the light group's guid (decimal string); laye lights[] names groups by it.", "type": "string" },
+              "groupIndex": { "description": "WP07: index into mapLights.data.groups.", "type": "integer" },
+              "unityUp": { "description": "WP07, spot: map_to_unity(upDirection) as stored (absent when not finite).", "$ref": "#/$defs/vec3" },
+              "texture": { "description": "WP07, spot: textureName fileId, or null.", "type": ["integer", "null"] },
+              "shadowTexture": { "description": "WP07, spot: shadowData.shadowFilename fileId, or null.", "type": ["integer", "null"] },
+              "lods": { "description": "WP07, spot: lodData[2] as stored {distance, flags, lightFlags, colorBytes, intensity, near, far, innerAngle, outerAngle} (null when not finite); meaning UNPROVEN.", "type": "array" }
             }
           }
+        },
+        "data": {
+          "description": "WP07 (optional): the rest of the lght chunk as stored, meaning UNPROVEN: groups [{guid, spot, broadId, lights, curves [every curve]}] (point groups, then spot groups; lights[].groupIndex points here), portals [{guid, broadId, points (x,y,z map), data [{fadeCamera, fadeLight, lighten, darken}]}], volumes [{guid, name, position (map), unity, extents, rotation, intensities, pack, flags, broadId, floodPoints, images [{file, dims, format, bytes}] (pixels not exported)}], maxBroadId, maxLightVsConstants, unproven.",
+          "type": "object"
         }
       }
+    },
+    "cubemaps": {
+      "description": "WP07 (optional; null without a cube chunk): the map's own cubemap samples (PackMapCubeMapSampleV4), as stored. version; samples [{map (position), unity, envId (decimal string), day / night {default, script, defaultHiRes, scriptHiRes: {fileId, file (environment/cubemaps/cube_<fileId>.dds, the stored DDS cubemap) or null, format ('dds-cube' | first four bytes | null)} or null}}]; params [{modulateColor, brightness, contrast, blurPasses, envVolume}] (a separate array; how a sample picks its params is UNPROVEN); status 'UNPROVEN'; note.",
+      "type": ["object", "null"],
+      "additionalProperties": false,
+      "required": ["version", "samples", "params", "status"],
+      "properties": {
+        "version": { "type": "integer", "minimum": 0 },
+        "samples": { "type": "array", "items": { "type": "object" } },
+        "params": { "type": "array", "items": { "type": "object" } },
+        "status": { "type": "string" },
+        "note": { "type": "string" }
+      }
+    },
+    "chunks": {
+      "description": "WP07 (optional): every chunk of the map file, file order, one per (fourcc, version): status 'read' (a load_world section reads it, owner 'load_world'), 'counted' or 'unread' (owner: the work package planned to read it, or null).",
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["fourcc", "version", "status", "owner"],
+        "properties": {
+          "fourcc": { "type": "string" },
+          "version": { "type": "integer", "minimum": 0 },
+          "status": { "type": "string", "enum": ["read", "counted", "unread"] },
+          "owner": { "type": ["string", "null"] }
+        }
+      }
+    },
+    "interestPoints": {
+      "description": "WP13 (optional; null without an msn chunk): msn interestPoint[] as stored: version, points [{map, unity, forward (map), unityForward, description}], status 'UNPROVEN', note.",
+      "type": ["object", "null"],
+      "additionalProperties": false,
+      "required": ["version", "points", "status"],
+      "properties": {
+        "version": { "type": "integer", "minimum": 0 },
+        "points": { "type": "array", "items": { "type": "object" } },
+        "status": { "type": "string" },
+        "note": { "type": "string" }
+      }
+    },
+    "areas": {
+      "description": "WP13 (optional; null without an area chunk): version, areas [{token (decimal string), type, floor, flags, polygon {points (map), unityPoints, height}, volume {map, unity, extents, pointInterior, pointExterior, portals [{map, extents, rotation}]}}], tools [{annotation, renderOffset}], status 'UNPROVEN', note.",
+      "type": ["object", "null"],
+      "additionalProperties": false,
+      "required": ["version", "areas", "tools", "status"],
+      "properties": {
+        "version": { "type": "integer", "minimum": 0 },
+        "areas": { "type": "array", "items": { "type": "object" } },
+        "tools": { "type": "array", "items": { "type": "object" } },
+        "status": { "type": "string" },
+        "note": { "type": "string" }
+      }
+    },
+    "audio": {
+      "description": "WP13 (optional): the map's audio. present / version (audi chunk), ambient {daySurface, dayUnderwater, nightSurface, nightUnderwater: {script, source 'audi' | 'contentObject', contentObject, field} or null}, regions [{guid, regionType, overrideMode, sourceDay, ambientDay, sourceNight, ambientNight, interior, exteriorVolume, priority, points, unityPoints, map, unity, orientation, fadeBand, height, radius, flags}], regionTools, deps [{fileId, flags}], scripts {<script>: {sidecar (audio/<script>/<script>_sounds.json, the model sidecar format) or null, sounds, read, depth, musicCue, scriptRefs [{name, script}], handlers [{name, byteCodeBytes}]}}, envTokens [{block, index, name, tokens [{id, name}]}], settings {script, present, playlists, musicConditions} or null, distanceScale, music [{playlist, token, index, when 'day' | 'night' | 'always', resolvedBy 'musicCue' | 'handlerToken' | 'namePair', status, files [{fileId, path (music/<playlist>/<fileId>.<ext>) or null, weight, volume}], initialSilence, intervalSilence, maxPlayLength, fadeIn, fadeOut, volume, iterateMode, flags}], surfaces (surf, report-only) or null, status 'UNPROVEN', note.",
+      "type": ["object", "null"],
+      "additionalProperties": false,
+      "required": ["present", "ambient", "regions", "scripts", "music", "status"],
+      "properties": {
+        "present": { "type": "boolean" },
+        "version": { "type": "integer", "minimum": 0 },
+        "ambient": { "type": "object" },
+        "regions": { "type": "array", "items": { "type": "object" } },
+        "regionTools": { "type": "array", "items": { "type": "string" } },
+        "deps": { "type": "array", "items": { "type": "object" } },
+        "scripts": { "type": "object" },
+        "envTokens": { "type": "array", "items": { "type": "object" } },
+        "settings": { "type": ["object", "null"] },
+        "distanceScale": { "type": "number" },
+        "music": { "type": "array", "items": { "type": "object" } },
+        "surfaces": { "type": ["object", "null"] },
+        "status": { "type": "string" },
+        "note": { "type": "string" }
+      }
+    },
+    "decals": {
+      "description": "WP13 (optional; only with a dcal chunk): version, count (decals in the chunk), written (nodes in cell glbs, listed in cells[].decals), storedMeshes, extentsBoxes, outsideCells, propIdsMatched / propIdsUnmatched (propIds found / not found among the prp2 guids), status 'UNPROVEN', note.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["version", "count", "written", "status"],
+      "properties": {
+        "version": { "type": "integer", "minimum": 0 },
+        "count": { "$ref": "#/$defs/count" },
+        "written": { "$ref": "#/$defs/count" },
+        "storedMeshes": { "$ref": "#/$defs/count" },
+        "extentsBoxes": { "$ref": "#/$defs/count" },
+        "outsideCells": { "$ref": "#/$defs/count" },
+        "propIdsMatched": { "$ref": "#/$defs/count" },
+        "propIdsUnmatched": { "$ref": "#/$defs/count" },
+        "status": { "type": "string" },
+        "note": { "type": "string" }
+      }
+    },
+    "shaderFactsTable": {
+      "description": "WP07 (optional): the models' shaderFacts, out of materials.json: file 'shader_facts.json' {format 'castlemist-shader-facts', version 1, facts {sha1: shaderFacts}}; each materials.json entry's shaderFactsRef is a key, and the materials.json's shaderFactsFile names the file relative to itself. entries: distinct facts objects.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["file", "entries"],
+      "properties": { "file": { "type": "string" }, "entries": { "type": "integer", "minimum": 0 } }
     },
     "frameProbe": {
       "description": "Null when its position is not finite (warned).",
@@ -769,7 +1021,7 @@
         "fbx": { "type": ["string", "null"] },
         "materials": { "type": ["string", "null"] },
         "sounds": { "description": "The model's sounds sidecar (<fileId>_sounds.json: its AMSP sound script's sounds, clip-keyed triggers and audio files under sounds/), or null.", "type": ["string", "null"] },
-        "triangles": { "$ref": "#/$defs/count" },
+        "triangles": { "description": "LOD0 triangles: the drawable meshes less the far stand-ins (lods.farTriangles); for a model of stand-ins only, lods.farTriangles (Unity draws them as LOD0, R13-3). Equals lods.triangles[0]; the cell budgets and foliage patch sizes use it.", "$ref": "#/$defs/count" },
         "textureBytes": { "$ref": "#/$defs/count" },
         "clips": { "type": "array", "items": { "type": "string" } },
         "darkDecalMaterials": { "type": "array", "items": { "type": "string" } },
@@ -848,6 +1100,10 @@
           }
         },
         "instances": { "type": "array", "items": { "$ref": "#/$defs/instance" } },
+        "decals": {
+          "description": "WP13 (optional): the map decals (dcal) written as nodes of this cell's glb: [{id (decimal string), node (the glb node under 'Cell', 'Decal_<id>' or 'Decal_i<index>'), mesh 'stored' | 'extentsBox', map, unity, extents, rotation, uv0 / uv1 {scale, offset}, gridSize, material {amat (AMAT fileId) or null, textures [{fileId, path (textures/<fileId>.png) or null}], constants [{token, value}]}, flags, projection, surfaceBias, surfaceId, anim {translation, scaleRangeX, scaleRangeY, scaleSpeed, rotation}, propIds (prp2 guids, decimal strings)}]. Meanings UNPROVEN.",
+          "type": "array", "items": { "type": "object" }
+        },
         "foliage": {
           "description": "Optional. The cell's foliage records (castlemist-foliage-1, see the top-level foliage block), or null when it has none.",
           "type": ["object", "null"],
@@ -873,7 +1129,21 @@
         "position": { "description": "The south-west corner: map x, min, map y of the padded block.", "$ref": "#/$defs/vec3" },
         "size": { "description": "The padded block's width, max - min, its height (north-south).", "$ref": "#/$defs/vec3" },
         "heights": { "type": "string" },
-        "holes": { "type": ["string", "null"] },
+        "holes": { "description": "Every quad not drawn: padding past the chunk grid and the map's own hole tiles (black).", "type": ["string", "null"] },
+        "paddingTiles": { "description": "WP07 (optional): quads of this tile past the map's chunk grid.", "type": "integer", "minimum": 0 },
+        "mapHoles": {
+          "description": "WP07 (optional): the map's own hole tiles in this tile, without padding: png (terrain/<tile>_maphole.png, black = map hole, row 0 north), tiles, chunks [{chunk [cx, cy], tiles, chunkFlags}], rule 'UNPROVEN', status 'rule-derived-unconfirmed'; null when none.",
+          "type": ["object", "null"],
+          "additionalProperties": false,
+          "required": ["png", "tiles", "chunks", "rule", "status"],
+          "properties": {
+            "png": { "type": "string" },
+            "tiles": { "type": "integer", "minimum": 0 },
+            "chunks": { "type": "array", "items": { "type": "object" } },
+            "rule": { "type": "string" },
+            "status": { "type": "string" }
+          }
+        },
         "albedo": { "type": "string" },
         "albedoSize": { "type": "array", "items": { "type": "integer", "minimum": 1 }, "minItems": 2, "maxItems": 2 },
         "normal": { "description": "2026-10-27: the ground normals (Unity tangent space, Y+), albedo's grid; null when none.", "type": ["string", "null"] },
@@ -962,7 +1232,11 @@
         "layers": {
           "description": "2026-10-25 (optional): the laye chunk's layer ids of this prop (by its prp2 guid), as stored; see the top-level layers.",
           "type": "array", "items": { "type": "integer", "minimum": 0 }
-        }
+        },
+        "color": { "description": "2026-10-27 (optional): PackMapPropObj.color as stored (byte order UNPROVEN), when neither 0x80 x 4 nor 0 x 4.", "type": "array", "items": { "type": "integer", "minimum": 0, "maximum": 255 }, "minItems": 4, "maxItems": 4 },
+        "blit": { "description": "2026-11-10 (optional): prp2 blitTextures fileIds (0 = no swap), when any; textures/<fileId>.png.", "type": "array", "items": { "type": "integer", "minimum": 0 } },
+        "flags": { "description": "WP07 (optional): prp2 flags (MapPropFlags) as stored, when non-zero.", "type": "integer", "minimum": 0 },
+        "guid": { "description": "WP07 (optional): prp2 guid as a decimal string (64-bit; the key laye props[] and havk propModels token use).", "type": "string" }
       }
     }
   }

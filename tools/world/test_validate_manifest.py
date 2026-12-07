@@ -253,6 +253,28 @@ class Export(unittest.TestCase):
         lines, ok = self.run_copy(edit=bad_lod)
         self.assertFalse(ok)
 
+        # R13-3: a model of stand-ins only draws them as LOD0 in Unity: 0 LOD0 triangles beside stand-ins undercounts.
+        def standins_zero(j):
+            lods = j["models"][0]["lods"]
+            lods["levels"] = 1
+            lods["triangles"] = [0]
+            lods["farMeshes"] = ["lod_0"]
+            lods["farTriangles"] = 300
+            j["models"][0]["triangles"] = 0
+        lines, ok = self.run_copy(edit=standins_zero)
+        self.assertFalse(ok)
+        self.assertTrue(any("LOD0 is 0 but the model has 300 stand-in triangles" in l for l in lines), lines)
+
+        def standins_counted(j):
+            lods = j["models"][0]["lods"]
+            lods["levels"] = 1
+            lods["triangles"] = [300]
+            lods["farMeshes"] = ["lod_0"]
+            lods["farTriangles"] = 300
+            j["models"][0]["triangles"] = 300
+        lines, ok = self.run_copy(edit=standins_counted)
+        self.assertFalse(any("stand-in triangles" in l for l in lines), lines)
+
     def test_plan_foliage_trees(self):
         # Layer type 3 or layer 0xFFFF (world-foliage D8): the collider tree and the geometry-only one.
         lines, ok = self.run_copy(plan=True)

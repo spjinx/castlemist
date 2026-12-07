@@ -1,0 +1,40 @@
+{
+  "format": "castlemist-perf",
+  "version": 1,
+  "tier": "B",
+  "status": "complete",
+  "fixture": true,
+  "map": { "fileId": 3415804, "name": "Janthir Syntri" },
+  "profile": "fixture-after",
+  "when": "2000-01-02 00:00",
+  "thresholdMs": 8,
+  "frameBudgetMs": 11.1,
+  "environment": { "note": "SYNTHETIC TEST FIXTURE for perf_compare.py and validate_perf.py; none of these numbers is a measurement" },
+  "sources": {
+    "mainThreadMs": { "source": "FrameTimingManager.cpuMainThreadFrameTime" },
+    "playerLoopMs": { "source": "ProfilerRecorder", "marker": "PlayerLoop", "category": "PlayerLoop" },
+    "gpuMs": { "source": "FrameTimingManager.gpuFrameTime" },
+    "batches": { "source": "ProfilerRecorder", "marker": "Batches Count", "category": "Render" }
+  },
+  "poses": [
+    { "name": "hotspot0", "frames": 300,
+      "requested": { "position": [613, 13, 194], "yaw": 182, "pitch": 0, "height": "player-eye", "settleSeconds": 8, "frames": 300 },
+      "actual": { "position": [613, 14.6, 194], "yaw": 182, "pitch": 0 }, "placement": "clientsim-player", "status": "complete", "problems": [],
+      "series": {
+        "mainThreadMs": { "n": 300, "avg": 8, "median": 7.5, "p95": 9, "max": 16, "overThreshold": 100, "overBudget": 10 },
+        "playerLoopMs": "unavailable",
+        "gpuMs": { "n": 290, "avg": 6, "median": 6, "p95": 7, "max": 9, "overThreshold": 3, "overBudget": 0 }
+      },
+      "counts": { "batches": { "n": 300, "avg": 800, "median": 800, "p95": 800, "max": 800 } },
+      "visibleRenderers": "unavailable" },
+    { "name": "hotspot1", "frames": 300,
+      "requested": { "position": [43, 22, 293], "yaw": 199, "pitch": 0, "height": "player-eye", "settleSeconds": 8, "frames": 300 },
+      "actual": { "position": [43, 23.6, 293], "yaw": 199, "pitch": 0 }, "placement": "clientsim-player", "status": "complete", "problems": [],
+      "series": {
+        "mainThreadMs": { "n": 300, "avg": 5, "median": 5, "p95": 6, "max": 7, "overThreshold": 0, "overBudget": 0 }
+      } },
+    { "name": "onlyInB", "frames": 300,
+      "series": { "mainThreadMs": { "n": 300, "avg": 2, "median": 2, "p95": 2, "max": 2, "overThreshold": 0, "overBudget": 0 } } }
+  ],
+  "limitations": ["synthetic fixture"]
+}

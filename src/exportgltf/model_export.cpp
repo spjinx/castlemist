@@ -79,7 +79,7 @@ GltfExportResult export_model_gltf(const ModelPreview& model, const std::string&
     std::vector<int> texIndices;
     write_model_textures(w, model.textures, texIndices, opts.imageDirUtf8, opts.imageUriPrefix,
                          opts.sharedImages.get(), opts.sharedImageUriPrefix);
-    std::vector<int> materialIndices = write_materials(w, model, texIndices);
+    std::vector<int> materialIndices = write_materials(w, model, texIndices, &result.materialSlotMaps);
     if (!opts.materialKeyInputs.empty() && opts.materialKeyInputs.size() == materialIndices.size())
         result.materialKeys = write_material_keys(w, materialIndices, opts.materialKeyInputs);
     std::vector<MeshExportInfo> meshes =
@@ -87,12 +87,17 @@ GltfExportResult export_model_gltf(const ModelPreview& model, const std::string&
                      opts.vertexColors, opts.allUvSets);
     result.particlesJsonPath = write_particle_sidecar(model, materialIndices, glbPath);
 
+    result.textureImages.assign(texIndices.size(), -1);
+    for (size_t i = 0; i < texIndices.size(); ++i) result.textureImages[i] = w.texture_image(texIndices[i]);
+
     std::vector<JointExportInfo> joints;
     int skinIndex = -1;
     if (!model.joints.empty()) {
         joints = write_skeleton(w, model, stem);
         skinIndex = write_skin(w, model, joints);
-        write_animations(w, model, joints, opts.animFps);
+        result.animations = write_animations(w, model, joints, opts.animFps);
+        for (const GltfEmittedAnimation& a : result.animations) result.animationClips.push_back(a.sourceIndex);
+        for (const JointExportInfo& j : joints) result.jointNodes.push_back(j.nodeIndex);
     }
 
     json rootChildren = json::array();
@@ -106,7 +111,9 @@ GltfExportResult export_model_gltf(const ModelPreview& model, const std::string&
         const std::string nodeName = mesh_node_name(model, mesh.sourceIndex, stem);
         json node{{"name", nodeName}, {"mesh", mesh.meshIndex}};
         if (skinIndex >= 0 && model.meshes[mesh.sourceIndex].hasSkin) node["skin"] = skinIndex;
-        rootChildren.push_back(w.add_node(std::move(node)));
+        const int nodeIndex = w.add_node(std::move(node));
+        result.meshNodes.push_back({mesh.sourceIndex, nodeIndex, nodeName, mesh.morphTargets});
+        rootChildren.push_back(nodeIndex);
     }
     // World export LODs: "<LOD0 node name>_LOD<k>", after every LOD0 node, only for
     // the levels a mesh has its own index set for (world_lods.h).
@@ -152,6 +159,11 @@ GltfExportResult export_model_gltf(const ModelPreview& model, const std::string&
     }
 
     std::vector<uint8_t> glb = w.finish();
+    if (opts.glbBytes) {  // in memory: the caller stages the file
+        *opts.glbBytes = std::move(glb);
+        result.ok = true;
+        return result;
+    }
     std::ofstream out(long_path(outPath), std::ios::binary);
     if (!out) {
         result.error = "Could not open '" + glbPath + "' for writing.";

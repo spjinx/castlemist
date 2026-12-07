@@ -8,6 +8,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <map>
 #include <memory>
 #include <optional>
 #include <string>
@@ -45,7 +46,7 @@ namespace castlemist::exportgltf {
 /// @brief A folder of dat textures shared by many exports (the world export's
 ///        `textures/`, ruling W8): each fileId is written once, as
 ///        `<dir>/<fileId>.png`. Thread-safe: the first caller for a fileId
-///        encodes and writes it (to `<fileId>.png.tmp`, then renamed), and
+///        encodes and writes it (atomically, core/write_atomic.h), and
 ///        concurrent callers for the same fileId wait until it is in place, so
 ///        nobody references a half-written file.
 class SharedImagePool {
@@ -175,6 +176,29 @@ struct GltfExportOptions {
     ///        its name, every texture as its image URI, vrchat: the input}, and
     ///        GltfExportResult::materialKeys lists them. Empty (the default) writes no key.
     std::vector<std::string> materialKeyInputs;
+
+    /// @brief Set: the finished .glb goes into this buffer instead of a file at
+    ///        `glbPath` (whose stem still names unnamed joints and mesh nodes, and
+    ///        beside which a particle sidecar is still written). The bytes are the
+    ///        ones the file would hold. Null (the default) writes the file.
+    std::vector<uint8_t>* glbBytes = nullptr;
+};
+
+/// @brief One LOD0 mesh node export_model_gltf wrote (a source mesh it skipped has none).
+struct GltfEmittedMesh {
+    size_t sourceIndex = 0;  ///< index into ModelPreview::meshes
+    int node = -1;           ///< glTF node index
+    std::string name;        ///< the node's name (mesh_node_name)
+    /// The morph targets its mesh carries (extras.targetNames), in order; a source morph
+    /// the writer skipped (its delta does not match the vertex count) is not listed.
+    std::vector<std::string> morphTargets;
+};
+
+/// @brief One animation export_model_gltf wrote (a clip clip_emits_animation rejects:
+///        no channel on an exported joint, or an invalid one, has none).
+struct GltfEmittedAnimation {
+    size_t sourceIndex = 0;  ///< index into ModelPreview::animClips
+    std::string name;        ///< the animation's name as written (sanitised, "Clip_<i>" when unnamed)
 };
 
 /// @brief Result of one export call.
@@ -190,7 +214,39 @@ struct GltfExportResult {
     /// @brief Per model material, its key (GltfExportOptions::materialKeyInputs);
     ///        empty when no inputs were given.
     std::vector<std::string> materialKeys;
+    /// @brief What the .glb carries, in glTF order: its LOD0 mesh nodes and its
+    ///        animations (one per clip clip_emits_animation accepts). Reporting
+    ///        only; nothing written depends on them.
+    std::vector<GltfEmittedMesh> meshNodes;
+    std::vector<GltfEmittedAnimation> animations;
+    /// @brief Per model joint, its glTF node index (the skin's joints, in model order).
+    std::vector<int> jointNodes;
+    /// @brief Per glTF animation, in order, the model clip it was written from:
+    ///        `animations[k].sourceIndex` (clip_emits_animation: the one predicate
+    ///        the writer itself uses).
+    std::vector<size_t> animationClips;
+    /// @brief Per model texture, the glTF image index it was written as (several
+    ///        textures with one fileId share one image); -1 = not written.
+    std::vector<int> textureImages;
+    /// @brief Per model material, each glTF texture slot written -> the model map
+    ///        in it ("diffuse", "normal", "emissive", "metalRough", "extra<i>",
+    ///        "generated"); a slot not written is absent.
+    std::vector<std::map<std::string, std::string>> materialSlotMaps;
 };
+
+/// @brief True when the exporter writes clip `clip` of `model` as a glTF
+///        animation: the model has animation and joints, the clip is valid with
+///        a positive duration, and one of its tracks names a joint of the rig.
+///        The writer decides with this function; callers that index the .glb's
+///        animations must use it too.
+bool clip_emits_animation(const ModelPreview& model, size_t clip);
+
+/// @brief The times (seconds) the writer samples a clip of `duration` at, for
+///        GltfExportOptions::animFps `fps` (< 1 means 30): every 1/fps from 0,
+///        and always a last sample at the exact duration, strictly increasing
+///        (a clip with no positive finite duration: just 0). ripper's clip
+///        rebasing keys its curves at exactly these times.
+std::vector<float> animation_sample_times(float duration, int fps);
 
 /// @brief Export one model (as shown in the Model preview tab) to a .glb.
 ///

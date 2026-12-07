@@ -91,12 +91,14 @@ int write_terrain_chunk(GltfWriter& w, const castlemist::world::Terrain& t, cons
     idx.reserve(static_cast<size_t>(n - 1) * (n - 1) * 6);
     for (int j = 0; j + 1 < n; ++j) {
         for (int i = 0; i + 1 < n; ++i) {
+            if (castlemist::world::terrain_tile_is_hole(c, i, j)) continue;   // the one hole decision (terrain.h)
             const uint32_t a = static_cast<uint32_t>(j * n + i), b = a + 1;
             const uint32_t c2 = a + static_cast<uint32_t>(n), d = c2 + 1;
             idx.insert(idx.end(), {a, b, c2, b, d, c2});
         }
     }
 
+    if (idx.empty()) return -1;   // every tile a hole: no mesh
     const size_t vcount = pos.size() / 3;
     json mn = {lo[0], lo[1], lo[2]}, mx = {hi[0], hi[1], hi[2]};
     int aPos = w.add_accessor(pos.data(), pos.size() * 4, 5126, "VEC3", vcount, 34962, &mn, &mx);
@@ -174,6 +176,7 @@ WorldExportReport export_world_gltf(const WorldScene& scene, const std::vector<s
                 continue;
             }
             int mesh = write_terrain_chunk(w, scene.terrain, c, extent, mat);
+            if (mesh < 0) continue;   // every tile of the chunk is a hole
             children.push_back(w.add_node(json{{"name", "chunk_" + std::to_string(c.cx) + "_" + std::to_string(c.cy)}, {"mesh", mesh}}));
             ++rep.terrainChunks;
         }

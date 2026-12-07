@@ -33,10 +33,6 @@ bool prop_lod_override(float lod1, float lod2, uint32_t flags, float out[2]) {
 
 bool mesh_drawable(const ModelMeshCPU& m) { return !m.vertices.empty() && m.indices.size() >= 3; }
 
-bool mesh_is_lod_proxy(const ModelMeshCPU& m) {
-    return (m.meshFlags & (kMeshFlagLodProxy | kMeshFlagLodProxy2)) != 0;
-}
-
 int append_cloth_meshes(ModelPreview& m) {
     int added = 0;
     for (const ClothPieceCPU& cp : m.clothPieces) {
@@ -209,8 +205,31 @@ int model_lod_levels(const ModelPreview& m) {
     return levels;
 }
 
+bool model_is_standins_only(const ModelPreview& m) {
+    bool standin = false;
+    for (const ModelMeshCPU& mesh : m.meshes) {
+        if (!mesh_drawable(mesh)) continue;
+        if (!mesh_is_lod_proxy(mesh)) return false;
+        standin = true;
+    }
+    return standin;
+}
+
 std::vector<uint64_t> model_lod_triangles(const ModelPreview& m, int levels) {
     std::vector<uint64_t> t(size_t(std::max(levels, 1)), 0);
+    if (model_is_standins_only(m)) {
+        // R13-3: no ordinary mesh, so Unity draws the stand-ins as LOD0 (ModelLods.Assign without a far level,
+        // LodGroups.EffectiveFar empty): every level counts the far stand-ins (farTriangles), the hidden
+        // ones (hiddenMeshes) never drawn. Their own lodIndices are not drawn (model_lod_levels is 1).
+        bool anyFlag4 = false;
+        for (const ModelMeshCPU& mesh : m.meshes)
+            anyFlag4 = anyFlag4 || (mesh_drawable(mesh) && (mesh.meshFlags & kMeshFlagLodProxy));
+        uint64_t far = 0;
+        for (const ModelMeshCPU& mesh : m.meshes)
+            if (mesh_drawable(mesh) && !(anyFlag4 && !(mesh.meshFlags & kMeshFlagLodProxy))) far += mesh.indices.size() / 3;
+        for (uint64_t& v : t) v = far;
+        return t;
+    }
     for (const ModelMeshCPU& mesh : m.meshes) {
         if (!mesh_drawable(mesh) || mesh_is_lod_proxy(mesh)) continue;
         for (int k = 0; k < static_cast<int>(t.size()); ++k) {

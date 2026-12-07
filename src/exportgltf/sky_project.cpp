@@ -2,6 +2,7 @@
 /// @brief Equirect and cube-face writers over a radiance callback.
 
 #include "castlemist/exportgltf/sky_project.h"
+#include "castlemist/core/write_atomic.h"
 #include "internal.h"
 #include "long_path.h"
 
@@ -127,12 +128,14 @@ bool write_png(const Image& img, const std::string& path, std::string& error) {
     // Encoded in memory and written through long_path(), so a sky folder past
     // MAX_PATH is written too (review I4).
     const std::vector<uint8_t> png = encode_png_pixels(img.width, img.height, 4, img.rgba);
-    std::ofstream out(long_path(std::filesystem::path(path)), std::ios::binary);
-    if (!png.empty() && out)
-        out.write(reinterpret_cast<const char*>(png.data()), static_cast<std::streamsize>(png.size()));
-    out.close();
-    if (png.empty() || out.fail()) {
-        error = "failed to write PNG (bad path, or disk/permission error)";
+    // write_atomic (K8a): a reader never sees a half-written PNG.
+    if (png.empty()) {
+        error = "failed to encode PNG";
+        return false;
+    }
+    std::string why;
+    if (!core::write_atomic(std::filesystem::path(path), png.data(), png.size(), why)) {
+        error = "failed to write PNG: " + why;
         return false;
     }
     return true;

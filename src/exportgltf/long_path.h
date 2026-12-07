@@ -15,6 +15,8 @@
 /// @ingroup exportgltf
 #pragma once
 
+#include "castlemist/core/long_path.h"
+
 #include <cstdint>
 #include <filesystem>
 #include <functional>
@@ -24,32 +26,10 @@
 
 namespace castlemist::exportgltf {
 
-/// Below this many characters a path is used as it is (MAX_PATH 260 less the
-/// 12 a directory must leave for an 8.3 file name).
-inline constexpr size_t kLongPathAt = 248;
-
-/// @p p unchanged when short; else `\\?\` + its absolute form with backslashes
-/// (a UNC path becomes `\\?\UNC\server\share\...`). Not for display: callers
-/// keep reporting the plain path.
-/// @p always: prefix a short path too (for a walk whose children may be long).
-inline std::filesystem::path long_path(const std::filesystem::path& p, bool always = false) {
-#ifdef _WIN32
-    if (p.native().rfind(L"\\\\?\\", 0) == 0) return p;
-    if (!always && p.is_absolute() && p.native().size() < kLongPathAt) return p;
-    std::error_code ec;
-    std::filesystem::path a = std::filesystem::absolute(p, ec);
-    if (ec || (!always && a.native().size() < kLongPathAt)) return p;
-    a.make_preferred();
-    std::wstring w = a.lexically_normal().native();
-    while (w.size() > 3 && w.back() == L'\\') w.pop_back();   // no trailing separator after a name
-    if (!always && w.size() < kLongPathAt) return std::filesystem::path(w);
-    if (w.rfind(L"\\\\", 0) == 0) return std::filesystem::path(L"\\\\?\\UNC\\" + w.substr(2));
-    return std::filesystem::path(L"\\\\?\\" + w);
-#else
-    (void)always;
-    return p;
-#endif
-}
+/// long_path() and kLongPathAt live in core (core/long_path.h) since C2 item 3,
+/// so the shared atomic writer below exportgltf can use them.
+using core::kLongPathAt;
+using core::long_path;
 
 /// create_directories that also works past MAX_PATH: the levels that exist or
 /// are short are made as usual, the rest one at a time through long_path().
@@ -95,7 +75,39 @@ bool walk_files(const std::filesystem::path& dir, std::error_code& ec,
 
 /// remove_all that also works past MAX_PATH: children first, each through its
 /// extended-length path; a reparse point is removed itself, never followed.
+/// Each child's attributes are read again just before it is deleted or
+/// descended into, so a folder swapped for a junction after the listing is
+/// unlinked, not followed. That narrows the race but does not close it: a
+/// swap between that re-check and the delete is still followed (path-based
+/// Win32 calls; the skybox export uses handle-relative I/O instead).
 /// True when nothing is left (or nothing was there).
 bool remove_tree(const std::filesystem::path& p, std::error_code& ec);
+
+/// What is at a path, without following a link.
+enum class EntryKind { None, File, Directory, Link, Error };
+
+/// The kind of @p p, past MAX_PATH too; a reparse point (symlink, junction)
+/// is Link and is never followed. Error (with @p ec) when it cannot be read.
+EntryKind entry_kind(const std::filesystem::path& p, std::error_code& ec);
+
+/// The entries of folder @p dir (not "." or ".."), each as @p dir's
+/// extended-length path plus its name. False (with @p ec) when it cannot be
+/// listed. Use this, not std::filesystem::directory_iterator, for a folder
+/// that may be past MAX_PATH: with this toolchain (MinGW libstdc++, GCC 16.1,
+/// measured 2026-12-04, B02-F01) directory_iterator over an extended-length
+/// path of 260+ characters lists the *current* folder's entry names joined
+/// onto @p dir (paths that do not exist), not @p dir's own entries, and
+/// reports no error. Win32 FindFirstFileExW (long_path.cpp).
+bool list_entries(const std::filesystem::path& dir, std::vector<std::filesystem::path>& out, std::error_code& ec);
+
+/// One entry list_entries() found, with what the listing said it is.
+struct DirEntry {
+    std::filesystem::path path;   ///< @p dir's extended-length path plus the name
+    EntryKind kind = EntryKind::File;   ///< File, Directory or Link (a reparse point)
+    uint64_t size = 0;            ///< bytes, for a File
+};
+
+/// list_entries() with each entry's kind and size, from the same listing.
+bool list_entries(const std::filesystem::path& dir, std::vector<DirEntry>& out, std::error_code& ec);
 
 } // namespace castlemist::exportgltf

@@ -26,7 +26,7 @@
 ///     world_foliage.h; only when it has any and opts.foliage is not Off);
 ///  6. write_skybox into sky/;
 ///  7. probe.glb and the spawn (a ray down through CollisionIndex);
-///  8. manifest.json, written last (manifest.json.tmp, then renamed).
+///  8. manifest.json, written last (atomically, core/write_atomic.h).
 ///
 /// Errors: a model that fails to load or write is counted, marked failed and
 /// its placements skipped; it never fails the export. A world::DatIoError from
@@ -82,6 +82,13 @@ struct WorldFolderReport {
     std::map<std::string, double> seconds;    ///< world-cells, models, terrain-textures, cells, unity-terrain, sky, manifest
     std::map<std::string, uint64_t> bytes;    ///< prop-textures, terrain, geometry, sky, foliage, unity-terrain
     std::vector<std::string> warnings;        ///< the manifest's warnings
+    /// WP04: the manifest's `materialFacts` rollup (shader facts per material: counts by source, by
+    /// how the profile was chosen and by tier, and the default-profile AMATs with their unhandled
+    /// lists and the fields their derived profile would change); null when no model was written.
+    nlohmann::json materialFacts;
+    /// export_world_materials only: models re-exported, and those whose material count differs from
+    /// the target export's (a mismatch is also a warning).
+    size_t materialsOnlyModels = 0, materialsOnlyCountMismatches = 0;
 };
 
 /// @brief Writes the world export folder @p dirUtf8 (see the file comment).
@@ -101,6 +108,25 @@ struct WorldFolderReport {
 WorldFolderReport export_world_folder(const castlemist::world::WorldScene& scene, ModelSource& src,
                                       const sky::SkyInputs* sky, const std::string& dirUtf8,
                                       const WorldFolderOptions& opts);
+
+/// @brief world-export --materials-only (WP04): an in-place material refresh's side folder.
+///
+/// Re-exports the models of the existing world export @p targetDirUtf8 (read only, never written)
+/// into @p dirUtf8: models/<fileId>/materials.json, shader_facts.json (WP07: the shaderFacts table) and the textures they name
+/// (textures/<fileId>.png, textures/gen/), through the same model stage as export_world_folder, so
+/// material keys are computed exactly as there. The glb is built only to compute the keys and is
+/// removed again; cells, terrain, foliage, sky, sounds, water, lights and FBX are not written.
+///
+/// - The models are the target manifest's models[] (status ok), by fileId; the texture cap comes from
+///   its settings.maxTextureSize (any other setting does not reach a material).
+/// - Writes materials_manifest.json (format "castlemist-world-materials"): models[] {fileId, index,
+///   materials, materialKeys, darkDecalMaterials, uvScroll}, sharedMaterials, materialFacts and the
+///   material count check against the target (a mismatch is a warning).
+/// - @p dirUtf8 must be absent, empty, or a previous materials-only folder (opts.overwrite), and must
+///   not be the target. Never throws.
+WorldFolderReport export_world_materials(const castlemist::world::WorldScene& scene, ModelSource& src,
+                                         const std::string& dirUtf8, const WorldFolderOptions& opts,
+                                         const std::string& targetDirUtf8);
 
 /// @brief True when @p dirUtf8/manifest.json parses as a JSON object whose
 ///        "format" is "castlemist-world" (the Unity postprocessor's test). Only
