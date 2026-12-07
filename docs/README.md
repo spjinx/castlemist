@@ -9,6 +9,15 @@
 | [using-castlemist.md](using-castlemist.md) | every panel, menu and exporter, and the command line |
 | [troubleshooting.md](troubleshooting.md) | what goes wrong and how to fix it |
 
+## Research knowledge vault
+
+`docs/` is an Obsidian vault: open this folder as a vault, or read the files
+directly. Research notes carry structured properties (confidence, validation,
+provenance, samples, implementation paths) and are grouped by topic hubs in
+[kb/topics](kb/topics/). How it works and the property schema:
+[kb/README.md](kb/README.md). Check it with `python tools/kb/kb.py validate`
+(also the `kb_validate` ctest).
+
 ## Working on castlemist
 
 | document | read it when |

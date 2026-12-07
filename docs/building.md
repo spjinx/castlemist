@@ -124,6 +124,26 @@ things you generate from your own install -- see
 | `dumps/binaries/bink2w64.dll`              | cinematic playback |
 
 The search climbs from the executable's directory towards the repository root,
-so running out of `build/<preset>/bin/` finds them without any copying.
-`GW2_BINK_DLL`, `GW2_TEST_INDEX_DB` and `GW2_TEST_TEMPLATE` override
-individually.
+so running out of `build/<preset>/bin/` finds them without any copying. It also
+looks in a `dumps/` beside the executable, which is how the prebuilt release
+is laid out. `GW2_BINK_DLL`, `GW2_TEST_INDEX_DB` and `GW2_TEST_TEMPLATE`
+override individually.
+
+## The release package
+
+The prebuilt zip on the Releases page is made from the `release` preset, built
+with the bgfx libraries (`fetch_externals.ps1 -WithBgfx`) so it has the
+**Game 1:1** view. `castlemist.exe`, `gw2index.exe` and `gw2dat_cli.exe` are
+static: they need only Windows' own DLLs, the Universal C Runtime that ships
+with Windows 10 and 11, and `D3DCompiler_47.dll` (also part of Windows). Check
+a new build with `objdump -p <exe> | findstr "DLL Name"`: no `libstdc++-6`,
+`libgcc_s_seh-1` or `libwinpthread-1` may appear.
+
+Beside the three programs the zip holds `README.md`, `LICENSE`, the user guides
+from `docs/`, the release notes, `tools/structs/` (the struct-template scripts),
+`tools/blender/` and `tools/world/validate_manifest.py` with its schema (the
+exports run them through Blender, found next to the exe), and empty
+`dumps/packfile/`, `dumps/index/` and `dumps/binaries/` folders. It never holds
+anything made from a `Gw2.dat` (`content_map.bin`, `content_names.tsv`,
+`npc_catalogue.json`, `data_stamps.json`, an index or a template), API keys or
+saved looks, `bink2w64.dll`, test programs or debug symbols.

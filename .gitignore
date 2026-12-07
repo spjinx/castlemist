@@ -18,7 +18,6 @@
 external/*
 !external/README.md
 !external/jpegcfg/
-!external/bink2-2.7d/
 
 # -------------------------------------------------------------------- dumps --
 dumps/*
@@ -113,3 +112,17 @@ docs/assets/*.tmp.png
 # dotnet build output of the Unity editor-script tests
 tools/unity/Tests~/bin/
 tools/unity/Tests~/obj/
+
+# ------------------------------------------------- Unity session scratch --
+# Working files from editor sessions: one-shot snippets, result JSON, logs,
+# screenshots, script backups. Local only; never part of the pipeline.
+/tools/unity/Diagnostics/
+/reports/
+/research_notes/
+/terrain_swap.py
+
+# Obsidian vault (docs/): share config, not per-user workspace state
+/docs/.obsidian/workspace*.json
+/docs/.obsidian/cache
+/docs/.obsidian/plugins/
+/api_keys.dpapi

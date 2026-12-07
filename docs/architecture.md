@@ -15,8 +15,8 @@ app       WinMain, 13 lines                                    (executable)
       |    +-- media      audio (dr_mp3 / stb_vorbis) and Bink video
       |    +-- format     single-format decoders
       +-- db         the SQLite index reader
-           +-- core       byte readers, packfile traversal, text, env hooks
-                +-- native  dat/MFT, method-0 codec, ATEX, MODL, granny
+           +-- native     dat/MFT, method-0 codec, ATEX, MODL, granny
+                +-- core    byte readers, packfile traversal, text, env hooks
 ```
 
 Each layer is one DLL in the development presets and one archive in the release
@@ -69,6 +69,9 @@ geometry and materials, granny skeletons and animation, and the packfile
 struct-template parser. `tools/gw2index`, `tools/gw2dat_cli` and both prototype
 viewers link this same layer, so there is exactly one implementation of each
 format in the repository.
+
+native sits on core (declared in `CMakeLists.txt`), so its parsers can use the
+checked readers in `castlemist/core/bytes.h`. core includes nothing from native.
 
 ### core
 

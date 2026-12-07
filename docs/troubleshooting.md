@@ -3,6 +3,24 @@
 Problems people actually hit, roughly in the order you'd hit them. Each one
 says what you see, why, and the fix.
 
+## The prebuilt release
+
+**Windows says "Windows protected your PC" when castlemist.exe starts.**
+The release is not code-signed, so SmartScreen does not know it yet. Click
+**More info > Run anyway**. To check the download first, compare
+`Get-FileHash castlemist-v0.5.0-windows-x64.zip` with the `.sha256` file on the
+release page.
+
+**castlemist starts with an error about Direct3D, or the previews stay black.**
+It needs a graphics card and driver with Direct3D 11. Update the graphics
+driver; on a remote desktop or a virtual machine without 3D acceleration the
+previews cannot draw.
+
+**castlemist can't save its caches or names ("access denied").**
+It keeps `content_map.bin`, `content_names.tsv` and `data_stamps.json` beside
+`castlemist.exe`, so the folder must be writable. Unzip it somewhere under your
+user folder (or `C:\castlemist`), not under `Program Files`.
+
 ## Setting up and building
 
 **`fetch_externals.ps1` won't run: "running scripts is disabled on this system".**
@@ -42,10 +60,11 @@ locked. Close Guild Wars 2 and try again.
 
 **Models and maps show hex / "No struct template is loaded".**
 You haven't done getting-started §5, or the file isn't where castlemist looks.
-It must be `dumps\packfile\gw2_packfile.json` inside the castlemist folder, and
-castlemist must run from inside that folder (e.g. `build\release\bin\`), because
-it searches upwards from its own location. Or load it by hand with **File > Load
-Struct JSON...**.
+It must be `dumps\packfile\gw2_packfile.json` inside the castlemist folder (for
+the prebuilt release, the folder you unzipped; beside `castlemist.exe` works
+too), and a build from source must run from inside the repository (e.g.
+`build\release\bin\`), because it searches upwards from its own location. Or
+load it by hand with **File > Load Struct JSON...**.
 
 **After a game patch, models that used to work come up empty.**
 A chunk changed version. Regenerate the struct template
@@ -79,6 +98,17 @@ results that match them too. **Clear** resets everything.
 **Typing in the search box searches by id instead of name.**
 Text that is only digits (and spaces) is treated as an id. Add a word.
 
+**Some names are grey and start with `~`.**
+Those are guesses for models nothing in the game's API names
+([using-castlemist.md](using-castlemist.md#guessed-names)). They are hints, not
+names, and are never searched, saved or exported.
+
+**The status bar says "this index predates shared-texture and map clues".**
+The index was built before 0.5.0, so guesses lack the "like:" and "prop from"
+clues. Build the index again over the same file with the struct template
+loaded (click any model first so it loads); only models and maps are read
+again, about a minute and a half on a fast SSD.
+
 **New items from a patch have no name.**
 Rebuild the content map (**Tools > Decode Chat Link... > Rebuild map**), then
 run **Download all game names** again; it only fetches what's new.
@@ -97,6 +127,25 @@ the content map (after a patch the cached one can be stale).
 **Export for VRChat says Blender wasn't found.**
 Install Blender in its default location
 (`C:\Program Files\Blender Foundation\...`); castlemist looks there.
+
+## Exports and videos
+
+**An export waits, then fails naming a file another program holds.**
+A virus scanner, a backup or sync tool, Unity or an image viewer had the file
+open. castlemist retries such a file until it can write it, for up to 30
+seconds in all per export, then gives up and marks the folder incomplete.
+Close what holds it (or pause the sync tool) and export again. A file Windows
+says can never be written (read-only, or no permission) fails at once.
+
+**I closed castlemist during an export.**
+It asks first, stops the export and leaves the folder marked incomplete.
+Export again into the same folder.
+
+**Videos (cinematics) don't play.**
+castlemist ships no video codec. It uses `bink2w64.dll` from your own Guild
+Wars 2 install: extract it once (getting-started §9) to
+`dumps\binaries\bink2w64.dll` in the castlemist folder, or put it beside
+`castlemist.exe`.
 
 ## Ghidra (struct template)
 

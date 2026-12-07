@@ -127,10 +127,142 @@ cd build/release/bin
 | `--template` | `gw2_packfile.json`, so chunks get their struct variant |
 | `--threads` | Worker count |
 | `--full` | Force a complete re-index |
+| `--replace-damaged` | Allow replacing an `--out` that SQLite reports as corrupt |
 
-**Resumable**: a re-run skips entries whose fingerprint
-(`offset|size|crc|flag`) is unchanged, so re-indexing after a game patch only
-touches what the patch touched.
+**Resumable**: a re-run skips entries whose fingerprint is unchanged, so
+re-indexing after a game patch only touches what the patch touched. The
+fingerprint (`entries.fingerprint`, and `clue_reads.fingerprint` for the clue
+rows) is the entry's MFT row as text: `offset|size|crc|flag`, the payload's
+offset and stored size in the archive, its CRC32C and its compression flag. It
+does not hash the payload, so an edit that kept all four would not be seen.
+
+**Published whole, or not at all.** The build writes to `<out>.working` and
+replaces `<out>` only once the new index is complete, checked against the
+archive, and on disk. Until then the previous index at `<out>` stays as it was,
+through a cancel (Ctrl+C), an error or a crash. The finished index records
+`generation_state=complete` and the archive's `archive_revision` in its `meta`
+table. Exit codes: 0 published, 1 failed, 2 usage, 3 built but not published
+because `<out>` is open somewhere (close it and run again), 4 cancelled, 5
+`<out>` was replaced but could not be read back to verify it (run again: it
+re-checks the index and reads nothing it does not need to).
+
+Cancelling stops the build at any point **up to the rename** that replaces
+`<out>`; once the rename has happened the build finishes verifying and reports
+the result. A cancelled build keeps its committed rows in `<out>.working`, so
+the next run resumes.
+
+**Reading the archive.** Every payload is read with a positional read and its
+CRC32C framing is checked. A read that comes back short (the archive is
+truncated or changed under the build), an I/O error, or a CRC mismatch fails
+the build, naming the baseId. A CRC mismatch means Gw2.dat itself is damaged:
+repair the game (`Gw2-64.exe -repair`) and build again. Nothing that failed to
+read is ever stamped complete; the rows committed before the failure are kept,
+and the next run re-reads only what is missing.
+
+**What `archive_revision` covers.** `cmrev1:<entries>:<file ids>:<sha256>` is
+a SHA-256 of every MFT row (offset, size, compression flag, CRC) plus the
+canonical file-id table. It does **not** hash payload bytes:
+hashing 87 GB on every open would make it unusable. A payload edited in place
+without changing its MFT row would not change the revision. The build narrows
+that gap three ways. First, it checks every payload's CRC framing as it reads
+it. Second, for the whole build it holds Gw2.dat open without `FILE_SHARE_DELETE`,
+so the archive cannot be deleted, or renamed or replaced by another file. In-place
+writes are still possible. Third, it re-reads the MFT and file-id table and
+compares the revision before stamping the index complete. A payload rewritten in
+place, with valid framing and without touching its MFT row, is outside what the
+revision can see. That is the residual risk of not hashing payloads.
+
+**The canonical file-id table.** The file-id table can list a fileId more than
+once, or pair it with baseId 0 or a baseId past the MFT. The index and the
+native reader agree on one mapping. Pairs with baseId 0 are dropped. A repeated
+fileId keeps its highest baseId that has an MFT row, or its highest baseId if
+none has one. A fileId pointing past the MFT stays "found, not valid", as
+`gw2dat_cli resolve`/`lookup` report it. The `<file ids>` count in the
+revision is the canonical count. For the current retail Gw2.dat it is 1 126 303
+(one `(0, 0)` pair is dropped). An index built before this rule has a different
+revision string, and the next run upgrades it without re-reading.
+
+**One builder per index.** A build or publication takes a lock named after the
+canonical path of `<out>` (case, 8.3 and `.`/`..` spellings resolve to the same
+lock), and holds it from the first look at `<out>.working` until the new index
+has been verified. A second `gw2index` or the app aimed at the same file fails
+at once with "another build or publication of ... is running". The lock dies
+with its process, so a killed build never blocks the next one.
+
+**What `gw2index` refuses to replace.** `--out` may not be the archive or the
+template (compared by file identity, so another spelling of the same file is
+caught). An existing `<out>` that is not a castlemist index (a text file, or
+another program's SQLite database) is never replaced. A castlemist index that
+SQLite reports as corrupt is replaced only with `--replace-damaged`. A
+`<out>.working` that castlemist did not write is left alone and the build fails
+with instructions; one it did write but that is corrupt is discarded and
+rebuilt. Before replacing anything, a hot rollback journal or WAL beside
+`<out>` is recovered first. If such a sidecar cannot be accounted for, the
+build stops rather than separating it from its database.
+
+**Provenance.** A complete index also records `parser_version` (bumped when
+the indexer's reading of an entry changes), `template_digest` (SHA-256 of the
+template file, or `none` without one), `generation_id` and `build_kind` (`full`
+or `incremental`). A row is reused only from a generation with the same parser
+version. If only the template changed, every chunk's struct variant is
+re-resolved from the new template without reading the archive. A finished
+`<out>.working` waiting to be published is published, not rebuilt, when its
+revision and provenance match the request.
+
+**Name-guess clues.** With a template, a build also records which textures each
+model's materials use (`model_textures`) and which models each map places, and how
+often (`map_models`). Each model and map gets a `clue_reads` row saying whether that
+read worked (0 ok, 1 unsupported: the template lacks a layout the reader needs, 2
+failed: malformed, over a cap or the reader threw), with the entry's fingerprint and
+the clue provenance, `r<reader revision>:<first 16 hex digits of the template's
+SHA-256>`. The app's guessed names use these tables: "~ like: <name>" for a model
+that shares rare textures with a model a skin or mount skin names, "~ <label> (like:
+<name>)" when the model has an artist label as well, and "~ prop from <map>", "~ prop
+in N maps" or "~ prop in N map entries" (when not every map file was looked at) for a
+map prop. An index whose every model and map has a `clue_reads` row with its current
+fingerprint and this build's provenance records `clue_tables=1` and
+`clue_provenance` in its `meta`. Being covered means being read, not having rows: a
+covered entry may be unsupported or failed and have no clue rows. Without that stamp
+the app still opens the index and guesses as before, and says once that rebuilding
+adds the clues. Rebuilding an older index over the same file re-reads only its
+models and maps (the other rows are reused as above), and so does a build with
+another template or another clue reader revision: every clue row is re-read when
+its provenance differs. Without `--template` no clues are read and the stamp is not
+set -- except that a build which finds the published index already complete for
+this archive, parser and template does nothing at all, and that index keeps the
+clue stamp it has. In the app, File > Build Index DB reads clues only when a struct
+template is loaded (it loads with the first model previewed); the status bar says
+when a build starts without one.
+
+**One command recovers everything**: run the same `gw2index` command again. It
+resumes a cancelled or failed build, publishes a finished one that could not
+replace `<out>`, and upgrades an index built by an older castlemist.
+
+**Older indexes are "unverified".** An index built before these stamps cannot
+prove it is complete (an older build could be cancelled over a finished one and
+leave the old stamp on partly updated rows). With a Gw2.dat open, the app and
+`gw2dat_cli` do not use such an index for lookups, and Data Status shows it as
+*Unknown*. Rebuild it over the same file. The upgrade does not take the old
+rows on trust. A row is re-read when it records a read error, has a missing
+column, or is a packfile whose chunk list does not walk exactly to its
+decompressed size (sequence `0..n-1`, `12 + Σ(8 + chunk size)`). Chunk rows on
+a non-packfile, or with no entry, also count. Every other row whose fingerprint
+is unchanged is copied over. On the current retail archive the upgrade re-reads
+nothing and takes about 30 s (Debug build).
+
+**Stamped complete vs matched.** "Complete" is what an index says about itself.
+It is *matched* only when its `archive_revision` was compared with the Gw2.dat
+actually open and found equal. The app's status bar says which: "complete,
+matched to the open Gw2.dat", "stamped complete, not checked against an
+archive", or "unverified". `gw2dat_cli` with `--dat` matches the index against
+that same archive instance, and closes an index that does not match or whose
+archive cannot be identified. The MCP server reads offline and says so: every
+answer carries `trust.matched_to_archive: false`.
+
+**The content map follows the same rule.** `content_map.bin` records the
+archive revision it was built from. With a Gw2.dat open, a map or cache of
+another revision, or a cache written before revisions were recorded, is not
+used. The map is rebuilt from the open archive instead.
 
 ### Schema
 
@@ -141,7 +273,13 @@ entries(base_id PK, offset, size, comp_flag, crc, mft_usize, fingerprint,
 file_ids(file_id PK, base_id)
 chunks(base_id, seq, fourcc, version, struct_variant, chunk_size)
 meta(key, value)              -- 'dat_path' is the archive it was built from
+clue_reads(base_id PK, status, fingerprint, provenance)  -- each MODL and mapc: 0 ok, 1 unsupported, 2 failed
+model_textures(base_id, texture_file_id)        -- a model's material textures (permutation 0)
+map_models(base_id, model_file_id, placements)  -- a map's props, by model
 ```
+
+The clue tables store fileIds as the files list them. Queries go through `file_ids`
+to compare entries. Clue rows are written, reused and removed with their entry's row.
 
 `uncompressed_size` was added later; `castlemist::db` falls back to
 `size_final` when a database predates it, so old indexes keep working.
@@ -200,8 +338,10 @@ wrong text.
 ## 4. The Bink runtime -- `bink2w64.dll`
 
 It lives *inside* the dat, as an `exe`-type entry: base id **136046** on the
-October 2026 build (it was 140117 on older ones; these ids move between
-patches). Extract it into `dumps/binaries/`:
+2026-12-04 build, checked byte-identical to the copy in `dumps/binaries/`
+(it was 140117 on older ones; these ids move between
+patches). Extract it into `dumps/binaries/` (in the prebuilt release, the
+`dumps\binaries\` in the folder you unzipped; beside `castlemist.exe` works too):
 
 ```bash
 gw2dat_cli extract --dat <Gw2.dat> --base-id 136046 --out dumps/binaries/bink2w64.dll
@@ -214,6 +354,9 @@ whose bytes contain `bink2w64.dll`. `GW2_BINK_DLL` overrides the location.
 Every entry point is resolved with `GetProcAddress`, so its absence only
 disables playback.
 
-The shipped DLL is **2.7p** and castlemist builds against the **2.7d** headers
-in `external/bink2-2.7d/`, because that is the ABI it matches. Do not swap in
-the newer SDK headers -- see `external/bink2-2.7d/README.md`.
+**Nothing Bink-related needs installing, and castlemist never distributes
+Bink.** The runtime is the one inside your own Guild Wars 2 install (the DLL
+is **2.7p**); no Bink SDK headers or libraries are needed to build. The part
+of its binary interface castlemist calls is declared in castlemist's own
+`src/media/bink_interop.h`, whose `static_assert`s pin the movie-handle size
+(1744 bytes) and every field offset the player reads.

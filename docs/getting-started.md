@@ -4,17 +4,22 @@ From a fresh Windows PC to browsing your Guild Wars 2 archive, searching it by
 item name, and ripping a character. Follow it top to bottom the first time;
 each step says what it unlocks, so you can stop once you have what you need.
 
+There are two ways to get `castlemist.exe`: download the prebuilt release
+([step 0](#0-the-prebuilt-release)) and skip to step 4, or build it from source
+(steps 1 to 3).
+
 | step | you get | time |
 | ---- | ------- | ---- |
-| [1. Install the tools](#1-install-the-tools) | a compiler and build system | ~10 min |
-| [2. Get the code and libraries](#2-get-the-code-and-libraries) | a buildable checkout | ~2 min |
-| [3. Build](#3-build) | `castlemist.exe` | ~5 min |
+| [0. The prebuilt release](#0-the-prebuilt-release) | `castlemist.exe`, no build | ~1 min |
+| [1. Install the tools](#1-install-the-tools) *(from source)* | a compiler and build system | ~10 min |
+| [2. Get the code and libraries](#2-get-the-code-and-libraries) *(from source)* | a buildable checkout | ~2 min |
+| [3. Build](#3-build) *(from source)* | `castlemist.exe` | ~5 min |
 | [4. Open your Gw2.dat](#4-open-your-gw2dat) | browse textures, sounds, strings | instant |
 | [5. Generate the struct template](#5-generate-the-struct-template) | 3D models, maps, the structure tree | ~15 min, once |
 | [6. Build the index](#6-build-the-index) | type filters, real sizes, fast search | a while, once |
 | [7. Game names and name search](#7-game-names-and-name-search) | the Name column, search by item name | ~15 min, once |
 | [8. Character Ripper](#8-character-ripper-optional) *(optional)* | your characters as rigged models | ~5 min |
-| [9. Extras](#9-extras-optional) *(optional)* | cinematics, encrypted strings, agents | — |
+| [9. Extras](#9-extras-optional) *(optional)* | cinematics, encrypted strings, MCP servers | — |
 
 Something not working? [troubleshooting.md](troubleshooting.md) covers every
 error this guide has run into.
@@ -23,6 +28,27 @@ error this guide has run into.
 > and the game executable. Nothing from the game ships with castlemist, and
 > nothing it generates should be shared or committed: every data file is
 > specific to your game build.
+
+---
+
+## 0. The prebuilt release
+
+1. Download `castlemist-v0.5.0-windows-x64.zip` from the
+   [Releases page](https://github.com/spjinx/castlemist/releases).
+2. Unzip it into a folder you can write to, such as `C:\castlemist` or your
+   Documents (not `Program Files`: castlemist keeps its caches beside the exe).
+3. Run `castlemist.exe`.
+
+It needs Windows 10 or 11 (64-bit), a graphics card with Direct3D 11 and your
+own Guild Wars 2 install. Nothing else is installed: the zip holds
+`castlemist.exe`, the command-line tools `gw2index.exe` and `gw2dat_cli.exe`,
+the docs, the scripts for the struct template (`tools\structs`) and for
+Blender (`tools\blender`), and an empty `dumps\` folder where the steps below
+put the files they make. It contains nothing from the game.
+
+In the rest of this guide, "the castlemist folder" is the folder you unzipped
+into, and `build\release\bin\gw2dat_cli.exe` is just `gw2dat_cli.exe` in it.
+Go on with [step 4](#4-open-your-gw2dat).
 
 ---
 
@@ -76,7 +102,7 @@ are fine).
 | tool | needed for | get it |
 | ---- | ---------- | ------ |
 | Ghidra 12 + JDK 21 + Python 3.13 (not 3.14) | step 5 (the struct template), if you don't have IDA Pro | see [struct-template.md](struct-template.md); after installing Python or Java, open a **new** terminal (no reboot needed) |
-| Blender 4.x | step 8's **Export for VRChat** | <https://www.blender.org/download/> (default install location) |
+| Blender 4.x | step 8's **Export for VRChat**, and the world export's `.fbx` files | <https://www.blender.org/download/> (default install location) |
 
 ---
 
@@ -124,7 +150,8 @@ build\release\bin\gw2index.exe        (command-line indexer, optional)
 
 Run `castlemist.exe` from there. It finds the `dumps\` folder and your
 settings by looking upwards from its own location, so **keep it inside the
-repository folder** rather than copying it elsewhere.
+repository folder** rather than copying it elsewhere. (The prebuilt release
+keeps its `dumps\` beside the exe instead.)
 
 > **Planning to change the code?** Use the `debug` preset instead
 > (`cmake --preset debug`, `cmake --build --preset debug`, then
@@ -201,7 +228,11 @@ the list, and fast searching.
 2. **File > Build Index DB from .dat...**
 3. Pick your `Gw2.dat`, then save the database as
    **`dumps\index\gw2_index.db`** inside the castlemist folder (so it loads
-   automatically on every start).
+   automatically on every start). With the struct template loaded (it loads the
+   first time you click a model), the index also records which models share
+   textures and which maps place each model: the clues for
+   [guessed names](using-castlemist.md#guessed-names). The status bar says when a
+   build starts without a template.
 4. Progress shows in the status bar. It reads the whole ~90 GB archive, so
    expect it to take a while (much faster on an SSD); you can keep browsing
    meanwhile. If you stop it, running it again picks up where it left off.
@@ -214,6 +245,12 @@ When it finishes, castlemist also starts step 7 automatically.
 
 > Prefer the command line? `gw2index.exe` builds the same database:
 > `build\release\bin\gw2index.exe --dat "<path to>\Gw2.dat" --out dumps\index\gw2_index.db --template dumps\packfile\gw2_packfile.json --threads 16`
+
+**Upgrading an index from before 0.5.0.** It still opens, and names are still
+guessed, but without the shared-texture and map clues; the status bar says so
+once. Run the build again over the same file, with the template loaded (or the
+`gw2index` command above, which passes `--template`). Only models and maps are
+read again, which took about a minute and a half on a fast SSD.
 
 ---
 
@@ -266,6 +303,11 @@ again and it continues from where it stopped.
 Without the download, names still appear; they're fetched for whatever rows
 you scroll past, just more slowly.
 
+Models nothing in the API names get a **guessed name** instead, in grey with a
+`~` (for example `~ like: Astralaria` or `~ prop from Lion's Arch`). They are
+only hints: never saved, searched or exported.
+[using-castlemist.md](using-castlemist.md#guessed-names) explains them.
+
 ---
 
 ## 8. Character Ripper *(optional)*
@@ -283,8 +325,11 @@ your `Gw2.dat` as a rigged, dyed 3D model.
 
 1. **Tools > Character Ripper... (GW2 API)**.
 2. **Manage keys...**: paste the key, give it a name, **Save / Add**. Keys are
-   stored in plain text in `api_keys.json` at the repository root (ignored by
-   git). Only add keys to a machine you trust.
+   stored encrypted for your Windows account in
+   `%APPDATA%\castlemist\api_keys.dpapi`. An `api_keys.json` from an older
+   build is moved there the first time, and castlemist asks before deleting
+   it (using-castlemist.md, "Where API keys are kept", also for the plain-text
+   opt-in). Only add keys to a machine you trust.
 3. Pick the key, click **Fetch characters**, choose a character and an
    equipment tab. The table shows each slot's item, skin, dyes and whether it
    resolved to a model.
@@ -307,9 +352,9 @@ tools and viewers.
 
 | want | do | details |
 | ---- | -- | ------- |
-| Cinematics to play | extract the video codec from the archive: `build\release\bin\gw2dat_cli.exe extract --dat "<path to>\Gw2.dat" --base-id 136046 --out dumps\binaries\bink2w64.dll` (base id as of the October 2026 game build; the link says how to find it if it moves) | [generating-data.md §4](generating-data.md#4-the-bink-runtime----bink2w64dll) |
+| Cinematics to play | extract the video codec from the archive: `build\release\bin\gw2dat_cli.exe extract --dat "<path to>\Gw2.dat" --base-id 136046 --out dumps\binaries\bink2w64.dll` (base id as of the 2026-12-04 game build; the link says how to find it if it moves) | [generating-data.md §4](generating-data.md#4-the-bink-runtime----bink2w64dll) |
 | Encrypted string tables readable | capture string keys from a running client (advanced) | [generating-data.md §3](generating-data.md#3-string-keys--textkeyscsv-and-strs_textbasecsv) |
-| An AI agent to query the archive | the MCP servers in `mcp/` | [`mcp/README.md`](../mcp/README.md) |
+| Query the archive from an MCP client | the MCP servers in `mcp/` | [`mcp/README.md`](../mcp/README.md) |
 | Scripting / batch work | `gw2dat_cli.exe` (JSON output) | [using-castlemist.md](using-castlemist.md#the-command-line) |
 
 ---
@@ -323,11 +368,14 @@ All of these are generated on your machine, ignored by git, and safe to delete
 | ---- | ------- | ----- |
 | `dumps\packfile\gw2_packfile.json` | step 5 | struct template |
 | `dumps\index\gw2_index.db` | step 6 | the index |
-| `build\<preset>\bin\content_map.bin` | step 7 (first use) | the content map cache |
-| `build\<preset>\bin\content_names.tsv` | step 7 | downloaded game names |
-| `api_keys.json` | step 8 | your API keys (plain text) |
-| `character_looks.json` | step 8 | saved character looks |
+| `content_map.bin` beside `castlemist.exe` | step 7 (first use) | the content map cache |
+| `content_names.tsv` beside `castlemist.exe` | step 7 | downloaded game names |
+| `data_stamps.json` beside `castlemist.exe` | steps 6 and 7 | what each file was built from (**Tools > Data status...**) |
+| `%APPDATA%\castlemist\api_keys.dpapi` | step 8 | your API keys (encrypted for your Windows account; `api_keys.json` beside the exe only with the plain-text opt-in) |
+| `character_looks.json` beside `castlemist.exe` (the repository root for a build from source) | step 8 | saved character looks |
 | `dumps\binaries\bink2w64.dll` | step 9 | the video codec |
+
+For a build from source, "beside `castlemist.exe`" means `build\<preset>\bin\`.
 
 **After a game patch:** re-run step 6 (it only re-scans what changed), then
 rebuild the content map (**Tools > Decode Chat Link... > Rebuild map**) and run

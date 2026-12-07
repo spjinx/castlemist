@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.21)
 
 project(castlemist
-    VERSION     0.4.0
+    VERSION     0.5.0
     DESCRIPTION "Guild Wars 2 .dat explorer (Win32 + Direct3D 11)"
     LANGUAGES   C CXX
 )
@@ -67,6 +67,8 @@ endif()
 
 include(Layers)
 include(Externals)
+include(GateManifest)   # <build>/gate_config.json for the verification gates (docs/testing.md, "Verification gates")
+castlemist_gate_input(external_dir "${CASTLEMIST_EXTERNAL_DIR}")
 
 # The bgfx Guild Wars 2 itself vendors, pinned and fingerprint-checked.
 #
@@ -92,6 +94,11 @@ if (EXISTS "${PROJECT_SOURCE_DIR}/external/bgfx/src")
     target_include_directories(gw2bgfx_core PUBLIC tools/viewer/gw2bgfx)
     target_link_libraries(gw2bgfx_core PUBLIC ext::bgfx)
     set_target_properties(gw2bgfx_core PROPERTIES FOLDER "castlemist/tools")
+    castlemist_gate_input(bgfx_dir "${PROJECT_SOURCE_DIR}/external/bgfx")
+else()
+    # Looked for under the source tree, not CASTLEMIST_EXTERNAL_DIR (cmake/Bgfx.cmake).
+    castlemist_gate_omit("gw2bgfx_selftest and the Game 1:1 surface"
+        "no ${PROJECT_SOURCE_DIR}/external/bgfx/src (bgfx is looked up under the source tree, not CASTLEMIST_EXTERNAL_DIR)")
 endif()
 
 message(STATUS "castlemist: build type   = ${CMAKE_BUILD_TYPE}")
@@ -101,9 +108,14 @@ message(STATUS "castlemist: layer kind   = ${CASTLEMIST_LAYER_KIND}")
 # Layers (bottom-up). Each one arrives with its own tests; see docs/architecture.md.
 # -----------------------------------------------------------------------------
 
-castlemist_add_layer(native DEPS ext::json)
+# core is the dependency-free bottom layer: byte readers, packfile traversal,
+# text, env hooks. It includes nothing from native. native sits on core so its
+# parsers can use the checked readers (castlemist::core::Bytes); the edge is
+# declared here rather than relied on through include paths, so the shared
+# (DLL) and static link orders both see it.
+castlemist_add_layer(core)
 
-castlemist_add_layer(core   DEPS castlemist::native)
+castlemist_add_layer(native DEPS castlemist::core ext::json)
 
 # fx: the GW2 client's effect maths (particles, streaks, lightning) as pure functions.
 castlemist_add_layer(fx     DEPS castlemist::core)
@@ -113,15 +125,16 @@ castlemist_add_layer(format DEPS castlemist::core castlemist::native
                                  windowscodecs ole32 oleaut32 uuid)
 
 # character talks to the public GW2 API (WinHTTP) and resolves a character's
-# equipment through format's content map. No UI dependency.
-castlemist_add_layer(character DEPS castlemist::format ext::json winhttp)
+# equipment through format's content map. No UI dependency. crypt32: DPAPI for
+# the protected API key store (key_vault, KEY1); shell32/ole32: %APPDATA%.
+castlemist_add_layer(character DEPS castlemist::format ext::json winhttp crypt32 shell32 ole32)
 
 # db also builds the index (index_builder), which reads the archive directly and
 # resolves chunk struct variants from the JSON template.
 castlemist_add_layer(db     DEPS castlemist::core castlemist::native ext::sqlite ext::json)
 
 castlemist_add_layer(media  DEPS castlemist::core castlemist::native
-                                 ext::drlibs ext::stb ext::bink2
+                                 ext::drlibs ext::stb
                                  winmm version)
 
 # extract now also consults the gw2index DB (castlemist::db::lookup) to route
@@ -150,7 +163,8 @@ castlemist_add_layer(world DEPS castlemist::extract ext::json)
 # is for export_world_gltf, which writes a WorldScene (world never depends back).
 castlemist_add_layer(exportgltf DEPS castlemist::extract castlemist::world castlemist::fxsim ext::stb ext::json)
 # Recorded in the VRChat export's materials.json.
-target_compile_definitions(castlemist_exportgltf PRIVATE CASTLEMIST_VERSION_STRING="${PROJECT_VERSION}")
+target_compile_definitions(castlemist_exportgltf PRIVATE CASTLEMIST_VERSION_STRING="${PROJECT_VERSION}"
+    CASTLEMIST_AMAT_TWINS_JSON="${PROJECT_SOURCE_DIR}/tools/unity/Castlemist/Editor/Data/amat_twins.json")
 
 # npc: NPC catalogue (cntc pack reader + catalogue) on top of extract/exportgltf.
 castlemist_add_layer(npc DEPS castlemist::extract castlemist::exportgltf castlemist::ripper ext::json)
@@ -162,6 +176,18 @@ castlemist_add_layer(skillfx DEPS castlemist::extract castlemist::exportgltf cas
 # dye baking and atlas cropping on top of extract + exportgltf.
 castlemist_add_layer(ripper DEPS castlemist::character castlemist::extract castlemist::exportgltf
                                  castlemist::format castlemist::db ext::json ext::stb)
+# The commit the ripper was built from (avatar manifest castlemistCommit), regenerated
+# on every build; see cmake/BuildCommit.cmake. Only src/ripper/build_commit.cpp includes it.
+find_package(Git QUIET)
+set(CASTLEMIST_BUILD_COMMIT_H "${CMAKE_BINARY_DIR}/generated/ripper/castlemist_build_commit.h")
+add_custom_target(castlemist_build_commit
+    COMMAND "${CMAKE_COMMAND}" "-DSOURCE_DIR=${PROJECT_SOURCE_DIR}" "-DOUTPUT=${CASTLEMIST_BUILD_COMMIT_H}"
+            "-DGIT_EXECUTABLE=${GIT_EXECUTABLE}" -P "${PROJECT_SOURCE_DIR}/cmake/BuildCommit.cmake"
+    BYPRODUCTS "${CASTLEMIST_BUILD_COMMIT_H}"
+    COMMENT "castlemist build commit"
+    VERBATIM)
+add_dependencies(castlemist_ripper castlemist_build_commit)
+target_include_directories(castlemist_ripper PRIVATE "${CMAKE_BINARY_DIR}/generated/ripper")
 
 # render reads exportgltf's material rules (profile_for, alpha_tested,
 # decode_blend) so the map view's prop alpha modes match the glTF export.
@@ -231,6 +257,13 @@ endif()
 
 if (CASTLEMIST_BUILD_TOOLS AND EXISTS "${PROJECT_SOURCE_DIR}/tools/CMakeLists.txt")
     add_subdirectory(tools)
+elseif (CASTLEMIST_HAVE_BGFX)
+    # tools/CMakeLists.txt registers gw2bgfx_selftest; without it the bgfx tree alone adds no test.
+    castlemist_gate_omit("gw2bgfx_selftest" "CASTLEMIST_BUILD_TOOLS is OFF")
+endif()
+
+if (CASTLEMIST_BUILD_TESTS)
+    castlemist_gate_write()
 endif()
 
 if (CASTLEMIST_BUILD_DOCS)

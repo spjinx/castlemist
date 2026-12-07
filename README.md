@@ -16,14 +16,53 @@ Win32 + Direct3D 11, C++20, built with MinGW-w64.
 > reverse-engineering notes this is all built on. This repository is
 > [Shelby Jenkins](https://github.com/spjinx)'s fork, which adds the Character
 > Ripper, the VRChat export, glTF export, and game names and chat links in the
-> browser.
-> See [What came from where](#what-came-from-where).
+> browser. See [What came from where](#what-came-from-where).
 
 ![castlemist with game names in the file list and the Game content panel](docs/assets/screenshot-names.png)
 
 The Astralaria skin model. The file list is sorted by in-game name, and the
 right-hand panel shows what uses the model: skin 6506 "Astralaria" with its chat
 link `[&CmoZAAA=]`, and every item that unlocks it.
+
+## Install (prebuilt release)
+
+1. Download `castlemist-v0.5.0-windows-x64.zip` from the
+   [Releases page](https://github.com/spjinx/castlemist/releases).
+2. Unzip it anywhere you can write to (your Documents or `C:\castlemist`, not
+   `Program Files`). castlemist keeps its caches beside `castlemist.exe`.
+3. Run `castlemist.exe`. There is no installer and nothing to uninstall: delete
+   the folder to remove it.
+
+**You need:**
+
+- Windows 10 or 11, 64-bit, and a graphics card with Direct3D 11.
+- Your own Guild Wars 2 install. castlemist reads its `Gw2.dat` and ships none
+  of the game's files.
+- Optional: a GW2 API key (scopes `account`, `characters`, `builds`) for the
+  Character Ripper; [Blender](https://www.blender.org/) 4.x for the VRChat and
+  world `.fbx` exports; Unity with the packages in `tools/unity` (in the source
+  code download on the same release page) to import worlds and avatars.
+
+Cinematics play through the `bink2w64.dll` from your own Guild Wars 2 install;
+castlemist ships no Bink files. [getting-started.md §9](docs/getting-started.md#9-extras-optional)
+says how to get it out of your `Gw2.dat`.
+
+**First run:**
+
+1. **File > Open .dat...** and pick your `Gw2.dat`. Textures, sounds, strings
+   and videos preview right away.
+2. Make the struct template once ([docs/struct-template.md](docs/struct-template.md)).
+   The scripts are in the zip's `tools\structs`, and the Ghidra one writes
+   `gw2_packfile.json` straight into the zip's `dumps\packfile\`, where
+   castlemist finds it. Models, maps and materials need it.
+3. **File > Build Index DB from .dat...** with the template loaded (it loads the
+   first time you click a model, or use **File > Load Struct JSON...**), and save it as
+   `dumps\index\gw2_index.db` in the castlemist folder. It opens by itself after
+   that.
+4. **Tools > Download all game names**. Building the index starts it for you.
+
+[docs/getting-started.md](docs/getting-started.md) walks through each step, and
+[docs/release-notes/v0.5.0.md](docs/release-notes/v0.5.0.md) lists what is new.
 
 ## Character Ripper *(fork)*
 
@@ -48,8 +87,8 @@ wearing to skins, dyes and dat files. From there:
 
 ![Edit look](docs/assets/screenshot-look.png)
 
-API keys are stored locally in plain JSON and sent only to
-`api.guildwars2.com`. Everything the model is built from comes from your own
+API keys are stored locally, encrypted for your Windows account, and sent only
+to `api.guildwars2.com`. Everything the model is built from comes from your own
 Gw2.dat.
 
 ## Game names and chat links *(fork)*
@@ -80,6 +119,24 @@ limit, which takes a while the first time. Building an index runs it
 automatically. After that, browsing and searching never wait on the network.
 Without it, names are fetched for the rows you scroll to.
 
+### Guessed names
+
+Most models are not the asset of anything the API names, so their Name cell
+would stay blank. castlemist guesses one from what the file itself says and
+shows it in grey with a `~`, so it never passes for a real name:
+
+- an artist's material or mesh label, such as `~ bow`;
+- another model it shares rare textures with, which a skin names:
+  `~ like: Verdant Bow`, or `~ bow (like: Verdant Bow)` with a label as well;
+- the maps that place it: `~ prop from Lion's Arch`, `~ prop in 4 maps`;
+- its shape and rig: `~ worn piece (female body rig)`, `~ large prop`.
+
+The info panel's **Name guess** section says what each guess was based on.
+Guesses are never saved, searched or exported. The shared-texture and map clues
+come from the index: an index built before 0.5.0 upgrades in about a minute and a
+half with **File > Build Index DB from .dat...** (or `gw2index --template`) while
+the struct template is loaded.
+
 ## What it previews
 
 | | |
@@ -91,10 +148,12 @@ Without it, names are fetched for the rows you scroll to.
 
 ![castlemist previewing a model from Gw2.dat](docs/assets/screenshot-model.png)
 
-Models (MODL) are shown with their materials resolved, LODs, skeleton and
-embedded animation, cloth, and the transform gizmo. A "Game 1:1" surface renders
-them with the engine's own shaders. Maps, audio banks and Bink cinematics have
-their own previews.
+Models (MODL) are shown with their materials resolved, skeleton and embedded
+animation, cloth, and the transform gizmo. The LOD box shows one level at a time
+(LOD 0, 1, ... and the far stand-ins the game swaps in at a distance), and
+**Side by side** draws every level in a row. A "Game 1:1" surface renders them
+with the engine's own shaders, with the stand-ins hidden. Maps, audio banks and
+Bink cinematics have their own previews.
 
 Every panel is driven by what the extractor detected, so an unrecognised entry
 falls back to a hex view rather than an error. The right-hand pane always shows
@@ -116,10 +175,11 @@ a light base and a dark one on a dark base.
 ## Getting started
 
 New to castlemist? **[docs/getting-started.md](docs/getting-started.md)** goes
-from a fresh PC to searching the archive by item name: installing the
-toolchain, fetching the libraries with one script, building, generating the
-struct template with Ghidra ([docs/struct-template.md](docs/struct-template.md)),
-building the index, and downloading the game names. After that,
+from a fresh PC to searching the archive by item name: the prebuilt release or
+a build from source (installing the toolchain, fetching the libraries with one
+script, building), then generating the struct template with Ghidra
+([docs/struct-template.md](docs/struct-template.md)), building the index, and
+downloading the game names. After that,
 [docs/using-castlemist.md](docs/using-castlemist.md) tours every panel and
 [docs/troubleshooting.md](docs/troubleshooting.md) covers what goes wrong.
 
@@ -135,9 +195,11 @@ Or open an archive, and optionally an entry, straight away:
 castlemist.exe "C:/Program Files (x86)/Steam/steamapps/common/Guild Wars 2/Gw2.dat" 2871
 ```
 
-The second argument is a **baseId**. The ids in
+The second argument is a **baseId** (MFT index + 1), and baseIds move with
+every patch. The ids in
 [`docs/research/curated-test-ids.txt`](docs/research/curated-test-ids.txt) are
-baseIds; mixing them up with fileIds is the usual reason a known-good id
+**fileIds**, which do not; look one up in `gw2_index.db`'s `file_ids` table to
+get today's baseId. Mixing the two up is the usual reason a known-good id
 resolves to something unexpected.
 
 The command-line tool covers the same ground headlessly, for example:
@@ -155,8 +217,8 @@ gw2dat_cli character-assemble --manifest m.json --dat Gw2.dat --out char.glb
 | `src/`      | the application, one directory per layer (see below)                 |
 | `include/`  | public headers, always included as `castlemist/<layer>/<file>.h`      |
 | `tests/`    | unit tests, one file per layer, run with `ctest`                     |
-| `tools/`    | standalone dump / convert / probe utilities (indexer, dat CLI, shader and strs extractors, the Blender VRChat script, in-process hooks) |
-| `mcp/`      | Model Context Protocol servers exposing the dat, the index and RenderDoc captures to an agent |
+| `tools/`    | standalone dump / convert / probe utilities (indexer, dat CLI, shader and strs extractors, the Blender scripts, the Unity world and avatar importers, the test gate, in-process hooks) |
+| `mcp/`      | Model Context Protocol servers exposing the dat, the index and RenderDoc captures to any MCP client |
 | `docs/`     | architecture, build and testing guides plus the reverse-engineering notes |
 | `dumps/`    | where the tools write their output (untracked; generate your own)    |
 | `external/` | third-party libraries (untracked; see `external/README.md`)          |
@@ -216,6 +278,16 @@ Presets: `debug`, `relwithdebinfo` (both DLL layers), `release`, `minsizerel`
 pitfall that shows up as `0xC0000139` at startup, are in
 [`docs/building.md`](docs/building.md).
 
+Before sending a change, run the data-free test gate. It builds the commit in a
+fresh folder and runs every test that needs no game data:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File tools\gate\run_gate.ps1 -ExternalDir C:\path\to\external
+```
+
+[`docs/testing.md`](docs/testing.md#verification-gates) has the Real Data gate
+too, for changes that read the archive.
+
 ## Where the knowledge is
 
 castlemist is the readable form of a long reverse-engineering effort: the
@@ -232,15 +304,17 @@ Ripper are in [`docs/superpowers/`](docs/superpowers).
 | | |
 | --- | --- |
 | **Ridwan Hidayatullah**, original author ([upstream](https://github.com/R-Hidayatullah/castlemist)) | The archive explorer and everything under it: dat/MFT reading, the method-0 codec, ATEX/MODL/granny decoding, the format dispatcher and previews, the Direct3D renderers, the "Game 1:1" bgfx surface, the cloth solver, maps, audio and Bink playback, the gw2index indexer, the MCP servers, the chat-link decoder, the first content-map (cntc) parser, and the research notes. |
-| **Shelby Jenkins**, this fork | The `character`, `ripper` and `exportgltf` layers: the Character Ripper and its dialogs, character assembly, dyes and looks, the VRChat export, glTF model/map export with material baking, the content map's item/skin links, skin tokens and colour palettes, and game names and chat links across the browser. |
+| **Shelby Jenkins**, this fork | The `character`, `ripper` and `exportgltf` layers: the Character Ripper and its dialogs, character assembly, dyes and looks, the VRChat export, glTF model/map export with material baking, the content map's item/skin links, skin tokens and colour palettes, and game names and chat links across the browser. Later: the world export with its Blender and Unity importers, skill effects and the particle browser, the Map, Materials and Texture Gallery windows, the LOD viewer, guessed names, and the test gate. |
 
 Third-party libraries, each under its own licence: [nlohmann/json](https://github.com/nlohmann/json),
 [SQLite](https://sqlite.org), [stb](https://github.com/nothings/stb),
 [dr_libs](https://github.com/mackron/dr_libs),
 [libjpeg-turbo](https://github.com/libjpeg-turbo/libjpeg-turbo),
 [libwebp](https://chromium.googlesource.com/webm/libwebp),
-[GLM](https://github.com/g-truc/glm), [xatlas](https://github.com/jpcy/xatlas),
-and the Bink 2 headers. See [`external/README.md`](external/README.md).
+[GLM](https://github.com/g-truc/glm) and [xatlas](https://github.com/jpcy/xatlas).
+See [`external/README.md`](external/README.md). Cinematics play through the
+`bink2w64.dll` inside your own Guild Wars 2 install; castlemist ships no Bink
+files.
 
 ## Licence
 

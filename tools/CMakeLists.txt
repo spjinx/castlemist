@@ -35,7 +35,8 @@ endfunction()
 # -----------------------------------------------------------------------------
 castlemist_add_tool(gw2index
     SOURCES gw2index/gw2index.cpp
-    DEPS    castlemist::db)
+    # extract: the clue reader (read_index_clues) the build fills the clue tables with.
+    DEPS    castlemist::db castlemist::extract shell32)   # shell32: CommandLineToArgvW (UTF-8 --out, T09b-F12)
 
 # -----------------------------------------------------------------------------
 # gw2dat_cli -- extract, decompress, decode and re-compress single entries
@@ -46,6 +47,11 @@ castlemist_add_tool(gw2index
 castlemist_add_tool(gw2dat_cli
     SOURCES gw2dat_cli/main.cpp
     DEPS    castlemist::native castlemist::character castlemist::ripper castlemist::db castlemist::world castlemist::npc castlemist::skillfx castlemist::fxsim ext::json ext::stb shell32)
+# main.cpp's object passed COFF's 65535 sections (71525 on 2026-11-08): without big-obj the section indices
+# wrap and the link fails with "undefined reference to .refptr.std::runtime_error::~runtime_error".
+if (CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+    target_compile_options(gw2dat_cli PRIVATE -Wa,-mbig-obj)
+endif()
 
 # -----------------------------------------------------------------------------
 # world_measure_terrain / world_measure_materials -- the measurement programs

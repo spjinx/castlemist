@@ -50,7 +50,46 @@ CM_TEST(bytes, u32_is_little_endian) {
 ```
 
 `CHECK`, `CHECK_FALSE`, `CHECK_EQ`, `CHECK_NE`, `CHECK_NEAR`, and `SKIP(reason)`
-for a missing fixture. A skipped test is not a failure.
+for a missing fixture. A skipped test is not a failure when you run it by hand.
+
+A skip also says why, which the [verification gates](#verification-gates) check:
+`SKIP_NO_DATA` (no Gw2.dat, index, template, Bink DLL or arcdps log), `SKIP_OPT_IN` (a run
+its own variable must ask for), `SKIP_NO_DEVICE` (no window, or no D3D11 device at all) and
+plain `SKIP` (anything else). The Data-free gate accepts only data and opt-in skips; the Real
+Data gate only opt-in. A render test whose `WorldView::create` fails after its device was
+created fails rather than skips (`tests/render_view_device.h`).
+
+Every executable takes the same command line (`tests/framework/test_main.cpp`):
+
+| Option | Effect |
+|---|---|
+| `filter ...` | Run the cases whose `group.name` contains any of the filters. |
+| `--group=<g>` | Run group `<g>` exactly. |
+| `--exclude-group=<g>` | Never run group `<g>`. |
+| `--exclude=<s>` | Never run a case whose `group.name` contains `<s>` (a substring, like a filter). |
+| `--require-match` | Fail when nothing matches, and when any one selector matches nothing. |
+| `--list` | Print every `group.name` and run nothing. |
+
+Two changes from before the gates, made on purpose: a second filter now widens the selection
+(it used to be ignored), and an unknown `--option`, an empty filter or an empty `--group=`
+value is a usage error with exit 2 (an unknown `--x` used to be taken as a filter). Exit codes:
+0 pass, 1 a case or a gate rule failed, 2 usage, 3 the gate could not run, 4 the gate report
+could not be written. The report is rewritten after every case, and a virus scanner or the
+indexer may hold it or its temporary file for a moment: that (a sharing violation, or a name
+still being deleted) is waited out for up to 2 s before it counts as exit 4. What waiting cannot
+fix fails at once with the OS's reason: a folder or a read-only file at the report's name, a
+report folder that is a file or missing, a full disk. An access denied that could be either a
+handle or permissions is probed once; one it cannot explain is retried within the same 2 s. A
+failed write removes its `.tmp` (or names it when it cannot), and the first failure stands: a
+later report that is written still exits 4, and is tried once, without waiting again.
+
+`cm_test_dat` runs as four CTest entries (`dat_extract`, `dat_world_export`, `dat_bink`,
+`dat_index_clues`) and `cm_test_world_dat` as three (`world_dat_zones`,
+`world_dat_materials_water`, `world_dat`), so the Real Data gate can run them side by side.
+
+A CTest entry that matches its output with `PASS_REGULAR_EXPRESSION` must also check its
+exit code, which that property ignores: register it with `castlemist_add_checked_test`
+(`tests/expect_exit.cmake`). Configure fails on one that does not.
 
 ### Tests that need real data
 
@@ -62,14 +101,77 @@ absent, so the suite stays green on a machine without a game install.
 | `GW2_TEST_DAT` | `C:\Program Files (x86)\Steam\steamapps\common\Guild Wars 2\Gw2.dat` |
 | `GW2_TEST_INDEX_DB` | `dumps/index/gw2_index.db` |
 | `GW2_TEST_TEMPLATE` | `dumps/packfile/gw2_packfile.json` |
+| `GW2_BINK_DLL` | beside the exe, then `dumps/binaries/bink2w64.dll` climbing from the exe and from the working directory |
+| `GW2_TEST_ARCDPS_LOG` | none: `skillfx.evtc_reads_real_zevtc` skips without it (the owner's Standard Kitty Golem `.zevtc` of 2026-10-22) |
 
-Both defaults are found by climbing from `build/<preset>/bin/` to the
+The `dumps/` defaults are found by climbing from `build/<preset>/bin/` to the
 repository root, so a normal `ctest --preset debug` picks them up with no setup.
+In the Data-free gate none of the defaults is looked at.
+
+The shader tests (`dxbc_ir.*`, `dxbc_slice.*`, `shader_recipe_fixtures.*`) read the
+colour, vertex and prepass shaders of 13 real materials from `tests/data/amat/<AMAT>/`
+(`tests/amat_fixtures.h`). Those files are extracted from `Gw2.dat`, so the public
+repository does not include them. Without them these cases skip as missing data;
+`GW2_TEST_AMAT_DIR` points them at a copy of the folder elsewhere (`gw2dat_cli amat
+<id> --out-dir` writes the `.bgfxsh` files, one folder per material). A folder that is
+there but is missing a file fails the case.
 
 The curated entry ids they assert against are in
 `docs/research/curated-test-ids.txt`. They are
-**baseIds** (MFT index + 1), not fileIds — mixing the two up is the most common
-reason a "known good" id suddenly resolves to something else.
+**fileIds**, each with the type it must be: a fileId survives game patches,
+while a baseId (MFT index + 1) moves with every patch that reorders the archive.
+Real-data tests resolve a fixture through `FIXTURE_ROW` in
+`tests/framework/gw2_fixture.h`, which fails the test, naming the fileId and
+both types, when the fileId is missing or is not the expected type.
+
+## Verification gates
+
+`tools/gate/run_gate.ps1` runs the whole suite at one commit and writes a report
+(`gate-report.md` and `gate-report.json`). It exports the commit with `git archive`
+into a new folder, configures the `debug` preset in a fresh build tree there, builds
+it and runs CTest, so uncommitted changes and ignored files are not tested. The exit
+code is 0 for pass, 1 for fail and 2 when the gate could not run.
+
+**Data-free gate** (the default): no game data reachable. The `GW2_TEST_*` variables
+are cleared and the fixtures do not look in their default places either, so a run
+inside a checkout with a `dumps/` folder stays data-free. Data and opt-in skips are
+expected; anything else that skips fails the gate.
+
+```powershell
+powershell -ExecutionPolicy Bypass -File tools\setup\fetch_externals.ps1 -Dest C:\path\to\external
+powershell -ExecutionPolicy Bypass -File tools\gate\run_gate.ps1 -ExternalDir C:\path\to\external
+```
+
+**Real Data gate**: every test against your own data. It needs all five inputs; only
+opt-in skips are expected.
+
+```powershell
+$env:GW2_TEST_DAT        = 'C:\...\Guild Wars 2\Gw2.dat'
+$env:GW2_TEST_INDEX_DB   = 'C:\...\dumps\index\gw2_index.db'
+$env:GW2_TEST_TEMPLATE   = 'C:\...\dumps\packfile\gw2_packfile.json'
+$env:GW2_BINK_DLL        = 'C:\...\dumps\binaries\bink2w64.dll'
+$env:GW2_TEST_ARCDPS_LOG = 'C:\...\arcdps.cbtlogs\<boss>\<log>.zevtc'
+$env:GW2_TEST_AMAT_DIR   = 'C:\...\amat'   # only for a tree without tests/data/amat
+powershell -ExecutionPolicy Bypass -File tools\gate\run_gate.ps1 -Mode realdata -ExternalDir C:\path\to\external
+```
+
+Use a copy of the index, not the one castlemist has open. Close the game: it locks
+the archive.
+
+Useful options: `-Rev <commit>` tests another commit, `-OutDir` picks the report
+folder (it must not exist; the default is `build/gate/<mode>-<sha>-<time>/`),
+`-TempDir` the folder under which the run makes its own `TMP`/`TEMP` (keep it short,
+at most 100 characters with the run's own child folder, and outside every castlemist
+checkout), `-CleanOnPass` removes the source export and build tree after a pass,
+`-Jobs` sets the parallelism, and `-AllowDeviceSkips` accepts "no D3D11 device"
+skips on a machine without one. `-InPlace` tests the working tree instead; its
+report is marked diagnostic.
+
+Every library in `external/` must match `tools/setup/externals.lock.json`; a
+copy fetched with `fetch_externals.ps1 -Dest` into its own folder does. The report
+records the commit, the toolchain and MSYS2 packages, each library's digest, the
+real-data inputs, and every suite's pass, fail and skip counts with each skip's
+reason.
 
 ## Headless hooks
 

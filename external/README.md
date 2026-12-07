@@ -5,20 +5,29 @@ no vendored copies scattered through `src/`, no system-wide include paths. If a
 build error mentions a library, the fix is in this directory.
 
 The contents are **not tracked in git** (see the top of `.gitignore`): they are
-hundreds of megabytes of code maintained upstream. Two subdirectories are the
-exception, because castlemist owns them rather than merely using them:
+hundreds of megabytes of code maintained upstream. One subdirectory is the
+exception, because castlemist owns it rather than merely using it:
 
 | tracked           | why                                                            |
 | ----------------- | -------------------------------------------------------------- |
-| `bink2-2.7d/`     | the only header version ABI-compatible with GW2's own `bink2w64.dll` |
 | `jpegcfg/`        | hand-written libjpeg-turbo build configuration                  |
+
+Bink needs nothing here: castlemist declares the part of the Bink 2.7 binary
+interface it calls in its own `src/media/bink_interop.h` and loads the
+`bink2w64.dll` from the user's own Guild Wars 2 install at run time. No Bink
+file is distributed with castlemist.
 
 `cmake/Externals.cmake` turns each entry below into a real CMake target and
 fails at configure time, by name, if one is missing.
 
 **To fetch them all:** `powershell -ExecutionPolicy Bypass -File tools\setup\fetch_externals.ps1`
 (add `-WithBgfx` for the bgfx / bx / bimg trio). It puts each library in the
-folder named below, at the pinned version, and skips anything already present.
+folder named below, at the commit `tools/setup/externals.lock.json` pins, and
+checks the download's SHA-256 and the unpacked tree's digest against the lock
+before using it. A library already present is checked too: one that matches is
+left alone, one that does not stops the script (`-Replace` fetches it again,
+`-Verify` only checks). Every file counts, stray build or editor folders
+included. The verification gates refuse an `external/` that does not match.
 
 **After a re-fetch, rebuild clean.** Build every existing build tree once with
 `cmake --build build/<preset> --clean-first` (the main checkout's and every
@@ -28,8 +37,8 @@ compiled against the previous headers is left. Without the stamp, Expand-Archive
 keeps the zip's own dates (2025 for `json.hpp`), ninja rebuilt nothing, and the
 stale objects mixed two versions of nlohmann::json's inline lexer under one
 mangled name: a test crashed inside `json::parse(std::ifstream&)` (world-foliage
-final review, I3). `stb-master/` and `dr_libs-master/` follow upstream `master`,
-so a re-fetch can change them too.
+final review, I3). `stb-master/` and `dr_libs-master/` keep their folder names
+but are pinned to one `master` commit each, like the rest.
 
 ## Required to build castlemist
 
@@ -37,14 +46,13 @@ so a re-fetch can change them too.
 | ------------------------ | ------- | ------------------ | ------------------------------------------------- |
 | `nlohmann-json/`         | 3.x     | `native`           | https://github.com/nlohmann/json                  |
 | `sqlite3/`               | 3.x     | `db`, `tools/gw2index` | https://sqlite.org/download.html (amalgamation) |
-| `stb-master/`            | master  | `format`, `media`  | https://github.com/nothings/stb                   |
-| `dr_libs-master/`        | master  | `media`            | https://github.com/mackron/dr_libs                |
+| `stb-master/`            | master 2c980bb598 | `format`, `media`  | https://github.com/nothings/stb         |
+| `dr_libs-master/`        | master dfe8377631 | `media`            | https://github.com/mackron/dr_libs      |
 | `libjpeg-turbo-3.2.0/`   | 3.2.0   | `format`           | https://github.com/libjpeg-turbo/libjpeg-turbo    |
 | `libwebp-1.6.0/`         | 1.6.0   | `format`           | https://chromium.googlesource.com/webm/libwebp    |
 | `glm-1.0.3/`             | 1.0.3   | `sim`              | https://github.com/g-truc/glm                     |
 | `xatlas/`                | f700c7790a (2022-07-25) | `render` | https://github.com/jpcy/xatlas (source/xatlas/xatlas.{h,cpp}) |
 | `imgui-1.91.8/`          | 1.91.8  | `ui` (Materials window) | https://github.com/ocornut/imgui           |
-| `bink2-2.7d/`            | 2.7d    | `media`            | tracked here                                      |
 | `jpegcfg/`               | --      | `format`           | tracked here                                      |
 
 Only the source trees are needed; none of these are built with their own build
@@ -62,8 +70,8 @@ reference), `EMotionFX3_*`, `PathEngine_SDKBase_06_04/`, `bcdec-main/`,
 
 `glad33extcore/`, `glfw-3.4.bin.WIN64/`, `imgui-docking/`, `ImGuizmo-master/`,
 `libogg-*`, `libvorbis-*`, `libpng-*`, `miniaudio-*`, `minimp3-master/`,
-`mpg123-*`, `zlib-1.3.2/`, `libwebp-1.6.0-windows-x64/`, `bink2/` (the newer
-SDK -- see `bink2-2.7d/README.md` for why it is *not* the one to use).
+`mpg123-*`, `zlib-1.3.2/`, `libwebp-1.6.0-windows-x64/`, `bink2/` (a Bink SDK;
+castlemist does not build against it).
 
 Left in place deliberately: they are the shortlist for features that are
 half-researched (OpenGL preview backend, an ImGui tools shell, the vorbis path
