@@ -16,7 +16,9 @@
 
 #include "castlemist/character/manifest.h"
 #include "castlemist/extract/model_types.h"
+#include "castlemist/ripper/clip_rebase.h"
 #include "castlemist/ripper/assemble.h"
+#include "castlemist/ripper/avatar_manifest.h"
 
 namespace castlemist::ripper {
 
@@ -27,14 +29,32 @@ std::string humanoid_name(const std::string& gw2_joint);
 /// In place: VRChat face keys, meshes merged per material, joints renamed
 /// (humanoid names, then every other joint without its "bone:" / ':' prefix,
 /// kept unique). Returns the PhysBone chain roots (renamed) -- hair, cloth,
-/// stems and back-item bones.
-std::vector<std::string> make_vrchat_ready(ModelPreview& model);
+/// stems and back-item bones. `prep`, when given, receives the joint map, the
+/// chains with their members, the eyes and the actionpoints (avatar manifest);
+/// it changes nothing in the model. `keep_joints` (GW2 names) survive the prune
+/// even when unweighted -- e.g. kVrchatActionpoints; empty = the old behaviour.
+/// The model's clips are rebased onto the folded skeleton (ripper/clip_rebase.h): every kept
+/// joint keeps the world transform the clip gave it; `clips`, when given, receives that report.
+/// Tracks of joints the prepared skeleton lacks are then dropped, and the rest renamed with
+/// their joints, so every remaining track animates the joint it was authored for.
+std::vector<std::string> make_vrchat_ready(ModelPreview& model, VrchatPrep* prep = nullptr,
+                                           const std::vector<std::string>& keep_joints = {},
+                                           ClipRebaseReport* clips = nullptr);
+
+/// The body's weapon and hand actionpoints (holsters, grips) that
+/// AssemblyOptions::vrchat_keep_actionpoints keeps as AP_* joints.
+extern const std::vector<std::string> kVrchatActionpoints;
 
 /// Writes the atlas materials' maps as PNGs into "<glb stem> Textures" beside
 /// `glb_path` (UTF-8), laid out for Unity / Poiyomi: "<Material> - BaseColor",
 /// "- Normal", "- Emission", "- MetallicSmoothness" (R = metal, A = smoothness)
 /// and "- Detail". Returns the folder, or empty when nothing was written.
-std::string write_vrchat_maps(const ModelPreview& model, const std::string& glb_path);
+/// `written`, when given, receives (material name, file name) per file written
+/// successfully; a file that could not be written is not listed, and `error`, when
+/// given, receives the first such failure ("cannot write <path>"); empty = none.
+std::string write_vrchat_maps(const ModelPreview& model, const std::string& glb_path,
+                              std::vector<std::pair<std::string, std::string>>* written = nullptr,
+                              std::string* error = nullptr);
 
 struct VrchatOptions {
     std::string blender_exe;  // empty: find_blender(); none found -> .glb only
@@ -45,13 +65,16 @@ struct VrchatReport {
     bool ok = false;
     std::string error;
     std::string glb, fbx, notes;  // written files (fbx empty when Blender didn't run)
+    std::string avatar_manifest;  // <name>.avatar.json (empty when it could not be written: ok is then
+                                  // false and error names it)
     std::string blender;          // the Blender used, or why none
     std::vector<std::string> physbone_chains;
     size_t meshes = 0, materials = 0, joints = 0;
     AssemblyReport assembly;
 };
 
-/// Writes <out_dir>/<name>.glb (+ .fbx via Blender) and <name> VRChat setup.txt.
+/// Writes <out_dir>/<name>.glb (+ .fbx via Blender), <name> VRChat setup.txt and
+/// <name>.avatar.json (ripper/avatar_manifest.h).
 /// `options` supplies the look (apply_look) and weapons; metres and the VRChat
 /// preparation are forced on. `out_dir` is UTF-8.
 VrchatReport export_vrchat(const character::CharacterManifest& manifest, const std::string& dat_path,

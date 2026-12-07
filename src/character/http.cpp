@@ -1,5 +1,7 @@
 #include "castlemist/character/http.h"
 
+#include "castlemist/character/key_source.h"
+
 #include <cstdio>
 #include <memory>
 
@@ -60,11 +62,24 @@ HttpResponse WinHttpClient::get(const std::string& url, const Headers& headers) 
                                       WINHTTP_DEFAULT_ACCEPT_TYPES, flags));
     if (!request) return failure("opening the request");
 
+    // The headers carry the API key (Authorization): built in one allocation (a UTF-16 string is
+    // never longer than its UTF-8 source) and wiped once WinHTTP has them (T09b-F04).
     std::wstring hdrs;
-    for (const auto& [k, v] : headers) hdrs += widen(k) + L": " + widen(v) + L"\r\n";
-    if (!WinHttpSendRequest(request.get(), hdrs.empty() ? WINHTTP_NO_ADDITIONAL_HEADERS : hdrs.c_str(),
-                            hdrs.empty() ? 0 : static_cast<DWORD>(-1), WINHTTP_NO_REQUEST_DATA, 0, 0, 0))
-        return failure("sending the request");
+    size_t want = 0;
+    for (const auto& [k, v] : headers) want += k.size() + v.size() + 4;
+    hdrs.reserve(want);
+    for (const auto& [k, v] : headers) {
+        std::wstring wv = widen(v);
+        hdrs += widen(k);
+        hdrs += L": ";
+        hdrs += wv;
+        hdrs += L"\r\n";
+        secure_wipe(wv);
+    }
+    const BOOL sent = WinHttpSendRequest(request.get(), hdrs.empty() ? WINHTTP_NO_ADDITIONAL_HEADERS : hdrs.c_str(),
+                                         hdrs.empty() ? 0 : static_cast<DWORD>(-1), WINHTTP_NO_REQUEST_DATA, 0, 0, 0);
+    secure_wipe(hdrs);
+    if (!sent) return failure("sending the request");
     if (!WinHttpReceiveResponse(request.get(), nullptr)) return failure("receiving the response");
 
     DWORD status = 0, len = sizeof status;

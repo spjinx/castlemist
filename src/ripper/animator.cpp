@@ -157,6 +157,7 @@ AnimatorPlan plan_animator(const model::AnimMachine& machine, const std::vector<
                 t.flags = a.flags;
                 if (a.kind == Action::PlayAnimation && a.sequence) {
                     t.sequence = a.sequence;
+                    t.playFlags = a.flags;
                     t.clip = resolve(a.sequence, false);
                 }
             }
@@ -167,6 +168,144 @@ AnimatorPlan plan_animator(const model::AnimMachine& machine, const std::vector<
     plan.clips.assign(used.begin(), used.end());
     plan.missing.assign(missing.begin(), missing.end());
     return plan;
+}
+
+std::vector<AnimatorClipUse> animator_clip_uses(const AnimatorPlan& plan, const std::vector<uint64_t>& tokens) {
+    static const char* kFlagSource =
+        "PlayAnimation flags (0x10 = plays once; inferred from the data, docs/research/gw2-anim-blend-trees.md)";
+    std::vector<AnimatorClipUse> out;
+    auto token_of = [&](int clip) -> const uint64_t* {
+        return clip >= 0 && static_cast<size_t>(clip) < tokens.size() ? &tokens[static_cast<size_t>(clip)] : nullptr;
+    };
+    for (const AnimatorState& s : plan.states) {
+        const uint64_t* t = token_of(s.clip);
+        if (!t) continue;
+        AnimatorClipUse u;
+        u.token = *t;
+        u.stance = plan.stance;
+        u.exactStance = sequence_matches(fill_stance(s.sequence, plan.stance), *t);
+        u.role = "state";
+        u.name = s.name;
+        u.loop = (s.flags & 0x10) ? 0 : 1;
+        u.loopSource = kFlagSource;
+        out.push_back(std::move(u));
+    }
+    for (const AnimatorTransition& tr : plan.transitions) {
+        // The variant its own PlayAnimation flag asks for, as a state's (plan_animator's
+        // tr.clip is always the one-shot choice, which the ordinary exports keep).
+        const bool loops = (tr.playFlags & 0x10) == 0;
+        const int clip = tr.sequence ? find_clip(tr.sequence, tokens, plan.stance, loops) : tr.clip;
+        const uint64_t* t = token_of(clip);
+        if (!t) continue;
+        AnimatorClipUse u;
+        u.token = *t;
+        u.stance = plan.stance;
+        u.exactStance = sequence_matches(fill_stance(tr.sequence, plan.stance), *t);
+        u.role = "transition";
+        u.name = tr.from + " -> " + tr.to;
+        u.loop = loops ? 1 : 0;  // the playing action's flags, not a later options action's
+        u.loopSource = kFlagSource;
+        out.push_back(u);
+        // The plan's own clip (animator_json, the ordinary exports) when the flag asks for another:
+        // it is played here too, but what it does there the data does not say.
+        if (const uint64_t* p = clip != tr.clip ? token_of(tr.clip) : nullptr) {
+            u.token = *p;
+            u.exactStance = sequence_matches(fill_stance(tr.sequence, plan.stance), *p);
+            u.loop = -1;
+            u.loopSource.clear();
+            u.loopReason = "the animator plan plays this one-shot variant on the transition, but its PlayAnimation "
+                           "flags ask for a looping one (no 0x10); the research use names that variant instead";
+            out.push_back(std::move(u));
+        }
+    }
+    for (const auto& [role, clip] : plan.extras) {  // matched on the stance's own letter
+        const uint64_t* t = token_of(clip);
+        if (!t) continue;
+        AnimatorClipUse u;
+        u.token = *t;
+        u.stance = plan.stance;
+        u.exactStance = true;
+        u.role = role;
+        u.name = role;
+        out.push_back(std::move(u));  // no machine action: no flags, loop unknown
+    }
+    return out;
+}
+
+std::vector<int> research_extra_clips(const AnimatorPlan& plan, const std::vector<uint64_t>& tokens) {
+    std::vector<int> out;
+    for (const AnimatorTransition& tr : plan.transitions) {
+        if (!tr.sequence) continue;
+        // The variant animator_clip_uses names for this transition (the same find_clip call).
+        const int c = find_clip(tr.sequence, tokens, plan.stance, (tr.playFlags & 0x10) == 0);
+        if (c < 0 || c == tr.clip || std::find(plan.clips.begin(), plan.clips.end(), c) != plan.clips.end()) continue;
+        out.push_back(c);
+    }
+    std::sort(out.begin(), out.end());
+    out.erase(std::unique(out.begin(), out.end()), out.end());
+    return out;
+}
+
+EmoteParts resolve_emote_parts(uint64_t token, uint32_t intro_ms, uint32_t loop_ms, uint32_t outro_ms,
+                               const std::vector<uint64_t>& tokens) {
+    EmoteParts p;
+    auto exact = [&](uint64_t variant) {
+        const uint64_t want = (token & ~(0xFull << 60)) | (variant << 60);
+        for (size_t i = 0; i < tokens.size(); ++i)
+            if (tokens[i] == want) return static_cast<int>(i);
+        return -1;
+    };
+    if (intro_ms > 0) p.intro = exact(4);
+    if (loop_ms > 0) p.loop = exact(8);
+    if (outro_ms > 0) p.outro = exact(12);
+    if (p.intro >= 0 || p.loop >= 0) return p;
+    for (size_t i = 0; i < tokens.size() && p.fallback < 0; ++i)  // the clip the table names
+        if (tokens[i] == token) p.fallback = static_cast<int>(i);
+    if (p.fallback < 0) return p;
+    if (p.fallback == p.outro) {  // the table's token is the outro part itself: one role only
+        p.fallbackDuplicate = true;
+        return p;
+    }
+    const uint64_t variant = token >> 60;
+    if (variant == 0 && intro_ms > 0 && loop_ms == 0 && outro_ms == 0) {
+        p.fallbackRole = "intro";  // the plain clip, timed as an intro alone: a one-shot
+        return p;
+    }
+    auto ms = [](const char* part, uint32_t v) { return std::string(part) + " " + std::to_string(v) + " ms"; };
+    p.fallbackReason = "emote fallback: the table's own clip (variant " + std::to_string(variant) +
+                       "), no exact timed intro or loop clip; timing " + ms("intro", intro_ms) + ", " +
+                       ms("loop", loop_ms) + ", " + ms("outro", outro_ms) + " does not say which part it is";
+    return p;
+}
+
+std::vector<AnimatorClipUse> emote_clip_uses(const EmoteParts& parts, const std::string& label,
+                                             const std::vector<uint64_t>& tokens) {
+    std::vector<AnimatorClipUse> out;
+    auto add = [&](int c, const std::string& role, int loop, const std::string& source, const std::string& reason) {
+        if (c < 0 || static_cast<size_t>(c) >= tokens.size()) return;
+        AnimatorClipUse u;
+        u.token = tokens[static_cast<size_t>(c)];
+        u.role = role;
+        u.name = label;
+        u.loop = loop;
+        u.loopSource = source;
+        u.loopReason = reason;
+        out.push_back(std::move(u));
+    };
+    static const char* kPart = "emote table (emoc): the timed intro / loop / outro part's own clip (variant 4 / 8 / 12)";
+    add(parts.intro, "emote intro", 0, kPart, "");
+    add(parts.loop, "emote loop", 1, kPart, "");
+    add(parts.outro, "emote outro", 0, kPart, "");
+    if (parts.fallback >= 0 && !parts.fallbackDuplicate) {
+        if (parts.fallbackRole == "intro")
+            add(parts.fallback, "emote intro", 0,
+                "emote table (emoc), inferred: the table's own plain clip (variant 0), timed as an intro with no "
+                "loop or outro (a one-shot)",
+                "");
+        else
+            add(parts.fallback, "emote fallback", -1, "", parts.fallbackReason);
+    }
+    return out;
 }
 
 std::string clean_clip_name(const std::string& granny_name) {
@@ -254,7 +393,8 @@ nlohmann::json animator_json(const AnimatorPlan& plan, const std::vector<std::st
             {"missing", plan.missing}};
 }
 
-CharacterAnimator plan_character_animator(Gw2Dat& dat, const std::string& race_key, const std::string& stances, bool metres) {
+CharacterAnimator plan_character_animator(Gw2Dat& dat, const std::string& race_key, const std::string& stances, bool metres,
+                                          const std::vector<std::string>& extra_prefixes) {
     CharacterAnimator out;
     std::optional<composite::Composite> comp = load_composite(dat);
     const composite::CompositeRace* race = comp ? comp->race(race_key) : nullptr;
@@ -326,6 +466,7 @@ CharacterAnimator plan_character_animator(Gw2Dat& dat, const std::string& race_k
                 plan.clips.insert(std::upper_bound(plan.clips.begin(), plan.clips.end(), c), c);
         }
         for (int c : plan.clips) exportName(c);
+        for (AnimatorClipUse& u : animator_clip_uses(plan, rig->animClipTokens)) out.uses.push_back(std::move(u));
         out.plans.push_back(std::move(plan));
     }
     if (out.plans.empty()) {
@@ -355,17 +496,9 @@ CharacterAnimator plan_character_animator(Gw2Dat& dat, const std::string& race_k
             if (t == em.timings.end()) continue;
             // An emote is up to three clips, told apart by the token's variant nibble: 4 the
             // intro, 8 the loop, 12 the outro (each part's length is its clip's length).
-            auto part = [&](uint64_t variant) {
-                const uint64_t want = (em.token & ~(0xFull << 60)) | (variant << 60);
-                for (size_t i = 0; i < rig->animClipTokens.size(); ++i)
-                    if (rig->animClipTokens[i] == want) return static_cast<int>(i);
-                return -1;
-            };
-            int intro = t->intro > 0 ? part(4) : -1, loop = t->loop > 0 ? part(8) : -1, outro = t->outro > 0 ? part(12) : -1;
-            if (intro < 0 && loop < 0) {  // a one-shot under another variant: the clip the table names
-                for (size_t i = 0; i < rig->animClipTokens.size() && intro < 0; ++i)
-                    if (rig->animClipTokens[i] == em.token) intro = static_cast<int>(i);
-            }
+            const EmoteParts parts = resolve_emote_parts(em.token, t->intro, t->loop, t->outro, rig->animClipTokens);
+            // The ordinary JSON, as before: a fallback plays as the intro.
+            const int intro = parts.intro >= 0 ? parts.intro : parts.fallback, loop = parts.loop, outro = parts.outro;
             const int named = intro >= 0 ? intro : loop;
             if (named < 0) continue;
             const std::string label = emote_label(rig->animClips[static_cast<size_t>(named)].name);
@@ -375,6 +508,8 @@ CharacterAnimator plan_character_animator(Gw2Dat& dat, const std::string& race_k
                 exportName(c);
                 return nlohmann::json(names[static_cast<size_t>(c)]);
             };
+            // The research uses: exact parts by their part, a fallback only by what backs it.
+            for (AnimatorClipUse& u : emote_clip_uses(parts, label, rig->animClipTokens)) out.uses.push_back(std::move(u));
             out.json["emotes"].push_back({{"label", label},
                                           {"intro", clipOf(intro)},
                                           {"loop", clipOf(loop)},
@@ -383,6 +518,32 @@ CharacterAnimator plan_character_animator(Gw2Dat& dat, const std::string& race_k
                                           {"blendOut", t->blendOut}});
         }
     }
+    // Extra clips by name prefix (the rider's mounted set): exported as they are, no state plays them.
+    if (!extra_prefixes.empty()) {
+        out.json["extraClips"] = nlohmann::json::array();
+        for (size_t i = 0; i < rig->animClips.size(); ++i) {
+            const std::string base = clean_clip_name(rig->animClips[i].name);
+            if (std::none_of(extra_prefixes.begin(), extra_prefixes.end(),
+                             [&](const std::string& p) { return base.rfind(p, 0) == 0; }))
+                continue;
+            exportName(static_cast<int>(i));
+            out.json["extraClips"].push_back({{"name", names[i]}, {"duration", durations[i]}});
+        }
+    }
+    // R6 BR4: what a research export selects on top, a transition's flag-preferred variant the plan
+    // does not play. Named last, from a copy of the names taken, so the ordinary selection and JSON
+    // stay as they were.
+    out.researchClipSelect = out.clipSelect;
+    std::set<std::string> research_taken = taken;
+    std::set<int> research_named;
+    for (const AnimatorPlan& plan : out.plans)
+        for (int c : research_extra_clips(plan, rig->animClipTokens)) {
+            if (!names[static_cast<size_t>(c)].empty() || !research_named.insert(c).second) continue;
+            const std::string base = clean_clip_name(rig->animClips[static_cast<size_t>(c)].name);
+            std::string name = base;
+            for (int n = 2; !research_taken.insert(name).second; ++n) name = base + "_" + std::to_string(n);
+            out.researchClipSelect.emplace_back(rig->animClipTokens[static_cast<size_t>(c)], name);
+        }
     out.ok = true;
     return out;
 }

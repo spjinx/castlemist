@@ -48,7 +48,8 @@ struct AnimatorTransition {
     uint64_t sequence = 0;
     float blendIn = -1;  ///< from the transition's action; -1 = it has none (use the target's)
     float blendOut = -1; ///< -1 = the stored "default"
-    uint32_t flags = 0;
+    uint32_t flags = 0;  ///< the last PlayAnimation / SetAnimationOptions action's, as stored
+    uint32_t playFlags = 0;  ///< the PlayAnimation action's own flags (the one that plays `clip`)
 };
 
 struct AnimatorPlan {
@@ -74,6 +75,42 @@ bool sequence_matches(uint64_t sequence, uint64_t token);
 /// state wants (8, the loop, for a looping state; 4, the intro, otherwise),
 /// then the rest. -1 when nothing matches.
 int find_clip(uint64_t sequence, const std::vector<uint64_t>& tokens, char stance, bool loops = true);
+
+/// One use the animation machine (or the emote table) makes of a clip: the
+/// research export's stance and loop metadata come from these, never from the
+/// clip's name.
+struct AnimatorClipUse {
+    uint64_t token = 0;        ///< the clip's token64
+    char stance = 0;           ///< the plan's stance letter; 0 = not stance-bound (emotes)
+    /// The clip carries the stance the machine asks for (sequence_matches on the template
+    /// filled with `stance`), not one of find_clip's fallbacks (unarmed, then any).
+    bool exactStance = false;
+    std::string role;          ///< "state", "transition", "draw", "stow", "emote intro|loop|outro"
+    std::string name;          ///< the state, "<from> -> <to>", or the emote's label
+    int loop = -1;             ///< 1 loops, 0 plays once, -1 unknown (nothing says)
+    std::string loopSource;    ///< what `loop` rests on; "" when unknown
+    std::string loopReason;    ///< why `loop` is unknown, when this use knows; "" otherwise
+};
+
+/// What the plan's states, transitions and stance extras (draw, stow) do with
+/// each clip: `tokens` are the ones given to plan_animator. A state or
+/// transition's loop comes from the flags of the PlayAnimation action that
+/// plays the clip (AnimatorTransition::playFlags; 0x10 = plays once:
+/// inferred from the data, docs/research/gw2-anim-blend-trees.md); draw and
+/// stow have none. Clips with no index (-1) are skipped.
+/// A transition's clip is resolved again here with that same flag
+/// (find_clip(sequence, tokens, stance, loops)), as a state's is, so the use
+/// names the variant its loop label describes. AnimatorTransition::clip keeps
+/// plan_animator's one-shot choice: the ordinary exports select by it, and the
+/// embedded plan (animator_json) names it, so when the two differ that clip
+/// gets a use of its own too, loop unknown with the reason.
+std::vector<AnimatorClipUse> animator_clip_uses(const AnimatorPlan& plan, const std::vector<uint64_t>& tokens);
+
+/// The clips animator_clip_uses names that `plan` does not select (R6 BR4): a transition's
+/// flag-preferred variant when it differs from plan_animator's one-shot choice and no state or
+/// extra already selects it (e.g. no variant 0: the loop 8 where the plan plays the intro 4).
+/// Sorted, unique. The research export adds these so the clip its metadata describes is present.
+std::vector<int> research_extra_clips(const AnimatorPlan& plan, const std::vector<uint64_t>& tokens);
 
 /// Resolves `machine` against clips `tokens`, keeping the states `keep`
 /// accepts (all when empty).
@@ -111,6 +148,39 @@ nlohmann::json animator_json(const AnimatorPlan& plan, const std::vector<std::st
 /// gathering, mounted variants).
 std::string emote_label(const std::string& clip_name);
 
+/// An emote table row resolved against a rig's clip tokens
+/// (resolve_emote_parts). `intro` / `loop` / `outro` are the exact variant
+/// 4 / 8 / 12 clips of the parts the row times (> 0 ms), else -1. When the
+/// row times neither an intro nor a loop that exists, `fallback` is the clip
+/// whose token is the table's own (any variant), else -1: what the ordinary
+/// animator JSON plays as the intro. `fallbackRole` is "intro" only when the
+/// timing and the token back that one role: the token's variant is 0 (the
+/// plain clip) and the row times an intro and neither a loop nor an outro
+/// (Timing: loop 0 = a one-shot). Otherwise it is "" with `fallbackReason`:
+/// the clip's playback is unknown. A fallback that is already an exact part
+/// (an outro token) is that part only: `fallbackDuplicate`.
+struct EmoteParts {
+    int intro = -1, loop = -1, outro = -1;
+    int fallback = -1;
+    std::string fallbackRole;
+    std::string fallbackReason;
+    bool fallbackDuplicate = false;
+};
+
+/// See EmoteParts. `intro_ms` / `loop_ms` / `outro_ms` are the row's timing
+/// for this rig (model::EmoteAnimation::Timing).
+EmoteParts resolve_emote_parts(uint64_t token, uint32_t intro_ms, uint32_t loop_ms, uint32_t outro_ms,
+                               const std::vector<uint64_t>& tokens);
+
+/// The uses an emote's parts make of their clips (role "emote intro|loop|outro",
+/// name `label`): an exact timed part loops when it is the loop part and plays
+/// once otherwise (the emote table's own parts). A fallback with a backed
+/// role is "emote intro" playing once, its source naming the inference; any
+/// other is "emote fallback" with loop unknown and EmoteParts::fallbackReason;
+/// a duplicate fallback adds nothing.
+std::vector<AnimatorClipUse> emote_clip_uses(const EmoteParts& parts, const std::string& label,
+                                             const std::vector<uint64_t>& tokens);
+
 /// A playable race's locomotion animator, from the dat.
 struct CharacterAnimator {
     bool ok = false;
@@ -120,16 +190,25 @@ struct CharacterAnimator {
     std::vector<AnimatorPlan> plans;  ///< one per stance asked for, in that order
     /// For AssemblyOptions::clip_select: every clip any plan uses, by token, under its export name.
     std::vector<std::pair<uint64_t, std::string>> clipSelect;
+    /// clipSelect plus research_extra_clips of every plan (R6 BR4), named after every ordinary
+    /// name so clipSelect and `json` are unchanged: what a research export selects.
+    std::vector<std::pair<uint64_t, std::string>> researchClipSelect;
     /// Version 2: race / machine / skeleton / units, "stances" (one animator_json() each) and
     /// "emotes" (the race's emotes from the emoc file: clip, label, blend, intro/loop/outro).
     nlohmann::json json;
+    /// Every use the plans (animator_clip_uses) and the emote table make of a clip, by token:
+    /// what the research export resolves each clip's stance and loop from.
+    std::vector<AnimatorClipUse> uses;
 };
 
 /// `race_key` is the Composite race name ("SylvariFemale"); `stances` the stance
 /// letters to plan ("u" unarmed, "w" one-handed: axe, sword, mace..., "g"
 /// greatsword, ...). Reads the anic file through the index DB (it must be open)
 /// and the race's clips (streamed banks included, so this takes seconds).
-/// `metres` scales ground speeds as the avatar is scaled.
-CharacterAnimator plan_character_animator(Gw2Dat& dat, const std::string& race_key, const std::string& stances, bool metres);
+/// `metres` scales ground speeds as the avatar is scaled. `extra_prefixes`: every clip of the race
+/// whose (cleaned) name starts with one of them is exported too and listed under "extraClips" --
+/// e.g. the mounted rider's "umm"/"uma"/"umr"/"umt" clips, which no character state plays.
+CharacterAnimator plan_character_animator(Gw2Dat& dat, const std::string& race_key, const std::string& stances, bool metres,
+                                          const std::vector<std::string>& extra_prefixes = {});
 
 }  // namespace castlemist::ripper

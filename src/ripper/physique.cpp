@@ -91,7 +91,7 @@ std::string twin(const std::string& name) {
 
 } // namespace
 
-size_t apply_physique(ModelPreview& model, const composite::BoneScalePreset& preset) {
+size_t apply_physique(ModelPreview& model, const composite::BoneScalePreset& preset, ClipRebaseReport* clips) {
     const size_t n = model.joints.size();
     if (n == 0) return 0;
     std::vector<Delta> deltas(n);
@@ -199,6 +199,20 @@ size_t apply_physique(ModelPreview& model, const composite::BoneScalePreset& pre
             v.bx = static_cast<float>(b[0]), v.by = static_cast<float>(b[1]), v.bz = static_cast<float>(b[2]);
         }
     }
+    // The clips were authored for the bind as it is now; each moved joint's delta, in its own
+    // frame, goes before its animated local (T05-F01).
+    const std::vector<ModelJoint> authored = model.animClips.empty() ? std::vector<ModelJoint>{} : model.joints;
+    std::vector<JointMatrix> pre;
+    if (!authored.empty())
+        for (size_t j = 0; j < n; ++j) {
+            const Delta& d = deltas[j];
+            Mat local = identity();
+            if (d.any) {
+                local = rotation(d.rot[0], d.rot[1], d.rot[2]);
+                local[12] = d.offset[0], local[13] = d.offset[1], local[14] = d.offset[2];
+            }
+            pre.push_back(local);
+        }
     // The bind pose follows the rigid part (bones keep unit scale).
     for (size_t j = 0; j < n; ++j) {
         const Mat w = mul(world[j], *rigid[j]);
@@ -210,6 +224,10 @@ size_t apply_physique(ModelPreview& model, const composite::BoneScalePreset& pre
         const std::array<float, 7> l = local_from_bind(model, j);
         for (int k = 0; k < 3; ++k) model.joints[j].localPos[k] = l[static_cast<size_t>(k)];
         for (int k = 0; k < 4; ++k) model.joints[j].localQuat[k] = l[static_cast<size_t>(3 + k)];
+    }
+    if (!authored.empty()) {
+        ClipRebaseReport r = rebase_clips(model, authored, pre);
+        if (clips) *clips = std::move(r);
     }
     return moved;
 }

@@ -1,4 +1,7 @@
+#include <chrono>
+#include <thread>
 #include "castlemist/character/gw2_api.h"
+#include "castlemist/character/key_source.h"
 
 #include <algorithm>
 #include <functional>
@@ -57,10 +60,32 @@ std::vector<std::string> missing_scopes(const TokenInfo& t) {
     return out;
 }
 
+Gw2Api::~Gw2Api() { secure_wipe(key_); }
+
 std::string Gw2Api::get_json(const std::string& path) {
-    Headers headers{{"X-Schema-Version", "latest"}};
-    if (!key_.empty()) headers.insert(headers.begin(), {"Authorization", "Bearer " + key_});
+    // The Authorization value is a copy of the key: wiped as soon as the request is done, also
+    // when a request throws (T09b-F04).
+    struct Wipe {
+        Headers h;
+        ~Wipe() {
+            for (auto& kv : h) secure_wipe(kv.second);
+        }
+    } w{{{"X-Schema-Version", "latest"}}};
+    Headers& headers = w.h;
+    headers.reserve(2);
+    if (!key_.empty()) {
+        std::string bearer;
+        bearer.reserve(7 + key_.size());
+        bearer += "Bearer ";
+        bearer += key_;
+        headers.insert(headers.begin(), {"Authorization", std::move(bearer)});
+    }
     HttpResponse r = http_.get(std::string(kApiBase) + path, headers);
+    // 429 (rate limit, about 300 requests a minute): wait and retry, up to a minute in all.
+    for (int wait = 2; r.status == 429 && wait <= 32; wait *= 2) {
+        std::this_thread::sleep_for(std::chrono::seconds(wait));
+        r = http_.get(std::string(kApiBase) + path, headers);
+    }
     if (r.status == 0) throw ApiError(0, "Could not reach api.guildwars2.com: " + r.error);
     if (r.status == 401 || r.status == 403)
         throw ApiError(r.status, "API key rejected (HTTP " + std::to_string(r.status) +

@@ -20,6 +20,7 @@
 #include "castlemist/ripper/dye.h"
 #include "castlemist/ripper/face_morphs.h"
 #include "castlemist/ripper/physique.h"
+#include "castlemist/ripper/research.h"
 #include "castlemist/ripper/skeleton_merge.h"
 #include "castlemist/ripper/thumbnail.h"
 #include "castlemist/ripper/vrchat.h"
@@ -30,6 +31,7 @@ namespace castlemist::ripper {
 namespace {
 
 namespace fs = std::filesystem;
+using nlohmann::json;
 using character::CharacterManifest;
 using character::ManifestPiece;
 
@@ -149,6 +151,10 @@ struct Context {
     // The race it shares pieces from (variantRefRace: AsuraFemale -> AsuraMale, CharrFemale -> CharrMale).
     const composite::CompositeRace* shared = nullptr;
 
+    // What changed the bind pose under the clips where the clips could not follow within the
+    // contract's tolerance (clip_rebase.h; clip_bind_warning).
+    std::vector<std::string> clip_bind_changes;
+
     // Its own piece first, then the shared race's.
     const composite::CompositeFileData* entry(uint64_t token) const {
         if (auto it = race->file_data.find(token); it != race->file_data.end()) return &it->second;
@@ -215,6 +221,15 @@ void plan_weapons(Context& ctx, const CharacterManifest& manifest, const Assembl
     }
 }
 
+// clip_select's export names replaced by the clips' own (dat) names.
+void keep_dat_names(const ModelPreview& m, std::vector<std::pair<uint64_t, std::string>>& keep) {
+    std::map<uint64_t, std::string> own;
+    for (size_t i = 0; i < m.animClips.size() && i < m.animClipTokens.size(); ++i)
+        own.emplace(m.animClipTokens[i], m.animClips[i].name);
+    for (auto& [tok, name] : keep)
+        if (auto it = own.find(tok); it != own.end()) name = it->second;
+}
+
 std::unique_ptr<Context> open_context(const CharacterManifest& manifest, const std::string& dat_path,
                                       const AssemblyOptions& opt, AssemblyReport& rep) {
     auto ctx = std::make_unique<Context>();
@@ -264,10 +279,31 @@ std::unique_ptr<Context> open_context(const CharacterManifest& manifest, const s
             ctx->skeleton.animClipBank = std::move(anims->animClipBank);
             ctx->skeleton.animClipTokens = std::move(anims->animClipTokens);
             ctx->skeleton.animClipMoveSpeed = std::move(anims->animClipMoveSpeed);
-            if (!opt.clip_select.empty()) select_clips(ctx->skeleton, opt.clip_select);
+            if (!opt.clip_select.empty()) {
+                std::vector<std::pair<uint64_t, std::string>> keep = opt.clip_select;
+                if (combined_policy(opt).dat_clip_names) keep_dat_names(ctx->skeleton, keep);  // research: nothing renamed
+                select_clips(ctx->skeleton, keep);
+            }
+            if (!opt.clip_prefixes.empty()) {
+                std::vector<std::pair<uint64_t, std::string>> keep;
+                for (size_t i = 0; i < ctx->skeleton.animClips.size() && i < ctx->skeleton.animClipTokens.size(); ++i) {
+                    const std::string clean = clean_clip_name(ctx->skeleton.animClips[i].name);
+                    for (const std::string& p : opt.clip_prefixes)
+                        if (clean.rfind(p, 0) == 0) {
+                            keep.emplace_back(ctx->skeleton.animClipTokens[i], ctx->skeleton.animClips[i].name);
+                            break;
+                        }
+                }
+                select_clips(ctx->skeleton, keep);
+            }
         }
     plan_weapons(*ctx, manifest, opt);
     return ctx;
+}
+
+void note_clip_bind_change(Context& ctx, const std::string& what) {
+    if (std::find(ctx.clip_bind_changes.begin(), ctx.clip_bind_changes.end(), what) == ctx.clip_bind_changes.end())
+        ctx.clip_bind_changes.push_back(what);
 }
 
 // What goes into one output file.
@@ -589,11 +625,13 @@ ModelPreview build(Context& ctx, const CharacterManifest& manifest, const Assemb
 
     // VRChat: the body and hair get the atlas as it is before any armor paints
     // over it (a helm takes the hair's rect, gloves the hands'...), so with the
-    // armor toggled off they still show their own textures.
+    // armor toggled off they still show their own textures. Research keeps the
+    // body under the armor too, so it takes the same pre-armor atlas.
+    const bool body_atlas = combined_policy(opt).pre_armor_body_atlas;
     std::optional<ImageRgba> body_diffuse, body_normal, body_emissive;
     bool body_glow = false;
     for (const Part& part : parts) {
-        if (opt.vrchat && part.piece && !body_diffuse) {
+        if (body_atlas && part.piece && !body_diffuse) {
             body_diffuse = diffuse;
             body_normal = normal;
             body_emissive = emissive;
@@ -962,7 +1000,7 @@ ModelPreview build(Context& ctx, const CharacterManifest& manifest, const Assemb
             out.materials.push_back(glow);
             for (size_t mi : glow_meshes) out.meshes[mi].materialIndex = glow.index;
         }
-        if (opt.vrchat) {  // Body and Hair on the pre-armor atlas
+        if (body_atlas) {  // Body and Hair on the pre-armor atlas
             if (!body_diffuse) {
                 body_diffuse = diffuse;
                 body_normal = normal;
@@ -1030,40 +1068,27 @@ ModelPreview build(Context& ctx, const CharacterManifest& manifest, const Assemb
     }
     // The physique (body type), before the face keys are taken off the mesh.
     if (opt.physique >= 0 && static_cast<size_t>(opt.physique) < race->body_bone_scales.size() && !sel.preview)
-        apply_physique(out, race->body_bone_scales[static_cast<size_t>(opt.physique)]);
+        if (ClipRebaseReport clips; apply_physique(out, race->body_bone_scales[static_cast<size_t>(opt.physique)], &clips) &&
+                                    !out.animClips.empty() && !clips.holds())
+            note_clip_bind_change(ctx, "the physique");
     // Face-detail blend shapes on whatever the face rig moves (face, ears,
     // hair, a helm); thumbnails skip them.
     if (opt.face_morphs && !sel.preview) add_face_morphs(out, opt.face_sliders);
     return out;
 }
 
-bool write_glb(ModelPreview model, const std::string& path, const AssemblyOptions& opt, AssemblyReport& rep) {
-    // mirror_x drops clips; with animations on they are mirrored alongside instead.
-    std::vector<castlemist::granny::Anim> clips;
-    std::vector<uint32_t> banks;
-    if (opt.animations) {
-        clips = std::move(model.animClips);
-        banks = std::move(model.animClipBank);
-    }
-    detail::mirror_x(model);  // GW2 is left-handed: un-mirror for glTF
-    if (opt.animations && !clips.empty()) {
-        detail::mirror_x(clips);
-        model.animClips = std::move(clips);
-        model.animClipBank = std::move(banks);
-        model.hasAnimation = true;
-    }
-    // GW2 characters stand along -Z; the avatar should stand along glTF +Y,
-    // still facing +Z: -90 about X, then 180 about the forward axis. Units stay
-    // GW2's (inches) unless asked for metres.
-    exportgltf::GltfExportOptions gopts;
-    gopts.rootRotation = {0.0, -0.70710678, 0.70710678, 0.0};
-    gopts.rootScale = opt.metres ? 0.0254 : 1.0;
-    // GW2 clips are authored at 30 fps (their durations are whole 30ths of a second): sampled at
-    // that rate, every key lands on a GW2 frame (castlemist_vrchat.py runs Blender at 30 too).
-    gopts.animFps = 30;
-    exportgltf::GltfExportResult g = exportgltf::export_model_gltf(model, path, gopts);
-    if (!g.ok) rep.error = "glTF export failed: " + g.error;
-    return g.ok;
+// write_character_glb's body (defined below): to `path`, or into `out` when it is set;
+// `written`, when given, receives the whole export result (what the .glb carries).
+bool export_character(ModelPreview model, const std::string& path, const AssemblyOptions& opt, std::string* error,
+                      CharacterGlb* out, exportgltf::GltfExportResult* written);
+
+// `written`, when given, receives the export result (what the .glb carries).
+bool write_glb(ModelPreview model, const std::string& path, const AssemblyOptions& opt, AssemblyReport& rep,
+               exportgltf::GltfExportResult* written = nullptr) {
+    std::string error;
+    const bool ok = export_character(std::move(model), path, opt, &error, nullptr, written);
+    if (!ok) rep.error = error;
+    return ok;
 }
 
 std::set<std::string> worn_slots(Context& ctx, const CharacterManifest& m) {
@@ -1091,6 +1116,83 @@ std::vector<const ManifestPiece*> armor_pieces(const CharacterManifest& m) {
 }
 
 } // namespace
+
+namespace {
+
+bool export_character(ModelPreview model, const std::string& path, const AssemblyOptions& opt, std::string* error,
+                      CharacterGlb* out, exportgltf::GltfExportResult* written) {
+    // mirror_x drops clips; with animations on they are mirrored alongside instead.
+    std::vector<castlemist::granny::Anim> clips;
+    std::vector<uint32_t> banks;
+    if (opt.animations) {
+        clips = std::move(model.animClips);
+        banks = std::move(model.animClipBank);
+    }
+    detail::mirror_x(model);  // GW2 is left-handed: un-mirror for glTF
+    if (opt.animations && !clips.empty()) {
+        detail::mirror_x(clips);
+        model.animClips = std::move(clips);
+        model.animClipBank = std::move(banks);
+        model.hasAnimation = true;
+    }
+    // GW2 characters stand along -Z; the avatar should stand along glTF +Y,
+    // still facing +Z: -90 about X, then 180 about the forward axis. Units stay
+    // GW2's (inches) unless asked for metres.
+    exportgltf::GltfExportOptions gopts;
+    gopts.rootRotation = {0.0, -0.70710678, 0.70710678, 0.0};
+    gopts.rootScale = opt.metres ? 0.0254 : 1.0;
+    // GW2 clips are authored at 30 fps (their durations are whole 30ths of a second): sampled at
+    // that rate, every key lands on a GW2 frame (castlemist_vrchat.py runs Blender at 30 too).
+    // Rebased clips are keyed at exactly these samples (clip_rebase.h).
+    gopts.animFps = kCharacterClipFps;
+    if (out) gopts.glbBytes = &out->bytes;
+    exportgltf::GltfExportResult g = exportgltf::export_model_gltf(model, path, gopts);
+    if (!g.ok && error) *error = "glTF export failed: " + g.error;
+    const bool ok = g.ok;
+    if (ok && out) {  // copies: `written` below still gets the whole result
+        out->jointNodes = g.jointNodes;
+        out->animationClips = g.animationClips;
+        out->textureImages = g.textureImages;
+        out->materialSlotMaps = g.materialSlotMaps;
+    }
+    if (written) *written = std::move(g);
+    return ok;
+}
+
+}  // namespace
+
+bool write_character_glb(ModelPreview model, const std::string& path, const AssemblyOptions& opt, std::string* error) {
+    return export_character(std::move(model), path, opt, error, nullptr, nullptr);
+}
+
+bool render_character_glb(ModelPreview model, const std::string& path, const AssemblyOptions& opt, CharacterGlb& out,
+                          std::string* error) {
+    out = CharacterGlb{};
+    return export_character(std::move(model), path, opt, error, &out, nullptr);
+}
+
+std::string clip_bind_warning(const std::vector<std::string>& changes) {
+    if (changes.empty()) return {};
+    std::string what;
+    for (size_t i = 0; i < changes.size(); ++i) what += (i == 0 ? "" : i + 1 == changes.size() ? " and " : ", ") + changes[i];
+    return "animations exported best-effort: " + what + " changed the skeleton's bind pose and the clips could " +
+           "not be fully rebased onto it, so some animated poses are off (T05-F01)";
+}
+
+CombinedPolicy combined_policy(const AssemblyOptions& opt) {
+    CombinedPolicy p;
+    if (opt.vrchat || opt.research) {  // the whole body and hair: armor toggles in-game, so nothing is cut
+        p.hide_body_under_armor = false;
+        p.hair_under_helm_scalp_only = false;
+        p.pre_armor_body_atlas = true;  // the body under armor takes the atlas before armor paints it
+    }
+    if (opt.research) {
+        p.drop_shared_holster = false;  // every weapon of the kit, even two on one holster
+        p.dat_clip_names = true;        // nothing renamed
+    }
+    p.vrchat_prepare = opt.vrchat && !opt.research;
+    return p;
+}
 
 int physique_count(const CharacterManifest& manifest, const std::string& dat_path, std::string* error) {
     AssemblyReport rep;
@@ -1225,19 +1327,53 @@ Selection combined_selection(Context& ctx, const CharacterManifest& manifest, co
     sel.hair_hidden = worn_hides_hair(ctx, manifest);
     sel.back = true;
     sel.weapons.assign(std::begin(kWeaponSlots), std::end(kWeaponSlots));
-    sel.drop_shared_holster = true;
-    if (opt.vrchat) {  // the whole body and hair: armor toggles in-game, so nothing is cut
-        sel.hide_body_under_armor = false;
-        sel.hair_under_helm_scalp_only = false;
-    }
+    const CombinedPolicy policy = combined_policy(opt);
+    sel.drop_shared_holster = policy.drop_shared_holster;
+    sel.hide_body_under_armor = policy.hide_body_under_armor;
+    sel.hair_under_helm_scalp_only = policy.hair_under_helm_scalp_only;
     return sel;
 }
 
 void list_clips(const ModelPreview& model, AssemblyReport& rep) {
-    for (const castlemist::granny::Anim& c : model.animClips) rep.clips.push_back({c.name, c.duration});
+    for (size_t i = 0; i < model.animClips.size(); ++i)
+        rep.clips.push_back({model.animClips[i].name, model.animClips[i].duration,
+                             i < model.animClipTokens.size() ? model.animClipTokens[i] : 0});
 }
 
 }  // namespace
+
+void finish_combined_character(ModelPreview model, const std::string& glb_path, const AssemblyOptions& opt,
+                               std::vector<std::string> clip_bind_changes, AssemblyReport& rep) {
+    auto note = [&](const std::string& what) {
+        if (std::find(clip_bind_changes.begin(), clip_bind_changes.end(), what) == clip_bind_changes.end())
+            clip_bind_changes.push_back(what);
+    };
+    std::vector<std::pair<std::string, std::string>> maps;
+    if (opt.vrchat) {
+        ClipRebaseReport clips;
+        rep.physbone_chains = make_vrchat_ready(model, &rep.vrchat_prep,
+                                                opt.vrchat_keep_actionpoints ? kVrchatActionpoints
+                                                                             : std::vector<std::string>{},
+                                                &clips);
+        if (!model.animClips.empty() && !clips.holds()) note("VRChat joint folding (Spine02, Pelvis, twist bones)");
+        std::string map_error;
+        write_vrchat_maps(model, glb_path, &maps, &map_error);
+        if (!map_error.empty()) {
+            rep.error = "VRChat texture maps: " + map_error;
+            return;
+        }
+    }
+    if (std::string w = clip_bind_warning(clip_bind_changes); !w.empty()) rep.warnings.push_back(std::move(w));
+    exportgltf::GltfExportResult written;
+    if (!write_glb(model, glb_path, opt, rep, &written)) return;
+    if (opt.vrchat) {  // the avatar manifest describes what the .glb carries
+        std::vector<AvatarClip> clips;
+        for (const AssemblyClip& c : rep.clips) clips.push_back({c.name, c.duration, c.token});
+        describe_avatar_export(model, written, maps, clips, rep.vrchat_prep);
+    }
+    rep.joints = model.joints.size();
+    rep.ok = true;
+}
 
 AssemblyReport assemble_character(const CharacterManifest& manifest, const std::string& dat_path,
                                   const std::string& glb_path, const AssemblyOptions& opt) {
@@ -1247,13 +1383,22 @@ AssemblyReport assemble_character(const CharacterManifest& manifest, const std::
     const Selection sel = combined_selection(*ctx, manifest, opt);
     ModelPreview model = build(*ctx, manifest, opt, sel, rep);
     list_clips(model, rep);
-    if (opt.vrchat) {
-        rep.physbone_chains = make_vrchat_ready(model);
-        write_vrchat_maps(model, glb_path);
+    if (opt.research) {  // the rig as built: no VRChat preparation, the sidecar beside the .glb
+        // Q35: a physique with animations exports best-effort, with the warning (T05-F01).
+        if (std::string w = clip_bind_warning(ctx->clip_bind_changes); !w.empty()) rep.warnings.push_back(std::move(w));
+        json parts = json::array();
+        for (const AssemblyPart& p : rep.parts)
+            parts.push_back({{"part", p.name}, {"status", p.status}, {"reason", p.reason}, {"mesh", p.mesh}});
+        const json source{{"manifest", research_manifest(manifest, opt.research_identity)},
+                          {"raceKey", ctx->race_key},
+                          {"skeletonFile", ctx->race->skeleton_file},
+                          {"parts", parts}};
+        if (!write_research_export(model, glb_path, opt, source, &rep.error)) return rep;
+        rep.joints = model.joints.size();
+        rep.ok = true;
+        return rep;
     }
-    if (!write_glb(model, glb_path, opt, rep)) return rep;
-    rep.joints = model.joints.size();
-    rep.ok = true;
+    finish_combined_character(std::move(model), glb_path, opt, ctx->clip_bind_changes, rep);
     return rep;
 }
 
@@ -1265,6 +1410,7 @@ AssemblyReport assemble_character_model(const CharacterManifest& manifest, const
     const Selection sel = combined_selection(*ctx, manifest, opt);
     out = build(*ctx, manifest, opt, sel, rep);
     list_clips(out, rep);
+    if (std::string w = clip_bind_warning(ctx->clip_bind_changes); !w.empty()) rep.warnings.push_back(std::move(w));
     rep.joints = out.joints.size();
     rep.ok = true;
     return rep;
@@ -1273,6 +1419,10 @@ AssemblyReport assemble_character_model(const CharacterManifest& manifest, const
 AssemblyReport assemble_character_separate(const CharacterManifest& manifest, const std::string& dat_path,
                                            const std::string& out_dir, const AssemblyOptions& opt) {
     AssemblyReport rep;
+    if (opt.research) {
+        rep.error = "the research export is one combined file (assemble_character)";
+        return rep;
+    }
     std::unique_ptr<Context> ctx = open_context(manifest, dat_path, opt, rep);
     if (!ctx) return rep;
     std::error_code ec;
@@ -1311,6 +1461,17 @@ AssemblyReport assemble_character_separate(const CharacterManifest& manifest, co
         if (m.meshes.empty()) continue;  // dropped (reported)
         if (!write(m, s.file)) return rep;
     }
+    if (opt.aquatic)
+        if (const ManifestPiece* aq = find_slot(manifest, "HelmAquatic");
+            aq && is_armor(*aq) && aq->status != character::PieceStatus::NoSkin) {
+            Selection s;
+            s.body_meshes = false;
+            s.head = false;
+            s.armor = {aq};
+            s.file = piece_file(aq->slot, aq->skin_name);
+            ModelPreview m = build(*ctx, manifest, opt, s, rep);
+            if (!m.meshes.empty() && !write(m, s.file)) return rep;
+        }
     if (const ManifestPiece* back = find_slot(manifest, "Backpack"); back && !back->file_ids.empty()) {
         Selection s;
         s.body_meshes = false;

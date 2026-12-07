@@ -1,5 +1,7 @@
 #include "castlemist/character/look_store.h"
 
+#include "castlemist/core/write_atomic.h"
+
 #include <fstream>
 #include <iterator>
 
@@ -72,13 +74,12 @@ bool LookStore::save(const fs::path& file, std::string* error) const {
                        {"glow_intensity", l.glow_intensity},
                        {"physique", l.physique},
                        {"sliders", l.sliders}};
-    std::ofstream f(file, std::ios::binary | std::ios::trunc);
-    if (!f) {
-        if (error) *error = "cannot write " + file.string();
-        return false;
-    }
-    f << json{{"looks", looks}}.dump(2) << "\n";
-    return static_cast<bool>(f);
+    // The shared atomic writer (core/write_atomic.h, T09b-F05): a failed save leaves the previous
+    // file whole instead of truncated.
+    std::string why;
+    if (core::write_atomic(file, json{{"looks", looks}}.dump(2) + "\n", why)) return true;
+    if (error) *error = "cannot write " + file.string() + ": " + why;
+    return false;
 }
 
 std::optional<CharacterLook> LookStore::get(const std::string& character) const {

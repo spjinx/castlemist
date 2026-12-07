@@ -14,9 +14,13 @@
 #include <string>
 #include <vector>
 
+#include <nlohmann/json.hpp>
+
 #include "castlemist/character/manifest.h"
 #include "castlemist/extract/model_types.h"
+#include "castlemist/ripper/animator.h"
 #include "castlemist/ripper/atlas.h"
+#include "castlemist/ripper/avatar_manifest.h"
 
 namespace castlemist::ripper {
 
@@ -35,6 +39,9 @@ struct AssemblyOptions {
     /// Unity/VRChat. Off by default: the same GW2 units as castlemist's other
     /// exports, so pieces and characters line up in one Blender scene.
     bool metres = false;
+    /// Per-piece mode: also write the aquatic helm (the aquabreather, slot HelmAquatic) as its own piece.
+    /// Off by default: it never joins the land armor (the combined character, the body hiding).
+    bool aquatic = false;
     /// Character-creator colours, as dye shifts (ripper/look.h resolves a saved
     /// look to these). skin_tint colours the bare body, face and ears;
     /// hair_tint / hair_tint2 the hair's two dye channels (sylvari: skin, then
@@ -55,6 +62,10 @@ struct AssemblyOptions {
     /// VRChat preparation (ripper/vrchat.h make_vrchat_ready) before writing
     /// the combined file: face keys, meshes merged, humanoid bone names.
     bool vrchat = false;
+    /// With `vrchat`: keep the body's weapon and hand actionpoints (vrchat.h
+    /// kVrchatActionpoints) as AP_* joints even when unweighted. Off by default:
+    /// they are then pruned as before and only recorded in the avatar manifest.
+    bool vrchat_keep_actionpoints = false;
     /// The race's animation set (the Composite race's skeleton file: locomotion,
     /// weapon skills, emotes) on the combined character, mirrored with it for glTF.
     /// Off by default: Character Ripper characters stay as they were.
@@ -64,11 +75,39 @@ struct AssemblyOptions {
     /// carries ~1700 clips once its streamed banks load; an animator needs a few
     /// dozen (ripper/animator.h picks them).
     std::vector<std::pair<uint64_t, std::string>> clip_select;
+    /// With `animations`: also keep only the clips whose name (clean_clip_name)
+    /// starts with one of these; applied after `clip_select`. Empty = no filter.
+    std::vector<std::string> clip_prefixes;
+    /// Max-fidelity research export (G2-T10; combined mode only): the race
+    /// skeleton exactly as the dat has it (no VRChat preparation, no joint
+    /// folding, pruning or renaming), clips under their dat names even when
+    /// `clip_select` picks them, the bare body and the full hair kept under
+    /// armor (on the pre-armor atlas), every weapon on its holster, and a
+    /// `<glb stem>.research.json` sidecar (research_sidecar) beside the .glb.
+    /// Off by default: nothing else changes.
+    bool research = false;
+    /// Research: every use the animator plans and the emote table make of a clip
+    /// (CharacterAnimator::uses), whatever `clip_select` / `clip_prefixes` keep; the
+    /// sidecar resolves each clip's stance and loop from these (research_clip_playback).
+    std::vector<AnimatorClipUse> clip_uses;
+    /// Research: the stance letters the plans covered ("u", "uw"); "" = no plan was made.
+    std::string clip_uses_stances;
+    /// Research: why no plan was made (written where a stance or loop would be).
+    std::string clip_uses_unavailable = "no animator plan was made for this export";
+    /// Research: also record who and where from (the character's name, level and
+    /// equipment tab, item names, and the file basenames in `research_source`).
+    /// Off by default: the sidecar carries a research projection of the manifest
+    /// (research_manifest) and never a path.
+    bool research_identity = false;
+    /// Research: more `source` entries for the sidecar (e.g. the CLI's
+    /// research_cli_record, the animator plan, the look), merged in as given.
+    nlohmann::json research_source = nlohmann::json::object();
 };
 
 struct AssemblyClip {
     std::string name;
     float duration = 0;  // seconds
+    uint64_t token = 0;  // token64 (stance letter, intro/loop/outro variant); 0 = unknown
 };
 
 struct AssemblyPart {
@@ -86,7 +125,24 @@ struct AssemblyReport {
     size_t joints = 0;
     std::vector<std::string> physbone_chains;  // vrchat: chain roots for VRC PhysBones
     std::vector<AssemblyClip> clips;           // options.animations: the clips the character carries
+    VrchatPrep vrchat_prep;                    // vrchat (assemble_character): for the avatar manifest
+    /// Things the export did on a best-effort basis (it still succeeded): at most one entry per
+    /// cause, each a whole sentence for the user (Q35: warn, never refuse).
+    std::vector<std::string> warnings;
 };
+
+/// The one warning for clips that could not be rebased, within the contract's tolerance
+/// (ripper/clip_rebase.h), onto a skeleton whose bind pose changed under them (T05-F01):
+/// `changes` names what changed it ("the physique", "VRChat joint folding"). Empty when nothing did.
+std::string clip_bind_warning(const std::vector<std::string>& changes);
+
+/// The combined (non-research) character's last steps once it is built, as assemble_character
+/// runs them: the VRChat preparation (opt.vrchat, its clips rebased onto the folded rig), the
+/// one clip-bind warning in `rep.warnings` (Q35; `clip_bind_changes` holds what already changed
+/// the bind pose under clips that could not follow -- "the physique"), the .glb at `glb_path`,
+/// and the avatar manifest (from `rep.clips`). Sets rep.ok, or rep.error.
+void finish_combined_character(ModelPreview model, const std::string& glb_path, const AssemblyOptions& opt,
+                               std::vector<std::string> clip_bind_changes, AssemblyReport& rep);
 
 /// Combined: the whole character as ONE rigged .glb. Bare-body parts under
 /// armor and hair strands under a helm are left out; every weapon of the kit
@@ -110,6 +166,43 @@ AssemblyReport assemble_character_separate(const character::CharacterManifest& m
                                            const AssemblyOptions& options = {});
 
 const char* to_string(WeaponPlacement w);
+
+/// Writes an assembled character (GW2 space, as built) as the .glb every
+/// assemble_* function writes: mirrored for glTF's handedness (clips with it
+/// when `options.animations`), turned upright, GW2 units unless
+/// `options.metres`, clips sampled at 30 fps. Only `animations` and `metres`
+/// of `options` are read. false + `*error` on failure.
+bool write_character_glb(ModelPreview model, const std::string& glb_path, const AssemblyOptions& options,
+                         std::string* error = nullptr);
+
+/// What write_character_glb writes, kept in memory: the .glb's bytes and the
+/// glTF indices the writer gave the model's joints, clips and textures.
+struct CharacterGlb {
+    std::vector<uint8_t> bytes;
+    std::vector<int> jointNodes;        ///< per model joint, its glTF node
+    std::vector<size_t> animationClips; ///< per glTF animation, the model clip
+    std::vector<int> textureImages;     ///< per model texture, its glTF image (-1 = none)
+    /// per model material, glTF slot -> the model map in it (GltfExportResult::materialSlotMaps)
+    std::vector<std::map<std::string, std::string>> materialSlotMaps;
+};
+
+/// write_character_glb into `out` instead of a file. `glb_path` still names
+/// the file (its stem names unnamed joints and mesh nodes): the bytes are the
+/// ones write_character_glb would write there.
+bool render_character_glb(ModelPreview model, const std::string& glb_path, const AssemblyOptions& options,
+                          CharacterGlb& out, std::string* error = nullptr);
+
+/// The combined selection's policy (assemble_character): what the research
+/// export keeps that the ordinary combined file leaves out.
+struct CombinedPolicy {
+    bool hide_body_under_armor = true;       ///< drop the bare-body part an armor piece covers
+    bool hair_under_helm_scalp_only = true;  ///< a hair-hiding helm leaves the scalp only
+    bool drop_shared_holster = true;         ///< no two weapons on one holster
+    bool pre_armor_body_atlas = false;       ///< body and hair on the atlas as it is before armor
+    bool dat_clip_names = false;             ///< clips keep their dat names under clip_select
+    bool vrchat_prepare = false;             ///< make_vrchat_ready before writing
+};
+CombinedPolicy combined_policy(const AssemblyOptions& options);
 
 enum class LookPart { Face, Hair, Ears };
 

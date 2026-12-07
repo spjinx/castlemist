@@ -15,6 +15,7 @@
 #include "castlemist/character/key_store.h"
 #include "castlemist/exportgltf/vrchat_export.h"
 #include "castlemist/exportgltf/world_manifest.h"
+#include "castlemist/ripper/avatar_manifest.h"
 #include "castlemist/ripper/face_morphs.h"
 #include "castlemist/ripper/skeleton_merge.h"
 
@@ -97,6 +98,11 @@ bool is_dynamic_name(const std::string& n) {
 
 } // namespace
 
+const std::vector<std::string> kVrchatActionpoints = {
+    "actionpoint:RightHand",   "actionpoint:LeftHand",    "actionpoint:RHolsterBack", "actionpoint:LHolsterBack",
+    "actionpoint:RHolsterHip", "actionpoint:LHolsterHip", "actionpoint:CHolsterBack",
+};
+
 std::string humanoid_name(const std::string& j) {
     static const std::unordered_map<std::string, std::string> map = [] {
         std::unordered_map<std::string, std::string> m = {
@@ -104,8 +110,9 @@ std::string humanoid_name(const std::string& j) {
             // and GW2 hangs them on Spine03 -- so Spine03 is the Chest and Spine02
             // folds into Spine (fold_joints).
             {"bone:COG", "Hips"}, {"bone:Spine01", "Spine"}, {"bone:Spine03", "Chest"},
-            // bone:Jaw stays unmapped ("JawBone"): lip sync runs on the vrc.v_* blend
-            // shapes, and a humanoid Jaw would fight them.
+            // bone:Jaw is exported as "JawBone" (the name GW2Face and earlier exports
+            // bind to) and mapped as the humanoid Jaw in the manifest (record_prep;
+            // owner Q8). Lip sync still runs on the vrc.v_* blend shapes.
             {"bone:Neck01", "Neck"}, {"bone:Head", "Head"}, {"bone:Jaw", "JawBone"},
         };
         for (const char* side : {"L", "R"}) {
@@ -152,11 +159,20 @@ void relocal(ModelPreview& m, size_t ji) {
 // Removes joint `name`: its skin weight goes to its parent, its children hang
 // from that parent (bind pose unchanged). What CATS' "Fix Model" does for the
 // extra spine, pelvis and twist bones VRChat's IK trips over.
-void fold_joint(ModelPreview& m, const std::string& name) {
+// `origin` (when given) holds each joint's index in the skeleton make_vrchat_ready was
+// handed; the folded joint's entry is recorded in `folded_into` (origin -> origin).
+void fold_joint(ModelPreview& m, const std::string& name, std::vector<size_t>* origin = nullptr,
+                std::vector<long>* folded_into = nullptr) {
     const int ji = joint_index(m, name);
     if (ji < 0) return;
     const int parent = m.joints[static_cast<size_t>(ji)].parent;
-    if (parent < 0) return;
+    // No parent, or a malformed one: nothing to fold into. prune_joints treats an
+    // out-of-range parent as none (the joint is then kept only if weighted).
+    if (parent < 0 || static_cast<size_t>(parent) >= m.joints.size()) return;
+    if (origin && folded_into) {
+        (*folded_into)[(*origin)[static_cast<size_t>(ji)]] = static_cast<long>((*origin)[static_cast<size_t>(parent)]);
+        origin->erase(origin->begin() + ji);
+    }
     for (ModelMeshCPU& mesh : m.meshes)
         for (GVertex& v : mesh.vertices) {
             for (int k = 0; k < 4; ++k)
@@ -185,10 +201,10 @@ void fold_joint(ModelPreview& m, const std::string& name) {
 
 // The humanoid chain VRChat wants: Hips > Spine > Chest > (Neck, Shoulders),
 // Hips > UpperLeg, eyes straight under the Head, no twist bones in the arms.
-void fix_hierarchy(ModelPreview& m) {
+void fix_hierarchy(ModelPreview& m, std::vector<size_t>* origin = nullptr, std::vector<long>* folded_into = nullptr) {
     for (const char* j : {"bone:Spine02", "bone:Pelvis", "bone:TwistElbowL", "bone:TwistElbowR", "bone:TwistWristL",
                           "bone:TwistWristR"})
-        fold_joint(m, j);
+        fold_joint(m, j, origin, folded_into);
     const int head = joint_index(m, "bone:Head");
     for (const char* eye : {"bone:EyeL", "bone:EyeR"}) {
         const int e = joint_index(m, eye);
@@ -199,8 +215,10 @@ void fix_hierarchy(ModelPreview& m) {
     }
 }
 
-// Drops joints nothing needs: not humanoid, no skin weight, no kept child.
-void prune_joints(ModelPreview& model) {
+// Drops joints nothing needs: not humanoid, no skin weight, no kept child, not
+// listed in `keep_named`. `origin` (when given) follows the kept joints.
+void prune_joints(ModelPreview& model, const std::vector<std::string>& keep_named = {},
+                  std::vector<size_t>* origin = nullptr) {
     const size_t n = model.joints.size();
     std::vector<bool> keep(n, false);
     for (const ModelMeshCPU& m : model.meshes)
@@ -208,7 +226,9 @@ void prune_joints(ModelPreview& model) {
             for (int k = 0; k < 4; ++k)
                 if (v.bwt[k] > 0 && v.bidx[k] < n) keep[v.bidx[k]] = true;
     for (size_t i = 0; i < n; ++i)
-        if (!humanoid_name(model.joints[i].name).empty()) keep[i] = true;
+        if (!humanoid_name(model.joints[i].name).empty() ||
+            std::find(keep_named.begin(), keep_named.end(), model.joints[i].name) != keep_named.end())
+            keep[i] = true;
     for (size_t i = 0; i < n; ++i)  // ancestors of anything kept
         if (keep[i])
             for (int p = model.joints[i].parent; p >= 0 && static_cast<size_t>(p) < n && !keep[static_cast<size_t>(p)];
@@ -216,11 +236,14 @@ void prune_joints(ModelPreview& model) {
                 keep[static_cast<size_t>(p)] = true;
     std::vector<int> remap(n, -1);
     std::vector<ModelJoint> kept;
+    std::vector<size_t> kept_origin;
     for (size_t i = 0; i < n; ++i)
         if (keep[i]) {
             remap[i] = static_cast<int>(kept.size());
             kept.push_back(model.joints[i]);
+            if (origin) kept_origin.push_back((*origin)[i]);
         }
+    if (origin) *origin = std::move(kept_origin);
     for (ModelJoint& j : kept)
         j.parent = j.parent >= 0 && static_cast<size_t>(j.parent) < n ? remap[static_cast<size_t>(j.parent)] : -1;
     for (ModelMeshCPU& m : model.meshes)
@@ -230,9 +253,97 @@ void prune_joints(ModelPreview& model) {
     model.joints = std::move(kept);
 }
 
+// The joint map, chains, actionpoints and eyes for the avatar manifest. `input` is the
+// skeleton make_vrchat_ready was given; `origin[i]` the input index of prepared joint i;
+// `folded_into` input -> input (-1 = not folded); `renamed` the prepared joints' final names
+// (model still carries the GW2 names).
+void record_prep(VrchatPrep& prep, const std::vector<ModelJoint>& input, const std::vector<size_t>& origin,
+                 const std::vector<long>& folded_into, const ModelPreview& model, const std::vector<std::string>& renamed,
+                 const std::vector<std::pair<size_t, const char*>>& chain_roots) {
+    prep = VrchatPrep{};
+    prep.valid = true;
+    std::vector<long> kept_as(input.size(), -1);  // input -> prepared joint
+    for (size_t i = 0; i < origin.size(); ++i) kept_as[origin[i]] = static_cast<long>(i);
+    // The exported joint an input joint ended up in: itself, the joint it was folded
+    // into, or (pruned) its nearest surviving ancestor. -1 = none.
+    auto surviving = [&](long o) {
+        for (size_t guard = 0; o >= 0 && guard <= input.size(); ++guard) {
+            const size_t u = static_cast<size_t>(o);
+            if (kept_as[u] >= 0) return kept_as[u];
+            o = folded_into[u] >= 0 ? folded_into[u] : static_cast<long>(input[u].parent);
+            if (o >= static_cast<long>(input.size())) return -1L;
+        }
+        return -1L;
+    };
+    for (size_t o = 0; o < input.size(); ++o) {
+        VrchatJointFate f;
+        f.original = input[o].name;
+        if (kept_as[o] >= 0) {
+            f.kind = VrchatJointFate::Kind::Kept;
+            f.final_name = renamed[static_cast<size_t>(kept_as[o])];
+        } else if (const long s = folded_into[o] >= 0 ? surviving(folded_into[o]) : -1L; s >= 0) {
+            // Folded, and the destination (followed through later folds and prunes) survives.
+            f.kind = VrchatJointFate::Kind::Folded;
+            f.folded_into = renamed[static_cast<size_t>(s)];
+        } else {  // pruned, or folded into a branch that was pruned whole
+            f.kind = VrchatJointFate::Kind::Pruned;
+        }
+        prep.joints.push_back(std::move(f));
+    }
+    for (size_t i = 0; i < model.joints.size(); ++i) {
+        const std::string h = humanoid_name(model.joints[i].name);
+        // The jaw is the humanoid Jaw (owner Q8) although its bone keeps the name "JawBone".
+        if (!h.empty() && h == renamed[i]) prep.humanoid.emplace_back(h == "JawBone" ? "Jaw" : h, model.joints[i].name);
+        if (renamed[i] == "LeftEye" || renamed[i] == "RightEye") {
+            const bool left = renamed[i] == "LeftEye";
+            (left ? prep.left_eye : prep.right_eye) = renamed[i];
+            float* dst = left ? prep.left_eye_pos : prep.right_eye_pos;
+            for (int k = 0; k < 3; ++k) dst[k] = model.joints[i].pos[k];
+        }
+    }
+    std::vector<std::vector<size_t>> children(model.joints.size());
+    for (size_t i = 0; i < model.joints.size(); ++i) {
+        const int p = model.joints[i].parent;
+        if (p >= 0 && static_cast<size_t>(p) < model.joints.size()) children[static_cast<size_t>(p)].push_back(i);
+    }
+    for (const auto& [root, kind] : chain_roots) {
+        VrchatPhysBoneChain c;
+        c.root = renamed[root];
+        c.kind = kind;
+        std::vector<size_t> stack = {root};
+        while (!stack.empty()) {
+            const size_t j = stack.back();
+            stack.pop_back();
+            c.members.push_back(renamed[j]);
+            for (auto it = children[j].rbegin(); it != children[j].rend(); ++it) stack.push_back(*it);
+        }
+        prep.chains.push_back(std::move(c));
+    }
+    for (size_t o = 0; o < input.size(); ++o) {
+        if (input[o].name.rfind("actionpoint:", 0) != 0) continue;
+        VrchatActionpoint a;
+        a.original = input[o].name;
+        a.in_skeleton = kept_as[o] >= 0;
+        a.name = a.in_skeleton ? renamed[static_cast<size_t>(kept_as[o])] : "AP_" + input[o].name.substr(12);
+        std::replace(a.name.begin(), a.name.end(), ':', '_');
+        const long s = surviving(input[o].parent);
+        a.parent = s >= 0 ? renamed[static_cast<size_t>(s)] : std::string();
+        for (int k = 0; k < 3; ++k) a.pos[k] = input[o].pos[k];
+        joint_bind_rotation(input[o], a.rot);
+        prep.actionpoints.push_back(std::move(a));
+    }
+}
+
 } // namespace
 
-std::vector<std::string> make_vrchat_ready(ModelPreview& model) {
+std::vector<std::string> make_vrchat_ready(ModelPreview& model, VrchatPrep* prep,
+                                           const std::vector<std::string>& keep_joints, ClipRebaseReport* clips) {
+    // The input skeleton, for the joint map: names, parents, bind transforms.
+    const std::vector<ModelJoint> input = prep ? model.joints : std::vector<ModelJoint>{};
+    std::vector<size_t> origin(input.size());
+    for (size_t i = 0; i < origin.size(); ++i) origin[i] = i;
+    std::vector<long> folded_into(input.size(), -1);
+
     // The same two UV sets on every mesh -- UV0, and UV1 (tile 0 unless a body
     // part already has its discard tile) -- so joined meshes keep them aligned.
     for (ModelMeshCPU& m : model.meshes) {
@@ -245,8 +356,14 @@ std::vector<std::string> make_vrchat_ready(ModelPreview& model) {
     }
     add_vrchat_face_keys(model);
     merge_meshes_by_piece(model);
-    fix_hierarchy(model);
-    prune_joints(model);
+    // The skeleton the clips were authored for, before folding moves joints under new parents.
+    const std::vector<ModelJoint> authored = model.animClips.empty() ? std::vector<ModelJoint>{} : model.joints;
+    fix_hierarchy(model, prep ? &origin : nullptr, prep ? &folded_into : nullptr);
+    prune_joints(model, keep_joints, prep ? &origin : nullptr);
+    if (!authored.empty()) {  // by GW2 name, before the renaming below (T05-F01)
+        ClipRebaseReport r = rebase_clips(model, authored);
+        if (clips) *clips = std::move(r);
+    }
     for (ModelMaterialCPU& m : model.materials) {  // "import2:AmatShader1" -> "AmatShader1"
         const size_t c = m.materialName.rfind(':');
         if (c != std::string::npos) m.materialName = m.materialName.substr(c + 1);
@@ -274,6 +391,7 @@ std::vector<std::string> make_vrchat_ready(ModelPreview& model) {
     // PhysBone chain roots: dynamic bones whose parent isn't one, and a back
     // item's own bones (hung under a holster point).
     std::vector<std::string> chains;
+    std::vector<std::pair<size_t, const char*>> chain_roots;  // joint, kind (for the manifest)
     for (size_t i = 0; i < model.joints.size(); ++i) {
         const int p = model.joints[i].parent;
         const bool has_parent = p >= 0 && static_cast<size_t>(p) < model.joints.size();
@@ -282,19 +400,34 @@ std::vector<std::string> make_vrchat_ready(ModelPreview& model) {
                                    model.joints[i].name.rfind("actionpoint:", 0) != 0;
         if (under_holster) {
             chains.push_back(renamed[i]);
+            chain_roots.emplace_back(i, "back item");
             continue;
         }
         if (!is_dynamic_name(renamed[i])) continue;
         if (has_parent && is_dynamic_name(renamed[static_cast<size_t>(p)])) continue;
         chains.push_back(renamed[i]);
+        chain_roots.emplace_back(i, renamed[i].find("Hair") != std::string::npos   ? "hair"
+                                    : renamed[i].find("Stem") != std::string::npos ? "stem"
+                                                                                   : "cloth");
     }
+    if (prep) record_prep(*prep, input, origin, folded_into, model, renamed, chain_roots);
     // Clip tracks find their joint by name (skeleton_anim_export.cpp), so they are renamed with it;
-    // otherwise every clip keeps only the tracks of joints whose names did not change.
+    // otherwise every clip keeps only the tracks of joints whose names did not change. A track that
+    // matches no surviving joint (folded, pruned: its motion already rebased onto the kept joints)
+    // is dropped here, before the renaming: kept under its old name it could take a joint's new
+    // name (a pruned leaf "Head" and bone:Head renamed "Head") and animate the wrong joint.
     std::map<std::string, std::string> rename;
     for (size_t i = 0; i < model.joints.size(); ++i) rename[model.joints[i].name] = renamed[i];
-    for (castlemist::granny::Anim& clip : model.animClips)
+    for (castlemist::granny::Anim& clip : model.animClips) {
+        std::vector<castlemist::granny::Track> kept;
+        kept.reserve(clip.tracks.size());
         for (castlemist::granny::Track& t : clip.tracks)
-            if (auto it = rename.find(t.name); it != rename.end()) t.name = it->second;
+            if (auto it = rename.find(t.name); it != rename.end()) {
+                t.name = it->second;
+                kept.push_back(std::move(t));
+            }
+        clip.tracks = std::move(kept);
+    }
     for (size_t i = 0; i < model.joints.size(); ++i) model.joints[i].name = renamed[i];
     return chains;
 }
@@ -486,21 +619,38 @@ std::string safe_name(std::string s) {
 
 } // namespace
 
-std::string write_vrchat_maps(const ModelPreview& model, const std::string& glb_path) {
+std::string write_vrchat_maps(const ModelPreview& model, const std::string& glb_path,
+                              std::vector<std::pair<std::string, std::string>>* written, std::string* error) {
     const fs::path glb = from_utf8(glb_path);
     const fs::path dir = glb.parent_path() / (glb.stem().wstring() + L" Textures");
     std::error_code ec;
     bool any = false;
+    auto failed = [&](const std::string& why) {
+        if (error && error->empty()) *error = why;
+    };
     auto save = [&](const std::string& file, int w, int h, const std::vector<uint8_t>& rgba) {
         if (w <= 0 || h <= 0 || rgba.size() < static_cast<size_t>(w) * h * 4) return;
         fs::create_directories(dir, ec);
         const fs::path path = dir / from_utf8(file + ".png");
         int len = 0;
         unsigned char* png = stbi_write_png_to_mem(rgba.data(), w * 4, w, h, 4, &len);
-        if (!png) return;
-        std::ofstream(path, std::ios::binary).write(reinterpret_cast<const char*>(png), len);
+        if (!png) return failed("cannot encode " + to_utf8(path));
+        bool ok = false;
+        {
+            std::ofstream out(path, std::ios::binary | std::ios::trunc);
+            if (out) {
+                out.write(reinterpret_cast<const char*>(png), len);
+                out.close();
+                ok = !out.fail();
+            }
+        }
         STBIW_FREE(png);
+        if (!ok) {  // listed only when written; a partial file is not left behind
+            if (fs::is_regular_file(path, ec)) fs::remove(path, ec);
+            return failed("cannot write " + to_utf8(path));
+        }
         any = true;
+        if (written) written->emplace_back(file.substr(0, file.find(" - ")), file + ".png");
     };
     auto tex = [&](int i) -> const ModelTextureCPU* {
         return i >= 0 && static_cast<size_t>(i) < model.textures.size() ? &model.textures[static_cast<size_t>(i)] : nullptr;
@@ -668,9 +818,13 @@ VrchatReport export_vrchat(const character::CharacterManifest& manifest, const s
         }
     }
 
+    // Files that could not be written: the export then fails (ok = false) naming them,
+    // after writing what it could.
+    std::vector<std::string> write_errors;
+
     // The setup note: what to do in Unity, and the chains to give PhysBones.
     r.notes = to_utf8(dir / from_utf8(name + " - VRChat setup.txt"));
-    std::ofstream n(from_utf8(r.notes), std::ios::binary);
+    std::ofstream n(from_utf8(r.notes), std::ios::binary | std::ios::trunc);
     n << manifest.name << " -- VRChat avatar from castlemist\n\n"
       << "Files\n"
       << "  " << name << (r.fbx.empty() ? ".glb  (no Blender found: run tools/blender/castlemist_vrchat.py on it)\n"
@@ -710,6 +864,37 @@ VrchatReport export_vrchat(const character::CharacterManifest& manifest, const s
       << "     already set to the saved look; adjust them in the SkinnedMeshRenderer if you like.\n"
       << "\nBones and blend shapes are generated from the game's own rig; visemes and blink are\n"
       << "approximations (GW2 has none) -- tweak in Blender if a mouth shape looks off.\n";
+    n.close();
+    if (n.fail()) {
+        write_errors.push_back("cannot write " + r.notes);
+        r.notes.clear();
+    }
+
+    // The avatar manifest: what the Unity builders would otherwise rediscover by name.
+    AvatarManifestInput mi;
+    mi.character = &manifest;
+    mi.prep = &r.assembly.vrchat_prep;
+    mi.glb = name + ".glb";
+    if (!r.fbx.empty()) mi.fbx = name + ".fbx";
+    if (!r.notes.empty()) mi.notes = name + " - VRChat setup.txt";
+    mi.textures_dir = name + " Textures";  // write_vrchat_maps' folder (listed only when it wrote maps)
+    mi.scale = 0.0254;  // options.metres, forced above
+    mi.animations = options.animations;
+    mi.clips = r.assembly.vrchat_prep.clips;  // the .glb's animations, as written
+    mi.commit = castlemist_build_commit();    // the binary's, not the checkout's
+    mi.commit_dirty = castlemist_build_dirty();
+    const std::string manifestPath = to_utf8(dir / from_utf8(name + ".avatar.json"));
+    std::string why;
+    if (write_avatar_manifest(manifestPath, avatar_manifest_json(mi), why))
+        r.avatar_manifest = manifestPath;
+    else
+        write_errors.push_back(why);
+    if (!write_errors.empty()) {
+        r.error = "VRChat export incomplete (the .glb" + std::string(r.fbx.empty() ? "" : " and .fbx") +
+                  " were written): ";
+        for (size_t i = 0; i < write_errors.size(); ++i) r.error += (i ? "; " : "") + write_errors[i];
+        return r;
+    }
     r.ok = true;
     return r;
 }

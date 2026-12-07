@@ -89,7 +89,12 @@ struct ApiColor {
 
 class Gw2Api {
 public:
+    /// Pass the key with std::move to leave no copy behind; it is wiped on destruction and the
+    /// per-request Authorization copy after each request (T09b-F04).
     Gw2Api(HttpClient& http, std::string key) : http_(http), key_(std::move(key)) {}
+    Gw2Api(const Gw2Api&) = delete;
+    Gw2Api& operator=(const Gw2Api&) = delete;
+    ~Gw2Api();
 
     TokenInfo token_info();
     std::vector<std::string> character_names();
@@ -104,6 +109,9 @@ public:
     /// "mounts/skins", ...), batched the same way. These need no key: a Gw2Api
     /// made with an empty key sends no Authorization header at all.
     std::map<uint32_t, std::string> names(const std::string& endpoint, const std::vector<uint32_t>& ids);
+    /// The raw JSON body of any GET (path and query from /v2/..., e.g.
+    /// "/v2/professions/Guardian"); throws ApiError like the typed calls.
+    std::string raw(const std::string& path_and_query) { return get_json(path_and_query); }
 
 private:
     std::string get_json(const std::string& path_and_query);

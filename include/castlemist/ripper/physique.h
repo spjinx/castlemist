@@ -13,14 +13,18 @@
 
 #include "castlemist/extract/model_types.h"
 #include "castlemist/format/composite.h"
+#include "castlemist/ripper/clip_rebase.h"
 
 namespace castlemist::ripper {
 
 /// Bakes `preset` into `model`: each bone's scale, rotation and offset are
 /// applied to the vertices it skins, rotation and offset carrying down to its
 /// child bones (scale does not), and the joints' bind poses follow, so the rig
-/// stays consistent. Returns how many joints it moved.
-size_t apply_physique(ModelPreview& model, const composite::BoneScalePreset& preset);
+/// stays consistent. The model's clips are rebased onto the moved bind (each
+/// moved joint's delta applied before its animated local, ripper/clip_rebase.h);
+/// `clips`, when given, receives that report. Returns how many joints it moved.
+size_t apply_physique(ModelPreview& model, const composite::BoneScalePreset& preset,
+                      ClipRebaseReport* clips = nullptr);
 
 } // namespace castlemist::ripper
 
