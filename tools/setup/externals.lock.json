@@ -1,0 +1,99 @@
+{
+  "schema": "castlemist.externals-lock/1",
+  "about": "The exact third-party sources castlemist builds against (external/README.md). tools/setup/fetch_externals.ps1 downloads each from an immutable URL (a commit, not a branch or tag), checks the download's sha256 before unpacking it and the unpacked tree's tree_sha256 before moving it into place. tools/gate/run_gate.ps1 checks tree_sha256 of every library in the external folder it builds against. tree_sha256: SHA-256 of the UTF-8 text made of one line '<sha256 of the file>  <path>\\n' per file, paths relative to the library folder with '/' separators, in ordinal order, files under a .git folder left out (tools/setup/externals_lock.ps1, Get-TreeDigest).",
+  "libraries": [
+    {
+      "folder": "nlohmann-json",
+      "version": "3.12.0",
+      "commit": "55f93686c01528224f448c19128836e7df245f72",
+      "kind": "zip",
+      "url": "https://github.com/nlohmann/json/archive/55f93686c01528224f448c19128836e7df245f72.zip",
+      "sha256": "0746352e4e9532e7aeabbcbaa79079b6bc6008e9261e4d459c9486a9b48a172e",
+      "tree_sha256": "c364ba239c5820ab91986d61c9294a8cf486eee7b06ac6b2fb7e0b831a3da317",
+      "files": 1163
+    },
+    {
+      "folder": "stb-master",
+      "version": "master at 2026-08-02",
+      "commit": "2c980bb59875b0d32144a71867fbdebb2f77cd20",
+      "kind": "zip",
+      "url": "https://github.com/nothings/stb/archive/2c980bb59875b0d32144a71867fbdebb2f77cd20.zip",
+      "sha256": "8e59f72b0780690cda64726804269f638a3be77b9d1506ea95f443f7964bccf0",
+      "tree_sha256": "1437bc7470f3aa54e29b056f9cec986eb27fd90044f96a37b3d6ebef00ad65f7",
+      "files": 431
+    },
+    {
+      "folder": "dr_libs-master",
+      "version": "master at 2026-09-01",
+      "commit": "dfe8377631000664666519fdb83da193fd8037f4",
+      "kind": "zip",
+      "url": "https://github.com/mackron/dr_libs/archive/dfe8377631000664666519fdb83da193fd8037f4.zip",
+      "sha256": "1d7d0f3ffa117601ab848d7b191e68332b9b3610a049c81fc3e109dffa78bf69",
+      "tree_sha256": "330c3a60bb7a3e55faee306c166927ec5704c815039b2777f401a676727c7bbf",
+      "files": 35
+    },
+    {
+      "folder": "glm-1.0.3",
+      "version": "1.0.3",
+      "commit": "8d1fd52e5ab5590e2c81768ace50c72bae28f2ed",
+      "kind": "zip",
+      "url": "https://github.com/g-truc/glm/archive/8d1fd52e5ab5590e2c81768ace50c72bae28f2ed.zip",
+      "sha256": "3685779c341ed1c09a57ac038d119a735a63afb14f2365a24fbc3ffd31afe0db",
+      "tree_sha256": "e3c0766e3dd00aa397a8ab92c29e69182b7458f66a366233b15ad078ee5c4008",
+      "files": 1674
+    },
+    {
+      "folder": "libjpeg-turbo-3.2.0",
+      "version": "3.2.0",
+      "commit": "c85e6b905bf237038faa936dab160ebfc5da0344",
+      "kind": "zip",
+      "url": "https://github.com/libjpeg-turbo/libjpeg-turbo/archive/c85e6b905bf237038faa936dab160ebfc5da0344.zip",
+      "sha256": "e7a170e66d0d8c2b9189f71465856af9a38534b9090d833757f15d023e80a848",
+      "tree_sha256": "43c8dbcc6326306181e5a0a8081d50c3d37bab93beea38a5bb6c9eb0fddc191f",
+      "files": 613
+    },
+    {
+      "folder": "libwebp-1.6.0",
+      "version": "1.6.0",
+      "commit": "4fa21912338357f89e4fd51cf2368325b59e9bd9",
+      "kind": "zip",
+      "url": "https://github.com/webmproject/libwebp/archive/4fa21912338357f89e4fd51cf2368325b59e9bd9.zip",
+      "sha256": "a1e18776b2bfdf59db4089cefb7453d3207bb6e77c24d649e0757e3a08fdca14",
+      "tree_sha256": "e132c8f473def045f3893d7cbc58d0c05a6258a05dfcb3aec2de3e92d9c7efb8",
+      "files": 339
+    },
+    {
+      "folder": "sqlite3",
+      "version": "3.50.4",
+      "commit": "",
+      "kind": "zip",
+      "url": "https://www.sqlite.org/2025/sqlite-amalgamation-3500400.zip",
+      "sha256": "1d3049dd0f830a025a53105fc79fd2ab9431aea99e137809d064d8ee8356b032",
+      "tree_sha256": "d2e80a1ab6f40b0cd2647c228c054997e255258b30dfbe61002b32544aa1b3fe",
+      "files": 4
+    },
+    {
+      "folder": "xatlas",
+      "version": "f700c7790a (2022-07-25)",
+      "commit": "f700c7790aaa030e794b52ba7791a05c085faf0c",
+      "kind": "files",
+      "url": "https://raw.githubusercontent.com/jpcy/xatlas/f700c7790aaa030e794b52ba7791a05c085faf0c/source/xatlas",
+      "file_sha256": {
+        "xatlas.h": "e7675335ad8ab1c1cc9060ad153cf6b8ba2ee914282044eb5f02c49590218fbd",
+        "xatlas.cpp": "0ed0283aad005c94738cb0cc4612dba264379d29dea5b3c9b242f2d4752d5df4"
+      },
+      "tree_sha256": "fa2b87a29b7db053bd5226ab8d435ef1f069c4b6bfbc008ee5d4618f22a56d95",
+      "files": 2
+    },
+    {
+      "folder": "imgui-1.91.8",
+      "version": "1.91.8",
+      "commit": "dbb5eeaadffb6a3ba6a60de1290312e5802dba5a",
+      "kind": "zip",
+      "url": "https://github.com/ocornut/imgui/archive/dbb5eeaadffb6a3ba6a60de1290312e5802dba5a.zip",
+      "sha256": "33944a68e4ad0d96cf3cedcd2d0fcac8ce7cc5df01e333014cad8fb9a52f7cc7",
+      "tree_sha256": "5454a18537c913a6c1d226129574c47f0b11bc9d4e9f1e954606518ee5349ec8",
+      "files": 243
+    }
+  ]
+}

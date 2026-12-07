@@ -3,6 +3,7 @@
 ///        inverse view-projection, and (device test) the background it draws.
 
 #include "test_framework.h"
+#include "render_view_device.h"
 
 #include "castlemist/render/world_sky.h"
 #include "castlemist/render/world_view.h"
@@ -230,10 +231,10 @@ WorldSkyImage quadrant_sky(int mode, uint8_t red) {
 CM_TEST(world_sky, view_draws_the_sky_behind_an_empty_world) {
     const int W = 160, H = 120;
     HWND wnd = sky_window(W, H);
-    if (!wnd) SKIP("no window");
+    if (!wnd) SKIP_NO_DEVICE("no window");
     struct Closer { HWND h; ~Closer() { DestroyWindow(h); } } closer{wnd};
     WorldView v;
-    if (!v.create(wnd)) SKIP("no D3D11 device (hardware or WARP)");
+    CREATE_VIEW_OR_SKIP(v, wnd);
     v.set_world(castlemist::world::WorldScene{});
     v.set_sky({quadrant_sky(0, 200), quadrant_sky(1, 90)});
     WorldCamera cam;   // looking east, up -Z

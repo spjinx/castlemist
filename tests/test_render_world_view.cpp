@@ -2,6 +2,7 @@
 /// @brief Tests for WorldView's camera maths (pure) and a device smoke test.
 
 #include "test_framework.h"
+#include "render_view_device.h"
 
 #include "castlemist/render/world_foliage_grid.h"
 #include "castlemist/render/world_prep.h"
@@ -269,10 +270,10 @@ HWND hidden_window(int w, int h) {
 
 CM_TEST(world_view, renders_two_terrain_chunks) {
     HWND wnd = hidden_window(320, 240);
-    if (!wnd) SKIP("no window");
+    if (!wnd) SKIP_NO_DEVICE("no window");
     struct Closer { HWND h; ~Closer() { DestroyWindow(h); } } closer{wnd};
     WorldView v;
-    if (!v.create(wnd)) SKIP("no D3D11 device (hardware or WARP)");
+    CREATE_VIEW_OR_SKIP(v, wnd);
 
     v.set_world(two_chunk_scene());
     CHECK_EQ(v.stats().chunks, 2);
@@ -405,10 +406,10 @@ castlemist::world::WorldScene props_scene() {
 
 CM_TEST(world_view, renders_streamed_props_collision_and_water) {
     HWND wnd = hidden_window(320, 240);
-    if (!wnd) SKIP("no window");
+    if (!wnd) SKIP_NO_DEVICE("no window");
     struct Closer { HWND h; ~Closer() { DestroyWindow(h); } } closer{wnd};
     WorldView v;
-    if (!v.create(wnd)) SKIP("no D3D11 device (hardware or WARP)");
+    CREATE_VIEW_OR_SKIP(v, wnd);
     CHECK_FALSE(v.layer(WorldLayer::Collision));   // off by default
     CHECK(v.layer(WorldLayer::Props));
     CHECK(v.layer(WorldLayer::Water));
@@ -526,10 +527,10 @@ CM_TEST(world_view, renders_streamed_props_collision_and_water) {
 // then set_world and add_models again, then the owner re-applies its layers.
 CM_TEST(world_view, recreate_then_reload_restores_the_view) {
     HWND wnd = hidden_window(320, 240);
-    if (!wnd) SKIP("no window");
+    if (!wnd) SKIP_NO_DEVICE("no window");
     struct Closer { HWND h; ~Closer() { DestroyWindow(h); } } closer{wnd};
     WorldView v;
-    if (!v.create(wnd)) SKIP("no D3D11 device (hardware or WARP)");
+    CREATE_VIEW_OR_SKIP(v, wnd);
     auto cube = std::make_shared<const ModelPreview>(cube_model());
     v.set_world(props_scene());
     v.add_models({{0u, cube}});
@@ -543,7 +544,7 @@ CM_TEST(world_view, recreate_then_reload_restores_the_view) {
     const bool props = false, coll = true, water = false;
 
     // Recovery: a second create() resets everything...
-    if (!v.create(wnd)) SKIP("second D3D11 device could not be created");
+    RECREATE_VIEW(v, wnd);
     CHECK_FALSE(v.device_lost());
     CHECK_EQ(v.stats().modelsLoaded, 0);
     CHECK_EQ(v.stats().modelsFailed, 0);
@@ -677,10 +678,10 @@ CM_TEST(world_view, prepare_skin_only_when_asked) {
 
 CM_TEST(world_view, prepared_add_matches_preview_add) {
     HWND wnd = hidden_window(320, 240);
-    if (!wnd) SKIP("no window");
+    if (!wnd) SKIP_NO_DEVICE("no window");
     struct Closer { HWND h; ~Closer() { DestroyWindow(h); } } closer{wnd};
     WorldView v;
-    if (!v.create(wnd)) SKIP("no D3D11 device (hardware or WARP)");
+    CREATE_VIEW_OR_SKIP(v, wnd);
     v.set_layer(WorldLayer::Water, false);
     auto cube = std::make_shared<const ModelPreview>(cube_model());
 
@@ -714,10 +715,10 @@ CM_TEST(world_view, prepared_add_matches_preview_add) {
 // cache with the old device, and nothing brings it back.
 CM_TEST(world_view, recreate_drops_textures) {
     HWND wnd = hidden_window(320, 240);
-    if (!wnd) SKIP("no window");
+    if (!wnd) SKIP_NO_DEVICE("no window");
     struct Closer { HWND h; ~Closer() { DestroyWindow(h); } } closer{wnd};
     WorldView v;
-    if (!v.create(wnd)) SKIP("no D3D11 device (hardware or WARP)");
+    CREATE_VIEW_OR_SKIP(v, wnd);
     auto cube = std::make_shared<const ModelPreview>(cube_model());
     v.set_world(props_scene());
     auto tex = std::make_shared<CappedTexture>();
@@ -730,7 +731,7 @@ CM_TEST(world_view, recreate_drops_textures) {
     CHECK_EQ(v.stats().texturesFailed, 0);
     CHECK(v.stats().textureMB > 0.0f);
 
-    if (!v.create(wnd)) SKIP("second D3D11 device could not be created");
+    RECREATE_VIEW(v, wnd);
     v.resize(320, 240);
     v.set_world(props_scene());
     v.add_models({{0u, cube}});
@@ -777,10 +778,10 @@ double lit_mean_luma(const std::string& path) {
 // and brighter than under one travelling straight up (which lights it from below).
 CM_TEST(world_view, env_sun_travel_direction_lights_the_ground) {
     HWND wnd = hidden_window(320, 240);
-    if (!wnd) SKIP("no window");
+    if (!wnd) SKIP_NO_DEVICE("no window");
     struct Closer { HWND h; ~Closer() { DestroyWindow(h); } } closer{wnd};
     WorldView v;
-    if (!v.create(wnd)) SKIP("no D3D11 device (hardware or WARP)");
+    CREATE_VIEW_OR_SKIP(v, wnd);
     char tmp[MAX_PATH] = {};
     GetTempPathA(MAX_PATH, tmp);
     double luma[2] = {-1, -1};
@@ -1173,10 +1174,10 @@ WorldCamera foliage_camera() {
 
 CM_TEST(world_view, foliage_draws_zone_instances) {
     HWND wnd = hidden_window(320, 240);
-    if (!wnd) SKIP("no window");
+    if (!wnd) SKIP_NO_DEVICE("no window");
     struct Closer { HWND h; ~Closer() { DestroyWindow(h); } } closer{wnd};
     WorldView v;
-    if (!v.create(wnd)) SKIP("no D3D11 device (hardware or WARP)");
+    CREATE_VIEW_OR_SKIP(v, wnd);
     CHECK(v.layer(WorldLayer::Foliage));   // on after create()
 
     const auto s = foliage_view_scene();
@@ -1298,10 +1299,10 @@ CM_TEST(world_view, foliage_draws_zone_instances) {
 
 CM_TEST(world_view, foliage_grid_built_when_not_given) {
     HWND wnd = hidden_window(320, 240);
-    if (!wnd) SKIP("no window");
+    if (!wnd) SKIP_NO_DEVICE("no window");
     struct Closer { HWND h; ~Closer() { DestroyWindow(h); } } closer{wnd};
     WorldView v;
-    if (!v.create(wnd)) SKIP("no D3D11 device (hardware or WARP)");
+    CREATE_VIEW_OR_SKIP(v, wnd);
     WorldCamera f = foliage_camera();
     int rect[4] = {0, 0, 0, 0};
     CHECK_FALSE(v.focus_zone_tree(f, rect));   // no world

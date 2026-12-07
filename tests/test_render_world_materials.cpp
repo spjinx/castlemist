@@ -3,6 +3,7 @@
 ///        and the texture list world_texture_ids builds from a scene.
 
 #include "test_framework.h"
+#include "render_view_device.h"
 
 #include "castlemist/extract/model_types.h"
 #include "castlemist/render/world_prep.h"
@@ -119,7 +120,7 @@ castlemist::world::BlendTexel texel(const uint8_t b[4], bool srgb) {
 
 CM_TEST(world_materials, texture_cache_counts_bytes_and_failures) {
     ComPtr<ID3D11Device> dev = warp_device();
-    if (!dev) SKIP("no WARP device");
+    if (!dev) SKIP_NO_DEVICE("no WARP device");
     TextureCache c;
     CHECK(c.state(1) == TextureCache::State::Unknown);
     c.add(dev.Get(), solid_texture(1, 8, 8, 2));   // 8x8 + 4x4
@@ -190,10 +191,10 @@ CM_TEST(world_materials, texture_ids_cover_terrain_and_water) {
 
 CM_TEST(world_materials, chunk_albedo_matches_cpu_bake) {
     HWND wnd = hidden_window(64, 64);
-    if (!wnd) SKIP("no window");
+    if (!wnd) SKIP_NO_DEVICE("no window");
     struct Closer { HWND h; ~Closer() { DestroyWindow(h); } } closer{wnd};
     WorldView v;
-    if (!v.create(wnd)) SKIP("no D3D11 device (hardware or WARP)");
+    CREATE_VIEW_OR_SKIP(v, wnd);
     CHECK(v.shading() == WorldShading::Materials);
     v.set_world(material_scene());
     std::vector<std::shared_ptr<const CappedTexture>> tex = ground_textures();
@@ -251,10 +252,10 @@ CM_TEST(world_materials, chunk_albedo_matches_cpu_bake) {
 
 CM_TEST(world_materials, unresolved_chunk_draws_ao_look) {
     HWND wnd = hidden_window(64, 64);
-    if (!wnd) SKIP("no window");
+    if (!wnd) SKIP_NO_DEVICE("no window");
     struct Closer { HWND h; ~Closer() { DestroyWindow(h); } } closer{wnd};
     WorldView v;
-    if (!v.create(wnd)) SKIP("no D3D11 device (hardware or WARP)");
+    CREATE_VIEW_OR_SKIP(v, wnd);
     castlemist::world::WorldScene s = material_scene();
     s.terrain.chunks[0].material.resolved = false;
     v.set_world(s);
@@ -276,10 +277,10 @@ CM_TEST(world_materials, unresolved_chunk_draws_ao_look) {
 
 CM_TEST(world_materials, solid_page_is_one_texel) {
     HWND wnd = hidden_window(64, 64);
-    if (!wnd) SKIP("no window");
+    if (!wnd) SKIP_NO_DEVICE("no window");
     struct Closer { HWND h; ~Closer() { DestroyWindow(h); } } closer{wnd};
     WorldView v;
-    if (!v.create(wnd)) SKIP("no D3D11 device (hardware or WARP)");
+    CREATE_VIEW_OR_SKIP(v, wnd);
     castlemist::world::WorldScene s = material_scene();
     auto& m = s.terrain.chunks[0].material;
     m.pickerFileId = 0;
@@ -318,10 +319,10 @@ CM_TEST(world_materials, setting_warnings_name_note_sections) {
     CHECK(has("water preset", "\xc2\xa7" "6"));
 
     HWND wnd = hidden_window(64, 64);
-    if (!wnd) return;
+    if (!wnd) SKIP_NO_DEVICE("no window");
     struct Closer { HWND h; ~Closer() { DestroyWindow(h); } } closer{wnd};
     WorldView v;
-    if (!v.create(wnd)) return;
+    CREATE_VIEW_OR_SKIP(v, wnd);
     WorldMaterialSettings cfg;
     cfg.groundRepeatsPerChunk = 4;
     v.set_material_settings(cfg);
@@ -335,10 +336,10 @@ CM_TEST(world_materials, chunk_without_colour_textures_draws_ao_look) {
     // Controller ruling P5: resolved, pages present, but all four colour
     // fileIds 0 -- drawing textured would sample null SRVs (black).
     HWND wnd = hidden_window(64, 64);
-    if (!wnd) SKIP("no window");
+    if (!wnd) SKIP_NO_DEVICE("no window");
     struct Closer { HWND h; ~Closer() { DestroyWindow(h); } } closer{wnd};
     WorldView v;
-    if (!v.create(wnd)) SKIP("no D3D11 device (hardware or WARP)");
+    CREATE_VIEW_OR_SKIP(v, wnd);
     castlemist::world::WorldScene s = material_scene();
     s.terrain.chunks[0].material.textureFileIds = {0, 0, 0, 0};
     v.set_world(s);
@@ -546,10 +547,10 @@ std::string temp_path(const char* name) {
 
 CM_TEST(world_materials, textured_props_draw_per_submesh) {
     HWND wnd = hidden_window(160, 120);
-    if (!wnd) SKIP("no window");
+    if (!wnd) SKIP_NO_DEVICE("no window");
     struct Closer { HWND h; ~Closer() { if (h) DestroyWindow(h); } } closer{wnd};
     WorldView v;
-    if (!v.create(wnd)) SKIP("no D3D11 device (hardware or WARP)");
+    CREATE_VIEW_OR_SKIP(v, wnd);
     v.set_world(cube_scene());
     v.add_models({{0u, split_cube()}});
     CHECK_EQ(v.stats().modelsLoaded, 1);
@@ -569,10 +570,10 @@ CM_TEST(world_materials, textured_props_draw_per_submesh) {
 
     // A failed texture draws its sub-range in the AO look.
     HWND wnd2 = hidden_window(160, 120);
-    if (!wnd2) return;
+    CHECK(wnd2 != nullptr);
     Closer closer2{wnd2};
     WorldView v2;
-    if (!v2.create(wnd2)) return;
+    RECREATE_VIEW(v2, wnd2);
     v2.set_world(cube_scene());
     v2.add_models({{0u, split_cube()}});
     std::vector<std::shared_ptr<const CappedTexture>> tex = cube_textures();
@@ -590,10 +591,10 @@ CM_TEST(world_materials, dark_decal_blends_not_black) {
     // Ruling P7: Queensdale's AMAT 58246 decals (rgb 0 under a soft alpha,
     // hasCutout) drew as solid black splats when clipped.
     HWND wnd = hidden_window(160, 120);
-    if (!wnd) SKIP("no window");
+    if (!wnd) SKIP_NO_DEVICE("no window");
     struct Closer { HWND h; ~Closer() { if (h) DestroyWindow(h); } } closer{wnd};
     WorldView v;
-    if (!v.create(wnd)) SKIP("no D3D11 device (hardware or WARP)");
+    CREATE_VIEW_OR_SKIP(v, wnd);
     v.set_world(cube_scene());
     v.add_models({{0u, split_cube()}});
     std::vector<std::shared_ptr<const CappedTexture>> tex = cube_textures();
@@ -630,9 +631,10 @@ CM_TEST(world_materials, geometry_shading_is_subproject2_look) {
     HWND wa = hidden_window(160, 120);
     HWND wb = hidden_window(160, 120);
     struct Closer { HWND h; ~Closer() { if (h) DestroyWindow(h); } } ca{wa}, cb{wb};
-    if (!wa || !wb) SKIP("no window");
+    if (!wa || !wb) SKIP_NO_DEVICE("no window");
     WorldView a, b;
-    if (!a.create(wa) || !b.create(wb)) SKIP("no D3D11 device (hardware or WARP)");
+    CREATE_VIEW_OR_SKIP(a, wa);
+    RECREATE_VIEW(b, wb);
     const WorldCamera cam = cube_camera();
 
     a.set_world(cube_scene());
@@ -736,10 +738,10 @@ CM_TEST(world_materials, setting_warnings_name_water_alpha) {
 
 CM_TEST(world_view, motion_off_freezes_time) {
     HWND wnd = hidden_window(64, 64);
-    if (!wnd) return;
+    if (!wnd) SKIP_NO_DEVICE("no window");
     struct Closer { HWND h; ~Closer() { DestroyWindow(h); } } closer{wnd};
     WorldView v;
-    if (!v.create(wnd)) return;
+    CREATE_VIEW_OR_SKIP(v, wnd);
     CHECK(v.motion());
     v.set_time(2.5);
     v.set_motion(false);
@@ -875,10 +877,10 @@ CM_TEST(world_materials, clip_time_wraps) {
 
 CM_TEST(world_materials, decode_failed_clip_is_not_a_miss) {
     HWND wnd = hidden_window(160, 120);
-    if (!wnd) SKIP("no window");
+    if (!wnd) SKIP_NO_DEVICE("no window");
     struct Closer { HWND h; ~Closer() { if (h) DestroyWindow(h); } } closer{wnd};
     WorldView v;
-    if (!v.create(wnd)) SKIP("no D3D11 device (hardware or WARP)");
+    CREATE_VIEW_OR_SKIP(v, wnd);
     castlemist::world::WorldScene s = cube_scene();
     s.props[0].animSequence = 463;   // a clip the model has but that failed to decode
     s.props.push_back(s.props[0]);
@@ -905,10 +907,10 @@ CM_TEST(world_materials, decode_failed_clip_is_not_a_miss) {
 CM_TEST(world_materials, animated_instances_counted) {
     for (const size_t joints : {size_t{2}, size_t{300}}) {
         HWND wnd = hidden_window(160, 120);
-        if (!wnd) SKIP("no window");
+        if (!wnd) SKIP_NO_DEVICE("no window");
         struct Closer { HWND h; ~Closer() { if (h) DestroyWindow(h); } } closer{wnd};
         WorldView v;
-        if (!v.create(wnd)) SKIP("no D3D11 device (hardware or WARP)");
+        CREATE_VIEW_OR_SKIP(v, wnd);
         castlemist::world::WorldScene s = cube_scene();
         s.props[0].animSequence = 463;    // "on": the model's clip
         s.props.push_back(s.props[0]);
@@ -953,10 +955,10 @@ CM_TEST(world_materials, animated_instances_counted) {
 
 CM_TEST(world_materials, skinned_prop_follows_its_clip) {
     HWND wnd = hidden_window(160, 120);
-    if (!wnd) SKIP("no window");
+    if (!wnd) SKIP_NO_DEVICE("no window");
     struct Closer { HWND h; ~Closer() { if (h) DestroyWindow(h); } } closer{wnd};
     WorldView v;
-    if (!v.create(wnd)) SKIP("no D3D11 device (hardware or WARP)");
+    CREATE_VIEW_OR_SKIP(v, wnd);
     castlemist::world::WorldScene s = cube_scene();
     s.props[0].animSequence = 463;
     v.set_world(s);
@@ -1001,10 +1003,10 @@ CM_TEST(world_materials, skinned_prop_follows_its_clip) {
 
     // In bind pose the skinned AO look is the static one, byte for byte.
     HWND w2 = hidden_window(160, 120);
-    if (!w2) return;
+    CHECK(w2 != nullptr);
     Closer c2{w2};
     WorldView st;
-    if (!st.create(w2)) return;
+    RECREATE_VIEW(st, w2);
     st.set_world(cube_scene());
     st.add_models({{0u, split_cube()}});
     st.render(cam);
@@ -1075,9 +1077,9 @@ CM_TEST(world_materials, water_depth_mix) {
 CM_TEST(world_view, water_preset_used_when_in_range) {
     HWND wnd = hidden_window(96, 72);
     struct Closer { HWND h; ~Closer() { if (h) DestroyWindow(h); } } closer{wnd};
-    if (!wnd) SKIP("no window");
+    if (!wnd) SKIP_NO_DEVICE("no window");
     WorldView v;
-    if (!v.create(wnd)) SKIP("no D3D11 device (hardware or WARP)");
+    CREATE_VIEW_OR_SKIP(v, wnd);
     castlemist::world::WorldScene s = material_scene();
     for (float& z : s.terrain.chunks[0].heights) z = 10;   // 10 below the plane at 0
     s.water.hasPlane = true;
@@ -1137,7 +1139,7 @@ CM_TEST(world_view, water_preset_used_when_in_range) {
     WorldView f;
     HWND wf = hidden_window(96, 72);
     struct Closer2 { HWND h; ~Closer2() { if (h) DestroyWindow(h); } } cf{wf};
-    if (!wf || !f.create(wf)) return;
+    RECREATE_VIEW(f, wf);
     castlemist::world::WorldScene flat = s;
     flat.environment.water.clear();
     f.set_world(flat);
@@ -1175,10 +1177,10 @@ castlemist::world::WorldScene zone_cube_scene(float n, float f) {
 // and the screen door drops about half its pixels at fade 0.5.
 CM_TEST(world_materials, textured_foliage_draws_and_dithers) {
     HWND wnd = hidden_window(160, 120);
-    if (!wnd) SKIP("no window");
+    if (!wnd) SKIP_NO_DEVICE("no window");
     struct Closer { HWND h; ~Closer() { if (h) DestroyWindow(h); } } closer{wnd};
     WorldView v;
-    if (!v.create(wnd)) SKIP("no D3D11 device (hardware or WARP)");
+    CREATE_VIEW_OR_SKIP(v, wnd);
     const WorldCamera cam = cube_camera();
     const float d = std::sqrt(300.0f * 300.0f + 120.0f * 120.0f + 120.0f * 120.0f);   // camera to the cube centre
     v.set_world(zone_cube_scene(d + 1000, d + 2000));

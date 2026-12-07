@@ -501,3 +501,92 @@ CM_TEST(native_materials, terrain_chunk_uv_data) {
     CHECK_FALSE(tm.chunks[1].hasUvData);
     CHECK_NEAR(tm.chunks[1].uv.rotation, 0.0, 1e-6);
 }
+
+// ---- ANIM uvAnimData (R13-5) ----
+
+namespace {
+
+/// @brief ANIM template: ARoot{animations: ptr_array_ptr AClip}, AClip{token, uvAnimData: array_ptr AUv},
+///        AUv{uvAnimId, uvTransformData: array_ptr TT}, TT = ModelTrackTypeData's fields.
+json animTemplate() {
+    json t;
+    t["chunks"]["ANIM"]["1"] = "ARoot";
+    t["types"]["ARoot"]["fields"] = json::array({arrayOf("animations", "ptr_array_ptr", "AClip")});
+    t["types"]["AClip"]["fields"] = json::array({field("token", "qword"), arrayOf("uvAnimData", "array_ptr", "AUv")});
+    t["types"]["AUv"]["fields"] = json::array({field("uvAnimId", "dword"), arrayOf("uvTransformData", "array_ptr", "TT")});
+    t["types"]["TT"]["fields"] = json::array({field("type", "byte"), field("trackGroupIndex", "dword"),
+                                              field("vectorTrackIndex", "dword"), field("initialValue", "float4")});
+    return t;
+}
+
+constexpr size_t kTT = 1 + 4 + 4 + 16;   // TT's packed size
+
+/// One TT record at @p at: type, track group, vector track, initial (v, v + 1, v + 2, v + 3).
+void writeTT(Payload& p, size_t at, uint8_t type, uint32_t group, uint32_t vec, float v) {
+    p.u8(at, type);
+    p.u32(at + 1, group);
+    p.u32(at + 5, vec);
+    for (int k = 0; k < 4; ++k) p.f32(at + 9 + 4 * k, v + float(k));
+}
+
+} // namespace
+
+// R13-5: two clips with uvAnimData. Clip 0 (token 100) says 3 transforms but the file ends after its second,
+// so its third read throws after two were appended: that clip's partial uvAnims are dropped, the clip kept.
+// Clip 1 (token 200), read before it in file order but listed after it, keeps both its transforms and their
+// values. A regressed containment (no catch, a catch that keeps the partial vector, or one that clears the
+// neighbour) fails here.
+CM_TEST(native_materials, anim_uv_read_failure_stays_in_its_clip) {
+    Payload p;
+    const size_t root = p.alloc(8);         // animations: ptr_array_ptr
+    const size_t ptrs = p.alloc(8);         // two clip pointers
+    const size_t clip1 = p.alloc(16), uv1 = p.alloc(12), tt1 = p.alloc(2 * kTT);
+    const size_t clip0 = p.alloc(16), uv0 = p.alloc(12), tt0 = p.alloc(2 * kTT);   // the payload ends here
+    p.arr(root, 2, ptrs);
+    p.ptr(ptrs, clip0);
+    p.ptr(ptrs + 4, clip1);
+    p.u64(clip1, 200);
+    p.arr(clip1 + 8, 1, uv1);
+    p.u32(uv1, 9);
+    p.arr(uv1 + 4, 2, tt1);
+    writeTT(p, tt1, 4, 2, 3, 1.0f);
+    writeTT(p, tt1 + kTT, 5, 6, 7, 10.0f);
+    p.u64(clip0, 100);
+    p.arr(clip0 + 8, 1, uv0);
+    p.u32(uv0, 7);
+    p.arr(uv0 + 4, 3, tt0);                 // a third record past the end of the file
+    writeTT(p, tt0, 1, 1, 1, 0.0f);
+    writeTT(p, tt0 + kTT, 2, 2, 2, 0.0f);
+    const auto bytes = make_packfile("MODL", "ANIM", 1, p.b);
+
+    const auto m = Extractor(bytes, animTemplate()).extract();
+    CHECK(m.anim.present);
+    CHECK_EQ(m.anim.clips.size(), size_t(2));
+    if (m.anim.clips.size() != 2) return;
+    const auto& c0 = m.anim.clips[0];
+    const auto& c1 = m.anim.clips[1];
+    CHECK_EQ(c0.token, uint64_t(100));
+    CHECK(c0.uvAnims.empty());              // the two records read before the failure are dropped too
+    CHECK_EQ(c1.token, uint64_t(200));
+    CHECK_EQ(c1.uvAnims.size(), size_t(2));
+    if (c1.uvAnims.size() != 2) return;
+    CHECK_EQ(c1.uvAnims[0].uvAnimId, 9u);
+    CHECK_EQ(int(c1.uvAnims[0].type), 4);
+    CHECK_EQ(c1.uvAnims[0].trackGroup, 2u);
+    CHECK_EQ(c1.uvAnims[0].vectorTrack, 3u);
+    CHECK_EQ(c1.uvAnims[0].initial[0], 1.0f);
+    CHECK_EQ(c1.uvAnims[0].initial[3], 4.0f);
+    CHECK_EQ(int(c1.uvAnims[1].type), 5);
+    CHECK_EQ(c1.uvAnims[1].trackGroup, 6u);
+    CHECK_EQ(c1.uvAnims[1].initial[1], 11.0f);
+
+    // The same file with clip 0 whole (2 records): both clips keep theirs.
+    Payload q = p;
+    q.arr(uv0 + 4, 2, tt0);
+    const auto ok = Extractor(make_packfile("MODL", "ANIM", 1, q.b), animTemplate()).extract();
+    CHECK_EQ(ok.anim.clips.size(), size_t(2));
+    if (ok.anim.clips.size() == 2) {
+        CHECK_EQ(ok.anim.clips[0].uvAnims.size(), size_t(2));
+        CHECK_EQ(ok.anim.clips[1].uvAnims.size(), size_t(2));
+    }
+}

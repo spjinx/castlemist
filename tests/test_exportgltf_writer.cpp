@@ -857,3 +857,29 @@ CM_TEST(exportgltf, vertex_colours_only_when_asked) {
         CHECK_NEAR(c[3], 0.4, 1e-6);
     }
 }
+
+// R19 M2: every clip frame grid is sized through export_frame_count, which bounds
+// the count before it becomes an int or an allocation, and leaves in-range grids
+// exactly as they were.
+CM_TEST(gltf_frames, export_frame_count_is_bounded) {
+    CHECK_EQ(export_frame_count(0.0), size_t{1});
+    CHECK_EQ(export_frame_count(-0.0), size_t{1});
+    CHECK_EQ(export_frame_count(29.0), size_t{30});
+    CHECK_EQ(export_frame_count(std::nan("")), size_t{0});
+    CHECK_EQ(export_frame_count(INFINITY), size_t{0});
+    CHECK_EQ(export_frame_count(-1.0), size_t{0});
+    CHECK_EQ(export_frame_count(static_cast<double>(kMaxExportFrames - 1)), kMaxExportFrames);
+    CHECK_EQ(export_frame_count(static_cast<double>(kMaxExportFrames)), size_t{0});
+    CHECK_EQ(export_frame_count(1e300), size_t{0});
+    // The decoder's longest clip at the top rate still exports.
+    CHECK(export_frame_count(std::ceil(static_cast<double>(castlemist::granny::kMaxClipDuration) * kMaxExportFps)) > 0);
+    // animation_sample_times: unchanged in range, and no int overflow or huge
+    // allocation for a duration or rate outside it.
+    CHECK_EQ(animation_sample_times(1.0f, 30).size(), size_t{31});
+    CHECK_EQ(animation_sample_times(castlemist::granny::kMaxClipDuration, 30).size(), size_t{3600 * 30 + 1});
+    const std::vector<float> zero{0.0f};
+    CHECK(animation_sample_times(INFINITY, 30) == zero);
+    CHECK(animation_sample_times(3e38f, 30) == zero);
+    CHECK(animation_sample_times(1e9f, 30) == zero);
+    CHECK(animation_sample_times(2.0f, 2147483647) == zero);
+}

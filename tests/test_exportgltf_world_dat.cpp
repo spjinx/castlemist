@@ -19,6 +19,7 @@
 /// names an output folder (replaced); CM_WORLD_EXPORT_SMOKE_WANTGAME=1 loads
 /// the models with the game shaders traced. It prints the report.
 
+#include "gw2_fixture.h"
 #include "test_framework.h"
 
 #include "castlemist/exportgltf/sky_export.h"
@@ -53,6 +54,7 @@
 #include <atomic>
 #include <mutex>
 #include <thread>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -71,7 +73,7 @@ constexpr const char* kDefaultDat = R"(C:\Program Files (x86)\Steam\steamapps\co
 Gw2Dat& shared_dat() {
     static Gw2Dat dat;
     static bool tried = false, ok = false;
-    if (!tried) {
+    if (!tried && !::castlemist::test::gate_data_free()) {  // the data-free gate never probes the default install
         tried = true;
         const char* env = std::getenv("GW2_TEST_DAT");
         const std::string path = (env && *env) ? env : kDefaultDat;
@@ -85,21 +87,12 @@ Gw2Dat& shared_dat() {
             }
         }
     }
-    if (!ok) SKIP("no Gw2.dat (set GW2_TEST_DAT)");
+    if (!ok) SKIP_NO_DATA("no Gw2.dat (set GW2_TEST_DAT)");
     return dat;
 }
 
-bool ensure_template() {
-    if (castlemist::tpl::get()) return true;
-    if (castlemist::tpl::auto_load()) return true;
-    std::string err;
-    if (const char* env = std::getenv("GW2_TEST_TEMPLATE"); env && *env)
-        if (castlemist::tpl::load_from_file(env, err)) return true;
-    for (const char* c : {"../../../dumps/packfile/gw2_packfile.json", "dumps/packfile/gw2_packfile.json",
-                          "../dumps/packfile/gw2_packfile.json"})
-        if (castlemist::tpl::load_from_file(c, err)) return true;
-    return false;
-}
+/// The struct template; see gw2_fixture.h for where it is looked for.
+using castlemist::test::gw2::ensure_template;
 
 fs::path fresh_dir(const std::string& label) {
     const fs::path d = fs::temp_directory_path() / ("cm_world_export_dat_" + label);
@@ -270,6 +263,7 @@ struct MapExport {
 };
 
 MapExport export_map(Gw2Dat& dat, uint32_t mapId, const fs::path& dir) {
+    FIXTURE_ROW(dat, mapId, "mapc");   // fail, naming the fileId, rather than export nothing
     MapExport x;
     const json& tpl = *castlemist::tpl::get();
     auto t0 = std::chrono::steady_clock::now();
@@ -331,8 +325,9 @@ cw::CellStats stats_from_folder(const cw::WorldScene& s, const json& man, const 
 // holds the default to the traced result.
 CM_TEST(world_export_dat, want_game_default_traced) {
     Gw2Dat& dat = shared_dat();
-    if (!ensure_template()) SKIP("no struct template");
+    if (!ensure_template()) SKIP_NO_DATA("no struct template");
     constexpr uint32_t kModel = 1766522;
+    FIXTURE_ROW(dat, kModel, "MODL");
     const cw::WorldScene s = one_model_scene(kModel);
     eg::WorldFolderOptions o;
     o.threads = 1;
@@ -368,15 +363,16 @@ CM_TEST(world_export_dat, want_game_default_traced) {
 
 CM_TEST(world_export_dat, spirit_vale_smoke) {
     const char* out = std::getenv("CM_WORLD_EXPORT_SMOKE_DIR");
-    if (!out || !*out) SKIP("set CM_WORLD_EXPORT_SMOKE_DIR to run the Spirit Vale smoke export");
+    if (!out || !*out) SKIP_OPT_IN("set CM_WORLD_EXPORT_SMOKE_DIR to run the Spirit Vale smoke export");
     Gw2Dat& dat = shared_dat();
-    if (!ensure_template()) SKIP("no struct template");
+    if (!ensure_template()) SKIP_NO_DATA("no struct template");
     const char* wg = std::getenv("CM_WORLD_EXPORT_SMOKE_WANTGAME");
     const bool wantGame = wg && std::string(wg) == "1";
     constexpr uint32_t kSpiritVale = 1151420;
     const auto t0 = std::chrono::steady_clock::now();
     auto secs = [&] { return std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(); };
     const json& tpl = *castlemist::tpl::get();
+    FIXTURE_ROW(dat, kSpiritVale, "mapc");
     const cw::WorldScene scene = cw::load_world(dat, kSpiritVale, tpl);
     const double tWorld = secs();
     eg::sky::SkyInputs sky;
@@ -405,10 +401,16 @@ CM_TEST(world_export_dat, spirit_vale_smoke) {
 }
 
 // Spec "Testing", Dat: Spirit Vale exported with the defaults (no FBX) against
-// its WorldScene. 106 is sub-project 3's measured animatedResolved.
+// its WorldScene. Spirit Vale has 116 animated placements. 106 of them name a
+// clip token directly (sub-project 3's measured animatedResolved, pinned here
+// 2026-10-15); the other 10 name a sequence whose clips carry a suffix
+// ("on04+on08"), which resolve_prop_sequence has resolved since 2026-10-25
+// (dbf1043). The map entry is unchanged since the 2026-10-03 index, and the map
+// window, which still resolves single clips only, reports animated=106
+// unresolvedClips=10 on it: 116 in all. So every animated prop now resolves.
 CM_TEST(world_export_dat, spirit_vale) {
     Gw2Dat& dat = shared_dat();
-    if (!ensure_template()) SKIP("no struct template");
+    if (!ensure_template()) SKIP_NO_DATA("no struct template");
     constexpr uint32_t kSpiritVale = 1151420;
     const fs::path dir = fresh_dir("spirit_vale");
     const MapExport x = export_map(dat, kSpiritVale, dir);
@@ -423,7 +425,8 @@ CM_TEST(world_export_dat, spirit_vale) {
     CHECK_EQ(counts["props"].get<size_t>(), scene.props.size());
     CHECK_EQ(counts["chunks"].get<int>(), 250);
     CHECK_EQ(counts["chunksUnbaked"].get<int>(), 0);
-    CHECK_EQ(counts["animatedResolved"].get<int>(), 106);
+    CHECK_EQ(counts["animated"].get<int>(), 116);
+    CHECK_EQ(counts["animatedResolved"].get<int>(), 116);
 
     // Every scene.models fileId appears exactly once in `models`.
     std::map<uint32_t, int> seen;
@@ -443,9 +446,62 @@ CM_TEST(world_export_dat, spirit_vale) {
     CHECK_EQ(repeated, size_t(0));
     CHECK_EQ(man["models"].size(), scene.models.size());
 
-    // The cells' collider triangles total the scene's collision triangles.
-    size_t cellTris = 0;
-    for (const json& c : man["cells"]) cellTris += c["colliderTriangles"].get<size_t>();
+    // The cells' collision, read once from every cell glb. Since dbf1043 (2026-10-25) a
+    // demolishable prop's collision is its own PropCollider_<prop> node, listed in the cell's
+    // manifest propColliders, which colliderTriangles does not count. The Unity importer finds
+    // the node by that exact name to switch it off with its prop, so every listed prop must
+    // have exactly one PropCollider_<prop> node in its own cell, and any other node starting
+    // "PropCollider" (a wrong index, a missing underscore, a prop listed twice) fails.
+    // Spirit Vale: 1,999,478 shared + 18,028 in 32 prop colliders = 2,017,506.
+    auto is_shared_collider = [](const std::string& n) {
+        return n.size() > 9 && n.compare(0, 9, "Collider_") == 0 &&
+               std::all_of(n.begin() + 9, n.end(), [](char ch) { return ch >= '0' && ch <= '9'; });
+    };
+    std::vector<float> coll, terr;   // map space: de-localised by each cell's origin
+    size_t cellTris = 0, propColliderTris = 0, propColliderNodes = 0, listedProps = 0, badPropColliders = 0;
+    std::set<uint32_t> propsWithCollider;
+    for (const json& c : man["cells"]) {
+        cellTris += c["colliderTriangles"].get<size_t>();
+        std::map<std::string, int> want;   // exact node name -> nodes found
+        for (const json& pj : c.value("propColliders", json::array())) {
+            const uint32_t prop = pj.get<uint32_t>();
+            ++listedProps;
+            if (prop >= scene.props.size() || !propsWithCollider.insert(prop).second) {
+                ++badPropColliders;
+                std::printf("    propColliders lists prop %u out of range or in a second cell\n", prop);
+            }
+            want.emplace("PropCollider_" + std::to_string(prop), 0);
+        }
+        const Glb g = read_glb(under(dir, c["glb"]));
+        for (const json& n : g.j.value("nodes", json::array())) {
+            const std::string name = n.value("name", std::string());
+            if (name.rfind("PropCollider", 0) != 0) continue;
+            const auto it = want.find(name);
+            if (it == want.end() || !n.contains("mesh")) {
+                ++badPropColliders;
+                std::printf("    unexpected node %s in %s\n", name.c_str(), c["glb"].get<std::string>().c_str());
+                continue;
+            }
+            ++it->second;
+            ++propColliderNodes;
+            for (const json& pr : g.j["meshes"][n["mesh"].get<size_t>()]["primitives"])
+                propColliderTris += g.j["accessors"][pr["indices"].get<size_t>()]["count"].get<size_t>() / 3;
+        }
+        for (const auto& [name, found] : want)
+            if (found != 1) {
+                ++badPropColliders;
+                std::printf("    %s: %d nodes in %s, want 1\n", name.c_str(), found, c["glb"].get<std::string>().c_str());
+            }
+        const float origin[3] = {c["origin"][0].get<float>(), c["origin"][1].get<float>(), c["origin"][2].get<float>()};
+        glb_triangles(g, [&](const std::string& n) { return is_shared_collider(n) || want.count(n) != 0; }, origin, coll);
+        glb_triangles(g, [](const std::string& n) { return n == "Terrain"; }, origin, terr);
+    }
+    std::printf("    prop colliders: %zu listed, %zu nodes, %zu triangles, %zu bad\n", listedProps, propColliderNodes,
+                propColliderTris, badPropColliders);
+    CHECK(listedProps > 0);
+    CHECK_EQ(badPropColliders, size_t(0));
+    CHECK_EQ(propColliderNodes, listedProps);
+    cellTris += propColliderTris;
     size_t sceneTris = 0;
     {
         std::vector<float> t;
@@ -481,38 +537,48 @@ CM_TEST(world_export_dat, spirit_vale) {
     CHECK(albedos > 0);
     CHECK_EQ(black, size_t(0));
 
-    // 32 rays straight down: the exported cell meshes (Terrain and Collider_k,
-    // de-localised by the cell origin) against the scene's own CollisionIndex.
-    std::vector<float> coll, terr;
-    for (const json& c : man["cells"]) {
-        const Glb g = read_glb(under(dir, c["glb"]));
-        const float origin[3] = {c["origin"][0].get<float>(), c["origin"][1].get<float>(), c["origin"][2].get<float>()};
-        glb_triangles(g, [](const std::string& n) { return n.rfind("Collider_", 0) == 0; }, origin, coll);
-        glb_triangles(g, [](const std::string& n) { return n == "Terrain"; }, origin, terr);
-    }
+    // 32 rays straight down: the exported cell meshes (Terrain, Collider_k and the
+    // validated PropCollider_<prop> nodes above) against the scene's own CollisionIndex,
+    // which holds every collision instance, the demolishable props' included. The two
+    // collision sets must match in size before any ray is compared. Each ray is cast
+    // against collision only, terrain only and both, so a disagreement names its set.
     const cw::CollisionIndex fromCells = cw::CollisionIndex::from_triangles(coll, terr);
     const cw::CollisionIndex fromScene = cw::CollisionIndex::build(scene, true);
     std::printf("    triangles: cells %zu collision + %zu terrain, scene %zu collision + %zu terrain\n",
                 fromCells.triangle_count(cw::kHitCollision), fromCells.triangle_count(cw::kHitTerrain),
                 fromScene.triangle_count(cw::kHitCollision), fromScene.triangle_count(cw::kHitTerrain));
+    CHECK_EQ(fromCells.triangle_count(cw::kHitCollision), fromScene.triangle_count(cw::kHitCollision));
     CHECK(scene.hasBounds);
-    Lcg rng{20261015u};
     const float dirDown[3] = {0, 0, 1};
-    int hits = 0, agree = 0;
+    struct RaySet {
+        const char* name;
+        uint8_t mask;
+        int hits = 0, agree = 0;
+    };
+    RaySet sets[] = {{"collision", cw::kHitCollision}, {"terrain", cw::kHitTerrain}, {"all", cw::kHitAll}};
+    Lcg rng{20261015u};
     for (int r = 0; r < 32; ++r) {
         const float o[3] = {scene.bounds[0] + rng.next() * (scene.bounds[2] - scene.bounds[0]),
                             scene.bounds[1] + rng.next() * (scene.bounds[3] - scene.bounds[1]), -20000.0f};
-        const auto a = fromCells.raycast(o, dirDown, 1e7f);
-        const auto b = fromScene.raycast(o, dirDown, 1e7f);
-        const bool same = a.has_value() == b.has_value() && (!a || std::fabs(a->t - b->t) <= 0.01f);
-        if (b) ++hits;
-        if (same) ++agree;
-        else std::printf("    ray %d at (%.1f, %.1f): cells %s %.3f, scene %s %.3f\n", r, o[0], o[1], a ? "hit" : "miss",
-                         a ? a->t : 0.0f, b ? "hit" : "miss", b ? b->t : 0.0f);
+        for (RaySet& rs : sets) {
+            const auto a = fromCells.raycast(o, dirDown, 1e7f, rs.mask);
+            const auto b = fromScene.raycast(o, dirDown, 1e7f, rs.mask);
+            const bool same = a.has_value() == b.has_value() && (!a || std::fabs(a->t - b->t) <= 0.01f);
+            if (b) ++rs.hits;
+            if (same) ++rs.agree;
+            else std::printf("    %s ray %d at (%.1f, %.1f): cells %s %.3f, scene %s %.3f\n", rs.name, r, o[0], o[1],
+                             a ? "hit" : "miss", a ? a->t : 0.0f, b ? "hit" : "miss", b ? b->t : 0.0f);
+        }
     }
-    std::printf("    rays: %d of 32 hit the scene, %d agree\n", hits, agree);
-    CHECK(hits > 0);
-    CHECK_EQ(agree, 32);
+    for (const RaySet& rs : sets)
+        std::printf("    %s rays: %d of 32 hit the scene, %d agree\n", rs.name, rs.hits, rs.agree);
+    CHECK(sets[2].hits > 0);
+    CHECK_EQ(sets[0].agree, 32);
+    // The terrain exporter and CollisionIndex::build both skip hole tiles (R9 review; both ask
+    // terrain_tile_is_hole, R13-2); Spirit Vale cuts none, its 122 flagged chunks' masks being scattered
+    // noise (R13-1, world_dat terrain_holes_per_map).
+    CHECK_EQ(sets[1].agree, 32);
+    CHECK_EQ(sets[2].agree, 32);
 
     // The validator, when Python is on PATH.
     if (std::system("python --version >NUL 2>&1") == 0) {
@@ -532,7 +598,7 @@ CM_TEST(world_export_dat, spirit_vale) {
 // WorldScene's zone scatter: the records, the collider trees and the terrain check.
 CM_TEST(world_export_dat, spirit_vale_foliage) {
     Gw2Dat& dat = shared_dat();
-    if (!ensure_template()) SKIP("no struct template");
+    if (!ensure_template()) SKIP_NO_DATA("no struct template");
     constexpr uint32_t kSpiritVale = 1151420;
     const fs::path dir = fresh_dir("spirit_vale_foliage");
     const MapExport x = export_map(dat, kSpiritVale, dir);
@@ -635,9 +701,9 @@ void print_distribution(const char* label, std::vector<T> v) {
 // and the stage seconds. Prints only.
 CM_TEST(world_export_dat, measure) {
     const char* on = std::getenv("CM_WORLD_EXPORT_MEASURE");
-    if (!on || std::string(on) != "1") SKIP("set CM_WORLD_EXPORT_MEASURE=1 to export and measure three maps");
+    if (!on || std::string(on) != "1") SKIP_OPT_IN("set CM_WORLD_EXPORT_MEASURE=1 to export and measure three maps");
     Gw2Dat& dat = shared_dat();
-    if (!ensure_template()) SKIP("no struct template");
+    if (!ensure_template()) SKIP_NO_DATA("no struct template");
     const struct { uint32_t id; const char* name; } kMaps[] = {
         {192711, "Queensdale"}, {191000, "Lion's Arch"}, {1151420, "Spirit Vale"}};
     for (const auto& map : kMaps) {
@@ -793,7 +859,7 @@ CM_TEST(world_export_dat, measure) {
 // maps, and the placements with their own distances (OVERRIDE_LOD).
 CM_TEST(world_export_dat, lods) {
     Gw2Dat& dat = shared_dat();
-    if (!ensure_template()) SKIP("no struct template (set GW2_TEST_TEMPLATE)");
+    if (!ensure_template()) SKIP_NO_DATA("no struct template (set GW2_TEST_TEMPLATE)");
     const json& tpl = *castlemist::tpl::get();
     {
         // Measured with gw2dat_cli parse (docs/research/gw2-model-lods.md section 4).
@@ -814,6 +880,7 @@ CM_TEST(world_export_dat, lods) {
         }
     }
     for (const uint32_t mapId : {192711u, 191000u, 1151420u}) {
+        FIXTURE_ROW(dat, mapId, "mapc");
         const cw::WorldScene s = cw::load_world(dat, mapId, tpl);
         CHECK(!s.models.empty());
         auto src = eg::make_dat_model_source(dat, /*wantGame=*/false);
@@ -821,6 +888,7 @@ CM_TEST(world_export_dat, lods) {
         std::vector<std::array<float, 2>> dist(s.models.size());
         std::vector<std::array<bool, 2>> fromFile(s.models.size());
         std::vector<std::vector<uint64_t>> tris(s.models.size());
+        std::vector<uint64_t> standinsOnly(s.models.size(), 0);   // R13-3: LOD0 triangles of a stand-ins-only model
         std::atomic<size_t> next{0};
         std::mutex mu;
         auto work = [&] {
@@ -837,6 +905,7 @@ CM_TEST(world_export_dat, lods) {
                 dist[i] = {d[0], d[1]};
                 fromFile[i] = {f[0], f[1]};
                 tris[i] = eg::model_lod_triangles(*m, 3);
+                if (eg::model_is_standins_only(*m)) standinsOnly[i] = std::max<uint64_t>(1, tris[i][0]);
             }
         };
         std::vector<std::thread> pool;
@@ -889,6 +958,15 @@ CM_TEST(world_export_dat, lods) {
                     (unsigned long long)t2, t0 ? 100.0 * (1.0 - double(t2) / t0) : 0.0, (unsigned long long)i0,
                     (unsigned long long)i1, i0 ? 100.0 * (1.0 - double(i1) / i0) : 0.0, (unsigned long long)i2,
                     i0 ? 100.0 * (1.0 - double(i2) / i0) : 0.0);
+        // R13-3: models made only of stand-ins, which Unity draws as LOD0 and the manifest now counts so.
+        size_t soModels = 0, soPlacements = 0;
+        uint64_t soTris = 0;
+        for (size_t i = 0; i < s.models.size(); ++i)
+            if (standinsOnly[i]) { ++soModels; soTris += standinsOnly[i]; }
+        for (const cw::PropInstance& p : s.props)
+            if (p.model < standinsOnly.size() && standinsOnly[p.model]) ++soPlacements;
+        std::printf("    LODS_STANDINS_ONLY map=%u models=%zu (LOD0 %llu triangles in all) placements=%zu\n", mapId,
+                    soModels, (unsigned long long)soTris, soPlacements);
         CHECK(loaded > s.models.size() / 2);
         CHECK(withLods > loaded / 50);   // a sample of 20 measured 40%; every map has some
         CHECK(defaultPair > 0);

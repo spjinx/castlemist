@@ -86,17 +86,18 @@ CM_TEST(data_status, a_corrupt_stamp_file_loads_empty) {
 }
 
 CM_TEST(data_status, index_with_a_fingerprint_is_judged_by_it) {
+    // A legacy stamp (no generation): a match is only "unverified" (N10), a mismatch is stale.
     std::map<std::string, std::string> meta{
         {"dat_path", "E:\\Games\\Gw2.dat"}, {"dat_size", "1"}, {"mft_entries", "1"},
         {"dat_fingerprint", kOld.to_string()}};
-    CHECK(judge_index(meta, kOld, 818506, "E:/Games/Gw2.dat").state == Freshness::Ok);
+    CHECK(judge_index(meta, kOld, 818506, "E:/Games/Gw2.dat").state == Freshness::Unknown);
     CHECK(judge_index(meta, kNew, 818506, "E:/Games/Gw2.dat").state == Freshness::Stale);
 }
 
 CM_TEST(data_status, an_older_index_falls_back_to_size_and_entry_count) {
     std::map<std::string, std::string> meta{
         {"dat_path", "E:\\Games\\Gw2.dat"}, {"dat_size", std::to_string(kOld.file_size)}, {"mft_entries", "818506"}};
-    CHECK(judge_index(meta, kOld, 818506, "E:\\Games\\Gw2.dat").state == Freshness::Ok);
+    CHECK(judge_index(meta, kOld, 818506, "E:\\Games\\Gw2.dat").state == Freshness::Unknown);
     CHECK(judge_index(meta, kOld, 818507, "E:\\Games\\Gw2.dat").state == Freshness::Stale);
     CHECK(judge_index(meta, kNew, 818506, "E:\\Games\\Gw2.dat").state == Freshness::Stale);
 }
@@ -110,6 +111,25 @@ CM_TEST(data_status, an_index_of_another_archive_is_stale) {
 
 CM_TEST(data_status, an_unfinished_index_is_stale) {
     CHECK(judge_index({}, kOld, 1, "E:\\Games\\Gw2.dat").state == Freshness::Stale);
+    // A working generation, even one carrying a matching weak fingerprint.
+    std::map<std::string, std::string> working{{"schema_version", "2"}, {"generation_state", "working"},
+                                               {"dat_path", "E:\\Games\\Gw2.dat"},
+                                               {"dat_fingerprint", kOld.to_string()}};
+    CHECK(judge_index(working, kOld, 1, "E:\\Games\\Gw2.dat").state == Freshness::Stale);
+}
+
+CM_TEST(data_status, a_complete_generation_is_judged_by_its_archive_revision) {
+    const std::string rev_a = "cmrev1:5:6:" + std::string(64, 'a');
+    const std::string rev_b = "cmrev1:5:6:" + std::string(64, 'b');
+    std::map<std::string, std::string> meta{{"schema_version", "2"}, {"generation_state", "complete"},
+                                            {"archive_revision", rev_a}, {"dat_path", "E:\\Games\\Gw2.dat"},
+                                            {"dat_fingerprint", kOld.to_string()}};
+    CHECK(judge_index(meta, kOld, 5, "E:\\Games\\Gw2.dat", rev_a).state == Freshness::Ok);
+    // Same weak fingerprint, different revision: the revision decides.
+    CHECK(judge_index(meta, kOld, 5, "E:\\Games\\Gw2.dat", rev_b).state == Freshness::Stale);
+    // Revision not computed: the weak fingerprint still works for a verified generation.
+    CHECK(judge_index(meta, kOld, 5, "E:\\Games\\Gw2.dat").state == Freshness::Ok);
+    CHECK(judge_index(meta, kNew, 5, "E:\\Games\\Gw2.dat").state == Freshness::Stale);
 }
 
 CM_TEST(data_status, mtime_rule_needs_a_seen_patch_to_call_anything_stale) {

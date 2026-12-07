@@ -7,6 +7,7 @@
 /// the 64-bit self-relative pointers the real file uses. The live test reads
 /// the real Composite (fileId 154681) when GW2_TEST_DAT points at a Gw2.dat.
 
+#include "gw2_fixture.h"
 #include "test_framework.h"
 
 #include "castlemist/format/composite.h"
@@ -22,6 +23,9 @@
 using namespace castlemist::composite;
 
 namespace {
+
+/// The Composite (container cmpc): every race's armor, body and head tables.
+constexpr uint32_t kCompositeFile = 154681;
 
 struct CompositeBuilder {
     std::vector<uint8_t> b = std::vector<uint8_t>(8192, 0);
@@ -156,15 +160,10 @@ CM_TEST(composite, wrong_container_is_nullopt) {
 
 CM_TEST(composite, live_sylvari_female_warden_coat) {
     const char* env = std::getenv("GW2_TEST_DAT");
-    if (!env || !*env) SKIP("set GW2_TEST_DAT to run against a real Gw2.dat");
+    if (!env || !*env) SKIP_NO_DATA("set GW2_TEST_DAT to run against a real Gw2.dat");
     Gw2Dat dat;
     load_dat_file(dat, env);
-    uint32_t base = get_by_base_id(dat, 154681);
-    if (base == 0) SKIP("Composite fileId 154681 not in this dat");
-    const MftData& e = dat.mft_data_list[base - 1];
-    std::vector<uint8_t> raw = read_entry_bytes(dat.file_info.file_path, e);
-    std::vector<uint8_t> bytes = e.compression_flag ? castlemist::cmp::decompress_entry(raw) : raw;
-    auto comp = parse_composite(bytes);
+    auto comp = parse_composite(castlemist::test::gw2::row_bytes(dat, FIXTURE_ROW(dat, kCompositeFile, "cmpc")));
     CHECK(comp.has_value());
     CHECK_EQ(comp->races.size(), size_t{29});
     const CompositeRace* sf = comp->race("SylvariFemale");
@@ -207,13 +206,10 @@ CM_TEST(composite, parses_skin_styles_faces_and_hair) {
 
 CM_TEST(composite, live_sylvari_female_body_and_head) {
     const char* env = std::getenv("GW2_TEST_DAT");
-    if (!env || !*env) SKIP("set GW2_TEST_DAT to run against a real Gw2.dat");
+    if (!env || !*env) SKIP_NO_DATA("set GW2_TEST_DAT to run against a real Gw2.dat");
     Gw2Dat dat;
     load_dat_file(dat, env);
-    uint32_t base = get_by_base_id(dat, 154681);
-    const MftData& e = dat.mft_data_list[base - 1];
-    std::vector<uint8_t> raw = read_entry_bytes(dat.file_info.file_path, e);
-    auto comp = parse_composite(e.compression_flag ? castlemist::cmp::decompress_entry(raw) : raw);
+    auto comp = parse_composite(castlemist::test::gw2::row_bytes(dat, FIXTURE_ROW(dat, kCompositeFile, "cmpc")));
     const CompositeRace* sf = comp->race("SylvariFemale");
     CHECK_EQ(sf->skin_styles.size(), size_t{2});
     CHECK_EQ(sf->skin_styles[0][0], 0x6272573ull);  // chest

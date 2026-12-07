@@ -6,7 +6,11 @@
 
 #include "detail/content_links.h"
 
+#include <filesystem>
+#include <fstream>
+#include <iterator>
 #include <map>
+#include <unordered_map>
 #include <string>
 
 using namespace castlemist::ui;
@@ -82,4 +86,70 @@ CM_TEST(content_links, name_match_ignores_case_and_finds_substrings) {
     CHECK_FALSE(name_matches("Bolt", q));
     CHECK_FALSE(name_matches("", q));
     CHECK(name_matches("Piñata Smashing", name_query_key(L"PIÑATA")));
+}
+
+// ---- R10: the name cache file: a torn last record is cut off, never completed ----------------
+
+namespace {
+
+std::filesystem::path names_scratch(const char* test) {
+    const std::filesystem::path d = std::filesystem::temp_directory_path() / (std::string("cm_test_names_") + test);
+    std::filesystem::remove_all(d);
+    std::filesystem::create_directories(d);
+    return d / "content_names.tsv";
+}
+
+void write_bytes(const std::filesystem::path& p, const std::string& s) {
+    std::ofstream f(p, std::ios::binary);
+    f << s;
+}
+
+std::string read_bytes(const std::filesystem::path& p) {
+    std::ifstream f(p, std::ios::binary);
+    return std::string(std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>());
+}
+
+} // namespace
+
+// A crash left "123<TAB>456<TAB>Par" (no newline). Startup skips it; the next append cuts it off
+// instead of ending it, so the following startup does not show the truncated name "Par".
+CM_TEST(content_names, crash_tail_is_cut_before_append_and_never_loaded) {
+    const std::filesystem::path f = names_scratch("crash_tail");
+    write_bytes(f, "1\t2\tAlpha\n123\t456\tPar");
+    std::unordered_map<uint64_t, std::string> first;
+    CHECK(load_name_cache(f.wstring(), first));
+    CHECK_EQ(first.size(), size_t{1});
+    CHECK(first.count(content_name_key(123, 456)) == 0);
+
+    std::string err;
+    CHECK(append_name_cache(f.wstring(), "7\t8\tBeta\n", &err));
+    CHECK_EQ(read_bytes(f), std::string("1\t2\tAlpha\n7\t8\tBeta\n"));
+
+    std::unordered_map<uint64_t, std::string> second;
+    CHECK(load_name_cache(f.wstring(), second));
+    CHECK_EQ(second.size(), size_t{2});
+    CHECK(second.count(content_name_key(123, 456)) == 0);   // never "Par"
+    CHECK_EQ(second[content_name_key(7, 8)], std::string("Beta"));
+}
+
+// A file that is nothing but a torn line, one whose torn tail is longer than one read block, a
+// whole file, and a missing file.
+CM_TEST(content_names, append_handles_edge_tails) {
+    const std::filesystem::path f = names_scratch("edges");
+    write_bytes(f, "123\t456\tPa");
+    CHECK(append_name_cache(f.wstring(), "1\t1\tOne\n"));
+    CHECK_EQ(read_bytes(f), std::string("1\t1\tOne\n"));
+
+    write_bytes(f, "1\t1\tOne\n9\t9\t" + std::string(10000, 'x'));
+    CHECK(append_name_cache(f.wstring(), "2\t2\tTwo\n"));
+    CHECK_EQ(read_bytes(f), std::string("1\t1\tOne\n2\t2\tTwo\n"));
+
+    CHECK(append_name_cache(f.wstring(), "3\t3\tThree\n"));   // whole: nothing cut
+    CHECK_EQ(read_bytes(f), std::string("1\t1\tOne\n2\t2\tTwo\n3\t3\tThree\n"));
+
+    std::filesystem::remove(f);
+    std::unordered_map<uint64_t, std::string> none;
+    CHECK_FALSE(load_name_cache(f.wstring(), none));
+    CHECK(append_name_cache(f.wstring(), "4\t4\tFour\n"));   // created
+    CHECK_EQ(read_bytes(f), std::string("4\t4\tFour\n"));
 }

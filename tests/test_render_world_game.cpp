@@ -4,6 +4,7 @@
 ///        prop pass and its fallbacks.
 
 #include "test_framework.h"
+#include "render_view_device.h"
 
 #include "castlemist/extract/model_types.h"
 #include "castlemist/render/world_view.h"
@@ -227,10 +228,10 @@ bool centre_pixel(WorldView& v, int w, int h, int rgb[3]) {
 CM_TEST(world_game, near_prop_draws_with_its_game_shader) {
     const int W = 160, H = 120;
     HWND wnd = game_window(W, H);
-    if (!wnd) SKIP("no window");
+    if (!wnd) SKIP_NO_DEVICE("no window");
     struct Closer { HWND h; ~Closer() { DestroyWindow(h); } } closer{wnd};
     WorldView v;
-    if (!v.create(wnd)) SKIP("no D3D11 device (hardware or WARP)");
+    CREATE_VIEW_OR_SKIP(v, wnd);
     v.set_world(one_prop(400));   // 400 units east of the camera, in range
     v.add_models({{0u, plain_cube()}});
     v.set_shading(WorldShading::Shader);
@@ -288,10 +289,10 @@ CM_TEST(world_game, near_prop_draws_with_its_game_shader) {
 
 CM_TEST(world_game, unusable_game_material_falls_back) {
     HWND wnd = game_window(160, 120);
-    if (!wnd) SKIP("no window");
+    if (!wnd) SKIP_NO_DEVICE("no window");
     struct Closer { HWND h; ~Closer() { DestroyWindow(h); } } closer{wnd};
     WorldView v;
-    if (!v.create(wnd)) SKIP("no D3D11 device (hardware or WARP)");
+    CREATE_VIEW_OR_SKIP(v, wnd);
     v.set_world(one_prop(400));
     v.add_models({{0u, plain_cube()}});
     v.add_textures({white_701()});
@@ -307,7 +308,7 @@ CM_TEST(world_game, unusable_game_material_falls_back) {
     CHECK_EQ(v.stats().visible, 1);   // drawn in the Materials look
     // A failed trace (null) counts the same.
     WorldView v2;
-    if (!v2.create(wnd)) return;
+    RECREATE_VIEW(v2, wnd);
     v2.set_world(one_prop(400));
     v2.add_models({{0u, plain_cube()}});
     v2.set_shading(WorldShading::Shader);

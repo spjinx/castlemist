@@ -5,7 +5,10 @@
 /// parsers are self-consistent but not that they agree with ArenaNet. This file
 /// closes that gap: it opens the actual archive and asserts that a curated set
 /// of entries still decodes to the type it decoded to when it was reverse
-/// engineered (`GW2CURATED.txt`).
+/// engineered (docs/research/curated-test-ids.txt).
+///
+/// Every fixture is a fileId plus the type it must be (gw2_fixture.h): fileIds
+/// survive patches, baseIds and MFT rows do not.
 ///
 /// The archive is ~87 GB and not everyone has it, so every test here **skips**
 /// rather than fails when it is missing. Point `GW2_TEST_DAT` at a different
@@ -16,11 +19,13 @@
 /// ctest --test-dir build -R dat --output-on-failure
 /// @endcode
 
+#include "gw2_fixture.h"
 #include "test_framework.h"
 
 #include "castlemist/exportgltf/sky_export.h"
 #include "castlemist/extract/entry_extractor.h"
 #include "castlemist/extract/material_edit.h"
+#include "castlemist/extract/model_lod_view.h"
 #include "castlemist/format/struct_template.h"
 #include "castlemist/native/cmp_decompress_method0.hpp"
 #include "castlemist/native/gw2model.hpp"
@@ -43,6 +48,7 @@ constexpr const char* kDefaultDat =
 
 /// @brief Path to the archive under test, or an empty string when unavailable.
 std::string dat_path() {
+    if (::castlemist::test::gate_data_free()) return {};  // never probe the default install
     const char* env = std::getenv("GW2_TEST_DAT");
     std::string path = (env && *env) ? env : kDefaultDat;
     if (FILE* f = std::fopen(path.c_str(), "rb")) {
@@ -69,58 +75,64 @@ Gw2Dat& shared_dat() {
             }
         }
     }
-    if (!ok) SKIP("no Gw2.dat (set GW2_TEST_DAT)");
+    if (!ok) SKIP_NO_DATA("no Gw2.dat (set GW2_TEST_DAT)");
     return dat;
 }
 
-/// @brief Load the struct template, trying the usual spots relative to the build tree.
-///
-/// Model extraction needs `gw2_packfile.json`; `castlemist::tpl::auto_load`
-/// searches next to the exe and the working directory, neither of which is the
-/// repository root when ctest runs. `GW2_TEST_TEMPLATE` overrides.
-bool ensure_template() {
-    if (castlemist::tpl::get()) return true;
-    if (castlemist::tpl::auto_load()) return true;
+/// Model extraction needs `gw2_packfile.json`; see gw2_fixture.h for where it is looked for.
+using castlemist::test::gw2::ensure_template;
 
-    std::string err;
-    if (const char* env = std::getenv("GW2_TEST_TEMPLATE"); env && *env)
-        if (castlemist::tpl::load_from_file(env, err)) return true;
+// ---- fixtures, by fileId ----
+//
+// Re-keyed 2026-12-04 (owner decision Q28) against the Gw2.dat with 820,774 MFT
+// entries. "was" is the baseId the test used before; every one of those had
+// moved to an unrelated entry before the oldest index snapshot kept (2026-10-03),
+// so the entry each originally meant is not recoverable, and the replacement is
+// the type the test names with the properties it checks. The choice of each is
+// recorded in docs/research/curated-test-ids.txt.
+constexpr uint32_t kAtex = 50367;        // ATEX  (was baseId 2871, a hvkC now)
+constexpr uint32_t kAtex2 = 119106;      // ATEX  (was baseId 807183, a MODL now)
+constexpr uint32_t kAtep = 102163;       // ATEP  (was baseId 120115, an ASND now)
+constexpr uint32_t kAteu = 42685;        // ATEU  (baseId 2903, unchanged)
+constexpr uint32_t kCteu = 3592772;      // CTEU, the only one in the dat (was baseId 86152, an ATEX now)
+constexpr uint32_t kDds = 2688169;       // DDS   (was baseId 18232, a binary now)
+constexpr uint32_t kPng = 1789457;       // PNG   (was baseId 38, a binary now)
+constexpr uint32_t kWebp = 1789531;      // RIFF  (baseId 101, unchanged)
+constexpr uint32_t kStrs = 2440813;      // strs  (was baseId 2925, an ATEU now)
+constexpr uint32_t kAsnd = 8204;         // ASND  (was baseId 2883, a hvkC now)
+constexpr uint32_t kAbnk = 165780;       // ABNK  (the curated id, which was a fileId all along)
+constexpr uint32_t kCntc = 1282837;      // cntc, the first by baseId (was baseId 3203, a strs now)
+constexpr uint32_t kModel = 3171942;     // MODL, weapon skin 11871 (was baseId 291821, a DDS now)
+constexpr uint32_t kRiggedBoss = 1634661;  // MODL, 302 joints (was baseId 146007, another MODL now)
+constexpr uint32_t kTokenModel = 2163020;  // MODL, Holographic Dawn (was baseId 143918, an ASND now)
 
-    // Generated output, so it lives under dumps/ -- see tools/structs.
-    for (const char* candidate : {
-             "../../../dumps/packfile/gw2_packfile.json",
-             "dumps/packfile/gw2_packfile.json",
-             "../dumps/packfile/gw2_packfile.json",
-         }) {
-        if (castlemist::tpl::load_from_file(candidate, err)) return true;
-    }
-    return false;
-}
-
-/// @brief Extract by baseId (the ids in GW2CURATED.txt are baseIds, MFT index + 1).
-ExtractedEntry extract_base(uint32_t base_id) {
+/// @brief Extract fixture @p file_id, which must be a @p type (see gw2_fixture.h).
+ExtractedEntry extract_fixture(uint32_t file_id, const char* type) {
     Gw2Dat& dat = shared_dat();
-    if (base_id == 0 || base_id - 1 >= dat.mft_data_list.size()) SKIP("baseId out of range for this dat");
-    return extract_entry(dat, base_id - 1);
+    return extract_entry(dat, FIXTURE_ROW(dat, file_id, type));
 }
 
-/// @brief The decompressed packfile for a fileId, without building a preview.
+/// @brief load_model_by_fileid() on fixture @p file_id, which must be a MODL.
+std::shared_ptr<ModelPreview> fixture_model(uint32_t file_id, bool want_game = true) {
+    Gw2Dat& dat = shared_dat();
+    FIXTURE_ROW(dat, file_id, "MODL");
+    return load_model_by_fileid(dat, file_id, want_game);
+}
+
+/// @brief The decompressed packfile for fixture @p file_id (a @p type), without
+///        building a preview.
 ///
 /// extract_entry() would build a whole map scene for a mapc; the sky tests only
-/// need the bytes. Skips when the fileId is not in this dat.
-std::vector<uint8_t> packfile_by_file_id(uint32_t file_id) {
+/// need the bytes.
+std::vector<uint8_t> packfile_by_file_id(uint32_t file_id, const char* type) {
     Gw2Dat& dat = shared_dat();
-    uint32_t base = get_by_base_id(dat, file_id);
-    if (base == 0 || base > dat.mft_data_list.size()) SKIP("fileId not in this dat");
-    const MftData& e = dat.mft_data_list[base - 1];
-    std::vector<uint8_t> raw = read_entry_bytes(dat.file_info.file_path, e);
-    return e.compression_flag ? castlemist::cmp::decompress_entry(raw) : raw;
+    return castlemist::test::gw2::row_bytes(dat, FIXTURE_ROW(dat, file_id, type));
 }
 
-/// @brief parseMapSky() on a map fileId (skips without the dat or template).
-castlemist::model::Extractor::MapSky map_sky(uint32_t file_id) {
-    if (!ensure_template()) SKIP("no gw2_packfile.json struct template");
-    std::vector<uint8_t> bytes = packfile_by_file_id(file_id);
+/// @brief parseMapSky() on a packfile fileId (skips without the dat or template).
+castlemist::model::Extractor::MapSky map_sky(uint32_t file_id, const char* type = "mapc") {
+    if (!ensure_template()) SKIP_NO_DATA("no gw2_packfile.json struct template");
+    std::vector<uint8_t> bytes = packfile_by_file_id(file_id, type);
     return castlemist::model::Extractor(bytes, *castlemist::tpl::get()).parseMapSky();
 }
 
@@ -135,17 +147,21 @@ CM_TEST(dat, opens_and_reports_a_plausible_entry_count) {
 }
 
 // A texture's full-size copy is the entry holding fileId F+1 -- never just the
-// next archive row. Frostfang's decal 217977 (row 386566) sits beside row
-// 386567, an unrelated DXT5 at exactly double size (fileIds 127964/249923);
-// taking that row painted the axe black and red in the Game 1:1 view. Its real
-// full copy is fileId 217978 at row 386572.
+// next archive row. Frostfang's decal 217977 sat beside an unrelated DXT5 at
+// exactly double size (fileIds 127964/249923; rows 386566 and 386567 on the dat
+// this was found on, and still on the 2026-12-04 one); taking that row painted
+// the axe black and red in the Game 1:1 view. Its real full copy is fileId
+// 217978. The rows are looked up, not written down: they move with patches.
 CM_TEST(dat, full_res_texture_entry_is_the_paired_file_not_the_next_row) {
     Gw2Dat& dat = shared_dat();
-    CHECK_EQ(texture_entry(dat, 217977, /*full=*/true), size_t(386572));
-    CHECK_EQ(texture_entry(dat, 217977, /*full=*/false), size_t(386566));
+    const size_t decal = FIXTURE_ROW(dat, 217977, "ATEX");
+    const size_t decalFull = FIXTURE_ROW(dat, 217978, "ATEX");
+    CHECK_EQ(texture_entry(dat, 217977, /*full=*/true), decalFull);
+    CHECK_EQ(texture_entry(dat, 217977, /*full=*/false), decal);
+    CHECK_NE(texture_entry(dat, 217977, /*full=*/true), size_t(FIXTURE_ROW(dat, 127964, "ATEX")));
 
     // A real pair still resolves: 54619 is the reduced copy of a full one.
-    const size_t own = static_cast<size_t>(get_by_base_id(dat, 54619) - 1);
+    const size_t own = FIXTURE_ROW(dat, 54619, "ATEX");
     const size_t full = texture_entry(dat, 54619, /*full=*/true);
     CHECK_NE(full, own);
     bool pairedFile = false;
@@ -157,8 +173,8 @@ CM_TEST(dat, full_res_texture_entry_is_the_paired_file_not_the_next_row) {
 }
 
 CM_TEST(dat, decodes_atex_textures_to_rgba) {
-    for (uint32_t base : {2871u, 807183u}) {
-        ExtractedEntry e = extract_base(base);
+    for (uint32_t id : {kAtex, kAtex2}) {
+        ExtractedEntry e = extract_fixture(id, "ATEX");
         CHECK(e.kind == PreviewKind::Image);
         CHECK(e.is_image);
         CHECK(e.preview_width > 0);
@@ -171,9 +187,11 @@ CM_TEST(dat, decodes_atex_textures_to_rgba) {
 
 // ATEP is an ATEX variant; the container tag is engine metadata and provably
 // does not change pixel decoding, so it must produce the same kind of result.
+// So must ATEU and the C-prefixed CTEU.
 CM_TEST(dat, decodes_atep_and_ateu_like_atex) {
-    for (uint32_t base : {120115u, 2903u, 86152u}) {
-        ExtractedEntry e = extract_base(base);
+    const std::pair<uint32_t, const char*> textures[] = {{kAtep, "ATEP"}, {kAteu, "ATEU"}, {kCteu, "CTEU"}};
+    for (const auto& [id, type] : textures) {
+        ExtractedEntry e = extract_fixture(id, type);
         CHECK(e.kind == PreviewKind::Image);
         CHECK(e.preview_width > 0);
     }
@@ -183,7 +201,7 @@ CM_TEST(dat, decodes_atep_and_ateu_like_atex) {
 // on the CPU, so the label names that format and the buffer holds at least the
 // top mip at that format's size.
 CM_TEST(dat, passes_a_standalone_dds_through_in_its_native_format) {
-    ExtractedEntry e = extract_base(18232);
+    ExtractedEntry e = extract_fixture(kDds, "DDS");
     CHECK(e.kind == PreviewKind::Image);
     CHECK(e.preview_width > 0);
     CHECK(e.preview_height > 0);
@@ -194,24 +212,24 @@ CM_TEST(dat, passes_a_standalone_dds_through_in_its_native_format) {
 }
 
 CM_TEST(dat, decodes_png_and_webp_stills) {
-    ExtractedEntry png = extract_base(38);
+    ExtractedEntry png = extract_fixture(kPng, "PNG");
     CHECK(png.kind == PreviewKind::Image);
     CHECK(png.preview_format_label.find("PNG") != std::string::npos);
 
     // The dat's `riff` entries are RIFF/WEBP; libwebp names itself in the label.
-    ExtractedEntry webp = extract_base(101);
+    ExtractedEntry webp = extract_fixture(kWebp, "RIFF");
     CHECK(webp.kind == PreviewKind::Image);
     CHECK(webp.preview_format_label.find("WebP") != std::string::npos);
 }
 
 CM_TEST(dat, decodes_strs_string_tables) {
-    ExtractedEntry e = extract_base(2925);
+    ExtractedEntry e = extract_fixture(kStrs, "strs");
     CHECK(e.kind == PreviewKind::Strs);
     CHECK_FALSE(e.text_preview.empty());
 }
 
 CM_TEST(dat, decodes_asnd_audio_into_a_playable_clip) {
-    ExtractedEntry e = extract_base(2883);
+    ExtractedEntry e = extract_fixture(kAsnd, "ASND");
     CHECK(e.kind == PreviewKind::Audio);
     CHECK_FALSE(e.audio_clips.empty());
     CHECK_FALSE(e.audio_clips[0].data.empty());
@@ -220,15 +238,15 @@ CM_TEST(dat, decodes_asnd_audio_into_a_playable_clip) {
 
 // An ABNK bank holds several sounds behind one entry.
 CM_TEST(dat, splits_an_abnk_bank_into_several_clips) {
-    ExtractedEntry e = extract_base(165780);
+    ExtractedEntry e = extract_fixture(kAbnk, "ABNK");
     CHECK(e.kind == PreviewKind::Audio);
     CHECK(e.audio_clips.size() >= 1);
 }
 
-// baseId 3203 is the first cntc in the index (32 of them ship); the entry is a
-// ~10 MB PackContent, so this is also the slowest test here.
+// kCntc is the first cntc by baseId in the 2026-12-04 index (32 of them ship);
+// the entry is a ~12 MB PackContent, so this is also the slowest test here.
 CM_TEST(dat, recognises_a_cntc_content_datastore) {
-    ExtractedEntry e = extract_base(3203);
+    ExtractedEntry e = extract_fixture(kCntc, "cntc");
     CHECK(e.kind == PreviewKind::Content);
     CHECK_FALSE(e.content_asset_ids.empty());
     CHECK_FALSE(e.content_objects.empty());
@@ -244,12 +262,12 @@ CM_TEST(dat, recognises_a_cntc_content_datastore) {
 // Models need the struct template; without it the entry is still recognised as
 // a model, it just carries no geometry.
 CM_TEST(dat, recognises_models_and_builds_them_when_a_template_is_loaded) {
-    ExtractedEntry e = extract_base(291821);
+    ExtractedEntry e = extract_fixture(kModel, "MODL");
     CHECK(e.kind == PreviewKind::Model);
 
-    if (!ensure_template()) SKIP("no gw2_packfile.json struct template");
+    if (!ensure_template()) SKIP_NO_DATA("no gw2_packfile.json struct template");
 
-    ExtractedEntry with_template = extract_base(291821);
+    ExtractedEntry with_template = extract_fixture(kModel, "MODL");
     CHECK(with_template.model != nullptr);
     if (with_template.model) {
         CHECK_FALSE(with_template.model->meshes.empty());
@@ -270,12 +288,13 @@ CM_TEST(dat, recognises_models_and_builds_them_when_a_template_is_loaded) {
 // bindings, no skinning, and -- because the UI gates the clip selector on
 // `render::has_skeleton()` -- no animation controls at all, on any model.
 //
-// baseId 146007 is MFT index 146006, the 302-bone boss (fileId 1634661) whose
-// bone count is recorded in docs/research/gw2-skeleton.md.
+// fileId 1634661 is the 302-bone boss whose bone count is recorded in
+// docs/research/gw2-skeleton.md. (This test once named it by baseId 146007; a
+// patch moved the boss to baseId 141765 and put a 1-joint model at 146007.)
 CM_TEST(dat, a_rigged_model_arrives_with_its_skeleton_and_clips) {
-    if (!ensure_template()) SKIP("no gw2_packfile.json struct template");
+    if (!ensure_template()) SKIP_NO_DATA("no gw2_packfile.json struct template");
 
-    ExtractedEntry e = extract_base(146007);
+    ExtractedEntry e = extract_fixture(kRiggedBoss, "MODL");
     CHECK(e.kind == PreviewKind::Model);
     if (e.model == nullptr) SKIP("model did not build");
 
@@ -324,8 +343,7 @@ CM_TEST(dat, a_rigged_model_arrives_with_its_skeleton_and_clips) {
 // the UI thread would have produced.
 CM_TEST(dat, both_extract_overloads_agree) {
     Gw2Dat& dat = shared_dat();
-    const uint32_t index = 2871 - 1;
-    if (index >= dat.mft_data_list.size()) SKIP("baseId out of range for this dat");
+    const uint32_t index = FIXTURE_ROW(dat, kAtex, "ATEX");
 
     ExtractedEntry a = extract_entry(dat, index);
     ExtractedEntry b = extract_entry(dat.file_info.file_path, dat.mft_data_list[index]);
@@ -342,9 +360,9 @@ CM_TEST(dat, both_extract_overloads_agree) {
 // is consistent with the format (a BC5/3Dc normal map stores two channels, so it
 // must never be reported as RGB).
 CM_TEST(dat, model_textures_carry_the_metadata_the_texture_panel_shows) {
-    if (!ensure_template()) SKIP("no gw2_packfile.json struct template");
+    if (!ensure_template()) SKIP_NO_DATA("no gw2_packfile.json struct template");
 
-    ExtractedEntry e = extract_base(291821);
+    ExtractedEntry e = extract_fixture(kModel, "MODL");
     if (!e.model) SKIP("model did not build");
     if (e.model->textures.empty()) SKIP("model has no textures");
 
@@ -373,21 +391,51 @@ CM_TEST(dat, model_textures_carry_the_metadata_the_texture_panel_shows) {
     CHECK(resolved > 0);
 }
 
+// Weapon skin 11871 (kModel) binds its own texture 3171920, the reduced member of a pair
+// whose full copy is fileId 3171921 (both ATEX; 512x512 and 1024x1024, gw2_index.db and a
+// measured load, 2026-12-04). So the two preferences must load different entries for the
+// same material fileId, at known sizes: a loader that ignored the preference would return
+// the same entry, and the same dimensions, both times.
+constexpr uint32_t kModelTexture = 3171920;       // reduced, 512 x 512
+constexpr uint32_t kModelTextureFull = 3171921;   // full, 1024 x 1024
+
 CM_TEST(dat, texture_resolution_preference_changes_what_a_model_loads) {
-    if (!ensure_template()) SKIP("no gw2_packfile.json struct template");
+    if (!ensure_template()) SKIP_NO_DATA("no gw2_packfile.json struct template");
+    Gw2Dat& dat = shared_dat();
+    const size_t reducedRow = FIXTURE_ROW(dat, kModelTexture, "ATEX");
+    const size_t fullRow = FIXTURE_ROW(dat, kModelTextureFull, "ATEX");
+    CHECK_EQ(texture_entry(dat, kModelTexture, /*full=*/false), reducedRow);
+    CHECK_EQ(texture_entry(dat, kModelTexture, /*full=*/true), fullRow);
 
+    // Restores the default however the extraction ends.
+    struct FullResDefault {
+        ~FullResDefault() { set_texture_full_res(true); }
+    } restore;
     set_texture_full_res(true);
-    ExtractedEntry full = extract_base(291821);
+    ExtractedEntry full = extract_fixture(kModel, "MODL");
     set_texture_full_res(false);
-    ExtractedEntry reduced = extract_base(291821);
-    set_texture_full_res(true);   // restore the default for the rest of the run
+    ExtractedEntry reduced = extract_fixture(kModel, "MODL");
+    set_texture_full_res(true);
 
-    if (!full.model || !reduced.model) SKIP("model did not build");
-    if (full.model->textures.empty()) SKIP("model has no textures");
-
-    // Same texture count either way; only the dimensions may differ.
+    CHECK(full.model != nullptr);
+    CHECK(reduced.model != nullptr);
+    // Same texture table either way; only the entry each fileId resolves to may differ.
     CHECK_EQ(full.model->textures.size(), reduced.model->textures.size());
-    CHECK(full.model->textures[0].width >= reduced.model->textures[0].width);
+    auto find = [](const ModelPreview& m) -> const ModelTextureCPU* {
+        for (const ModelTextureCPU& t : m.textures)
+            if (t.fileId == kModelTexture) return &t;
+        return nullptr;
+    };
+    const ModelTextureCPU* f = find(*full.model);
+    const ModelTextureCPU* r = find(*reduced.model);
+    CHECK(f != nullptr);
+    CHECK(r != nullptr);
+    CHECK_EQ(f->baseId, uint32_t(fullRow + 1));
+    CHECK_EQ(r->baseId, uint32_t(reducedRow + 1));
+    CHECK_EQ(f->width, 1024);
+    CHECK_EQ(f->height, 1024);
+    CHECK_EQ(r->width, 512);
+    CHECK_EQ(r->height, 512);
 }
 
 // The point of the loose-file path is that an asset exported out of the archive
@@ -397,11 +445,12 @@ CM_TEST(dat, texture_resolution_preference_changes_what_a_model_loads) {
 // an extension that says which is which -- so extract_loose_file has to work that
 // out from the bytes. Anything less and the two readings silently disagree.
 CM_TEST(dat, exported_files_reopen_as_the_same_kind) {
-    if (!ensure_template()) SKIP("no gw2_packfile.json struct template");
+    if (!ensure_template()) SKIP_NO_DATA("no gw2_packfile.json struct template");
 
     int checked = 0;
-    for (uint32_t base : {291821u, 2871u, 143918u}) {
-        ExtractedEntry inside = extract_base(base);
+    const std::pair<uint32_t, const char*> samples[] = {{kModel, "MODL"}, {kAtex, "ATEX"}, {kTokenModel, "MODL"}};
+    for (const auto& [id, type] : samples) {
+        ExtractedEntry inside = extract_fixture(id, type);
         if (inside.kind == PreviewKind::None) continue;  // nothing to compare against
         ++checked;
 
@@ -432,19 +481,19 @@ CM_TEST(dat, loose_garbage_is_returned_intact_for_the_hex_view) {
 
 // A `token64` is a fixed 8-byte field, but MODL v65 is a 32-BIT-pointer packfile,
 // so reading one with the pointer-width helper silently drops its high half.
-// That is observable rather than theoretical: MODL 143917 carries real data up
-// there (texture 0's token is 0x0060B401_67531924, of which a 4-byte read returns
-// only 0x67531924). Nothing consumes these tokens yet, which is exactly why the
-// truncation survived -- so pin the width here before something starts matching
-// on them. The material token is also what game-shader effect selection keys on.
+// That is observable rather than theoretical: model 2163020 (PF v1, 32-bit)
+// carries real data up there (texture 0's token is 0x0060B401_67531924, of which
+// a 4-byte read returns only 0x67531924; its material token is 0x306). Nothing
+// consumes these tokens yet, which is exactly why the truncation survived -- so
+// pin the width here before something starts matching on them. The material
+// token is also what game-shader effect selection keys on.
 CM_TEST(dat, model_token64_fields_keep_their_high_half) {
-    if (!ensure_template()) SKIP("no gw2_packfile.json struct template");
+    if (!ensure_template()) SKIP_NO_DATA("no gw2_packfile.json struct template");
 
-    // MFT index 143917 -> baseId 143918.
-    ExtractedEntry e = extract_base(143918);
+    ExtractedEntry e = extract_fixture(kTokenModel, "MODL");
     if (e.decompressed.empty()) SKIP("entry did not decompress");
     std::shared_ptr<const nlohmann::json> tpl = castlemist::tpl::get();
-    if (!tpl) SKIP("no struct template");
+    if (!tpl) SKIP_NO_DATA("no struct template");
 
     castlemist::model::Model m;
     try {
@@ -469,6 +518,7 @@ CM_TEST(dat, model_token64_fields_keep_their_high_half) {
 CM_TEST(dat, texture_decodes_by_file_id) {
     Gw2Dat& dat = shared_dat();
     ModelTextureCPU tex;
+    FIXTURE_ROW(dat, 151455, "ATEX");
     CHECK(decode_texture_rgba(dat, 151455, tex));  // Warden Coat, SylvariFemale base texture
     CHECK_EQ(tex.width, 512);
     CHECK_EQ(tex.height, 256);
@@ -481,6 +531,7 @@ CM_TEST(dat, texture_rgba_ignores_the_reduced_resolution_toggle) {
     Gw2Dat& dat = shared_dat();
     // Armor base textures from a real export; any with a reduced member exposes the toggle.
     for (uint32_t id : {151455u, 151485u, 418445u, 2693767u, 2460768u, 2162270u, 2306526u, 2162253u, 1202479u}) {
+        FIXTURE_ROW(dat, id, "ATEX");
         ModelTextureCPU full, reduced;
         CHECK(decode_texture_rgba(dat, id, full));
         set_texture_full_res(false);  // the viewer's "reduced" setting
@@ -500,6 +551,7 @@ CM_TEST(dat, texture_rgba_decodes_the_exact_entry) {
     // has none, so following the full/reduced pairing returned a mismatched set
     // (and the ripper dropped those masks). The exact entries all match.
     for (uint32_t id : {151449u, 151451u, 151453u}) {
+        FIXTURE_ROW(dat, id, "ATEX");
         ModelTextureCPU t;
         CHECK(decode_texture_rgba(dat, id, t));
         CHECK_EQ(t.width, 512);
@@ -512,14 +564,47 @@ CM_TEST(dat, texture_full_prefers_the_high_res_copy) {
     Gw2Dat& dat = shared_dat();
     ModelTextureCPU t;
     int exact_w = 0;
+    FIXTURE_ROW(dat, 151449, "ATEX");
     CHECK(decode_texture_full(dat, 151449, t, &exact_w));  // Warden Coat mask: 512x256 + a 1024x512 copy
     CHECK_EQ(t.width, 1024);
     CHECK_EQ(t.height, 512);
     CHECK_EQ(exact_w, 512);
-    ModelTextureCPU base;
-    CHECK(decode_texture_full(dat, 2585044, base, &exact_w));  // Angler Vest base: no larger copy
-    CHECK_EQ(base.width, 512);
+    // Angler Vest base. This once asserted "no larger copy" (2026-10-04, 01755a1, when
+    // the full copy was looked for in the next archive row). Since d0340d1 (2026-10-05)
+    // this resolver pairs full copies by consecutive fileId (9791354, 2026-10-07, only
+    // switched the Game 1:1 renderer over to it), so its F+1, 2585045, is found -- and
+    // it is the same picture at 1024x512: box-filtered to 512x256 it differs by a
+    // mean of 1.7/0.7/1.0/0.5 per RGBA channel (gw2dat_cli texture, 2026-12-04;
+    // neither entry changed since the 2026-10-03 index). So it does have a larger copy.
+    ModelTextureCPU vest;
+    FIXTURE_ROW(dat, 2585044, "ATEX");
+    FIXTURE_ROW(dat, 2585045, "ATEX");
+    CHECK(decode_texture_full(dat, 2585044, vest, &exact_w));
+    CHECK_EQ(vest.width, 1024);
     CHECK_EQ(exact_w, 512);
+    // No larger copy: no entry holds fileId kAtex + 1 at all, so the texture
+    // comes back at its own size. (The Warden Coat base 151455, which the
+    // comment on texture_rgba_decodes_the_exact_entry calls copy-less, is not a
+    // fit either: its F+1 151456 is the same picture at 1024x512.)
+    ModelTextureCPU own;
+    FIXTURE_ROW(dat, kAtex, "ATEX");
+    CHECK(decode_texture_full(dat, kAtex, own, &exact_w));
+    CHECK(exact_w > 0);
+    CHECK_EQ(own.width, exact_w);
+}
+
+CM_TEST(dat, texture_full_skips_an_unrelated_neighbour) {
+    // Particle atlas 1692685 (AMAT 19116, Engineer 1764172): a double-size neighbour at F+1 is an
+    // unrelated opaque hexagon; the real copy keeps the atlas's mostly transparent alpha.
+    Gw2Dat& dat = shared_dat();
+    int exact_w = 0;
+    ModelTextureCPU atlas;
+    FIXTURE_ROW(dat, 1692685, "ATEX");
+    CHECK(decode_texture_full(dat, 1692685, atlas, &exact_w));
+    CHECK_EQ(exact_w, 256);
+    size_t clear = 0;
+    for (size_t p = 3; p < atlas.rgba.size(); p += 4) clear += atlas.rgba[p] < 128;
+    CHECK(clear * 2 > atlas.rgba.size() / 4);   // over half the texels transparent (the hexagon: none)
 }
 
 // Holographic Dawn (greatsword skin 8813, model fileId 2163020). Its blade
@@ -531,8 +616,8 @@ CM_TEST(dat, texture_full_prefers_the_high_res_copy) {
 // scene depth, and its two `st?freq` constants only bind when the q/v token alias
 // is honoured.
 CM_TEST(dat, hologram_blade_draws_its_glow_pass_with_every_constant_bound) {
-    if (!ensure_template()) SKIP("no gw2_packfile.json struct template");
-    auto pv = load_model_by_fileid(shared_dat(), 2163020);
+    if (!ensure_template()) SKIP_NO_DATA("no gw2_packfile.json struct template");
+    auto pv = fixture_model(kTokenModel);
     if (!pv) SKIP("model 2163020 did not build on this dat");
 
     const GameMaterial* blade = nullptr;
@@ -627,7 +712,7 @@ CM_TEST(mapsky, missing_fields_stay_empty) {
 
 // A model packfile has no env chunk.
 CM_TEST(mapsky, no_env_chunk) {
-    auto s = map_sky(2163020);  // Holographic Dawn, used above
+    auto s = map_sky(kTokenModel, "MODL");  // Holographic Dawn, used above
     CHECK_FALSE(s.present);
     CHECK(s.modes.empty());
 }
@@ -646,8 +731,8 @@ CM_TEST(mapsky, sky_distance_from_trn) {
 // it must sign-extend; read unsigned it lands 4 GB past the file and the map
 // had "no light rig".
 CM_TEST(mapsky, labyrinth_light_rig_reads_through_backward_32bit_pointers) {
-    if (!ensure_template()) SKIP("no gw2_packfile.json struct template");
-    std::vector<uint8_t> bytes = packfile_by_file_id(2499169);
+    if (!ensure_template()) SKIP_NO_DATA("no gw2_packfile.json struct template");
+    std::vector<uint8_t> bytes = packfile_by_file_id(2499169, "mapc");
     castlemist::model::Extractor ex(bytes, *castlemist::tpl::get());
     auto l = ex.parseMapEnv(0);   // dataGlobal lighting[0]
     CHECK(l.present);
@@ -695,8 +780,8 @@ CM_TEST(mapsky, labyrinth_haze_zones_rect_and_lighting) {
 // gw2-sky.md §8.2: starFile 187544 is a PF packfile with chunk STAR v0 --
 // S = 0.125, 1699 stars of {e0, e1, u0, u1, v0, v1}, atlas fileId 187543.
 CM_TEST(mapstars, star_file_187544) {
-    if (!ensure_template()) SKIP("no gw2_packfile.json struct template");
-    std::vector<uint8_t> bytes = packfile_by_file_id(187544);
+    if (!ensure_template()) SKIP_NO_DATA("no gw2_packfile.json struct template");
+    std::vector<uint8_t> bytes = packfile_by_file_id(187544, "STAR");
     auto st = castlemist::model::Extractor(bytes, *castlemist::tpl::get()).parseStars();
     CHECK(st.present);
     CHECK_EQ(st.scale, 0.125f);
@@ -719,8 +804,8 @@ CM_TEST(mapstars, star_file_187544) {
 
 // A map packfile has no STAR chunk.
 CM_TEST(mapstars, no_star_chunk) {
-    if (!ensure_template()) SKIP("no gw2_packfile.json struct template");
-    std::vector<uint8_t> bytes = packfile_by_file_id(187611);
+    if (!ensure_template()) SKIP_NO_DATA("no gw2_packfile.json struct template");
+    std::vector<uint8_t> bytes = packfile_by_file_id(187611, "mapc");
     auto st = castlemist::model::Extractor(bytes, *castlemist::tpl::get()).parseStars();
     CHECK_FALSE(st.present);
     CHECK(st.stars.empty());
@@ -736,8 +821,8 @@ namespace fs = std::filesystem;
 
 /// load_sky_inputs() on a map fileId (skips without the dat or template).
 sky::SkyInputs sky_inputs(uint32_t file_id) {
-    if (!ensure_template()) SKIP("no gw2_packfile.json struct template");
-    std::vector<uint8_t> bytes = packfile_by_file_id(file_id);
+    if (!ensure_template()) SKIP_NO_DATA("no gw2_packfile.json struct template");
+    std::vector<uint8_t> bytes = packfile_by_file_id(file_id, "mapc");
     return sky::load_sky_inputs(shared_dat(), bytes, *castlemist::tpl::get(), file_id);
 }
 
@@ -891,13 +976,13 @@ CM_TEST(skyexport_dat, map_3264516_raw) {
 // decodes a texture the model did not have.
 CM_TEST(dat, material_editor_rebuilds_with_real_amats) {
     namespace ex = castlemist::extract;
-    if (!ensure_template()) SKIP("no gw2_packfile.json struct template");
+    if (!ensure_template()) SKIP_NO_DATA("no gw2_packfile.json struct template");
     Gw2Dat& dat = shared_dat();
     const nlohmann::json& tpl = *castlemist::tpl::get();
 
     // By file id: model 1634661 (the rigged boss) and model 771205, whose glass
     // material (AMAT 57224) is drawn blended. Base ids move with each patch.
-    auto by_file = [&](uint32_t fid) { return extract_base(get_by_base_id(dat, fid)); };
+    auto by_file = [&](uint32_t fid) { return extract_fixture(fid, "MODL"); };
     ExtractedEntry target = by_file(1634661);
     ExtractedEntry donor = by_file(771205);
     if (!target.model || !donor.model) SKIP("model did not build");
@@ -969,8 +1054,8 @@ CM_TEST(dat, material_editor_rebuilds_with_real_amats) {
 
 // 1450953: every V70 emitter field, obstacles, clouds pointing at them.
 CM_TEST(dat, effect_v70_extras_and_obstacles_1450953) {
-    if (!ensure_template()) SKIP("no gw2_packfile.json struct template");
-    auto pv = load_model_by_fileid(shared_dat(), 1450953, false);
+    if (!ensure_template()) SKIP_NO_DATA("no gw2_packfile.json struct template");
+    auto pv = fixture_model(1450953, false);
     if (!pv) SKIP("model 1450953 did not build on this dat");
     CHECK_EQ(pv->emitters.size(), size_t{10});
     bool inherit = false;
@@ -988,8 +1073,8 @@ CM_TEST(dat, effect_v70_extras_and_obstacles_1450953) {
 
 // 1450958: streaks whose anchors and materials are in range.
 CM_TEST(dat, streaks_1450958) {
-    if (!ensure_template()) SKIP("no gw2_packfile.json struct template");
-    auto pv = load_model_by_fileid(shared_dat(), 1450958, false);
+    if (!ensure_template()) SKIP_NO_DATA("no gw2_packfile.json struct template");
+    auto pv = fixture_model(1450958, false);
     if (!pv) SKIP("model 1450958 did not build on this dat");
     CHECK(!pv->streaks.empty());
     CHECK(pv->hasEffects());
@@ -1002,8 +1087,8 @@ CM_TEST(dat, streaks_1450958) {
 
 // 1450970: effect wind, and clips that animate its clouds (cloudAnim).
 CM_TEST(dat, effect_wind_and_cloud_tracks_1450970) {
-    if (!ensure_template()) SKIP("no gw2_packfile.json struct template");
-    auto pv = load_model_by_fileid(shared_dat(), 1450970, false);
+    if (!ensure_template()) SKIP_NO_DATA("no gw2_packfile.json struct template");
+    auto pv = fixture_model(1450970, false);
     if (!pv) SKIP("model 1450970 did not build on this dat");
     CHECK(!pv->effectWinds.empty());
     CHECK_EQ(pv->animClipEffectTracks.size(), pv->animClips.size());
@@ -1019,8 +1104,8 @@ CM_TEST(dat, effect_wind_and_cloud_tracks_1450970) {
 
 // 3630892: a mesh-particle emitter with its whole settings block.
 CM_TEST(dat, mesh_emitter_settings_3630892) {
-    if (!ensure_template()) SKIP("no gw2_packfile.json struct template");
-    auto pv = load_model_by_fileid(shared_dat(), 3630892, false);
+    if (!ensure_template()) SKIP_NO_DATA("no gw2_packfile.json struct template");
+    auto pv = fixture_model(3630892, false);
     if (!pv) SKIP("model 3630892 did not build on this dat");
     CHECK_EQ(pv->emitters.size(), size_t{27});
     size_t meshes = 0;
@@ -1037,8 +1122,8 @@ CM_TEST(dat, mesh_emitter_settings_3630892) {
 // The sand dog (1822155) still reads its 20 emitters, and its streaks (it has some: the dust
 // trails) point at anchors that exist.
 CM_TEST(dat, sand_dog_emitters_and_streaks) {
-    if (!ensure_template()) SKIP("no gw2_packfile.json struct template");
-    auto pv = load_model_by_fileid(shared_dat(), 1822155, false);
+    if (!ensure_template()) SKIP_NO_DATA("no gw2_packfile.json struct template");
+    auto pv = fixture_model(1822155, false);
     if (!pv) SKIP("model 1822155 did not build on this dat");
     CHECK_EQ(pv->emitters.size(), size_t{20});
     for (const auto& s : pv->streaks)
@@ -1048,12 +1133,22 @@ CM_TEST(dat, sand_dog_emitters_and_streaks) {
 // Review fix: an effect-track read that throws (here: the track struct padded past the file's
 // end in a template copy) must not cost the model its clips or its particle clouds.
 CM_TEST(dat, effect_read_failures_stay_contained_1450970) {
-    if (!ensure_template()) SKIP("no gw2_packfile.json struct template");
-    const std::vector<uint8_t> bytes = packfile_by_file_id(1450970);
+    if (!ensure_template()) SKIP_NO_DATA("no gw2_packfile.json struct template");
+    const std::vector<uint8_t> bytes = packfile_by_file_id(1450970, "MODL");
     nlohmann::json tpl = *castlemist::tpl::get();
     const castlemist::model::Model good = castlemist::model::Extractor(bytes, tpl).extract();
     CHECK(!good.anim.clips.empty());
     CHECK(!good.effects.clouds.empty());
+    // Every clip of 1450970 carries uvAnimData (ModelTrackTypeData entries, like the effect
+    // tracks padded below): the clean template still reads it.
+    size_t goodUv = 0;
+    for (const auto& c : good.anim.clips) {
+        goodUv += c.uvAnims.size();
+        for (const auto& u : c.uvAnims)
+            std::printf("    uvAnim id %u type %u track %u/%u initial (%g %g %g %g)\n", u.uvAnimId, u.type,
+                        u.trackGroup, u.vectorTrack, u.initial[0], u.initial[1], u.initial[2], u.initial[3]);
+    }
+    CHECK(goodUv > 0);
     auto pad = [&](const char* type) {
         for (auto& [name, t] : tpl["types"].items())
             if (name.rfind(type, 0) == 0 && t.contains("fields"))
@@ -1064,14 +1159,15 @@ CM_TEST(dat, effect_read_failures_stay_contained_1450970) {
     pad("MeshEmitterSettings");
     const castlemist::model::Model bad = castlemist::model::Extractor(bytes, tpl).extract();
     CHECK_EQ(bad.anim.clips.size(), good.anim.clips.size());
+    for (const auto& c : bad.anim.clips) CHECK(c.uvAnims.empty());   // the failed read is dropped, the clip kept
     CHECK_EQ(bad.effects.clouds.size(), good.effects.clouds.size());
     CHECK_EQ(bad.effects.emitters.size(), good.effects.emitters.size());
 }
 
 // fxsim on a real model: deterministic (seed 1, 4 s at 1/60 s), its 13 emitters all simulated.
 CM_TEST(dat, fx_sim_1450958_is_deterministic) {
-    if (!ensure_template()) SKIP("no gw2_packfile.json struct template");
-    auto pv = load_model_by_fileid(shared_dat(), 1450958, false);
+    if (!ensure_template()) SKIP_NO_DATA("no gw2_packfile.json struct template");
+    auto pv = fixture_model(1450958, false);
     if (!pv) SKIP("model 1450958 did not build on this dat");
     const castlemist::fxsim::SimInput in = castlemist::fxsim::make_input(*pv);
     CHECK_EQ(in.emitters.size(), size_t{13});
@@ -1081,4 +1177,85 @@ CM_TEST(dat, fx_sim_1450958_is_deterministic) {
     CHECK_EQ(b.frame().particles.size(), a.frame().particles.size());
     CHECK_EQ(a.dropped(), size_t{0});
     CHECK(a.frame().particles.front().pos.x == b.frame().particles.front().pos.x);
+}
+
+// The model viewer's LOD view (model_lod_view.h) on real stand-ins. 3132869 (a Mists vault
+// prop, world_lods.h) has ordinary meshes, a flag-4 "lod" and a flag-1 "lod01": LOD 0, the
+// default, draws the ordinary meshes and neither stand-in; "Far stand-in" draws only the
+// flag-4 one and "Far stand-in 2" only the flag-1 one; no mesh is drawn by two levels.
+CM_TEST(dat, lod_view_separates_the_stand_ins_of_3132869) {
+    if (!ensure_template()) SKIP_NO_DATA("no gw2_packfile.json struct template");
+    auto pv = fixture_model(3132869, false);
+    if (!pv) SKIP("model 3132869 did not build on this dat");
+    using namespace castlemist::extract;
+    const std::vector<LodViewMesh> v = lod_view_meshes(*pv);
+    size_t subs = 0, n4 = 0, n1 = 0, plain = 0;
+    for (const ModelMeshCPU& m : pv->meshes) {
+        if (m.indices.empty()) continue;
+        ++subs;
+        if (m.meshFlags & kMeshFlagLodProxy) ++n4;
+        else if (m.meshFlags & kMeshFlagLodProxy2) ++n1;
+        else ++plain;
+        std::printf("    mesh '%s' flags 0x%x, %zu tris, %zu lods\n", m.meshName.c_str(), m.meshFlags,
+                    m.indices.size() / 3, m.lodIndices.size());
+    }
+    CHECK_EQ(v.size(), subs);
+    // The premise: both stand-in kinds and at least one ordinary mesh.
+    CHECK(n4 > 0);
+    CHECK(n1 > 0);
+    CHECK(plain > 0);
+    const std::vector<LodViewLevel> levels = lod_view_levels(v);
+    CHECK(levels.size() >= 3);
+    if (levels.size() < 3) return;
+    CHECK(levels.front().kind == LodViewKind::Detail);
+    CHECK(levels[levels.size() - 2].kind == LodViewKind::StandIn);
+    CHECK(levels.back().kind == LodViewKind::StandIn2);
+
+    const std::vector<int> lod0 = lod_view_select(v, levels.front());
+    const std::vector<int> far = lod_view_select(v, levels[levels.size() - 2]);
+    const std::vector<int> far2 = lod_view_select(v, levels.back());
+    for (size_t i = 0; i < v.size(); ++i) {
+        CHECK_EQ(lod0[i] >= 0, !mesh_flags_lod_proxy(v[i].flags));
+        CHECK_EQ(far[i] >= 0, (v[i].flags & kMeshFlagLodProxy) != 0);
+        CHECK_EQ(far2[i] >= 0, mesh_flags_lod_proxy(v[i].flags) && !(v[i].flags & kMeshFlagLodProxy));
+    }
+    std::vector<int> drawnBy(v.size(), 0);
+    for (const LodViewLevel& level : levels) {
+        const std::vector<int> sel = lod_view_select(v, level);
+        for (size_t i = 0; i < v.size(); ++i)
+            if (sel[i] >= 0 && level.kind != LodViewKind::Detail) ++drawnBy[i];
+        if (level.kind == LodViewKind::Detail)
+            for (size_t i = 0; i < v.size(); ++i) CHECK_EQ(sel[i] >= 0, !mesh_flags_lod_proxy(v[i].flags));
+    }
+    for (size_t i = 0; i < v.size(); ++i)   // each stand-in on exactly one level, ordinary meshes on none of those
+        CHECK_EQ(drawnBy[i], mesh_flags_lod_proxy(v[i].flags) ? 1 : 0);
+
+    // The Game 1:1 view reads the same flags off the undecoded geosets (GeosetRaw::flags).
+    std::vector<uint8_t> bytes = packfile_by_file_id(3132869, "MODL");
+    size_t raw4 = 0, raw1 = 0;
+    for (const castlemist::model::GeosetRaw& gs :
+         castlemist::model::Extractor(bytes, *castlemist::tpl::get()).extractGeosetsRaw()) {
+        if (gs.indices.empty()) continue;
+        if (gs.flags & kMeshFlagLodProxy) ++raw4;
+        else if (gs.flags & kMeshFlagLodProxy2) ++raw1;
+    }
+    CHECK_EQ(raw4, n4);
+    CHECK_EQ(raw1, n1);
+}
+
+// 3135444 (a vendor curtain: cloth plus a flag-4 "lod", world_lods.h) has no ordinary mesh: its
+// first level, the default, is the far stand-in, so the viewer does not come up blank.
+CM_TEST(dat, lod_view_shows_a_stand_ins_only_model_3135444) {
+    if (!ensure_template()) SKIP_NO_DATA("no gw2_packfile.json struct template");
+    auto pv = fixture_model(3135444, false);
+    if (!pv) SKIP("model 3135444 did not build on this dat");
+    using namespace castlemist::extract;
+    const std::vector<LodViewMesh> v = lod_view_meshes(*pv);
+    CHECK_FALSE(v.empty());
+    for (const LodViewMesh& m : v) CHECK(mesh_flags_lod_proxy(m.flags));
+    const std::vector<LodViewLevel> levels = lod_view_levels(v);
+    CHECK(levels.front().kind == LodViewKind::StandIn);
+    int drawn = 0;
+    for (int s : lod_view_select(v, levels.front())) drawn += s >= 0;
+    CHECK(drawn > 0);
 }

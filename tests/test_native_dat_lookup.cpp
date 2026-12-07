@@ -55,3 +55,51 @@ CM_TEST(dat_lookup, lookups_are_logarithmic) {
     CHECK(all_correct);
     CHECK(ms < 200);
 }
+
+// Contract K2 step 1 (T02-F02, T07-F10, T08-F10): baseId is 1-based, MFT row
+// = baseId - 1, 0 is never an id. Three rows hold baseIds 1, 2 and 3.
+namespace {
+Gw2Dat three_rows() {
+    Gw2Dat d;
+    d.mft_data_list.resize(3);
+    // fileId -> baseId, sorted by fileId as load_dat_file leaves it. fileId 0
+    // is a table slot that must never resolve; baseId 4 has no row.
+    d.mft_file_id_data_list = {{0, 2}, {100, 3}, {300, 1}, {400, 4}};
+    return d;
+}
+} // namespace
+
+CM_TEST(dat_lookup, base_id_to_row_is_minus_one) {
+    const Gw2Dat d = three_rows();
+    uint32_t row = 77;
+    CHECK_FALSE(mft_row_of_base_id(d, 0, row));   // 0 is not a baseId
+    CHECK(row == 77u);                            // untouched on failure
+    CHECK(mft_row_of_base_id(d, 1, row));
+    CHECK(row == 0u);   // first row
+    CHECK(mft_row_of_base_id(d, 2, row));
+    CHECK(row == 1u);
+    CHECK(mft_row_of_base_id(d, 3, row));
+    CHECK(row == 2u);   // last valid baseId reaches the last row
+    CHECK_FALSE(mft_row_of_base_id(d, 4, row));
+    CHECK_FALSE(mft_row_of_base_id(d, (uint64_t(1) << 32) + 1, row));   // never truncated to 1
+    CHECK_FALSE(mft_row_of_base_id(Gw2Dat{}, 1, row));                   // no rows at all
+}
+
+CM_TEST(dat_lookup, file_id_to_row_goes_through_base_id) {
+    Gw2Dat d = three_rows();
+    uint32_t base = 99, row = 99;
+    CHECK(mft_row_of_file_id(d, 100, base, row));
+    CHECK(base == 3u);
+    CHECK(row == 2u);   // the row baseId 3 names, not row 3
+    CHECK(mft_row_of_file_id(d, 300, base, row));
+    CHECK(base == 1u);
+    CHECK(row == 0u);
+    CHECK_FALSE(mft_row_of_file_id(d, 400, base, row));   // in the table, but its baseId has no row
+    CHECK(base == 4u);
+    CHECK_FALSE(mft_row_of_file_id(d, 0, base, row));   // the null fileId, even though the table has a 0 slot
+    CHECK(base == 0u);
+    CHECK_FALSE(mft_row_of_file_id(d, 200, base, row));   // not in the table
+    CHECK(base == 0u);
+    CHECK_FALSE(mft_row_of_file_id(d, (uint64_t(1) << 32) + 100, base, row));   // never truncated to 100
+    CHECK(base == 0u);
+}

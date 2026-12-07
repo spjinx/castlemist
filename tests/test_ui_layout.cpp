@@ -85,6 +85,7 @@ const Id kIds[] = {
     {"ID_ALPHA_TOGGLE", ID_ALPHA_TOGGLE},
     {"ID_SUBMESH_COMBO", ID_SUBMESH_COMBO},
     {"ID_LOD_COMBO", ID_LOD_COMBO},
+    {"ID_LOD_SIDE_BY_SIDE", ID_LOD_SIDE_BY_SIDE},
     {"ID_TEX_REDUCED", ID_TEX_REDUCED},
     {"ID_EFFECTS_TOGGLE", ID_EFFECTS_TOGGLE},
     {"ID_LIGHT_SLIDER", ID_LIGHT_SLIDER},
@@ -242,4 +243,20 @@ CM_TEST(theme, brushes_are_cached_per_colour) {
 CM_TEST(content_types, unknown_types_get_a_readable_placeholder) {
     CHECK_EQ(content_type_label(35), std::wstring(L"Item"));
     CHECK(content_type_label(9999).find(L"9999") != std::wstring::npos);
+}
+
+// The model LOD controls are off where they would change nothing on screen: both on the
+// Game 1:1 surface, the LOD combo while "Side by side" draws every level.
+CM_TEST(ui, lod_controls_only_where_they_act) {
+    const LodControlState d3d = lod_control_state(false, false);
+    CHECK(d3d.combo);
+    CHECK(d3d.sideBySide);
+    const LodControlState row = lod_control_state(false, true);
+    CHECK_FALSE(row.combo);
+    CHECK(row.sideBySide);   // so the row can be switched off again
+    for (bool side : {false, true}) {
+        const LodControlState game = lod_control_state(true, side);
+        CHECK_FALSE(game.combo);
+        CHECK_FALSE(game.sideBySide);
+    }
 }

@@ -92,6 +92,7 @@ CM_TEST(vrchat, humanoid_names_follow_unity) {
     CHECK_EQ(humanoid_name("bone:PinkyL02"), std::string("LeftLittleIntermediate"));
     CHECK_EQ(humanoid_name("bone:EyeR"), std::string("RightEye"));
     CHECK(humanoid_name("bone:Hair01").empty());
+    CHECK_EQ(humanoid_name("bone:Jaw"), std::string("JawBone"));  // the exported name; the manifest maps it as Jaw
 }
 
 CM_TEST(vrchat, prepares_merges_prunes_and_renames) {
@@ -145,7 +146,1012 @@ CM_TEST(vrchat, clip_tracks_follow_the_renamed_joints) {
     }
     m.animClips = {clip};
     make_vrchat_ready(m);
+    CHECK_EQ(m.animClips[0].tracks.size(), size_t{2});  // bone:Gone (no joint) is dropped, never renamed into one
+    if (m.animClips[0].tracks.size() < 2) return;
     CHECK_EQ(m.animClips[0].tracks[0].name, std::string("Hips"));
     CHECK_EQ(m.animClips[0].tracks[1].name, std::string("Hair01"));
-    CHECK_EQ(m.animClips[0].tracks[2].name, std::string("bone:Gone"));  // no joint: left alone
+}
+
+// ---------------------------------------------------------------- avatar manifest (G2-T2)
+
+#include "castlemist/ripper/avatar_manifest.h"
+#include "castlemist/ripper/face_morphs.h"
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <iterator>
+#include <set>
+#include <sstream>
+
+#include <nlohmann/json.hpp>
+
+namespace {
+
+// A small head-and-spine rig in GW2 space (up is -Z, the face looks along -Y): the
+// folded spine and pelvis, eyes, the face bones the VRChat keys move, a hair chain,
+// two unweighted actionpoints and an unweighted extra bone.
+ModelPreview avatar_rig() {
+    ModelPreview m;
+    auto joint = [](const char* n, int parent, float x, float y, float z) {
+        ModelJoint j;
+        j.name = n;
+        j.parent = parent;
+        j.pos[0] = x;
+        j.pos[1] = y;
+        j.pos[2] = z;
+        j.invWorld[12] = -x;  // translation only: model -> bone (row vectors)
+        j.invWorld[13] = -y;
+        j.invWorld[14] = -z;
+        return j;
+    };
+    m.joints = {
+        joint("bone:root", -1, 0, 0, 0),            // 0
+        joint("bone:COG", 0, 0, 0, -40),            // 1  Hips
+        joint("bone:Pelvis", 1, 0, 0, -39),         // 2  folded into Hips
+        joint("bone:Spine01", 1, 0, 0, -44),        // 3  Spine
+        joint("bone:Spine02", 3, 0, 0, -48),        // 4  folded into Spine
+        joint("bone:Spine03", 4, 0, 0, -52),        // 5  Chest
+        joint("bone:Neck01", 5, 0, 0, -56),         // 6
+        joint("bone:Head", 6, 0, 0, -60),           // 7
+        joint("bone:EyeL", 7, 1.25f, -3, -62),      // 8
+        joint("bone:EyeR", 7, -1.25f, -3, -62),     // 9
+        joint("bone:Jaw", 7, 0, -1, -58),           // 10 JawBone (humanoid Jaw)
+        joint("bone:MouthTop", 7, 0, -3.5f, -59),   // 11
+        joint("bone:MouthL", 7, 1, -3.4f, -58.5f),  // 12
+        joint("bone:EyelidUpperL", 7, 1.25f, -3.3f, -62.4f),  // 13
+        joint("bone:EyelidUpperR", 7, -1.25f, -3.3f, -62.4f), // 14
+        joint("bone:Hair01", 7, 0, 2, -63),         // 15
+        joint("bone:Hair02", 15, 0, 3, -60),        // 16
+        joint("actionpoint:RightHand", 5, -10, 0, -45),  // 17 unweighted
+        joint("actionpoint:BodyCam", 0, 0, -50, -60),    // 18 unweighted
+        joint("bone:Unused", 7, 0, 0, -61),         // 19 unweighted, not humanoid
+    };
+    auto mesh = [&](const char* name, uint32_t material, std::vector<uint32_t> bones) {
+        ModelMeshCPU me;
+        me.meshName = name;
+        me.materialIndex = material;
+        me.hasSkin = true;
+        for (uint32_t b : bones) {
+            GVertex v{};
+            const ModelJoint& j = m.joints[b];
+            v.px = j.pos[0] + 0.3f;  // off the pivot in every axis, so any turn moves it
+            v.py = j.pos[1] - 0.4f;
+            v.pz = j.pos[2] + 0.5f;
+            v.bidx[0] = b;
+            v.bwt[0] = 1;
+            me.vertices.push_back(v);
+        }
+        for (uint32_t i = 0; i + 2 < me.vertices.size(); i += 3) me.indices.insert(me.indices.end(), {i, i + 1, i + 2});
+        me.vertexCount = static_cast<uint32_t>(me.vertices.size());
+        return me;
+    };
+    m.meshes = {mesh("Body", 0, {1, 2, 3, 4, 5, 6, 7, 10, 11, 12, 13, 14}), mesh("Hair", 1, {15, 16, 7})};
+    m.materials.resize(2);
+    m.materials[0].materialName = "import2:BodyAtlas";
+    m.materials[1].materialName = "import2:CharacterAtlas";
+    return m;
+}
+
+// The subset of JSON Schema avatar-manifest.schema.json uses. Every keyword anywhere in
+// the schema ($defs included) must be one this implements, so the schema cannot quietly
+// grow past what this checks. A "$ref" applies its target and then its siblings
+// (Draft 2020-12: "$ref" is one assertion among the others).
+struct MiniSchema {
+    const nlohmann::json& root;
+    std::vector<std::string> errors;
+    bool audited = false;
+
+    static const std::set<std::string>& known() {
+        static const std::set<std::string> k = {"$schema", "$id", "title", "description", "$defs", "$ref",
+                                                "type", "const", "enum", "required", "properties",
+                                                "additionalProperties", "items", "minItems", "maxItems",
+                                                "minimum", "maximum"};
+        return k;
+    }
+
+    // Walks every subschema: unknown keywords anywhere are errors.
+    void audit(const nlohmann::json& s, const std::string& at) {
+        if (!s.is_object()) return;
+        for (auto it = s.begin(); it != s.end(); ++it) {
+            if (!known().count(it.key())) errors.push_back(at + ": schema keyword not implemented: " + it.key());
+            if ((it.key() == "properties" || it.key() == "$defs") && it.value().is_object())
+                for (auto p = it.value().begin(); p != it.value().end(); ++p) audit(p.value(), at + "/" + it.key() + "/" + p.key());
+            else if (it.key() == "items" || it.key() == "additionalProperties")
+                audit(it.value(), at + "/" + it.key());
+        }
+    }
+
+    const nlohmann::json* target(const nlohmann::json& s) {
+        const std::string ref = s["$ref"];
+        const std::string prefix = "#/$defs/";
+        if (ref.rfind(prefix, 0) != 0 || !root.contains("$defs") || !root["$defs"].contains(ref.substr(prefix.size()))) {
+            errors.push_back("unresolved $ref " + ref);
+            return nullptr;
+        }
+        return &root["$defs"][ref.substr(prefix.size())];
+    }
+
+    static bool is_type(const nlohmann::json& v, const std::string& t) {
+        if (t == "object") return v.is_object();
+        if (t == "array") return v.is_array();
+        if (t == "string") return v.is_string();
+        if (t == "integer") return v.is_number_integer();
+        if (t == "number") return v.is_number();
+        if (t == "boolean") return v.is_boolean();
+        if (t == "null") return v.is_null();
+        return false;
+    }
+
+    void check(const nlohmann::json& v, const nlohmann::json& s, const std::string& at) {
+        if (!audited) {
+            audited = true;
+            audit(root, "#");
+        }
+        if (!s.is_object()) return;
+        if (s.contains("$ref"))
+            if (const nlohmann::json* t = target(s)) check(v, *t, at);
+        if (s.contains("type")) {
+            bool ok = false;
+            if (s["type"].is_string()) ok = is_type(v, s["type"]);
+            else
+                for (const auto& t : s["type"]) ok = ok || is_type(v, t);
+            if (!ok) {
+                errors.push_back(at + ": wrong type");
+                return;
+            }
+        }
+        if (s.contains("const") && v != s["const"]) errors.push_back(at + ": not the const");
+        if (s.contains("enum") && std::find(s["enum"].begin(), s["enum"].end(), v) == s["enum"].end())
+            errors.push_back(at + ": not in enum");
+        if (s.contains("minimum") && v.is_number() && v.get<double>() < s["minimum"].get<double>())
+            errors.push_back(at + ": below minimum");
+        if (s.contains("maximum") && v.is_number() && v.get<double>() > s["maximum"].get<double>())
+            errors.push_back(at + ": above maximum");
+        if (v.is_object()) {
+            if (s.contains("required"))
+                for (const auto& r : s["required"])
+                    if (!v.contains(r.get<std::string>())) errors.push_back(at + ": missing " + r.get<std::string>());
+            for (auto it = v.begin(); it != v.end(); ++it) {
+                if (s.contains("properties") && s["properties"].contains(it.key()))
+                    check(it.value(), s["properties"][it.key()], at + "." + it.key());
+                else if (s.contains("additionalProperties")) {
+                    const auto& ap = s["additionalProperties"];
+                    if (ap.is_boolean()) {
+                        if (!ap.get<bool>()) errors.push_back(at + ": unexpected " + it.key());
+                    } else {
+                        check(it.value(), ap, at + "." + it.key());
+                    }
+                }
+            }
+        }
+        if (v.is_array()) {
+            if (s.contains("minItems") && v.size() < s["minItems"].get<size_t>()) errors.push_back(at + ": too few items");
+            if (s.contains("maxItems") && v.size() > s["maxItems"].get<size_t>()) errors.push_back(at + ": too many items");
+            if (s.contains("items"))
+                for (size_t i = 0; i < v.size(); ++i) check(v[i], s["items"], at + "[" + std::to_string(i) + "]");
+        }
+    }
+};
+
+nlohmann::json load_schema() {
+    std::ifstream f(std::string(CM_TEST_DATA_DIR) + "/../../tools/unity/CastlemistAvatar/avatar-manifest.schema.json");
+    std::stringstream ss;
+    ss << f.rdbuf();
+    return nlohmann::json::parse(ss.str(), nullptr, false);
+}
+
+std::string to_of(const nlohmann::json& manifest, const std::string& original) {
+    for (const auto& j : manifest["joints"])
+        if (j["original"] == original) return j["to"];
+    return "<missing>";
+}
+
+std::string test_dir(const char* name) {
+    std::error_code ec;
+    const std::filesystem::path p = std::filesystem::temp_directory_path(ec) / name;
+    std::filesystem::remove_all(p, ec);
+    std::filesystem::create_directories(p, ec);
+    const std::u8string s = p.u8string();
+    return std::string(s.begin(), s.end());
+}
+
+// The JSON chunk of a .glb.
+nlohmann::json glb_json(const std::string& path) {
+    std::ifstream f(std::filesystem::path(std::u8string(path.begin(), path.end())), std::ios::binary);
+    std::vector<char> b((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+    if (b.size() < 20) return nullptr;
+    uint32_t n = 0;
+    std::memcpy(&n, b.data() + 12, 4);
+    if (b.size() < 20 + static_cast<size_t>(n)) return nullptr;
+    return nlohmann::json::parse(b.begin() + 20, b.begin() + 20 + n, nullptr, false);
+}
+
+// Writes the prepared model as `<dir>/<stem>.glb` with the avatar export's root and
+// clips, and fills prep's meshes and clips from what the writer reports. Returns the
+// .glb's JSON, so a test can check the manifest against the file itself.
+nlohmann::json export_and_describe(const ModelPreview& m, const std::string& dir, const std::string& stem,
+                                   const std::vector<std::pair<std::string, std::string>>& maps, VrchatPrep& prep) {
+    castlemist::exportgltf::GltfExportOptions g;
+    g.rootRotation = {0.0, -0.70710678, 0.70710678, 0.0};
+    g.rootScale = 0.0254;
+    g.animFps = 30;
+    const std::string glb = dir + "/" + stem + ".glb";
+    const castlemist::exportgltf::GltfExportResult r = castlemist::exportgltf::export_model_gltf(m, glb, g);
+    CHECK(r.ok);
+    std::vector<AvatarClip> clips;
+    for (size_t i = 0; i < m.animClips.size(); ++i)
+        clips.push_back({m.animClips[i].name, m.animClips[i].duration, i < m.animClipTokens.size() ? m.animClipTokens[i] : 0});
+    describe_avatar_export(m, r, maps, clips, prep);
+    return glb_json(glb);
+}
+
+} // namespace
+
+CM_TEST(vrchat, avatar_prep_leaves_the_model_unchanged) {
+    ModelPreview a = avatar_rig(), b = avatar_rig();
+    const std::vector<std::string> ca = make_vrchat_ready(a);
+    VrchatPrep prep;
+    const std::vector<std::string> cb = make_vrchat_ready(b, &prep);
+    CHECK(prep.valid);
+    CHECK(ca == cb);
+    CHECK_EQ(a.joints.size(), b.joints.size());
+    for (size_t i = 0; i < std::min(a.joints.size(), b.joints.size()); ++i) {
+        CHECK_EQ(a.joints[i].name, b.joints[i].name);
+        CHECK_EQ(a.joints[i].parent, b.joints[i].parent);
+    }
+    CHECK_EQ(a.meshes.size(), b.meshes.size());
+    for (size_t i = 0; i < std::min(a.meshes.size(), b.meshes.size()); ++i) {
+        CHECK_EQ(a.meshes[i].vertices.size(), b.meshes[i].vertices.size());
+        for (size_t v = 0; v < std::min(a.meshes[i].vertices.size(), b.meshes[i].vertices.size()); ++v)
+            CHECK(std::equal(a.meshes[i].vertices[v].bidx, a.meshes[i].vertices[v].bidx + 4, b.meshes[i].vertices[v].bidx));
+        CHECK_EQ(a.meshes[i].morphs.size(), b.meshes[i].morphs.size());
+    }
+    // The unweighted actionpoints are pruned by default, as before.
+    for (const ModelJoint& j : b.joints) CHECK(j.name.rfind("AP_", 0) != 0);
+}
+
+CM_TEST(vrchat, avatar_manifest_maps_every_joint_face_and_viewpoint) {
+    ModelPreview m = avatar_rig();
+    const ModelPreview input = m;
+    VrchatPrep prep;
+    const std::vector<std::string> chains = make_vrchat_ready(m, &prep);
+    export_and_describe(m, test_dir("cm_test_avatar_manifest_maps"), "Avatar",
+                        {{"BodyAtlas", "BodyAtlas - BaseColor.png"}}, prep);
+    AvatarManifestInput in;
+    in.prep = &prep;
+    in.glb = "Avatar.glb";
+    in.textures_dir = "Avatar Textures";
+    const nlohmann::json j = avatar_manifest_json(in);
+
+    CHECK_EQ(j["manifestVersion"].get<int>(), 1);
+    // The joint map covers every input joint, once, in input order.
+    CHECK_EQ(j["joints"].size(), input.joints.size());
+    for (size_t i = 0; i < std::min(j["joints"].size(), input.joints.size()); ++i)
+        CHECK_EQ(j["joints"][i]["original"].get<std::string>(), input.joints[i].name);
+    std::set<std::string> exported;
+    for (const ModelJoint& jt : m.joints) exported.insert(jt.name);
+    size_t kept = 0;
+    for (const auto& e : j["joints"]) {
+        const std::string to = e["to"];
+        if (to == "pruned") continue;
+        if (to.rfind("folded-into:", 0) == 0) {
+            // A folded joint names an exported joint: its parent's, or where that went.
+            const std::string original = e["original"];
+            int parent = -1;
+            for (const ModelJoint& jt : input.joints)
+                if (jt.name == original) parent = jt.parent;
+            CHECK(parent >= 0);
+            if (parent >= 0) {
+                const std::string pto = to_of(j, input.joints[static_cast<size_t>(parent)].name);
+                CHECK(to.substr(12) == pto || "folded-into:" + to.substr(12) == pto);
+            }
+            CHECK(!to.substr(12).empty());
+            CHECK(exported.count(to.substr(12)) == 1);
+            continue;
+        }
+        CHECK(exported.count(to) == 1);
+        ++kept;
+    }
+    CHECK_EQ(kept, m.joints.size());
+    CHECK_EQ(to_of(j, "bone:Spine02"), std::string("folded-into:Spine"));
+    CHECK_EQ(to_of(j, "bone:Pelvis"), std::string("folded-into:Hips"));
+    CHECK_EQ(to_of(j, "bone:COG"), std::string("Hips"));
+    CHECK_EQ(to_of(j, "actionpoint:BodyCam"), std::string("pruned"));
+    CHECK_EQ(to_of(j, "bone:Unused"), std::string("pruned"));
+
+    // Humanoid: Unity bone -> GW2 joint. The jaw is the humanoid Jaw (owner Q8); its bone
+    // keeps the exported name "JawBone".
+    CHECK_EQ(j["humanoid"].value("Hips", ""), std::string("bone:COG"));
+    CHECK_EQ(j["humanoid"].value("LeftEye", ""), std::string("bone:EyeL"));
+    CHECK_EQ(j["humanoid"].value("Jaw", ""), std::string("bone:Jaw"));
+    CHECK_FALSE(j["humanoid"].contains("JawBone"));
+    CHECK_EQ(to_of(j, "bone:Jaw"), std::string("JawBone"));
+
+    // Visemes and blink: what the meshes carry, equal to face_morphs' VRChat keys.
+    std::vector<std::string> face;
+    for (const auto& k : j["face"]["blink"]) face.push_back(k);
+    for (const auto& k : j["face"]["visemes"]) face.push_back(k);
+    CHECK(face == vrchat_face_key_names());
+    CHECK_EQ(j["face"]["visemes"].size(),
+             static_cast<size_t>(std::count_if(vrchat_face_key_names().begin(), vrchat_face_key_names().end(),
+                                               [](const std::string& k) { return k.rfind("vrc.v_", 0) == 0; })));
+    CHECK_EQ(j["face"]["blink"].size(), size_t{3});
+    CHECK_EQ(j["face"]["mesh"].get<std::string>(), std::string("Body"));
+
+    // The viewpoint lies between the eye joints (the midpoint, exported frame, metres).
+    const auto& l = j["eyes"]["left"]["position"];
+    const auto& r = j["eyes"]["right"]["position"];
+    const auto& v = j["viewpoint"];
+    CHECK(v.is_array() && v.size() == 3);
+    for (size_t k = 0; k < 3 && v.is_array() && v.size() == 3; ++k) {
+        const double lo = std::min(l[k].get<double>(), r[k].get<double>());
+        const double hi = std::max(l[k].get<double>(), r[k].get<double>());
+        CHECK(v[k].get<double>() >= lo - 1e-9 && v[k].get<double>() <= hi + 1e-9);
+        CHECK_NEAR(v[k].get<double>(), (l[k].get<double>() + r[k].get<double>()) / 2, 1e-6);
+    }
+    CHECK_NEAR(v[0].get<double>(), 0.0, 1e-9);          // centred
+    CHECK_NEAR(v[1].get<double>(), 62 * 0.0254, 1e-6);  // GW2 -Z is up
+    CHECK_NEAR(v[2].get<double>(), 3 * 0.0254, 1e-6);   // GW2 -Y (the face) is +Z
+    CHECK_EQ(j["eyes"]["left"]["bone"].get<std::string>(), std::string("LeftEye"));
+
+    // PhysBones: the returned roots, with members and kind.
+    CHECK_EQ(j["physBones"].size(), chains.size());
+    CHECK(!chains.empty());
+    if (!chains.empty() && !j["physBones"].empty()) {
+        CHECK_EQ(j["physBones"][0]["root"].get<std::string>(), chains[0]);
+        CHECK_EQ(j["physBones"][0]["kind"].get<std::string>(), std::string("hair"));
+        CHECK(j["physBones"][0]["members"] == nlohmann::json::array({"Hair01", "Hair02"}));
+    }
+
+    // Actionpoints: kept as transforms, hung from their nearest exported ancestor.
+    CHECK_EQ(j["actionpoints"].size(), size_t{2});
+    if (!j["actionpoints"].empty()) {
+        const auto& ap = j["actionpoints"][0];
+        CHECK_EQ(ap["name"].get<std::string>(), std::string("AP_RightHand"));
+        CHECK_EQ(ap["parent"].get<std::string>(), std::string("Chest"));
+        CHECK_FALSE(ap["inSkeleton"].get<bool>());
+        CHECK_NEAR(ap["position"][0].get<double>(), -10 * 0.0254, 1e-6);
+        CHECK_NEAR(ap["position"][1].get<double>(), 45 * 0.0254, 1e-6);
+        // An unrotated bind is oriented as the avatar root: (0, -0.7071, 0.7071, 0) up to sign.
+        CHECK_NEAR(ap["rotation"][0].get<double>(), 0.0, 1e-6);
+        CHECK_NEAR(std::fabs(ap["rotation"][1].get<double>()), 0.70710678, 1e-6);
+        CHECK_NEAR(ap["rotation"][1].get<double>(), -ap["rotation"][2].get<double>(), 1e-6);
+        CHECK_NEAR(ap["rotation"][3].get<double>(), 0.0, 1e-6);
+    }
+
+    // Meshes and maps.
+    CHECK_EQ(j["meshes"].size(), size_t{2});
+    CHECK(j["materials"][0]["maps"] == nlohmann::json::array({"BodyAtlas - BaseColor.png"}));
+    CHECK_EQ(j["files"]["textures"].get<std::string>(), std::string("Avatar Textures"));
+    CHECK(j["clips"].empty());
+
+    // The JSON validates against the checked-in schema.
+    const nlohmann::json schema = load_schema();
+    CHECK(schema.is_object());
+    if (schema.is_object()) {
+        MiniSchema ms{schema, {}};
+        ms.check(j, schema, "$");
+        for (const std::string& e : ms.errors) CHECK_EQ(e, std::string());
+    }
+}
+
+CM_TEST(vrchat, keeps_listed_actionpoints_on_request) {
+    ModelPreview m = avatar_rig();
+    ModelPreview plain = avatar_rig();
+    make_vrchat_ready(plain);
+    VrchatPrep prep;
+    make_vrchat_ready(m, &prep, kVrchatActionpoints);
+    CHECK_EQ(m.joints.size(), plain.joints.size() + 1);  // AP_RightHand; BodyCam is not listed
+    bool found = false;
+    for (const ModelJoint& jt : m.joints)
+        if (jt.name == "AP_RightHand") found = true;
+    CHECK(found);
+    AvatarManifestInput in;
+    in.prep = &prep;
+    const nlohmann::json j = avatar_manifest_json(in);
+    CHECK_EQ(to_of(j, "actionpoint:RightHand"), std::string("AP_RightHand"));
+    CHECK(j["actionpoints"][0]["inSkeleton"].get<bool>());
+    CHECK_EQ(to_of(j, "actionpoint:BodyCam"), std::string("pruned"));
+}
+
+CM_TEST(vrchat, avatar_manifest_frame_clips_and_sources) {
+    const float p[3] = {1, 2, 3};
+    const std::array<double, 3> e = gw2_to_export(p, 1);
+    CHECK_NEAR(e[0], 1, 1e-12);
+    CHECK_NEAR(e[1], -3, 1e-12);
+    CHECK_NEAR(e[2], -2, 1e-12);
+    // A rotation as the .glb carries the joint node: root turn (assemble.cpp write_glb)
+    // times the mirrored rotation (parts.cpp mirror_x: x, -y, -z, w). Equal up to sign.
+    auto qmul = [](const std::array<double, 4>& a, const std::array<double, 4>& b) {
+        return std::array<double, 4>{a[3] * b[0] + a[0] * b[3] + a[1] * b[2] - a[2] * b[1],
+                                     a[3] * b[1] - a[0] * b[2] + a[1] * b[3] + a[2] * b[0],
+                                     a[3] * b[2] + a[0] * b[1] - a[1] * b[0] + a[2] * b[3],
+                                     a[3] * b[3] - a[0] * b[0] - a[1] * b[1] - a[2] * b[2]};
+    };
+    const std::array<double, 4> root = {0.0, -0.70710678, 0.70710678, 0.0};
+    const float samples[3][4] = {{0, 0, 0, 1}, {0, 0, -0.70710678f, 0.70710678f}, {0.1825742f, 0.3651484f, 0.5477226f, 0.7302967f}};
+    for (const auto& q : samples) {
+        const std::array<double, 4> got = gw2_rotation_to_export(q);
+        const std::array<double, 4> want = qmul(root, {q[0], -q[1], -q[2], q[3]});
+        const double dot = got[0] * want[0] + got[1] * want[1] + got[2] * want[2] + got[3] * want[3];
+        CHECK_NEAR(std::fabs(dot), 1.0, 1e-5);
+    }
+    // joint_bind_rotation: a bone turned a quarter about +Z (its x axis along model +y).
+    ModelJoint turned;
+    const float inv3[3][3] = {{0, -1, 0}, {1, 0, 0}, {0, 0, 1}};  // model -> bone, row vectors
+    for (int r = 0; r < 3; ++r)
+        for (int c = 0; c < 3; ++c) turned.invWorld[r * 4 + c] = inv3[r][c];
+    float qb[4];
+    joint_bind_rotation(turned, qb);
+    CHECK_NEAR(qb[0], 0, 1e-6);
+    CHECK_NEAR(qb[1], 0, 1e-6);
+    CHECK_NEAR(qb[2], 0.70710678, 1e-6);
+    CHECK_NEAR(qb[3], 0.70710678, 1e-6);
+
+    castlemist::character::CharacterManifest cm;
+    cm.name = "Test";
+    cm.race = "Sylvari";
+    castlemist::character::ManifestPiece piece;
+    piece.slot = "Coat";
+    piece.skin_id = 42;
+    piece.file_ids = {100, 200};
+    castlemist::character::ManifestDye dye;
+    dye.slot = 1;
+    dye.color_id = 7;
+    piece.dyes = {dye};
+    cm.pieces = {piece};
+    VrchatPrep prep;
+    AvatarManifestInput in;
+    in.character = &cm;
+    in.prep = &prep;
+    in.glb = "Test.glb";
+    in.animations = true;
+    const uint64_t u = 21;  // 'u', slot 0
+    in.clips = {{"run", 1, u}, {"emote_loop", 2, u | (8ull << 60)}, {"emote_in", 1, u | (4ull << 60)}, {"x", 1, 0}};
+    in.commit = "0123456789abcdef0123456789abcdef01234567";
+    in.commit_dirty = true;
+    const nlohmann::json j = avatar_manifest_json(in);
+    CHECK(j["castlemistCommitDirty"].get<bool>());
+    CHECK(avatar_manifest_json(AvatarManifestInput{})["castlemistCommitDirty"].is_null());
+    CHECK_EQ(j["source"]["race"].get<std::string>(), std::string("Sylvari"));
+    CHECK(j["source"]["pieces"][0]["fileIds"] == nlohmann::json::array({100, 200}));
+    CHECK_EQ(j["source"]["pieces"][0]["dyes"][0]["colorId"].get<int>(), 7);
+    CHECK_EQ(j["castlemistCommit"].get<std::string>(), in.commit);
+    CHECK_EQ(j["clips"].size(), size_t{4});
+    CHECK_EQ(j["clips"][0]["stance"].get<std::string>(), std::string("u"));
+    CHECK(j["clips"][0]["loop"].is_null());  // a whole clip: the token does not say
+    CHECK(j["clips"][1]["loop"].get<bool>());
+    CHECK_FALSE(j["clips"][2]["loop"].get<bool>());
+    CHECK(j["clips"][3]["stance"].is_null());
+    CHECK(j["viewpoint"].is_null());  // no eyes
+    const nlohmann::json schema = load_schema();
+    if (schema.is_object()) {
+        MiniSchema ms{schema, {}};
+        ms.check(j, schema, "$");
+        for (const std::string& err : ms.errors) CHECK_EQ(err, std::string());
+        // The validator does reject: a missing key, a wrong kind, an extra field.
+        nlohmann::json bad = j;
+        bad.erase("joints");
+        bad["physBones"] = nlohmann::json::array({{{"root", "X"}, {"kind", "tail"}, {"members", {"X"}}}});
+        bad["extra"] = 1;
+        MiniSchema mb{schema, {}};
+        mb.check(bad, schema, "$");
+        CHECK_EQ(mb.errors.size(), size_t{3});
+    }
+    CHECK(schema.is_object());
+}
+
+CM_TEST(vrchat, avatar_manifest_names_the_build_commit) {
+    // Embedded at build time (cmake/BuildCommit.cmake), never read from a checkout at run time.
+    const std::string c = castlemist_build_commit();
+    const bool sha = c.size() == 40 && std::all_of(c.begin(), c.end(), [](char ch) {
+                         return (ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f');
+                     });
+    CHECK(sha || c == "unknown");
+    if (!sha) CHECK_FALSE(castlemist_build_dirty().has_value());
+}
+
+namespace {
+
+void add_weighted_mesh(ModelPreview& m, const char* name, uint32_t material, std::vector<uint32_t> bones) {
+    ModelMeshCPU me;
+    me.meshName = name;
+    me.materialIndex = material;
+    me.hasSkin = true;
+    for (uint32_t b : bones) {
+        GVertex v{};
+        v.px = m.joints[b].pos[0] + 0.3f;
+        v.py = m.joints[b].pos[1] - 0.4f;
+        v.pz = m.joints[b].pos[2] + 0.5f;
+        v.bidx[0] = b;
+        v.bwt[0] = 1;
+        me.vertices.push_back(v);
+    }
+    for (uint32_t i = 0; i + 2 < me.vertices.size(); i += 3) me.indices.insert(me.indices.end(), {i, i + 1, i + 2});
+    me.vertexCount = static_cast<uint32_t>(me.vertices.size());
+    m.meshes.push_back(std::move(me));
+}
+
+ModelJoint bare_joint(const char* name, int parent, float x, float y, float z) {
+    ModelJoint j;
+    j.name = name;
+    j.parent = parent;
+    j.pos[0] = x;
+    j.pos[1] = y;
+    j.pos[2] = z;
+    j.invWorld[12] = -x;
+    j.invWorld[13] = -y;
+    j.invWorld[14] = -z;
+    return j;
+}
+
+} // namespace
+
+CM_TEST(vrchat, every_fold_destination_is_an_exported_joint) {
+    ModelPreview m = avatar_rig();
+    const int n = static_cast<int>(m.joints.size());
+    // An unweighted helper root (not humanoid) with an unweighted twist bone under it, beside
+    // the weighted humanoid tree: the fold succeeds, then the whole helper branch is pruned.
+    m.joints.push_back(bare_joint("bone:HelperRoot", -1, 0, 5, -50));          // n
+    m.joints.push_back(bare_joint("bone:TwistElbowR", n, -5, 5, -50));         // n + 1
+    // A chain: TwistElbowL folds into TwistWristL, which then folds into the Chest.
+    m.joints.push_back(bare_joint("bone:TwistWristL", 5, 8, 0, -50));          // n + 2
+    m.joints.push_back(bare_joint("bone:TwistElbowL", n + 2, 6, 0, -50));      // n + 3
+    add_weighted_mesh(m, "Arm", 0, {static_cast<uint32_t>(n + 2), static_cast<uint32_t>(n + 3), 5});
+    VrchatPrep prep;
+    make_vrchat_ready(m, &prep);
+    AvatarManifestInput in;
+    in.prep = &prep;
+    const nlohmann::json j = avatar_manifest_json(in);
+    CHECK_EQ(to_of(j, "bone:TwistElbowR"), std::string("pruned"));  // its destination did not survive
+    CHECK_EQ(to_of(j, "bone:HelperRoot"), std::string("pruned"));
+    CHECK_EQ(to_of(j, "bone:TwistWristL"), std::string("folded-into:Chest"));
+    CHECK_EQ(to_of(j, "bone:TwistElbowL"), std::string("folded-into:Chest"));  // followed through the chain
+    std::set<std::string> exported;
+    for (const ModelJoint& jt : m.joints) exported.insert(jt.name);
+    for (const auto& e : j["joints"]) {
+        const std::string to = e["to"];
+        if (to.rfind("folded-into:", 0) != 0) continue;
+        CHECK(!to.substr(12).empty());
+        CHECK(exported.count(to.substr(12)) == 1);
+    }
+}
+
+// G2-T3: the Unity import builds the HumanDescription from the manifest alone, so a full
+// GW2 body must give every humanoid bone it maps -- Unity's 15 required ones, the
+// shoulders, toes, eyes, Jaw and all 30 finger bones -- each on an exported bone.
+CM_TEST(vrchat, avatar_manifest_maps_the_full_humanoid_set) {
+    ModelPreview m;
+    auto add = [&](const std::string& n, int parent, float x, float y, float z) {
+        m.joints.push_back(bare_joint(n.c_str(), parent, x, y, z));
+        return static_cast<int>(m.joints.size() - 1);
+    };
+    const int root = add("bone:root", -1, 0, 0, 0);
+    const int cog = add("bone:COG", root, 0, 0, -40);
+    const int s1 = add("bone:Spine01", cog, 0, 0, -44);
+    const int s2 = add("bone:Spine02", s1, 0, 0, -48);
+    const int s3 = add("bone:Spine03", s2, 0, 0, -52);
+    const int neck = add("bone:Neck01", s3, 0, 0, -56);
+    const int head = add("bone:Head", neck, 0, 0, -60);
+    add("bone:Jaw", head, 0, -1, -58);
+    add("bone:EyeL", head, 1.25f, -3, -62);
+    add("bone:EyeR", head, -1.25f, -3, -62);
+    for (const char* side : {"L", "R"}) {
+        const std::string s = side;
+        const float x = s == "L" ? 1.0f : -1.0f;
+        const int clav = add("bone:Clavicle" + s, s3, 2 * x, 0, -54);
+        const int up = add("bone:Shoulder" + s, clav, 6 * x, 0, -54);
+        const int low = add("bone:Elbow" + s, up, 12 * x, 0, -54);
+        const int hand = add("bone:Wrist" + s, low, 18 * x, 0, -54);
+        float fy = -1.0f;
+        for (const char* f : {"Thumb", "Index", "Middle", "Ring", "Pinky"}) {
+            int p = hand;
+            for (int k = 1; k <= 3; ++k) p = add("bone:" + std::string(f) + s + "0" + std::to_string(k), p, (18 + k) * x, fy, -54);
+            fy += 0.5f;
+        }
+        const int hip = add("bone:Hip" + s, cog, 2 * x, 0, -38);
+        const int knee = add("bone:Knee" + s, hip, 2 * x, 0, -20);
+        const int ankle = add("bone:Ankle" + s, knee, 2 * x, 0, -3);
+        add("bone:Ball" + s, ankle, 2 * x, -3, 0);
+    }
+    std::vector<uint32_t> all;
+    for (uint32_t i = 1; i < m.joints.size(); ++i) all.push_back(i);
+    add_weighted_mesh(m, "Body", 0, all);
+    m.materials.resize(1);
+    m.materials[0].materialName = "import2:BodyAtlas";
+
+    VrchatPrep prep;
+    make_vrchat_ready(m, &prep);
+    AvatarManifestInput in;
+    in.prep = &prep;
+    const nlohmann::json j = avatar_manifest_json(in);
+    const nlohmann::json& h = j["humanoid"];
+
+    CHECK_EQ(h.size(), static_cast<size_t>(54));
+    for (const char* req : {"Hips", "Spine", "Head", "LeftUpperLeg", "LeftLowerLeg", "LeftFoot", "RightUpperLeg",
+                            "RightLowerLeg", "RightFoot", "LeftUpperArm", "LeftLowerArm", "LeftHand", "RightUpperArm",
+                            "RightLowerArm", "RightHand"})
+        CHECK(h.contains(req));
+    for (const char* opt : {"Chest", "Neck", "LeftShoulder", "RightShoulder", "LeftToes", "RightToes", "LeftEye",
+                            "RightEye", "Jaw", "LeftThumbProximal", "RightLittleDistal"})
+        CHECK(h.contains(opt));
+    std::set<std::string> exported;
+    for (const ModelJoint& jt : m.joints) exported.insert(jt.name);
+    std::set<std::string> bones;
+    for (auto it = h.begin(); it != h.end(); ++it) {
+        // Each maps to a kept, exported bone named after it (Jaw: "JawBone"), and no two share one.
+        const std::string to = to_of(j, it.value().get<std::string>());
+        CHECK_EQ(to, it.key() == "Jaw" ? std::string("JawBone") : it.key());
+        CHECK(exported.count(to) == 1);
+        CHECK(bones.insert(to).second);
+    }
+}
+
+CM_TEST(vrchat, a_parent_index_outside_the_skeleton_is_not_folded) {
+    // A foldable leaf whose parent index names no joint: never read through, pruned when unweighted.
+    ModelPreview m = avatar_rig();
+    m.joints.push_back(bare_joint("bone:TwistWristR", 100000, 0, 0, -50));
+    VrchatPrep prep;
+    make_vrchat_ready(m, &prep);
+    AvatarManifestInput in;
+    in.prep = &prep;
+    CHECK_EQ(to_of(avatar_manifest_json(in), "bone:TwistWristR"), std::string("pruned"));
+    ModelPreview plain = avatar_rig();
+    plain.joints.push_back(bare_joint("bone:TwistWristR", 100000, 0, 0, -50));
+    make_vrchat_ready(plain);  // the same without the manifest's bookkeeping
+    // Weighted, it stays, as a root (prune_joints treats the bad parent as none).
+    ModelPreview w = avatar_rig();
+    w.joints.push_back(bare_joint("bone:TwistWristR", 100000, 0, 0, -50));
+    const uint32_t bad = static_cast<uint32_t>(w.joints.size() - 1);
+    add_weighted_mesh(w, "Arm", 0, {bad, bad, bad});
+    VrchatPrep wp;
+    make_vrchat_ready(w, &wp);
+    AvatarManifestInput wi;
+    wi.prep = &wp;
+    CHECK_EQ(to_of(avatar_manifest_json(wi), "bone:TwistWristR"), std::string("TwistWristR"));
+    for (const ModelJoint& jt : w.joints)
+        if (jt.name == "TwistWristR") CHECK_EQ(jt.parent, -1);
+}
+
+CM_TEST(vrchat, avatar_manifest_lists_what_the_glb_carries) {
+    ModelPreview m = avatar_rig();
+    // A second Body node (another material), a mesh with no triangle, one whose material
+    // index names no material (the writer skips both), and clips: one on exported joints,
+    // one whose only track is on a helper that is pruned, one unnamed.
+    add_weighted_mesh(m, "Body", 1, {7, 10, 11});
+    add_weighted_mesh(m, "Empty", 1, {});
+    add_weighted_mesh(m, "Helper", 7, {3, 5, 6});
+    auto clip = [](const char* name, float d, std::vector<const char*> tracks) {
+        castlemist::granny::Anim a;
+        a.valid = true;
+        a.name = name;
+        a.duration = d;
+        for (const char* t : tracks) {
+            castlemist::granny::Track tr;
+            tr.name = t;
+            a.tracks.push_back(tr);
+        }
+        return a;
+    };
+    m.animClips = {clip("run", 1.0f, {"bone:COG", "bone:Head"}), clip("helper only", 0.5f, {"bone:Unused"}),
+                   clip("", 0.25f, {"bone:Hair01"})};
+    m.animClipBank = {0, 0, 0};
+    m.animClipTokens = {21, 21 | (8ull << 60), 0};
+    m.hasAnimation = true;
+    VrchatPrep prep;
+    make_vrchat_ready(m, &prep);
+    const nlohmann::json g = export_and_describe(m, test_dir("cm_test_avatar_manifest_glb"), "Avatar", {}, prep);
+    CHECK(g.is_object());
+    if (!g.is_object()) return;
+    AvatarManifestInput in;
+    in.prep = &prep;
+    in.glb = "Avatar.glb";
+    in.animations = true;
+    in.clips = prep.clips;
+    const nlohmann::json j = avatar_manifest_json(in);
+
+    // Clips: exactly the .glb's animations, in order, named as written.
+    std::vector<std::string> glb_clips, manifest_clips;
+    for (const auto& a : g.value("animations", nlohmann::json::array())) glb_clips.push_back(a["name"].get<std::string>());
+    for (const auto& c : j["clips"]) manifest_clips.push_back(c["name"].get<std::string>());
+    CHECK(manifest_clips == glb_clips);
+    CHECK(glb_clips == (std::vector<std::string>{"run", "Clip_2"}));  // "helper only" has no channel
+    if (j["clips"].size() == 2) {
+        CHECK_EQ(j["clips"][0]["stance"].get<std::string>(), std::string("u"));
+        CHECK(j["clips"][1]["stance"].is_null());  // Clip_2's token is 0, not "helper only"'s
+        CHECK_NEAR(j["clips"][1]["duration"].get<double>(), 0.25, 1e-6);
+    }
+
+    // Meshes: one per mesh node of the .glb, by index and name.
+    size_t mesh_nodes = 0;
+    for (const auto& node : g["nodes"]) mesh_nodes += node.contains("mesh") ? 1 : 0;
+    CHECK_EQ(j["meshes"].size(), mesh_nodes);
+    size_t body_nodes = 0;
+    for (const auto& me : j["meshes"]) {
+        const int idx = me["gltfNodeIndex"];
+        CHECK(idx >= 0 && static_cast<size_t>(idx) < g["nodes"].size());
+        if (idx < 0 || static_cast<size_t>(idx) >= g["nodes"].size()) continue;
+        CHECK(g["nodes"][static_cast<size_t>(idx)]["name"] == me["gltfNode"]);
+        CHECK(g["nodes"][static_cast<size_t>(idx)].contains("mesh"));
+        if (me["piece"] == "Body") {
+            ++body_nodes;
+            CHECK_EQ(me["fbxObject"].get<std::string>(), std::string("Body"));
+        }
+    }
+    CHECK_EQ(body_nodes, size_t{2});
+    // The skipped meshes are named, with the reason.
+    std::set<std::pair<std::string, std::string>> omitted;
+    for (const auto& o : j["omittedMeshes"]) omitted.emplace(o["piece"].get<std::string>(), o["reason"].get<std::string>());
+    CHECK(omitted.count({"Empty", "empty"}) == 1);
+    CHECK(omitted.count({"Helper", "no material"}) == 1);
+    CHECK_EQ(omitted.size(), size_t{2});
+
+    // The face: a .glb node whose mesh carries the face keys, and the .fbx object.
+    CHECK_EQ(j["face"]["mesh"].get<std::string>(), std::string("Body"));
+    const int fi = j["face"]["gltfNodeIndex"].is_number_integer() ? j["face"]["gltfNodeIndex"].get<int>() : -1;
+    CHECK(fi >= 0 && static_cast<size_t>(fi) < g["nodes"].size());
+    if (fi >= 0 && static_cast<size_t>(fi) < g["nodes"].size()) {
+        const auto& node = g["nodes"][static_cast<size_t>(fi)];
+        CHECK(node["name"] == j["face"]["gltfNode"]);
+        const auto& mesh = g["meshes"][node["mesh"].get<size_t>()];
+        const auto names = mesh.value("extras", nlohmann::json::object()).value("targetNames", nlohmann::json::array());
+        for (const auto& k : j["face"]["visemes"])
+            CHECK(std::find(names.begin(), names.end(), k) != names.end());
+        CHECK(!j["face"]["visemes"].empty());
+    }
+
+    const nlohmann::json schema = load_schema();
+    CHECK(schema.is_object());
+    if (schema.is_object()) {
+        MiniSchema ms{schema, {}};
+        ms.check(j, schema, "$");
+        for (const std::string& e : ms.errors) CHECK_EQ(e, std::string());
+    }
+}
+
+CM_TEST(vrchat, face_and_blend_shapes_come_from_the_emitted_morphs) {
+    // The prepared model's face pick would be Body (every key). Two of Body's face morphs have a
+    // delta of the wrong size, so the .glb writer drops them; Hair carries all but one key, valid.
+    // The manifest must list what the .glb carries and pick Hair, the node with the most emitted keys.
+    ModelPreview m = avatar_rig();
+    VrchatPrep prep;
+    make_vrchat_ready(m, &prep);
+    ModelMeshCPU* body = nullptr;
+    ModelMeshCPU* hair = nullptr;
+    for (ModelMeshCPU& me : m.meshes) {
+        if (me.meshName == "Body") body = &me;
+        if (me.meshName == "Hair") hair = &me;
+    }
+    CHECK(body != nullptr && hair != nullptr);
+    if (!body || !hair) return;
+    const std::vector<std::string>& keys = vrchat_face_key_names();
+    CHECK(keys.size() >= 3);
+    std::vector<std::string> broken;
+    for (MorphTargetCPU& t : body->morphs)
+        if (broken.size() < 2 && std::find(keys.begin(), keys.end(), t.name) != keys.end()) {
+            t.delta.resize(3);  // not 3 floats per vertex: the writer skips it
+            broken.push_back(t.name);
+        }
+    CHECK_EQ(broken.size(), size_t{2});
+    hair->morphs.clear();
+    for (size_t k = 0; k + 1 < keys.size(); ++k) hair->morphs.push_back({keys[k], std::vector<float>(hair->vertices.size() * 3, 0.01f), 0});
+    const nlohmann::json g = export_and_describe(m, test_dir("cm_test_avatar_manifest_bad_morph"), "Avatar", {}, prep);
+    CHECK(g.is_object());
+    if (!g.is_object()) return;
+    AvatarManifestInput in;
+    in.prep = &prep;
+    in.glb = "Avatar.glb";
+    const nlohmann::json j = avatar_manifest_json(in);
+    // Every node's blendShapes are exactly its glTF mesh's extras.targetNames.
+    bool saw_body = false;
+    for (const auto& me : j["meshes"]) {
+        const auto& node = g["nodes"][me["gltfNodeIndex"].get<size_t>()];
+        const auto& mesh = g["meshes"][node["mesh"].get<size_t>()];
+        const auto names = mesh.value("extras", nlohmann::json::object()).value("targetNames", nlohmann::json::array());
+        CHECK(me["blendShapes"] == names);
+        if (me["piece"] == "Body") {
+            saw_body = true;
+            for (const std::string& b : broken)
+                CHECK(std::find(me["blendShapes"].begin(), me["blendShapes"].end(), b) == me["blendShapes"].end());
+        }
+    }
+    CHECK(saw_body);
+    CHECK_EQ(j["face"]["mesh"].get<std::string>(), std::string("Hair"));
+    CHECK_EQ(j["face"]["visemes"].size() + j["face"]["blink"].size(), keys.size() - 1);
+    // Every face key the manifest names is on the face node in the .glb.
+    const auto& fnode = g["nodes"][j["face"]["gltfNodeIndex"].get<size_t>()];
+    const auto fnames = g["meshes"][fnode["mesh"].get<size_t>()]["extras"]["targetNames"];
+    for (const char* group : {"visemes", "blink"})
+        for (const auto& k : j["face"][group]) CHECK(std::find(fnames.begin(), fnames.end(), k) != fnames.end());
+}
+
+CM_TEST(vrchat, a_manifest_from_before_the_additive_fields_still_validates) {
+    // manifestVersion 1 grows additively: the shape a361332's writer emitted (no castlemistCommitDirty,
+    // omittedMeshes, meshes[].gltfNodeIndex / fbxObject, face.gltfNode / gltfNodeIndex) validates.
+    ModelPreview m = avatar_rig();
+    VrchatPrep prep;
+    make_vrchat_ready(m, &prep);
+    export_and_describe(m, test_dir("cm_test_avatar_manifest_v1_old"), "Avatar", {}, prep);
+    AvatarManifestInput in;
+    in.prep = &prep;
+    in.glb = "Avatar.glb";
+    const nlohmann::json now = avatar_manifest_json(in);
+    // Today's writer still emits every optional property (the schema no longer enforces that).
+    for (const char* k : {"castlemistCommitDirty", "omittedMeshes"}) CHECK(now.contains(k));
+    CHECK(!now["meshes"].empty());
+    for (const auto& me : now["meshes"]) CHECK(me.contains("gltfNodeIndex") && me.contains("fbxObject"));
+    CHECK(now["face"].contains("gltfNode") && now["face"].contains("gltfNodeIndex"));
+    nlohmann::json old = now;
+    old.erase("castlemistCommitDirty");
+    old.erase("omittedMeshes");
+    for (auto& me : old["meshes"]) {
+        me.erase("gltfNodeIndex");
+        me.erase("fbxObject");
+    }
+    old["face"].erase("gltfNode");
+    old["face"].erase("gltfNodeIndex");
+    old["face"]["mesh"] = "Body";  // the old writer named the piece
+    // Exactly the old key sets.
+    std::set<std::string> root_keys, mesh_keys, face_keys;
+    for (auto it = old.begin(); it != old.end(); ++it) root_keys.insert(it.key());
+    for (auto it = old["meshes"][0].begin(); it != old["meshes"][0].end(); ++it) mesh_keys.insert(it.key());
+    for (auto it = old["face"].begin(); it != old["face"].end(); ++it) face_keys.insert(it.key());
+    CHECK(root_keys == (std::set<std::string>{"format", "manifestVersion", "castlemistCommit", "frame", "files", "source",
+                                              "materials", "meshes", "humanoid", "joints", "physBones", "face", "eyes",
+                                              "viewpoint", "actionpoints", "clips"}));
+    CHECK(mesh_keys == (std::set<std::string>{"piece", "gltfNode", "material", "materialName", "vertices", "blendShapes"}));
+    CHECK(face_keys == (std::set<std::string>{"mesh", "visemes", "blink"}));
+    const nlohmann::json schema = load_schema();
+    CHECK(schema.is_object());
+    if (!schema.is_object()) return;
+    CHECK_EQ(schema["properties"]["manifestVersion"]["const"].get<int>(), 1);
+    MiniSchema ms{schema, {}};
+    ms.check(old, schema, "$");
+    for (const std::string& e : ms.errors) CHECK_EQ(e, std::string());
+    MiniSchema mn{schema, {}};
+    mn.check(now, schema, "$");
+    for (const std::string& e : mn.errors) CHECK_EQ(e, std::string());
+    // Still strict on what v1 always had.
+    nlohmann::json bad = old;
+    bad["face"].erase("visemes");
+    MiniSchema mb{schema, {}};
+    mb.check(bad, schema, "$");
+    CHECK_EQ(mb.errors.size(), size_t{1});
+}
+
+CM_TEST(vrchat, export_write_failures_are_reported_and_not_listed) {
+    namespace fs = std::filesystem;
+    auto u8 = [](const std::string& s) { return fs::path(std::u8string(s.begin(), s.end())); };
+    const std::string dir = test_dir("cm_test_avatar_write_failures");
+    ModelPreview m;
+    for (uint8_t seed : {1, 2}) {
+        ModelTextureCPU t;
+        t.width = t.height = 2;
+        t.rgba.assign(16, seed);
+        m.textures.push_back(t);
+    }
+    m.materials.resize(1);
+    m.materials[0].materialName = "CharacterAtlas";
+    m.materials[0].diffuseTex = 0;
+    m.materials[0].normalTex = 1;
+    // A directory where the normal map's PNG goes: that write fails.
+    std::error_code ec;
+    fs::create_directories(u8(dir + "/Avatar Textures/CharacterAtlas - Normal.png"), ec);
+    std::vector<std::pair<std::string, std::string>> maps;
+    std::string error;
+    write_vrchat_maps(m, dir + "/Avatar.glb", &maps, &error);
+    CHECK(error.find("CharacterAtlas - Normal.png") != std::string::npos);
+    CHECK_EQ(maps.size(), size_t{1});  // only what was written
+    if (!maps.empty()) CHECK_EQ(maps[0].second, std::string("CharacterAtlas - BaseColor.png"));
+    CHECK(fs::is_regular_file(u8(dir + "/Avatar Textures/CharacterAtlas - BaseColor.png")));
+    std::vector<std::pair<std::string, std::string>> maps2;
+    std::string error2;
+    write_vrchat_maps(m, dir + "/Other.glb", &maps2, &error2);
+    CHECK(error2.empty());
+    CHECK_EQ(maps2.size(), size_t{2});
+
+    // Files beside `name` other than the ones listed: a temporary file left behind shows here.
+    auto siblings = [&](const std::string& name) {
+        std::set<std::string> out;
+        for (const auto& e : fs::directory_iterator(u8(dir))) {
+            const std::u8string f = e.path().filename().u8string();
+            const std::string s(f.begin(), f.end());
+            if (s.rfind(name, 0) == 0) out.insert(s);
+        }
+        return out;
+    };
+    auto read_text = [&](const std::string& path) {
+        std::ifstream f(u8(path), std::ios::binary);
+        std::stringstream ss;
+        ss << f.rdbuf();
+        return ss.str();
+    };
+    // The manifest: a directory at its path fails the write, says so, and leaves no temporary file.
+    const std::string blocked = dir + "/Avatar.avatar.json";
+    fs::create_directories(u8(blocked), ec);
+    std::string why;
+    CHECK_FALSE(write_avatar_manifest(blocked, nlohmann::json{{"a", 1}}, why));
+    CHECK(!why.empty());
+    CHECK(siblings("Avatar.avatar.json") == std::set<std::string>{"Avatar.avatar.json"});
+    // A free path: written whole, and a second write replaces the first. An unrelated file at
+    // the old fixed temporary name "<path>.tmp" is neither truncated, used nor removed.
+    const std::string good = dir + "/Good.avatar.json";
+    {
+        std::ofstream sentinel(u8(good + ".tmp"), std::ios::binary);
+        sentinel << "not ours";
+    }
+    why.clear();
+    CHECK(write_avatar_manifest(good, nlohmann::json{{"a", 1}}, why));
+    CHECK(write_avatar_manifest(good, nlohmann::json{{"a", 2}}, why));
+    CHECK(why.empty());
+    const nlohmann::json back = nlohmann::json::parse(read_text(good), nullptr, false);
+    CHECK(back.is_object() && back.value("a", 0) == 2);
+    CHECK_EQ(read_text(good + ".tmp"), std::string("not ours"));
+    CHECK(siblings("Good.avatar.json") == (std::set<std::string>{"Good.avatar.json", "Good.avatar.json.tmp"}));
+    // No staging file (".<8 hex>.tmp") is left behind by either the failed or the good writes.
+    CHECK(siblings(".").empty());
+    fs::remove_all(u8(dir), ec);
+}
+
+// Review A11: the staging name is short and independent of the manifest's, so a 235-character
+// avatar name (247 with ".avatar.json", inside the 255-character component limit) still writes,
+// and nothing is left beside it. The full path passes MAX_PATH; the writer opens it long-form.
+CM_TEST(vrchat, manifest_write_long_avatar_name_fits) {
+    namespace fs = std::filesystem;
+    const std::string dir = test_dir("cm_test_avatar_long_name");
+    const std::string name(235, 'n');
+    const std::string path = dir + "/" + name + ".avatar.json";
+    std::string why;
+    CHECK(write_avatar_manifest(path, nlohmann::json{{"a", 1}}, why));
+    CHECK(write_avatar_manifest(path, nlohmann::json{{"a", 2}}, why));
+    CHECK(why.empty());
+    std::set<std::string> names;
+    std::error_code ec;
+    for (const auto& e : fs::directory_iterator(fs::path(std::u8string(dir.begin(), dir.end())), ec)) {
+        const std::u8string f = e.path().filename().u8string();
+        names.insert(std::string(f.begin(), f.end()));
+    }
+    CHECK(names == std::set<std::string>{name + ".avatar.json"});
+    // Read back through the extended-length form (the path is past MAX_PATH).
+    fs::path abs = fs::absolute(fs::path(std::u8string(path.begin(), path.end())), ec);
+    abs.make_preferred();
+    const fs::path longform(L"\\\\?\\" + abs.lexically_normal().native());
+    std::ifstream f(longform, std::ios::binary);
+    std::stringstream ss;
+    ss << f.rdbuf();
+    const nlohmann::json back = nlohmann::json::parse(ss.str(), nullptr, false);
+    CHECK(back.is_object() && back.value("a", 0) == 2);
+    f.close();
+    fs::remove(longform, ec);
+    fs::remove_all(fs::path(std::u8string(dir.begin(), dir.end())), ec);
+}
+
+CM_TEST(vrchat, mini_schema_applies_ref_siblings_and_audits_every_keyword) {
+    const nlohmann::json schema = nlohmann::json::parse(R"({
+      "type": "object",
+      "properties": { "v": { "$ref": "#/$defs/vec", "maxItems": 2 } },
+      "$defs": { "vec": { "type": "array", "items": { "type": "number" } } }
+    })");
+    MiniSchema ok{schema, {}};
+    ok.check(nlohmann::json{{"v", {1, 2}}}, schema, "$");
+    CHECK(ok.errors.empty());
+    MiniSchema many{schema, {}};  // the sibling of the $ref applies
+    many.check(nlohmann::json{{"v", {1, 2, 3}}}, schema, "$");
+    CHECK_EQ(many.errors.size(), size_t{1});
+    MiniSchema typed{schema, {}};  // and so does the target
+    typed.check(nlohmann::json{{"v", {"x"}}}, schema, "$");
+    CHECK_EQ(typed.errors.size(), size_t{1});
+    // An unsupported keyword beside a $ref, or inside $defs, is reported.
+    const nlohmann::json unknown = nlohmann::json::parse(R"({
+      "type": "object",
+      "properties": { "v": { "$ref": "#/$defs/vec", "pattern": "x" } },
+      "$defs": { "vec": { "type": "array", "uniqueItems": true } }
+    })");
+    MiniSchema u{unknown, {}};
+    u.check(nlohmann::json{{"v", {1}}}, unknown, "$");
+    CHECK_EQ(u.errors.size(), size_t{2});
 }

@@ -3,6 +3,7 @@
 ///        rather than fails when the archive is missing; point `GW2_TEST_DAT`
 ///        at a different install to override the default location.
 
+#include "gw2_fixture.h"
 #include "test_framework.h"
 
 #include "castlemist/extract/entry_extractor.h"
@@ -26,6 +27,7 @@ constexpr const char* kDefaultDat =
 
 /// @brief Path to the archive under test, or an empty string when unavailable.
 [[maybe_unused]] std::string dat_path() {
+    if (::castlemist::test::gate_data_free()) return {};  // never probe the default install
     const char* env = std::getenv("GW2_TEST_DAT");
     std::string path = (env && *env) ? env : kDefaultDat;
     if (FILE* f = std::fopen(path.c_str(), "rb")) {
@@ -52,45 +54,28 @@ constexpr const char* kDefaultDat =
             }
         }
     }
-    if (!ok) SKIP("no Gw2.dat (set GW2_TEST_DAT)");
+    if (!ok) SKIP_NO_DATA("no Gw2.dat (set GW2_TEST_DAT)");
     return dat;
 }
 
-/// @brief Load the struct template, trying the usual spots relative to the build tree.
-///
-/// `castlemist::tpl::auto_load` searches next to the exe and the working
-/// directory, neither of which is the repository root when ctest runs.
-/// `GW2_TEST_TEMPLATE` overrides.
-[[maybe_unused]] bool ensure_template() {
-    if (castlemist::tpl::get()) return true;
-    if (castlemist::tpl::auto_load()) return true;
+/// The struct template; see gw2_fixture.h for where it is looked for.
+using castlemist::test::gw2::ensure_template;
 
-    std::string err;
-    if (const char* env = std::getenv("GW2_TEST_TEMPLATE"); env && *env)
-        if (castlemist::tpl::load_from_file(env, err)) return true;
-
-    // Generated output, so it lives under dumps/ -- see tools/structs.
-    for (const char* candidate : {
-             "../../../dumps/packfile/gw2_packfile.json",
-             "dumps/packfile/gw2_packfile.json",
-             "../dumps/packfile/gw2_packfile.json",
-         }) {
-        if (castlemist::tpl::load_from_file(candidate, err)) return true;
-    }
-    return false;
-}
-
-/// @brief The decompressed packfile for a fileId. Skips when the fileId is not in this dat.
-[[maybe_unused]] std::vector<uint8_t> packfile_by_file_id(uint32_t file_id) {
+/// @brief The decompressed packfile for fixture @p file_id, which must be a
+///        @p type (a map unless said otherwise); fails the test when it is
+///        missing or of another type (gw2_fixture.h).
+[[maybe_unused]] std::vector<uint8_t> packfile_by_file_id(uint32_t file_id, const char* type = "mapc") {
     Gw2Dat& dat = shared_dat();
-    uint32_t base = get_by_base_id(dat, file_id);
-    if (base == 0 || base > dat.mft_data_list.size()) SKIP("fileId not in this dat");
-    const MftData& e = dat.mft_data_list[base - 1];
-    std::vector<uint8_t> raw = read_entry_bytes(dat.file_info.file_path, e);
-    return e.compression_flag ? castlemist::cmp::decompress_entry(raw) : raw;
+    return castlemist::test::gw2::row_bytes(dat, FIXTURE_ROW(dat, file_id, type));
 }
 
 } // namespace
+
+/// @brief load_world on fixture map @p id, which must be a mapc packfile: a test fails
+///        naming the fileId (gw2_fixture.h) rather than loading whatever the id now is.
+#define LOAD_MAP(dat, id)                                   \
+    (static_cast<void>(FIXTURE_ROW((dat), (id), "mapc")), \
+     castlemist::world::load_world((dat), (id), *castlemist::tpl::get()))
 
 CM_TEST(world_dat, dat_opens) {
     Gw2Dat& dat = shared_dat();
@@ -125,7 +110,7 @@ struct MapUnderTest {
 
 /// @brief Parse a map's terrain and props, and build its Terrain.
 MapUnderTest load_map_terrain(uint32_t file_id) {
-    if (!ensure_template()) SKIP("no struct template");
+    if (!ensure_template()) SKIP_NO_DATA("no struct template");
     std::vector<uint8_t> bytes = packfile_by_file_id(file_id);
     castlemist::model::Extractor ex(bytes, *castlemist::tpl::get());
     MapUnderTest m;
@@ -258,7 +243,7 @@ CM_TEST(world_dat, terrain_props_sit_on_terrain) {
 // measured 4, says so, and every chunk gets its blend pages.
 CM_TEST(world_dat, terrain_pages_tie_takes_measured_four) {
     constexpr uint32_t kLabyrinth = 2499169;
-    if (!ensure_template()) SKIP("no struct template");
+    if (!ensure_template()) SKIP_NO_DATA("no struct template");
     std::vector<uint8_t> bytes = packfile_by_file_id(kLabyrinth);
     castlemist::model::Extractor ex(bytes, *castlemist::tpl::get());
     std::vector<std::string> warnings;
@@ -291,7 +276,7 @@ CM_TEST(world_dat, terrain_pages_tie_takes_measured_four) {
 CM_TEST(world_dat, terrain_materials_match_reference) {
     for (uint32_t id : kTestMaps) {
         nlohmann::json ref = world_ref(id);
-        if (!ensure_template()) SKIP("no struct template");
+        if (!ensure_template()) SKIP_NO_DATA("no struct template");
         std::vector<uint8_t> bytes = packfile_by_file_id(id);
         castlemist::model::Extractor ex(bytes, *castlemist::tpl::get());
         std::vector<std::string> warnings;
@@ -328,7 +313,7 @@ CM_TEST(world_dat, terrain_materials_match_reference) {
         }
 
         // The terrain's paged image, read independently of resolve_terrain_materials.
-        std::vector<uint8_t> pbytes = packfile_by_file_id(mats.pimgFileId);
+        std::vector<uint8_t> pbytes = packfile_by_file_id(mats.pimgFileId, "PIMG");
         auto pimg = castlemist::model::Extractor(pbytes, *castlemist::tpl::get()).parsePagedImage();
         CHECK(pimg.present);
         auto page = [&](uint32_t layer, uint32_t px, uint32_t py) -> const castlemist::model::Extractor::MapPagedImage::Page* {
@@ -473,7 +458,7 @@ namespace {
 /// @brief Parse a map's havk chunk and build its Collision.
 castlemist::world::WorldScene load_map_collision(uint32_t file_id,
                                                  castlemist::model::Extractor::MapHavok* raw = nullptr) {
-    if (!ensure_template()) SKIP("no struct template");
+    if (!ensure_template()) SKIP_NO_DATA("no struct template");
     std::vector<uint8_t> bytes = packfile_by_file_id(file_id);
     castlemist::model::Extractor ex(bytes, *castlemist::tpl::get());
     castlemist::model::Extractor::MapHavok h = ex.parseHavok();
@@ -723,7 +708,7 @@ namespace {
 
 /// @brief Attach a map's water and environment to a fresh scene.
 castlemist::world::WorldScene load_map_water(uint32_t file_id) {
-    if (!ensure_template()) SKIP("no struct template");
+    if (!ensure_template()) SKIP_NO_DATA("no struct template");
     std::vector<uint8_t> bytes = packfile_by_file_id(file_id);
     castlemist::model::Extractor ex(bytes, *castlemist::tpl::get());
     castlemist::world::WorldScene scene;
@@ -1057,9 +1042,9 @@ CM_TEST(world_dat, environment_sky_present) {
 // (§1.3), and the summary carries the same warnings.
 CM_TEST(world_dat, load_world_three_maps) {
     Gw2Dat& dat = shared_dat();
-    if (!ensure_template()) SKIP("no struct template");
+    if (!ensure_template()) SKIP_NO_DATA("no struct template");
     for (uint32_t id : kTestMaps) {
-        castlemist::world::WorldScene w = castlemist::world::load_world(dat, id, *castlemist::tpl::get());
+        castlemist::world::WorldScene w = LOAD_MAP(dat, id);
         CHECK_EQ(w.mapFileId, id);
         CHECK(w.hasBounds);
         CHECK(w.terrain.present);
@@ -1078,7 +1063,8 @@ CM_TEST(world_dat, load_world_three_maps) {
             bool prefixed = false;
             for (const char* p : {"terrain: ", "terrain materials: ", "props: ", "collision: ", "water: ", "watr: ",
                                   "havk: ", "rive: ", "shor: ", "env: ", "environment: ", "zone: ", "zones: ", "chunk ",
-                                  "units: "})
+                                  "units: ", "lights: ", "layers: ", "cubemaps: ",   // WP07: lights, layers, cubemaps
+                                  "decals: ", "interest points: ", "areas: ", "audio: ", "surfaces: ", "env spawns: "})   // WP13
                 prefixed = prefixed || s.rfind(p, 0) == 0;
             if (!prefixed) std::printf("    map %u unprefixed warning: %s\n", id, s.c_str());
             CHECK(prefixed);
@@ -1089,7 +1075,8 @@ CM_TEST(world_dat, load_world_three_maps) {
         for (const std::string& s : w.warnings)
             if (s.rfind("chunk ", 0) == 0) {
                 ++unread;
-                for (const char* read : {"trn", "parm", "prp2", "havk", "env", "watr", "shor", "rive", "zon2"})
+                for (const char* read : {"trn", "parm", "prp2", "havk", "env", "watr", "shor", "rive", "zon2", "laye", "lght", "cube",
+                                         "dcal", "msn", "area", "audi", "surf"})   // WP13
                     CHECK(s.rfind(std::string("chunk ") + read + " ", 0) != 0);
             }
         CHECK(unread > 0);
@@ -1116,10 +1103,13 @@ CM_TEST(world_dat, load_world_three_maps) {
 // A model packfile has none of trn, parm, prp2 and havk: not a map.
 CM_TEST(world_dat, not_a_map_throws) {
     Gw2Dat& dat = shared_dat();
-    if (!ensure_template()) SKIP("no struct template");
+    if (!ensure_template()) SKIP_NO_DATA("no struct template");
+    // A MODL, checked first: were 2163020 missing or not a packfile, load_world would throw the
+    // same message and the test would pass without loading a valid non-map packfile.
+    FIXTURE_ROW(dat, 2163020, "MODL");   // Holographic Dawn (test_extract_dat.cpp)
     bool threw = false;
     try {
-        castlemist::world::load_world(dat, 2163020, *castlemist::tpl::get());   // a MODL fileId (test_extract_dat.cpp)
+        castlemist::world::load_world(dat, 2163020, *castlemist::tpl::get());
     } catch (const std::runtime_error& e) {
         threw = std::string(e.what()) == "file 2163020 is not a map packfile";
     }
@@ -1136,8 +1126,8 @@ CM_TEST(world_dat, not_a_map_throws) {
 // ground even where no collision hull sits.
 CM_TEST(world_dat, queensdale_walker_lands) {
     Gw2Dat& dat = shared_dat();
-    if (!ensure_template()) SKIP("no struct template");
-    castlemist::world::WorldScene w = castlemist::world::load_world(dat, 192711, *castlemist::tpl::get());
+    if (!ensure_template()) SKIP_NO_DATA("no struct template");
+    castlemist::world::WorldScene w = LOAD_MAP(dat, 192711);
     CHECK(w.hasBounds);
 
     castlemist::world::CollisionIndex idx = castlemist::world::CollisionIndex::build(w, true);
@@ -1187,8 +1177,8 @@ constexpr size_t kSpiritValeResolvedPlacements = 106;
 // name) pairs resolve exactly; the four that do not are named.
 CM_TEST(world_dat, materials_spirit_vale_clips_resolve) {
     Gw2Dat& dat = shared_dat();
-    if (!ensure_template()) SKIP("no struct template");
-    castlemist::world::WorldScene w = castlemist::world::load_world(dat, 1151420, *castlemist::tpl::get());
+    if (!ensure_template()) SKIP_NO_DATA("no struct template");
+    castlemist::world::WorldScene w = LOAD_MAP(dat, 1151420);
 
     std::map<uint32_t, std::shared_ptr<ModelPreview>> models;   // by prop model index
     std::set<std::pair<uint32_t, uint64_t>> pairs, resolvedPairs;   // (model fileId, animSequence)
@@ -1220,9 +1210,9 @@ CM_TEST(world_dat, materials_spirit_vale_clips_resolve) {
 // blend page, decodes capped at 512 with a full mip chain down to 4x4.
 CM_TEST(world_dat, materials_terrain_textures_decode) {
     Gw2Dat& dat = shared_dat();
-    if (!ensure_template()) SKIP("no struct template");
+    if (!ensure_template()) SKIP_NO_DATA("no struct template");
     for (uint32_t id : kTestMaps) {
-        castlemist::world::WorldScene w = castlemist::world::load_world(dat, id, *castlemist::tpl::get());
+        castlemist::world::WorldScene w = LOAD_MAP(dat, id);
         std::set<uint32_t> ids;
         size_t solidPages = 0;
         for (const auto& c : w.terrain.chunks) {
@@ -1257,7 +1247,8 @@ CM_TEST(world_dat, materials_terrain_textures_decode) {
 // 0.2 in v; header-only loading changes no fileId and decodes no pixels.
 CM_TEST(world_dat, materials_model_1126949_tex_transforms) {
     Gw2Dat& dat = shared_dat();
-    if (!ensure_template()) SKIP("no struct template");
+    if (!ensure_template()) SKIP_NO_DATA("no struct template");
+    FIXTURE_ROW(dat, 1126949, "MODL");
     auto a = load_model_by_fileid(dat, 1126949, ModelLoadOptions{false, false});
     auto b = load_model_by_fileid(dat, 1126949, ModelLoadOptions{false, true});
     CHECK(a != nullptr);
@@ -1295,8 +1286,8 @@ CM_TEST(world_dat, materials_model_1126949_tex_transforms) {
 // records it). Colours are in the stored byte order.
 CM_TEST(world_dat, materials_queensdale_water_presets) {
     Gw2Dat& dat = shared_dat();
-    if (!ensure_template()) SKIP("no struct template");
-    castlemist::world::WorldScene w = castlemist::world::load_world(dat, 192711, *castlemist::tpl::get());
+    if (!ensure_template()) SKIP_NO_DATA("no struct template");
+    castlemist::world::WorldScene w = LOAD_MAP(dat, 192711);
     const auto& water = w.environment.water;
     CHECK_EQ(water.size(), size_t(3));
     for (const auto& p : water) CHECK(p.materialFileId == 187551 || p.materialFileId == 188555);
@@ -1323,8 +1314,8 @@ CM_TEST(world_dat, materials_queensdale_water_presets) {
 // Scene fields read for the terrain shader: uvData, swapDistance, texIndexArray.
 CM_TEST(world_dat, materials_scene_fields) {
     Gw2Dat& dat = shared_dat();
-    if (!ensure_template()) SKIP("no struct template");
-    castlemist::world::WorldScene sv = castlemist::world::load_world(dat, 1151420, *castlemist::tpl::get());
+    if (!ensure_template()) SKIP_NO_DATA("no struct template");
+    castlemist::world::WorldScene sv = LOAD_MAP(dat, 1151420);
     size_t uv = 0, scrolling = 0;
     for (const auto& c : sv.terrain.chunks)
         if (c.material.hasUvData) {
@@ -1338,7 +1329,7 @@ CM_TEST(world_dat, materials_scene_fields) {
     CHECK(scrolling >= 1);
     CHECK_EQ(sv.terrain.swapDistance, 24576.0f);
 
-    castlemist::world::WorldScene q = castlemist::world::load_world(dat, 192711, *castlemist::tpl::get());
+    castlemist::world::WorldScene q = LOAD_MAP(dat, 192711);
     CHECK_EQ(q.terrain.swapDistance, 39936.0f);
     size_t resolved = 0, bad = 0;
     for (const auto& c : q.terrain.chunks)
@@ -1359,9 +1350,16 @@ CM_TEST(world_dat, materials_scene_fields) {
 // the placement counts; M3: every cell's layer and model slot resolve; parseMapZones() is the
 // walk at the cell's vertex x0 + 48 c.
 CM_TEST(world_dat, zon2_reads_three_maps) {
-    if (!ensure_template()) SKIP("no struct template");
+    if (!ensure_template()) SKIP_NO_DATA("no struct template");
     using Ex = castlemist::model::Extractor;
-    const std::map<uint32_t, size_t> kVisits = {{192711, 247804}, {191000, 40252}, {1151420, 8670}};
+    // UNVALIDATED: these are castlemist's own zon2 decode, pinned when the client
+    // decode landed (1db6e5f, 2026-10-16) as rough figures; nobody has checked them
+    // against what the game places. They catch a change in the decode, not an
+    // error in it. Lion's Arch re-pinned 2026-12-04 (40252 -> 40249): that patch
+    // rewrote the map entry (16,084,956 -> 16,072,948 bytes stored), and the 3 lost
+    // cells are the 3 type-1 placements zones_phase1_acceptance lost; every cell
+    // still resolves. Queensdale and Spirit Vale are unchanged.
+    const std::map<uint32_t, size_t> kVisits = {{192711, 247804}, {191000, 40249}, {1151420, 8670}};
     for (uint32_t id : kTestMaps) {
         std::vector<uint8_t> bytes = packfile_by_file_id(id);
         Ex ex(bytes, *castlemist::tpl::get());
@@ -1399,7 +1397,7 @@ CM_TEST(world_dat, zon2_reads_three_maps) {
 
 // M3's prop cross-check: propModels `token` is a prp2 `guid`.
 CM_TEST(world_dat, havk_prop_tokens_read) {
-    if (!ensure_template()) SKIP("no struct template");
+    if (!ensure_template()) SKIP_NO_DATA("no struct template");
     using Ex = castlemist::model::Extractor;
     std::vector<uint8_t> bytes = packfile_by_file_id(192711);
     Ex ex(bytes, *castlemist::tpl::get());
@@ -1438,10 +1436,15 @@ struct ZoneAccept {
     uint32_t colliders, anchor, geometry, geometries, crossChecks;
     size_t byType[3];
 };
+// UNVALIDATED, like kVisits above: placement counts from castlemist's own decode,
+// rough figures never checked against the game. The collider counts are the
+// havk zoneModels T3D's parser also reads (tools/world/havk_sequences.mjs).
+// Lion's Arch type 1 re-pinned 2026-12-04 (36939 -> 36936) after the patch
+// rewrote the map; see kVisits.
 const std::map<uint32_t, ZoneAccept> kZoneAccept = {
     // The client decode (ruling S4): Queensdale's 3 former geometry-only links are cells of zone 135.
     {192711, {4381, 4381, 0, 45, 37, {193125, 44380, 10299}}},
-    {191000, {88, 88, 0, 7, 4, {36939, 2300, 1013}}},
+    {191000, {88, 88, 0, 7, 4, {36936, 2300, 1013}}},
     {1151420, {284, 284, 0, 1, 0, {8386, 0, 284}}},
 };
 
@@ -1449,10 +1452,10 @@ const std::map<uint32_t, ZoneAccept> kZoneAccept = {
 
 CM_TEST(world_dat, zones_phase1_acceptance) {
     Gw2Dat& dat = shared_dat();
-    if (!ensure_template()) SKIP("no struct template");
+    if (!ensure_template()) SKIP_NO_DATA("no struct template");
     for (uint32_t id : kTestMaps) {
         const ZoneAccept& want = kZoneAccept.at(id);
-        castlemist::world::WorldScene w = castlemist::world::load_world(dat, id, *castlemist::tpl::get());
+        castlemist::world::WorldScene w = LOAD_MAP(dat, id);
         const auto& z = w.zones;
         CHECK(z.present);
         size_t byType[3] = {0, 0, 0};
@@ -1508,9 +1511,9 @@ CM_TEST(world_dat, zones_phase1_acceptance) {
 
 CM_TEST(world_dat, zones_every_collider_has_a_tree) {
     Gw2Dat& dat = shared_dat();
-    if (!ensure_template()) SKIP("no struct template");
+    if (!ensure_template()) SKIP_NO_DATA("no struct template");
     for (uint32_t id : kTestMaps) {
-        castlemist::world::WorldScene w = castlemist::world::load_world(dat, id, *castlemist::tpl::get());
+        castlemist::world::WorldScene w = LOAD_MAP(dat, id);
         std::map<uint32_t, uint32_t> instOfCollider;   // collider -> instance count
         for (const auto& i : w.zones.instances) ++instOfCollider[i.collider];
         std::set<uint32_t> models;
@@ -1540,10 +1543,10 @@ CM_TEST(world_dat, zones_every_collider_has_a_tree) {
 
 CM_TEST(world_dat, zones_hull_in_model) {
     Gw2Dat& dat = shared_dat();
-    if (!ensure_template()) SKIP("no struct template");
+    if (!ensure_template()) SKIP_NO_DATA("no struct template");
     std::vector<double> shares;
     for (uint32_t id : kTestMaps) {
-        castlemist::world::WorldScene w = castlemist::world::load_world(dat, id, *castlemist::tpl::get());
+        castlemist::world::WorldScene w = LOAD_MAP(dat, id);
         std::vector<uint8_t> bytes = packfile_by_file_id(id);
         castlemist::model::Extractor ex(bytes, *castlemist::tpl::get());
         const auto h = ex.parseHavok();
@@ -1658,9 +1661,9 @@ bool terrain_gradient(const castlemist::world::Terrain& t, float x, float y, flo
 /// colliders with no anchor match). Never fails.
 CM_TEST(world_dat, zones_scatter_samples) {
     const char* path = std::getenv("CM_ZONE_SAMPLES");
-    if (!path || !*path) SKIP("CM_ZONE_SAMPLES not set");
+    if (!path || !*path) SKIP_OPT_IN("CM_ZONE_SAMPLES not set");
     Gw2Dat& dat = shared_dat();
-    if (!ensure_template()) SKIP("no struct template");
+    if (!ensure_template()) SKIP_NO_DATA("no struct template");
     FILE* f = std::fopen(path, "w");
     if (!f) SKIP("cannot write CM_ZONE_SAMPLES");
     std::fprintf(f, "map,entry,zone,seed,placementIndex,k,c,r,flag,layerType,scale0,scale1,rot0,rot1,rot2,rot3,rot4,"
@@ -1671,7 +1674,7 @@ CM_TEST(world_dat, zones_scatter_samples) {
     if (ft) std::fprintf(ft, "map,entry,X0,Y1,dx,dy,i0,j0,h00..h33 (row j, column i)\n");
     size_t rows = 0;
     for (uint32_t id : kTestMaps) {
-        castlemist::world::WorldScene w = castlemist::world::load_world(dat, id, *castlemist::tpl::get());
+        castlemist::world::WorldScene w = LOAD_MAP(dat, id);
         std::vector<uint8_t> bytes = packfile_by_file_id(id);
         castlemist::model::Extractor ex(bytes, *castlemist::tpl::get());
         const auto h = ex.parseHavok();
@@ -1862,13 +1865,13 @@ struct Tally {
 /// static search found (docs/research/gw2-terrain-to-unity.md §1.3, 2026-10-16 amendment). Never fails.
 CM_TEST(world_dat, zones_hypotheses) {
     Gw2Dat& dat = shared_dat();
-    if (!ensure_template()) SKIP("no struct template");
+    if (!ensure_template()) SKIP_NO_DATA("no struct template");
     constexpr double kDeg = 3.14159265358979323846 / 180.0;
     constexpr float kStep = 0.07734375f;   // 99/1280, Gw2-64.exe 0x141e449c4
     Tally tiltAsPhrased, tiltGroundClient, zTerrain, zTriangleInOffsets, zCollide, scaleStep, collideNormal;
     size_t ground = 0, collideSamples = 0;
     for (uint32_t id : kTestMaps) {
-        castlemist::world::WorldScene w = castlemist::world::load_world(dat, id, *castlemist::tpl::get());
+        castlemist::world::WorldScene w = LOAD_MAP(dat, id);
         std::vector<uint8_t> bytes = packfile_by_file_id(id);
         castlemist::model::Extractor ex(bytes, *castlemist::tpl::get());
         const auto h = ex.parseHavok();
@@ -1989,9 +1992,9 @@ CM_TEST(world_dat, zones_hypotheses) {
 CM_TEST(world_dat, zones_collision_terrain_is_client_ground) {
     namespace cw = castlemist::world;
     Gw2Dat& dat = shared_dat();
-    if (!ensure_template()) SKIP("no struct template");
+    if (!ensure_template()) SKIP_NO_DATA("no struct template");
     for (uint32_t id : kTestMaps) {
-        cw::WorldScene w = cw::load_world(dat, id, *castlemist::tpl::get());
+        cw::WorldScene w = LOAD_MAP(dat, id);
         const cw::CollisionIndex idx = cw::CollisionIndex::build(w, true);
         const float down[3] = {0, 0, 1};
         for (int pass = 0; pass < 2; ++pass) {
@@ -2027,12 +2030,12 @@ CM_TEST(world_dat, zones_collision_terrain_is_client_ground) {
 CM_TEST(world_dat, zones_phase2) {
     namespace cw = castlemist::world;
     Gw2Dat& dat = shared_dat();
-    if (!ensure_template()) SKIP("no struct template");
+    if (!ensure_template()) SKIP_NO_DATA("no struct template");
     Tally tx, tyaw, ttilt, tscale, tz;
     size_t matched = 0, apart = 0, apartOk = 0;
     for (uint32_t id : kTestMaps) {
         const auto t0 = std::chrono::steady_clock::now();
-        cw::WorldScene w = cw::load_world(dat, id, *castlemist::tpl::get());
+        cw::WorldScene w = LOAD_MAP(dat, id);
         const double loadS = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
         const cw::ZoneScatter& z = w.zones;
         CHECK(z.mode == cw::ZoneScatterMode::Exact);
@@ -2159,6 +2162,8 @@ CM_TEST(world_dat, zones_phase2) {
     line("tilt", ttilt, "rad");
     line("scale", tscale, "");
     line("z", tz, "units");
+    // UNVALIDATED, like kZoneAccept: 4750 matched + 3 apart are the 4753 zone colliders of the three
+    // maps (4381 + 88 + 284) as castlemist's own decode pairs them; never checked against the game.
     CHECK_EQ(matched, size_t(4750));
     for (const Tally* t : {&tx, &tyaw, &ttilt, &tscale, &tz}) CHECK_EQ(t->pass, t->n);
     CHECK_EQ(apart, size_t(3));
@@ -2169,4 +2174,39 @@ CM_TEST(world_dat, zones_phase2) {
                 "      z = terrain_height_at: UNPROVEN as phrased (z = NE-SW triangle + zOffset: measured)\n"
                 "      scale = scaleRange[0] + (99/1280) k: measured\n"
                 "      collideData = the ground (z, normal): measured\n");
+}
+
+// ---- terrain holes per map (docs/research/gw2-terrain-to-unity.md §1.6; rg1 2026-12-04) ----
+
+// The hole rule (tile code 2|3 in a chunk with chunkFlags & 6) on four maps, judged per flagged chunk (R13-1).
+// Comosus Isle's six flagged chunks, Lion's Arch's eleven with codes 2|3 and Janthir's two hold coherent masks
+// (at most 10 pieces and 3 single tiles a chunk); every one of Spirit Vale's 122 flagged chunks is scattered
+// (at least 37 pieces and 12 single tiles), float words or not, which the rule had cut into 64934 "holes"
+// over terrain with no collision under it. Spirit Vale cuts nothing and counts its chunks as noise.
+CM_TEST(world_dat, terrain_holes_per_map) {
+    Gw2Dat& dat = shared_dat();
+    if (!ensure_template()) SKIP_NO_DATA("no struct template");
+    struct Want { uint32_t id; uint64_t chunks, tiles, noiseChunks; };
+    for (const Want& want : {Want{3718508, 6, 17353, 0}, Want{191000, 11, 10402, 0}, Want{3415804, 2, 1053, 0},
+                             Want{1151420, 0, 0, 122}}) {
+        const castlemist::world::WorldScene w = LOAD_MAP(dat, want.id);
+        const castlemist::world::TerrainHoleStats& hs = w.terrain.holeStats;
+        std::printf("    map %u: read %d holeChunks %llu holeTiles %llu noiseChunks %llu noiseTiles %llu "
+                    "floatTilesFlagged %llu\n",
+                    want.id, int(hs.read), (unsigned long long)hs.holeChunks, (unsigned long long)hs.holeTiles,
+                    (unsigned long long)hs.noiseChunks, (unsigned long long)hs.noiseTiles,
+                    (unsigned long long)hs.floatTilesFlagged);
+        CHECK(hs.gridOk);
+        CHECK(hs.read);
+        CHECK(hs.why.empty());
+        CHECK_EQ(hs.holeChunks, want.chunks);
+        CHECK_EQ(hs.holeTiles, want.tiles);
+        CHECK_EQ(hs.noiseChunks, want.noiseChunks);
+        uint64_t cut = 0;
+        for (const castlemist::world::TerrainChunk& c : w.terrain.chunks)
+            for (int j = 0; j + 1 < c.samples; ++j)
+                for (int i = 0; i + 1 < c.samples; ++i) cut += castlemist::world::terrain_tile_is_hole(c, i, j);
+        CHECK_EQ(cut, want.tiles);
+        for (const std::string& s : w.warnings) CHECK(s.find("hole tiles not read") == std::string::npos);
+    }
 }

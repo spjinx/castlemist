@@ -14,10 +14,13 @@
 
 #include "sqlite3.h"
 
+#include <atomic>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
+#include <mutex>
 #include <string>
+#include <thread>
 
 namespace {
 
@@ -249,6 +252,8 @@ namespace {
 /// @brief Open the workspace's real index, or skip.
 /// @see docs/generating-data.md for how gw2_index.db is produced.
 void open_real_index() {
+    // The data-free gate must not find the index by climbing to a dumps/ beside the build.
+    if (::castlemist::test::gate_data_free()) SKIP_NO_DATA("no gw2_index.db (set GW2_TEST_INDEX_DB)");
     const char* env = std::getenv("GW2_TEST_INDEX_DB");
     std::string err;
     if (env && *env) {
@@ -265,7 +270,7 @@ void open_real_index() {
          }) {
         if (castlemist::db::open(candidate, err)) return;
     }
-    SKIP("no gw2_index.db (set GW2_TEST_INDEX_DB)");
+    SKIP_NO_DATA("no gw2_index.db (set GW2_TEST_INDEX_DB)");
 }
 
 } // namespace
@@ -311,4 +316,59 @@ CM_TEST(index_db, close_is_idempotent) {
     castlemist::db::close();
     castlemist::db::close();
     CHECK_FALSE(castlemist::db::is_open());
+}
+
+// T09b-F01 (settles T01-F08): the UI thread opens and closes the index while detached workers
+// (preview extraction, character export) query it. One thread opens one of two indexes, looks an
+// entry up and closes, 10,000 times; another looks up, reads path() and counts entries the whole
+// time. Every answer must come from one index or the other, whole, and nothing may crash. The two
+// indexes differ in entry 100's type and in their entry counts, so a read that mixed them shows.
+CM_TEST(index_db, open_lookup_close_from_two_threads) {
+    namespace db = castlemist::db;
+    TempDb a("stress_a"), b("stress_b");
+    a.exec(kSchema);
+    b.exec(kSchema);
+    b.exec("UPDATE entries SET type='stressb' WHERE base_id=100;"
+           "INSERT INTO entries VALUES (104,'texture','','','ATEX',1,1,1,1,0,0);");
+    const std::wstring wa = a.wpath(), wb = b.wpath();
+    constexpr int kIterations = 10000;
+    std::atomic<bool> done{false};
+    std::atomic<int> bad{0}, opened{0}, reads{0};
+    std::string first_bad;
+    std::mutex bad_mutex;
+    auto note = [&](const std::string& what) {
+        if (bad.fetch_add(1) == 0) {
+            std::lock_guard<std::mutex> lock(bad_mutex);
+            first_bad = what;
+        }
+    };
+    std::thread worker([&] {
+        while (!done.load()) {
+            const db::EntryInfo e = db::lookup(100);
+            if (e.found && e.type != "packfile" && e.type != "stressb") note("lookup type '" + e.type + "'");
+            if (e.found && e.chunks.size() != 2) note("lookup chunks " + std::to_string(e.chunks.size()));
+            const std::wstring p = db::path();
+            if (!p.empty() && p != wa && p != wb) note("path() torn");
+            const size_t n = db::entry_count();
+            if (n != 0 && n != 4 && n != 5) note("entry_count " + std::to_string(n));
+            reads.fetch_add(1);
+        }
+    });
+    for (int i = 0; i < kIterations; ++i) {
+        std::string err;
+        const bool ok = db::open((i & 1) ? wb : wa, err);
+        if (!ok) note("open: " + err);
+        else opened.fetch_add(1);
+        const db::EntryInfo e = db::lookup(100);
+        if (ok && (!e.found || e.type != ((i & 1) ? "stressb" : "packfile"))) note("own lookup '" + e.type + "'");
+        db::close();
+    }
+    done = true;
+    worker.join();
+    std::printf("    stress: %d opens, %d worker reads, %d bad%s%s\n", opened.load(), reads.load(), bad.load(),
+                first_bad.empty() ? "" : ", first: ", first_bad.c_str());
+    CHECK_EQ(bad.load(), 0);
+    CHECK_EQ(opened.load(), kIterations);
+    CHECK(reads.load() > 0);
+    CHECK_FALSE(db::is_open());
 }

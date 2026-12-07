@@ -5,6 +5,8 @@
 
 #include "test_framework.h"
 
+#include "ripper_real_data.h"
+
 #include "castlemist/native/gw2dat.h"
 #include "castlemist/ripper/character_export.h"
 #include "castlemist/native/gw2model.hpp"
@@ -31,10 +33,8 @@ using nlohmann::json;
 
 namespace {
 
-const char* dat_env() {
-    const char* env = std::getenv("GW2_TEST_DAT");
-    return env && *env ? env : nullptr;
-}
+// Every test here starts with test_ripper::real_dat() (the dat, the template), so this is set.
+const char* dat_env() { return castlemist::test_ripper::real_dat(); }
 
 struct Live {
     Gw2Dat dat;
@@ -90,7 +90,7 @@ std::pair<json, std::vector<uint8_t>> read_glb(const fs::path& p) {
 } // namespace
 
 CM_TEST(export, exports_sylvari_female_warden_coat) {
-    if (!dat_env()) SKIP("set GW2_TEST_DAT to run against a real Gw2.dat");
+    castlemist::test_ripper::real_dat();
     CHECK(live().comp.has_value());
     PieceContext ctx{&live().dat, &*live().comp, "SylvariFemale"};
     fs::path out = scratch("coat") / "coat.glb";
@@ -143,7 +143,7 @@ CM_TEST(export, exports_sylvari_female_warden_coat) {
 }
 
 CM_TEST(export, armor_without_race_entry_is_reported) {
-    if (!dat_env()) SKIP("set GW2_TEST_DAT to run against a real Gw2.dat");
+    castlemist::test_ripper::real_dat();
     PieceContext ctx{&live().dat, &*live().comp, "CharrFemale"};
     ch::ManifestPiece p = warden_coat();
     p.slot = "Boots";
@@ -155,7 +155,7 @@ CM_TEST(export, armor_without_race_entry_is_reported) {
 }
 
 CM_TEST(export, weapon_exports_own_model) {
-    if (!dat_env()) SKIP("set GW2_TEST_DAT to run against a real Gw2.dat");
+    castlemist::test_ripper::real_dat();
     PieceContext ctx{&live().dat, &*live().comp, "SylvariFemale"};
     ch::ManifestPiece p;
     p.slot = "WeaponA1";
@@ -173,7 +173,7 @@ CM_TEST(export, weapon_exports_own_model) {
 }
 
 CM_TEST(export, export_character_writes_report) {
-    if (!dat_env()) SKIP("set GW2_TEST_DAT to run against a real Gw2.dat");
+    castlemist::test_ripper::real_dat();
     ch::CharacterManifest m;
     m.name = "Test Character";
     m.race = "Sylvari";
@@ -196,7 +196,7 @@ CM_TEST(export, export_character_writes_report) {
 }
 
 CM_TEST(export, weapon_with_stray_token_exports_model) {
-    if (!dat_env()) SKIP("set GW2_TEST_DAT to run against a real Gw2.dat");
+    castlemist::test_ripper::real_dat();
     PieceContext ctx{&live().dat, &*live().comp, "SylvariFemale"};
     ch::ManifestPiece p;
     p.slot = "WeaponB2";
@@ -225,7 +225,7 @@ CM_TEST(export, old_manifest_armor_is_not_exported_as_default_model) {
 }
 
 CM_TEST(export, export_character_into_a_non_ascii_folder) {
-    if (!dat_env()) SKIP("set GW2_TEST_DAT to run against a real Gw2.dat");
+    castlemist::test_ripper::real_dat();
     ch::CharacterManifest m;
     m.name = "Test Character";
     m.race = "Sylvari";
@@ -244,7 +244,7 @@ CM_TEST(export, export_character_into_a_non_ascii_folder) {
 }
 
 CM_TEST(export, mirrored_uv_angler_vest_textures_its_big_meshes) {
-    if (!dat_env()) SKIP("set GW2_TEST_DAT to run against a real Gw2.dat");
+    castlemist::test_ripper::real_dat();
     PieceContext ctx{&live().dat, &*live().comp, "SylvariFemale"};
     ch::ManifestPiece p;
     p.slot = "Coat";
@@ -275,7 +275,7 @@ CM_TEST(export, mirrored_uv_angler_vest_textures_its_big_meshes) {
 }
 
 CM_TEST(export, sylvari_female_physiques_name_skeleton_bones) {
-    if (!dat_env()) SKIP("set GW2_TEST_DAT to run against a real Gw2.dat");
+    castlemist::test_ripper::real_dat();
     const castlemist::composite::CompositeRace* race = live().comp->race("SylvariFemale");
     CHECK(race != nullptr);
     if (!race) return;

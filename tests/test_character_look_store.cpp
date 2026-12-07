@@ -4,9 +4,11 @@
 #include "test_framework.h"
 
 #include "castlemist/character/look_store.h"
+#include "castlemist/core/write_atomic.h"
 
 #include <filesystem>
 #include <fstream>
+#include <iterator>
 #include <string>
 
 using namespace castlemist::character;
@@ -56,4 +58,30 @@ CM_TEST(look_store, malformed_file_is_rejected_and_keeps_the_store) {
     CHECK_FALSE(s.load(f, &err));
     CHECK(!err.empty());
     CHECK(s.get("Keep").has_value());
+}
+
+// T09b-F05: a failed save leaves the previous looks file whole (it used to be truncated first).
+CM_TEST(look_store, failed_save_keeps_the_previous_file) {
+    using castlemist::core::AtomicStep;
+    fs::path d = scratch("failed_save");
+    fs::path f = d / "character_looks.json";
+    LookStore s;
+    s.set("Synthetic One", CharacterLook{3, 12, 1048, 2001, 0});
+    std::string err;
+    CHECK(s.save(f, &err));
+    std::ifstream in(f, std::ios::binary);
+    const std::string before((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    in.close();
+    s.set("Synthetic Two", CharacterLook{1, 2, 3, 4, 5});
+    castlemist::core::set_write_atomic_fault_hook([](AtomicStep st, const std::string&) -> unsigned long {
+        return st == AtomicStep::Write ? 112ul : 0ul;   // ERROR_DISK_FULL
+    });
+    const bool ok = s.save(f, &err);
+    castlemist::core::set_write_atomic_fault_hook(nullptr);
+    CHECK_FALSE(ok);
+    std::ifstream again(f, std::ios::binary);
+    CHECK(std::string((std::istreambuf_iterator<char>(again)), std::istreambuf_iterator<char>()) == before);
+    size_t entries = 0;
+    for (const auto& e : fs::directory_iterator(d)) ++entries;
+    CHECK_EQ(entries, size_t{1});
 }

@@ -17,6 +17,9 @@
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
+#include <iterator>
+#include <string>
 #include <vector>
 
 using namespace castlemist::cschema;
@@ -652,4 +655,49 @@ CM_TEST(content_map, palettes_resolve_local_and_external_colours) {
     if (pal) CHECK_NEAR(pal->colors[1].materials[0].hue, 30.0, 1e-5);
     std::filesystem::remove(path);
     cmap::clear();
+}
+
+// Review R20 #9: the cache is keyed by the archive revision it was built from, and a
+// caller that names a revision gets nothing from a cache of another one (or of none).
+CM_TEST(content_map, the_cache_answers_only_for_its_archive_revision) {
+    namespace cmap = castlemist::cmap;
+    cmap::clear();
+    cmap::build_from_packs({{20, 0, skin_pack_with_token(517, 1, 0x00000348C28A32A3ull)}, {10, 0, file_refs_pack()}});
+    cmap::set_revision("cmrev1:A");
+    const std::filesystem::path path = std::filesystem::temp_directory_path() / "cm_test_cmap_revision.bin";
+    CHECK(cmap::save(path.wstring()));
+    cmap::clear();
+    CHECK(cmap::revision().empty());
+
+    CHECK(!cmap::load(path.wstring(), "cmrev1:B"));
+    CHECK_EQ(cmap::skin_token(517), 0ull);  // refused before anything was read
+    CHECK(cmap::revision().empty());
+
+    CHECK(cmap::load(path.wstring(), "cmrev1:A"));
+    CHECK_EQ(cmap::skin_token(517), 0x00000348C28A32A3ull);
+    CHECK_EQ(cmap::revision(), std::string("cmrev1:A"));
+    cmap::clear();
+    CHECK(cmap::load(path.wstring()));  // no revision asked for: any cache, its revision kept
+    CHECK_EQ(cmap::revision(), std::string("cmrev1:A"));
+    cmap::clear();
+
+    // A cache written before revisions were recorded: no trailer.
+    std::string bytes;
+    {
+        std::ifstream in(path, std::ios::binary);
+        bytes.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+    }
+    CHECK(bytes.size() > 16);
+    if (bytes.size() <= 16) return;
+    bytes.resize(bytes.size() - 8 - std::string("cmrev1:A").size());
+    {
+        std::ofstream out(path, std::ios::binary | std::ios::trunc);
+        out.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+    }
+    CHECK(!cmap::load(path.wstring(), "cmrev1:A"));
+    CHECK(cmap::load(path.wstring()));
+    CHECK(cmap::revision().empty());
+    CHECK_EQ(cmap::skin_token(517), 0x00000348C28A32A3ull);
+    cmap::clear();
+    std::filesystem::remove(path);
 }

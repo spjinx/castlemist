@@ -14,6 +14,7 @@
 #include "castlemist/exportgltf/world_foliage.h"
 #include "castlemist/exportgltf/world_lods.h"
 #include "castlemist/exportgltf/world_unity_terrain.h"
+#include "castlemist/core/write_atomic.h"
 #include "world_export_synthetic.h"
 #include "long_path.h"
 #include "sha1.h"
@@ -24,6 +25,7 @@
 #include "castlemist/world/walk.h"
 #include "castlemist/world/zones.h"
 #include "castlemist/extract/model_types.h"
+#include "castlemist/format/struct_template.h"
 #include "castlemist/native/granny_anim.hpp"
 
 #include <algorithm>
@@ -1466,7 +1468,8 @@ CM_TEST(world_manifest, variants_validate) {
         m.in.cells[0].water.clear();
         const json man = world_manifest_json(m.in);
         check_valid(man, "no plane");
-        CHECK(man["water"] == json({{"plane", false}}));
+        CHECK(man["water"]["plane"] == false);   // WP07 adds man["water"]["data"] (the raw watr block) beside it
+        CHECK(!man["water"].contains("z"));      // and the raised surfaces list (watr waterSurfaces)
         CHECK(man["cells"][0]["water"].is_null());
     }
     // no terrain (c_all), sky / spawn null, bounds null
@@ -1688,6 +1691,26 @@ CM_TEST(world_folder, manifest_written_last) {
     const WorldFolderReport r = export_world_folder(s, src, nullptr, dir.string(), synthetic_opts());
     CHECK_FALSE(r.ok);
     CHECK(r.error.find("cannot read") != std::string::npos);
+    CHECK_FALSE(fs::exists(dir / "manifest.json"));
+}
+
+// R10: a manifest whose close fails after it was published is a failed export like any other, and
+// a failed export leaves no manifest.json behind (it used to stay, contradicting the error).
+CM_TEST(world_folder, manifest_close_failure_leaves_no_manifest) {
+    const cw::WorldScene s = tw::synthetic_world();
+    tw::SyntheticModelSource src;
+    const fs::path dir = fresh_dir("folder_manifest_close");
+    // The temporary name is gone once published, so the manifest's Close is the one right after its Replace.
+    std::atomic<bool> manifestPublishing{false};
+    castlemist::core::set_write_atomic_fault_hook([&](castlemist::core::AtomicStep step, const std::string& temp) -> unsigned long {
+        if (step == castlemist::core::AtomicStep::Replace) manifestPublishing = temp.find("manifest.json.tmp") != std::string::npos;
+        return step == castlemist::core::AtomicStep::Close && manifestPublishing.exchange(false) ? 112ul : 0ul;
+    });
+    const WorldFolderReport r = export_world_folder(s, src, nullptr, dir.string(), synthetic_opts());
+    castlemist::core::set_write_atomic_fault_hook(nullptr);
+    CHECK_FALSE(r.ok);
+    CHECK(r.error.find("after publishing") != std::string::npos);
+    CHECK(r.error.find("manifest.json it published was removed") != std::string::npos);
     CHECK_FALSE(fs::exists(dir / "manifest.json"));
 }
 
@@ -2781,6 +2804,76 @@ CM_TEST(world_lods, stand_in_meshes) {
     CHECK(model_lods_json(m, "77")["farMeshes"] == json({"lod_1"}));
 }
 
+// R13-3: a model of stand-ins only (no ordinary mesh) draws them in Unity as LOD0 (LodGroups.EffectiveFar
+// empty, ModelLods.Assign without a far level), so LOD0 counts them; a hidden flag-1 stand-in beside a flag-4
+// one is never drawn and never counted. A model with an ordinary mesh still leaves its stand-ins out.
+CM_TEST(world_lods, standins_only_model_counts_its_standins) {
+    ModelPreview m = tw::static_cube();   // one mesh: 12 triangles, LOD1 8, LOD2 4
+    m.meshes[0].meshFlags = kMeshFlagLodProxy;
+    m.meshes[0].meshName = "lod";
+    CHECK(model_is_standins_only(m));
+    CHECK_EQ(model_lod_levels(m), 1);
+    CHECK(model_lod_triangles(m, 1) == std::vector<uint64_t>({12}));
+    json j = model_lods_json(m, "77");
+    CHECK(j["triangles"] == json({12}));
+    CHECK(j["farTriangles"] == json(12));
+    ModelMeshCPU hidden = m.meshes[0];
+    hidden.meshFlags = kMeshFlagLodProxy2;
+    hidden.indices.resize(hidden.indices.size() / 2 / 3 * 3);   // 6 triangles, never drawn
+    m.meshes.push_back(hidden);
+    CHECK(model_is_standins_only(m));
+    CHECK(model_lod_triangles(m, 1) == std::vector<uint64_t>({12}));
+    j = model_lods_json(m, "77");
+    CHECK(j["hiddenMeshes"] == json({"lod_1"}));
+    CHECK(j["triangles"] == json({12}));
+    ModelMeshCPU ordinary = tw::static_cube().meshes[0];
+    ordinary.lodIndices.clear();
+    m.meshes.push_back(ordinary);   // mixed: the stand-ins are the far level again
+    CHECK_FALSE(model_is_standins_only(m));
+    CHECK(model_lod_triangles(m, 1) == std::vector<uint64_t>({12}));
+    CHECK_FALSE(model_is_standins_only(ModelPreview{}));
+}
+
+namespace {
+
+/// SyntheticModelSource whose model 101 is made of stand-ins only (every mesh flag 0x4).
+class StandinSource : public tw::SyntheticModelSource {
+public:
+    std::shared_ptr<ModelPreview> load(uint32_t index, uint32_t fileId) override {
+        std::shared_ptr<ModelPreview> m = tw::SyntheticModelSource::load(index, fileId);
+        if (m && fileId == 101)
+            for (ModelMeshCPU& mesh : m->meshes) mesh.meshFlags |= kMeshFlagLodProxy;
+        return m;
+    }
+};
+
+} // namespace
+
+// R13-3, through the export: the stand-in-only model's manifest triangles, lods.triangles[0] and every cell's
+// budget equal those of the same model with an ordinary mesh (LOD0 12 triangles), not 0.
+CM_TEST(world_lods, standins_only_model_export) {
+    const cw::WorldScene s = tw::synthetic_world();
+    tw::SyntheticModelSource plainSrc;
+    StandinSource standinSrc;
+    const fs::path a = fresh_dir("folder_standins_plain"), b = fresh_dir("folder_standins_only");
+    CHECK(export_world_folder(s, plainSrc, nullptr, a.string(), synthetic_opts()).ok);
+    CHECK(export_world_folder(s, standinSrc, nullptr, b.string(), synthetic_opts()).ok);
+    const json pa = read_json(a / "manifest.json"), pb = read_json(b / "manifest.json");
+    check_valid(pb, "stand-ins only");
+    const json* mb = nullptr;
+    for (const json& mod : pb["models"])
+        if (mod["fileId"] == json(101)) mb = &mod;
+    CHECK(mb != nullptr);
+    if (!mb) return;
+    CHECK_EQ((*mb)["triangles"].get<int>(), 12);
+    CHECK((*mb)["lods"]["triangles"] == json({12}));
+    CHECK((*mb)["lods"]["farTriangles"] == json(12));
+    CHECK_FALSE((*mb)["lods"]["farMeshes"].empty());
+    CHECK_EQ(pa["cells"].size(), pb["cells"].size());
+    for (size_t k = 0; k < pa["cells"].size() && k < pb["cells"].size(); ++k)
+        CHECK(pa["cells"][k]["budget"]["triangles"] == pb["cells"][k]["budget"]["triangles"]);
+}
+
 // Cloth pieces become static meshes ("cloth"), normals turned to agree with the winding.
 CM_TEST(world_lods, cloth_pieces_as_meshes) {
     ModelPreview m;
@@ -3241,4 +3334,246 @@ CM_TEST(world_materials, table_name_most_common) {
     const json m2 = read_json(d2 / "manifest.json");
     CHECK(m2["sharedMaterials"]["entries"][1]["name"] == json("Zeta"));
     CHECK(m2["sharedMaterials"]["entries"][0]["name"] == json("Alpha"));
+}
+
+// ------------------------------------------------- output folder past MAX_PATH
+// B02-F01: with this toolchain std::filesystem::directory_iterator over an
+// extended-length path of 260+ characters yields the *current* folder's entry
+// names joined onto the requested folder, not its own entries. The world
+// export's clear and its emptiness check listed that way.
+
+namespace {
+
+/// A sandbox under the build tree (CM_TEST_SCRATCH_DIR): <root>/cwd is the
+/// current folder for the test, <root>/deep/... a chain of folders past
+/// MAX_PATH ending in "target". Every level (root, cwd, each folder of the
+/// chain) holds a sentinel file; the current folder is put back on exit.
+struct LongSandbox {
+    fs::path root, cwd, target;
+    std::vector<fs::path> levels;   // every folder holding a sentinel
+    fs::path was;
+    LongSandbox(const char* test, bool cwdSentinel) {
+        root = fs::path(CM_TEST_SCRATCH_DIR) / test;
+        std::error_code ec;
+        remove_tree(root, ec);
+        cwd = root / "cwd";
+        fs::create_directories(cwd);
+        levels = {fs::path(CM_TEST_SCRATCH_DIR), root};   // the scratch root too
+        if (cwdSentinel) {
+            levels.push_back(cwd);
+            fs::create_directories(cwd / "cwd_child");
+            std::ofstream(cwd / "cwd_child" / "child.txt") << "keep";
+        }
+        fs::path p = root / "deep";
+        while (p.native().size() < 300) {
+            CHECK(make_dirs(p, ec));
+            levels.push_back(p);
+            p /= "a_rather_long_folder_name_0123456789";
+        }
+        target = p / "target";
+        for (const fs::path& l : levels) std::ofstream(long_path(l / "sentinel.txt"), std::ios::binary) << "keep";
+        was = fs::current_path();
+        fs::current_path(cwd);
+    }
+    ~LongSandbox() {
+        std::error_code ec;
+        fs::current_path(was, ec);
+        remove_tree(root, ec);
+    }
+    bool sentinels_intact() const {
+        std::error_code ec;
+        for (const fs::path& l : levels)
+            if (entry_kind(l / "sentinel.txt", ec) != EntryKind::File) return false;
+        return true;
+    }
+};
+
+/// The names directly in @p dir, by the Win32 listing (never directory_iterator).
+std::set<std::string> names_in(const fs::path& dir) {
+    std::vector<fs::path> entries;
+    std::error_code ec;
+    std::set<std::string> out;
+    if (list_entries(dir, entries, ec))
+        for (const fs::path& e : entries) out.insert(e.filename().string());
+    return out;
+}
+
+} // namespace
+
+// A stale previous export past MAX_PATH, with a non-empty current folder: the
+// overwrite clears the stale files (including one named like the current
+// folder's sentinel), and nothing outside the target is touched.
+CM_TEST(world_folder, long_path_overwrite_clears_stale_export) {
+    LongSandbox sb("world_long_stale", true);
+    CHECK(sb.target.native().size() > 260);
+    const cw::WorldScene s = tw::synthetic_world();
+    tw::SyntheticModelSource src;
+    WorldFolderOptions o = synthetic_opts();
+    o.overwrite = true;
+    WorldFolderReport r = export_world_folder(s, src, nullptr, sb.target.string(), o);
+    CHECK(r.ok);
+    if (!r.ok) std::printf("    error: %s\n", r.error.c_str());
+    const std::set<std::string> fresh = names_in(sb.target);
+    CHECK(fresh.count("manifest.json") == 1);
+    CHECK(fresh.count("cells") == 1);
+
+    // Stale files of an older export, one of them named like the cwd's sentinel.
+    std::error_code ec;
+    for (const char* stale : {"stale.bin", "sentinel.txt"})
+        std::ofstream(long_path(sb.target / stale), std::ios::binary) << "old";
+    std::ofstream(long_path(sb.target / "cells" / "stale.png"), std::ios::binary) << "old";
+    CHECK(entry_kind(sb.target / "stale.bin", ec) == EntryKind::File);
+
+    r = export_world_folder(s, src, nullptr, sb.target.string(), o);
+    CHECK(r.ok);
+    if (!r.ok) std::printf("    error: %s\n", r.error.c_str());
+    CHECK(entry_kind(sb.target / "stale.bin", ec) == EntryKind::None);
+    CHECK(entry_kind(sb.target / "sentinel.txt", ec) == EntryKind::None);
+    CHECK(entry_kind(sb.target / "cells" / "stale.png", ec) == EntryKind::None);
+    CHECK(names_in(sb.target) == fresh);   // exactly the entries a fresh export has
+    CHECK(sb.sentinels_intact());
+    CHECK(fs::is_regular_file(sb.cwd / "cwd_child" / "child.txt"));
+}
+
+// An unrelated non-empty folder past MAX_PATH, with an empty current folder:
+// refused without overwrite (the old listing saw the empty cwd and called it
+// empty), and its files are left alone.
+CM_TEST(world_folder, long_path_nonempty_folder_refused) {
+    LongSandbox sb("world_long_refuse", false);
+    std::error_code ec;
+    CHECK(make_dirs(sb.target, ec));
+    std::ofstream(long_path(sb.target / "user.txt"), std::ios::binary) << "mine";
+    const cw::WorldScene s = tw::synthetic_world();
+    tw::SyntheticModelSource src;
+    const WorldFolderReport r = export_world_folder(s, src, nullptr, sb.target.string(), synthetic_opts());
+    CHECK_FALSE(r.ok);
+    CHECK(r.error.find("not empty") != std::string::npos);
+    CHECK(names_in(sb.target) == std::set<std::string>{"user.txt"});
+    CHECK_EQ(src.loads.load(), 0);
+    CHECK(names_in(sb.cwd).empty());   // the current folder is still empty
+    CHECK(sb.sentinels_intact());
+}
+
+// R8-8: the materials-only side folder's emptiness check past MAX_PATH, with
+// an empty current folder (the old listing saw the empty cwd and called the
+// folder empty): an unrelated non-empty folder is refused and left alone,
+// and an absent one is written.
+CM_TEST(world_folder, long_path_materials_only_refuses_nonempty_folder) {
+    LongSandbox sb("world_long_materials", false);
+    CHECK(sb.target.native().size() > 260);
+    const cw::WorldScene s = tw::synthetic_world();
+    tw::SyntheticModelSource src;
+    const fs::path world = sb.root / "world";   // the target export (short path)
+    WorldFolderReport r = export_world_folder(s, src, nullptr, world.string(), synthetic_opts());
+    CHECK(r.ok);
+    if (!r.ok) std::printf("    error: %s\n", r.error.c_str());
+
+    std::error_code ec;
+    CHECK(make_dirs(sb.target, ec));
+    std::ofstream(long_path(sb.target / "user.txt"), std::ios::binary) << "mine";
+    WorldFolderOptions o = synthetic_opts();
+    o.overwrite = true;   // even with overwrite: it is not a previous materials-only folder
+    r = export_world_materials(s, src, sb.target.string(), o, world.string());
+    CHECK_FALSE(r.ok);
+    if (r.error.find("not empty") == std::string::npos) std::printf("    error: %s\n", r.error.c_str());
+    CHECK(r.error.find("not empty") != std::string::npos);
+    CHECK(names_in(sb.target) == std::set<std::string>{"user.txt"});
+    CHECK(names_in(sb.cwd).empty());
+
+    // Control: the same long folder, absent, is written.
+    remove_tree(sb.target, ec);
+    r = export_world_materials(s, src, sb.target.string(), o, world.string());
+    CHECK(r.ok);
+    if (!r.ok) std::printf("    error: %s\n", r.error.c_str());
+    CHECK(names_in(sb.target).count("materials_manifest.json") == 1);
+    CHECK(names_in(sb.cwd).empty());
+    CHECK(sb.sentinels_intact());
+}
+
+namespace {
+
+/// A 32-bit-pointer packfile holding one chunk (as test_world_audio.cpp builds them).
+std::vector<uint8_t> amsp_packfile(const std::vector<uint8_t>& payload) {
+    std::vector<uint8_t> f;
+    auto u16 = [&](uint16_t x) { f.push_back(uint8_t(x)); f.push_back(uint8_t(x >> 8)); };
+    auto u32 = [&](uint32_t x) { for (int i = 0; i < 4; ++i) f.push_back(uint8_t(x >> (8 * i))); };
+    auto cc = [&](const char* s) { for (int i = 0; i < 4; ++i) f.push_back(uint8_t(s[i])); };
+    f.push_back('P'); f.push_back('F');
+    u16(1); u16(0); u16(12); cc("AMSP");
+    cc("AMSP"); u32(uint32_t(8 + payload.size())); u16(33); u16(16); u32(0);
+    f.insert(f.end(), payload.begin(), payload.end());
+    return f;
+}
+
+/// SyntheticModelSource that also serves dat files: an AMSP sound script
+/// (900) whose one metaSound names two WAV sound files (901, 902).
+class AudioModelSource : public tw::SyntheticModelSource {
+public:
+    std::vector<uint8_t> file(uint32_t fileId) override {
+        if (fileId == 901 || fileId == 902) {
+            std::vector<uint8_t> w = {'R', 'I', 'F', 'F', 8, 0, 0, 0, 'W', 'A', 'V', 'E', 'd', 'a', 't', 'a'};
+            w.push_back(uint8_t(fileId));
+            return w;
+        }
+        if (fileId != 900) return {};
+        // root {metaSound[]} -> meta {fileName[]} -> two {fileName} -> file refs.
+        std::vector<uint8_t> b(8 + 8 + 2 * 4 + 2 * 8, 0);
+        auto put32 = [&](size_t at, uint32_t v) { for (int i = 0; i < 4; ++i) b[at + i] = uint8_t(v >> (8 * i)); };
+        auto put16 = [&](size_t at, uint16_t v) { b[at] = uint8_t(v); b[at + 1] = uint8_t(v >> 8); };
+        const size_t root = 0, meta = 8, files = 16, refs = 24;
+        put32(root, 1); put32(root + 4, uint32_t(meta - (root + 4)));
+        put32(meta, 2); put32(meta + 4, uint32_t(files - (meta + 4)));
+        for (uint32_t k = 0; k < 2; ++k) {
+            const size_t ref = refs + 8 * k;
+            put32(files + 4 * k, uint32_t(ref - (files + 4 * k)));
+            put16(ref, uint16_t(0x100 + (901 + k) - 1));
+            put16(ref + 2, 0x100);
+        }
+        return amsp_packfile(b);
+    }
+};
+
+} // namespace
+
+// R8-8: the world export's audio file count past MAX_PATH. A map ambience
+// script writes audio/900/sounds/ with two files; the report counts those two,
+// not the current folder's entries (five files here; the old listing of a
+// long path listed the current folder instead).
+//
+// The packfile template is process-global and cannot be unloaded: this test
+// installs a minimal one that defines only the AMSP chunk, which no other
+// synthetic test reads.
+CM_TEST(world_folder, long_path_audio_counts_its_own_sound_files) {
+    LongSandbox sb("world_long_audio", true);
+    for (int i = 0; i < 4; ++i) std::ofstream(sb.cwd / ("cwd_file_" + std::to_string(i) + ".txt")) << "keep";
+    json t;
+    t["chunks"]["AMSP"]["33"] = "TScript";
+    t["types"]["TScript"]["fields"] = json::array(
+        {json{{"name", "metaSound"}, {"kind", "array_ptr"}, {"element", json{{"struct", "TMeta"}}}}});
+    t["types"]["TMeta"]["fields"] = json::array(
+        {json{{"name", "fileName"}, {"kind", "array_ptr"}, {"element", json{{"struct", "TFile"}}}}});
+    t["types"]["TFile"]["fields"] = json::array({json{{"name", "fileName"}, {"kind", "filename"}}});
+    const fs::path tplPath = sb.root / "amsp_template.json";
+    std::ofstream(tplPath, std::ios::binary) << t.dump();
+    std::string err;
+    CHECK(castlemist::tpl::load_from_file(tplPath.string(), err));
+
+    cw::WorldScene s = tw::synthetic_world();
+    s.extras.audio.present = true;
+    s.extras.audio.ambientDaySurface = 900;
+    s.audioSettingsScript = 0;
+    AudioModelSource src;
+    const WorldFolderReport r = export_world_folder(s, src, nullptr, sb.target.string(), synthetic_opts());
+    CHECK(r.ok);
+    if (!r.ok) std::printf("    error: %s\n", r.error.c_str());
+    CHECK(names_in(sb.target / "audio" / "900" / "sounds") == (std::set<std::string>{"901.wav", "902.wav"}));
+    CHECK_EQ(names_in(sb.cwd).size(), size_t(6));   // sentinel, cwd_child and four files
+    bool counted = false;
+    for (const std::string& w : r.warnings) {
+        if (w.find("map scripts written") == std::string::npos) continue;
+        counted = w.find("(2 sound files)") != std::string::npos;
+        if (!counted) std::printf("    warning: %s\n", w.c_str());
+    }
+    CHECK(counted);
+    CHECK(sb.sentinels_intact());
 }

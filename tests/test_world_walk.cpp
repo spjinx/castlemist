@@ -119,6 +119,25 @@ CM_TEST(walk, build_includes_terrain) {
     CHECK_EQ(CollisionIndex::build(scene, false).triangle_count(kHitTerrain), (size_t)0);
 }
 
+// A hole tile (TerrainChunk::holes) has no ground: the terrain export (world_cell.cpp) skips it, and so
+// does the index, so the two agree ray for ray (rg1: Spirit Vale's terrain rays, R9 review).
+CM_TEST(walk, build_skips_terrain_holes) {
+    WorldScene scene;
+    TerrainChunk c;
+    c.samples = 3;   // 2 x 2 tiles of 100 units, row 0 north
+    c.rect[0] = 0; c.rect[1] = 0; c.rect[2] = 200; c.rect[3] = 200;
+    c.heights.assign(9, 5.0f);
+    c.holes = {0, 1, 0, 0};   // the north-east tile
+    scene.terrain.present = true;
+    scene.terrain.chunks.push_back(c);
+    const auto idx = CollisionIndex::build(scene, true);
+    CHECK_EQ(idx.triangle_count(kHitTerrain), (size_t)6);
+    const float ne[3] = {150, 150, -100}, nw[3] = {50, 150, -100}, se[3] = {150, 50, -100};
+    CHECK(!idx.raycast(ne, kDown, 1000).has_value());
+    CHECK(idx.raycast(nw, kDown, 1000).has_value());
+    CHECK(idx.raycast(se, kDown, 1000).has_value());
+}
+
 namespace {
 
 /// Vertical wall in the plane x = x, spanning y0..y1 and z0..z1.
@@ -467,4 +486,69 @@ CM_TEST(walk, low_ceiling_is_not_ground) {
     for (int i = 0; i < 120; ++i) r = w.step(pos, kNoMove, kDt);
     CHECK(r.grounded);
     CHECK_NEAR(pos[2], -120.0f, 0.5f);
+}
+
+#include "castlemist/world/terrain.h"
+
+// R13-2: the map window draws a chunk with terrain_grid_indices and walks and picks on CollisionIndex; both
+// ask terrain_tile_is_hole, so a hole tile is in neither and the tile beside it in both. A walker steps off
+// solid ground into the hole and falls; the control walk over the neighbouring tiles stays grounded.
+CM_TEST(walk, map_window_draw_and_walk_agree_on_holes) {
+    WorldScene scene;
+    TerrainChunk c;
+    c.samples = 4;   // 3 x 3 tiles of 100 units, row 0 north
+    c.rect[0] = 0; c.rect[1] = 0; c.rect[2] = 300; c.rect[3] = 300;
+    c.heights.assign(16, 5.0f);
+    c.holes = {0, 0, 0,
+               0, 1, 0,
+               0, 0, 0};   // the middle tile
+    scene.terrain.present = true;
+    scene.terrain.chunksX = scene.terrain.chunksY = 1;
+    scene.terrain.chunks.push_back(c);
+    const auto idx = CollisionIndex::build(scene, true);
+    const std::vector<uint32_t> draw = terrain_grid_indices(c);
+    CHECK_EQ(draw.size() / 3, idx.triangle_count(kHitTerrain));
+    CHECK_EQ(draw.size() / 3, size_t(16));
+    const int n = c.samples;
+    for (int j = 0; j < 3; ++j)
+        for (int i = 0; i < 3; ++i) {
+            const uint32_t a = uint32_t(j * n + i);
+            bool drawn = false;
+            for (size_t k = 0; k + 2 < draw.size(); k += 3)
+                drawn = drawn || (draw[k] == a && draw[k + 1] == a + uint32_t(n) && draw[k + 2] == a + 1);
+            const float o[3] = {50.0f + 100.0f * float(i), 250.0f - 100.0f * float(j), -100};
+            const auto hit = idx.raycast(o, kDown, 1000, kHitTerrain);
+            CHECK_EQ(drawn, hit.has_value());
+            CHECK_EQ(drawn, !terrain_tile_is_hole(c, i, j));
+            if (hit) CHECK_NEAR(hit->point[2], 5.0f, 1e-3f);
+        }
+
+    const float still[2] = {0, 0}, dt = 1.0f / 60.0f;
+    {   // control: west tile to north-west tile, solid all the way
+        Walker w(&idx);
+        float pos[3] = {50, 150, -200};
+        w.reset(pos);
+        CHECK(w.snap_to_ground(pos));
+        const float d[2] = {0, 10};
+        StepResult r;
+        for (int k = 0; k < 10; ++k) r = w.step(pos, d, dt);
+        for (int k = 0; k < 5; ++k) r = w.step(pos, still, dt);
+        CHECK(r.grounded);
+        CHECK_NEAR(pos[1], 250.0f, 0.5f);
+        CHECK_NEAR(pos[2], 5.0f - 120.0f, 0.5f);
+    }
+    {   // west tile into the hole: no ground under the walker there
+        Walker w(&idx);
+        float pos[3] = {50, 150, -200};
+        w.reset(pos);
+        CHECK(w.snap_to_ground(pos));
+        const float d[2] = {10, 0};
+        for (int k = 0; k < 10; ++k) w.step(pos, d, dt);
+        StepResult r;
+        for (int k = 0; k < 5; ++k) r = w.step(pos, still, dt);
+        CHECK(!r.grounded || r.recovered);
+        CHECK(pos[2] > 5.0f - 120.0f + 1.0f || r.recovered);
+        float probe[3] = {150, 150, -200};
+        CHECK(!w.snap_to_ground(probe));
+    }
 }

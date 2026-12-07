@@ -1,0 +1,209 @@
+/// @file
+/// @brief The native SM4/SM5 decoder (dxbc_ir.hpp) and slicer (dxbc_slice.hpp).
+///
+/// Fixtures under tests/data/amat/<AMAT>/ (or GW2_TEST_AMAT_DIR, amat_fixtures.h) are the colour PS / VS and the first discarding
+/// normal prepass of real AMATs, written by castlemist's own tools (WP01, 2026-11-19); no
+/// test here opens Gw2.dat. The decoder was additionally checked against D3DDisassemble
+/// over 1865 distinct shaders (133,663 instructions, 0 mismatches) and against the legacy
+/// byte scanners over the same set (0 disagreements) -- see
+/// docs/superpowers/plans/wp01-recipe-vs-table.md.
+
+#include "test_framework.h"
+#include "amat_fixtures.h"
+
+#include "castlemist/native/dxbc_ir.hpp"
+#include "castlemist/native/dxbc_slice.hpp"
+#include "castlemist/native/gw2model.hpp"
+
+#include <filesystem>
+#include <fstream>
+#include <string>
+#include <vector>
+
+using namespace castlemist;
+
+namespace {
+
+using castlemist::test_amat::amat_file;
+
+std::vector<uint8_t> read_file(const std::string& p) {
+    std::ifstream f(p, std::ios::binary);
+    return std::vector<uint8_t>((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+}
+
+std::vector<std::string> fixture_blobs() {
+    std::vector<std::string> v;
+    for (const auto& d : std::filesystem::directory_iterator(castlemist::test_amat::require_amat_dir()))
+        if (d.is_directory())
+            for (const auto& f : std::filesystem::directory_iterator(d.path()))
+                if (f.path().extension() == ".bgfxsh") v.push_back(f.path().string());
+    return v;
+}
+
+// A minimal DXBC container holding one SHEX chunk with the given tokens.
+std::vector<uint8_t> make_dxbc(const std::vector<uint32_t>& shex) {
+    std::vector<uint8_t> d(36, 0);
+    std::memcpy(d.data(), "DXBC", 4);
+    const uint32_t one = 1, count = 1, off = 36;
+    std::memcpy(d.data() + 20, &one, 4);
+    std::memcpy(d.data() + 28, &count, 4);
+    std::memcpy(d.data() + 32, &off, 4);
+    d.insert(d.end(), {'S', 'H', 'E', 'X'});
+    const uint32_t sz = uint32_t(shex.size() * 4);
+    d.insert(d.end(), reinterpret_cast<const uint8_t*>(&sz), reinterpret_cast<const uint8_t*>(&sz) + 4);
+    d.insert(d.end(), reinterpret_cast<const uint8_t*>(shex.data()),
+             reinterpret_cast<const uint8_t*>(shex.data()) + shex.size() * 4);
+    const uint32_t total = uint32_t(d.size());
+    std::memcpy(d.data() + 24, &total, 4);
+    return d;
+}
+
+}  // namespace
+
+// Every fixture decodes completely, and the legacy-equivalent predicates computed from the
+// decoded program equal the old raw-token scanners (gw2model.hpp) shader by shader.
+CM_TEST(dxbc_ir, fixtures_decode_and_match_the_legacy_scanners) {
+    const auto blobs = fixture_blobs();
+    CHECK(blobs.size() >= 30u);
+    for (const auto& path : blobs) {
+        const auto b = read_file(path);
+        dxbc::BgfxBlob bb;
+        const dxbc::Program p = dxbc::decodeBgfx(b.data(), b.size(), &bb);
+        CHECK(bb.ok);
+        CHECK(p.complete);
+        CHECK(p.unhandled.empty());
+        const uint8_t* d = b.data() + bb.dxbcOffset;
+        const bool oldDisc = model::dxbcHasDiscard(d, bb.dxbcSize);
+        CHECK_EQ(dxbc::legacyHasDiscard(p), oldDisc);
+        CHECK_EQ(oldDisc && dxbc::legacyHasTextureDiscard(p), oldDisc && model::dxbcHasTextureDiscard(d, bb.dxbcSize));
+        CHECK_EQ(dxbc::legacyAlphaIsConstant(p), model::dxbcAlphaIsConstant(d, bb.dxbcSize));
+        CHECK_EQ(dxbc::legacyWritesNormalEncode(p), model::dxbcWritesNormalEncode(d, bb.dxbcSize));
+    }
+}
+
+// classifyShaderIR (decoder-backed) gives classifyShader's flags on every fixture.
+CM_TEST(dxbc_ir, classify_shader_ir_matches_classify_shader) {
+    for (const auto& path : fixture_blobs()) {
+        model::AmatShader a, b;
+        a.dxbc = b.dxbc = read_file(path);
+        model::classifyShader(a);
+        CHECK(model::classifyShaderIR(b));
+        CHECK_EQ(a.writesNormalEncode, b.writesNormalEncode);
+        CHECK_EQ(a.hasDiscard, b.hasDiscard);
+        CHECK_EQ(a.hasTextureDiscard, b.hasTextureDiscard);
+        CHECK_EQ(a.alphaIsConstant, b.alphaIsConstant);
+        CHECK_EQ(a.hasShLighting, b.hasShLighting);
+    }
+}
+
+// Operand decoding against D3DDisassemble's listing of the same shader (E:/cm_stage/amat/54122/ps_26.asm).
+CM_TEST(dxbc_ir, prints_operands_like_d3d_disassemble) {
+    const auto b = read_file(amat_file("54122/ps_26.bgfxsh"));
+    const dxbc::Program p = dxbc::decodeBgfx(b.data(), b.size());
+    std::vector<std::string> code;
+    for (const auto& i : p.code) if (!i.decl) code.push_back(dxbc::instructionString(i));
+    CHECK(code.size() > 20u);
+    CHECK_EQ(code[0], std::string("sample_l r0.xy, v3.xyxx, t15.xyzw, s15, l(0.000000)"));
+    CHECK_EQ(code[1], std::string("mad r0.y, -r0.x, r0.x, r0.y"));
+    CHECK_EQ(code[14], std::string("mad_sat r0.z, v3.w, cb0[0].x, cb0[0].y"));
+    CHECK_EQ(code[22], std::string("movc r0.x, r0.z, r0.x, r0.y"));
+    CHECK_EQ(code[23], std::string("sample r0.yz, v0.xyxx, t1.zxyw, s1"));
+    CHECK_EQ(p.programType, 0u);
+    CHECK_EQ(p.isgn.size(), 9u);
+    CHECK_EQ(p.isgn[1].semantic, std::string("TEXCOORD"));
+    CHECK_EQ(p.isgn[1].mask, uint8_t(3));
+    CHECK(p.resource(13) && p.resource(13)->dim == 6u);  // texturecube
+}
+
+// An opcode the decoder does not know stops decoding and is reported, never skipped.
+CM_TEST(dxbc_ir, unknown_opcode_is_unhandled_not_skipped) {
+    // ps_5_0, length 5: dcl_temps 1 ; opcode 107 (reserved) ; ret
+    const std::vector<uint32_t> shex = {0x00000050u, 5u, (2u << 24) | 104u, 1u, (1u << 24) | 107u};
+    const auto d = make_dxbc(shex);
+    const dxbc::Program p = dxbc::decode(d.data(), d.size());
+    CHECK(p.ok);
+    CHECK(!p.complete);
+    CHECK_EQ(p.unhandled.size(), size_t(1));
+    CHECK(p.unhandled[0].find("unknown opcode 107") != std::string::npos);
+}
+
+// Operands that do not add up to the instruction length stop decoding too.
+CM_TEST(dxbc_ir, operand_length_mismatch_is_unhandled) {
+    // mov r0.x, r1.x with a length field of 6: the operands take 4 DWORDs after the token and the
+    // sixth DWORD (3 = an N-component operand token) is not an operand the decoder accepts
+    const uint32_t dst = (2u << 0) | (0u << 2) | (1u << 4) | (0u << 12) | (1u << 20);  // 4-comp mask .x, temp, 1D
+    const uint32_t src = (2u << 0) | (2u << 2) | (0u << 4) | (0u << 12) | (1u << 20);  // 4-comp select-1 .x, temp
+    const std::vector<uint32_t> shex = {0x00000050u, 9u, (6u << 24) | 54u, dst, 0u, src, 1u, 3u, 0u};
+    const auto d = make_dxbc(shex);
+    const dxbc::Program p = dxbc::decode(d.data(), d.size());
+    CHECK(!p.complete);
+    CHECK(!p.unhandled.empty());
+}
+
+// The dead firs' branch cards (AMAT 3374291): the colour PS discards on t0.a with the
+// add_sat(a, a) - 0.5 clip, i.e. below a = 0.25; the prepass has that discard plus a
+// stipple scaled by the same alpha (mixed).
+CM_TEST(dxbc_slice, texture_discard_curve_and_threshold) {
+    const auto b = read_file(amat_file("3374291/ps_112.bgfxsh"));
+    const dxbc::Program p = dxbc::decodeBgfx(b.data(), b.size());
+    dxbc::Slice s(p);
+    CHECK_EQ(s.discards.size(), size_t(1));
+    const int cond = s.discards[0].cond;
+    const dxbc::Node& lt = s.nodes[size_t(cond)];
+    CHECK(lt.kind == dxbc::NodeKind::Op && lt.op == dxbc::kLt);
+    const auto& cv = s.curve(lt.kids[0]);
+    CHECK(cv.has_value());
+    CHECK_EQ(dxbc::Slice::curveString(*cv), std::string("sat(2a)-0.5"));
+    const dxbc::Node& leaf = s.nodes[size_t(cv->leaf)];
+    CHECK(leaf.kind == dxbc::NodeKind::Tex);
+    CHECK_EQ(leaf.a, 0u);
+    CHECK_EQ(leaf.b, 3u);
+    CHECK(s.constant(lt.kids[1]).has_value() && *s.constant(lt.kids[1]) == 0.0);
+
+    const auto pb = read_file(amat_file("3374291/prepass_81.bgfxsh"));
+    const dxbc::Program pp = dxbc::decodeBgfx(pb.data(), pb.size());
+    dxbc::Slice ps(pp);
+    CHECK_EQ(ps.discards.size(), size_t(2));
+    bool tex12 = false, tex0 = false;
+    for (int lf : ps.leaves(ps.discards[1].cond)) {
+        const auto& n = ps.nodes[size_t(lf)];
+        if (n.kind == dxbc::NodeKind::Tex && n.a == 12) tex12 = true;
+        if (n.kind == dxbc::NodeKind::Tex && n.a == 0) tex0 = true;
+    }
+    CHECK(tex12);
+    CHECK(tex0);
+}
+
+// A `mov` without modifiers passes its source through, so identity tests work: 57224's
+// glass writes o0.rgb = albedo.rgb * o0.w (premultiplied).
+CM_TEST(dxbc_slice, premultiplied_output_is_a_factor_of_rgb) {
+    const auto b = read_file(amat_file("57224/ps_30.bgfxsh"));
+    const dxbc::Program p = dxbc::decodeBgfx(b.data(), b.size());
+    dxbc::Slice s(p);
+    const int a = s.output(0, 3);
+    CHECK(a >= 0);
+    for (int c = 0; c < 3; ++c) CHECK(s.isFactor(s.output(0, c), a));
+}
+
+// Twin hash: renumbering temps and naming cbuffer slots by uniform makes the listing
+// independent of register allocation; a different opcode changes it.
+CM_TEST(dxbc_slice, normalized_listing_is_stable_and_discriminating) {
+    const auto b = read_file(amat_file("13822/ps_83.bgfxsh"));
+    dxbc::BgfxBlob bb;
+    const dxbc::Program p = dxbc::decodeBgfx(b.data(), b.size(), &bb);
+    auto role = [](uint32_t slot) { return "m" + std::to_string(slot); };
+    const std::string a = dxbc::normalizedListing(p, bb.uniforms, role);
+    CHECK_EQ(a, dxbc::normalizedListing(p, bb.uniforms, role));
+    // move every uniform 4 registers up and remap the cb operands: the listing must not change
+    dxbc::Program q = p;
+    auto shifted = bb.uniforms;
+    for (auto& u : shifted) if (u.type != 0) u.reg += 64;
+    for (auto& ins : q.code)
+        for (auto& o : ins.ops)
+            if (o.type == dxbc::kOpConstantBuffer) o.idx[1] += 4;
+    CHECK_EQ(a, dxbc::normalizedListing(q, shifted, role));
+    // swap one add for a mul: it must change
+    for (auto& ins : q.code)
+        if (ins.opcode == dxbc::kAdd) { ins.opcode = dxbc::kMul; break; }
+    CHECK(a != dxbc::normalizedListing(q, shifted, role));
+}

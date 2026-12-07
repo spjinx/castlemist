@@ -1,11 +1,13 @@
 /// @file
 /// @brief Live test for whole-character assembly (ripper/assemble.h). Needs a
-///        real Gw2.dat in GW2_TEST_DAT; skips without one.
+///        real Gw2.dat in GW2_TEST_DAT; skips without one (ripper_real_data.h).
 
 #include "test_framework.h"
 
+#include "ripper_real_data.h"
 #include "castlemist/ripper/assemble.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
@@ -48,8 +50,7 @@ const AssemblyPart* part(const AssemblyReport& r, const std::string& name) {
 } // namespace
 
 CM_TEST(assemble, sylvari_female_with_vest_leggings_and_greatsword) {
-    const char* dat = std::getenv("GW2_TEST_DAT");
-    if (!dat || !*dat) SKIP("set GW2_TEST_DAT to run against a real Gw2.dat");
+    const char* dat = castlemist::test_ripper::real_dat();
     ch::CharacterManifest m;
     m.name = "Test Character";
     m.race = "Sylvari";
@@ -124,8 +125,7 @@ CM_TEST(assemble, sylvari_female_with_vest_leggings_and_greatsword) {
 }
 
 CM_TEST(assemble, helm_keeps_the_scalp_and_metres_option_scales) {
-    const char* dat = std::getenv("GW2_TEST_DAT");
-    if (!dat || !*dat) SKIP("set GW2_TEST_DAT to run against a real Gw2.dat");
+    const char* dat = castlemist::test_ripper::real_dat();
     ch::CharacterManifest m;
     m.name = "Test Character";
     m.race = "Sylvari";
@@ -175,8 +175,7 @@ std::vector<std::string> joint_names(const json& j) {
 } // namespace
 
 CM_TEST(assemble, separate_mode_writes_a_body_and_pieces_on_one_skeleton) {
-    const char* dat = std::getenv("GW2_TEST_DAT");
-    if (!dat || !*dat) SKIP("set GW2_TEST_DAT to run against a real Gw2.dat");
+    const char* dat = castlemist::test_ripper::real_dat();
     ch::CharacterManifest m;
     m.name = "Test Character";
     m.race = "Sylvari";
@@ -244,8 +243,7 @@ CM_TEST(assemble, holsters_main_hand_right_off_hand_left) {
 // leggings and shoulders worn with it: those are not drawn (the coat has his hands and boots); his horned helm
 // (hideFlags 0) leaves his hair; his ears (no texture of their own) stay, drawn by the face in the atlas.
 CM_TEST(assemble, a_coats_hide_flags_hide_the_pieces_whose_slots_it_takes) {
-    const char* dat = std::getenv("GW2_TEST_DAT");
-    if (!dat || !*dat) SKIP("set GW2_TEST_DAT to run against a real Gw2.dat");
+    const char* dat = castlemist::test_ripper::real_dat();
     ch::CharacterManifest m;
     m.name = "Mad Prince";
     m.race = "Human";
@@ -272,4 +270,107 @@ CM_TEST(assemble, a_coats_hide_flags_hide_the_pieces_whose_slots_it_takes) {
         CHECK(p != nullptr);
         if (p) CHECK_EQ(p->status, std::string("used"));
     }
+}
+
+namespace {
+
+// The Sylvari female of the first test, bare (no armor to bake), for the idle clip (Q35 / T05-F01).
+ch::CharacterManifest sylvari_idle_manifest() {
+    ch::CharacterManifest m;
+    m.name = "Test Character";
+    m.race = "Sylvari";
+    m.gender = "Female";
+    return m;
+}
+
+AssemblyOptions idle_clip_options() {
+    AssemblyOptions opt;
+    opt.weapons = WeaponPlacement::None;
+    opt.animations = true;
+    opt.clip_prefixes = {"ugmidle"};
+    return opt;
+}
+
+size_t warnings_naming(const AssemblyReport& r, const std::string& what) {
+    size_t n = 0;
+    for (const std::string& w : r.warnings) n += w.find(what) != std::string::npos;
+    return n;
+}
+
+// The idle clip as the .glb at `path` carries it (R11-7): one animation named `clip`, its
+// sampler inputs strictly increasing from 0 to one shared end, and the names of the nodes its
+// rotation channels drive.
+std::vector<std::string> idle_rotation_nodes(const fs::path& path, const std::string& clip) {
+    std::ifstream f(path, std::ios::binary);
+    const std::vector<uint8_t> b((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+    CHECK(b.size() > 20);
+    if (b.size() <= 20) return {};
+    uint32_t jlen = 0;
+    std::memcpy(&jlen, b.data() + 12, 4);
+    const json j = json::parse(std::string(b.begin() + 20, b.begin() + 20 + jlen));
+    const uint8_t* bin = b.data() + 20 + jlen + 8;
+    const json* anim = nullptr;
+    if (j.contains("animations"))
+        for (const json& a : j["animations"])
+            if (a.value("name", std::string()) == clip) anim = &a;
+    CHECK(anim != nullptr);
+    if (!anim) return {};
+    std::vector<std::string> nodes;
+    float end = -1;
+    for (const json& s : (*anim)["samplers"]) {
+        const json& a = j["accessors"][s["input"].get<size_t>()];
+        const json& v = j["bufferViews"][a["bufferView"].get<size_t>()];
+        std::vector<float> t(a["count"].get<size_t>());
+        std::memcpy(t.data(), bin + v.value("byteOffset", size_t{0}) + a.value("byteOffset", size_t{0}), t.size() * 4);
+        CHECK(t.size() >= 2);
+        CHECK_EQ(t.front(), 0.0f);
+        for (size_t i = 1; i < t.size(); ++i) CHECK(t[i] > t[i - 1]);
+        if (end < 0) end = t.back();
+        CHECK_EQ(t.back(), end);
+    }
+    for (const json& ch : (*anim)["channels"])
+        if (ch["target"]["path"] == "rotation")
+            nodes.push_back(j["nodes"][ch["target"]["node"].get<size_t>()].value("name", std::string()));
+    return nodes;
+}
+
+bool has(const std::vector<std::string>& v, const std::string& x) { return std::find(v.begin(), v.end(), x) != v.end(); }
+
+} // namespace
+
+// Q35 and T05-F01: animations with a physique and with VRChat's joint folding are exported (never
+// refused); the clips are rebased onto the changed skeleton (ripper/clip_rebase.h), so the contract
+// holds and no warning fires. (While it did not hold, each export carried one warning naming both.)
+CM_TEST(assemble, animations_with_physique_or_folding_are_rebased_without_a_warning) {
+    const char* dat = castlemist::test_ripper::real_dat();
+    const fs::path dir = fs::temp_directory_path() / "cm_test_assemble_clip_bind";
+    fs::remove_all(dir);
+    fs::create_directories(dir);
+
+    AssemblyOptions research = idle_clip_options();
+    research.research = true;
+    research.physique = 4;
+    AssemblyReport r = assemble_character(sylvari_idle_manifest(), dat, (dir / "research.glb").string(), research);
+    CHECK_EQ(r.error, std::string());
+    CHECK(r.ok);
+    CHECK_EQ(r.clips.size(), size_t{1});
+    CHECK(r.warnings.empty());
+    CHECK_EQ(warnings_naming(r, "T05-F01"), size_t{0});
+    CHECK(idle_rotation_nodes(dir / "research.glb", r.clips[0].name).size() > 20);
+
+    AssemblyOptions vrchat = idle_clip_options();  // folding and a physique
+    vrchat.vrchat = true;
+    vrchat.metres = true;
+    vrchat.physique = 4;
+    r = assemble_character(sylvari_idle_manifest(), dat, (dir / "vrchat_physique.glb").string(), vrchat);
+    CHECK(r.ok);
+    CHECK(r.warnings.empty());
+    CHECK_EQ(r.clips.size(), size_t{1});
+    if (r.clips.empty()) return;
+    // The rebased joints (Chest under the folded Spine02, the legs under the folded Pelvis) and
+    // the ones that kept their tracks all still animate, under their VRChat names.
+    const std::vector<std::string> nodes = idle_rotation_nodes(dir / "vrchat_physique.glb", r.clips[0].name);
+    for (const char* joint : {"Hips", "Spine", "Chest", "Neck", "Head", "LeftUpperLeg", "RightUpperLeg", "LeftUpperArm",
+                              "RightLowerArm", "LeftHand"})
+        CHECK(has(nodes, joint));
 }

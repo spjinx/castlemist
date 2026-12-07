@@ -5,6 +5,8 @@
 
 #include "internal.h"
 
+#include "granny_blob_builder.h"
+
 using castlemist::extract::append_decoded_clips;
 
 CM_TEST(model_load, clip_tokens_stay_parallel_when_one_fails) {
@@ -34,6 +36,84 @@ CM_TEST(model_load, no_clips_leaves_all_empty) {
     CHECK(out.animClips.empty());
     CHECK(out.animClipTokens.empty());
     CHECK(out.animClipBank.empty());
+}
+
+// N7: a malformed clip is its own case. It is not decoded into animClips (so the
+// parallel arrays and the bgfx view's clip indices stay as they were), and it is
+// recorded in animClipErrors with its token, bank and the decoder's fault. An
+// empty or absent clip is not an error.
+CM_TEST(model_load, malformed_clip_is_reported_not_appended) {
+    using castlemist::granny::Anim;
+    using castlemist::granny::Status;
+    std::vector<castlemist::model::AnimClip> clips(4);
+    clips[0].token = 1; clips[0].bankFileId = 0;    // ok
+    clips[1].token = 2; clips[1].bankFileId = 77;   // malformed
+    clips[2].token = 3; clips[2].bankFileId = 0;    // empty (no track groups)
+    clips[3].token = 4; clips[3].bankFileId = 0;    // absent (no blob)
+    ModelPreview out;
+    append_decoded_clips(clips, out, [](const castlemist::model::AnimClip& c) {
+        Anim a;
+        if (c.token == 1) { a.status = Status::Ok; a.valid = true; a.name = "idle"; }
+        if (c.token == 2) {
+            a.status = Status::Malformed;
+            a.error = "tg0.tt3.ori.data: span 0x400 + 12 x 1 bytes runs past the end of the 900-byte blob";
+            a.name = "walk";
+        }
+        if (c.token == 3) a.status = Status::Empty;
+        return a;
+    });
+    const std::vector<uint64_t> allTok = {1, 2, 3, 4}, okTok = {1};
+    CHECK(out.animationTokens == allTok);
+    CHECK_EQ(out.animClips.size(), (size_t)1);
+    CHECK(out.animClipTokens == okTok);
+    CHECK_EQ(out.animClipErrors.size(), (size_t)1);
+    if (out.animClipErrors.size() == 1) {
+        CHECK_EQ(out.animClipErrors[0].token, (uint64_t)2);
+        CHECK_EQ(out.animClipErrors[0].bankFileId, 77u);
+        CHECK(out.animClipErrors[0].message.find("tg0.tt3.ori.data") != std::string::npos);
+    }
+}
+
+// The production decode end to end (R19 L1): real synthetic blobs through the
+// overload ModelPreview uses (granny::decodeClip, no test-supplied decoder), so
+// the test fails if the production path stops forwarding a clip's pointer width
+// or its malformed/empty split. Order: valid 64-bit, malformed, empty, valid
+// 32-bit, absent.
+CM_TEST(model_load, production_decode_keeps_order_and_reports_the_bad_clip) {
+    using namespace granny_test;
+    std::vector<castlemist::model::AnimClip> clips(5);
+    clips[0].token = 101; clips[0].bankFileId = 0;  clips[0].ptrSize = 8; clips[0].rawGranny = build(8, fullSpec());
+    clips[1].token = 102; clips[1].bankFileId = 77; clips[1].ptrSize = 4; clips[1].rawGranny = build(4, fullSpec());
+    clips[1].rawGranny.resize(clips[1].rawGranny.size() - 1);            // cut short: Malformed
+    AnimSpec empty; empty.groups.clear();
+    clips[2].token = 103; clips[2].ptrSize = 4; clips[2].rawGranny = build(4, empty);
+    AnimSpec second = fullSpec(); second.name = "second"; second.duration = 3.0f;
+    clips[3].token = 104; clips[3].bankFileId = 5; clips[3].ptrSize = 4; clips[3].rawGranny = build(4, second);
+    clips[4].token = 105;                                                 // no blob
+    ModelPreview out;
+    append_decoded_clips(clips, out);
+    const std::vector<uint64_t> allTok = {101, 102, 103, 104, 105}, okTok = {101, 104};
+    const std::vector<uint32_t> okBank = {0, 5};
+    CHECK(out.animationTokens == allTok);
+    CHECK(out.animClipTokens == okTok);
+    CHECK(out.animClipBank == okBank);
+    CHECK_EQ(out.animClips.size(), (size_t)2);
+    if (out.animClips.size() == 2) {
+        // Read at the wrong width the 64-bit clip is Malformed, so a decoded name,
+        // duration and 7 tracks show its width was forwarded.
+        CHECK_EQ(out.animClips[0].name, std::string("clip"));
+        CHECK_EQ(out.animClips[0].duration, 2.0f);
+        CHECK_EQ(out.animClips[0].tracks.size(), (size_t)7);
+        CHECK_EQ(out.animClips[1].name, std::string("second"));
+        CHECK_EQ(out.animClips[1].duration, 3.0f);
+    }
+    CHECK_EQ(out.animClipErrors.size(), (size_t)1);
+    if (out.animClipErrors.size() == 1) {
+        CHECK_EQ(out.animClipErrors[0].token, (uint64_t)102);
+        CHECK_EQ(out.animClipErrors[0].bankFileId, 77u);
+        CHECK_EQ(out.animClipErrors[0].name, std::string("clip"));
+        CHECK(!out.animClipErrors[0].message.empty());
+    }
 }
 
 CM_TEST(model_load, options_default_decode_everything) {

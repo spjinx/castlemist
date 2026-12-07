@@ -1,0 +1,881 @@
+/// @file
+/// @brief Name guesses (name_guess.h) on real models of a Gw2.dat.
+///
+/// Prints the guess for a fixed set of models, so a person can judge the rules'
+/// output -- including the cases where it is wrong or absent -- and checks only
+/// what must hold whatever the art says (review R23 L10): a guess exists, or the
+/// read says why not; the tier is a valid one and matches the text; no generic tool
+/// token leaks into the text. Exact rule expectations live in the data-free tests
+/// (test_extract_name_guess*.cpp), so a patch that renames a material cannot fail
+/// this suite.
+///
+/// It also checks the bounded reader (read_guess_clues) against the full model
+/// extractor on the fixtures and on a spread sample of the archive's models: the
+/// same names, bounds and skeleton. And it times both paths on that sample (read,
+/// decompress and parse, separately) for the branch report.
+///
+/// The index's clue reader (read_model_textures, read_map_models) is checked against
+/// the extractor the same way (materials' textures, parseMapProps), and an index built
+/// with clue tables (GW2_TEST_INDEX_DB) is checked for what must hold of its clues;
+/// GW2_CLUE_ANALYSIS=1 also measures the sibling tier over every model: the two
+/// candidate rules (SiblingRule), with and without a label (review R25 M3).
+///
+/// Skips without a Gw2.dat; each fixture is a fileId (gw2_fixture.h).
+
+#include "gw2_fixture.h"
+#include "test_framework.h"
+
+#include "castlemist/db/archive_identity.h"
+#include "castlemist/db/index_db.h"
+#include "castlemist/extract/name_guess.h"
+#include "castlemist/format/content_map.h"
+#include "castlemist/format/struct_template.h"
+#include "castlemist/native/cmp_decompress_method0.hpp"
+#include "castlemist/native/gw2model.hpp"
+
+#include <algorithm>
+#include <cctype>
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <fstream>
+#include <map>
+#include <set>
+#include <string>
+#include <utility>
+#include <vector>
+
+namespace {
+
+namespace ex = castlemist::extract;
+
+constexpr const char* kDefaultDat = R"(C:\Program Files (x86)\Steam\steamapps\common\Guild Wars 2\Gw2.dat)";
+
+Gw2Dat& shared_dat() {
+    static Gw2Dat dat;
+    static bool tried = false, ok = false;
+    if (!tried) {
+        tried = true;
+        if (!::castlemist::test::gate_data_free()) {
+            const char* env = std::getenv("GW2_TEST_DAT");
+            const std::string path = (env && *env) ? env : kDefaultDat;
+            if (FILE* f = std::fopen(path.c_str(), "rb")) {
+                std::fclose(f);
+                try {
+                    load_dat_file(dat, path);
+                    ok = !dat.mft_data_list.empty();
+                } catch (const std::exception&) {
+                    ok = false;
+                }
+            }
+        }
+    }
+    if (!ok) SKIP_NO_DATA("no Gw2.dat (set GW2_TEST_DAT)");
+    return dat;
+}
+
+const char* source_name(ex::GuessSource s) {
+    switch (s) {
+    case ex::GuessSource::Sibling: return "sibling";
+    case ex::GuessSource::LabelAndSibling: return "label+sib";
+    case ex::GuessSource::ArtistLabel: return "label";
+    case ex::GuessSource::MapUsage: return "map";
+    case ex::GuessSource::Shape: return "shape";
+    default: return "none";
+    }
+}
+
+// The clues the full extractor gives (what the worker used before review R23), for
+// the parity check: the same fields read_guess_clues() reads.
+ex::NameClues clues_from_extractor(const castlemist::model::Model& model) {
+    ex::NameClues c;
+    float lo[3] = {0, 0, 0}, hi[3] = {0, 0, 0};
+    bool any = false;
+    for (const castlemist::model::Mesh& m : model.meshes) {
+        c.mesh_names.push_back(m.meshName);
+        c.material_names.push_back(m.materialName.substr(0, 256));  // the reader reads 256 bytes
+        if (m.vertexCount == 0 && m.vertices.empty()) continue;
+        for (int k = 0; k < 3; ++k) {
+            lo[k] = any ? std::min(lo[k], m.minB[k]) : m.minB[k];
+            hi[k] = any ? std::max(hi[k], m.maxB[k]) : m.maxB[k];
+        }
+        any = true;
+    }
+    c.shape.known = true;
+    c.shape.meshes = static_cast<uint32_t>(model.meshes.size());
+    c.shape.external_rig = model.skeleton.externalRef;
+    c.shape.inline_bones = c.shape.external_rig ? 0 : static_cast<uint32_t>(model.skeleton.bones.size());
+    if (any)
+        for (int k = 0; k < 3; ++k) c.shape.size[k] = hi[k] - lo[k];
+    return c;
+}
+
+// "" when equal, else what differs.
+std::string clue_diff(const ex::NameClues& a, const ex::NameClues& b) {
+    if (a.mesh_names != b.mesh_names) return "mesh names";
+    if (a.material_names != b.material_names) return "material names";
+    if (a.shape.meshes != b.shape.meshes) return "mesh count";
+    if (a.shape.external_rig != b.shape.external_rig) return "external rig";
+    if (a.shape.inline_bones != b.shape.inline_bones)
+        return "bones " + std::to_string(a.shape.inline_bones) + " vs " + std::to_string(b.shape.inline_bones);
+    for (int k = 0; k < 3; ++k)
+        if (!(a.shape.size[k] == b.shape.size[k]) && !(a.shape.size[k] != a.shape.size[k] && b.shape.size[k] != b.shape.size[k]))
+            return "size";
+    return {};
+}
+
+// Words that only ever come from tools and slots: none may reach a guess's text.
+bool leaks_generic_token(const std::string& text) {
+    std::string w;
+    auto bad = [](const std::string& x) {
+        for (const char* g : {"amatshader", "amat", "polysurface", "polysurf", "lambert", "blinn", "phong", "pcube",
+                              "pcylinder", "psphere", "pplane", "lod", "pasted", "initialshadinggroup", "diffuse",
+                              "shader", "material"})
+            if (x == g) return true;
+        return false;
+    };
+    for (char c : text + " ") {
+        if (std::isalpha(static_cast<unsigned char>(c))) {
+            w += static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+            continue;
+        }
+        if (bad(w)) return true;
+        w.clear();
+    }
+    return false;
+}
+
+bool valid_tier(const ex::NameGuess& g) {
+    switch (g.source) {
+    case ex::GuessSource::None: return g.text.empty();
+    case ex::GuessSource::Sibling: return g.text.rfind("like: ", 0) == 0;
+    case ex::GuessSource::MapUsage: return g.text.rfind("prop from ", 0) == 0 || g.text.rfind("prop in ", 0) == 0;
+    case ex::GuessSource::Shape:
+        return g.text.find("prop") != std::string::npos || g.text.rfind("worn piece", 0) == 0 ||
+               g.text.rfind("rigged model (", 0) == 0;
+    case ex::GuessSource::ArtistLabel: return !g.text.empty() && g.text.size() <= 48;
+    case ex::GuessSource::LabelAndSibling: {
+        // "<label> (like: <name>)": a label of at most 48 bytes, a name of at most 32.
+        const size_t at = g.text.find(" (like: ");
+        return at != std::string::npos && at > 0 && at <= 48 && g.text.back() == ')' &&
+               g.text.size() - at - 9 <= 32;
+    }
+    }
+    return false;
+}
+
+// The rig's trait, when the rig's fileId resolves in this archive; empty otherwise.
+std::string rig_trait_of(Gw2Dat& dat, uint32_t rig_file_id, const nlohmann::json& tpl) {
+    const uint32_t base = get_by_base_id(dat, rig_file_id);
+    if (base == 0 || base > dat.mft_data_list.size()) {
+        std::printf("    (rig %u is not in this archive)\n", rig_file_id);
+        return {};
+    }
+    std::vector<uint8_t> b;
+    std::string trait;
+    if (ex::read_entry_for_guess(dat.file_info.file_path, dat.mft_data_list[base - 1], b) == ex::GuessRead::Ok)
+        ex::read_guess_rig_trait(b, tpl, trait);
+    return trait;
+}
+
+using Clock = std::chrono::steady_clock;
+double ms_since(Clock::time_point t) { return std::chrono::duration<double, std::milli>(Clock::now() - t).count(); }
+
+} // namespace
+
+CM_TEST(name_guess_dat, sample_models) {
+    Gw2Dat& dat = shared_dat();
+    if (!castlemist::test::gw2::ensure_template()) SKIP_NO_DATA("no struct template (set GW2_TEST_TEMPLATE)");
+    const std::shared_ptr<const nlohmann::json> tpl = castlemist::tpl::get();
+    const struct {
+        uint32_t file_id;
+        const char* note;  // what its labels and shape suggest (2026-12-05) -- printed, not checked
+    } fixtures[] = {
+        {233564, "tombstone with an epitaph"},
+        {3711745, "balloon crate"},
+        {606166, "outrigger boat (Kite City)"},
+        {75804, "broken tree with rubble"},
+        {909029, "carved doorway building"},
+        {85124, "hut with water, thatch and a bucket"},
+        {37985, "worn piece; labels say 'reptile'"},
+        {3790332, "control: API skin 14066 'Bucket Hat'"},
+        {3690380, "control: API skin 13213 'Traveling Knight's Hooded Helm'"},
+        {227478, "a rock; the label says 'Sandy Rock'"},
+        {1945045, "mount skin 73, not in the API; 146 bones"},
+        {2138143, "only 'polysurface' meshes, 5 bones: shape only"},
+        {2144888, "polysurface + AmatShader1: shape only"},
+        {33254, "wings (charr rig)"},
+        {2074608, "worn piece 'wanticeh'"},
+        {1389911, "unlabelled single mesh, 1 bone"},
+        {1234895, "a GEOM chunk but no meshes: no guess"},
+    };
+    std::printf("\n  %-8s %-11s %-6s %-34s %s\n", "fileId", "read", "clue", "guess", "reason");
+    for (const auto& f : fixtures) {
+        const uint32_t row = FIXTURE_ROW(dat, f.file_id, "MODL");
+        std::vector<uint8_t> bytes;
+        ex::GuessRead r = ex::read_entry_for_guess(dat.file_info.file_path, dat.mft_data_list[row], bytes);
+        ex::NameClues clues;
+        if (r == ex::GuessRead::Ok) r = ex::read_guess_clues(bytes, *tpl, clues);
+        if (clues.shape.external_rig) clues.shape.rig_trait = rig_trait_of(dat, clues.shape.external_rig, *tpl);
+        const ex::NameGuess g = ex::guess_model_name(clues);
+        std::printf("  %-8u %-11s %-6s %-34s %s   [%s]\n", f.file_id, ex::guess_read_name(r), source_name(g.source),
+                    g.empty() ? "(no guess)" : ("~ " + g.text).c_str(), g.reason.c_str(), f.note);
+        // A guess, or a reason there is none: a read that did not succeed, or a model
+        // with nothing to go on (no label and no meshes to measure).
+        CHECK(!g.empty() || r != ex::GuessRead::Ok || !clues.shape.known || clues.shape.meshes == 0);
+        CHECK(r == ex::GuessRead::Ok || r == ex::GuessRead::NoMeshes);  // fixtures are well-formed models
+        CHECK(valid_tier(g));
+        CHECK(!leaks_generic_token(g.text));
+        // The extractor reads the same clues.
+        if (r == ex::GuessRead::Ok) {
+            const castlemist::model::Model m = castlemist::model::Extractor(bytes, *tpl).extract();
+            const std::string d = clue_diff(clues, clues_from_extractor(m));
+            if (!d.empty()) std::printf("    reader != extractor: %s\n", d.c_str());
+            CHECK(d.empty());
+        }
+    }
+}
+
+// The rigs worn pieces bind to: what their bones show. A rig's bones are its
+// identity, so these are checked exactly.
+CM_TEST(name_guess_dat, rig_traits) {
+    Gw2Dat& dat = shared_dat();
+    if (!castlemist::test::gw2::ensure_template()) SKIP_NO_DATA("no struct template (set GW2_TEST_TEMPLATE)");
+    const std::shared_ptr<const nlohmann::json> tpl = castlemist::tpl::get();
+    const struct {
+        uint32_t file_id;
+        const char* trait;
+    } rigs[] = {
+        {15212, "female body"}, {21551, "female body"}, {29383, "female body"},  // a "Breasts" bone
+        {30305, "male body"},   {16150, "male body"},   {18454, "male body"},    // a "Beard01" bone
+        {13869, "tail"},                                                         // Tail01..07, no either
+        {27572, ""},                                                             // ears and toes only
+    };
+    for (const auto& r : rigs) {
+        const uint32_t row = FIXTURE_ROW(dat, r.file_id, "MODL");
+        std::vector<uint8_t> bytes;
+        std::string got;
+        ex::GuessRead st = ex::read_entry_for_guess(dat.file_info.file_path, dat.mft_data_list[row], bytes);
+        if (st == ex::GuessRead::Ok) st = ex::read_guess_rig_trait(bytes, *tpl, got);
+        std::printf("  rig %-6u -> '%s' (%s)\n", r.file_id, got.c_str(), ex::guess_read_name(st));
+        CHECK(st == ex::GuessRead::Ok);
+        CHECK_EQ(got, std::string(r.trait));
+    }
+}
+
+// The size caps on large models, timed: a read in flight bounds how long closing the
+// window waits (decompression cannot be interrupted). Under the 8 MiB caps: read;
+// over them: refused before the bytes are read or the output reserved. Sizes as of
+// 2026-12-05; 2278397 (8,305,932 bytes) sits just under the decompressed cap.
+CM_TEST(name_guess_dat, size_caps_on_the_largest_models) {
+    Gw2Dat& dat = shared_dat();
+    if (!castlemist::test::gw2::ensure_template()) SKIP_NO_DATA("no struct template (set GW2_TEST_TEMPLATE)");
+    const std::shared_ptr<const nlohmann::json> tpl = castlemist::tpl::get();
+    const ex::GuessReadLimits lim;
+    const struct {
+        uint32_t file_id;
+        const char* note;
+    } models[] = {
+        {3771517, "2.2 MB stored, 4.2 MB decompressed"},
+        {2278397, "5.1 MB stored, 8.3 MB decompressed"},
+        {3772131, "10.5 MB stored, 15.2 MB decompressed"},
+        {1213614, "21.2 MB stored, 37.2 MB decompressed (the largest MODL)"},
+    };
+    for (const auto& m : models) {
+        const uint32_t row = FIXTURE_ROW(dat, m.file_id, "MODL");
+        std::vector<uint8_t> bytes;
+        const auto t0 = Clock::now();
+        ex::GuessRead r = ex::read_entry_for_guess(dat.file_info.file_path, dat.mft_data_list[row], bytes, lim);
+        const double read_ms = ms_since(t0);
+        ex::NameClues c;
+        const auto t1 = Clock::now();
+        if (r == ex::GuessRead::Ok) r = ex::read_guess_clues(bytes, *tpl, c);
+        std::printf("  %-8u %-58s read+decompress %8.1f ms, parse %.2f ms: %s\n", m.file_id, m.note, read_ms,
+                    ms_since(t1), ex::guess_read_name(r));
+        // Over a cap: refused (a stored size before reading, a declared size before
+        // reserving it), nothing kept; under both: read.
+        if (bytes.size() > lim.max_decompressed_bytes || dat.mft_data_list[row].size > lim.max_raw_bytes) {
+            CHECK(r == ex::GuessRead::TooLarge);
+            CHECK(bytes.empty());
+        }
+        if (m.file_id == 1213614 || m.file_id == 3772131) CHECK(r == ex::GuessRead::TooLarge);
+        if (m.file_id == 3771517 || m.file_id == 2278397) CHECK(r == ex::GuessRead::Ok || r == ex::GuessRead::NoMeshes);
+    }
+}
+
+// A spread sample of the archive's models: the reader agrees with the extractor,
+// and both paths are timed. Every 997th entry is read (GW2_NAME_GUESS_STRIDE=<n>
+// reads every n-th instead, for a wider one-off run); the MODLs among them count.
+CM_TEST(name_guess_dat, reader_matches_extractor_on_a_sample) {
+    Gw2Dat& dat = shared_dat();
+    if (!castlemist::test::gw2::ensure_template()) SKIP_NO_DATA("no struct template (set GW2_TEST_TEMPLATE)");
+    const std::shared_ptr<const nlohmann::json> tpl = castlemist::tpl::get();
+    const ex::GuessReadLimits lim;
+    std::map<std::string, int> statuses;
+    std::vector<double> t_read, t_decomp, t_extract, t_reader;
+    int models = 0, compared = 0, differ = 0, guessed = 0;
+    size_t stride = 997;
+    if (const char* env = std::getenv("GW2_NAME_GUESS_STRIDE"))
+        if (std::strtoul(env, nullptr, 10) > 0) stride = std::strtoul(env, nullptr, 10);
+    std::printf("\n  every %zu-th entry\n", stride);
+    for (size_t row = 0; row < dat.mft_data_list.size(); row += stride) {
+        const MftData& e = dat.mft_data_list[row];
+        if (e.size == 0 || e.size > lim.max_raw_bytes) continue;
+        auto t = Clock::now();
+        std::vector<uint8_t> raw;
+        try {
+            raw = read_entry_bytes(dat.file_info.file_path, e);
+        } catch (const std::exception&) {
+            continue;
+        }
+        const double read_ms = ms_since(t);
+        t = Clock::now();
+        std::vector<uint8_t> bytes;
+        if (ex::decompress_for_guess(raw, e.compression_flag != 0, bytes, lim) != ex::GuessRead::Ok) continue;
+        const double decomp_ms = ms_since(t);
+        if (bytes.size() < 12 || std::memcmp(bytes.data(), "PF", 2) != 0 || std::memcmp(bytes.data() + 8, "MODL", 4) != 0)
+            continue;
+        ++models;
+        t = Clock::now();
+        ex::NameClues mine;
+        const ex::GuessRead r = ex::read_guess_clues(bytes, *tpl, mine);
+        const double reader_ms = ms_since(t);
+        ++statuses[ex::guess_read_name(r)];
+        t = Clock::now();
+        castlemist::model::Model m;
+        bool extracted = true;
+        try {
+            m = castlemist::model::Extractor(bytes, *tpl).extract();
+        } catch (const std::exception&) {
+            extracted = false;
+        }
+        const double extract_ms = ms_since(t);
+        t_read.push_back(read_ms);
+        t_decomp.push_back(decomp_ms);
+        t_extract.push_back(extract_ms);
+        t_reader.push_back(reader_ms);
+        // The reader yields clues exactly when the extractor yields meshes.
+        const bool theirs = extracted && !m.meshes.empty();
+        if (theirs != (r == ex::GuessRead::Ok)) {
+            ++differ;
+            std::printf("    row %zu: reader %s, extractor %zu meshes\n", row, ex::guess_read_name(r),
+                        theirs ? m.meshes.size() : size_t(0));
+            continue;
+        }
+        if (!theirs) continue;
+        ++compared;
+        guessed += !ex::guess_model_name(mine).empty();
+        const std::string d = clue_diff(mine, clues_from_extractor(m));
+        if (!d.empty()) {
+            ++differ;
+            std::printf("    row %zu: reader != extractor (%s)\n", row, d.c_str());
+        }
+    }
+    auto stat = [](std::vector<double> v, const char* what) {
+        if (v.empty()) return;
+        std::sort(v.begin(), v.end());
+        double sum = 0;
+        for (double x : v) sum += x;
+        std::printf("  %-22s mean %7.3f ms  median %7.3f ms  p95 %7.3f ms  max %8.3f ms\n", what, sum / v.size(),
+                    v[v.size() / 2], v[v.size() * 95 / 100], v.back());
+    };
+    std::printf("\n  %d models sampled, %d compared, %d differ, %d guessed\n", models, compared, differ, guessed);
+    for (const auto& [k, n] : statuses) std::printf("    %-12s %d\n", k.c_str(), n);
+    stat(t_read, "read (both paths)");
+    stat(t_decomp, "decompress (both)");
+    stat(t_extract, "full extractor (old)");
+    stat(t_reader, "bounded reader (new)");
+    CHECK(models > 50);
+    CHECK_EQ(differ, 0);
+}
+
+// ---- the index's clues
+
+namespace {
+
+// Nonzero, distinct, ascending.
+std::vector<uint32_t> distinct(std::vector<uint32_t> v) {
+    v.erase(std::remove(v.begin(), v.end(), 0u), v.end());
+    std::sort(v.begin(), v.end());
+    v.erase(std::unique(v.begin(), v.end()), v.end());
+    return v;
+}
+
+// The textures the extractor's materials list (parseMaterials: permutation 0).
+bool extractor_textures(const std::vector<uint8_t>& bytes, const nlohmann::json& tpl, std::vector<uint32_t>& out) {
+    try {
+        const castlemist::model::Model m = castlemist::model::Extractor(bytes, tpl).extract();
+        out.clear();
+        for (const castlemist::model::Material& mat : m.materials)
+            for (uint32_t f : mat.textureFileIds()) out.push_back(f);
+        out = distinct(std::move(out));
+        return true;
+    } catch (const std::exception&) {
+        return false;
+    }
+}
+
+// The models parseMapProps places, with how often (a transform is a placement).
+bool extractor_placements(const std::vector<uint8_t>& bytes, const nlohmann::json& tpl,
+                          std::vector<std::pair<uint32_t, uint32_t>>& out) {
+    try {
+        std::map<uint32_t, uint32_t> n;
+        for (const auto& p : castlemist::model::Extractor(bytes, tpl).parseMapProps())
+            if (p.fileId) ++n[p.fileId];
+        out.assign(n.begin(), n.end());
+        return true;
+    } catch (const std::exception&) {
+        return false;
+    }
+}
+
+// The sibling tier's cutoff (name_guess.h; the list uses the same constant).
+constexpr uint32_t kSiblingN = ex::kSiblingMaxModels;
+
+// GW2_TEST_INDEX_DB, open and bound to this archive (else a data skip). True: it has
+// clue tables.
+bool open_clue_index(Gw2Dat& dat) {
+    const char* idx = std::getenv("GW2_TEST_INDEX_DB");
+    if (!idx || !*idx) SKIP_NO_DATA("needs GW2_TEST_INDEX_DB (an index built with clue tables)");
+    std::string err;
+    const std::string s(idx);
+    if (!castlemist::db::open(std::wstring(s.begin(), s.end()), err)) SKIP_NO_DATA("GW2_TEST_INDEX_DB did not open: " + err);
+    castlemist::db::bind_archive(castlemist::db::archive_identity_of(dat).to_string());
+    std::string why;
+    if (!castlemist::db::usable_for_archive(&why)) SKIP_NO_DATA("GW2_TEST_INDEX_DB is not for this Gw2.dat: " + why);
+    return castlemist::db::status().clue_tables;
+}
+
+// The content map of this archive, built once from the index's content packs.
+double ensure_content_map(Gw2Dat& dat) {
+    static double built_s = -1;
+    if (built_s >= 0) return built_s;
+    const auto t = Clock::now();
+    std::vector<MftData> entries;
+    std::vector<uint32_t> file_ids;
+    for (uint32_t b : castlemist::db::query_base_ids("", "cntc", 0, false, false, 100000)) {
+        if (b == 0 || b > dat.mft_data_list.size()) continue;
+        entries.push_back(dat.mft_data_list[b - 1]);
+        const std::vector<uint32_t> f = get_by_file_id(dat, b);
+        file_ids.push_back(f.empty() ? 0 : *std::min_element(f.begin(), f.end()));
+    }
+    castlemist::cmap::clear();
+    castlemist::cmap::build(dat.file_info.file_path, entries, file_ids, nullptr);
+    built_s = ms_since(t) / 1000.0;
+    return built_s;
+}
+
+// Objects of an allowed sibling kind listing any fileId of entry @p base, ascending.
+std::vector<std::pair<uint32_t, uint32_t>> appearance_objects(Gw2Dat& dat, uint32_t base) {
+    std::set<std::pair<uint32_t, uint32_t>> out;
+    for (uint32_t f : get_by_file_id(dat, base))
+        for (const castlemist::cmap::ContentRef& r : castlemist::cmap::users_of(f))
+            if (ex::sibling_kind_allowed(r.type)) out.emplace(r.type, r.id);
+    return {out.begin(), out.end()};
+}
+
+std::string object_label(uint32_t type, uint32_t id) {
+    const castlemist::cmap::ContentKind* k = castlemist::cmap::content_kind(type);
+    return std::string(k ? k->name : "object") + " " + std::to_string(id);
+}
+
+uint32_t min_file_id(Gw2Dat& dat, uint32_t base) {
+    const std::vector<uint32_t> f = get_by_file_id(dat, base);
+    return f.empty() ? 0 : *std::min_element(f.begin(), f.end());
+}
+
+// The worker's sibling candidates (resolve_index_clues): one per other model that an
+// allowed object names, with the user counts of the texture entries it shares, named
+// by its lowest object -- here as a stand-in, "<kind> <id>", which is also how the
+// leave-one-out tells whether the pick is one of the model's own objects.
+std::vector<ex::GuessSibling> sibling_candidates(Gw2Dat& dat, const std::vector<castlemist::db::TextureShare>& shares) {
+    std::map<uint32_t, ex::GuessSibling> by_model;
+    for (const auto& s : shares)
+        for (uint32_t o : s.others) {
+            ex::GuessSibling& g = by_model[o];
+            g.model = o;
+            // The rarest shared texture names the reason (shares come rarest first).
+            if (g.users.empty() || s.models < *std::min_element(g.users.begin(), g.users.end()))
+                g.texture_file_id = s.texture_file_id;
+            g.users.push_back(s.models);
+        }
+    std::vector<ex::GuessSibling> out;
+    for (auto& [o, g] : by_model) {
+        const auto objs = appearance_objects(dat, o);
+        if (objs.empty()) continue;
+        g.name = object_label(objs[0].first, objs[0].second);
+        g.kind = castlemist::cmap::content_kind(objs[0].first)->name;
+        out.push_back(std::move(g));
+    }
+    return out;
+}
+
+// The worker's map resolution with stand-in names: "map <id>" from its Map object,
+// else its fileId.
+std::vector<ex::GuessMap> map_inputs(Gw2Dat& dat, const std::vector<castlemist::db::MapPlacement>& maps) {
+    std::vector<ex::GuessMap> out;
+    for (const auto& m : maps) {
+        ex::GuessMap g;
+        g.placements = m.placements;
+        g.entry = m.map_base_id;
+        for (uint32_t f : get_by_file_id(dat, m.map_base_id))
+            for (const castlemist::cmap::ContentRef& r : castlemist::cmap::users_of(f))
+                if (r.type == 45 && (!g.named || r.id < g.map_id)) {
+                    g.name = "map " + std::to_string(r.id);
+                    g.named = true;
+                    g.map_id = r.id;
+                }
+        if (!g.named) g.name = "map file " + std::to_string(min_file_id(dat, m.map_base_id));
+        out.push_back(std::move(g));
+    }
+    return out;
+}
+
+// The list's lookup: both clue queries at once, with the worker's limits.
+castlemist::db::ModelClues list_clues(uint32_t b) {
+    castlemist::db::ModelClueLimits lim;
+    lim.max_models = kSiblingN;
+    lim.max_maps = 64;
+    return castlemist::db::model_clues(b, lim);
+}
+
+} // namespace
+
+// The clue reader against the extractor: the same textures for every sampled model
+// (and the fixtures), the same placements for a spread of maps.
+CM_TEST(index_clues_dat, clue_reader_matches_extractor) {
+    Gw2Dat& dat = shared_dat();
+    if (!castlemist::test::gw2::ensure_template()) SKIP_NO_DATA("no struct template (set GW2_TEST_TEMPLATE)");
+    const std::shared_ptr<const nlohmann::json> tpl = castlemist::tpl::get();
+    const ex::GuessReadLimits lim = ex::index_clue_limits();
+    int models = 0, with_textures = 0, maps = 0, differ = 0;
+    std::map<std::string, int> statuses;
+    std::vector<double> t_reader, t_extractor;
+    auto check_model = [&](size_t row, const std::vector<uint8_t>& bytes) {
+        ++models;
+        std::vector<uint32_t> mine, theirs;
+        auto t = Clock::now();
+        const ex::GuessRead r = ex::read_model_textures(bytes, *tpl, mine, lim);
+        t_reader.push_back(ms_since(t));
+        t = Clock::now();
+        const bool ok = extractor_textures(bytes, *tpl, theirs);
+        t_extractor.push_back(ms_since(t));
+        ++statuses[ex::guess_read_name(r)];
+        with_textures += !mine.empty();
+        // Where the extractor has textures the reader has the same; where the reader
+        // fails the extractor has none to give either.
+        if ((r == ex::GuessRead::Ok && ok && mine != theirs) || (r != ex::GuessRead::Ok && ok && !theirs.empty())) {
+            ++differ;
+            std::printf("    model row %zu: reader %s %zu textures, extractor %zu\n", row, ex::guess_read_name(r),
+                        mine.size(), theirs.size());
+        }
+    };
+    auto check_map = [&](size_t row, const std::vector<uint8_t>& bytes) {
+        ++maps;
+        std::vector<std::pair<uint32_t, uint32_t>> mine, theirs;
+        auto t = Clock::now();
+        const ex::GuessRead r = ex::read_map_models(bytes, *tpl, mine, lim);
+        const double reader_ms = ms_since(t);
+        t = Clock::now();
+        const bool ok = extractor_placements(bytes, *tpl, theirs);
+        uint64_t placed = 0;
+        for (const auto& [f, n] : mine) placed += n;
+        std::printf("    map row %-7zu %s: %zu models, %llu placements; reader %.1f ms, parseMapProps %.1f ms\n", row,
+                    ex::guess_read_name(r), mine.size(), static_cast<unsigned long long>(placed), reader_ms,
+                    ms_since(t));
+        if (!(r == ex::GuessRead::Ok && ok && mine == theirs)) {
+            ++differ;
+            std::printf("      differs: extractor %s, %zu models\n", ok ? "ok" : "threw", theirs.size());
+        }
+    };
+    auto read = [&](size_t row, std::vector<uint8_t>& bytes) {
+        return ex::read_entry_for_guess(dat.file_info.file_path, dat.mft_data_list[row], bytes, lim) ==
+               ex::GuessRead::Ok;
+    };
+    for (uint32_t f : {233564u, 3711745u, 606166u, 3790332u, 3690380u, 1945045u, 33254u}) {
+        const size_t row = FIXTURE_ROW(dat, f, "MODL");
+        std::vector<uint8_t> b;
+        if (read(row, b)) check_model(row, b);
+    }
+    // The largest map (by placements, 2026-12), two middling ones, the smallest.
+    for (uint32_t f : {2645519u, 275474u, 2368400u, 197562u}) {
+        const size_t row = FIXTURE_ROW(dat, f, "mapc");
+        std::vector<uint8_t> b;
+        if (read(row, b)) check_map(row, b);
+    }
+    for (size_t row = 0; row < dat.mft_data_list.size(); row += 997) {
+        const MftData& e = dat.mft_data_list[row];
+        if (e.size == 0 || e.size > (64u << 20)) continue;
+        std::vector<uint8_t> b;
+        if (!read(row, b) || b.size() < 12 || std::memcmp(b.data(), "PF", 2) != 0) continue;
+        if (std::memcmp(b.data() + 8, "MODL", 4) == 0) check_model(row, b);
+        else if (std::memcmp(b.data() + 8, "mapc", 4) == 0) check_map(row, b);
+    }
+    std::printf("\n  %d models (%d with textures), %d maps, %d differ\n", models, with_textures, maps, differ);
+    for (const auto& [k, n] : statuses) std::printf("    %-12s %d\n", k.c_str(), n);
+    auto stat = [](std::vector<double> v, const char* what) {
+        if (v.empty()) return;
+        std::sort(v.begin(), v.end());
+        double sum = 0;
+        for (double x : v) sum += x;
+        std::printf("  %-22s mean %7.3f ms  median %7.3f ms  max %8.3f ms\n", what, sum / v.size(), v[v.size() / 2],
+                    v.back());
+    };
+    stat(t_reader, "textures: reader");
+    stat(t_extractor, "textures: extractor");
+    CHECK(models > 50);
+    CHECK(maps >= 4);
+    CHECK_EQ(differ, 0);
+}
+
+// What must hold of an index's clues, whatever the art: shares are rare and point at
+// other models, maps are maps, and a guess made with them is a valid tier with no tool
+// token in it. Prints how often each tier fires on the sample and how many maps have a
+// Map object to name them.
+CM_TEST(index_clues_dat, index_clues_hold_on_real_data) {
+    Gw2Dat& dat = shared_dat();
+    if (!castlemist::test::gw2::ensure_template()) SKIP_NO_DATA("no struct template (set GW2_TEST_TEMPLATE)");
+    const std::shared_ptr<const nlohmann::json> tpl = castlemist::tpl::get();
+    if (!open_clue_index(dat)) {
+        // An index built before the clue tables: it still answers, and answers no clue
+        // (the list then guesses as it did before them).
+        std::printf("\n  GW2_TEST_INDEX_DB has no clue tables: checking it answers none\n");
+        const std::vector<uint32_t> models = castlemist::db::query_base_ids("", "MODL", 0, false, false, 1000000);
+        CHECK(models.size() > 1000);
+        for (size_t i = 0; i < models.size(); i += 997) {
+            CHECK(castlemist::db::lookup(models[i]).found);
+            CHECK(castlemist::db::rare_texture_shares(models[i], kSiblingN, 32).empty());
+            size_t total = 1;
+            CHECK(castlemist::db::maps_placing(models[i], 16, &total).empty());
+            CHECK_EQ(total, size_t{0});
+        }
+        castlemist::db::bind_archive("");
+        castlemist::db::close();
+        return;
+    }
+    const double cmap_s = ensure_content_map(dat);
+    const std::vector<uint32_t> all_models = castlemist::db::query_base_ids("", "MODL", 0, false, false, 1000000);
+    const std::vector<uint32_t> all_maps = castlemist::db::query_base_ids("", "mapc", 0, false, false, 100000);
+    std::printf("\n  %zu models, %zu maps; content map %.1f s, %zu objects\n", all_models.size(), all_maps.size(), cmap_s,
+                castlemist::cmap::size());
+    CHECK(all_models.size() > 1000);
+    CHECK(all_maps.size() > 10);
+
+    size_t named_maps = 0;
+    for (uint32_t m : all_maps) {
+        bool named = false;
+        for (uint32_t f : get_by_file_id(dat, m))
+            for (const castlemist::cmap::ContentRef& r : castlemist::cmap::users_of(f)) named |= r.type == 45;
+        named_maps += named;
+    }
+    std::printf("  maps a Map object lists: %zu of %zu\n", named_maps, all_maps.size());
+
+    std::map<std::string, int> tiers_before, tiers_after;
+    int sampled = 0, with_shares = 0, with_maps = 0, changed = 0, related = 0, map_checked = 0;
+    for (size_t i = 0; i < all_models.size(); i += 97) {
+        const uint32_t b = all_models[i];
+        ++sampled;
+        const castlemist::db::ModelClues mc = list_clues(b);
+        CHECK(mc.answer == castlemist::db::ClueAnswer::Answered);
+        const auto& shares = mc.shares;
+        const auto& maps = mc.maps;
+        const size_t total = mc.map_total;
+        with_shares += !shares.empty();
+        with_maps += total != 0;
+        for (const auto& s : shares) {
+            CHECK(s.models >= 2 && s.models <= kSiblingN);
+            // Under the cutoff every other user is listed: exactly models - 1 of them.
+            CHECK_EQ(s.others.size() + 1, size_t{s.models});
+            CHECK(std::is_sorted(s.others.begin(), s.others.end()));
+            CHECK(s.texture_base_id != 0);
+            for (uint32_t o : s.others) {
+                CHECK(o != b);
+                CHECK_EQ(castlemist::db::lookup(o).container, std::string("MODL"));
+            }
+            // Review R25 L3: the relation is exact both ways -- each other model shares
+            // that texture entry back, with the same users.
+            if (related < 200 && !s.others.empty()) {
+                ++related;
+                const castlemist::db::ModelClues back = list_clues(s.others.front());
+                bool found = false;
+                for (const auto& t : back.shares)
+                    if (t.texture_base_id == s.texture_base_id) {
+                        found = true;
+                        CHECK_EQ(t.models, s.models);
+                        CHECK(std::binary_search(t.others.begin(), t.others.end(), b));
+                    }
+                if (!found && back.shares.size() < 32)
+                    std::printf("    model %u does not share texture entry %u back\n", s.others.front(),
+                                s.texture_base_id);
+                CHECK(found || back.shares.size() >= 32);  // past 32 textures the entry may not be looked at
+            }
+        }
+        CHECK(total >= maps.size());
+        for (const auto& m : maps) {
+            CHECK(m.placements >= 1);
+            CHECK_EQ(castlemist::db::lookup(m.map_base_id).container, std::string("mapc"));
+        }
+        // And a map's count is what the reader finds in the map's own bytes for the
+        // model's fileIds.
+        if (!maps.empty() && map_checked < 20) {
+            const auto& m = maps.front();
+            std::vector<uint8_t> mb;
+            std::vector<std::pair<uint32_t, uint32_t>> placed;
+            if (ex::read_entry_for_guess(dat.file_info.file_path, dat.mft_data_list[m.map_base_id - 1], mb,
+                                         ex::index_clue_limits()) == ex::GuessRead::Ok &&
+                ex::read_map_models(mb, *tpl, placed, ex::index_clue_limits()) == ex::GuessRead::Ok) {
+                ++map_checked;
+                const std::vector<uint32_t> fids = get_by_file_id(dat, b);
+                uint64_t n = 0;
+                for (const auto& [f, k] : placed)
+                    if (std::find(fids.begin(), fids.end(), f) != fids.end()) n += k;
+                CHECK_EQ(n, uint64_t{m.placements});
+            }
+        }
+        // The same answer twice.
+        const castlemist::db::ModelClues again = list_clues(b);
+        CHECK(again.shares.size() == shares.size() && again.maps.size() == maps.size() && again.map_total == total);
+        // The guess the list would show, with stand-in names.
+        std::vector<uint8_t> bytes;
+        ex::NameClues c;
+        ex::GuessRead r = ex::read_entry_for_guess(dat.file_info.file_path, dat.mft_data_list[b - 1], bytes);
+        if (r == ex::GuessRead::Ok) r = ex::read_guess_clues(bytes, *tpl, c);
+        const ex::NameGuess before = r == ex::GuessRead::Ok ? ex::guess_model_name(c) : ex::NameGuess{};
+        const ex::NameGuess after = ex::guess_with_index_clues(before, sibling_candidates(dat, shares),
+                                                               map_inputs(dat, maps), static_cast<uint32_t>(total),
+                                                               mc.map_total_capped);
+        ++tiers_before[source_name(before.source)];
+        ++tiers_after[source_name(after.source)];
+        changed += after.text != before.text;
+        CHECK(valid_tier(after));
+        CHECK(!leaks_generic_token(after.text));
+        if (!before.empty()) CHECK(!after.empty());  // the clues never take a guess away
+        if (before.source == ex::GuessSource::ArtistLabel)
+            CHECK(after.source == ex::GuessSource::ArtistLabel || after.source == ex::GuessSource::LabelAndSibling);
+    }
+    std::printf("  sample: %d models (every 97th); %d share a rare texture (N=%u), %d are placed in a map; %d guesses "
+                "change; %d shares checked both ways, %d map counts against the map's bytes\n",
+                sampled, with_shares, kSiblingN, with_maps, changed, related, map_checked);
+    for (const char* t : {"sibling", "label+sib", "label", "map", "shape", "none"})
+        std::printf("    %-9s before %5d  after %5d\n", t, tiers_before[t], tiers_after[t]);
+    // Review R25 L3: a stamped index must actually carry clues for this archive.
+    CHECK(with_shares > 0);
+    CHECK(with_maps > 0);
+    CHECK(related > 0);
+    CHECK(map_checked > 0);
+    CHECK(tiers_after["sibling"] + tiers_after["label+sib"] > 0);
+    CHECK(tiers_after["map"] > 0);
+    castlemist::db::bind_archive("");
+    castlemist::db::close();
+}
+
+// GW2_CLUE_ANALYSIS=1: the sibling tier over every model, for both candidate rules
+// (review R25 M3). A model some skin or mount skin already names is "named": its
+// sibling guess (from the other models only) is right when it names one of its own
+// objects -- a held-out check that needs no API names. Models no object names are what
+// the tier is for: how many it reaches. Both are split by whether the model has an
+// artist label (with one, AnyRare puts a sibling beside it; without one, kSiblingRule
+// decides). GW2_CLUE_SAMPLE_OUT=<path> also writes the changed guesses of a spread of
+// models (stand-in names; the report fills in API names).
+CM_TEST(index_clues_dat, sibling_tier_analysis) {
+    const char* on = std::getenv("GW2_CLUE_ANALYSIS");
+    if (!on || std::strcmp(on, "1") != 0) SKIP_OPT_IN("set GW2_CLUE_ANALYSIS=1 to run");
+    Gw2Dat& dat = shared_dat();
+    if (!castlemist::test::gw2::ensure_template()) SKIP_NO_DATA("no struct template (set GW2_TEST_TEMPLATE)");
+    const std::shared_ptr<const nlohmann::json> tpl = castlemist::tpl::get();
+    if (!open_clue_index(dat)) SKIP_NO_DATA("GW2_TEST_INDEX_DB has no clue tables (built before them: rebuild it)");
+    ensure_content_map(dat);
+    const std::vector<uint32_t> all_models = castlemist::db::query_base_ids("", "MODL", 0, false, false, 1000000);
+    // GW2_CLUE_ANALYSIS_STRIDE=<k> looks at every k-th model only.
+    size_t stride = 1;
+    if (const char* e = std::getenv("GW2_CLUE_ANALYSIS_STRIDE"); e && std::strtoul(e, nullptr, 10) > 0)
+        stride = std::strtoul(e, nullptr, 10);
+    const ex::SiblingRule rules[2] = {ex::SiblingRule::AnyRare, ex::SiblingRule::Strict};
+    struct Row {
+        int named = 0, named_hit = 0, named_right = 0, unnamed = 0, unnamed_hit = 0;
+    };
+    Row rows[2][2] = {};  // [rule][has label]
+    std::map<uint32_t, int> own_kinds;
+    std::map<std::string, int> shown;  // the tier the list shows, with kSiblingRule
+    std::FILE* out = nullptr;
+    if (const char* p = std::getenv("GW2_CLUE_SAMPLE_OUT"); p && *p) out = std::fopen(p, "wb");
+    int written = 0;
+    const auto t0 = Clock::now();
+    size_t looked = 0;
+    for (size_t i = 0; i < all_models.size(); i += stride) {
+        ++looked;
+        const uint32_t b = all_models[i];
+        const auto own = appearance_objects(dat, b);
+        for (const auto& [t, id] : own) ++own_kinds[t];
+        const castlemist::db::ModelClues mc = list_clues(b);
+        const std::vector<ex::GuessSibling> cands = sibling_candidates(dat, mc.shares);
+        // The file's own guess, for every model: the label split needs it for the
+        // coverage too, not only where a sibling is found.
+        const bool sample = out && looked % 53 == 0 && written < 400;
+        ex::NameGuess before;
+        {
+            std::vector<uint8_t> bytes;
+            ex::NameClues c;
+            ex::GuessRead r = ex::read_entry_for_guess(dat.file_info.file_path, dat.mft_data_list[b - 1], bytes);
+            if (r == ex::GuessRead::Ok) r = ex::read_guess_clues(bytes, *tpl, c);
+            if (r == ex::GuessRead::Ok) before = ex::guess_model_name(c);
+        }
+        const int labelled = before.source == ex::GuessSource::ArtistLabel ? 1 : 0;
+        for (int k = 0; k < 2; ++k) {
+            const ex::GuessSibling* best = ex::best_sibling(cands, rules[k]);
+            Row& r = rows[k][labelled];
+            if (!own.empty()) {
+                ++r.named;
+                if (best) {
+                    ++r.named_hit;
+                    for (const auto& [t, id] : own) r.named_right += best->name == object_label(t, id);
+                }
+            } else {
+                ++r.unnamed;
+                r.unnamed_hit += best != nullptr;
+            }
+        }
+        const ex::NameGuess after =
+            ex::guess_with_index_clues(before, cands, map_inputs(dat, mc.maps), static_cast<uint32_t>(mc.map_total),
+                                       mc.map_total_capped);
+        ++shown[source_name(after.source)];
+        if (sample && after.text != before.text) {
+            std::string own_s;
+            for (const auto& [t, id] : own) own_s += (own_s.empty() ? "" : ";") + object_label(t, id);
+            std::fprintf(out, "%u\t%u\t%s\t%s\t%s\t%s\t%s\t%s\n", b, min_file_id(dat, b), source_name(before.source),
+                         before.text.c_str(), source_name(after.source), after.text.c_str(), after.reason.c_str(),
+                         own_s.c_str());
+            ++written;
+        }
+    }
+    if (out) std::fclose(out);
+    std::printf("\n  %zu of %zu models in %.0f s; N = %u; objects naming them, by kind:", looked, all_models.size(),
+                ms_since(t0) / 1000.0, kSiblingN);
+    for (const auto& [t, n] : own_kinds) std::printf(" %s %d", object_label(t, 0).c_str(), n);
+    std::printf("\n  %-8s %-9s %-34s %-26s\n", "rule", "label", "named: guessed / right", "unnamed: guessed");
+    for (int k = 0; k < 2; ++k) {
+        Row all;
+        for (int l = 0; l < 3; ++l) {
+            const Row& r = l < 2 ? rows[k][l] : all;
+            if (l < 2) {
+                all.named += r.named;
+                all.named_hit += r.named_hit;
+                all.named_right += r.named_right;
+                all.unnamed += r.unnamed;
+                all.unnamed_hit += r.unnamed_hit;
+            }
+            std::printf("  %-8s %-9s %6d / %-6d of %-7d %5.1f%%   %6d of %-7d %5.1f%%   precision %5.1f%%\n",
+                        k == 0 ? "any-rare" : "strict", l == 0 ? "without" : l == 1 ? "with" : "all", r.named_hit,
+                        r.named_right, r.named, 100.0 * r.named_hit / std::max(1, r.named), r.unnamed_hit, r.unnamed,
+                        100.0 * r.unnamed_hit / std::max(1, r.unnamed),
+                        100.0 * r.named_right / std::max(1, r.named_hit));
+        }
+    }
+    std::printf("  shown (rule %s):", ex::kSiblingRule == ex::SiblingRule::Strict ? "strict" : "any-rare");
+    for (const auto& [t, n] : shown) std::printf(" %s %d", t.c_str(), n);
+    std::printf("\n");
+    if (out) std::printf("  %d changed guesses written\n", written);
+    castlemist::db::bind_archive("");
+    castlemist::db::close();
+}

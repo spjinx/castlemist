@@ -520,9 +520,15 @@ CM_TEST(world, water_copies_sources_and_names_gaps) {
     in.havk.hasSurfaceZ = true;
     in.havk.surfaceZ = -12.5f;
     in.havk.waterVolumes = 2;
+    in.havk.volumes.resize(2);   // WP07: read by field name
+    in.havk.volumes[1].name = "Pool";
+    in.havk.volumes[1].verticalRange[0] = -50;
     castlemist::model::Extractor::MapRivers::River r;
     r.name = "Brook";
     r.points = {1, 2, 3, 4, 5, 6};
+    r.guid = 0x8000000000000001ull;
+    r.properties = {{7, 9, 0}};
+    r.reaches = {{{1, 2, 3}}};
     in.rivers.rivers = {r};
     in.rivers.present = true;
     in.shore.present = true;
@@ -542,6 +548,11 @@ CM_TEST(world, water_copies_sources_and_names_gaps) {
     CHECK_EQ(w.rivers.size(), size_t(1));
     CHECK_EQ(w.rivers[0].name, std::string("Brook"));
     CHECK(w.rivers[0].points == r.points);
+    CHECK_EQ(w.rivers[0].guid, r.guid);
+    CHECK_EQ(w.rivers[0].properties.size(), size_t(1));
+    CHECK_EQ(w.rivers[0].reaches.size(), size_t(1));
+    CHECK_EQ(w.volumes.size(), size_t(2));
+    CHECK_EQ(w.volumes[1].name, std::string("Pool"));
     CHECK(w.shore.present);
     CHECK_EQ(w.shore.chains.size(), size_t(1));
     CHECK_EQ(warnings_starting(scene, "watr: waterPlaneZ has no outline"), size_t(1));
@@ -550,7 +561,8 @@ CM_TEST(world, water_copies_sources_and_names_gaps) {
              size_t(1));
     CHECK_EQ(warnings_starting(scene, "watr: 1 waterSurfaces"), size_t(1));
     CHECK_EQ(warnings_starting(scene, "rive: 1 rivers"), size_t(1));
-    CHECK_EQ(warnings_starting(scene, "havk: 2 waterVolumes not read"), size_t(1));
+    CHECK_EQ(warnings_starting(scene, "havk: 2 waterVolumes read as stored"), size_t(1));   // WP07
+    CHECK_EQ(warnings_starting(scene, "havk: 2 waterVolumes not read"), size_t(0));
     CHECK_EQ(warnings_starting(scene, "env: 6 water presets"), size_t(1));
     CHECK_EQ(warnings_starting(scene, "watr: V0 not read"), size_t(0));
     CHECK_EQ(warnings_starting(scene, "water: watr waterPlaneZ"), size_t(0));   // the two heights agree
@@ -687,10 +699,28 @@ CM_TEST(world, missing_template_throws) {
 CM_TEST(world, unread_chunk_warnings_skip_consumed_and_dedupe) {
     const std::vector<std::pair<std::string, uint16_t>> chunks = {
         {"parm", 1}, {"trn", 2}, {"prp2", 3}, {"havk", 4}, {"env", 5}, {"watr", 1}, {"shor", 1}, {"rive", 1},
-        {"zon2", 22}, {"zon2", 22}, {"dcal", 10}};
+        {"zon2", 22}, {"zon2", 22}, {"dcal", 10}, {"trni", 3}};
     const auto w = castlemist::world::unread_chunk_warnings(chunks);
-    CHECK_EQ(w.size(), size_t(1));   // zon2 is read by the zones section (zones.h)
-    CHECK_EQ(w[0], std::string("chunk dcal v10 not read"));
+    CHECK_EQ(w.size(), size_t(1));   // zon2 is read by the zones section (zones.h), dcal by WP13's decals
+    CHECK_EQ(w[0], std::string("chunk trni v3 not read"));
+}
+
+// WP07: laye, lght and cube are read (they were listed as not read before); the coverage block lists
+// every distinct (fourcc, version) once, read or unread, with the planned owner of an unread one.
+CM_TEST(world, chunk_coverage_marks_read_and_unread) {
+    const std::vector<std::pair<std::string, uint16_t>> chunks = {
+        {"parm", 0}, {"laye", 1}, {"lght", 19}, {"cube", 4}, {"dcal", 10}, {"dcal", 10}, {"trni", 3}};
+    CHECK_EQ(castlemist::world::unread_chunk_warnings(chunks).size(), size_t(1));   // trni (WP13 reads dcal)
+    const auto c = castlemist::world::chunk_coverage(chunks);
+    CHECK_EQ(c.size(), size_t(6));
+    CHECK_EQ(c[1].fourcc, std::string("laye"));
+    CHECK_EQ(c[1].status, std::string("read"));
+    CHECK_EQ(c[2].status, std::string("read"));
+    CHECK_EQ(c[3].status, std::string("read"));
+    CHECK_EQ(c[4].status, std::string("read"));   // WP13: dcal, msn, area, audi and surf are read
+    CHECK_EQ(c[4].owner, std::string("load_world"));
+    CHECK_EQ(c[5].status, std::string("unread"));
+    CHECK_EQ(c[5].owner, std::string(""));
 }
 
 // ---- world-materials additions (raw fields kept as stored) ----

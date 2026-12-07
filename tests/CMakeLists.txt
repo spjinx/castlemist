@@ -17,15 +17,64 @@ target_include_directories(castlemist_test_framework
     PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/framework")
 
 # -----------------------------------------------------------------------------
+# castlemist_add_checked_test(<name> EXIT <code> COMMAND <program> [args...])
+#
+# A CTest entry whose exit code is checked as well as its output: the program runs
+# under tests/expect_exit.cmake, which passes its output on only when it exits with
+# <code>. PASS_REGULAR_EXPRESSION alone ignores the exit code, so every entry that
+# sets one is registered through here (checked at the end of this file). <program>
+# is a path or a generator expression, not a bare target name.
+# -----------------------------------------------------------------------------
+function(castlemist_add_checked_test name)
+    cmake_parse_arguments(ARG "" "EXIT" "COMMAND" ${ARGN})
+    if (NOT DEFINED ARG_EXIT OR NOT ARG_COMMAND)
+        message(FATAL_ERROR "castlemist_add_checked_test(${name}): EXIT and COMMAND are required")
+    endif()
+    add_test(NAME ${name}
+             COMMAND "${CMAKE_COMMAND}" "-DEXPECT_EXIT=${ARG_EXIT}" "-DLOG=${CMAKE_BINARY_DIR}/expect_exit/${name}.log"
+                     -P "${PROJECT_SOURCE_DIR}/tests/expect_exit.cmake" -- ${ARG_COMMAND})
+    set_property(GLOBAL APPEND PROPERTY CASTLEMIST_CHECKED_TESTS ${name})
+endfunction()
+
+# -----------------------------------------------------------------------------
+# castlemist_add_harness_ctest(<ctest name> <target> [TIMEOUT <s>] [ARGS <args...>]
+#                              [REPEATS <group.name...>])
+#
+# One CTest entry that runs a cm_test_* executable. CM_TEST_NAME keys its gate
+# report (tests/framework/test_main.cpp), and gate_config.json lists it, so the
+# gate runner can tell a run that wrote no report (a crash, a timeout) from one
+# that passed, and check that the entries of one executable run each of its cases
+# exactly once. REPEATS names the cases this entry deliberately runs a second time
+# (a case another entry also runs); any other case run twice fails the gate.
+# -----------------------------------------------------------------------------
+function(castlemist_add_harness_ctest name target)
+    cmake_parse_arguments(ARG "" "TIMEOUT" "ARGS;REPEATS" ${ARGN})
+    if (NOT ARG_TIMEOUT)
+        set(ARG_TIMEOUT 120)
+    endif()
+    add_test(NAME ${name} COMMAND ${target} ${ARG_ARGS})
+    set_tests_properties(${name} PROPERTIES TIMEOUT ${ARG_TIMEOUT} ENVIRONMENT "CM_TEST_NAME=${name}")
+    castlemist_gate_harness(${name} ${target} ARGS ${ARG_ARGS} REPEATS ${ARG_REPEATS})
+endfunction()
+
+# -----------------------------------------------------------------------------
 # castlemist_add_test(<layer> SOURCES <files...> DEPS <targets...>
-#                             [PRIVATE_HEADERS <dirs...>])
+#                             [PRIVATE_HEADERS <dirs...>] [NO_CTEST]
+#                             [GATE_EXEMPT <reason>])
 #
 # PRIVATE_HEADERS grants access to a layer's internal headers (internal.h,
 # detail/state.h, detail/app_state.h) for the tests that exercise the seams
-# between a layer's own files.
+# between a layer's own files. NO_CTEST builds the executable without the
+# default one-entry registration, for a layer split over several entries.
+#
+# Every executable built here is declared to the gate (gate_config.json "targets")
+# whether or not it registers an entry, so one that has no harness entry at all
+# fails the gate's coverage check instead of dropping out of it. GATE_EXEMPT is
+# for an executable whose cases are not product tests (the gate's own self-test,
+# whose cases skip and fail on purpose); the reason is recorded in the report.
 # -----------------------------------------------------------------------------
 function(castlemist_add_test layer)
-    cmake_parse_arguments(ARG "" "" "SOURCES;DEPS;PRIVATE_HEADERS" ${ARGN})
+    cmake_parse_arguments(ARG "NO_CTEST" "GATE_EXEMPT" "SOURCES;DEPS;PRIVATE_HEADERS" ${ARGN})
     set(_target cm_test_${layer})
 
     add_executable(${_target} ${ARG_SOURCES})
@@ -35,15 +84,88 @@ function(castlemist_add_test layer)
         target_include_directories(${_target} PRIVATE ${ARG_PRIVATE_HEADERS})
     endif()
     set_target_properties(${_target} PROPERTIES FOLDER "castlemist/tests")
+    castlemist_gate_target(${_target} "${ARG_GATE_EXEMPT}")
 
-    add_test(NAME ${layer} COMMAND ${_target})
-    set_tests_properties(${layer} PROPERTIES TIMEOUT 120)
+    if (NOT ARG_NO_CTEST)
+        castlemist_add_harness_ctest(${layer} ${_target})
+    endif()
 endfunction()
+
+# The harness's gate rules (tests/test_gate_selftest.cpp). Each entry fixes its own gate and
+# clears the real-data and gate variables, so it means the same in a hand run and in either
+# gate. Each checks the exit code (castlemist_add_checked_test) and the harness's own message,
+# so neither a crash nor a wrong exit code can pass for the expected outcome.
+castlemist_add_test(gate_selftest NO_CTEST SOURCES test_gate_selftest.cpp
+    GATE_EXEMPT "the gate's own self-test: its cases skip and fail on purpose; run by gate_selftest_*")
+set(_cm_gate_clear "CM_TEST_REPORT_DIR=" "CM_TEST_ALLOW_SKIPS=" "CM_TEST_NAME=" "CM_TEST_RUN_ID="
+                   "GW2_TEST_DAT=" "GW2_TEST_INDEX_DB=" "GW2_TEST_TEMPLATE=" "GW2_BINK_DLL=" "GW2_TEST_ARCDPS_LOG=")
+function(_cm_gate_selftest name gate exit regex)
+    castlemist_add_checked_test(gate_selftest_${name} EXIT ${exit}
+        COMMAND "$<TARGET_FILE:cm_test_gate_selftest>" ${ARGN})
+    set_tests_properties(gate_selftest_${name} PROPERTIES TIMEOUT 30
+        ENVIRONMENT "${_cm_gate_clear};CM_TEST_GATE=${gate}" PASS_REGULAR_EXPRESSION "${regex}")
+endfunction()
+# Hand runs keep their behaviour: skips pass, a filter that matches nothing passes.
+_cm_gate_selftest(hand_run_skips_pass "" 0 "1 passed, 0 failed, 4 skipped")
+_cm_gate_selftest(hand_run_zero_match_passes "" 0 "0 passed, 0 failed, 0 skipped" no_such_case)
+_cm_gate_selftest(datafree_accepts_data "datafree" 0 "1 passed, 0 failed, 2 skipped"
+    --group=pass --group=data --group=optin)
+_cm_gate_selftest(realdata_accepts_optin "realdata" 0 "1 passed, 0 failed, 1 skipped" --group=pass --group=optin)
+# The red paths.
+_cm_gate_selftest(datafree_rejects_plain "datafree" 1
+    "UNEXPECTED: a plain skip fails the datafree gate.*FAIL: 1 unexpected skip" --group=plain)
+_cm_gate_selftest(realdata_rejects_data "realdata" 1
+    "UNEXPECTED: a data skip fails the realdata gate.*FAIL: 1 unexpected skip" --group=data)
+_cm_gate_selftest(datafree_rejects_device "datafree" 1
+    "UNEXPECTED: a device skip fails the datafree gate" --group=device)
+_cm_gate_selftest(datafree_rejects_zero_match "datafree" 1
+    "FAIL: the selection .* matches no case of 5" no_such_case)
+_cm_gate_selftest(hand_run_require_match "" 1
+    "FAIL: the selection .* matches no case of 5" --require-match --group=no_such_group)
+# Each selector on its own: one live and one dead filter still fails, and so does an
+# exclusion that names nothing.
+_cm_gate_selftest(datafree_rejects_dead_selector "datafree" 1
+    "FAIL: the filter \"no_such_case\" matches no case that is not excluded" pass.passes no_such_case)
+_cm_gate_selftest(datafree_rejects_dead_exclusion "datafree" 1
+    "FAIL: --exclude-group=no_such_group names no registered group" --group=pass --exclude-group=no_such_group)
+_cm_gate_selftest(hand_run_rejects_empty_selector "" 2 "empty value for --group=" --group=)
+_cm_gate_selftest(hand_run_rejects_unknown_option "" 2 "unknown option --no-such-option" --no-such-option)
+_cm_gate_selftest(datafree_rejects_data_env "datafree" 3
+    "gate error: GW2_TEST_DAT is set in the data-free gate" --group=pass)
+set_tests_properties(gate_selftest_datafree_rejects_data_env PROPERTIES
+    ENVIRONMENT "${_cm_gate_clear};CM_TEST_GATE=datafree;GW2_TEST_DAT=C:/nowhere/Gw2.dat")
+_cm_gate_selftest(datafree_rejects_arcdps_env "datafree" 3
+    "gate error: GW2_TEST_ARCDPS_LOG is set in the data-free gate" --group=pass)
+set_tests_properties(gate_selftest_datafree_rejects_arcdps_env PROPERTIES
+    ENVIRONMENT "${_cm_gate_clear};CM_TEST_GATE=datafree;GW2_TEST_ARCDPS_LOG=C:/nowhere/log.zevtc")
+_cm_gate_selftest(datafree_setup_failure_is_an_error "datafree" 3
+    "gate error: process setup fails_when_asked failed" --group=pass)
+set_tests_properties(gate_selftest_datafree_setup_failure_is_an_error PROPERTIES
+    ENVIRONMENT "${_cm_gate_clear};CM_TEST_GATE=datafree;CM_SELFTEST_FAIL_SETUP=1")
+# A report that cannot be written (its folder is a file) exits 4, whatever the cases did.
+file(MAKE_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/gate_selftest")
+file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/gate_selftest/not_a_dir" "")
+_cm_gate_selftest(datafree_report_write_failure "datafree" 4
+    "FAIL: the gate report .* could not be written" --group=pass)
+set_tests_properties(gate_selftest_datafree_report_write_failure PROPERTIES
+    ENVIRONMENT "${_cm_gate_clear};CM_TEST_GATE=datafree;CM_TEST_NAME=selftest;CM_TEST_REPORT_DIR=${CMAKE_CURRENT_BINARY_DIR}/gate_selftest/not_a_dir")
+# A report whose rename can never succeed (a folder holds its name) exits 4 too: the
+# transient-lock retry (replace_file_retrying) gives up at once for it, saying why.
+file(MAKE_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/gate_selftest/blocked/blocked.json")
+_cm_gate_selftest(datafree_report_rename_failure "datafree" 4
+    "FAIL: the gate report .*blocked.json could not be written \\(renaming .*blocked.json.tmp failed: .*a folder or read-only"
+    --group=pass)
+set_tests_properties(gate_selftest_datafree_report_rename_failure PROPERTIES
+    ENVIRONMENT "${_cm_gate_clear};CM_TEST_GATE=datafree;CM_TEST_NAME=blocked;CM_TEST_REPORT_DIR=${CMAKE_CURRENT_BINARY_DIR}/gate_selftest/blocked")
 
 castlemist_add_test(native
     SOURCES test_native_method0.cpp test_native_amat.cpp test_native_pose.cpp
-            test_native_dat_lookup.cpp test_native_materials.cpp
+            test_native_dat_lookup.cpp test_native_materials.cpp test_native_dxbc_ir.cpp
+            test_native_granny_anim.cpp test_native_granny_animhash.cpp
     DEPS    castlemist::native)
+# test_native_dxbc_ir reads the shader fixtures under tests/data/amat (no Gw2.dat).
+target_compile_definitions(cm_test_native PRIVATE
+    CM_TEST_DATA_DIR="${CMAKE_CURRENT_SOURCE_DIR}/data")
 
 castlemist_add_test(core
     SOURCES test_core_bytes.cpp
@@ -62,22 +184,36 @@ castlemist_add_test(format
 
 castlemist_add_test(character
     SOURCES test_character_key_store.cpp
+            test_character_key_vault.cpp
+            test_character_key_source.cpp
             test_character_http.cpp
             test_character_api.cpp
             test_character_resolver.cpp
             test_character_manifest_json.cpp
             test_character_look_store.cpp
-    DEPS    castlemist::character ext::json)
+    DEPS    castlemist::character ext::json crypt32)
 target_compile_definitions(cm_test_character PRIVATE
-    CM_TEST_DATA_DIR="${CMAKE_CURRENT_SOURCE_DIR}/data")
+    CM_TEST_DATA_DIR="${CMAKE_CURRENT_SOURCE_DIR}/data"
+    CM_TEST_SCRATCH_DIR="${CMAKE_CURRENT_BINARY_DIR}/fs_sandbox")   # key_vault: synthetic keys under the build tree
 
 castlemist_add_test(db
-    SOURCES test_db_index.cpp test_db_type_names.cpp test_db_data_status.cpp
+    SOURCES test_db_index.cpp test_db_type_names.cpp test_db_data_status.cpp test_db_index_builder.cpp
     DEPS    castlemist::db ext::sqlite)
+# The abrupt-exit tests start this and kill it (review R20 #14).
+add_executable(cm_index_child index_child_main.cpp)
+target_link_libraries(cm_index_child PRIVATE castlemist::db ext::sqlite)
+castlemist_link_runtime(cm_index_child)
+set_target_properties(cm_index_child PROPERTIES FOLDER "castlemist/tests")
+add_dependencies(cm_test_db cm_index_child)
+target_compile_definitions(cm_test_db PRIVATE CM_INDEX_CHILD_EXE="$<TARGET_FILE:cm_index_child>")
+# ~70 s alone (the index_db open/close stress test and fsync-backed generation tests);
+# give it room when other builds share the machine.
+set_tests_properties(db PROPERTIES TIMEOUT 600)
 
 castlemist_add_test(media
-    SOURCES test_media_audio.cpp
-    DEPS    castlemist::media)
+    SOURCES test_media_audio.cpp test_media_bink.cpp
+    DEPS    castlemist::media
+    PRIVATE_HEADERS "${PROJECT_SOURCE_DIR}/src/media")
 
 castlemist_add_test(extract
     SOURCES test_extract_classify.cpp
@@ -85,30 +221,59 @@ castlemist_add_test(extract
             test_extract_material_slots.cpp
             test_extract_material_edit.cpp
             test_extract_model_load.cpp
+            test_extract_lod_view.cpp
+            test_extract_name_guess.cpp
+            test_extract_name_guess_reader.cpp
     DEPS    castlemist::extract
     PRIVATE_HEADERS "${PROJECT_SOURCE_DIR}/src/extract")
 
 # End-to-end extraction against a real Gw2.dat. Skips itself when the archive is
 # absent, so it is safe to leave enabled; GW2_TEST_DAT overrides the location.
-castlemist_add_test(dat
-    SOURCES test_extract_dat.cpp test_exportgltf_world_dat.cpp
+#
+# One executable, four CTest entries by group, so the Real Data gate can run them
+# side by side and each gets a limit sized to it. The single 600 s entry overran on
+# 2026-12-05; measured that day on a loaded machine: dat_extract 332 s,
+# dat_world_export 347 s, dat_bink 4 s. dat_index_clues (the
+# index's name-guess clues; it builds a content map) took 238 s alone on 2026-12-06.
+# dat_extract takes every group the others do not name, so a new group is never left
+# unregistered.
+castlemist_add_test(dat NO_CTEST
+    SOURCES test_extract_dat.cpp test_exportgltf_world_dat.cpp test_media_bink_dat.cpp test_extract_name_guess_dat.cpp
     DEPS    castlemist::extract castlemist::exportgltf castlemist::world castlemist::fxsim ext::json ext::stb)
-set_tests_properties(dat PROPERTIES TIMEOUT 600)
+castlemist_add_harness_ctest(dat_extract cm_test_dat TIMEOUT 1200
+    ARGS --exclude-group=world_export_dat --exclude-group=bink_dat --exclude-group=index_clues_dat)
+castlemist_add_harness_ctest(dat_world_export cm_test_dat TIMEOUT 1500
+    ARGS --require-match --group=world_export_dat)
+castlemist_add_harness_ctest(dat_bink cm_test_dat TIMEOUT 300
+    ARGS --require-match --group=bink_dat)
+castlemist_add_harness_ctest(dat_index_clues cm_test_dat TIMEOUT 900
+    ARGS --require-match --group=index_clues_dat)
 # world_export_dat.spirit_vale runs tools/world/validate_manifest.py from the source tree.
 target_compile_definitions(cm_test_dat PRIVATE CM_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
-# long_path.h's remove_tree: the Spirit Vale export now holds paths past MAX_PATH.
-target_include_directories(cm_test_dat PRIVATE "${PROJECT_SOURCE_DIR}/src/exportgltf")
+# long_path.h's remove_tree: the Spirit Vale export now holds paths past MAX_PATH;
+# bink_search.h: the data-free gate's guard on the Bink runtime search.
+target_include_directories(cm_test_dat PRIVATE "${PROJECT_SOURCE_DIR}/src/exportgltf" "${PROJECT_SOURCE_DIR}/src/media")
 
 castlemist_add_test(world
     SOURCES test_world.cpp test_world_walk.cpp test_world_stream.cpp test_world_materials.cpp test_world_cells.cpp test_world_bake.cpp
-            test_world_zones.cpp
+            test_world_zones.cpp test_world_homestead.cpp test_world_chunks.cpp
     DEPS    castlemist::world)
 
 # World-layer tests against a real Gw2.dat; skip when it is absent.
-castlemist_add_test(world_dat
+#
+# Three CTest entries by case name. The single 900 s entry overran on 2026-12-05 (910 s);
+# measured the same day on a loaded machine, all 36 cases took 1578 s: zones_* and
+# zon2_* 458 s, materials_* and water_* 538 s, the rest 582 s.
+# world_dat takes every case the other two do not name.
+castlemist_add_test(world_dat NO_CTEST
     SOURCES test_world_dat.cpp
     DEPS    castlemist::world castlemist::extract)
-set_tests_properties(world_dat PROPERTIES TIMEOUT 900)
+castlemist_add_harness_ctest(world_dat_zones cm_test_world_dat TIMEOUT 1500
+    ARGS --require-match world_dat.zones_ world_dat.zon2_)
+castlemist_add_harness_ctest(world_dat_materials_water cm_test_world_dat TIMEOUT 1500
+    ARGS --require-match world_dat.materials_ world_dat.water_)
+castlemist_add_harness_ctest(world_dat cm_test_world_dat TIMEOUT 1500
+    ARGS --exclude=world_dat.zones_ --exclude=world_dat.zon2_ --exclude=world_dat.materials_ --exclude=world_dat.water_)
 # T3D reference numbers (tools/world/README.md), read in place.
 target_compile_definitions(cm_test_world_dat PRIVATE
     CM_WORLD_REF_DIR="${PROJECT_SOURCE_DIR}/tests/world_ref")
@@ -133,13 +298,93 @@ castlemist_add_test(fxsim
 castlemist_add_test(skillfx
     SOURCES test_skillfx.cpp
     DEPS    castlemist::skillfx ext::json ext::stb)
+# R1 (2026-12-04): skillfx-export's pairing routing and stored-table reading through gw2dat_cli itself.
+# --dry-run stops before the dat loads, so these need no Gw2.dat. The skillfx test writes the table
+# (sfx::pairings_table, what evtc-pairs prints) that skillfx_cli_table_apply reads back.
+set(_cm_sfx_dir "${CMAKE_BINARY_DIR}/skillfx_cli")
+target_compile_definitions(cm_test_skillfx PRIVATE CM_SKILLFX_CLI_TABLE="${_cm_sfx_dir}/table.json"
+                                                   CM_SKILLFX_CLI_DIR="${_cm_sfx_dir}")
+set_tests_properties(skillfx PROPERTIES FIXTURES_SETUP skillfx_table)
+if (CASTLEMIST_BUILD_TOOLS)
+    file(WRITE "${_cm_sfx_dir}/pairs_only.json"
+        "{\"ok\":true,\"pairs\":[{\"skill\":41258,\"name\":\"x\",\"count\":2,\"guid\":\"202122232425262728292a2b2c2d2e2f\",\"on_other\":0}]}
+")
+    file(WRITE "${_cm_sfx_dir}/bad_skill.json"
+        "{\"pairs\":[{\"skill\":4294967297,\"count\":2,\"guid\":\"202122232425262728292a2b2c2d2e2f\"}]}
+")
+    # Each through castlemist_add_checked_test: exit 0 for a result, 1 for an {"ok":false} error.
+    set(_cm_sfx "$<TARGET_FILE:gw2dat_cli>" skillfx-export --seed 41258 --out "${_cm_sfx_dir}/out" --dry-run)
+    castlemist_add_checked_test(skillfx_cli_logs_mean_apply EXIT 0 COMMAND ${_cm_sfx} --logs "${_cm_sfx_dir}")
+    set_tests_properties(skillfx_cli_logs_mean_apply PROPERTIES
+        PASS_REGULAR_EXPRESSION "\"pairings\":\"apply\",\"source\":\"logs\"")
+    castlemist_add_checked_test(skillfx_cli_off_ignores_logs EXIT 0 COMMAND ${_cm_sfx} --pairings off --logs "${_cm_sfx_dir}")
+    set_tests_properties(skillfx_cli_off_ignores_logs PROPERTIES
+        PASS_REGULAR_EXPRESSION "\"pairings\":\"off\",\"source\":\"none\"")
+    castlemist_add_checked_test(skillfx_cli_table_apply EXIT 0 COMMAND ${_cm_sfx} --pairings-file "${_cm_sfx_dir}/table.json")
+    set_tests_properties(skillfx_cli_table_apply PROPERTIES FIXTURES_REQUIRED skillfx_table
+        PASS_REGULAR_EXPRESSION "\"pairings\":\"apply\",\"source\":\"pairings-file\",\"table\":{\"log_names\":1,\"observed_effects\":4,\"observed_effects_complete\":true,\"origin\":\"pairings-file\",\"pairs\":2}")
+    castlemist_add_checked_test(skillfx_cli_pairs_only_table EXIT 0
+             COMMAND ${_cm_sfx} --pairings validate --pairings-file "${_cm_sfx_dir}/pairs_only.json")
+    set_tests_properties(skillfx_cli_pairs_only_table PROPERTIES
+        PASS_REGULAR_EXPRESSION "\"pairings\":\"validate\",\"source\":\"pairings-file\",\"table\":{\"log_names\":0,\"observed_effects\":0,\"observed_effects_complete\":false,")
+    castlemist_add_checked_test(skillfx_cli_table_rejects_bad_value EXIT 1
+             COMMAND ${_cm_sfx} --pairings apply --pairings-file "${_cm_sfx_dir}/bad_skill.json")
+    set_tests_properties(skillfx_cli_table_rejects_bad_value PROPERTIES
+        PASS_REGULAR_EXPRESSION "\"error\":\"--pairings-file: pairings file: pair 0: .*skill.* is out of range [(]0[.][.]4294967295[)]: 4294967297\",\"ok\":false")
+    # R3: the real commands end to end on the synthetic pack and log cm_test_skillfx writes (--packs-dir: no
+    # dat, no network): evtc-pairs --out, then apply and validate from the raw logs and from the stored table.
+    add_test(NAME skillfx_cli_round_trip
+             COMMAND "${CMAKE_COMMAND}" "-DCLI=$<TARGET_FILE:gw2dat_cli>" "-DDIR=${_cm_sfx_dir}"
+                     -P "${PROJECT_SOURCE_DIR}/tests/skillfx_cli_round_trip.cmake")
+    set_tests_properties(skillfx_cli_round_trip PROPERTIES FIXTURES_REQUIRED skillfx_table)
+    # R5: cross-pack refs on packs whose base ids do not follow their fileIds (cntc_manifest.json), and the
+    # manifest's checks; --packs-dir with --dat or --index is an error for both commands, dry run included.
+    add_test(NAME skillfx_cli_multi_pack
+             COMMAND "${CMAKE_COMMAND}" "-DCLI=$<TARGET_FILE:gw2dat_cli>" "-DDIR=${_cm_sfx_dir}"
+                     -P "${PROJECT_SOURCE_DIR}/tests/skillfx_cli_multi_pack.cmake")
+    set_tests_properties(skillfx_cli_multi_pack PROPERTIES FIXTURES_REQUIRED skillfx_table)
+    castlemist_add_checked_test(skillfx_cli_packs_need_manifest EXIT 1
+             COMMAND "$<TARGET_FILE:gw2dat_cli>" skillfx-export --packs-dir "${_cm_sfx_dir}/packs_no_manifest" --seed 41258
+                     --out "${_cm_sfx_dir}/out_no_manifest")
+    set_tests_properties(skillfx_cli_packs_need_manifest PROPERTIES FIXTURES_REQUIRED skillfx_table
+        PASS_REGULAR_EXPRESSION "\"error\":\"--packs-dir: no cntc_manifest.json")
+    castlemist_add_checked_test(skillfx_cli_packs_manifest_size EXIT 1
+             COMMAND "$<TARGET_FILE:gw2dat_cli>" skillfx-export --packs-dir "${_cm_sfx_dir}/packs_bad_size" --seed 41258
+                     --out "${_cm_sfx_dir}/out_bad_size")
+    set_tests_properties(skillfx_cli_packs_manifest_size PROPERTIES FIXTURES_REQUIRED skillfx_table
+        PASS_REGULAR_EXPRESSION "\"error\":\"--packs-dir: cntc_1.bin has [0-9]+ bytes, cntc_manifest.json says 7\"")
+    # R6 SFX2: the stray-pack scan covers every u32 name (ten digits included) and canonical spelling.
+    castlemist_add_checked_test(skillfx_cli_packs_stray_ten_digits EXIT 1
+             COMMAND "$<TARGET_FILE:gw2dat_cli>" skillfx-export --packs-dir "${_cm_sfx_dir}/packs_stray10" --seed 41258
+                     --out "${_cm_sfx_dir}/out_stray10")
+    set_tests_properties(skillfx_cli_packs_stray_ten_digits PROPERTIES FIXTURES_REQUIRED skillfx_table
+        PASS_REGULAR_EXPRESSION "\"error\":\"--packs-dir: cntc_1000000000.bin is not in cntc_manifest.json\"")
+    castlemist_add_checked_test(skillfx_cli_packs_stray_leading_zero EXIT 1
+             COMMAND "$<TARGET_FILE:gw2dat_cli>" skillfx-export --packs-dir "${_cm_sfx_dir}/packs_stray_zero" --seed 41258
+                     --out "${_cm_sfx_dir}/out_stray_zero")
+    set_tests_properties(skillfx_cli_packs_stray_leading_zero PROPERTIES FIXTURES_REQUIRED skillfx_table
+        PASS_REGULAR_EXPRESSION "\"error\":\"--packs-dir: cntc_01.bin is not in cntc_manifest.json\"")
+    castlemist_add_checked_test(skillfx_cli_packs_with_dat EXIT 1
+             COMMAND ${_cm_sfx} --packs-dir "${_cm_sfx_dir}/packs" --dat missing.dat)
+    set_tests_properties(skillfx_cli_packs_with_dat PROPERTIES
+        PASS_REGULAR_EXPRESSION "\"error\":\"--packs-dir replaces --dat and --index; pass one source\",\"ok\":false")
+    castlemist_add_checked_test(skillfx_cli_pairs_packs_with_index EXIT 1
+             COMMAND "$<TARGET_FILE:gw2dat_cli>" evtc-pairs --packs-dir "${_cm_sfx_dir}/packs" --index missing.db --seed 41258
+                     --logs "${_cm_sfx_dir}/logs")
+    set_tests_properties(skillfx_cli_pairs_packs_with_index PROPERTIES
+        PASS_REGULAR_EXPRESSION "\"error\":\"--packs-dir replaces --dat and --index; pass one source\",\"ok\":false")
+    castlemist_add_checked_test(skillfx_cli_validate_needs_source EXIT 1 COMMAND ${_cm_sfx} --pairings validate)
+    set_tests_properties(skillfx_cli_validate_needs_source PROPERTIES
+        PASS_REGULAR_EXPRESSION "\"error\":\"--pairings validate[|]apply needs --logs DIR or --pairings-file FILE\",\"ok\":false")
+endif()
 
 castlemist_add_test(exportgltf
     SOURCES test_exportgltf_writer.cpp test_exportgltf_vrchat.cpp test_exportgltf_sky.cpp
-            test_exportgltf_world.cpp
+            test_exportgltf_world.cpp test_exportgltf_write_atomic.cpp test_world_audio.cpp
     DEPS    castlemist::exportgltf ext::json
     PRIVATE_HEADERS "${PROJECT_SOURCE_DIR}/src/exportgltf")
-target_compile_definitions(cm_test_exportgltf PRIVATE CM_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
+target_compile_definitions(cm_test_exportgltf PRIVATE CM_SOURCE_DIR="${PROJECT_SOURCE_DIR}"
+    CM_TEST_SCRATCH_DIR="${CMAKE_CURRENT_BINARY_DIR}/fs_sandbox")   # filesystem tests run under the build tree
 
 # The world export's test fixture writer (sub-project 4): cm_world_export_fixture
 # <dir> [--probe-only] writes probe.glb only, or (default) the whole synthetic
@@ -149,9 +394,67 @@ target_link_libraries(cm_world_export_fixture PRIVATE castlemist::exportgltf)
 castlemist_link_runtime(cm_world_export_fixture)
 set_target_properties(cm_world_export_fixture PROPERTIES FOLDER "castlemist/tests")
 
+# The research export's fixture writer (G2-T10): cm_research_fixture <dir> [--metres]
+# writes the synthetic character's research .glb, its sidecar and expected.json
+# (tests/research_synthetic.h) for the Blender research ctests below.
+add_executable(cm_research_fixture tools/research_fixture.cpp)
+target_link_libraries(cm_research_fixture PRIVATE castlemist::ripper castlemist::character ext::json)
+castlemist_link_runtime(cm_research_fixture)
+set_target_properties(cm_research_fixture PROPERTIES FOLDER "castlemist/tests")
+
+# cm_granny_animhash: the Granny decoder's real-data equivalence harness (N7, R19 M5).
+# Development tooling, never shipped and not part of gw2dat_cli (decision N5); see
+# tests/tools/granny_animhash.cpp. Its argument checks run before the archive is
+# opened, so the cases below need no Gw2.dat. Each is a usage error (exit 2), checked
+# through castlemist_add_checked_test so a wrong exit code cannot pass on the message.
+add_executable(cm_granny_animhash tools/granny_animhash.cpp)
+target_link_libraries(cm_granny_animhash PRIVATE castlemist::native ext::json)
+castlemist_link_runtime(cm_granny_animhash)
+set_target_properties(cm_granny_animhash PROPERTIES FOLDER "castlemist/tests")
+file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/animhash_bad_ids.txt" "65\n3559\n-4500\n")
+foreach(_case IN ITEMS "step0;--step;0;--step must be at least 1"
+                       "stepsign;--step;-1;--step \"-1\" is not a plain unsigned decimal"
+                       "noids;--ids;${CMAKE_CURRENT_BINARY_DIR}/animhash_no_such_file.txt;cannot read --ids file"
+                       "badids;--ids;${CMAKE_CURRENT_BINARY_DIR}/animhash_bad_ids.txt;line 3")
+    list(GET _case 0 _name)
+    list(GET _case 1 _flag)
+    list(GET _case 2 _value)
+    list(GET _case 3 _expect)
+    castlemist_add_checked_test(granny_animhash_args_${_name} EXIT 2
+        COMMAND "$<TARGET_FILE:cm_granny_animhash>" --dat no_such.dat --template no_such.json ${_flag} ${_value})
+    set_tests_properties(granny_animhash_args_${_name} PROPERTIES
+        PASS_REGULAR_EXPRESSION "${_expect}" FAIL_REGULAR_EXPRESSION "cannot load --dat" TIMEOUT 60)
+endforeach()
+
+# character-assemble refuses invalid mode combinations before it opens the dat (R3).
+if (CASTLEMIST_BUILD_TOOLS)  # gw2dat_cli (tools/ is added after tests/)
+    castlemist_add_checked_test(cli_character_assemble_modes EXIT 0
+             COMMAND "${CMAKE_COMMAND}" -DCLI=$<TARGET_FILE:gw2dat_cli>
+                     -DDIR=${CMAKE_BINARY_DIR}/cli_character_assemble_modes
+                     -P "${PROJECT_SOURCE_DIR}/tests/cli/character_assemble_modes.cmake")
+    set_tests_properties(cli_character_assemble_modes PROPERTIES
+        PASS_REGULAR_EXPRESSION "MODES OK" FAIL_REGULAR_EXPRESSION "MODES FAIL" TIMEOUT 300)
+    # KEY1: the protected API key store through the CLI (keys, --key-name, --plain-keys), in a
+    # scratch folder given by CASTLEMIST_KEY_DIR; synthetic keys, offline.
+    castlemist_add_checked_test(cli_keys_store EXIT 0
+             COMMAND "${CMAKE_COMMAND}" -DCLI=$<TARGET_FILE:gw2dat_cli>
+                     -DDIR=${CMAKE_BINARY_DIR}/tests/fs_sandbox/cli_keys_store
+                     -P "${PROJECT_SOURCE_DIR}/tests/cli/keys_store.cmake")
+    set_tests_properties(cli_keys_store PROPERTIES
+        PASS_REGULAR_EXPRESSION "KEYS OK" FAIL_REGULAR_EXPRESSION "KEYS FAIL" TIMEOUT 300)
+endif()
+
 add_test(NAME world_fixture_probe
          COMMAND cm_world_export_fixture "${CMAKE_BINARY_DIR}/world_fixture" --probe-only)
 set_tests_properties(world_fixture_probe PROPERTIES FIXTURES_SETUP world_probe)
+
+# The full synthetic export, which the Blender and the Python checks below both read.
+# Registered unconditionally: a test that requires the world_fixture fixture must never
+# be left without its setup (with Blender found and Python missing, it used to be).
+add_test(NAME world_fixture_export
+         COMMAND cm_world_export_fixture "${CMAKE_BINARY_DIR}/world_fixture")
+set_tests_properties(world_fixture_export PROPERTIES
+    FIXTURES_SETUP world_fixture RESOURCE_LOCK world_fixture)
 
 # Headless Blender checks of the world export (spec D6 "Blender", "Frame probe";
 # label `blender`). castlemist_world.py needs Blender 4.1 or newer (Mesh.corner_normals),
@@ -174,21 +477,25 @@ if (CASTLEMIST_BLENDER)
     if (_cm_blender_m AND "${CMAKE_MATCH_1}.${CMAKE_MATCH_2}" VERSION_GREATER_EQUAL 4.1)
         set(_cm_blender_ok ON)
         message(STATUS "Blender ${CMAKE_MATCH_1}.${CMAKE_MATCH_2} for the world-export tests: ${CASTLEMIST_BLENDER}")
+        castlemist_gate_input(blender "${CASTLEMIST_BLENDER} (${_cm_blender_m})")
     else()
         message(STATUS "Blender at ${CASTLEMIST_BLENDER} is not 4.1 or newer ('${_cm_blender_m}'); Blender tests skipped")
+        castlemist_gate_omit("Blender tests (label blender)"
+            "Blender at ${CASTLEMIST_BLENDER} is not 4.1 or newer ('${_cm_blender_m}')")
     endif()
 else()
     message(STATUS "Blender not found (set BLENDER to blender.exe); Blender tests skipped")
+    castlemist_gate_omit("Blender tests (label blender)" "Blender not found (set BLENDER to blender.exe)")
 endif()
 if (_cm_blender_ok)
     set(_cm_world_py "${PROJECT_SOURCE_DIR}/tools/blender/castlemist_world.py")
     set(_cm_check_fbx "${PROJECT_SOURCE_DIR}/tests/blender/check_fbx.py")
     set(_cm_blender -b --factory-startup -P)
-    add_test(NAME blender_probe_glb
+    castlemist_add_checked_test(blender_probe_glb EXIT 0
              COMMAND "${CASTLEMIST_BLENDER}" ${_cm_blender} "${_cm_world_py}"
                      -- --check-probe "${CMAKE_BINARY_DIR}/world_fixture/probe.glb")
     # One Blender session: convert every .glb in the fixture, then check the .fbx.
-    add_test(NAME blender_probe_fbx
+    castlemist_add_checked_test(blender_probe_fbx EXIT 0
              COMMAND "${CASTLEMIST_BLENDER}" ${_cm_blender} "${_cm_world_py}"
                      -- --to-fbx "${CMAKE_BINARY_DIR}/world_fixture"
                         --check-probe "${CMAKE_BINARY_DIR}/world_fixture/probe.fbx")
@@ -206,10 +513,10 @@ if (_cm_blender_ok)
              COMMAND cm_world_export_fixture "${CMAKE_BINARY_DIR}/skinned_probe" --skinned-probe)
     set_tests_properties(world_fixture_skinned_probe PROPERTIES
         FIXTURES_SETUP skinned_probe RESOURCE_LOCK skinned_probe)
-    add_test(NAME blender_skinned_probe_glb
+    castlemist_add_checked_test(blender_skinned_probe_glb EXIT 0
              COMMAND "${CASTLEMIST_BLENDER}" ${_cm_blender} "${_cm_world_py}"
                      -- --check-skinned-probe "${CMAKE_BINARY_DIR}/skinned_probe/skinned_probe.glb")
-    add_test(NAME blender_skinned_probe_fbx
+    castlemist_add_checked_test(blender_skinned_probe_fbx EXIT 0
              COMMAND "${CASTLEMIST_BLENDER}" ${_cm_blender} "${_cm_world_py}"
                      -- --to-fbx "${CMAKE_BINARY_DIR}/skinned_probe"
                         --check-skinned-probe "${CMAKE_BINARY_DIR}/skinned_probe/skinned_probe.fbx")
@@ -223,7 +530,7 @@ if (_cm_blender_ok)
 
     # A model with no clips, skinned to a scaled joint (map 506592's rocks): its
     # .fbx mesh is at glTF size without the rig, as Unity's None import shows it.
-    add_test(NAME blender_static_skin_fbx
+    castlemist_add_checked_test(blender_static_skin_fbx EXIT 0
              COMMAND "${CASTLEMIST_BLENDER}" ${_cm_blender} "${PROJECT_SOURCE_DIR}/tests/blender/check_static_skin.py"
                      -- "${_cm_world_py}" "${CMAKE_BINARY_DIR}/static_skin")
     set_tests_properties(blender_static_skin_fbx PROPERTIES
@@ -233,10 +540,10 @@ if (_cm_blender_ok)
         LABELS blender)
 
     # The importer on the full synthetic export (spec "Testing", Blender).
-    add_test(NAME blender_world_import
+    castlemist_add_checked_test(blender_world_import EXIT 0
              COMMAND "${CASTLEMIST_BLENDER}" ${_cm_blender} "${_cm_world_py}"
                      -- --import "${CMAKE_BINARY_DIR}/world_fixture" --verify)
-    add_test(NAME blender_world_import_scaled
+    castlemist_add_checked_test(blender_world_import_scaled EXIT 0
              COMMAND "${CASTLEMIST_BLENDER}" ${_cm_blender} "${_cm_world_py}"
                      -- --import "${CMAKE_BINARY_DIR}/world_fixture" --scale 0.0254 --no-colliders --verify)
     # 4 props; foliage (world-foliage D8): one geometry-nodes object per (cell, model), 4 records.
@@ -246,22 +553,22 @@ if (_cm_blender_ok)
         PASS_REGULAR_EXPRESSION "INSTANCES 4.*FOLIAGE_OBJECTS 2.*FOLIAGE_KEPT 4.*FOLIAGE_INSTANCES 4.*FOLIAGE_MATRIX_MAX_ERR (0|[0-9.]+e-(0[5-9]|[1-9][0-9]))[^0-9.e].*MATERIALS keys=2 materials=2 slots=10.*VERIFY OK")
     # Density 0.5 keeps 3 of the 4 records (both colliders and grass placement 1; the validator's plan says the same);
     # Foliage "colliders" draws only the 2 collider records.
-    add_test(NAME blender_world_import_density
+    castlemist_add_checked_test(blender_world_import_density EXIT 0
              COMMAND "${CASTLEMIST_BLENDER}" ${_cm_blender} "${_cm_world_py}"
                      -- --import "${CMAKE_BINARY_DIR}/world_fixture" --foliage-density 0.5 --verify)
     set_tests_properties(blender_world_import_density PROPERTIES
         PASS_REGULAR_EXPRESSION "FOLIAGE_KEPT 3.*VERIFY OK")
-    add_test(NAME blender_world_import_colliders
+    castlemist_add_checked_test(blender_world_import_colliders EXIT 0
              COMMAND "${CASTLEMIST_BLENDER}" ${_cm_blender} "${_cm_world_py}"
                      -- --import "${CMAKE_BINARY_DIR}/world_fixture" --foliage colliders --verify)
     set_tests_properties(blender_world_import_colliders PROPERTIES
         PASS_REGULAR_EXPRESSION "FOLIAGE_INSTANCES 2.*VERIFY OK")
-    add_test(NAME blender_world_import_extras
+    castlemist_add_checked_test(blender_world_import_extras EXIT 0
              COMMAND "${CASTLEMIST_BLENDER}" ${_cm_blender} "${PROJECT_SOURCE_DIR}/tests/blender/check_world_extras.py"
                      -- "${_cm_world_py}" "${CMAKE_BINARY_DIR}/world_fixture" "${CMAKE_BINARY_DIR}/world_extras")
     set_tests_properties(blender_world_import_extras PROPERTIES PASS_REGULAR_EXPRESSION "EXTRAS OK")
     # Review I3: --to-fbx alone records the .fbx files in the manifest (no gw2dat_cli needed).
-    add_test(NAME blender_to_fbx_manifest
+    castlemist_add_checked_test(blender_to_fbx_manifest EXIT 0
              COMMAND "${CASTLEMIST_BLENDER}" ${_cm_blender} "${_cm_world_py}"
                      -- --to-fbx "${CMAKE_BINARY_DIR}/world_fixture")
     set_tests_properties(blender_to_fbx_manifest PROPERTIES
@@ -278,17 +585,17 @@ if (_cm_blender_ok)
     # --to-fbx through ripper::convert_world_to_fbx (gw2dat_cli world-fbx), then the
     # .fbx files: the animated model keeps its clip, and the textures resolve.
     if (CASTLEMIST_BUILD_TOOLS)
-        add_test(NAME blender_world_to_fbx
-                 COMMAND gw2dat_cli world-fbx --dir "${CMAKE_BINARY_DIR}/world_fixture")
+        castlemist_add_checked_test(blender_world_to_fbx EXIT 0
+                 COMMAND "$<TARGET_FILE:gw2dat_cli>" world-fbx --dir "${CMAKE_BINARY_DIR}/world_fixture")
         set_tests_properties(blender_world_to_fbx PROPERTIES
             FIXTURES_REQUIRED world_fixture FIXTURES_SETUP world_fbx
             PASS_REGULAR_EXPRESSION "\"fbxSet\":5,"
             TIMEOUT 600)
-        add_test(NAME blender_world_fbx_clip
+        castlemist_add_checked_test(blender_world_fbx_clip EXIT 0
                  COMMAND "${CASTLEMIST_BLENDER}" ${_cm_blender} "${_cm_check_fbx}"
                          -- "${CMAKE_BINARY_DIR}/world_fixture/models/102/102.fbx")
         set_tests_properties(blender_world_fbx_clip PROPERTIES PASS_REGULAR_EXPRESSION "ACTIONS .*TestClip")
-        add_test(NAME blender_world_fbx_textures
+        castlemist_add_checked_test(blender_world_fbx_textures EXIT 0
                  COMMAND "${CASTLEMIST_BLENDER}" ${_cm_blender} "${_cm_check_fbx}"
                          -- "${CMAKE_BINARY_DIR}/world_fixture/models/101/101.fbx")
         set_tests_properties(blender_world_fbx_textures PROPERTIES
@@ -301,25 +608,60 @@ if (_cm_blender_ok)
             LABELS blender
             RESOURCE_LOCK world_fixture)
     endif()
+
+    # G2-T10 research export: cm_research_fixture writes the synthetic edge-case
+    # character (tests/research_synthetic.h) through ripper::write_research_export, GW2
+    # units and metres; check_research.py imports it with castlemist_research.py, saves
+    # the .blend, reopens it and checks rig, actionpoints, actions, stance/loop, the zero
+    # pose, every packed map and the privacy sentinels against expected.json, all by
+    # glTF index.
+    foreach(_cm_rs IN ITEMS gw2 metres)
+        set(_cm_rs_dir "${CMAKE_BINARY_DIR}/research_fixture_${_cm_rs}")
+        set(_cm_rs_flag "")
+        if (_cm_rs STREQUAL "metres")
+            set(_cm_rs_flag --metres)
+        endif()
+        add_test(NAME research_fixture_${_cm_rs} COMMAND cm_research_fixture "${_cm_rs_dir}" ${_cm_rs_flag})
+        set_tests_properties(research_fixture_${_cm_rs} PROPERTIES
+            FIXTURES_SETUP research_${_cm_rs} RESOURCE_LOCK research_${_cm_rs})
+        castlemist_add_checked_test(blender_research_import_${_cm_rs} EXIT 0
+                 COMMAND "${CASTLEMIST_BLENDER}" ${_cm_blender} "${PROJECT_SOURCE_DIR}/tests/blender/check_research.py"
+                         -- "${PROJECT_SOURCE_DIR}/tools/blender/castlemist_research.py" "${_cm_rs_dir}")
+        # The same fixture with a foreign sidecar hash, an unsupported version and a .glb
+        # changed after export: each must stop the script before the scene is touched.
+        castlemist_add_checked_test(blender_research_reject_${_cm_rs} EXIT 0
+                 COMMAND "${CASTLEMIST_BLENDER}" ${_cm_blender} "${PROJECT_SOURCE_DIR}/tests/blender/check_research.py"
+                         -- "${PROJECT_SOURCE_DIR}/tools/blender/castlemist_research.py" "${_cm_rs_dir}" reject)
+        set_tests_properties(blender_research_import_${_cm_rs} blender_research_reject_${_cm_rs} PROPERTIES
+            FIXTURES_REQUIRED research_${_cm_rs}
+            RESOURCE_LOCK research_${_cm_rs}
+            PASS_REGULAR_EXPRESSION "RESEARCH OK"
+            FAIL_REGULAR_EXPRESSION "Traceback;RESEARCH FAIL"
+            TIMEOUT 300
+            LABELS blender)
+    endforeach()
 endif()
 
 # Dependency-free manifest validator and Unity dry run (tools/world/validate_manifest.py)
-# on the full synthetic export. The setup test rewrites <build>/world_fixture, so it
-# shares the world_fixture lock with the Blender checks above.
+# on the full synthetic export (world_fixture_export, above). It rewrites <build>/world_fixture,
+# so these share the world_fixture lock with the Blender checks.
 find_program(CASTLEMIST_PYTHON NAMES python python3)
+if (NOT CASTLEMIST_PYTHON)
+    castlemist_gate_omit("Python tests (world_manifest_*, perf_*, amat_twins_fresh, kb_*, ida_safe_io, gw2dat_ids, gw2index_path)"
+        "no python or python3 on PATH")
+endif()
 if (CASTLEMIST_PYTHON)
+    execute_process(COMMAND "${CASTLEMIST_PYTHON}" --version OUTPUT_VARIABLE _cm_py_ver ERROR_VARIABLE _cm_py_ver
+                    OUTPUT_STRIP_TRAILING_WHITESPACE ERROR_STRIP_TRAILING_WHITESPACE TIMEOUT 30)
+    castlemist_gate_input(python "${CASTLEMIST_PYTHON} (${_cm_py_ver})")
     set(_cm_vm "${PROJECT_SOURCE_DIR}/tools/world/validate_manifest.py")
-    add_test(NAME world_fixture_export
-             COMMAND cm_world_export_fixture "${CMAKE_BINARY_DIR}/world_fixture")
-    set_tests_properties(world_fixture_export PROPERTIES
-        FIXTURES_SETUP world_fixture RESOURCE_LOCK world_fixture)
-    add_test(NAME world_manifest_validate
+    castlemist_add_checked_test(world_manifest_validate EXIT 0
              COMMAND "${CASTLEMIST_PYTHON}" -I "${_cm_vm}" "${CMAKE_BINARY_DIR}/world_fixture")
-    add_test(NAME world_manifest_plan
+    castlemist_add_checked_test(world_manifest_plan EXIT 0
              COMMAND "${CASTLEMIST_PYTHON}" -I "${_cm_vm}" "${CMAKE_BINARY_DIR}/world_fixture" --plan)
-    add_test(NAME world_manifest_selftest
+    castlemist_add_checked_test(world_manifest_selftest EXIT 0
              COMMAND "${CASTLEMIST_PYTHON}" -I "${_cm_vm}" "${CMAKE_BINARY_DIR}/world_fixture" --self-test)
-    add_test(NAME world_manifest_unit
+    castlemist_add_checked_test(world_manifest_unit EXIT 0
              COMMAND "${CASTLEMIST_PYTHON}" -I "${PROJECT_SOURCE_DIR}/tools/world/test_validate_manifest.py"
                      "${CMAKE_BINARY_DIR}/world_fixture")
     # Unity Terrain mode (world-foliage D8): the cell's mesh terrain and its material are not built (terrainColliders=0,
@@ -328,15 +670,42 @@ if (CASTLEMIST_PYTHON)
     # tree, the geometry-only collider stays a prefab instance. The two grass records (model 103, terrainDetail) are
     # details: (-13500, 36000) and (-10500, 35500) in tile t0_0 (x0 -15360, y1 39936) fall in the 48-unit cells
     # (floor(1860/48), floor(3936/48)) = (38, 82) and (floor(4860/48), floor(4436/48)) = (101, 92): 2 non-zero texels.
-    add_test(NAME world_manifest_plan_terrain
+    castlemist_add_checked_test(world_manifest_plan_terrain EXIT 0
              COMMAND "${CASTLEMIST_PYTHON}" -I "${_cm_vm}" "${CMAKE_BINARY_DIR}/world_fixture" --plan --mode terrain)
-    add_test(NAME world_manifest_plan_density
+    castlemist_add_checked_test(world_manifest_plan_density EXIT 0
              COMMAND "${CASTLEMIST_PYTHON}" -I "${_cm_vm}" "${CMAKE_BINARY_DIR}/world_fixture" --plan --foliage-density 0.5)
     set_tests_properties(world_manifest_plan_density PROPERTIES PASS_REGULAR_EXPRESSION
         "FOLIAGE records=4 kept=3 colliders=2")
     set_tests_properties(world_manifest_validate world_manifest_plan world_manifest_plan_terrain world_manifest_plan_density world_manifest_selftest
         world_manifest_unit PROPERTIES FIXTURES_REQUIRED world_fixture RESOURCE_LOCK world_fixture TIMEOUT 120)
     set_tests_properties(world_manifest_validate PROPERTIES PASS_REGULAR_EXPRESSION "^OK")
+    # G3-T2 frame-time bench: the poses schema on the Syntri seed poses, the result schema on the synthetic
+    # results, and perf_compare.py / validate_perf.py unit tests. No export or C++ build needed.
+    set(_cm_perf "${PROJECT_SOURCE_DIR}/tools/world")
+    castlemist_add_checked_test(perf_poses_validate EXIT 0
+             COMMAND "${CASTLEMIST_PYTHON}" -I "${_cm_perf}/validate_perf.py" poses "${_cm_perf}/fixtures/perf/poses.json")
+    castlemist_add_checked_test(perf_result_validate EXIT 0
+             COMMAND "${CASTLEMIST_PYTHON}" -I "${_cm_perf}/validate_perf.py" result
+                     "${_cm_perf}/fixtures/perf/result_a.json" "${_cm_perf}/fixtures/perf/result_b.json")
+    castlemist_add_checked_test(perf_compare_unit EXIT 0
+             COMMAND "${CASTLEMIST_PYTHON}" -I "${_cm_perf}/test_perf_compare.py")
+    # Pass/fail by exit code (validate_perf.py exits 1 on any ERROR line).
+    set_tests_properties(perf_poses_validate perf_result_validate perf_compare_unit PROPERTIES TIMEOUT 60)
+    # WP08: the AMAT twin table (tools/unity/Castlemist/Editor/Data/amat_twins.json) covers every id the code names
+    castlemist_add_checked_test(amat_twins_fresh EXIT 0
+             COMMAND "${CASTLEMIST_PYTHON}" -I "${PROJECT_SOURCE_DIR}/tools/world/amat_twins.py" --check)
+    # Knowledge vault (docs/): property schema, unique ids, links and code paths (tools/kb/kb.py, docs/kb/README.md)
+    castlemist_add_checked_test(kb_validate EXIT 0
+             COMMAND "${CASTLEMIST_PYTHON}" -I "${PROJECT_SOURCE_DIR}/tools/kb/kb.py" validate)
+    # kb.py itself on fixture vaults in temp folders (no data, docs/ untouched): schema, links, new, YAML, migrate
+    castlemist_add_checked_test(kb_unit EXIT 0
+             COMMAND "${CASTLEMIST_PYTHON}" -I "${PROJECT_SOURCE_DIR}/tools/kb/test_kb.py")
+    # The IDA scripts' atomic JSON writes, checkpoint identity and symbol-map refresh (T02-F05, T02-F11),
+    # under stub IDA modules. -B: the scripts are imported from the source tree.
+    castlemist_add_checked_test(ida_safe_io EXIT 0
+             COMMAND "${CASTLEMIST_PYTHON}" -I -B "${CMAKE_CURRENT_SOURCE_DIR}/tools/test_ida_safe_io.py"
+                     "${PROJECT_SOURCE_DIR}" "${CMAKE_CURRENT_BINARY_DIR}/fs_sandbox")
+    set_tests_properties(ida_safe_io PROPERTIES PASS_REGULAR_EXPRESSION "OK ida safe io" TIMEOUT 60)
     # Mesh mode, Foliage All, density 1: trees are the collider tree and the geometry-only collider; the two grass
     # (Task 15b: the three models have LOD1/LOD2, the trees are model 101, prop 1 has OVERRIDE_LOD)
     # records are 1536-unit squares (1, 1) and (3, 1) of the cell (x0 -15360, y0 33792), so 2 patches.
@@ -345,25 +714,84 @@ if (CASTLEMIST_PYTHON)
     set_tests_properties(world_manifest_plan_terrain PROPERTIES PASS_REGULAR_EXPRESSION
         "PLAN materials=4 prefabs=3 controllers=1 cells=1 instances=4 colliders=1 terrainColliders=0 water=1 lights=1 skybox=0 foliageTrees=1 foliagePatches=0 terrains=1 detailPrototypes=1 detailCells=2 treeInstances=1 lodPrefabs=3 lodTreePrefabs=1 lodOverrides=1")
     set_tests_properties(world_manifest_selftest PROPERTIES PASS_REGULAR_EXPRESSION "SELFTEST OK")
+    # gw2dat_cli resolve/lookup/sniff and the gw2dat MCP tools agree on the id rule (baseId 1-based,
+    # row = baseId - 1, 0 never valid; T02-F02) over a synthetic five-row .dat built by the test.
+    if (CASTLEMIST_BUILD_TOOLS)
+        # -B: the test imports the MCP servers from the source tree; no __pycache__ beside them (R8-7).
+        set(_gw2dat_ids_measure "")
+        if (CASTLEMIST_WORLD_MEASURE)   # world_measure_terrain is built: its id parsing is checked too
+            set(_gw2dat_ids_measure "$<TARGET_FILE:world_measure_terrain>")
+        else()
+            castlemist_gate_omit("gw2dat_ids: world_measure_terrain's id parsing" "CASTLEMIST_WORLD_MEASURE is OFF")
+        endif()
+        castlemist_add_checked_test(gw2dat_ids EXIT 0
+                 COMMAND "${CASTLEMIST_PYTHON}" -I -B "${CMAKE_CURRENT_SOURCE_DIR}/tools/test_gw2dat_ids.py"
+                         "$<TARGET_FILE:gw2dat_cli>" "${PROJECT_SOURCE_DIR}"
+                         "${CMAKE_CURRENT_BINARY_DIR}/fs_sandbox"   # filesystem tests run under the build tree
+                         ${_gw2dat_ids_measure})
+        set_tests_properties(gw2dat_ids PROPERTIES PASS_REGULAR_EXPRESSION "OK gw2dat ids" TIMEOUT 120)
+        # gw2index writes its index under the exact --out name, non-ASCII included (T09b-F12).
+        castlemist_add_checked_test(gw2index_path EXIT 0
+                 COMMAND "${CASTLEMIST_PYTHON}" -I -B "${CMAKE_CURRENT_SOURCE_DIR}/tools/test_gw2index_path.py"
+                         "$<TARGET_FILE:gw2index>" "${PROJECT_SOURCE_DIR}" "${CMAKE_CURRENT_BINARY_DIR}/fs_sandbox")
+        set_tests_properties(gw2index_path PROPERTIES PASS_REGULAR_EXPRESSION "OK gw2index path" TIMEOUT 120)
+    endif()
 endif()
 
 castlemist_add_test(ripper
     SOURCES test_ripper_dye.cpp test_ripper_shader_dye.cpp test_ripper_atlas.cpp test_ripper_weld.cpp test_ripper_export.cpp test_ripper_skeleton.cpp test_ripper_assemble.cpp test_ripper_look.cpp test_ripper_animator.cpp
+            test_ripper_research.cpp test_ripper_clip_rebase.cpp test_ripper_clip_rebase_report.cpp
     DEPS    castlemist::ripper ext::json ext::stb
     PRIVATE_HEADERS "${PROJECT_SOURCE_DIR}/src/ripper")
 target_compile_definitions(cm_test_ripper PRIVATE
     CM_TEST_DATA_DIR="${CMAKE_CURRENT_SOURCE_DIR}/data")
+# With GW2_TEST_DAT set, the assemble tests build animated characters from the real
+# archive (about a minute each, most of it loading the race's clips). 1500 s: the Real Data
+# gate at d350e55 (ctest -j 8, shared machine) took 596 s of the earlier 600.
+set_tests_properties(ripper PROPERTIES TIMEOUT 1500)
+# One real-data case run alone (a name filter): its fixture must not depend on another case
+# having loaded the struct template first (ripper_real_data.h). Skips without GW2_TEST_DAT.
+# --require-match: a filter that matches nothing fails rather than passing with zero cases.
+# Pass/fail is the exit code: a PASS_REGULAR_EXPRESSION would hide the gate's unexpected-skip exit.
+# REPEATS: the case also runs in the ripper entry; the gate counts it once for coverage.
+castlemist_add_harness_ctest(ripper_real_data_filtered cm_test_ripper TIMEOUT 600
+    ARGS --require-match export.exports_sylvari_female_warden_coat
+    REPEATS export.exports_sylvari_female_warden_coat)
 
 castlemist_add_test(render
     SOURCES test_render_math.cpp test_render_preview_rig.cpp test_render_world_view.cpp
             test_render_world_materials.cpp test_render_world_game.cpp
-            test_render_world_sky.cpp test_render_effects.cpp
+            test_render_world_sky.cpp test_render_effects.cpp test_render_dxbc_recipe.cpp
+            test_render_lod_view.cpp
     DEPS    castlemist::render
     PRIVATE_HEADERS "${PROJECT_SOURCE_DIR}/src/render")
+# test_render_dxbc_recipe: synthetic D3DCompile snippets (this target already links d3dcompiler)
+# and the recipe over the tests/data/amat fixtures.
+target_compile_definitions(cm_test_render PRIVATE
+    CM_TEST_DATA_DIR="${CMAKE_CURRENT_SOURCE_DIR}/data")
 
 castlemist_add_test(ui
     SOURCES test_ui_layout.cpp test_ui_content_map_service.cpp test_ui_character_state.cpp
             test_ui_content_links.cpp test_ui_data_status.cpp
             test_ui_map_window.cpp test_ui_texture_gallery.cpp test_ui_particle_browser.cpp
+            test_ui_name_guesses.cpp
     DEPS    castlemist::ui
     PRIVATE_HEADERS "${PROJECT_SOURCE_DIR}/src/ui")
+
+if (NOT CASTLEMIST_BUILD_TOOLS)
+    castlemist_gate_omit("gw2dat_cli tests (skillfx_cli_*, cli_*, gw2dat_ids, gw2index_path, blender_world_to_fbx, blender_world_fbx_*)"
+        "CASTLEMIST_BUILD_TOOLS is OFF")
+endif()
+
+# Every entry with a success pattern must also check its exit code: CTest's
+# PASS_REGULAR_EXPRESSION ignores it, so register such entries with
+# castlemist_add_checked_test (tests/expect_exit.cmake).
+get_property(_cm_checked GLOBAL PROPERTY CASTLEMIST_CHECKED_TESTS)
+get_property(_cm_dir_tests DIRECTORY PROPERTY TESTS)
+foreach(_cm_t IN LISTS _cm_dir_tests)
+    get_test_property(${_cm_t} PASS_REGULAR_EXPRESSION _cm_re)
+    if (_cm_re AND NOT _cm_t IN_LIST _cm_checked)
+        message(FATAL_ERROR "test ${_cm_t} sets PASS_REGULAR_EXPRESSION but its exit code is not checked: "
+                            "register it with castlemist_add_checked_test")
+    endif()
+endforeach()

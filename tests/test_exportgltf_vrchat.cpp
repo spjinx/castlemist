@@ -11,6 +11,12 @@
 #include "castlemist/exportgltf/vrchat_maps.h"
 #include "castlemist/native/granny_anim.hpp"
 #include "castlemist/extract/model_types.h"
+#include "castlemist/extract/shader_recipe.h"
+
+// sizeof(ShaderProfile) on the UCRT64 g++ build (wp04_field_list_guard).
+#ifndef WP04_SHADER_PROFILE_SIZE
+#define WP04_SHADER_PROFILE_SIZE 400
+#endif
 
 #include <algorithm>
 #include <array>
@@ -19,6 +25,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -353,8 +360,8 @@ CM_TEST(vrchat, profile_decal_modes) {
     CHECK(sd.decalMode == DecalMode::DiffuseOverDecal);
     CHECK(sd.decalGlow == DecalGlow::None);
 
-    // Signature-only ids stay out of the table.
-    CHECK(&profile_for(mat_with_file(62170), 0) == &default_profile());
+    // 62170 was signature-only until its ps was read (2026-11-10): now a prop decal.
+    CHECK(profile_for(mat_with_file(62170), 0).name == "prop-decal");
     // 2026-10-25, read: 76643 a decal over the diffuse; 81309 its decal x decalmask.
     CHECK(profile_for(mat_with_file(76643), 0).decalMode == DecalMode::DecalOverDiffuse);
     CHECK(profile_for(mat_with_file(81309), 0).decalMaskRole == "decalmask");
@@ -386,9 +393,10 @@ CM_TEST(vrchat, profile_by_untagged_trait) {
 }
 
 CM_TEST(vrchat, profile_default_cuts_when_game_shader_discards) {
-    // Lion's Arch's foliage (AMAT 184994, 189570): outside the table, but the prepass or the
-    // colour pass discards, so the diffuse alpha is holes.
-    ModelMaterialCPU m = mat_with_file(184994);
+    // A shader outside the table whose prepass or colour pass discards: the diffuse alpha is holes.
+    // AMAT 73019 (Hearth's Glow / homestead props, unread as of 2026-11-10); it was Lion's Arch's
+    // foliage 184994 until census r6 profiled that one.
+    ModelMaterialCPU m = mat_with_file(73019);
     m.shaderDiscards = true;
     const ShaderProfile& p = profile_for(m, 0);
     CHECK(&p == &default_cutout_profile());
@@ -596,11 +604,11 @@ CM_TEST(vrchat, mask_role_layer_missing_warns) {
     mat.diffuseTex = add_tex(model, solid(8, 8, {120, 60, 30, 255}, 1000));
     mat.namedConstants = {{"conduct", 1.5f}};
     MaterialMaps m = run(model, mat);
-    CHECK(m.metalSource == "conduct");
+    CHECK(m.metalSource == "none");   // conduct is not metal (2026-11-10)
     CHECK_EQ(std::count_if(m.warnings.begin(), m.warnings.end(),
                            [](const std::string& w) {
-                               return w.find("no metalmask layer: metal (metalmask.G) from "
-                                             "conduct") != std::string::npos;
+                               return w.find("no metalmask layer: metal (metalmask.G) left at the "
+                                             "default") != std::string::npos;
                            }),
              1);
 
@@ -660,21 +668,18 @@ CM_TEST(vrchat, weapon_spec_swapped_uvs) {
     CHECK(specExtra);
 }
 
-CM_TEST(vrchat, conduct_as_metal) {
+CM_TEST(vrchat, conduct_not_metal) {
+    // 2026-11-10: `conduct` only tints the specular / reflection toward the albedo, never the diffuse:
+    // as metal it blacked lit props (the Mists vault 3576632; Comosus Isle's rocks 3429816, 510615).
     ModelPreview model;
     ModelMaterialCPU mat = mat_with_file(561567);
     mat.diffuseTex = add_tex(model, banded_diffuse());
-    mat.namedConstants = {{"conduct", 0.4f}};
-    MaterialMaps m = build(model, mat, BlendPreset::Cutout);
-    CHECK(m.metalSource == "conduct");
-    for (int i = 0; i < 4; ++i) CHECK_NEAR(px(m.packed.tex, i, 0), 102, 1);
-
-    mat.namedConstants = {{"conduct", 1.5f}};
-    MaterialMaps hi = build(model, mat, BlendPreset::Cutout);
-    CHECK_EQ(px(hi.packed.tex, 0, 0), 255);
-
-    // An AMAT the table does not have (default profile; the Mists vault's 3576632): conduct
-    // is not metal, which turned those props near black.
+    for (float c : {0.4f, 1.5f}) {
+        mat.namedConstants = {{"conduct", c}};
+        MaterialMaps m = build(model, mat, BlendPreset::Cutout);
+        CHECK(m.metalSource != "conduct");
+        for (int i = 0; i < 4; ++i) CHECK_EQ(px(m.packed.tex, i, 0), 0);
+    }
     ModelMaterialCPU unknown = mat_with_file(3576632);
     unknown.diffuseTex = mat.diffuseTex;
     unknown.namedConstants = {{"conduct", 1.0f}, {"envcr", 0.5f}};
@@ -2722,4 +2727,195 @@ CM_TEST(vrchat, cube_layers_written_as_dds) {
         CHECK(file.size() > 4 && file.substr(file.size() - 4) == ".dds");
         CHECK(fs::exists(dir / file));
     }
+}
+
+// ---- WP04: the material harness (provenance, profile_match, derive / diff, shaderFacts) -------------------
+
+CM_TEST(vrchat, wp04_profile_match_equals_profile_for) {
+    // profile_match never changes the lookup: every tabled id gives profile_for's row, by id.
+    for (uint32_t id : all_profile_amats()) {
+        const ModelMaterialCPU m = mat_with_file(id);
+        const ProfileMatch pm = profile_match(m, 0);
+        CHECK(pm.p == &profile_for(m, 0));
+        CHECK(pm.how == ProfileMatch::How::ById);
+    }
+    ModelMaterialCPU none = mat_with_file(1);   // not in the table
+    CHECK(profile_match(none, 0).how == ProfileMatch::How::Default);
+    CHECK(profile_match(none, 0).p == &default_profile());
+    none.shaderDiscards = true;
+    CHECK(profile_match(none, 0).how == ProfileMatch::How::DefaultCutout);
+    // legacy-untagged trait: materialId 0, flags 0, SrcAlpha/InvSrcAlpha, no extra roles
+    ModelMaterialCPU lu = mat_with_file(2);
+    const uint64_t srcAlpha = (uint64_t(5) << 12) | (uint64_t(6) << 16);
+    CHECK(profile_match(lu, srcAlpha).how == ProfileMatch::How::ByTrait);
+    CHECK(profile_match(lu, srcAlpha).source == ProfileSource::Signature);
+    CHECK(profile_match(lu, srcAlpha).p->name == "legacy-untagged");
+}
+
+CM_TEST(vrchat, wp04_provenance_tiers) {
+    ProfileSource s = ProfileSource::Read;
+    uint32_t ref = 0;
+    CHECK(profile_source_of(13843, s, ref) && s == ProfileSource::Read && ref == 0);        // hand-read prop-lit
+    CHECK(profile_source_of(1199914, s, ref) && s == ProfileSource::Alias && ref == 13822);  // census r4 copy
+    CHECK(profile_source_of(930313, s, ref) && s == ProfileSource::Alias && ref == 19910);   // likeHoles (11-18)
+    CHECK(profile_source_of(106915, s, ref) && s == ProfileSource::Alias && ref == 27303);   // census r5 like()
+    CHECK(profile_source_of(575994, s, ref) && s == ProfileSource::Alias && ref == 0);       // census r6 .inc
+    CHECK(profile_source_of(512071, s, ref) && s == ProfileSource::Signature);               // census r8
+    CHECK(profile_source_of(1261260, s, ref) && s == ProfileSource::Alias && ref == 835943); // census r2 twin
+    CHECK(profile_source_of(835943, s, ref) && s == ProfileSource::Read);                    // the row it joined
+    CHECK(!profile_source_of(1, s, ref));
+    std::vector<uint32_t> covered;
+    for (const ProfileRow& r : profile_table_rows()) covered.insert(covered.end(), r.amats.begin(), r.amats.end());
+    std::sort(covered.begin(), covered.end());
+    for (uint32_t id : all_profile_amats()) CHECK(std::binary_search(covered.begin(), covered.end(), id));
+}
+
+CM_TEST(vrchat, wp04_field_list_guard) {
+    // Every ShaderProfile field is listed (plus the envScalar pseudo-field). A new field changes the
+    // struct size: add it to profile_field_names / profile_field_value (and derive / gated_profile), then here.
+    const auto& f = profile_field_names();
+    CHECK_EQ(f.size(), size_t{35});
+    CHECK(f.back() == "envScalar");
+    CHECK_EQ(sizeof(ShaderProfile), size_t{WP04_SHADER_PROFILE_SIZE});
+    for (const std::string& n : f)
+        if (n != "envScalar") CHECK(profile_field_value(default_profile(), n) != "?");
+    std::vector<std::string> sorted = f;
+    std::sort(sorted.begin(), sorted.end());
+    CHECK(std::adjacent_find(sorted.begin(), sorted.end()) == sorted.end());
+}
+
+CM_TEST(vrchat, wp04_diff_profiles_kinds) {
+    const ShaderProfile& lu = profile_for(mat_with_file(835943), 0);   // legacy-untagged: Shine + clips
+    DerivedProfile d;
+    d.derivable = true;
+    d.profile = default_profile();
+    d.profile.clips = true;
+    d.profile.diffuseAlpha = AlphaUse::HolesAndShine;
+    d.profile.unlit = true;
+    d.known = {"clips", "diffuseAlpha", "unlit"};
+    const auto diffs = diff_profiles(lu, d, false);
+    CHECK_EQ(diffs.size(), profile_field_names().size());
+    auto kind = [&](const char* f) {
+        for (const auto& x : diffs)
+            if (x.field == f) return x.kind;
+        return FieldDiff::Kind::NotDerivable;
+    };
+    CHECK(kind("clips") == FieldDiff::Kind::Agree);
+    CHECK(kind("diffuseAlpha") == FieldDiff::Kind::DerivedSuperset);   // the 1261260 case
+    CHECK(kind("unlit") == FieldDiff::Kind::Conflict);
+    CHECK(kind("name") == FieldDiff::Kind::NotDerivable);
+    CHECK(kind("cutoutRole") == FieldDiff::Kind::NotDerivable);
+    d.derivable = false;
+    for (const auto& x : diff_profiles(lu, d, false)) CHECK(x.kind == FieldDiff::Kind::NotDerivable);
+}
+
+CM_TEST(vrchat, wp04_derive_from_recipe) {
+    using castlemist::extract::ShaderRecipe;
+    ShaderRecipe r;
+    r.psIndex = 43;
+    r.decoded = true;
+    r.lighting.lit = true;
+    r.lighting.litAddends = 3;
+    r.alpha.output = "constant";
+    r.alpha.diffuseAlpha = "holesAndShine";
+    castlemist::extract::RecipeSampler s0;
+    s0.slot = 0; s0.textureIndex = 0; s0.role = "diffuse";
+    s0.channels[3].uses = {"discard", "lit"};
+    castlemist::extract::RecipeSampler s1;
+    s1.slot = 1; s1.textureIndex = 1; s1.role = "cutout";
+    s1.channels[0].uses = {"discard"};
+    r.samplers = {s0, s1};
+    castlemist::extract::RecipeDiscard x;
+    x.pass = "colour"; x.kind = "texture"; x.slot = 1; x.textureIndex = 1; x.channel = 0; x.role = "cutout";
+    x.expr = "lt(mad(t1.x,sat(add(t0.w,t0.w)),-0.5),0)";   // 53858: the diffuse alpha is in the condition
+    r.discard = {x};
+    castlemist::extract::RecipeUniform env;
+    env.name = "envcr"; env.stage = 1; env.components = "x";
+    r.uniforms = {env};
+    const DerivedProfile d = derive_profile(r);
+    CHECK(d.derivable);
+    CHECK(d.is_known("clips") && d.profile.clips);
+    CHECK(d.is_known("cutoutRole") && d.profile.cutoutRole == "cutout");
+    CHECK(d.is_known("diffuseAlpha") && d.profile.diffuseAlpha == AlphaUse::HolesAndShine);
+    CHECK(d.is_known("unlit") && !d.profile.unlit);
+    CHECK(d.is_known("envScalar") && d.envScalar);
+    for (const auto& f : diff_profiles(profile_for(mat_with_file(53858), 0), d, false))
+        if (f.field == "clips" || f.field == "cutoutRole" || f.field == "diffuseAlpha")
+            CHECK(f.kind == FieldDiff::Kind::Agree);
+    ShaderRecipe none;   // psIndex -1 (46230): nothing derivable
+    CHECK(!derive_profile(none).derivable);
+}
+
+CM_TEST(vrchat, wp04_shader_facts_stay_out_of_the_key) {
+    // The same model with and without a recipe: shaderFacts differ, the material key does not.
+    // 561567 is weapon-glow (hand-read, tabled); 1 is not in the table (default, derivedProfile written).
+    auto key_of = [](uint32_t amat, bool withRecipe, const char* tag) {
+        ModelPreview model = glow_quad();
+        model.materials[0].materialFile = amat;
+        if (withRecipe) {
+            auto r = std::make_shared<castlemist::extract::ShaderRecipe>();
+            r->psIndex = 7;
+            r->decoded = true;
+            r->alpha.output = "opacity";
+            model.materials[0].recipe = r;
+        }
+        fs::path dir = fresh_dir(tag);
+        VrchatFolderOptions vo;
+        vo.materialKeys = true;
+        VrchatFolderResult res = write_vrchat_folder(model, dir.string(), "Dagger", 1, vo);
+        CHECK(res.ok);
+        json doc = read_json(dir / "materials.json");
+        const json& m = doc["materials"][0];
+        // WP07: the facts are in the model's sidecar (no shared table given), named by shaderFactsRef.
+        CHECK(!m.contains("shaderFacts"));
+        CHECK(doc["shaderFactsFile"] == "Dagger_shaderfacts.json");
+        const json side = read_json(dir / "Dagger_shaderfacts.json");
+        CHECK(side["format"] == "castlemist-shader-facts");
+        CHECK(m.contains("shaderFactsRef") && m["shaderFactsRef"].is_string());
+        const std::string ref = m.value("shaderFactsRef", std::string());
+        CHECK_EQ(ref.size(), size_t(40));
+        CHECK(side["facts"].contains(ref));
+        if (side["facts"].contains(ref)) {
+            const json& f = side["facts"][ref];
+            const bool tabled = amat == 561567;
+            CHECK(f["source"] == (!withRecipe ? "none" : tabled ? "table" : "dataflow"));
+            CHECK(f["profileMatch"]["how"] == (tabled ? "id" : "default"));
+            CHECK(f["profileMatch"]["tier"] == (tabled ? json("read") : json()));
+            CHECK(f.contains("derivedProfile") == (withRecipe && !tabled));
+        }
+        return m.value("key", std::string());
+    };
+    for (uint32_t amat : {561567u, 1u}) {
+        const std::string a = key_of(amat, false, "wp04_key_a"), b = key_of(amat, true, "wp04_key_b");
+        CHECK(!a.empty());
+        CHECK(a == b);
+    }
+}
+
+// WP07: with a shared table the facts go there (once per distinct object) and materials.json names the file
+// it was given; nothing is written beside the model.
+CM_TEST(vrchat, wp07_shared_shader_facts_table) {
+    auto table = std::make_shared<ShaderFactsTable>();
+    std::string refs[2];
+    for (int k = 0; k < 2; ++k) {
+        ModelPreview model = glow_quad();
+        model.materials[0].materialFile = 561567;
+        fs::path dir = fresh_dir(k ? "wp07_table_b" : "wp07_table_a");
+        VrchatFolderOptions vo;
+        vo.materialKeys = true;
+        vo.shaderFacts = table;
+        vo.shaderFactsFile = "../../shader_facts.json";
+        VrchatFolderResult res = write_vrchat_folder(model, dir.string(), "Dagger", 1, vo);
+        CHECK(res.ok);
+        CHECK(!fs::exists(dir / "Dagger_shaderfacts.json"));
+        const json doc = read_json(dir / "materials.json");
+        CHECK(doc["shaderFactsFile"] == "../../shader_facts.json");
+        refs[k] = doc["materials"][0].value("shaderFactsRef", std::string());
+    }
+    CHECK(!refs[0].empty());
+    CHECK(refs[0] == refs[1]);           // the same facts: one entry
+    CHECK_EQ(table->size(), size_t(1));
+    const json t = json::parse(table->dump());
+    CHECK(t["version"] == 1);
+    CHECK(t["facts"].contains(refs[0]));
 }

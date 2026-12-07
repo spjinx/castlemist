@@ -36,6 +36,35 @@ CM_TEST(text, falls_back_to_ansi_on_invalid_utf8) {
     CHECK_FALSE(bytes_to_wide(bad).empty());
 }
 
+// R19 H2: clip names reach a fixed-size selector label. utf8_label converts with
+// checking and bounds the result, at and above the limit.
+CM_TEST(text, utf8_label_is_checked_and_bounded) {
+    const size_t L = 95;
+    const std::string at(L, 'a'), above(L + 1, 'b'), far(5000, 'c');
+    CHECK_EQ(utf8_label(at, L, L"clip"), std::wstring(L, L'a'));
+    const std::wstring cut = utf8_label(above, L, L"clip");
+    CHECK_EQ(cut.size(), L);
+    CHECK_EQ(cut.substr(0, L - 1), std::wstring(L - 1, L'b'));
+    CHECK_EQ(uint32_t(cut.back()), 0x2026u);
+    CHECK_EQ(utf8_label(far, L, L"clip").size(), L);
+    // Empty or invalid UTF-8 gives the fallback, never a half-converted buffer.
+    CHECK_EQ(utf8_label("", L, L"clip"), std::wstring(L"clip"));
+    CHECK_EQ(utf8_label("a\xFF\xFE" "b", L, L"clip"), std::wstring(L"clip"));
+    CHECK_EQ(utf8_label("\xC3", L, L"clip"), std::wstring(L"clip"));            // truncated sequence
+    // Multi-byte UTF-8 counts UTF-16 units, and a surrogate pair is not split.
+    CHECK_EQ(utf8_label("L\xC3\xB6we", L, L"clip"), std::wstring(L"L\u00F6we"));
+    const std::string emoji = std::string(3, 'x') + "\xF0\x9F\x98\x80" + "yz";   // xxx U+1F600 yz
+    const std::wstring e = utf8_label(emoji, 5, L"clip");                         // units: x x x hi lo y z
+    CHECK_EQ(e.size(), size_t{4});
+    CHECK_EQ(e.substr(0, 3), std::wstring(L"xxx"));
+    CHECK_EQ(uint32_t(e.back()), 0x2026u);
+    CHECK_EQ(utf8_label(emoji, 6, L"clip").size(), size_t{6});                  // the pair fits whole
+    // Embedded NULs end the label; a zero limit is an empty label.
+    CHECK_EQ(utf8_label(std::string_view("ab\0cd", 5), L, L"clip"), std::wstring(L"ab"));
+    CHECK(utf8_label(at, 0, L"clip").empty());
+    CHECK_EQ(utf8_label("", 3, L"fallback"), std::wstring(L"fa\u2026"));
+}
+
 CM_TEST(text, wide_conversion_respects_the_byte_cap) {
     std::vector<uint8_t> big(10000, 'x');
     CHECK_EQ(bytes_to_wide(big, 100).size(), size_t{100});

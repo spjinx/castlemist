@@ -4,20 +4,41 @@
 ///        skybox export folder.
 
 #include "test_framework.h"
+#include "fs_sandbox.h"
 
 #include "castlemist/exportgltf/sky_bake.h"
 #include "castlemist/exportgltf/sky_export.h"
 #include "castlemist/exportgltf/sky_project.h"
+#include "castlemist/exportgltf/world_folder.h"
+#include "castlemist/core/write_atomic.h"
+#include "long_path.h"
+#include "transient_lock.h"
+#include "world_export_synthetic.h"
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
+#include <iterator>
+#include <map>
+#include <memory>
 #include <string>
+#include <system_error>
+#include <thread>
 #include <vector>
+#include <chrono>
+#include <cstdlib>
+
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
 
 // Static so this test's private decoder never clashes with the copy the format
 // layer builds (that one has no stdio, so stbi_info on a path is not in it).
@@ -1215,8 +1236,9 @@ namespace fs = std::filesystem;
 
 /// A fresh, empty parent folder for one test.
 fs::path export_parent(const char* test) {
-    fs::path p = fs::temp_directory_path() / "cm_test_skyexport" / test;
-    fs::remove_all(p);
+    fs::path p = fs::path(CM_TEST_SCRATCH_DIR) / "skyexport" / test;   // under the build tree
+    std::error_code ec;
+    castlemist::exportgltf::remove_tree(p, ec);   // remove_all fails past MAX_PATH (long_path.h)
     fs::create_directories(p);
     return p;
 }
@@ -1276,7 +1298,8 @@ CM_TEST(skyexport, mode_names) {
 }
 
 CM_TEST(skyexport, no_sky_writes_nothing) {
-    fs::path parent = export_parent("no_sky");
+    const castlemist::test::FsSandbox sb("skyexport", "no_sky", true);
+    fs::path parent = sb.dir;
     SkyInputs in;   // sky.present == false
     SkyExportReport r = write_skybox(in, parent.string(), "Sky");
     CHECK_FALSE(r.ok);
@@ -1291,11 +1314,13 @@ CM_TEST(skyexport, no_sky_writes_nothing) {
     CHECK_FALSE(r.ok);
     CHECK_EQ(r.error, std::string("no sky"));
     CHECK_FALSE(fs::exists(parent / "Sky"));
+    CHECK(sb.intact());
     fs::remove_all(parent);
 }
 
 CM_TEST(skyexport, panorama_mode_writes_baked_files) {
-    fs::path parent = export_parent("panorama");
+    const castlemist::test::FsSandbox sb("skyexport", "panorama", true);
+    fs::path parent = sb.dir;
     SkyExportOptions opt;
     opt.faceSize = 16;
     opt.equirectWidth = 32;
@@ -1335,11 +1360,13 @@ CM_TEST(skyexport, panorama_mode_writes_baked_files) {
     CHECK_EQ(m["unitySlots"]["px"].get<std::string>(), std::string("_LeftTex"));
     CHECK(m["sun"].is_null());   // no env light in these inputs
     CHECK(j["warnings"].is_array());
+    CHECK(sb.intact());
     fs::remove_all(parent);
 }
 
 CM_TEST(skyexport, day_mode_carries_the_env_sun) {
-    fs::path parent = export_parent("sun");
+    const castlemist::test::FsSandbox sb("skyexport", "sun", true);
+    fs::path parent = sb.dir;
     SkyInputs in = panorama_inputs();
     in.sky.modes.push_back(in.sky.modes[0]);
     in.sky.modes[1].ne = kSW;   // night differs from day
@@ -1358,11 +1385,13 @@ CM_TEST(skyexport, day_mode_carries_the_env_sun) {
     CHECK_NEAR(sun["color"][1].get<float>(), 0.5f, 1e-6f);
     CHECK_NEAR(sun["intensity"].get<float>(), 2.0f, 1e-6f);
     CHECK(j["modes"][1]["sun"].is_null());
+    CHECK(sb.intact());
     fs::remove_all(parent);
 }
 
 CM_TEST(skyexport, cube_mode_writes_raw_faces) {
-    fs::path parent = export_parent("cube");
+    const castlemist::test::FsSandbox sb("skyexport", "cube", true);
+    fs::path parent = sb.dir;
     SkyExportReport r = write_skybox(cube_inputs(), parent.string(), "Sky", SkyExportOptions{16, 32});
     CHECK(r.ok);
     CHECK_EQ(r.rawSkyboxes, 1);
@@ -1393,11 +1422,13 @@ CM_TEST(skyexport, cube_mode_writes_raw_faces) {
     CHECK_EQ(j["modes"][0]["sources"]["cube"]["E"].get<int>(), int(kCube));
     CHECK_EQ(j["modes"][0]["sources"]["cube"]["T"].get<int>(), int(kCube + 5));
     CHECK_EQ(j["modes"][0]["warnings"].size(), size_t(1));   // one note, no bake flood
+    CHECK(sb.intact());
     fs::remove_all(parent);
 }
 
 CM_TEST(skyexport, duplicate_modes_alias) {
-    fs::path parent = export_parent("alias");
+    const castlemist::test::FsSandbox sb("skyexport", "alias", true);
+    fs::path parent = sb.dir;
     SkyInputs in = panorama_inputs();
     in.sky.modes.resize(4, in.sky.modes[0]);
     in.sky.modes[1].ne = kSW;             // night and mode2 differ from day
@@ -1422,11 +1453,13 @@ CM_TEST(skyexport, duplicate_modes_alias) {
     CHECK(fs::exists(parent / "Sky" / "mode3" / "baked" / "equirect.png"));
     j = read_json(parent / "Sky" / "sky.json");
     CHECK(j["modes"][3]["aliasOf"].is_null());
+    CHECK(sb.intact());
     fs::remove_all(parent);
 }
 
 CM_TEST(skyexport, sky_json_lists_baked_star_and_card_sources) {
-    fs::path parent = export_parent("sources");
+    const castlemist::test::FsSandbox sb("skyexport", "sources", true);
+    fs::path parent = sb.dir;
     SkyInputs in = panorama_inputs();
     in.sky.modes.push_back(in.sky.modes[0]);
     in.sky.skyDistance = 36864;
@@ -1462,11 +1495,13 @@ CM_TEST(skyexport, sky_json_lists_baked_star_and_card_sources) {
     CHECK(night["sources"]["cards"] == nlohmann::json::array({kCardNight}));
     CHECK(any_contains(day["warnings"], "seams cross-faded over 2 texels"));
     CHECK(any_contains(night["warnings"], "layer order"));
+    CHECK(sb.intact());
     fs::remove_all(parent);
 }
 
 CM_TEST(skyexport, missing_layer_is_warned) {
-    fs::path parent = export_parent("missing");
+    const castlemist::test::FsSandbox sb("skyexport", "missing", true);
+    fs::path parent = sb.dir;
     SkyInputs in = panorama_inputs();
     in.sky.modes.push_back(in.sky.modes[0]);
     in.sky.modes[0].ne = 4242;            // day's NE never decoded
@@ -1485,11 +1520,13 @@ CM_TEST(skyexport, missing_layer_is_warned) {
     for (const std::string& w : r.warnings)
         if (w.find("4242") != std::string::npos) reported = true;
     CHECK(reported);
+    CHECK(sb.intact());
     fs::remove_all(parent);
 }
 
 CM_TEST(skyexport, warnings_are_deduplicated) {
-    fs::path parent = export_parent("dedup");
+    const castlemist::test::FsSandbox sb("skyexport", "dedup", true);
+    fs::path parent = sb.dir;
     SkyInputs in = panorama_inputs();
     in.sky.starFile = 187544;             // stars shown but not read: warned by every mode
     in.sky.params.dayStarDensity = in.sky.params.nightStarDensity = 1;
@@ -1506,20 +1543,1477 @@ CM_TEST(skyexport, warnings_are_deduplicated) {
     std::vector<std::string> sorted = r.warnings;
     std::sort(sorted.begin(), sorted.end());
     CHECK(std::adjacent_find(sorted.begin(), sorted.end()) == sorted.end());
+    CHECK(sb.intact());
     fs::remove_all(parent);
 }
 
-CM_TEST(skyexport, overwrites_existing_folder) {
-    fs::path parent = export_parent("overwrite");
-    fs::path stale = parent / "Sky" / "day" / "skybox" / "stale.png";
-    fs::create_directories(stale.parent_path());
-    { std::ofstream(stale) << "old"; }
-    SkyExportReport r = write_skybox(panorama_inputs(), parent.string(), "Sky", SkyExportOptions{8, 16});
+namespace {
+
+namespace eg = castlemist::exportgltf;
+using json = nlohmann::json;
+
+/// A sandbox for the folder-rule cases, under the build tree:
+/// <root>/outer/parent is the parent folder, <root>/victim a folder beside
+/// "outer", <root>/cwd the current folder while the test runs (put back on
+/// exit). Every level holds sentinel.txt; sentinels_intact() checks them all.
+struct SkySandbox {
+    fs::path root, outer, parent, victim, cwd, was;
+    std::vector<fs::path> levels;
+    explicit SkySandbox(const char* test) {
+        root = export_parent(test);
+        outer = root / "outer";
+        parent = outer / "parent";
+        victim = root / "victim";
+        cwd = root / "cwd";
+        fs::create_directories(parent);
+        fs::create_directories(victim);
+        fs::create_directories(cwd / "cwd_child");
+        const fs::path scratch(CM_TEST_SCRATCH_DIR);
+        levels = {scratch, scratch / "skyexport", root, outer, parent, victim, cwd, cwd / "cwd_child"};
+        for (const fs::path& d : levels) std::ofstream(d / "sentinel.txt") << "keep";
+        was = fs::current_path();
+        fs::current_path(cwd);
+    }
+    /// Also a sentinel in every level of @p chain (folders created below parent).
+    void add_levels(const std::vector<fs::path>& chain) {
+        for (const fs::path& d : chain) {
+            std::ofstream(eg::long_path(d / "sentinel.txt"), std::ios::binary) << "keep";
+            levels.push_back(d);
+        }
+    }
+    bool sentinels_intact() const {
+        std::error_code ec;
+        for (const fs::path& d : levels)
+            if (eg::entry_kind(d / "sentinel.txt", ec) != eg::EntryKind::File) return false;
+        return true;
+    }
+    ~SkySandbox() {
+        std::error_code ec;
+        fs::current_path(was, ec);
+        eg::remove_tree(root, ec);   // remove_all fails past MAX_PATH (long_path.h); links are unlinked, not followed
+    }
+};
+
+std::string text_of(const fs::path& p) {
+    std::ifstream f(eg::long_path(p), std::ios::binary);
+    return std::string(std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>());
+}
+
+void put(const fs::path& p, const std::string& text) {
+    std::error_code ec;
+    eg::make_dirs(p.parent_path(), ec);
+    std::ofstream(eg::long_path(p), std::ios::binary) << text;
+}
+
+/// The names directly in @p dir (Win32 listing, also past MAX_PATH).
+std::vector<std::string> names_in(const fs::path& dir) {
+    std::vector<fs::path> entries;
+    std::error_code ec;
+    std::vector<std::string> out;
+    if (eg::list_entries(dir, entries, ec))
+        for (const fs::path& e : entries) out.push_back(e.filename().string());
+    std::sort(out.begin(), out.end());
+    return out;
+}
+
+/// panorama_inputs() whose mode also has a stored cube: writes skybox/ too.
+SkyInputs cube_and_panorama_inputs() {
+    SkyInputs in = panorama_inputs();
+    for (uint32_t i = 0; i < 6; ++i) {
+        in.sky.modes[0].cube[i] = kCube + i;
+        in.textures[kCube + i] = solid(8, static_cast<uint8_t>(40 * i), 0, 0, 255);
+    }
+    return in;
+}
+
+SkyExportReport sky_to(const fs::path& parent, const std::string& name, const SkyInputs& in = panorama_inputs()) {
+    return write_skybox(in, parent.string(), name, SkyExportOptions{8, 16});
+}
+
+json marker_of(const fs::path& folder) {
+    return json::parse(text_of(folder / ".castlemist-sky"), nullptr, false);
+}
+
+/// The marker's hash of @p bytes (FNV-1a 64, 16 hex digits).
+std::string fnv1a64(const std::string& bytes) {
+    uint64_t h = 0xcbf29ce484222325ull;
+    for (unsigned char c : bytes) h = (h ^ c) * 0x100000001b3ull;
+    char out[17];
+    std::snprintf(out, sizeof out, "%016llx", static_cast<unsigned long long>(h));
+    return out;
+}
+
+/// The marker's record of @p rel, or null.
+json record_of(const fs::path& folder, const std::string& rel) {
+    const json m = marker_of(folder);
+    if (m.is_object() && m.contains("files"))
+        for (const json& a : m["files"])
+            if (a.value("path", "") == rel) return a;
+    return nullptr;
+}
+
+/// Every file below @p dir except the marker, as '/'-separated relative paths.
+std::vector<std::string> files_below(const fs::path& dir) {
+    std::vector<std::string> out;
+    for (const auto& e : fs::recursive_directory_iterator(dir))
+        if (e.is_regular_file() && e.path().filename() != ".castlemist-sky")
+            out.push_back(fs::relative(e.path(), dir).generic_string());
+    std::sort(out.begin(), out.end());
+    return out;
+}
+
+/// The paths the marker of @p folder records.
+std::vector<std::string> recorded(const fs::path& folder) {
+    std::vector<std::string> out;
+    const json m = marker_of(folder);
+    if (m.is_object() && m.contains("files"))
+        for (const json& a : m["files"]) out.push_back(a.value("path", ""));
+    std::sort(out.begin(), out.end());
+    return out;
+}
+
+#ifdef _WIN32
+/// A junction @p link -> @p target (cmd's mklink /J; needs no privilege).
+bool make_junction(const fs::path& link, const fs::path& target) {
+    const std::string cmd = "cmd /c mklink /J \"" + link.string() + "\" \"" + target.string() + "\" >NUL 2>&1";
+    return std::system(cmd.c_str()) == 0 && fs::exists(link);
+}
+#endif
+
+} // namespace
+
+// S1: a replacement deletes exactly the files the previous generation wrote
+// (here its skybox/ faces, which the new export no longer writes) and keeps
+// every file the user added, also inside the export's own folders.
+CM_TEST(skyexport, overwrites_previous_export) {
+    SkySandbox sb("overwrite");
+    const fs::path sky = sb.parent / "Sky";
+    // R8-3: folders are never removed. One the previous generation created
+    // stays, empty: by name alone it cannot be told from a folder the user
+    // made in its place since.
+    CHECK(sky_to(sb.parent, "Sky", cube_and_panorama_inputs()).ok);
+    CHECK(fs::is_regular_file(sky / "day" / "skybox" / "px.png"));
+    CHECK(sky_to(sb.parent, "Sky").ok);
+    CHECK(fs::is_directory(sky / "day" / "skybox"));
+    CHECK(names_in(sky / "day" / "skybox").empty());
+
+    CHECK(sky_to(sb.parent, "Sky", cube_and_panorama_inputs()).ok);
+    CHECK(fs::is_regular_file(sky / "day" / "skybox" / "px.png"));
+    CHECK(fs::is_regular_file(sky / ".castlemist-sky"));
+    put(sky / "stale.txt", "user");
+    put(sky / "day" / "skybox" / "user.png", "user");
+    put(sky / "day" / "baked" / "notes.txt", "user");
+
+    const SkyExportReport r = sky_to(sb.parent, "Sky");
     CHECK(r.ok);
-    CHECK_FALSE(fs::exists(stale));
-    CHECK_FALSE(fs::exists(parent / "Sky" / "day" / "skybox"));
-    CHECK(fs::exists(parent / "Sky" / "day" / "baked" / "equirect.png"));
-    fs::remove_all(parent);
+    if (!r.ok) std::printf("    error: %s\n", r.error.c_str());
+    for (const char* f : kFaceFiles) CHECK_FALSE(fs::exists(sky / "day" / "skybox" / (std::string(f) + ".png")));
+    CHECK_EQ(text_of(sky / "stale.txt"), std::string("user"));
+    CHECK_EQ(text_of(sky / "day" / "skybox" / "user.png"), std::string("user"));
+    CHECK_EQ(text_of(sky / "day" / "baked" / "notes.txt"), std::string("user"));
+    CHECK(fs::exists(sky / "day" / "baked" / "equirect.png"));
+    CHECK(names_in(sky) == (std::vector<std::string>{".castlemist-sky", "day", "sky.json", "stale.txt"}));
+    // The marker lists the new generation's files only, each with size and hash.
+    const json m = marker_of(sky);
+    CHECK(m.is_object() && m["version"] == json(2) && m["complete"] == json(true));
+    bool anySkybox = false, allHashed = true;
+    for (const json& a : m["files"]) {
+        anySkybox |= a["path"].get<std::string>().find("skybox") != std::string::npos;
+        allHashed &= a.contains("fnv1a64") && a.contains("size");
+    }
+    CHECK_FALSE(anySkybox);
+    CHECK(allHashed);
+    CHECK(sb.sentinels_intact());
+}
+
+// T09b-F02 / T10A-N01: a name that is not one plain folder name is refused
+// before anything is deleted or created.
+CM_TEST(skyexport, unsafe_names_are_refused) {
+    SkySandbox sb("unsafe_names");
+    const std::string victimAbs = fs::absolute(sb.victim).string();
+    const std::string names[] = {"",      ".",      "..",     "../victim", "..\\victim", "a/b",  "a\\b",
+                                 victimAbs, "C:x",  "CON",    "nul.txt",   "com1",       "Sky.", "Sky ",
+                                 " Sky",  "a:b",    "a*b",    "a?b",       "a|b",        "a<b",  "a\"b",
+                                 std::string("a\x01" "b")};
+    for (const std::string& name : names) {
+        SkyExportReport r = sky_to(sb.parent, name);
+        CHECK_FALSE(r.ok);
+        CHECK(r.error.find("skybox folder name") != std::string::npos);
+        CHECK(sb.sentinels_intact());
+    }
+    CHECK(names_in(sb.parent) == std::vector<std::string>{"sentinel.txt"});   // nothing created
+}
+
+// S1: a listed file that was changed since (or replaced by a folder) is not
+// the previous export's any more: the whole replacement is refused before
+// anything is deleted.
+CM_TEST(skyexport, changed_artifact_refuses_replacement) {
+    SkySandbox sb("changed");
+    const fs::path sky = sb.parent / "Sky";
+    CHECK(sky_to(sb.parent, "Sky", cube_and_panorama_inputs()).ok);
+    // A same-size edit (one byte flipped), so the size check alone cannot catch it: the hash must.
+    std::string edited = text_of(sky / "day" / "baked" / "equirect.png");
+    CHECK(edited.size() > 40);
+    edited[edited.size() / 2] = static_cast<char>(edited[edited.size() / 2] ^ 0x5a);
+    put(sky / "day" / "baked" / "equirect.png", edited);
+    CHECK_EQ(text_of(sky / "day" / "baked" / "equirect.png").size(), size_t(record_of(sky, "day/baked/equirect.png")["size"].get<uint64_t>()));
+    const std::vector<std::string> before = names_in(sky / "day" / "skybox");
+    SkyExportReport r = sky_to(sb.parent, "Sky");
+    CHECK_FALSE(r.ok);
+    CHECK(r.error.find("was changed") != std::string::npos);
+    CHECK(text_of(sky / "day" / "baked" / "equirect.png") == edited);
+    CHECK(names_in(sky / "day" / "skybox") == before);   // nothing deleted
+    CHECK(sb.sentinels_intact());
+}
+
+// S1/S4: a marker that is not a valid version-2 artifact list never grants
+// ownership: an old version-1 marker, wrong types, an unsafe listed path.
+CM_TEST(skyexport, invalid_marker_is_refused) {
+    SkySandbox sb("bad_marker");
+    const fs::path sky = sb.parent / "Sky";
+    put(sky / "user.txt", "mine");
+    const std::pair<const char*, const char*> cases[] = {
+        {R"({"format":"castlemist-sky-export","version":1})", "version 1"},
+        {R"({"format":42})", "format"},
+        {R"([1,2,3])", "JSON object"},
+        {R"({"format":"castlemist-sky-export","version":"2","files":[],"dirs":[]})", "version"},
+        {R"({"format":"castlemist-sky-export","version":3,"files":[],"dirs":[]})", "version 3"},
+        {R"({"format":"castlemist-sky-export","version":2,"files":{},"dirs":[]})", "files"},
+        {R"({"format":"castlemist-sky-export","version":2,"files":[{"path":"../victim/sentinel.txt","pending":true}],"dirs":[]})",
+         "plain relative path"},
+        {R"({"format":"castlemist-sky-export","version":2,"files":[{"path":"C:/x","pending":true}],"dirs":[]})",
+         "plain relative path"},
+        {R"({"format":"castlemist-sky-export","version":2,"files":[{"path":"user.txt"}],"dirs":[]})", "size and hash"},
+        // R8-1: a pending record without the expected size and hash grants nothing.
+        {R"({"format":"castlemist-sky-export","version":2,"files":[{"path":"user.txt","pending":true}],"dirs":[]})",
+         "size and hash"},
+        // R8-1: a finished export has no write in flight.
+        {R"({"format":"castlemist-sky-export","version":2,"complete":true,"files":[{"path":"user.txt","pending":true,"size":4,"fnv1a64":"0123456789abcdef"}],"dirs":[]})",
+         "marked complete"},
+        {R"({"format":"castlemist-sky-export","version":2,"files":[{"path":".CASTLEMIST-sky","pending":true}],"dirs":[]})",
+         "plain relative path"},
+    };
+    for (const auto& [marker, why] : cases) {
+        put(sky / ".castlemist-sky", marker);
+        SkyExportReport r;
+        bool threw = false;
+        try { r = sky_to(sb.parent, "Sky"); } catch (...) { threw = true; }
+        CHECK_FALSE(threw);
+        CHECK_FALSE(r.ok);
+        if (r.error.find(why) == std::string::npos) std::printf("    marker %s -> %s\n", marker, r.error.c_str());
+        CHECK(r.error.find(why) != std::string::npos);
+        CHECK_EQ(text_of(sky / "user.txt"), std::string("mine"));
+        CHECK_FALSE(fs::exists(sky / "day"));
+    }
+    // R8-1: a pending entry (an export that stopped mid-write) carries the
+    // size and hash of the bytes it was writing. A file at that name with
+    // other bytes is not that write: it is kept, and the replacement is
+    // refused naming it.
+    const auto pending_marker = [](const std::string& expected) {
+        return std::string(R"({"format":"castlemist-sky-export","version":2,"files":[{"path":"day/baked/equirect.png","pending":true,"size":)") +
+               std::to_string(expected.size()) + R"(,"fnv1a64":")" + fnv1a64(expected) +
+               R"("}],"dirs":["day","day/baked"]})";
+    };
+    put(sky / "day" / "baked" / "equirect.png", "half");
+    put(sky / ".castlemist-sky", pending_marker("the bytes that export was writing"));
+    SkyExportReport r = sky_to(sb.parent, "Sky");
+    CHECK_FALSE(r.ok);
+    CHECK(r.error.find("day/baked/equirect.png is not the file the previous export was writing") != std::string::npos);
+    CHECK(r.error.find("kept") != std::string::npos);
+    CHECK_EQ(text_of(sky / "day" / "baked" / "equirect.png"), std::string("half"));
+    // Same size, other bytes: still not that write.
+    put(sky / ".castlemist-sky", pending_marker("hals"));
+    CHECK_FALSE(sky_to(sb.parent, "Sky").ok);
+    CHECK_EQ(text_of(sky / "day" / "baked" / "equirect.png"), std::string("half"));
+    // Exactly the bytes it was writing: that is the interrupted write, removed and replaced.
+    put(sky / ".castlemist-sky", pending_marker("half"));
+    r = sky_to(sb.parent, "Sky");
+    CHECK(r.ok);
+    if (!r.ok) std::printf("    error: %s\n", r.error.c_str());
+    CHECK(text_of(sky / "day" / "baked" / "equirect.png") != std::string("half"));
+    CHECK_EQ(text_of(sky / "user.txt"), std::string("mine"));
+    CHECK(sb.sentinels_intact());
+}
+
+// R8-1: an export that stops after recording a file as pending but before
+// writing it (here an exception out of the write) leaves a record of the bytes
+// it meant to write. A user file put at that name before the retry is not
+// those bytes: the retry keeps it and is refused, naming it. Without it, the
+// retry succeeds.
+CM_TEST(skyexport, interrupted_write_keeps_a_user_file_at_the_pending_name) {
+    SkySandbox sb("interrupted");
+    const fs::path sky = sb.parent / "Sky";
+    const fs::path png = sky / "day" / "baked" / "equirect.png";
+    struct Crash {};
+    castlemist::core::set_write_atomic_fault_hook([](castlemist::core::AtomicStep step, const std::string& temp) -> unsigned long {
+        if (step == castlemist::core::AtomicStep::Write && temp.find("equirect.png.tmp") != std::string::npos) throw Crash{};
+        return 0;
+    });
+    bool crashed = false;
+    try {
+        sky_to(sb.parent, "Sky");
+    } catch (const Crash&) {
+        crashed = true;
+    }
+    castlemist::core::set_write_atomic_fault_hook(nullptr);
+    CHECK(crashed);
+    const json rec = record_of(sky, "day/baked/equirect.png");
+    CHECK(rec.is_object() && rec.value("pending", false) && rec.contains("size") && rec.contains("fnv1a64"));
+    CHECK_FALSE(fs::exists(png));
+    CHECK(names_in(sky / "day" / "baked").empty());   // the temporary file went too
+
+    put(png, "the user's own equirect");
+    SkyExportReport r = sky_to(sb.parent, "Sky");
+    CHECK_FALSE(r.ok);
+    if (r.error.find("equirect.png is not the file") == std::string::npos) std::printf("    error: %s\n", r.error.c_str());
+    CHECK(r.error.find("equirect.png is not the file") != std::string::npos);
+    CHECK_EQ(text_of(png), std::string("the user's own equirect"));
+
+    fs::remove(png);
+    r = sky_to(sb.parent, "Sky");
+    CHECK(r.ok);
+    if (!r.ok) std::printf("    error: %s\n", r.error.c_str());
+    CHECK(fs::is_regular_file(png));
+    CHECK(sb.sentinels_intact());
+}
+
+// A non-empty folder without the marker is not a previous skybox export:
+// refused, and every file in it survives. A marker folder proves nothing.
+CM_TEST(skyexport, unmarked_folder_is_refused) {
+    SkySandbox sb("unmarked");
+    const fs::path user = sb.parent / "Sky" / "notes" / "user.txt";
+    put(user, "mine");
+    put(sb.parent / "Sky" / "sky.json", "{\"modes\":[]}");   // an old sky.json is not proof
+    SkyExportReport r = sky_to(sb.parent, "Sky");
+    CHECK_FALSE(r.ok);
+    CHECK(r.error.find(".castlemist-sky") != std::string::npos);
+    CHECK_EQ(text_of(user), std::string("mine"));
+    CHECK(fs::exists(sb.parent / "Sky" / "sky.json"));
+    CHECK_FALSE(fs::exists(sb.parent / "Sky" / "day"));
+
+    put(sb.parent / "Sky" / ".castlemist-sky", "something else");
+    r = sky_to(sb.parent, "Sky");
+    CHECK_FALSE(r.ok);
+    CHECK_EQ(text_of(user), std::string("mine"));
+    fs::remove(sb.parent / "Sky" / ".castlemist-sky");
+    fs::create_directories(sb.parent / "Sky" / ".castlemist-sky");   // S7: a marker that is a folder
+    r = sky_to(sb.parent, "Sky");
+    CHECK_FALSE(r.ok);
+    CHECK(r.error.find("not a marker file") != std::string::npos);
+    CHECK_EQ(text_of(user), std::string("mine"));
+    CHECK(sb.sentinels_intact());
+}
+
+// S3: the marker is found whatever its case, that exact entry is kept and
+// rewritten (never deleted), and the next replacement still finds it.
+CM_TEST(skyexport, marker_in_another_case_is_kept) {
+    SkySandbox sb("marker_case");
+    const fs::path sky = sb.parent / "Sky";
+    CHECK(sky_to(sb.parent, "Sky").ok);
+    fs::rename(sky / ".castlemist-sky", sky / ".CASTLEMIST-SKY");
+    put(sky / "user.txt", "mine");
+    for (int i = 0; i < 2; ++i) {
+        const SkyExportReport r = sky_to(sb.parent, "Sky");
+        CHECK(r.ok);
+        if (!r.ok) std::printf("    error: %s\n", r.error.c_str());
+        const std::vector<std::string> names = names_in(sky);
+        CHECK_EQ(std::count_if(names.begin(), names.end(), [](const std::string& n) {
+                     std::string l = n;
+                     std::transform(l.begin(), l.end(), l.begin(), [](unsigned char c) { return std::tolower(c); });
+                     return l == ".castlemist-sky";
+                 }),
+                 std::ptrdiff_t(1));
+        CHECK(marker_of(sky)["complete"] == json(true));
+        CHECK_EQ(text_of(sky / "user.txt"), std::string("mine"));
+    }
+    CHECK(sb.sentinels_intact());
+}
+
+// A file where the folder would go is refused and left alone; an empty
+// folder is used as it is.
+CM_TEST(skyexport, file_in_the_way_is_refused_empty_folder_is_used) {
+    SkySandbox sb("in_the_way");
+    put(sb.parent / "Sky", "a file");
+    SkyExportReport r = sky_to(sb.parent, "Sky");
+    CHECK_FALSE(r.ok);
+    CHECK_EQ(text_of(sb.parent / "Sky"), std::string("a file"));
+
+    fs::create_directories(sb.parent / "Empty");
+    r = sky_to(sb.parent, "Empty");
+    CHECK(r.ok);
+    CHECK(fs::is_regular_file(sb.parent / "Empty" / ".castlemist-sky"));
+    CHECK(fs::exists(sb.parent / "Empty" / "day" / "baked" / "equirect.png"));
+    CHECK(sb.sentinels_intact());
+}
+
+#ifdef _WIN32
+// A previous export whose files are read-only (a Perforce-style checkout) is
+// still replaced: its listed files are deleted through their handle, and the
+// read-only marker is made writable and rewritten. User files stay.
+CM_TEST(skyexport, read_only_previous_export_is_replaced) {
+    SkySandbox sb("read_only");
+    CHECK(sky_to(sb.parent, "Sky").ok);
+    const fs::path marker = sb.parent / "Sky" / ".castlemist-sky";
+    const fs::path png = sb.parent / "Sky" / "day" / "baked" / "equirect.png";
+    fs::permissions(marker, fs::perms::owner_write, fs::perm_options::remove);
+    fs::permissions(png, fs::perms::owner_write, fs::perm_options::remove);
+    put(sb.parent / "Sky" / "stale.txt", "user");
+    const SkyExportReport r = sky_to(sb.parent, "Sky");
+    CHECK(r.ok);
+    CHECK(r.error.empty());
+    if (!r.ok) std::printf("    error: %s\n", r.error.c_str());
+    CHECK_EQ(text_of(sb.parent / "Sky" / "stale.txt"), std::string("user"));
+    CHECK(fs::is_regular_file(png));
+    CHECK(fs::is_regular_file(marker));
+    CHECK(marker_of(sb.parent / "Sky")["complete"] == json(true));
+    CHECK(sb.sentinels_intact());
+}
+
+// A marker with another hard link may be a copy of another folder's: refused.
+CM_TEST(skyexport, hard_linked_marker_is_refused) {
+    SkySandbox sb("hard_link");
+    CHECK(sky_to(sb.parent, "Sky").ok);
+    put(sb.parent / "Sky" / "user.txt", "mine");
+    CHECK(CreateHardLinkW((sb.victim / "marker-link").c_str(), (sb.parent / "Sky" / ".castlemist-sky").c_str(), nullptr));
+    const SkyExportReport r = sky_to(sb.parent, "Sky");
+    CHECK_FALSE(r.ok);
+    CHECK(r.error.find("hard links") != std::string::npos);
+    CHECK(fs::exists(sb.parent / "Sky" / "day" / "baked" / "equirect.png"));
+    CHECK_EQ(text_of(sb.parent / "Sky" / "user.txt"), std::string("mine"));
+    CHECK(sb.sentinels_intact());
+}
+
+// S2: links and junctions. The output folder as a junction is refused; a
+// listed folder swapped for a junction is not followed; parentDir itself may
+// be a junction (a parent alias is supported: resolved once, then held).
+CM_TEST(skyexport, links_and_junctions) {
+    SkySandbox sb("links");
+    // A victim folder holding the very names the export lists.
+    put(sb.victim / "baked" / "equirect.png", "victim");
+    put(sb.victim / "inner" / "equirect.png", "victim");
+
+    // The output folder is a junction to the victim: refused, victim intact.
+    if (!make_junction(sb.parent / "Sky", sb.victim)) {
+        std::printf("    skipped: cannot create a junction with mklink /J here\n");
+        return;
+    }
+    SkyExportReport r = sky_to(sb.parent, "Sky");
+    CHECK_FALSE(r.ok);
+    CHECK(r.error.find("link or junction") != std::string::npos);
+    CHECK_EQ(text_of(sb.victim / "baked" / "equirect.png"), std::string("victim"));
+    fs::remove(sb.parent / "Sky");   // removes the junction, not the victim
+    CHECK(fs::exists(sb.victim / "baked" / "equirect.png"));
+
+    // A previous export whose day/baked was swapped for a junction to the
+    // victim: refused, and nothing in the victim is deleted.
+    CHECK(sky_to(sb.parent, "Sky").ok);
+    const fs::path baked = sb.parent / "Sky" / "day" / "baked";
+    std::error_code ec;
+    eg::remove_tree(baked, ec);
+    CHECK(make_junction(baked, sb.victim / "baked"));
+    r = sky_to(sb.parent, "Sky");
+    CHECK_FALSE(r.ok);
+    CHECK(r.error.find("link or junction") != std::string::npos);
+    CHECK_EQ(text_of(sb.victim / "baked" / "equirect.png"), std::string("victim"));
+    fs::remove(baked);
+
+    // The marker as a junction (a link entry, not a file): proves nothing.
+    eg::remove_tree(sb.parent / "Sky", ec);
+    put(sb.parent / "Sky" / "user.txt", "mine");
+    CHECK(make_junction(sb.parent / "Sky" / ".castlemist-sky", sb.victim));
+    r = sky_to(sb.parent, "Sky");
+    CHECK_FALSE(r.ok);
+    CHECK(r.error.find("not a marker file") != std::string::npos);
+    fs::remove(sb.parent / "Sky" / ".castlemist-sky");
+
+    // The marker as a file symlink, where this account may create one.
+    eg::remove_tree(sb.parent / "Sky", ec);
+    CHECK(sky_to(sb.parent, "Sky").ok);
+    put(sb.victim / "real-marker", text_of(sb.parent / "Sky" / ".castlemist-sky"));
+    fs::remove(sb.parent / "Sky" / ".castlemist-sky");
+    if (CreateSymbolicLinkW((sb.parent / "Sky" / ".castlemist-sky").c_str(), (sb.victim / "real-marker").c_str(),
+                            0x2 /*SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE*/)) {
+        r = sky_to(sb.parent, "Sky");
+        CHECK_FALSE(r.ok);
+        CHECK(r.error.find("not a marker file") != std::string::npos);
+        CHECK(fs::exists(sb.parent / "Sky" / "day" / "baked" / "equirect.png"));
+        fs::remove(sb.parent / "Sky" / ".castlemist-sky");
+    } else {
+        std::printf("    skipped (marker symlink): CreateSymbolicLinkW failed with %lu "
+                    "(needs Developer Mode or the symlink privilege)\n", GetLastError());
+    }
+
+    // parentDir is a junction: supported, the export lands in its target.
+    eg::remove_tree(sb.parent / "Sky", ec);
+    fs::create_directories(sb.root / "real_parent");
+    CHECK(make_junction(sb.outer / "alias", sb.root / "real_parent"));
+    r = sky_to(sb.outer / "alias", "Sky");
+    CHECK(r.ok);
+    if (!r.ok) std::printf("    error: %s\n", r.error.c_str());
+    CHECK(fs::exists(sb.root / "real_parent" / "Sky" / "day" / "baked" / "equirect.png"));
+    fs::remove(sb.outer / "alias");
+    CHECK(sb.sentinels_intact());
+}
+
+// S2, controlled swap: while the export runs (the write seam fires before
+// each file), the output folder and its parent cannot be renamed away, so no
+// junction can be put in their place. Measured on a local NTFS volume.
+CM_TEST(skyexport, folder_cannot_be_swapped_during_export) {
+    SkySandbox sb("swap");
+    CHECK(sky_to(sb.parent, "Sky").ok);
+    int attempts = 0, moved = 0;
+    castlemist::core::set_write_atomic_fault_hook([&](castlemist::core::AtomicStep step, const std::string&) -> unsigned long {
+        if (step != castlemist::core::AtomicStep::Create) return 0;
+        ++attempts;
+        if (MoveFileW((sb.parent / "Sky").c_str(), (sb.parent / "Sky_moved").c_str())) ++moved;
+        if (MoveFileW(sb.parent.c_str(), (sb.outer / "parent_moved").c_str())) ++moved;
+        return 0;
+    });
+    const SkyExportReport r = sky_to(sb.parent, "Sky");
+    castlemist::core::set_write_atomic_fault_hook(nullptr);
+    CHECK(r.ok);
+    CHECK(attempts > 0);   // the seam fired across the DLL boundary
+    CHECK_EQ(moved, 0);
+    CHECK(fs::exists(sb.parent / "Sky" / "sky.json"));
+    CHECK(sb.sentinels_intact());
+}
+
+// S6: sky.json that cannot be published fails the export (ok=false), even
+// though the images were written.
+CM_TEST(skyexport, sky_json_failure_fails_the_export) {
+    SkySandbox sb("sky_json_fail");
+    castlemist::core::set_write_atomic_fault_hook([](castlemist::core::AtomicStep step, const std::string& temp) -> unsigned long {
+        return step == castlemist::core::AtomicStep::Replace && temp.find("sky.json.tmp") != std::string::npos ? ERROR_ACCESS_DENIED : 0;
+    });
+    const SkyExportReport r = sky_to(sb.parent, "Sky");
+    castlemist::core::set_write_atomic_fault_hook(nullptr);
+    CHECK_FALSE(r.ok);
+    CHECK(r.modesWritten > 0);
+    CHECK(r.error.find("sky.json not written") != std::string::npos);
+    CHECK_FALSE(fs::exists(sb.parent / "Sky" / "sky.json"));
+    CHECK(report_json(r)["ok"] == json(false));
+    // The marker still owns what was written, so the next run replaces it.
+    CHECK(marker_of(sb.parent / "Sky")["complete"] == json(false));
+    CHECK(sky_to(sb.parent, "Sky").ok);
+    CHECK(sb.sentinels_intact());
+}
+
+// R8-2: one export at a time per folder. A second export started while the
+// first is writing its marker (at every marker write, fresh folder and
+// replacement) finds the folder's lock and stops with "busy or stale lock",
+// touching nothing; the first finishes and its marker records exactly the
+// files in the folder. The lock is gone afterwards, and a lock file left
+// there blocks an export until it is removed.
+CM_TEST(skyexport, overlapping_exports_take_turns) {
+    SkySandbox sb("overlap");
+    const fs::path sky = sb.parent / "Sky";
+    int inner = 0, busy = 0;
+    bool inside = false;
+    std::string innerError;
+    castlemist::core::set_write_atomic_fault_hook([&](castlemist::core::AtomicStep step, const std::string& temp) -> unsigned long {
+        if (inside || step != castlemist::core::AtomicStep::Write || temp.find(".castlemist-sky.tmp") == std::string::npos) return 0;
+        inside = true;
+        const SkyExportReport r = sky_to(sb.parent, "Sky");   // panorama only: other files than the outer export
+        ++inner;
+        if (!r.ok && r.error.find("busy or stale lock: ") != std::string::npos) ++busy;
+        else innerError = r.ok ? "ok" : r.error;
+        inside = false;
+        return 0;
+    });
+    const SkyExportReport first = sky_to(sb.parent, "Sky", cube_and_panorama_inputs());
+    const SkyExportReport second = sky_to(sb.parent, "Sky", cube_and_panorama_inputs());
+    castlemist::core::set_write_atomic_fault_hook(nullptr);
+    CHECK(first.ok);
+    CHECK(second.ok);
+    if (!first.ok || !second.ok) std::printf("    error: %s / %s\n", first.error.c_str(), second.error.c_str());
+    CHECK(inner > 4);
+    CHECK_EQ(busy, inner);
+    if (busy != inner) std::printf("    inner export: %s\n", innerError.c_str());
+    CHECK(files_below(sky) == recorded(sky));
+    CHECK(fs::is_regular_file(sky / "day" / "skybox" / "px.png"));
+    CHECK(marker_of(sky)["complete"] == json(true));
+    CHECK_FALSE(fs::exists(sky / ".castlemist-sky.lock"));
+
+    // A lock file left behind (or any file of that name): refused, nothing touched.
+    put(sky / ".castlemist-sky.lock", "stale");
+    const std::string markerBefore = text_of(sky / ".castlemist-sky");
+    SkyExportReport r = sky_to(sb.parent, "Sky");
+    CHECK_FALSE(r.ok);
+    CHECK(r.error.find("busy or stale lock: ") != std::string::npos);
+    CHECK(r.error.find(".castlemist-sky.lock") != std::string::npos);
+    CHECK_EQ(text_of(sky / ".castlemist-sky.lock"), std::string("stale"));
+    CHECK_EQ(text_of(sky / ".castlemist-sky"), markerBefore);
+    CHECK(fs::is_regular_file(sky / "day" / "skybox" / "px.png"));
+    fs::remove(sky / ".castlemist-sky.lock");
+    CHECK(sky_to(sb.parent, "Sky").ok);
+    CHECK(sb.sentinels_intact());
+}
+
+// R8-2: the first marker never replaces a file put at its name, and a later
+// marker write replaces only the marker this export validated or last wrote:
+// one rewritten in place (other bytes) or swapped for a copy (same bytes,
+// another file) by something else is kept, and the export fails.
+CM_TEST(skyexport, marker_is_replaced_only_while_it_is_ours) {
+    SkySandbox sb("marker_cas");
+    const fs::path sky = sb.parent / "Sky";
+    const fs::path marker = sky / ".castlemist-sky";
+
+    // Fresh folder: a marker appears while the first one is being written.
+    bool done = false;
+    castlemist::core::set_write_atomic_fault_hook([&](castlemist::core::AtomicStep step, const std::string& temp) -> unsigned long {
+        if (!done && step == castlemist::core::AtomicStep::Write && temp.find(".castlemist-sky.tmp") != std::string::npos) {
+            done = true;
+            put(marker, "foreign marker");
+        }
+        return 0;
+    });
+    SkyExportReport r = sky_to(sb.parent, "Sky");
+    castlemist::core::set_write_atomic_fault_hook(nullptr);
+    CHECK(done);
+    CHECK_FALSE(r.ok);
+    CHECK(r.error.find("already exists") != std::string::npos);
+    CHECK_EQ(text_of(marker), std::string("foreign marker"));
+    CHECK_FALSE(fs::exists(sky / "day"));
+    std::error_code ec;
+    eg::remove_tree(sky, ec);
+
+    // Later writes: the marker changes after validation, before the next marker write.
+    for (int swap = 0; swap < 2; ++swap) {
+        eg::remove_tree(sky, ec);
+        CHECK(sky_to(sb.parent, "Sky").ok);
+        std::string planted;
+        done = false;
+        castlemist::core::set_write_atomic_fault_hook([&](castlemist::core::AtomicStep step, const std::string& temp) -> unsigned long {
+            if (!done && step == castlemist::core::AtomicStep::Write && temp.find("sky.json.tmp") != std::string::npos) {
+                done = true;
+                if (swap) {   // the same bytes in another file, renamed over the marker
+                    planted = text_of(marker);
+                    put(sky / "copy", planted);
+                    MoveFileExW((sky / "copy").c_str(), marker.c_str(), MOVEFILE_REPLACE_EXISTING);
+                } else {      // rewritten in place
+                    planted = "{\"format\":\"someone else\"}";
+                    put(marker, planted);
+                }
+            }
+            return 0;
+        });
+        r = sky_to(sb.parent, "Sky");
+        castlemist::core::set_write_atomic_fault_hook(nullptr);
+        CHECK(done);
+        CHECK_FALSE(r.ok);
+        if (r.error.find("was replaced or changed") == std::string::npos) std::printf("    error: %s\n", r.error.c_str());
+        CHECK(r.error.find("was replaced or changed") != std::string::npos);
+        CHECK(text_of(marker) == planted);
+    }
+    CHECK(sb.sentinels_intact());
+}
+
+// R8-5: a file that was published but whose final close failed is still the
+// export's: the marker records it with its size and hash, and the retry
+// replaces it instead of refusing it as somebody else's.
+CM_TEST(skyexport, published_file_with_failed_close_stays_owned) {
+    SkySandbox sb("close_fault");
+    const fs::path sky = sb.parent / "Sky";
+    bool armed = false, fired = false;
+    castlemist::core::set_write_atomic_fault_hook([&](castlemist::core::AtomicStep step, const std::string& temp) -> unsigned long {
+        if (step == castlemist::core::AtomicStep::Replace && temp.find("equirect.png.tmp") != std::string::npos) armed = true;
+        if (step == castlemist::core::AtomicStep::Close && armed && !fired) {
+            fired = true;
+            return ERROR_WRITE_FAULT;
+        }
+        return 0;
+    });
+    SkyExportReport r = sky_to(sb.parent, "Sky");
+    castlemist::core::set_write_atomic_fault_hook(nullptr);
+    CHECK(fired);
+    CHECK(fs::is_regular_file(sky / "day" / "baked" / "equirect.png"));
+    bool warned = false;
+    for (const std::string& w : r.warnings) warned |= w.find("after publishing") != std::string::npos;
+    CHECK(warned);
+    const json rec = record_of(sky, "day/baked/equirect.png");
+    CHECK(rec.is_object() && !rec.value("pending", false));
+    CHECK(rec.is_object() && rec.value("fnv1a64", "") == fnv1a64(text_of(sky / "day" / "baked" / "equirect.png")));
+    const SkyExportReport retry = sky_to(sb.parent, "Sky");
+    CHECK(retry.ok);
+    if (!retry.ok) std::printf("    error: %s\n", retry.error.c_str());
+    CHECK(files_below(sky) == recorded(sky));
+    CHECK(sb.sentinels_intact());
+}
+
+// S3: an 8.3 short alias of a marked folder selects the same folder; an alias
+// of an unmarked folder grants nothing.
+CM_TEST(skyexport, short_name_alias) {
+    SkySandbox sb("short_alias");
+    CHECK(sky_to(sb.parent, "LongSkyFolderName").ok);
+    put(sb.parent / "UnmarkedLongName" / "user.txt", "mine");
+    wchar_t buf[1024];
+    const DWORD n = GetShortPathNameW((sb.parent / "LongSkyFolderName").c_str(), buf, 1024);
+    const fs::path shortMarked = n ? fs::path(std::wstring(buf, n)).filename() : fs::path();
+    const DWORD m = GetShortPathNameW((sb.parent / "UnmarkedLongName").c_str(), buf, 1024);
+    const fs::path shortUnmarked = m ? fs::path(std::wstring(buf, m)).filename() : fs::path();
+    if (shortMarked.empty() || shortMarked == "LongSkyFolderName") {
+        std::printf("    skipped: no 8.3 short names on this volume\n");
+        return;
+    }
+    CHECK(sky_to(sb.parent, shortMarked.string()).ok);
+    CHECK(fs::exists(sb.parent / "LongSkyFolderName" / "sky.json"));
+    CHECK_FALSE(sky_to(sb.parent, shortUnmarked.string()).ok);
+    CHECK_EQ(text_of(sb.parent / "UnmarkedLongName" / "user.txt"), std::string("mine"));
+    CHECK(sb.sentinels_intact());
+}
+
+// Transient locks (fs-transient; review R21): handles held as a scanner holds
+// them, released or changed from the retry observer (transient_lock.h).
+using castlemist::test::HeldFile;
+using castlemist::test::kNoDeleteShare;
+using castlemist::test::kShareAll;
+using castlemist::test::ScopedClassicDelete;
+using castlemist::test::ScopedFaultHook;
+using castlemist::test::ScopedRetryObserver;
+using castlemist::test::ScopedWaitLimits;
+
+// fs-transient (2026-12-06, the Real Data gate under -Jobs 8): a virus scanner
+// still reading a file of the previous export while the next export clears it.
+// The delete used to leave the name "delete pending" until the scanner let go,
+// so the new file's pre-write check failed with access denied and the mode was
+// dropped with only a warning (duplicate_modes_alias: modesWritten 3 of 4, ok
+// true). The POSIX delete frees the name at once: all four modes are written.
+// A volume without POSIX delete leaves the name pending; there the export
+// waits it out (R21 M1), and the scanner here lets go once it has been seen.
+CM_TEST(skyexport, previous_file_held_by_a_scanner_is_replaced) {
+    SkySandbox sb("scanner_holds_png");
+    const bool posix = castlemist::test::posix_delete_supported(sb.parent);
+    SkyInputs in = panorama_inputs();
+    in.sky.modes.resize(4, in.sky.modes[0]);
+    in.sky.modes[1].ne = kSW;
+    in.sky.modes[2].sw = kNE;
+    const SkyExportOptions opt{8, 16};
+    SkyExportReport r = write_skybox(in, sb.parent.string(), "Sky", opt);
+    CHECK(r.ok);
+    CHECK_EQ(r.modesWritten, 3);
+    in.sky.params.nightBrightness = 0.5f;   // as duplicate_modes_alias: mode3 now has its own folder
+    for (const char* mode : {"day", "night", "mode2"}) {
+        const fs::path png = sb.parent / "Sky" / mode / "baked" / "equirect.png";
+        HeldFile scanner(png, kShareAll);
+        CHECK(scanner.held());
+        int pending = 0;
+        ScopedRetryObserver seen([&](const eg::RetryEvent& e) {
+            if (e.pending) ++pending;
+            scanner.release();
+        });
+        r = write_skybox(in, sb.parent.string(), "Sky", opt);
+        if (!r.ok) std::printf("    %s held: %s\n", mode, r.error.c_str());
+        CHECK(r.ok);
+        CHECK_EQ(r.modesWritten, 4);
+        if (!posix) CHECK(pending >= 1);   // on a POSIX volume a real scanner may still refuse something
+        for (const std::string& w : r.warnings) CHECK(w.find("not written") == std::string::npos);
+        CHECK(fs::is_regular_file(png));
+    }
+    CHECK(files_below(sb.parent / "Sky") == recorded(sb.parent / "Sky"));
+    CHECK(sb.sentinels_intact());
+}
+
+// R21 M1, forced legacy (classic) delete: the previous export's file a scanner
+// has open stays "delete pending" after it is cleared. The new file's check
+// waits it out: released after the first pending refusal is seen, every mode
+// is written; held past the budget, the file is not written (said to be still
+// being deleted, not access denied) and the export fails; nothing is lost and
+// the next export is whole again.
+CM_TEST(skyexport, previous_file_left_delete_pending_is_waited_out) {
+    SkySandbox sb("legacy_pending_png");
+    CHECK(sky_to(sb.parent, "Sky", cube_and_panorama_inputs()).ok);
+    const fs::path png = sb.parent / "Sky" / "day" / "skybox" / "px.png";
+    ScopedClassicDelete classic;
+    {
+        HeldFile scanner(png, kShareAll);
+        CHECK(scanner.held());
+        int pending = 0;
+        ScopedRetryObserver seen([&](const eg::RetryEvent& e) {
+            if (!e.pending) return;   // a real scanner's refusal elsewhere
+            ++pending;
+            scanner.release();
+        });
+        const SkyExportReport r = sky_to(sb.parent, "Sky", cube_and_panorama_inputs());
+        if (!r.ok) std::printf("    error: %s\n", r.error.c_str());
+        CHECK(r.ok);
+        CHECK(pending >= 1);
+        CHECK_FALSE(scanner.held());
+        CHECK_EQ(r.rawSkyboxes, 1);
+        CHECK(fs::is_regular_file(png));
+    }
+    {
+        using namespace std::chrono_literals;
+        const ScopedWaitLimits quick(200ms, 400ms);   // held past the budget: not the production 30 s
+        HeldFile scanner(png, kShareAll);
+        CHECK(scanner.held());
+        int pending = 0;
+        ScopedRetryObserver seen([&](const eg::RetryEvent& e) { pending += e.pending; });
+        const SkyExportReport r = sky_to(sb.parent, "Sky", cube_and_panorama_inputs());
+        CHECK_FALSE(r.ok);
+        CHECK(pending >= 2);
+        if (r.error.find("still being deleted") == std::string::npos) std::printf("    error: %s\n", r.error.c_str());
+        CHECK(r.error.find("day/skybox/px.png") != std::string::npos);
+        CHECK(r.error.find("still being deleted") != std::string::npos);
+        CHECK(read_json(sb.parent / "Sky" / "sky.json")["modes"][0]["notWritten"] == json::array({"skybox/px.png"}));
+        CHECK(marker_of(sb.parent / "Sky")["complete"] == json(false));
+    }
+    CHECK(sky_to(sb.parent, "Sky", cube_and_panorama_inputs()).ok);
+    CHECK(fs::is_regular_file(png));
+    CHECK(files_below(sb.parent / "Sky") == recorded(sb.parent / "Sky"));
+    CHECK(sb.sentinels_intact());
+}
+
+// The marker held for a moment by a reader without delete sharing (it is
+// rewritten around every file): the rename over it is waited out, the reader
+// letting go once the rename has been refused.
+CM_TEST(skyexport, marker_held_for_a_moment_is_waited_out) {
+    SkySandbox sb("scanner_holds_marker");
+    CHECK(sky_to(sb.parent, "Sky").ok);
+    const fs::path marker = sb.parent / "Sky" / ".castlemist-sky";
+    std::unique_ptr<HeldFile> scanner;
+    ScopedFaultHook hold([&](castlemist::core::AtomicStep step, const std::string& temp) -> unsigned long {
+        if (!scanner && step == castlemist::core::AtomicStep::Write && temp.find("equirect.png.tmp") != std::string::npos)
+            scanner = std::make_unique<HeldFile>(marker, kNoDeleteShare);
+        return 0;
+    });
+    int refused = 0;
+    ScopedRetryObserver seen([&](const eg::RetryEvent& e) {
+        if (std::string(e.op) != "rename" || !scanner) return;
+        ++refused;
+        scanner->release();
+    });
+    const SkyExportReport r = sky_to(sb.parent, "Sky");
+    CHECK(scanner && scanner->held() == false);
+    if (!r.ok) std::printf("    error: %s\n", r.error.c_str());
+    CHECK(r.ok);
+    CHECK(refused >= 1);
+    CHECK_EQ(r.modesWritten, 1);
+    CHECK(marker_of(sb.parent / "Sky")["complete"] == json(true));
+    CHECK(files_below(sb.parent / "Sky") == recorded(sb.parent / "Sky"));
+    CHECK(sb.sentinels_intact());
+}
+
+// R21 H1 (reproduced on f6cd6c2: the foreign bytes were overwritten and the
+// export reported ok): a marker held by another program is changed -- rewritten
+// in place, or swapped for another file -- after the export's rename over it was
+// refused. The check before the next attempt sees it, no rename happens, the
+// foreign marker survives every later save, and the export fails.
+CM_TEST(skyexport, marker_changed_while_its_rename_waited_is_kept) {
+    SkySandbox sb("marker_changed_waiting");
+    const fs::path sky = sb.parent / "Sky";
+    const fs::path marker = sky / ".castlemist-sky";
+    for (int swap = 0; swap < 2; ++swap) {
+        std::error_code ec;
+        eg::remove_tree(sky, ec);
+        CHECK(sky_to(sb.parent, "Sky").ok);
+        std::unique_ptr<HeldFile> scanner;
+        ScopedFaultHook hold([&](castlemist::core::AtomicStep step, const std::string& temp) -> unsigned long {
+            if (!scanner && step == castlemist::core::AtomicStep::Write && temp.find("equirect.png.tmp") != std::string::npos)
+                scanner = std::make_unique<HeldFile>(marker, kNoDeleteShare);
+            return 0;
+        });
+        const std::string foreign = swap ? std::string("{\"format\":\"swapped in\"}") : std::string("{\"format\":\"changed\"}");
+        bool mutated = false;
+        int after = 0;   // rename refusals seen after the change: none, the check stops first
+        ScopedRetryObserver seen([&](const eg::RetryEvent& e) {
+            if (std::string(e.op) != "rename" || !scanner) return;
+            if (mutated) {
+                ++after;
+                return;
+            }
+            mutated = true;
+            scanner->release();
+            if (swap) {   // another file renamed over it
+                put(sky / "copy", foreign);
+                MoveFileExW((sky / "copy").c_str(), marker.c_str(), MOVEFILE_REPLACE_EXISTING);
+            } else {      // rewritten in place
+                put(marker, foreign);
+            }
+        });
+        const SkyExportReport r = sky_to(sb.parent, "Sky");
+        CHECK(scanner != nullptr);
+        CHECK(mutated);
+        CHECK_EQ(after, 0);   // stopped by the check before another rename
+        CHECK_FALSE(r.ok);
+        if (r.error.find("was replaced or changed") == std::string::npos) std::printf("    error: %s\n", r.error.c_str());
+        CHECK(r.error.find("was replaced or changed by something other than this export") != std::string::npos);
+        CHECK(r.error.rfind("cannot ", 0) != 0);   // worded as before: a world export warns, it does not stop
+        CHECK_EQ(text_of(marker), foreign);
+        // Nothing written after: the first image (equirect.png) only, not one face.
+        size_t baked = 0;
+        for (const auto& e : fs::directory_iterator(sky / "day" / "baked")) baked += e.is_regular_file();
+        CHECK_EQ(baked, size_t(1));
+    }
+    CHECK(sb.sentinels_intact());
+}
+
+// R21 M2 (reproduced on f6cd6c2: ok=false): a user's file that appears at an
+// image's name after the export checked it is kept and is the same documented
+// warning as one found by the check -- not an I/O failure. Here it costs the
+// day mode (a cube only) its skybox; the night mode (a bake) is another usable
+// mode, so the export is ok. The marker does not claim the user's file, and
+// the next export keeps it too.
+CM_TEST(skyexport, user_file_appearing_after_the_check_is_kept) {
+    SkySandbox sb("late_user_file");
+    const fs::path sky = sb.parent / "Sky";
+    const fs::path px = sky / "day" / "skybox" / "px.png";
+    SkyInputs in = cube_and_panorama_inputs();
+    in.sky.modes.resize(2, in.sky.modes[0]);
+    in.sky.modes[0].ne = in.sky.modes[0].sw = in.sky.modes[0].top = 0;   // day: the cube only
+    for (auto& f : in.sky.modes[1].cube) f = 0;                          // night: the bake only
+    SkyExportReport r;
+    {
+        ScopedFaultHook plant([&](castlemist::core::AtomicStep step, const std::string& temp) -> unsigned long {
+            if (step == castlemist::core::AtomicStep::Replace && temp.find("skybox/px.png.tmp") != std::string::npos &&
+                !fs::exists(px))
+                put(px, "the user's own");
+            return 0;
+        });
+        r = sky_to(sb.parent, "Sky", in);
+    }
+    if (!r.ok) std::printf("    error: %s\n", r.error.c_str());
+    CHECK(r.ok);
+    CHECK_EQ(r.modesWritten, 1);
+    CHECK_EQ(r.rawSkyboxes, 0);
+    CHECK(any_contains(json(r.warnings), "skybox/px.png not written"));
+    CHECK(any_contains(json(r.warnings), "already exists and is not from a previous export"));
+    const json j = read_json(sky / "sky.json");
+    CHECK(j["modes"][0]["notWritten"].empty());
+    CHECK_FALSE(j["modes"][0]["skybox"].get<bool>());
+    CHECK(j["modes"][1]["baked"].get<bool>());
+    CHECK_FALSE(any_contains(j["warnings"], "could not be written"));
+    CHECK_EQ(text_of(px), std::string("the user's own"));
+    CHECK(record_of(sky, "day/skybox/px.png").is_null());
+    CHECK(marker_of(sky)["complete"] == json(true));
+    const SkyExportReport again = sky_to(sb.parent, "Sky", in);
+    CHECK(again.ok);
+    CHECK_EQ(text_of(px), std::string("the user's own"));
+    CHECK(sb.sentinels_intact());
+}
+
+// R21 L1: a marker another program holds for good (no delete sharing) costs
+// one operation's wait: the save that gives up stops the export -- no later
+// image waits again, and nothing is written that the marker cannot record.
+// (Limits shortened by the test seam: 400 ms per operation and an export total
+// well above it, so only the stop keeps the 13 images from waiting each.)
+CM_TEST(skyexport, marker_held_for_good_costs_one_wait) {
+    using namespace std::chrono_literals;
+    SkySandbox sb("marker_stuck");
+    CHECK(sky_to(sb.parent, "Sky", cube_and_panorama_inputs()).ok);
+    constexpr auto kOp = 400ms;
+    const ScopedWaitLimits quick(kOp, 10000ms);
+    const fs::path marker = sb.parent / "Sky" / ".castlemist-sky";
+    std::string held;   // the marker as it was when the scanner took it
+    std::unique_ptr<HeldFile> scanner;
+    SkyExportReport r;
+    int gaveUp = 0;
+    const auto t0 = std::chrono::steady_clock::now();
+    {
+        ScopedFaultHook hold([&](castlemist::core::AtomicStep step, const std::string& temp) -> unsigned long {
+            if (!scanner && step == castlemist::core::AtomicStep::Write && temp.find("px.png.tmp") != std::string::npos) {
+                held = text_of(marker);
+                scanner = std::make_unique<HeldFile>(marker, kNoDeleteShare);
+            }
+            return 0;
+        });
+        r = sky_to(sb.parent, "Sky", cube_and_panorama_inputs());
+        gaveUp = scanner && scanner->held();
+    }
+    const auto took = std::chrono::steady_clock::now() - t0;
+    std::printf("    took %lld ms\n", static_cast<long long>(std::chrono::duration_cast<std::chrono::milliseconds>(took).count()));
+    CHECK(gaveUp);
+    CHECK_FALSE(r.ok);
+    CHECK(r.error.find("still refused") != std::string::npos);
+    CHECK(took < kOp * 2 + 2000ms);   // one wait, not one per image (13 here: 5.2 s)
+    scanner.reset();
+    CHECK_EQ(text_of(marker), held);   // the marker the export could not replace
+    CHECK(sky_to(sb.parent, "Sky", cube_and_panorama_inputs()).ok);
+    CHECK(files_below(sb.parent / "Sky") == recorded(sb.parent / "Sky"));
+    CHECK(sb.sentinels_intact());
+}
+
+// A mode's file that cannot be written is never silent: the export fails
+// (ok=false, the error names the file), sky.json lists it in the mode's
+// notWritten and says so in its warnings -- even when the mode still counts
+// as written through its other half (here the bake, with one cube face lost).
+CM_TEST(skyexport, mode_file_write_failure_fails_the_export) {
+    SkySandbox sb("mode_file_fails");
+    SkyExportReport r;
+    {
+        ScopedFaultHook fail([](castlemist::core::AtomicStep step, const std::string& temp) -> unsigned long {
+            return step == castlemist::core::AtomicStep::Replace && temp.find("skybox/px.png.tmp") != std::string::npos
+                       ? ERROR_ACCESS_DENIED : 0;
+        });
+        r = sky_to(sb.parent, "Sky", cube_and_panorama_inputs());
+    }
+    CHECK_FALSE(r.ok);
+    if (r.error.find("1 sky file(s)") == std::string::npos) std::printf("    error: %s\n", r.error.c_str());
+    CHECK(r.error.find("1 sky file(s) could not be written, first day/skybox/px.png") != std::string::npos);
+    CHECK_EQ(r.modesWritten, 1);
+    CHECK(report_json(r)["ok"] == json(false));
+    const json j = read_json(sb.parent / "Sky" / "sky.json");
+    CHECK(j["modes"][0]["notWritten"] == json::array({"skybox/px.png"}));
+    CHECK(j["modes"][0]["baked"].get<bool>());
+    CHECK(any_contains(j["warnings"], "could not be written"));
+    CHECK(any_contains(j["modes"][0]["warnings"], "skybox/px.png not written"));
+    CHECK_FALSE(fs::exists(sb.parent / "Sky" / "day" / "skybox" / "px.png"));
+    CHECK(files_below(sb.parent / "Sky") == recorded(sb.parent / "Sky"));
+    CHECK(marker_of(sb.parent / "Sky")["complete"] == json(false));
+    // Nothing failed on the retry: ok again, and notWritten empty.
+    const SkyExportReport again = sky_to(sb.parent, "Sky", cube_and_panorama_inputs());
+    CHECK(again.ok);
+    CHECK(read_json(sb.parent / "Sky" / "sky.json")["modes"][0]["notWritten"].empty());
+    CHECK(marker_of(sb.parent / "Sky")["complete"] == json(true));
+    CHECK(sb.sentinels_intact());
+}
+
+// A previous export's file held without delete sharing (a scanner that does
+// not share delete): held for a moment (until the clearing was refused once),
+// the clearing waits it out and every mode is written; held throughout, the
+// export fails, naming the file, and the previous export is left as it was.
+CM_TEST(skyexport, previous_file_locked_for_a_moment_or_for_good) {
+    SkySandbox sb("locked_png");
+    CHECK(sky_to(sb.parent, "Sky", cube_and_panorama_inputs()).ok);
+    const fs::path png = sb.parent / "Sky" / "day" / "skybox" / "px.png";
+    {
+        HeldFile scanner(png, kNoDeleteShare);
+        CHECK(scanner.held());
+        int refused = 0;
+        ScopedRetryObserver seen([&](const eg::RetryEvent& e) {
+            if (std::string(e.op) != "remove") return;
+            ++refused;
+            scanner.release();
+        });
+        const SkyExportReport r = sky_to(sb.parent, "Sky", cube_and_panorama_inputs());
+        if (!r.ok) std::printf("    error: %s\n", r.error.c_str());
+        CHECK(r.ok);
+        CHECK(refused >= 1);
+        CHECK_FALSE(scanner.held());
+        CHECK_EQ(r.modesWritten, 1);
+        CHECK_EQ(r.rawSkyboxes, 1);
+    }
+    {
+        using namespace std::chrono_literals;
+        const ScopedWaitLimits quick(200ms, 400ms);   // held throughout: not the production 30 s
+        const std::string now = text_of(png);
+        HeldFile scanner(png, kNoDeleteShare);
+        CHECK(scanner.held());
+        int refused = 0;
+        ScopedRetryObserver seen([&](const eg::RetryEvent&) { ++refused; });
+        const SkyExportReport r = sky_to(sb.parent, "Sky", cube_and_panorama_inputs());
+        scanner.release();
+        CHECK_FALSE(r.ok);
+        CHECK(refused >= 2);
+        if (r.error.find("px.png") == std::string::npos) std::printf("    error: %s\n", r.error.c_str());
+        CHECK(r.error.find("cannot clear") != std::string::npos);
+        CHECK(r.error.find("day/skybox/px.png") != std::string::npos);
+        CHECK_EQ(text_of(png), now);
+    }
+    CHECK(sky_to(sb.parent, "Sky", cube_and_panorama_inputs()).ok);
+    CHECK(files_below(sb.parent / "Sky") == recorded(sb.parent / "Sky"));
+    CHECK(sb.sentinels_intact());
+}
+
+// The owner's choice (2026-12-06): a held file is retried for up to 30 s, and
+// one export waits 30 s in all, shared by its files (owned_dir.h
+// kTransientBudget, kExportWait; the defaults are checked in
+// writeatomic.wait_defaults_are_thirty_seconds). Here the six cube faces of the
+// previous export are held by a scanner and, cleared with the classic delete,
+// stay "delete pending": the first face waits its own budget, the second what
+// is left of the export's, and every later face gets exactly one attempt -- the
+// export waits its total once, not once per file. The limits are shortened by
+// the test seam (300 ms per file, 500 ms in all: 1.8 s if not shared), and on
+// a fake clock (R24 L3) the split is exact, so both bounds are checked: the
+// first face is charged 300 ms, its 9 attempts at 0, 1, 3 ... 255 ms; the
+// second the 200 ms left, 8 attempts; the export 500 ms. The waits also pass
+// for real, so a real scanner refusing another file of the export meanwhile
+// still gets time to let go; it then takes part of the same budget, and only
+// the shape is checked (the run says so).
+CM_TEST(skyexport, held_files_share_one_export_wait) {
+    using namespace std::chrono_literals;
+    SkySandbox sb("held_faces_share_wait");
+    CHECK(sky_to(sb.parent, "Sky", cube_and_panorama_inputs()).ok);
+    const fs::path skybox = sb.parent / "Sky" / "day" / "skybox";
+    const std::vector<std::string> faces = {"px.png", "nx.png", "py.png", "ny.png", "pz.png", "nz.png"};
+    std::map<std::wstring, std::vector<long long>> at;   // each held face's refusals, fake ms
+    for (const std::string& face : faces) at[fs::path(face).wstring()];
+    std::vector<std::wstring> order;   // the held faces, in the order first refused
+    int foreign = 0;                   // refusals of anything else (a real scanner)
+    SkyExportReport r;
+    std::chrono::steady_clock::duration took{}, fake{};
+    {
+        std::vector<std::unique_ptr<HeldFile>> scanners;
+        for (const std::string& face : faces) {
+            scanners.push_back(std::make_unique<HeldFile>(skybox / face, kShareAll));
+            CHECK(scanners.back()->held());
+        }
+        ScopedClassicDelete classic;
+        const ScopedWaitLimits quick(300ms, 500ms);
+        castlemist::test::ScopedFakeWaitClock clock(true);
+        ScopedRetryObserver seen([&](const eg::RetryEvent& e) {
+            const auto it = at.find(e.name);
+            if (it == at.end() || !e.pending || std::string(e.op) != "stat") {
+                ++foreign;
+                return;
+            }
+            if (it->second.empty()) order.push_back(e.name);
+            it->second.push_back(std::chrono::duration_cast<std::chrono::milliseconds>(clock.elapsed()).count());
+        });
+        const auto t0 = std::chrono::steady_clock::now();
+        r = sky_to(sb.parent, "Sky", cube_and_panorama_inputs());
+        took = std::chrono::steady_clock::now() - t0;
+        fake = clock.elapsed();
+    }   // the scanners let go; the limits and the clock are the defaults again
+    std::printf("    took %lld ms (fake %lld ms)\n",
+                static_cast<long long>(std::chrono::duration_cast<std::chrono::milliseconds>(took).count()),
+                static_cast<long long>(std::chrono::duration_cast<std::chrono::milliseconds>(fake).count()));
+    CHECK_FALSE(r.ok);
+    if (r.error.find("sky file(s) could not be written") == std::string::npos) std::printf("    error: %s\n", r.error.c_str());
+    CHECK(r.error.find("sky file(s) could not be written") != std::string::npos);
+    CHECK_EQ(order.size(), faces.size());   // every held face was refused
+    if (order.size() == faces.size()) {
+        const std::vector<long long>& first = at[order[0]];
+        const std::vector<long long>& second = at[order[1]];
+        if (foreign == 0) {
+            CHECK(first == (std::vector<long long>{0, 1, 3, 7, 15, 31, 63, 127, 255}));
+            CHECK(second == (std::vector<long long>{300, 301, 303, 307, 315, 331, 363, 427}));
+            CHECK(fake == 500ms);
+        } else {
+            std::printf("    %d refusal(s) of other files (a real scanner): exact charges not checked\n", foreign);
+            CHECK(fake <= 500ms);
+        }
+        for (size_t i = 2; i < order.size(); ++i) CHECK_EQ(at[order[i]].size(), size_t(1));   // the export's budget spent
+    }
+    CHECK(took < 5000ms);   // loose watchdog (the waits are 500 ms of real time)
+    const json notWritten = read_json(sb.parent / "Sky" / "sky.json")["modes"][0]["notWritten"];
+    for (const std::string& face : faces) CHECK(any_contains(notWritten, "skybox/" + face));
+    CHECK(sky_to(sb.parent, "Sky", cube_and_panorama_inputs()).ok);   // nothing lost: whole again
+    CHECK(files_below(sb.parent / "Sky") == recorded(sb.parent / "Sky"));
+    CHECK(sb.sentinels_intact());
+}
+
+// R24 L3: the export's budget is one, whatever the operation that spends it.
+// Removing the previous px.png waits for a scanner that lets go at the first
+// refusal past 100 ms (fake clock: refused at 0, 1 ... 127, removed at
+// 255 ms); later the new nx.png meets its previous file still "delete
+// pending" (classic delete, held for good) and gets the 245 ms the removal
+// left of the export's 500, not its own 300. A real scanner refusing another
+// file meanwhile takes part of the same budget; then only the shape is checked.
+CM_TEST(skyexport, wait_spent_on_a_removal_is_gone_for_a_later_file) {
+    using namespace std::chrono_literals;
+    SkySandbox sb("removal_then_stat");
+    CHECK(sky_to(sb.parent, "Sky", cube_and_panorama_inputs()).ok);
+    const fs::path skybox = sb.parent / "Sky" / "day" / "skybox";
+    std::vector<long long> removes, stats;
+    int foreign = 0;
+    SkyExportReport r;
+    std::chrono::steady_clock::duration fake{};
+    bool released = false;
+    {
+        auto px = std::make_unique<HeldFile>(skybox / "px.png", kNoDeleteShare);   // refuses the delete
+        auto nx = std::make_unique<HeldFile>(skybox / "nx.png", kShareAll);        // lets it, keeps the name
+        CHECK(px->held());
+        CHECK(nx->held());
+        ScopedClassicDelete classic;
+        const ScopedWaitLimits quick(300ms, 500ms);
+        castlemist::test::ScopedFakeWaitClock clock(true);
+        const auto ms = [&] { return std::chrono::duration_cast<std::chrono::milliseconds>(clock.elapsed()).count(); };
+        ScopedRetryObserver seen([&](const eg::RetryEvent& e) {
+            const std::string op = e.op;
+            if (op == "remove" && e.name == L"px.png") {
+                removes.push_back(ms());
+                if (clock.elapsed() >= 100ms) px->release();
+            } else if (op == "stat" && e.name == L"nx.png") {
+                stats.push_back(ms());
+            } else {
+                ++foreign;
+            }
+        });
+        r = sky_to(sb.parent, "Sky", cube_and_panorama_inputs());
+        fake = clock.elapsed();
+        released = !px->held();
+    }
+    CHECK_FALSE(r.ok);
+    if (foreign == 0) {
+        CHECK(released);
+        CHECK(removes == (std::vector<long long>{0, 1, 3, 7, 15, 31, 63, 127}));
+        CHECK(stats == (std::vector<long long>{255, 256, 258, 262, 270, 286, 318, 382}));
+        CHECK(fake == 500ms);
+        if (r.error.find("after 245 ms") == std::string::npos) std::printf("    error: %s\n", r.error.c_str());
+        CHECK(r.error.find("1 sky file(s) could not be written, first day/skybox/nx.png") != std::string::npos);
+        CHECK(r.error.find("still being deleted") != std::string::npos);
+        CHECK(r.error.find("after 245 ms") != std::string::npos);
+    } else {
+        std::printf("    %d refusal(s) of other files (a real scanner): exact charges not checked\n", foreign);
+        CHECK(removes.size() >= 1);
+        CHECK(fake <= 500ms);
+    }
+    CHECK(sky_to(sb.parent, "Sky", cube_and_panorama_inputs()).ok);
+    CHECK(files_below(sb.parent / "Sky") == recorded(sb.parent / "Sky"));
+    CHECK(sb.sentinels_intact());
+}
+
+// R24 M3: a reader that denies read sharing for a moment (it lets go once the
+// export has been refused) is waited out, not taken for a changed marker: when
+// the export inspects the marker before replacing the previous export, and when
+// it checks the marker before each rename over it (R21 H1). Before, the first
+// refused the folder and the second stopped the export as if the marker had
+// been replaced.
+CM_TEST(skyexport, marker_unreadable_for_a_moment_is_waited_out) {
+    constexpr DWORD kDenyRead = FILE_SHARE_WRITE | FILE_SHARE_DELETE;
+    SkySandbox sb("marker_unreadable");
+    const fs::path marker = sb.parent / "Sky" / ".castlemist-sky";
+    CHECK(sky_to(sb.parent, "Sky").ok);
+    for (const bool during : {false, true}) {
+        std::unique_ptr<HeldFile> scanner;
+        if (!during) {
+            scanner = std::make_unique<HeldFile>(marker, kDenyRead);
+            CHECK(scanner->held());
+        }
+        ScopedFaultHook hold([&](castlemist::core::AtomicStep step, const std::string& temp) -> unsigned long {
+            if (during && !scanner && step == castlemist::core::AtomicStep::Write &&
+                temp.find("equirect.png.tmp") != std::string::npos)
+                scanner = std::make_unique<HeldFile>(marker, kDenyRead);
+            return 0;
+        });
+        int reads = 0;
+        ScopedRetryObserver seen([&](const eg::RetryEvent& e) {
+            if (std::string(e.op) != "read" || e.name != L".castlemist-sky" || !scanner) return;
+            ++reads;
+            scanner->release();
+        });
+        const SkyExportReport r = sky_to(sb.parent, "Sky");
+        CHECK(scanner != nullptr);
+        if (!r.ok) std::printf("    %s: %s\n", during ? "during" : "before", r.error.c_str());
+        CHECK(r.ok);
+        CHECK(reads >= 1);
+        CHECK(scanner && !scanner->held());
+        CHECK(marker_of(sb.parent / "Sky")["complete"] == json(true));
+        CHECK(files_below(sb.parent / "Sky") == recorded(sb.parent / "Sky"));
+    }
+    CHECK(sb.sentinels_intact());
+}
+
+// R24 M3: a previous export's file that a reader denying read sharing holds for
+// a moment, while the export checks it before clearing it, is waited out too.
+CM_TEST(skyexport, previous_file_unreadable_for_a_moment_is_waited_out) {
+    constexpr DWORD kDenyRead = FILE_SHARE_WRITE | FILE_SHARE_DELETE;
+    SkySandbox sb("previous_unreadable");
+    CHECK(sky_to(sb.parent, "Sky", cube_and_panorama_inputs()).ok);
+    const fs::path png = sb.parent / "Sky" / "day" / "skybox" / "px.png";
+    HeldFile scanner(png, kDenyRead);
+    CHECK(scanner.held());
+    int reads = 0;
+    ScopedRetryObserver seen([&](const eg::RetryEvent& e) {
+        if (std::string(e.op) != "read" || e.name != L"px.png") return;
+        ++reads;
+        scanner.release();
+    });
+    const SkyExportReport r = sky_to(sb.parent, "Sky", cube_and_panorama_inputs());
+    if (!r.ok) std::printf("    error: %s\n", r.error.c_str());
+    CHECK(r.ok);
+    CHECK_EQ(reads, 1);
+    CHECK_FALSE(scanner.held());
+    CHECK_EQ(r.rawSkyboxes, 1);
+    CHECK(files_below(sb.parent / "Sky") == recorded(sb.parent / "Sky"));
+    CHECK(sb.sentinels_intact());
+}
+
+// R24 M1: cancelled (the user closes the application) while the export waits
+// for the marker a scanner holds for good, with the production limits (30 s):
+// the export stops at once -- one refusal, no second wait -- reports cancelled,
+// leaves no temporary file, the marker on disk says incomplete, and no sky.json
+// is written. The next export, once the scanner lets go, replaces it whole.
+CM_TEST(skyexport, cancel_while_the_marker_is_held_stops_at_once) {
+    using namespace std::chrono_literals;
+    const ScopedWaitLimits production(eg::kTransientBudget, eg::kExportWait);
+    SkySandbox sb("cancel_marker_held");
+    const fs::path sky = sb.parent / "Sky";
+    const fs::path marker = sky / ".castlemist-sky";
+    CHECK(sky_to(sb.parent, "Sky", cube_and_panorama_inputs()).ok);
+    std::unique_ptr<HeldFile> scanner;
+    std::atomic<bool> cancel{false};
+    int refused = 0;
+    SkyExportReport r;
+    const auto t0 = std::chrono::steady_clock::now();
+    {
+        ScopedFaultHook hold([&](castlemist::core::AtomicStep step, const std::string& temp) -> unsigned long {
+            if (!scanner && step == castlemist::core::AtomicStep::Write && temp.find("px.png.tmp") != std::string::npos)
+                scanner = std::make_unique<HeldFile>(marker, kNoDeleteShare);
+            return 0;
+        });
+        ScopedRetryObserver seen([&](const eg::RetryEvent& e) {
+            if (std::string(e.op) != "rename" || e.name != L".castlemist-sky" || !scanner) return;
+            ++refused;
+            cancel = true;
+        });
+        SkyExportOptions opt{8, 16};
+        opt.cancel = &cancel;
+        r = write_skybox(cube_and_panorama_inputs(), sb.parent.string(), "Sky", opt);
+    }
+    const auto took = std::chrono::steady_clock::now() - t0;
+    std::printf("    took %lld ms\n", static_cast<long long>(std::chrono::duration_cast<std::chrono::milliseconds>(took).count()));
+    CHECK(scanner && scanner->held());
+    CHECK_FALSE(r.ok);
+    CHECK(r.cancelled);
+    CHECK_EQ(r.error, std::string("export cancelled"));
+    CHECK_EQ(refused, 1);
+    CHECK(took < 5s);   // well under the 30 s the marker would otherwise be waited for
+    std::vector<std::string> temps;
+    for (const auto& e : fs::recursive_directory_iterator(sky))
+        if (e.path().filename().string().find(".tmp") != std::string::npos) temps.push_back(e.path().string());
+    CHECK(temps.empty());
+    CHECK_FALSE(fs::exists(sky / "sky.json"));
+    CHECK(marker_of(sky)["complete"] == json(false));
+    scanner.reset();
+    const SkyExportReport again = sky_to(sb.parent, "Sky", cube_and_panorama_inputs());
+    if (!again.ok) std::printf("    again: %s\n", again.error.c_str());
+    CHECK(again.ok);
+    CHECK(marker_of(sky)["complete"] == json(true));
+    CHECK(files_below(sky) == recorded(sky));
+    CHECK(sb.sentinels_intact());
+}
+
+// R24 M1: the world export's cancel flag reaches its sky stage. Closing the
+// application while the sky export waits for its marker, which a scanner holds
+// for good, used to leave the world export in that wait for up to 30 s (the
+// sky export had no cancel flag, and the world export looked at its own only
+// after the sky stage) -- past the application's 5 s shutdown wait. Now the
+// sky export stops at the refusal and the world export reports cancelled,
+// without a manifest; the sky folder's marker says incomplete.
+CM_TEST(skyexport, world_export_cancel_reaches_a_sky_file_wait) {
+    using namespace std::chrono_literals;
+    const ScopedWaitLimits production(eg::kTransientBudget, eg::kExportWait);
+    const castlemist::world::WorldScene s = castlemist::test_world::synthetic_world();
+    castlemist::test_world::SyntheticModelSource src;
+    SkyInputs in;   // one sky mode: a stored cube, nothing to bake
+    in.sky.present = true;
+    MapSkyMode mode;
+    for (uint32_t i = 0; i < 6; ++i) {
+        mode.cube[i] = 100 + i;
+        in.textures[100 + i] = Image{8, 8, std::vector<uint8_t>(8 * 8 * 4, static_cast<uint8_t>(40 * i))};
+    }
+    in.sky.modes.push_back(mode);
+    SkySandbox sb("world_cancel_sky");
+    const fs::path dir = sb.parent / "world";
+    const fs::path marker = dir / "sky" / ".castlemist-sky";
+    std::atomic<bool> cancel{false};
+    std::unique_ptr<HeldFile> scanner;
+    int refused = 0;
+    eg::WorldFolderReport r;
+    const auto t0 = std::chrono::steady_clock::now();
+    {
+        ScopedFaultHook hold([&](castlemist::core::AtomicStep step, const std::string& temp) -> unsigned long {
+            if (!scanner && step == castlemist::core::AtomicStep::Write && temp.find("px.png.tmp") != std::string::npos)
+                scanner = std::make_unique<HeldFile>(marker, kNoDeleteShare);
+            return 0;
+        });
+        ScopedRetryObserver seen([&](const eg::RetryEvent& e) {
+            if (std::string(e.op) != "rename" || e.name != L".castlemist-sky" || !scanner) return;
+            ++refused;
+            cancel = true;   // the user closes the application
+        });
+        eg::WorldFolderOptions o;
+        o.threads = 1;
+        o.texelsPerChunk = 16;   // small images keep the test fast
+        o.cancel = &cancel;
+        r = eg::export_world_folder(s, src, &in, dir.string(), o);
+    }
+    const auto took = std::chrono::steady_clock::now() - t0;
+    std::printf("    took %lld ms\n", static_cast<long long>(std::chrono::duration_cast<std::chrono::milliseconds>(took).count()));
+    CHECK(scanner && scanner->held());
+    CHECK_FALSE(r.ok);
+    if (r.error != "export cancelled") std::printf("    error: %s\n", r.error.c_str());
+    CHECK_EQ(r.error, std::string("export cancelled"));
+    CHECK_EQ(refused, 1);
+    CHECK(took < 10s);   // the sky wait alone would be 30 s
+    CHECK_FALSE(fs::exists(dir / "manifest.json"));
+    CHECK_FALSE(fs::exists(dir / "sky" / "sky.json"));
+    {
+        std::ifstream f(marker, std::ios::binary);
+        const json m = json::parse(f, nullptr, false);
+        CHECK(m.is_object() && m.value("complete", true) == false);
+    }
+    scanner.reset();
+    // The sky folder is whole again on the next export.
+    const SkyExportReport again = write_skybox(in, dir.string(), "sky", SkyExportOptions{8, 16});
+    if (!again.ok) std::printf("    again: %s\n", again.error.c_str());
+    CHECK(again.ok);
+    CHECK(sb.sentinels_intact());
+}
+// R24 M1: cancelled while clearing the previous export, after a file of it is
+// already gone: the journal on disk is the previous generation's list, marked
+// incomplete, so nothing it recorded is orphaned, and the next export replaces
+// what is left. The previous marker is read-only here (a Perforce-style
+// checkout): it is made writable for that, as after a full clear.
+CM_TEST(skyexport, cancel_while_clearing_keeps_the_previous_journal) {
+    const ScopedWaitLimits production(eg::kTransientBudget, eg::kExportWait);
+    SkySandbox sb("cancel_clearing");
+    const fs::path sky = sb.parent / "Sky";
+    CHECK(sky_to(sb.parent, "Sky", cube_and_panorama_inputs()).ok);
+    const std::vector<std::string> before = recorded(sky);
+    fs::permissions(sky / ".castlemist-sky", fs::perms::owner_write | fs::perms::group_write | fs::perms::others_write,
+                    fs::perm_options::remove);
+    const fs::path png = sky / "day" / "skybox" / "nx.png";
+    HeldFile scanner(png, kNoDeleteShare);
+    CHECK(scanner.held());
+    std::atomic<bool> cancel{false};
+    int refused = 0;
+    ScopedRetryObserver seen([&](const eg::RetryEvent& e) {
+        if (std::string(e.op) != "remove" || e.name != L"nx.png") return;
+        ++refused;
+        cancel = true;
+    });
+    SkyExportOptions opt{8, 16};
+    opt.cancel = &cancel;
+    const SkyExportReport r = write_skybox(cube_and_panorama_inputs(), sb.parent.string(), "Sky", opt);
+    CHECK_FALSE(r.ok);
+    CHECK(r.cancelled);
+    CHECK_EQ(refused, 1);
+    CHECK(fs::exists(png));
+    const json m = marker_of(sky);
+    CHECK(m["complete"] == json(false));
+    CHECK(recorded(sky) == before);   // every file of the previous export still recorded
+    scanner.release();
+    CHECK(sky_to(sb.parent, "Sky", cube_and_panorama_inputs()).ok);
+    CHECK(files_below(sky) == recorded(sky));
+    CHECK(sb.sentinels_intact());
+}
+#endif
+
+// Past MAX_PATH (an export deep under a Unity project): a previous export is
+// replaced, a user file named like the current folder's sentinel survives in
+// it, an unmarked folder is refused, and nothing else is touched.
+CM_TEST(skyexport, long_path_folder_is_guarded) {
+    SkySandbox sb("long_path");
+    fs::path parent = sb.parent;
+    std::vector<fs::path> chain;
+    std::error_code ec;
+    while (parent.native().size() < 280) {
+        parent /= "a_rather_long_folder_name_0123456789";
+        CHECK(eg::make_dirs(parent, ec));
+        chain.push_back(parent);
+    }
+    sb.add_levels(chain);
+    const fs::path sky = parent / "Sky";
+
+    CHECK(sky_to(parent, "Sky", cube_and_panorama_inputs()).ok);
+    CHECK(eg::entry_kind(sky / "day" / "skybox" / "px.png", ec) == eg::EntryKind::File);
+    put(sky / "sentinel.txt", "user, named like the cwd's sentinel");
+    put(sky / "stale.txt", "user");
+    const SkyExportReport r = sky_to(parent, "Sky");
+    CHECK(r.ok);
+    if (!r.ok) std::printf("    error: %s\n", r.error.c_str());
+    CHECK(eg::entry_kind(sky / "day" / "skybox" / "px.png", ec) == eg::EntryKind::None);
+    CHECK(eg::entry_kind(sky / "day" / "baked" / "equirect.png", ec) == eg::EntryKind::File);
+    CHECK(names_in(sky) == (std::vector<std::string>{".castlemist-sky", "day", "sentinel.txt", "sky.json", "stale.txt"}));
+    CHECK_EQ(text_of(sky / "sentinel.txt"), std::string("user, named like the cwd's sentinel"));
+    CHECK(sb.sentinels_intact());
+
+    put(parent / "Mine" / "user.txt", "mine");
+    CHECK_FALSE(sky_to(parent, "Mine").ok);
+    CHECK(names_in(parent / "Mine") == std::vector<std::string>{"user.txt"});
+    CHECK(sb.sentinels_intact());
 }
 
 CM_TEST(skyexport, report_json_fields) {
@@ -1649,7 +3143,8 @@ CM_TEST(skyexport, approximate_flag_and_labels_in_sky_json) {
     SkyExportOptions opt;
     opt.faceSize = 8;
     opt.equirectWidth = 32;
-    fs::path parent = export_parent("approx_flag");
+    const castlemist::test::FsSandbox sb("skyexport", "approx_flag", true);
+    fs::path parent = sb.dir;
     CHECK(write_skybox(in, parent.string(), "P", opt).ok);
     nlohmann::json p = read_json(parent / "P" / "sky.json");
     CHECK(p["approximate"] == false);
@@ -1667,6 +3162,7 @@ CM_TEST(skyexport, approximate_flag_and_labels_in_sky_json) {
     CHECK(fogDerived);
     CHECK(m["layers"] == nlohmann::json::array({"base", "haze"}));
     CHECK(any_contains(a["warnings"], "approximate sky"));
+    CHECK(sb.intact());
     fs::remove_all(parent);
 }
 
