@@ -33,7 +33,7 @@ error this guide has run into.
 
 ## 0. The prebuilt release
 
-1. Download `castlemist-v0.5.1-windows-x64.zip` from the
+1. Download `castlemist-v0.5.2-windows-x64.zip` from the
    [Releases page](https://github.com/spjinx/castlemist/releases).
 2. Unzip it into a folder you can write to, such as `C:\castlemist` or your
    Documents (not `Program Files`: castlemist keeps its caches beside the exe).

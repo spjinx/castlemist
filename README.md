@@ -26,7 +26,7 @@ link `[&CmoZAAA=]`, and every item that unlocks it.
 
 ## Install (prebuilt release)
 
-1. Download `castlemist-v0.5.1-windows-x64.zip` from the
+1. Download `castlemist-v0.5.2-windows-x64.zip` from the
    [Releases page](https://github.com/spjinx/castlemist/releases).
 2. Unzip it anywhere you can write to (your Documents or `C:\castlemist`, not
    `Program Files`). castlemist keeps its caches beside `castlemist.exe`.
@@ -58,7 +58,7 @@ from the **File** menu. See [docs/struct-template.md](docs/struct-template.md)
 for the manual Ghidra and IDA workflows.
 
 [docs/getting-started.md](docs/getting-started.md) walks through each step, and
-[docs/release-notes/v0.5.1.md](docs/release-notes/v0.5.1.md) lists what is new.
+[docs/release-notes/v0.5.2.md](docs/release-notes/v0.5.2.md) lists what is new.
 
 ## Character Ripper *(fork)*
 
