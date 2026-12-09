@@ -96,6 +96,7 @@ void WorldGamePass::reset(size_t models) {
     models_.clear();
     models_.resize(models);
     built_ = failed_ = lightStandIns_ = 0;
+    scrolls_ = false;
 }
 
 bool WorldGamePass::add(uint32_t m, std::shared_ptr<const ModelPreview> game) {
@@ -209,6 +210,14 @@ bool WorldGamePass::build_mat(ID3D11Device* dev, const GameMaterial& c, const Mo
     };
     plan(c.vsUniforms, c.vsConstBuf, c.vsConsts, g.vsBase, g.vsDyn);
     plan(c.psUniforms, c.psConstBuf, c.psConsts, g.psBase, g.psDyn);
+    g.vsScroll.clear();
+    g.psScroll.clear();
+    for (const auto& m : game.materials)
+        if (m.index == c.index) {
+            game_uv_scrolls(c.vsUniforms, m.texTransforms, g.vsScroll);
+            game_uv_scrolls(c.psUniforms, m.texTransforms, g.psScroll);
+            break;
+        }
     g.ok = true;
     return true;
 }
@@ -273,6 +282,10 @@ void WorldGamePass::build(ID3D11Device* dev, uint32_t m, const ModelPreview& pre
     }
     for (const GameMatWorld& x : gm.mats) gm.lightStandIn = gm.lightStandIn || (x.ok && x.lightStandIn);
     for (const GameModelWorld::Sub& s : gm.subs) lightStandIns_ += gm.mats[s.mat].lightStandIn ? 1 : 0;
+    // Only a prop that will draw with its game shaders asks WorldView for frames
+    // (a fallen-back prop scrolls, if at all, through the Materials path).
+    for (const GameModelWorld::Sub& s : gm.subs)
+        scrolls_ = scrolls_ || !gm.mats[s.mat].vsScroll.empty() || !gm.mats[s.mat].psScroll.empty();
     gm.state = GameModelWorld::State::Waiting;   // until its textures settle (state())
     gm.game.reset();   // the CPU copy is not needed once built (the window keeps its own)
     ++built_;
@@ -439,7 +452,7 @@ ID3D11Buffer* WorldGamePass::cbuffer(ID3D11Device* dev, size_t bytes, bool vs) {
 }
 
 void WorldGamePass::write_cb(ID3D11DeviceContext* ctx, ID3D11Buffer* b, const std::vector<uint8_t>& base,
-                             const std::vector<GameMatWorld::Dyn>& dyn) {
+                             const std::vector<GameMatWorld::Dyn>& dyn, const std::vector<GameUvScroll>& scroll) {
     D3D11_MAPPED_SUBRESOURCE ms;
     if (FAILED(ctx->Map(b, 0, D3D11_MAP_WRITE_DISCARD, 0, &ms))) return;
     uint8_t* p = static_cast<uint8_t*>(ms.pData);
@@ -448,6 +461,11 @@ void WorldGamePass::write_cb(ID3D11DeviceContext* ctx, ID3D11Buffer* b, const st
         const int v = static_cast<int>(d.var);
         const float* src = v <= static_cast<int>(GameDyn::WorldView) ? inst_[v] : frame_.v[v];
         std::memcpy(p + d.off, src, static_cast<size_t>(d.vec4s) * 16);
+    }
+    for (const GameUvScroll& s : scroll) {
+        if (static_cast<size_t>(s.byteOff) + 16 > base.size()) continue;
+        const float off = game_uv_scroll_offset(s.rate, frame_.seconds, frame_.scrollUnitSeconds);
+        std::memcpy(p + s.byteOff + 8, &off, sizeof off);   // .z; .xyw keep the identity in base
     }
     ctx->Unmap(b, 0);
 }
@@ -517,8 +535,8 @@ int WorldGamePass::draw_opaque_group(ID3D11Device* dev, ID3D11DeviceContext* ctx
         const bool vsInst = perInstance(g.vsDyn), psInst = perInstance(g.psDyn);
         for (size_t i = 0; i < worlds.size(); ++i) {
             set_instance(*worlds[i]);
-            if (vsInst || i == 0) write_cb(ctx, vcb, g.vsBase, g.vsDyn);
-            if (psInst || i == 0) write_cb(ctx, pcb, g.psBase, g.psDyn);
+            if (vsInst || i == 0) write_cb(ctx, vcb, g.vsBase, g.vsDyn, g.vsScroll);
+            if (psInst || i == 0) write_cb(ctx, pcb, g.psBase, g.psDyn, g.psScroll);
             ctx->DrawIndexed(s.count, s.first, 0);
             tris += s.count / 3;
             ++draws;
@@ -544,8 +562,8 @@ int WorldGamePass::draw_instance(ID3D11Device* dev, ID3D11DeviceContext* ctx, ui
         ID3D11Buffer* vcb = cbuffer(dev, g.vsBase.size(), true);
         ID3D11Buffer* pcb = cbuffer(dev, g.psBase.size(), false);
         if (!vcb || !pcb) continue;
-        write_cb(ctx, vcb, g.vsBase, g.vsDyn);
-        write_cb(ctx, pcb, g.psBase, g.psDyn);
+        write_cb(ctx, vcb, g.vsBase, g.vsDyn, g.vsScroll);
+        write_cb(ctx, pcb, g.psBase, g.psDyn, g.psScroll);
         bind_material(ctx, g, vcb, pcb, tex);
         if (blendedPass) {
             ctx->OMSetBlendState(g.blend, nullptr, 0xffffffff);

@@ -419,8 +419,8 @@ void apply_extracted_entry(uint32_t mft_index, ExtractedEntry&& entry) {
             // Baked particle/light effects run on their own spawn timers, so keep
             // repainting the model surface even when no animation is playing --
             // that's what makes an idle weapon's fire keep blazing.
-            if (castlemist::render::has_effects() && castlemist::render::show_effects())
-                SetTimer(g_app->hwnd_main, TIMER_ANIM, 16, nullptr);
+            // A Shader-mode material scrolling its UVs needs the tick as well (sync_anim_timer).
+            sync_anim_timer();
         } else {
             castlemist::render::clear_model();
             if (castlemist::tpl::get_or_auto_load()) {
@@ -528,7 +528,8 @@ void apply_extracted_entry(uint32_t mft_index, ExtractedEntry&& entry) {
     }
 
     castlemist::info::show_entry_info(g_app->hwnd_info, g_app->data_gw2, mft_index, g_app->current_entry,
-                                      content_links_text(mft_index) + name_guess_text(mft_index));
+                                      content_links_text(mft_index) + name_guess_text(mft_index) +
+                                          asset_age_text(mft_index));
     set_export_enabled(true);
     relayout(); // swap in the surface that matches this entry's type
     InvalidateRect(g_app->hwnd_preview, nullptr, FALSE);

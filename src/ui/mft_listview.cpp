@@ -2,6 +2,8 @@
 
 #include "castlemist/ui/theme.h"
 
+#include "detail/asset_age_view.h"
+
 #include <algorithm>
 #include <commctrl.h>
 #include <cwchar>
@@ -12,7 +14,9 @@ namespace castlemist::mft {
 
 namespace {
 
-constexpr int kColumnCount = 10;
+constexpr int kColumnCount = 12;
+constexpr int kColEra = 10;        // release era estimate (AgeProvider)
+constexpr int kColFirstSeen = 11;  // first observed revision (AgeProvider)
 
 struct MftListState {
     Gw2Dat* data_gw2 = nullptr;
@@ -26,6 +30,7 @@ struct MftListState {
     NameProvider name_provider;        // in-game names (content map + GW2 API)
     GuessProvider guess_provider;      // guessed names, for rows with no in-game name
     GuessShownPeek guess_shown;        // custom draw: does the row's Name cell show a guess
+    AgeProvider age_provider;          // Era / First seen columns (immutable AssetAges)
     COLORREF item_text = CLR_DEFAULT;  // the row's own text colour, restored after a guess cell
     bool item_plain = false;           // the row is selected or hot: no grey on it
 };
@@ -129,6 +134,19 @@ void apply_sort(MftListState& state) {
     }
     int column = state.sort_column;
     bool ascending = state.sort_ascending;
+    if (column == kColEra || column == kColFirstSeen) {
+        // sort_by_age breaks ties by base index, so it needs no pre-sort.
+        if (!state.age_provider) {
+            std::sort(state.display_order.begin(), state.display_order.end());  // no age: archive order
+            return;
+        }
+        const auto& list = state.data_gw2->mft_base_id_data_list;
+        castlemist::ui::age::sort_by_age(
+            state.display_order, [&list](size_t i) { return list[i].base_id; }, state.age_provider,
+            column == kColEra ? castlemist::ui::age::AgeColumn::Era : castlemist::ui::age::AgeColumn::FirstSeen,
+            ascending);
+        return;
+    }
     if (column == 9) {
         std::sort(state.display_order.begin(), state.display_order.end());  // stable base for the unnamed
         if (state.name_provider || state.guess_provider) apply_name_sort(state, ascending);
@@ -249,6 +267,18 @@ void fill_disp_info(MftListState& state, NMLVDISPINFOW& info) {
         }
         break;
     }
+    case kColEra:
+    case kColFirstSeen: {
+        if (!state.age_provider) break;
+        castlemist::db::AssetAge age;
+        if (!state.age_provider(base_entry.base_id, age)) break;
+        const std::wstring v = info.item.iSubItem == kColEra
+                                   ? castlemist::ui::age::era_cell(age, castlemist::db::release_eras())
+                                   : castlemist::ui::age::first_seen_cell(age);
+        wcsncpy(info.item.pszText, v.c_str(), static_cast<size_t>(info.item.cchTextMax) - 1);
+        info.item.pszText[info.item.cchTextMax - 1] = L'\0';
+        break;
+    }
     default:
         break;
     }
@@ -262,7 +292,7 @@ void fill_disp_info(MftListState& state, NMLVDISPINFOW& info) {
 LRESULT on_custom_draw(MftListState& state, NMLVCUSTOMDRAW& cd) {
     switch (cd.nmcd.dwDrawStage) {
     case CDDS_PREPAINT:
-        return state.guess_shown ? CDRF_NOTIFYITEMDRAW : CDRF_DODEFAULT;
+        return (state.guess_shown || state.age_provider) ? CDRF_NOTIFYITEMDRAW : CDRF_DODEFAULT;
     case CDDS_ITEMPREPAINT: {
         state.item_text = cd.clrText;
         const int row = static_cast<int>(cd.nmcd.dwItemSpec);
@@ -274,11 +304,21 @@ LRESULT on_custom_draw(MftListState& state, NMLVCUSTOMDRAW& cd) {
     case CDDS_ITEMPREPAINT | CDDS_SUBITEM: {
         cd.clrText = state.item_text;
         const int row = static_cast<int>(cd.nmcd.dwItemSpec);
-        if (cd.iSubItem == 9 && !state.item_plain && row >= 0 && static_cast<size_t>(row) < row_count(state)) {
+        const bool grey_candidate = (cd.iSubItem == 9 && state.guess_shown) ||
+                                    (cd.iSubItem == kColEra && state.age_provider);
+        if (grey_candidate && !state.item_plain && row >= 0 && static_cast<size_t>(row) < row_count(state)) {
             const size_t base_index = row_to_base_index(state, row);
             if (base_index < state.data_gw2->mft_base_id_data_list.size()) {
                 const MftBaseIdData& e = state.data_gw2->mft_base_id_data_list[base_index];
-                if (state.guess_shown(e.base_id, e.file_id)) cd.clrText = castlemist::ui::kColSubtle;
+                if (cd.iSubItem == 9) {
+                    if (state.guess_shown(e.base_id, e.file_id)) cd.clrText = castlemist::ui::kColSubtle;
+                } else {
+                    // An estimated era reads like a guessed name: "~ " and grey. The age
+                    // provider is a lookup in an immutable table -- nothing loads here.
+                    castlemist::db::AssetAge age;
+                    if (state.age_provider(e.base_id, age) && castlemist::ui::age::era_is_estimate(age))
+                        cd.clrText = castlemist::ui::kColSubtle;
+                }
             }
         }
         return CDRF_NEWFONT;
@@ -318,6 +358,8 @@ HWND create(HWND parent, HINSTANCE instance, int control_id) {
     add_column(listview, 7, L"Type", 70);
     add_column(listview, 8, L"Container", 80);
     add_column(listview, 9, L"Name", 220);
+    add_column(listview, kColEra, L"Era", 130);
+    add_column(listview, kColFirstSeen, L"First seen", 85);
 
     SetWindowLongPtrW(listview, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(new MftListState()));
     return listview;
@@ -436,6 +478,14 @@ void set_guess_provider(HWND listview, GuessProvider provider, GuessShownPeek sh
     if (state != nullptr) {
         state->guess_provider = std::move(provider);
         state->guess_shown = std::move(shown);
+        InvalidateRect(listview, nullptr, TRUE);
+    }
+}
+
+void set_age_provider(HWND listview, AgeProvider provider) {
+    MftListState* state = get_state(listview);
+    if (state != nullptr) {
+        state->age_provider = std::move(provider);
         InvalidateRect(listview, nullptr, TRUE);
     }
 }

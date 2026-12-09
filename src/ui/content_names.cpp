@@ -626,7 +626,8 @@ void refresh_entry_info() {
     castlemist::info::show_entry_info(g_app->hwnd_info, g_app->data_gw2, g_app->current_mft_index,
                                       g_app->current_entry,
                                       content_links_text(g_app->current_mft_index) +
-                                          name_guess_text(g_app->current_mft_index));
+                                          name_guess_text(g_app->current_mft_index) +
+                                          asset_age_text(g_app->current_mft_index));
     SendMessageW(g_app->hwnd_info, EM_LINESCROLL, 0, first);
 }
 

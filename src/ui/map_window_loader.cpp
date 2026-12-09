@@ -267,6 +267,15 @@ int mapwin_start_shader_models(HWND wnd, uint64_t gen, std::shared_ptr<Gw2Dat> d
                                 auto slim = std::make_shared<ModelPreview>();
                                 slim->gameMaterials = std::move(m->gameMaterials);
                                 slim->textures = std::move(m->textures);
+                                // Only each material's slot and texTransforms: WorldGamePass::build_mat
+                                // plans the UV scroll from them (game_uv_scrolls).
+                                for (const ModelMaterialCPU& mat : m->materials) {
+                                    if (mat.texTransforms.empty()) continue;
+                                    ModelMaterialCPU keep;
+                                    keep.index = mat.index;
+                                    keep.texTransforms = mat.texTransforms;
+                                    slim->materials.push_back(std::move(keep));
+                                }
                                 for (const GameMaterial& gm : slim->gameMaterials)
                                     for (const GameSamplerCPU& smp : gm.samplers) {
                                         if (smp.global != 0 || smp.gameTex < 0 ||

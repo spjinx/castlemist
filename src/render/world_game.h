@@ -63,6 +63,9 @@ struct GameMatWorld {
     struct Dyn { uint16_t off; GameDyn var; uint8_t vec4s; };
     std::vector<uint8_t> vsBase, psBase;
     std::vector<Dyn> vsDyn, psDyn;
+    /// The registers that scroll a UV set by the material's texTransforms
+    /// (game_uv_scrolls): written from GameFrame::seconds on every cbuffer write.
+    std::vector<GameUvScroll> vsScroll, psScroll;
     bool lightStandIn = false;   ///< some slot is a global 1 (light buffer / other)
     /// The light pre-pass alpha-tests slot 0 (GameMaterial::prepassCutout).
     bool cutout = false;
@@ -89,6 +92,8 @@ struct GameModelWorld {
 struct GameFrame {
     float v[static_cast<int>(GameDyn::Count)][16] = {};
     Mat4 view{}, viewProj{};
+    double seconds = 0;              ///< the frame clock, double (the float Time steps after days)
+    float scrollUnitSeconds = 1;     ///< WorldMaterialSettings::uvScrollUnitSeconds
 };
 
 class WorldGamePass {
@@ -97,6 +102,8 @@ public:
     bool create(ID3D11Device* dev);
     /// Drops every model's state (set_world); keeps the program cache.
     void reset(size_t models);
+    /// Some built game material scrolls a UV set: the view needs frames while Motion runs.
+    bool scrolls() const { return scrolls_; }
     /// Records a traced model; false when @p m is out of range or already had data.
     bool add(uint32_t m, std::shared_ptr<const ModelPreview> game);
     /// @p m's state, with @p preview the model's geometry (null: not in yet):
@@ -151,7 +158,7 @@ private:
                    GameMatWorld& g);
     ID3D11Buffer* cbuffer(ID3D11Device* dev, size_t bytes, bool vs);
     void write_cb(ID3D11DeviceContext* ctx, ID3D11Buffer* b, const std::vector<uint8_t>& base,
-                  const std::vector<GameMatWorld::Dyn>& dyn);
+                  const std::vector<GameMatWorld::Dyn>& dyn, const std::vector<GameUvScroll>& scroll);
     /// Binds @p g's shaders, layout, cbuffers and textures (not blend/depth).
     void bind_material(ID3D11DeviceContext* ctx, const GameMatWorld& g, ID3D11Buffer* vcb, ID3D11Buffer* pcb,
                        const TextureCache& tex);
@@ -175,6 +182,7 @@ private:
     Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> nrmSrv_, lightSrv_;
     bool lightValid_ = false;
     GameFrame frame_;
+    bool scrolls_ = false;   ///< some built material has a UV scroll plan (scrolls())
     float inst_[3][16] = {};   ///< World, WorldViewProjection, WorldView of the instance being drawn
     std::vector<uint8_t> scratch_;
     int built_ = 0, failed_ = 0, lightStandIns_ = 0;

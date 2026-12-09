@@ -95,7 +95,8 @@ static const std::set<std::string> kEngineGlobalUniforms = {
     "CameraPosition", "FogColorNearMinusFar", "FogColorFar", "FogColorHeight", "FogDepthCue", "FogParam0",
     "ViewProjection", "World", "WorldView", "WorldViewProjection", "WorldToShadowA", "WorldToShadowB",
     "WorldToShadowC", "TexTransform0A", "TexTransform0B", "TexTransform1A", "TexTransform1B", "TexTransform2A",
-    "TexTransform2B", "TexTransform3A", "TexTransform3B", "LightBuffer", "StencilId", "ScreenDims", "fxclr",
+    "TexTransform2B", "TexTransform3A", "TexTransform3B", "TexTransform4A", "TexTransform4B", "TexTransform5A",
+    "TexTransform5B", "TexTransform6A", "TexTransform6B", "TexTransform7A", "TexTransform7B", "LightBuffer", "StencilId", "ScreenDims", "fxclr",
     "shSunColor", "shSunData", "shSun", "shRed", "shGreen", "shBlue", "TexelOffset", "StippleDensity", "Time",
     "SunColor", "SunDirection", "AmbientColor", "AlphaRef", "fadedif",
     // Read by the real forward-lit material shaders that the AMAT picker now

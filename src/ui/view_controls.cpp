@@ -98,7 +98,17 @@ void set_model_mode(castlemist::render::RenderMode mode) {
         relayout();
     }
     castlemist::render::set_mode(mode);
+    sync_anim_timer();   // Shader mode may show a scrolling material
     InvalidateRect(g_app->hwnd_model, nullptr, FALSE);
+}
+
+void sync_anim_timer() {
+    if (g_app == nullptr || g_app->hwnd_main == nullptr) return;
+    namespace r = castlemist::render;
+    const bool moving = r::is_playing() || r::cloth_enabled() || (r::has_effects() && r::show_effects()) ||
+                        r::has_scrolling_materials();
+    if (moving) SetTimer(g_app->hwnd_main, TIMER_ANIM, 16, nullptr);   // ~60 fps
+    else KillTimer(g_app->hwnd_main, TIMER_ANIM);
 }
 
 void reset_model_view() {

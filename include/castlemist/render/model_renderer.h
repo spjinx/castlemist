@@ -287,6 +287,9 @@ void set_anim_time(float seconds);    // scrub to an absolute time
 float anim_time();                    // current playback time
 void set_playing(bool playing);
 bool is_playing();
+/// Shader mode is showing a material that scrolls its UVs (texTransforms): the pane
+/// needs the animation tick even with playback, cloth and effects off.
+bool has_scrolling_materials();
 
 /// Orbit / zoom, in the same feel as the reference viewer.
 void orbit(float delta_yaw, float delta_pitch);

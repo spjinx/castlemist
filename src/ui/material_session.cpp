@@ -150,6 +150,7 @@ void reapply_all() {
         castlemist::texpanel::set_model(g_app->hwnd_tex_info, m);
         invalidate_views();
     }
+    sync_anim_timer();   // an edited or reverted shader may start or stop scrolling
     touch_all();
 }
 

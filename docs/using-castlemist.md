@@ -417,6 +417,12 @@ gw2dat_cli sniff   --dat $dat --base-id 477426
 # none; before 2026-12-04 it repeated baseId (gw2dat_cli --help has the migration note).
 # Ids are decimal, at most 4294967295; a larger one is refused, not wrapped.
 
+# Record and inspect observations from complete archive index generations
+gw2dat_cli history backfill --history observations.db --index older.db --observed-at 2026-12-06T00:33:41Z
+gw2dat_cli history record --history observations.db --index dumps\index\gw2_index.db
+gw2dat_cli history list --history observations.db
+gw2dat_cli history events --history observations.db --since 0
+
 # Save it
 gw2dat_cli extract --dat $dat --base-id 477426 --out model.bin       # decompressed bytes
 gw2dat_cli texture --dat $dat --base-id 46403  --out icon.png        # decoded texture
@@ -486,6 +492,20 @@ gw2dat_cli character --key-name main --character "Name" --out m.json  # fetch on
 gw2dat_cli character-assemble --manifest m.json --dat $dat --out char.glb
 gw2dat_cli character-vrchat   --manifest m.json --dat $dat --out avatar.fbx
 ```
+
+Use the same history file for each capture. Import saved indexes oldest first with
+`history backfill`. It uses the index file's modification time unless you supply
+`--observed-at` in UTC. `history record` uses the current UTC time and defaults
+to `<index>.history.db` when `--history` is omitted. Both commands require a
+complete generation with an archive revision and reject legacy or partial indexes.
+Recording a revision again preserves its original observation and events.
+
+The first capture establishes the baseline and produces no events. Later captures
+report additions, removals, retargets, payload changes and relocations between
+the recorded snapshots. A suspected reuse flag means that the new row's stored
+size, CRC and compression flag matched a row in the preceding capture. Events
+use zero-based revision indexes. `--since N` returns events strictly after `N`.
+Omit it, or pass `--since -1`, for all events.
 
 **Known limitation (Unity map transfer, R12).** The Castlemist map transfer
 in the Unity editor checks every destination asset's GUID again just before it

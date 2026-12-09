@@ -63,6 +63,10 @@ void on_archive_installed() {
             SetWindowTextW(g_app->hwnd_status_label,
                            (L"Index not used: " + utf8_to_wide(why) + L" Rebuild it with File > Build Index DB.")
                                .c_str());
+    } else if (g_app->index_loaded && castlemist::db::status().matched) {
+        // The open index is now matched to this archive (opened before it, or the same
+        // revision reopened): date it for this archive.
+        start_asset_ages(castlemist::db::path());
     }
     request_data_status_refresh();
 }
@@ -272,6 +276,10 @@ auto index_progress_callback(HWND hwnd, WPARAM job_id) {
 }
 
 void start_index_publish(HWND hwnd, IndexJob& job, bool recovery_only) {
+    // A release-dating job holds the open index (and its history) open on its own SQLite
+    // connections, and the new file cannot be moved over it while it does: cancel it and
+    // keep jobs off the index until the publish is over (asset_ages_ui.cpp).
+    hold_asset_ages_for_publish();
     if (archive_generation() == job.archive_gen && castlemist::db::is_open_file(job.out)) {
         job.reopen_path = castlemist::db::path();
         reject_open_index();
@@ -283,6 +291,12 @@ void start_index_publish(HWND hwnd, IndexJob& job, bool recovery_only) {
     set_index_progress(p);
     SetWindowTextW(g_app->hwnd_status_label, index_progress_text(p).c_str());
     run_index_worker(hwnd, job, [hwnd, &job, recovery_only] {
+        struct Release {
+            ~Release() { release_asset_ages_hold(); }
+        } release;
+        // A cancelled dating job stops after its current step; on a timeout the publish
+        // still runs and its own retries report a file that stays locked.
+        wait_asset_ages_off_index(&job.cancel);
         const std::string db = narrow_utf8(job.out);
         job.result = castlemist::db::publish_index(db, job.dat, job.generation, nullptr, &job.cancel,
                                                   index_progress_callback(hwnd, job.id), recovery_only, 12000,
@@ -312,6 +326,7 @@ void clear_index_build_failure() { g_index_failure.clear(); }
 void finish_index_worker_on_shutdown() {
     cancel_index_build();
     if (g_index_job && g_index_job->worker.joinable()) g_index_job->worker.join();
+    release_asset_ages_hold();
     g_index_job.reset();
 }
 
@@ -474,6 +489,8 @@ void on_index_build_done(HWND hwnd, WPARAM job_id) {
     if (!g_index_job || g_index_job->id != job_id || g_index_job->finishing) return;
     IndexJob& job = *g_index_job;
     if (job.worker.joinable()) job.worker.join();
+    // The publish worker released it; again here in case it never started (idempotent).
+    if (job.tried_publish) release_asset_ages_hold();
     if (g_index_close_prompt) return;
     if (g_index_close_pending) {
         g_index_job.reset();
@@ -1389,19 +1406,38 @@ void apply_filters() {
                 std::sort(allowed.begin(), allowed.end());
                 std::erase_if(name_ids, [&](uint32_t b) { return !std::binary_search(allowed.begin(), allowed.end(), b); });
             }
+            // ... and by the Era / Seen filters (asset_ages_ui.cpp).
+            if (age_filter_active()) name_ids = narrow_by_age_filter(name_ids, false);
             show_name_results(std::move(name_ids));
             return;
         }
-        if (!id_active && type.empty() && cont.empty() && content.empty()) {
+        const bool by_age = age_filter_active();
+        const bool by_query = id_active || !type.empty() || !cont.empty() || !content.empty();
+        if (!by_query && !by_age) {
             castlemist::mft::set_filter(g_app->hwnd_list, {});  // no filter -> show every asset
             SetWindowTextW(g_app->hwnd_status_label, L"Index: showing all entries");
             return;
         }
-        std::vector<uint32_t> ids =
-            castlemist::db::query_base_ids(type, cont, content, id_val, by_file_id, id_active, 300000);
-        castlemist::mft::set_filter(g_app->hwnd_list, ids);
+        // Only Era / Seen set: every row is a candidate (the query, with nothing to match,
+        // would stop at its row cap). Otherwise the query's rows are narrowed by age before
+        // the cap, so a match past the query's first 300,000 rows is not dropped.
+        std::vector<uint32_t> ids;
+        if (by_query)
+            ids = query_with_age_filter(
+                [&](int limit) {
+                    return castlemist::db::query_base_ids(type, cont, content, id_val, by_file_id, id_active, limit);
+                },
+                300000);
+        else
+            ids = narrow_by_age_filter({}, /*all_rows=*/true);
+        const size_t shown = ids.size();
+        // An empty result is an empty list, not "show all" (set_filter's empty vector) --
+        // for every active filter, not only Era / Seen: a numeric id that matches nothing
+        // used to show all ~824k rows under an "0 entries" status.
+        if (ids.empty()) ids.push_back(UINT32_MAX);
+        castlemist::mft::set_filter(g_app->hwnd_list, std::move(ids));
         wchar_t st[128];
-        swprintf(st, 128, L"Index filter -> %zu entries", ids.size());
+        swprintf(st, 128, L"Index filter -> %zu entries", shown);
         SetWindowTextW(g_app->hwnd_status_label, st);
         return;
     }
@@ -1421,6 +1457,7 @@ void apply_filters() {
     } else {
         base_ids = search_by_base_id(g_app->data_gw2, id_val);
     }
+    if (base_ids.empty()) base_ids.push_back(UINT32_MAX);  // not found: an empty list, not "show all"
     castlemist::mft::set_filter(g_app->hwnd_list, base_ids);
 }
 
@@ -1431,6 +1468,7 @@ void do_clear_search() {
     if (g_app->hwnd_filter_type) SendMessageW(g_app->hwnd_filter_type, CB_SETCURSEL, 0, 0);
     if (g_app->hwnd_filter_container) SendMessageW(g_app->hwnd_filter_container, CB_SETCURSEL, 0, 0);
     if (g_app->hwnd_filter_content) SendMessageW(g_app->hwnd_filter_content, CB_SETCURSEL, 0, 0);
+    clear_age_filters();
     if (g_app->index_loaded) apply_filters();
     else castlemist::mft::set_filter(g_app->hwnd_list, {});
 }

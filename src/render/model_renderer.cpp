@@ -98,8 +98,7 @@ static void render_game_copy(ID3D11Buffer* vbUse) {
 
     for (auto& g : g_game_mats) {
         if (!g.ok) continue;
-        game_update_cb(g.vcb.Get(), g.vsU, g.vsCB, g_game_vals, g.vsConsts);
-        game_update_cb(g.pcb.Get(), g.psU, g.psCB, g_game_vals, g.psConsts);
+        game_update_mat_cbs(g, g_game_vals, tsec);   // scrolls its UV sets by Time
     }
 
     const float bf[4] = {0, 0, 0, 0};

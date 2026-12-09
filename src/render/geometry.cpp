@@ -328,6 +328,7 @@ bool upload_scene_model(const ModelPreview& model, SceneModelGPU& out) {
 
 void clear_scene() {
     g_scene_models.clear();
+    g_scene_game_scrolls = false;
     g_scene_insts.clear();
     g_scene_mode = false;
     g_scene_shown = false;

@@ -7,6 +7,7 @@
 #include <vector>
 #include <windows.h>
 
+#include "castlemist/db/asset_age.h"
 #include "castlemist/native/gw2dat.h"
 
 namespace castlemist::mft {
@@ -83,6 +84,23 @@ void set_name_provider(HWND listview, NameProvider provider);
 using GuessProvider = std::function<bool(uint32_t base_id, bool fetch, std::wstring& text)>;
 using GuessShownPeek = std::function<bool(uint32_t base_id, const std::vector<uint32_t>& file_ids)>;
 void set_guess_provider(HWND listview, GuessProvider provider, GuessShownPeek shown);
+
+/// Optional provider for the "Era" and "First seen" columns (castlemist/db/asset_age.h):
+/// the base's age, from an immutable AssetAges built off the UI thread. It is a lookup,
+/// never a load: the list asks it while painting (to grey an estimated era) and once per
+/// row when sorting by either column. Return false to leave both cells blank.
+///  - Era: "~ <era name>" in the subtle (grey) colour while the era is an estimate
+///    (AgeEvidence::LowestFileIdEstimate -- the only kind today); blank when unknown.
+///    Sorts by era, then lowest fileId; unknown rows last in either direction.
+///  - First seen: "baseline" for revision 0 (present when recording started, so not a
+///    date), the observation date for a later revision, blank with no history. Sorts by
+///    revision, baseline first; unknown rows last in either direction.
+/// Like Name, a sort is a snapshot: installing or clearing the provider redraws the cells
+/// but moves no row (the selection keeps pointing at the entry on show); clicking the
+/// header again sorts by the new data. Pass an empty function to clear (both columns go
+/// blank).
+using AgeProvider = std::function<bool(uint32_t base_id, castlemist::db::AssetAge& age)>;
+void set_age_provider(HWND listview, AgeProvider provider);
 
 /// Forward WM_NOTIFY messages here from the parent window when
 /// notify->hwndFrom is this listview's HWND.

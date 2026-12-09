@@ -213,6 +213,7 @@ target_compile_definitions(cm_test_character PRIVATE
 
 castlemist_add_test(db
     SOURCES test_db_index.cpp test_db_type_names.cpp test_db_data_status.cpp test_db_index_builder.cpp
+            test_db_asset_age.cpp
     DEPS    castlemist::db ext::sqlite)
 # The abrupt-exit tests start this and kill it (review R20 #14).
 add_executable(cm_index_child index_child_main.cpp)
@@ -795,7 +796,8 @@ castlemist_add_test(ui
             test_ui_content_links.cpp test_ui_data_status.cpp
             test_ui_map_window.cpp test_ui_texture_gallery.cpp test_ui_particle_browser.cpp
             test_ui_name_guesses.cpp test_ui_mft_listview.cpp test_ui_setup_wizard.cpp test_ui_index_build.cpp
-    DEPS    castlemist::ui
+            test_ui_asset_age.cpp
+    DEPS    castlemist::ui ext::sqlite
     PRIVATE_HEADERS "${PROJECT_SOURCE_DIR}/src/ui")
 
 if (NOT CASTLEMIST_BUILD_TOOLS)

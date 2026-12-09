@@ -71,6 +71,107 @@ CM_TEST(world_game, cbuffer_fill_writes_uniforms_then_constants) {
     CHECK_NEAR(f[17], 0.0f, 0.0f);
 }
 
+// AMAT 3845942 (the 2026-12 weapons' fire, model 822400) reads TexTransform0..4. Only 0
+// and 1 used to be filled: 2..4 came out zero and those UV sets sampled one texel.
+CM_TEST(world_game, base_uniforms_fill_every_tex_transform_with_identity) {
+    GameVals v;
+    game_base_uniforms(v, 1.0f);
+    for (int n = 0; n < kGameTexTransforms; ++n) {
+        const std::string k = "TexTransform" + std::to_string(n);
+        CHECK(v.count(k + "A") == 1 && v.count(k + "B") == 1);
+        CHECK_NEAR(v[k + "A"][0], 1.0f, 0.0f);
+        CHECK_NEAR(v[k + "A"][2], 0.0f, 0.0f);
+        CHECK_NEAR(v[k + "B"][1], 1.0f, 0.0f);
+        CHECK_NEAR(v[k + "B"][2], 0.0f, 0.0f);
+    }
+}
+
+namespace {
+ModelTexTransformCPU scroll_entry(uint8_t uvIndex, float su, float sv) {
+    ModelTexTransformCPU t;
+    t.uvIndex = uvIndex;
+    t.columns = t.rows = 1;
+    t.count = 1;
+    t.scroll[0] = su;
+    t.scroll[1] = sv;
+    return t;
+}
+}  // namespace
+
+// Model 822400 material 5: texTransforms {uvIndex 1, scroll (0, -0.15)} and
+// {uvIndex 3, scroll 0}. The translation goes in .z: the VS computes
+// u' = dot((u, v, 1, 1), A), v' = dot((u, v, 1, 1), B).
+CM_TEST(world_game, tex_transform_consts_scroll_the_entrys_uv_set) {
+    std::vector<GameShaderUniform> u = {{"TexTransform1A", 2, 0, 32, 1}, {"TexTransform1B", 2, 0, 48, 1},
+                                        {"TexTransform3A", 2, 0, 64, 1}, {"TexTransform3B", 2, 0, 80, 1}};
+    std::vector<ModelTexTransformCPU> tts = {scroll_entry(1, 0, -0.15f), scroll_entry(3, 0, 0),
+                                             scroll_entry(1, 0.5f, 0.5f)};
+    std::vector<GameConstOverride> out;
+    game_tex_transform_consts(u, tts, 2.0, out);
+    CHECK_EQ(out.size(), size_t{2});   // uvIndex 3 does not move; the second uvIndex 1 entry loses
+    CHECK_EQ(out[0].byteOff, 32);
+    CHECK_NEAR(out[0].value[0], 1.0f, 0.0f);
+    CHECK_NEAR(out[0].value[2], 0.0f, 1e-6f);
+    CHECK_EQ(out[1].byteOff, 48);
+    CHECK_NEAR(out[1].value[1], 1.0f, 0.0f);
+    CHECK_NEAR(out[1].value[2], 0.7f, 1e-5f);   // frac(-0.15 * 2 s)
+
+    // A UV set whose pair the shader does not declare writes nothing.
+    out.clear();
+    game_tex_transform_consts(u, {scroll_entry(2, 0.3f, 0)}, 1.0, out);
+    CHECK(out.empty());
+
+    // The constants land in the cbuffer over the identity from the base uniforms.
+    GameVals v;
+    game_base_uniforms(v, 1.0f);
+    game_tex_transform_consts(u, tts, 2.0, out);
+    std::vector<uint8_t> buf(96, 0);
+    game_fill_cb(buf, u, v, out);
+    float f[24];
+    std::memcpy(f, buf.data(), sizeof f);
+    CHECK_NEAR(f[12 + 2], 0.7f, 1e-5f);   // TexTransform1B.z
+    CHECK_NEAR(f[16], 1.0f, 0.0f);        // TexTransform3A: identity, not zero
+    CHECK_NEAR(f[20 + 1], 1.0f, 0.0f);    // TexTransform3B
+}
+
+// AMAT 3845942's VS reads TexTransform4 (TEXCOORD4): the identity must reach it.
+CM_TEST(world_game, base_uniforms_reach_tex_transform4) {
+    static_assert(kGameTexTransforms >= 5, "AMAT 3845942 reads TexTransform0..4");
+    GameVals v;
+    game_base_uniforms(v, 1.0f);
+    std::vector<GameShaderUniform> u = {{"TexTransform4A", 2, 0, 0, 1}, {"TexTransform4B", 2, 0, 16, 1}};
+    std::vector<uint8_t> buf(32, 0);
+    game_fill_cb(buf, u, v, {});
+    float f[8];
+    std::memcpy(f, buf.data(), sizeof f);
+    CHECK_NEAR(f[0], 1.0f, 0.0f);   // A.x
+    CHECK_NEAR(f[5], 1.0f, 0.0f);   // B.y
+}
+
+// WorldView keeps a scroll plan per register and writes only .z each frame.
+CM_TEST(world_game, uv_scrolls_plan_the_registers_by_axis) {
+    std::vector<GameShaderUniform> u = {{"TexTransform1A", 2, 0, 32, 1}, {"TexTransform1B", 2, 0, 48, 1}};
+    std::vector<GameUvScroll> s;
+    game_uv_scrolls(u, {scroll_entry(1, 0.25f, -0.15f)}, s);
+    CHECK_EQ(s.size(), size_t{2});
+    CHECK_EQ(s[0].byteOff, 32);
+    CHECK_EQ(s[0].axis, 0);
+    CHECK_NEAR(s[0].rate, 0.25f, 0.0f);
+    CHECK_EQ(s[1].byteOff, 48);
+    CHECK_EQ(s[1].axis, 1);
+    CHECK_NEAR(s[1].rate, -0.15f, 0.0f);
+}
+
+// The offset comes from the double clock: after six days a float clock steps by
+// 62.5 ms, so two 60 Hz frames would get the same offset.
+CM_TEST(world_game, uv_scroll_offset_keeps_frame_steps_after_days) {
+    const double t = 6.0 * 86400.0;
+    const float a = game_uv_scroll_offset(0.2f, t, 1.0f);
+    const float b = game_uv_scroll_offset(0.2f, t + 1.0 / 60.0, 1.0f);
+    CHECK(a >= 0.0f && a < 1.0f);
+    CHECK_NEAR(b - a, 0.2f / 60.0f, 1e-4f);
+}
+
 CM_TEST(world_game, blend_desc_reads_the_bgfx_word) {
     D3D11_BLEND_DESC d{};
     CHECK_FALSE(game_blend_desc(0, 0, d));

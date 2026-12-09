@@ -733,6 +733,12 @@ int run(HINSTANCE hInstance, int cmd_show) {
                 // Real game (bgfx DXBC) shaders: bind pose first.
                 castlemist::render::set_mode(castlemist::render::RenderMode::GameShader);
                 castlemist::render::save_screenshot(dump_path("shot_shader.bmp").c_str());
+                // Debug: GW2_SCROLLTEST=<ms> writes shot_shader_later.bmp that long after
+                // shot_shader.bmp: a material scrolling its UVs (texTransforms) differs.
+                if (const char* st = std::getenv("GW2_SCROLLTEST")) {
+                    Sleep(static_cast<DWORD>(std::max(1, std::atoi(st))));
+                    castlemist::render::save_screenshot(dump_path("shot_shader_later.bmp").c_str());
+                }
                 // Debug: GW2_DYES="id/material,..." (up to four channels; material
                 // 0 cloth .. 3 fur) re-dyes armor or a mount in place, as the Dyes window does,
                 // and writes shot_dyed{,_shader,_game11}.bmp.
@@ -944,6 +950,9 @@ int run(HINSTANCE hInstance, int cmd_show) {
     // The guess worker was stopped and joined in WM_DESTROY; again here (a no-op
     // then) so no return path below can reach static teardown with it running.
     stop_name_guesses();
+    // The release-dating job (asset_ages_ui.cpp): WM_DESTROY cancelled it and waited
+    // briefly; join one still finishing a step before static teardown.
+    finish_asset_ages_on_shutdown();
     // Normal close has joined the index worker before destroying the window.
     // Wait here for the content-map and name-download workers owned by the app.
     finish_index_worker_on_shutdown();

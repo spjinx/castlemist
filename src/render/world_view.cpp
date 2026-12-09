@@ -1353,6 +1353,8 @@ struct WorldView::Impl {
             sd[2] = static_cast<float>(w); sd[3] = static_cast<float>(h);
             float* tm = gf.v[static_cast<int>(GameDyn::Time)];
             tm[0] = tm[1] = tm[2] = tm[3] = static_cast<float>(clock);
+            gf.seconds = clock;   // UV scroll from the double clock (GameMatWorld::vsScroll)
+            gf.scrollUnitSeconds = mat.uvScrollUnitSeconds;
             st.shaderInstances = static_cast<int>(gameDraw.size());
         }
         if (layers[static_cast<int>(WorldLayer::Props)]) {
@@ -2075,7 +2077,8 @@ void WorldView::set_time(double seconds) { d->clock = seconds; }
 double WorldView::time() const { return d->clock; }
 bool WorldView::animating() const {
     return d->materials_look() && d->motion &&
-           (d->scrollingMaterials > 0 || d->hasWater || d->st.animated > 0);
+           (d->scrollingMaterials > 0 || d->hasWater || d->st.animated > 0 ||
+            (d->shading == WorldShading::Shader && d->game.scrolls()));
 }
 
 bool WorldView::focus_animated(WorldCamera& cam) const {

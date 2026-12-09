@@ -38,7 +38,8 @@ UK uniform_kind(const std::string& n) {
         "CameraPosition", "ViewProjection", "World", "WorldView", "WorldViewProjection", "StencilId", "ScreenDims",
         "TexelOffset", "Time", "View", "DepthPeelPush", "SubmodelId", "grbones",
         "TexTransform0A", "TexTransform0B", "TexTransform1A", "TexTransform1B", "TexTransform2A", "TexTransform2B",
-        "TexTransform3A", "TexTransform3B"};
+        "TexTransform3A", "TexTransform3B", "TexTransform4A", "TexTransform4B", "TexTransform5A", "TexTransform5B",
+        "TexTransform6A", "TexTransform6B", "TexTransform7A", "TexTransform7B"};
     if (kLighting.count(n) || castlemist::model::isShLightingUniform(n)) return UK::Lighting;
     if (n.rfind("Fog", 0) == 0) return UK::Fog;
     if (kFade.count(n)) return UK::Fade;

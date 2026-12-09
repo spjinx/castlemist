@@ -444,6 +444,14 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) 
         g_app->hwnd_filter_content = CreateWindowExW(
             0, L"COMBOBOX", L"", WS_CHILD | CBS_DROPDOWNLIST | WS_VSCROLL, 0, 0, 0, 0, hwnd,
             reinterpret_cast<HMENU>(static_cast<INT_PTR>(ID_FILTER_CONTENT)), g_hinstance, nullptr);
+        // Release dating (asset_ages_ui.cpp): hidden until a complete index is open, then
+        // disabled -- their one item says why -- until the dating data is built.
+        g_app->hwnd_filter_era = CreateWindowExW(
+            0, L"COMBOBOX", L"", WS_CHILD | CBS_DROPDOWNLIST | WS_VSCROLL, 0, 0, 0, 0, hwnd,
+            reinterpret_cast<HMENU>(static_cast<INT_PTR>(ID_FILTER_ERA)), g_hinstance, nullptr);
+        g_app->hwnd_filter_seen = CreateWindowExW(
+            0, L"COMBOBOX", L"", WS_CHILD | CBS_DROPDOWNLIST | WS_VSCROLL, 0, 0, 0, 0, hwnd,
+            reinterpret_cast<HMENU>(static_cast<INT_PTR>(ID_FILTER_SEEN)), g_hinstance, nullptr);
 
         g_app->hwnd_list = castlemist::mft::create(hwnd, g_hinstance, ID_LISTVIEW);
         castlemist::mft::set_selection_callback(g_app->hwnd_list, on_entry_selected);
@@ -667,6 +675,14 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) 
                     L"what each level drops. The status bar names the copies left to right.\n"
                     L"Off for a model with one level, or whose levels all draw the same triangles; "
                     L"off again when you open another model.");
+        add_tooltip(g_app->hwnd_filter_era,
+                    L"Release era: ESTIMATED from the lowest fileId routed to each asset (marked \"~\"), "
+                    L"not a release date. Lists the assets of one era, or those with no estimate.");
+        add_tooltip(g_app->hwnd_filter_seen,
+                    L"First seen, from this install's own history: lists the assets that first appeared "
+                    L"in the latest update it recorded. \"+ reuse\" also lists new fileIds whose bytes "
+                    L"already existed in the previous revision. Needs at least one recorded update after "
+                    L"the baseline.");
         // Opens a popup showing the UV0 wireframe of whichever submesh the combo
         // above has selected -- for cross-referencing against Blender's UV editor
         // when an export's textures don't look like castlemist's own preview.
@@ -1160,6 +1176,9 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) 
     case WM_APP_NAME_GUESSES_DONE:
         on_name_guesses_done();
         return 0;
+    case WM_APP_ASSET_AGES_DONE:
+        on_asset_ages_done(wparam, lparam);
+        return 0;
     case WM_APP_CONTENT_NAMES_DONE:
         on_content_names_for_guesses();
         InvalidateRect(g_app->hwnd_list, nullptr, FALSE);  // the main list's Name column
@@ -1437,6 +1456,7 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) 
             // nothing is re-extracted or re-uploaded either way.
             bool on = SendMessageW(g_app->hwnd_show_map, BM_GETCHECK, 0, 0) == BST_CHECKED;
             castlemist::render::set_scene_shown(on);
+            sync_anim_timer();   // the surface's new owner may scroll, or stop scrolling
             InvalidateRect(g_app->hwnd_model, nullptr, FALSE);
             return 0;
         }
@@ -1455,6 +1475,8 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) 
         case ID_FILTER_TYPE:
         case ID_FILTER_CONTAINER:
         case ID_FILTER_CONTENT:
+        case ID_FILTER_ERA:
+        case ID_FILTER_SEEN:
             if (HIWORD(wparam) == CBN_SELCHANGE) apply_filters();
             return 0;
         case ID_STRUCT_CONTAINER_COMBO:
@@ -1495,11 +1517,7 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) 
             }
             castlemist::render::set_playing(playing);
             castlemist::gw2bgfxview::set_playing(playing);
-            if (playing) {
-                SetTimer(g_app->hwnd_main, TIMER_ANIM, 16, nullptr); // ~60 fps
-            } else {
-                KillTimer(g_app->hwnd_main, TIMER_ANIM);
-            }
+            sync_anim_timer();
             InvalidateRect(g_app->hwnd_model, nullptr, FALSE);
             if (g_app->hwnd_model_bgfx != nullptr)
                 InvalidateRect(g_app->hwnd_model_bgfx, nullptr, FALSE);
@@ -1615,10 +1633,7 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) 
             bool on = SendMessageW(g_app->hwnd_effects_toggle, BM_GETCHECK, 0, 0) == BST_CHECKED;
             castlemist::render::set_show_effects(on);
             // Start/stop the repaint timer so idle effects keep (or stop) animating.
-            if (on && castlemist::render::has_effects())
-                SetTimer(g_app->hwnd_main, TIMER_ANIM, 16, nullptr);
-            else if (!castlemist::render::is_playing())
-                KillTimer(g_app->hwnd_main, TIMER_ANIM);
+            sync_anim_timer();
             InvalidateRect(g_app->hwnd_model, nullptr, FALSE);
             return 0;
         }
@@ -1628,10 +1643,7 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) 
             on = castlemist::render::cloth_enabled();  // build may have failed -> reflect real state
             SendMessageW(g_app->hwnd_cloth_toggle, BM_SETCHECK, on ? BST_CHECKED : BST_UNCHECKED, 0);
             // Keep repainting while the sim runs so the cloth animates continuously.
-            if (on)
-                SetTimer(g_app->hwnd_main, TIMER_ANIM, 16, nullptr);
-            else if (!castlemist::render::is_playing() && !(castlemist::render::has_effects() && castlemist::render::show_effects()))
-                KillTimer(g_app->hwnd_main, TIMER_ANIM);
+            sync_anim_timer();
             InvalidateRect(g_app->hwnd_model, nullptr, FALSE);
             return 0;
         }
@@ -1646,6 +1658,7 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) 
         }
         if (wparam == TIMER_ANIM &&
             (castlemist::render::is_playing() || castlemist::render::cloth_enabled() ||
+             castlemist::render::has_scrolling_materials() ||
              (castlemist::render::has_effects() && castlemist::render::show_effects()))) {
             InvalidateRect(g_app->hwnd_model, nullptr, FALSE);
         }
@@ -1720,6 +1733,9 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) 
         // The guess worker posts to this window and reads the archive: stop it and
         // wait for it (its read in flight is bounded and cancelled) before g_app goes.
         stop_name_guesses();
+        // The release-dating job reads the index and posts here: cancel it, wait briefly,
+        // and free a result still queued (one still in a step is joined after the loop).
+        stop_asset_ages();
         delete g_app;
         g_app = nullptr;
         PostQuitMessage(0);

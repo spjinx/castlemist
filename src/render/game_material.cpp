@@ -7,6 +7,7 @@
 
 #include "detail/light_calib.h"
 #include "detail/preview_rig.h"
+#include "world_materials.h"
 
 #include <algorithm>
 #include <cmath>
@@ -193,6 +194,66 @@ void game_update_cb(ID3D11Buffer* b, const std::vector<GameShaderUniform>& u, ui
         g_ctx->Unmap(b, 0);
     }
 }
+
+void game_uv_scrolls(const std::vector<GameShaderUniform>& u, const std::vector<ModelTexTransformCPU>& tts,
+                     std::vector<GameUvScroll>& out) {
+    auto find = [&](const std::string& name) -> const GameShaderUniform* {
+        for (const auto& x : u)
+            if (x.type != 0 && x.name == name) return &x;
+        return nullptr;
+    };
+    uint32_t done = 0;  // uvIndex bits already written: the first animating entry per set wins
+    for (const ModelTexTransformCPU& t : tts) {
+        if (t.uvIndex >= kGameTexTransforms || (done >> t.uvIndex & 1u) || !tex_transform_animates(t)) continue;
+        const std::string k = "TexTransform" + std::to_string(t.uvIndex);
+        const GameShaderUniform* a = find(k + "A");
+        const GameShaderUniform* b = find(k + "B");
+        if (!a && !b) continue;
+        done |= 1u << t.uvIndex;
+        if (a) out.push_back({a->byteOff, 0, t.scroll[0]});
+        if (b) out.push_back({b->byteOff, 1, t.scroll[1]});
+    }
+}
+
+float game_uv_scroll_offset(float rate, double seconds, float unitSeconds) {
+    ModelTexTransformCPU t;
+    t.scroll[0] = rate;
+    float off[2];
+    uv_scroll_offset(t, seconds, unitSeconds, off);
+    return off[0];
+}
+
+void game_tex_transform_consts(const std::vector<GameShaderUniform>& u, const std::vector<ModelTexTransformCPU>& tts,
+                               double seconds, std::vector<GameConstOverride>& out) {
+    std::vector<GameUvScroll> s;
+    game_uv_scrolls(u, tts, s);
+    for (const GameUvScroll& x : s) {
+        const float off = game_uv_scroll_offset(x.rate, seconds, 1.0f);
+        if (x.axis == 0) out.push_back({x.byteOff, {1, 0, off, 0}});
+        else out.push_back({x.byteOff, {0, 1, off, 0}});
+    }
+}
+
+bool game_mat_scrolls(const GameMatGPU& g) {
+    std::vector<GameConstOverride> probe;
+    game_tex_transform_consts(g.vsU, g.texTransforms, 0.0, probe);
+    game_tex_transform_consts(g.psU, g.texTransforms, 0.0, probe);
+    return !probe.empty();
+}
+
+void game_update_mat_cbs(GameMatGPU& g, const std::map<std::string, std::vector<float>>& vals, double seconds) {
+    if (g.texTransforms.empty()) {
+        game_update_cb(g.vcb.Get(), g.vsU, g.vsCB, vals, g.vsConsts);
+        game_update_cb(g.pcb.Get(), g.psU, g.psCB, vals, g.psConsts);
+        return;
+    }
+    g.vsFrame = g.vsConsts;
+    game_tex_transform_consts(g.vsU, g.texTransforms, seconds, g.vsFrame);
+    g.psFrame = g.psConsts;
+    game_tex_transform_consts(g.psU, g.texTransforms, seconds, g.psFrame);
+    game_update_cb(g.vcb.Get(), g.vsU, g.vsCB, vals, g.vsFrame);
+    game_update_cb(g.pcb.Get(), g.psU, g.psCB, vals, g.psFrame);
+}
 // GVertex byte offset for a VS input semantic. GVertex now carries all 8 UV sets
 // (UV0 at 48, UV1..7 at 56 in 8-byte steps) so multi-UV game materials sample the
 // correct detail/decal channels (matches gw2gsviewer's castlemist::model::Vertex layout).
@@ -348,8 +409,14 @@ void game_map_env_uniforms(GameVals& vals, const MapEnvRig& r, const float sunTo
 // The engine uniforms that are neither rig nor camera (detail/game_uniforms.h).
 void game_base_uniforms(GameVals& vals, float lit) {
     auto put = [&](const char* n, std::initializer_list<float> f) { vals[n] = std::vector<float>(f); };
-    put("TexTransform0A", {1, 0, 0, 0}); put("TexTransform0B", {0, 1, 0, 0});
-    put("TexTransform1A", {1, 0, 0, 0}); put("TexTransform1B", {0, 1, 0, 0});
+    // Identity for every UV set a VS may transform. Only 0 and 1 used to be filled, so a
+    // VS reading TexTransform2..4 (AMAT 3845942) got zeros and every texture on those UV
+    // sets sampled the single texel at (0, 0).
+    for (int n = 0; n < kGameTexTransforms; ++n) {
+        const std::string k = "TexTransform" + std::to_string(n);
+        put((k + "A").c_str(), {1, 0, 0, 0});
+        put((k + "B").c_str(), {0, 1, 0, 0});
+    }
     // `LightBuffer` is NOT a scalar -- it is the engine's shared range-compression
     // constant VECTOR, and each lane means something different. Measured identical in
     // every material cbuffer of the capture (sample1 eid 1650 cb0[0], and the light
@@ -427,6 +494,11 @@ void clear_environment_rig() {
     if (g_game_uniforms_ready) apply_env_uniforms();
 }
 bool environment_rig_active() { return g_env_rig_active; }
+bool has_scrolling_materials() {
+    if (g_mode != RenderMode::GameShader) return false;
+    // The surface's owner, as render() picks it (g_scene_mode && g_scene_shown).
+    return (g_scene_mode && g_scene_shown) ? g_scene_game_scrolls : (g_game_any_ok && g_game_scrolls);
+}
 
 // Builds ONE GameMatGPU from a GameMaterial (game DXBC VS+PS, input layout from
 // the VS reflection, DYNAMIC cbuffers, one SRV per PS sampler slot). Shared by the
@@ -451,7 +523,10 @@ bool build_one_game_mat(const GameMaterial& c, const ModelPreview& model, GameMa
 
     g.vsU = c.vsUniforms; g.psU = c.psUniforms; g.vsCB = c.vsConstBuf; g.psCB = c.psConstBuf;
     g.vsConsts = c.vsConsts; g.psConsts = c.psConsts;
-    g.vcb = game_build_cb(g.vsU, g.vsCB, g_game_vals, g.vsConsts);
+    g.texTransforms.clear();
+    for (const auto& m : model.materials)
+        if (m.index == c.index) { g.texTransforms = m.texTransforms; break; }
+    g.vcb =game_build_cb(g.vsU, g.vsCB, g_game_vals, g.vsConsts);
     g.pcb = game_build_cb(g.psU, g.psCB, g_game_vals, g.psConsts);
 
     for (const auto& s : c.samplers) {
@@ -526,6 +601,7 @@ bool build_one_game_mat(const GameMaterial& c, const ModelPreview& model, GameMa
 void build_game_materials(const ModelPreview& model) {
     g_game_mats.clear();
     g_game_any_ok = false;
+    g_game_scrolls = false;
     if (!g_dev || model.gameMaterials.empty()) return;
     setup_game_uniforms();
 
@@ -545,6 +621,7 @@ void build_game_materials(const ModelPreview& model) {
         GameMatGPU g;
         if (!build_one_game_mat(c, model, g, &albLumSum, &albWSum)) continue;
         if (c.index < g_game_mats.size()) {
+            g_game_scrolls = g_game_scrolls || game_mat_scrolls(g);
             g_game_mats[c.index] = std::move(g);
             g_game_any_ok = true;
         }
@@ -600,7 +677,11 @@ void build_scene_game_materials(const std::vector<ModelPreview>& models) {
         for (const auto& c : mp.gameMaterials) {
             GameMatGPU g;
             if (!build_one_game_mat(c, mp, g, nullptr, nullptr)) continue;
-            if (c.index < sm.gameMats.size()) { sm.gameMats[c.index] = std::move(g); sm.gameOk = true; }
+            if (c.index < sm.gameMats.size()) {
+                g_scene_game_scrolls = g_scene_game_scrolls || game_mat_scrolls(g);
+                sm.gameMats[c.index] = std::move(g);
+                sm.gameOk = true;
+            }
         }
     }
 }

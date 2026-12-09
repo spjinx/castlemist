@@ -7,6 +7,10 @@
 // Commands (every one prints a single JSON object to stdout):
 //   info     --dat <path>
 //   list     --dat <path> [--limit N] [--offset K]
+//   history record --index <db> [--history <db>]
+//   history list --history <db>
+//   history events --history <db> [--since N]
+//   history backfill --history <db> --index <older.db> [--observed-at YYYY-MM-DDTHH:MM:SSZ]
 //   lookup   --dat <path> (--file-id N | --base-id N | --search-file-id N | --search-base-id N)
 //            -- MIGRATION (2026-12-04, contract K2): "mftIndex" is now the 0-based MFT row
 //            (baseId - 1), the value --index takes; it used to repeat baseId. A miss is
@@ -95,6 +99,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <charconv>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -113,6 +118,7 @@
 #include <set>
 #include <sstream>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <tuple>
 #include <unordered_map>
@@ -143,6 +149,7 @@
 #include "castlemist/character/manifest_json.h"
 #include "castlemist/core/write_atomic.h"
 #include "castlemist/db/archive_identity.h"
+#include "castlemist/db/asset_age.h"
 #include "castlemist/db/index_db.h"
 #include "castlemist/npc/catalogue.h"
 #include "castlemist/npc/export.h"
@@ -2642,6 +2649,125 @@ std::string utf8_arg(const char* flag) {
     }
     if (wargv) LocalFree(wargv);
     return out;
+}
+
+int64_t history_timestamp(std::string_view text) {
+    using namespace std::chrono;
+    constexpr std::string_view format = "--observed-at expects YYYY-MM-DDTHH:MM:SSZ in UTC";
+    if (text.size() != 20 || text[4] != '-' || text[7] != '-' || text[10] != 'T' ||
+        text[13] != ':' || text[16] != ':' || text[19] != 'Z')
+        fail(std::string(format));
+    const auto number = [&](size_t start, size_t length) {
+        const char* begin = text.data() + start;
+        const char* end = begin + length;
+        unsigned value = 0;
+        const auto parsed = std::from_chars(begin, end, value);
+        if (parsed.ec != std::errc{} || parsed.ptr != end) fail(std::string(format));
+        return value;
+    };
+    const year_month_day day{year(static_cast<int>(number(0, 4))), month(number(5, 2)),
+                             std::chrono::day(number(8, 2))};
+    const auto hour = number(11, 2);
+    const auto minute = number(14, 2);
+    const auto second = number(17, 2);
+    if (!day.ok() || hour >= 24 || minute >= 60 || second >= 60) fail(std::string(format));
+    return (sys_days(day) + hours(hour) + minutes(minute) + seconds(second)).time_since_epoch().count();
+}
+
+const char* history_event_kind(castlemist::db::FileEventKind kind) {
+    using castlemist::db::FileEventKind;
+    switch (kind) {
+    case FileEventKind::Added: return "Added";
+    case FileEventKind::Removed: return "Removed";
+    case FileEventKind::Retargeted: return "Retargeted";
+    case FileEventKind::PayloadChanged: return "PayloadChanged";
+    case FileEventKind::Relocated: return "Relocated";
+    }
+    throw std::runtime_error("unknown archive history event kind");
+}
+
+void cmd_history(const std::vector<char*>& args, const Args& a) {
+    namespace db = castlemist::db;
+    namespace fs = std::filesystem;
+    using namespace std::chrono;
+    const std::string_view operation = args.empty() ? "" : args.front();
+    const bool backfill = operation == "backfill";
+    const bool record = operation == "record";
+    const bool list = operation == "list";
+    const bool events = operation == "events";
+    if (!backfill && !record && !list && !events) fail("history requires record, list, events or backfill");
+
+    std::set<std::string_view> flags;
+    for (size_t i = 1; i < args.size(); i += 2) {
+        const std::string_view flag = args[i];
+        if (flag != "--history" && !((record || backfill) && flag == "--index") &&
+            !(backfill && flag == "--observed-at") && !(events && flag == "--since"))
+            fail("unexpected argument for history " + std::string(operation) + ": " + std::string(flag));
+        if (i + 1 == args.size() || std::string_view(args[i + 1]).starts_with("--") || !*args[i + 1])
+            fail(std::string(flag) + " needs a value");
+        if (!flags.insert(flag).second) fail(std::string(flag) + " is given more than once");
+    }
+
+    const auto path_arg = [&](const char* name) {
+        need(a, name);
+        const auto value = utf8_arg((std::string("--") + name).c_str());
+        return fs::path(std::u8string(value.begin(), value.end()));
+    };
+    fs::path index;
+    if (record || backfill) index = path_arg("index");
+    const fs::path path = record && !has(a, "history")
+                             ? db::ArchiveHistory::default_path(index) : path_arg("history");
+    if ((list || events) && !fs::exists(path)) fail("archive history does not exist");
+
+    int since = -1;
+    if (events && has(a, "since")) {
+        const auto& value = a.at("since");
+        const char* end = value.data() + value.size();
+        const auto parsed = std::from_chars(value.data(), end, since);
+        if (parsed.ec != std::errc{} || parsed.ptr != end || since < -1)
+            fail("--since expects a revision index or -1 for all events");
+    }
+    int64_t observed_at = floor<seconds>(system_clock::now()).time_since_epoch().count();
+    if (backfill) {
+        observed_at = has(a, "observed-at")
+                          ? history_timestamp(a.at("observed-at"))
+                          : floor<seconds>(file_clock::to_sys(fs::last_write_time(index)))
+                                .time_since_epoch().count();
+        constexpr auto earliest = sys_days{year{2012} / 1 / 1}.time_since_epoch();
+        if (seconds(observed_at) < earliest) fail("observation time must be on or after 2012-01-01 UTC");
+        const auto latest = floor<seconds>(system_clock::now()).time_since_epoch() + days(1);
+        if (seconds(observed_at) > latest) fail("observation time must be no more than one day in the future");
+    }
+
+    std::string error;
+    auto history = db::ArchiveHistory::open(path, error);
+    if (!history) fail(error);
+    if (record || backfill) {
+        bool added = false;
+        if (!history->record(index, observed_at, error, &added)) fail(error);
+        const auto revisions = history->revisions(error);
+        if (!error.empty()) fail(error);
+        emit({{"ok", true}, {"added", added}, {"revisionCount", revisions.size()}});
+    } else if (list) {
+        const auto recorded = history->revisions(error);
+        if (!error.empty()) fail(error);
+        json revisions = json::array();
+        for (const auto& rev : recorded) {
+            revisions.push_back({{"index", rev.index}, {"revision", rev.revision},
+                                 {"observedAtUtc", rev.observed_at_utc}, {"baseline", rev.baseline}});
+        }
+        emit({{"ok", true}, {"revisions", std::move(revisions)}});
+    } else {
+        const auto recorded = history->events_since(since, error);
+        if (!error.empty()) fail(error);
+        json changes = json::array();
+        for (const auto& event : recorded) {
+            changes.push_back({{"fileId", event.file_id}, {"kind", history_event_kind(event.kind)},
+                               {"revision", event.revision}, {"prevBaseId", event.prev_base_id},
+                               {"newBaseId", event.new_base_id}, {"suspectedReuse", event.suspected_reuse}});
+        }
+        emit({{"ok", true}, {"events", std::move(changes)}});
+    }
 }
 
 void cmd_gen_template(const Args& a) {
@@ -5757,6 +5883,8 @@ void cmd_profile_audit(const Args& a) {
           {"usage", "gw2dat_cli <command> [--flags]; commands and flags are listed at the top of "
                     "tools/gw2dat_cli/main.cpp and in docs/using-castlemist.md"},
           {"gen-template", "gw2dat_cli gen-template --exe <Gw2-64.exe> --out <gw2_packfile.json>"},
+          {"history", "gw2dat_cli history <record|list|events|backfill> [--history DB] [--index DB] "
+                      "[--since REV] [--observed-at YYYY-MM-DDTHH:MM:SSZ]"},
           {"ids", "fileId, baseId and --index arguments are decimal digits only, at most 4294967295; "
                   "anything else is an error (no wrap-around). baseId is 1-based (0 is never valid) and "
                   "its entry is MFT row baseId - 1; --index is that 0-based row; a fileId maps to a baseId "
@@ -5789,7 +5917,7 @@ int main(int argc, char** argv) {
     if (argc < 2) {
         fail("usage: gw2dat_cli <info|list|lookup|resolve|extract|texture|parse|gen-template|sniff|"
              "compress|decompress|encode-texture|scananim|map|skybox|world|world-export|terrain-splats|world-fbx|character|keys|character-export|"
-             "character-assemble|evtc-pairs|skillfx-export> [--flags] (skillfx-export --help)");
+             "character-assemble|evtc-pairs|skillfx-export|history> [--flags] (skillfx-export --help)");
     }
     std::string cmd = argv[1];
     // T09b-F04 / R10: GW2_API_KEY leaves the environment before any command runs, so no child
@@ -5823,6 +5951,7 @@ int main(int argc, char** argv) {
     try {
         if (cmd == "info") cmd_info(a);
         else if (cmd == "list") cmd_list(a);
+        else if (cmd == "history") cmd_history(rest, a);
         else if (cmd == "lookup") cmd_lookup(a);
         else if (cmd == "extract") cmd_extract(a);
         else if (cmd == "texture") cmd_texture(a);

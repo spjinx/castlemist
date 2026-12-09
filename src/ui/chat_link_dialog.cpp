@@ -218,6 +218,7 @@ void navigate_to_file_id(uint32_t fid) {
     // The id as a file-id search, with no other filter that could hide it.
     for (HWND combo : {g_app->hwnd_filter_type, g_app->hwnd_filter_container, g_app->hwnd_filter_content})
         if (combo) SendMessageW(combo, CB_SETCURSEL, 0, 0);
+    clear_age_filters();
     wchar_t num[16];
     swprintf(num, 16, L"%u", fid);
     SetWindowTextW(g_app->hwnd_search_edit, num);

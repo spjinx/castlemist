@@ -38,6 +38,13 @@ void layout_children(int client_w, int client_h) {
         MoveWindow(g_app->hwnd_filter_type, 6, 60, cw, 200, TRUE);
         MoveWindow(g_app->hwnd_filter_container, 6 + cw + 6, 60, cw, 200, TRUE);
         MoveWindow(g_app->hwnd_filter_content, 6, 86, std::max(40, list_w - 12), 260, TRUE);
+        // Release dating: Era | Seen share the fourth row, like Type | Container.
+        MoveWindow(g_app->hwnd_filter_era, 6, 112, cw, 260, TRUE);
+        MoveWindow(g_app->hwnd_filter_seen, 6 + cw + 6, 112, cw, 200, TRUE);
+        // Their open lists may be wider than the closed combos: era names and the Seen
+        // choices stay whole at the narrowest list width.
+        for (HWND combo : {g_app->hwnd_filter_era, g_app->hwnd_filter_seen})
+            if (combo) SendMessageW(combo, CB_SETDROPPEDWIDTH, static_cast<WPARAM>(std::max(cw, 240)), 0);
     }
     MoveWindow(g_app->hwnd_list, 0, kSearchBarHeight, list_w, std::max(0, usable_h - kSearchBarHeight), TRUE);
 

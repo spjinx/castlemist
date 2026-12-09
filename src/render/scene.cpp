@@ -206,8 +206,7 @@ void render_scene_game() {
         pM("WorldView", mul(modelMat, view));
         for (auto& g : sm.gameMats) {
             if (!g.ok) continue;
-            game_update_cb(g.vcb.Get(), g.vsU, g.vsCB, g_game_vals, g.vsConsts);
-            game_update_cb(g.pcb.Get(), g.psU, g.psCB, g_game_vals, g.psConsts);
+            game_update_mat_cbs(g, g_game_vals, tsec);   // scrolls its UV sets by Time
         }
     };
     auto drawSubGame = [&](SceneModelGPU& sm, const SubMesh& s) {

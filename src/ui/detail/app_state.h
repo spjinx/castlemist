@@ -65,7 +65,8 @@ constexpr wchar_t kModelClassName[] = L"Gw2ModelSurface";
 constexpr wchar_t kBgfxClassName[] = L"Gw2BgfxSurface";
 
 constexpr int kSplitterThickness = 5;
-constexpr int kSearchBarHeight = 118;  // id row + Type/Container row + Content row
+// id row + Type/Container row + Content row + Era/Seen row
+constexpr int kSearchBarHeight = 144;
 constexpr int kMinPaneSize = 80;
 constexpr int kTabHeight = 26;
 constexpr int kToolbarHeight = 28;
@@ -161,6 +162,10 @@ constexpr UINT_PTR ID_CLEAR_BUTTON = 2023;
 constexpr int ID_FILTER_TYPE = 2024;
 constexpr int ID_FILTER_CONTAINER = 2025;
 constexpr int ID_FILTER_CONTENT = 2026;
+/// Release dating filters (asset_ages_ui.cpp): the estimated era, and "new in the
+/// latest update" from this install's observation history.
+constexpr int ID_FILTER_ERA = 2027;
+constexpr int ID_FILTER_SEEN = 2028;
 
 /// Separates a filter combo's raw db value (a bare `entries.type`/`entries.container`
 /// value, e.g. "MODL") from the friendly name index_ui.cpp appends after it (e.g.
@@ -411,6 +416,10 @@ constexpr UINT WM_APP_NAME_GUESSES_DONE = WM_APP + 26;
 constexpr UINT WM_APP_SETUP_DAT_LOADED = WM_APP + 27;
 constexpr UINT WM_APP_SETUP_TPL_PROGRESS = WM_APP + 28;
 constexpr UINT WM_APP_SETUP_TPL_DONE = WM_APP + 29;
+// (+30, +31: npc_dialog)
+/// asset_ages_ui.cpp's worker -> main window: release dating for the open index is built
+/// (or failed). lparam = heap AssetAgesResult*, owned by the handler (drained on close).
+constexpr UINT WM_APP_ASSET_AGES_DONE = WM_APP + 32;
 
 enum class MiddleTab { Compressed = 0, Decompressed = 1, Structure = 2, Preview = 3 };
 
@@ -511,6 +520,8 @@ struct AppState {
     HWND hwnd_filter_type = nullptr;       // index-mode type filter combo
     HWND hwnd_filter_container = nullptr;  // index-mode container filter combo
     HWND hwnd_filter_content = nullptr;    // index-mode "what does it contain" filter combo
+    HWND hwnd_filter_era = nullptr;        // index-mode release era filter (asset_ages_ui.cpp)
+    HWND hwnd_filter_seen = nullptr;       // index-mode "new in latest update" filter
     HWND hwnd_search_fileid_check = nullptr;
     HWND hwnd_search_button = nullptr;
     HWND hwnd_clear_button = nullptr;
@@ -798,6 +809,10 @@ void rotate_90();
 void fit_view();
 void set_model_mode(castlemist::render::RenderMode mode);
 void reset_model_view();
+/// Runs the model pane's ~60 fps repaint timer exactly while something on it moves:
+/// playback, cloth, enabled effects, or a Shader-mode material scrolling its UVs.
+/// Call after any of those changes (model load, mode switch, the toggles).
+void sync_anim_timer();
 void update_gizmo_readout();
 void set_gizmo_mode_ui(castlemist::render::GizmoMode m);
 int lod_target_submesh();
@@ -906,8 +921,8 @@ bool run_sky_ground_preview(HWND owner, const castlemist::exportgltf::sky::SkyIn
                             castlemist::exportgltf::sky::GroundOptions& ground);
 void do_save_model_texture(HWND hwnd, uint32_t fileId);
 std::string combo_sel(HWND combo);
-/// Refilters the list from the search box and the Type / Container / Content combos. Selects
-/// no row and opens nothing (mft::set_filter): only a click loads an entry.
+/// Refilters the list from the search box and the Type / Container / Content / Era / Seen
+/// combos. Selects no row and opens nothing (mft::set_filter): only a click loads an entry.
 void apply_filters();
 void do_open_loose_file(HWND hwnd);
 void do_build_index(HWND hwnd);
@@ -1074,9 +1089,9 @@ void stop_name_guesses();
 std::wstring name_guess_text(uint32_t mft_index);
 
 /// Opens a dat fileId in the main window as a click on its row would: brings the window
-/// forward, clears the Type / Container / Content filters (they could hide it), searches
-/// the id as a file id, then selects, focuses and scrolls to its row and loads its
-/// preview. The status bar says what happened (navigate_status): "Opening..." while the
+/// forward, clears the Type / Container / Content / Era / Seen filters (they could hide
+/// it), searches the id as a file id, then selects, focuses and scrolls to its row and
+/// loads its preview. The status bar says what happened (navigate_status): "Opening..." while the
 /// preview loads, then navigate_preview_done's outcome. Shared by the Character Ripper's
 /// "Open model", the chat-link dialog, the NPC dialog and the map window.
 void navigate_to_file_id(uint32_t fid);
@@ -1261,6 +1276,54 @@ std::optional<DWORD> read_ui_pref_dword(const wchar_t* name);
 void write_ui_pref_dword(const wchar_t* name, DWORD value);
 std::wstring read_ui_pref_string(const wchar_t* name);
 void write_ui_pref_string(const wchar_t* name, const std::wstring& value);
+
+// ---- asset_ages_ui.cpp -- release dating: the Era / First seen columns and filters
+/// A complete index matched to the open archive is installed: record it in the
+/// observation history and build every base's age on a background thread, then install
+/// the list's age provider and enable the Era / Seen filters (WM_APP_ASSET_AGES_DONE).
+/// Never blocks the UI thread; a failure only leaves the columns blank and says why.
+void start_asset_ages(const std::wstring& index_path);
+/// The open index went away or changed: drop the ages (blank columns) and cancel a job
+/// still running for the old one. With @p why_unavailable null the Era / Seen filters are
+/// hidden (no index); otherwise an index is open but cannot be dated, and they stay shown,
+/// disabled, while the status bar and the info panel say @p why_unavailable. When an Era /
+/// Seen filter was narrowing the list, the remaining filters are reapplied (apply_filters:
+/// opens nothing) -- now, or with @p refilter_now false (finish_open_index, while the
+/// other combos still hold the previous index's values) by the next start / reset.
+void reset_asset_ages(const wchar_t* why_unavailable = nullptr, bool refilter_now = true);
+/// WM_APP_ASSET_AGES_DONE: take the worker's result (lparam; wparam is its job's serial)
+/// and install it if current.
+void on_asset_ages_done(WPARAM serial, LPARAM lparam);
+/// Publishing an index (file_ops.cpp), UI thread, before the publish worker starts: a
+/// dating job reading the index is cancelled between its steps (and rerun after the
+/// publish), and no job opens the index until release_asset_ages_hold().
+void hold_asset_ages_for_publish();
+/// Any thread (the publish worker, before it moves the new index into place): waits until
+/// no dating job has the index open. False when @p cancel is set first or it timed out.
+bool wait_asset_ages_off_index(const std::atomic<bool>* cancel);
+/// Any thread, idempotent: the publish is over; dating may open the index again.
+void release_asset_ages_hold();
+/// WM_DESTROY: cancel a running job, wait for it briefly, and free a result never
+/// dispatched. A job still in a step is left to finish_asset_ages_on_shutdown, so closing
+/// the window does not wait for it; its later post fails and frees its result.
+void stop_asset_ages();
+/// After the message loop (application.cpp): join a job WM_DESTROY left running.
+void finish_asset_ages_on_shutdown();
+/// The Era / Seen filters as the combos stand; inactive when they are disabled.
+/// Defined in asset_ages_ui.cpp (detail/asset_age_view.h has the type).
+bool age_filter_active();
+/// Narrows @p ids (base ids, in list order) by the Era / Seen filters; when
+/// @p all_rows, @p ids is ignored and every row of the open archive is the candidate set.
+std::vector<uint32_t> narrow_by_age_filter(const std::vector<uint32_t>& ids, bool all_rows);
+/// The rows of @p query (called with a row limit; negative = all) narrowed by the Era /
+/// Seen filters, at most @p cap: the cap applies after the age filter
+/// (age::query_then_filter_by_age), so no match is lost to the query's limit.
+std::vector<uint32_t> query_with_age_filter(const std::function<std::vector<uint32_t>(int limit)>& query, int cap);
+/// The info panel's "Release dating" section for @p mft_index ("" with no index).
+std::wstring asset_age_text(uint32_t mft_index);
+/// Resets the Era / Seen combos to "all" (navigation clears every filter that could hide
+/// its target).
+void clear_age_filters();
 
 // ---- index_ui.cpp -- opening a gw2index SQLite and wiring its filters
 void finish_open_index(HWND hwnd, bool silent);

@@ -99,6 +99,10 @@ struct GameMatGPU {
     ComPtr<ID3D11ShaderResourceView> srv[16];
     std::vector<GameShaderUniform> vsU, psU;
     std::vector<GameConstOverride> vsConsts, psConsts; // per-material MatConstant values
+    // The material's MODL texTransforms (UV scroll per UV set), and reused scratch for
+    // the per-frame constants that scroll them (game_update_mat_cbs).
+    std::vector<ModelTexTransformCPU> texTransforms;
+    std::vector<GameConstOverride> vsFrame, psFrame;
     uint32_t vsCB = 0, psCB = 0;
     uint64_t renderState = 0;
     uint32_t passFlags = 0;         // effect's shaderPassFlags (write mask / depth bits)
@@ -351,6 +355,8 @@ inline std::vector<LodSaved> g_lod_saved;
 // (transparent, depth read-only) from the reconstruction pipeline.
 inline std::vector<GameMatGPU> g_game_mats;
 inline std::map<std::string, std::vector<float>> g_game_vals;
+inline bool g_game_scrolls = false;
+inline bool g_scene_game_scrolls = false;  // a built map-scene game material scrolls its UVs    // a built material scrolls its UVs (needs a repaint tick)
 inline bool g_game_any_ok = false;      // at least one material built with game shaders
 inline bool g_game_uniforms_ready = false;
 // Active environment light rig for the GameShader lighting uniforms. Holds the
@@ -561,6 +567,12 @@ ComPtr<ID3D11Buffer> game_build_cb(const std::vector<GameShaderUniform>& u, uint
 void game_update_cb(ID3D11Buffer* b, const std::vector<GameShaderUniform>& u, uint32_t constBuf,
                     const std::map<std::string, std::vector<float>>& vals,
                     const std::vector<GameConstOverride>& consts);
+/// Refills both of @p g's cbuffers from @p vals and its constants, scrolling its UV
+/// sets by its texTransforms at @p seconds (game_tex_transform_consts). @p seconds is
+/// the caller's double clock: the float `Time` uniform steps by 62.5 ms after ~6 days.
+void game_update_mat_cbs(GameMatGPU& g, const std::map<std::string, std::vector<float>>& vals, double seconds);
+/// True when @p g scrolls a UV set its shaders transform (it needs repainting to move).
+bool game_mat_scrolls(const GameMatGPU& g);
 UINT game_sem_off(const char* semantic, UINT index);
 bool build_one_game_mat(const GameMaterial& c, const ModelPreview& model, GameMatGPU& g,
                         const std::vector<ComPtr<ID3D11ShaderResourceView>>& srvs);

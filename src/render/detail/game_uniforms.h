@@ -60,4 +60,36 @@ UINT game_cb_size(const std::vector<GameShaderUniform>& u, uint32_t constBuf);
 void game_fill_cb(std::vector<uint8_t>& buf, const std::vector<GameShaderUniform>& u, const GameVals& vals,
                   const std::vector<GameConstOverride>& consts);
 
+/// @brief How many TexTransform pairs game_base_uniforms fills with identity
+///        (TexTransform0A/B .. TexTransform7A/B). Newer material VS read five or more:
+///        AMAT 3845942 (2026-12 weapons) reads TexTransform0..4, one per TEXCOORD0..4.
+inline constexpr int kGameTexTransforms = 8;
+
+/// @brief The constants that scroll a material's UV sets at @p seconds.
+///
+/// The game VS applies each pair as `u' = dot((u, v, 1, 1), TexTransform<n>A)`,
+/// `v' = dot((u, v, 1, 1), TexTransform<n>B)` (read off AMAT 3845942's VS 3), so a
+/// translation goes in .z. For the first animating @p tts entry of each uvIndex whose
+/// TexTransform<uvIndex>A/B is in @p u, appends A = (1, 0, offU, 0) and
+/// B = (0, 1, offV, 0), off = uv_scroll_offset(entry, seconds, 1 s). The unit and
+/// sign are UNPROVEN (docs/research/gw2-world-materials.md §4), as in WorldView.
+/// Pairs not written keep game_base_uniforms' identity.
+/// @brief One scrolling TexTransform register: at time t the pair's .z (byte
+///        @p byteOff + 8) is frac(rate * t / unit); axis 0 = the A (u) register,
+///        1 = the B (v) register, whose identity is (1,0,_,0) / (0,1,_,0).
+struct GameUvScroll {
+    int byteOff = 0;
+    int axis = 0;
+    float rate = 0;
+};
+/// @brief The scrolling registers of a cbuffer: for the first animating @p tts entry
+///        of each uvIndex, its TexTransform<uvIndex>A/B if @p u declares them.
+void game_uv_scrolls(const std::vector<GameShaderUniform>& u, const std::vector<ModelTexTransformCPU>& tts,
+                     std::vector<GameUvScroll>& out);
+/// @brief frac(rate * seconds / unitSeconds) in [0, 1), computed in double; 0 when unitSeconds <= 0.
+float game_uv_scroll_offset(float rate, double seconds, float unitSeconds);
+
+void game_tex_transform_consts(const std::vector<GameShaderUniform>& u, const std::vector<ModelTexTransformCPU>& tts,
+                               double seconds, std::vector<GameConstOverride>& out);
+
 } // namespace castlemist::render

@@ -25,6 +25,7 @@ void reject_open_index() {
     g_app->index_usize.clear();
     g_app->idx_type_names.clear();
     g_app->idx_cont_names.clear();
+    reset_asset_ages();  // the Era / First seen columns go blank, their filters hide
     on_index_changed_for_guesses();
     request_data_status_refresh();
 }
@@ -46,6 +47,11 @@ void finish_open_index(HWND hwnd, bool silent) {
     }
 
     HCURSOR oc = SetCursor(LoadCursorW(nullptr, IDC_WAIT));
+
+    // Ages of whatever index was open before are not this one's. A dropped Era / Seen
+    // filter is reapplied by the start / reset at the end, once the other combos hold
+    // this index's values.
+    reset_asset_ages(nullptr, /*refilter_now=*/false);
 
     // Intern base_id -> (typeIdx<<16 | contIdx) so 800k rows cost ~3MB.
     g_app->idx_type_names.clear();
@@ -174,6 +180,13 @@ void finish_open_index(HWND hwnd, bool silent) {
     swprintf(st, 256, L"Index loaded (%ls): %zu entries, %zu types, %zu containers", trust,
              castlemist::db::entry_count(), g_app->idx_type_names.size(), g_app->idx_cont_names.size());
     SetWindowTextW(g_app->hwnd_status_label, st);
+    // Release dating needs a complete index of exactly the open archive: the history
+    // records it as that archive's revision. It is built in the background; the list
+    // works meanwhile and the Era / First seen columns fill in when it is ready.
+    if (ist.matched)
+        start_asset_ages(castlemist::db::path());
+    else
+        reset_asset_ages(L"Release dating needs the Gw2.dat this index was built from: open it (File > Open .dat).");
     SetCursor(oc);
 }
 

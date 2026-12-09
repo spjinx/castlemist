@@ -159,6 +159,7 @@ const std::map<std::string, Vec4> kEngineUniforms = {
     {"TexTransform1A", {{1, 0, 0, 0}}}, {"TexTransform1B", {{0, 1, 0, 0}}},
     {"TexTransform2A", {{1, 0, 0, 0}}}, {"TexTransform2B", {{0, 1, 0, 0}}},
     {"TexTransform3A", {{1, 0, 0, 0}}}, {"TexTransform3B", {{0, 1, 0, 0}}},
+    {"TexTransform4A", {{1, 0, 0, 0}}}, {"TexTransform4B", {{0, 1, 0, 0}}},
 };
 
 /// Routes bgfx's diagnostics somewhere visible. Without this bgfx logs through
