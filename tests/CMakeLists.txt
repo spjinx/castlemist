@@ -172,7 +172,7 @@ set_tests_properties(gate_selftest_datafree_report_rename_failure PROPERTIES
     ENVIRONMENT "${_cm_gate_clear};CM_TEST_GATE=datafree;CM_TEST_NAME=blocked;CM_TEST_REPORT_DIR=${CMAKE_CURRENT_BINARY_DIR}/gate_selftest/blocked")
 
 castlemist_add_test(native
-    SOURCES test_native_method0.cpp test_native_amat.cpp test_native_pose.cpp
+    SOURCES test_native_method0.cpp test_native_atex.cpp test_native_amat.cpp test_native_pose.cpp
             test_native_dat_lookup.cpp test_native_materials.cpp test_native_dxbc_ir.cpp
             test_native_granny_anim.cpp test_native_granny_animhash.cpp
     DEPS    castlemist::native)
@@ -648,6 +648,9 @@ if (_cm_blender_ok)
         castlemist_add_checked_test(blender_research_import_${_cm_rs} EXIT 0
                  COMMAND "${CASTLEMIST_BLENDER}" ${_cm_blender} "${PROJECT_SOURCE_DIR}/tests/blender/check_research.py"
                          -- "${PROJECT_SOURCE_DIR}/tools/blender/castlemist_research.py" "${_cm_rs_dir}")
+        # A source archive has no Git checkout for the Blender script to query.
+        set_property(TEST blender_research_import_${_cm_rs} APPEND PROPERTY ENVIRONMENT
+            "CASTLEMIST_TEST_ARCHIVE_COMMIT=${CASTLEMIST_ARCHIVE_COMMIT}")
         # The same fixture with a foreign sidecar hash, an unsupported version and a .glb
         # changed after export: each must stop the script before the scene is touched.
         castlemist_add_checked_test(blender_research_reject_${_cm_rs} EXIT 0

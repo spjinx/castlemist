@@ -283,10 +283,15 @@ std::wstring start_cinp_video(int index) {
     UpdateWindow(g_app->hwnd_status_label);
 
     stop_video_stream();
-    g_app->cinp_video_bytes = load_video_by_fileid(g_app->data_gw2.file_info.file_path, ids[index]);
+    std::string error;
+    g_app->cinp_video_bytes = load_video_by_fileid(g_app->data_gw2.file_info.file_path,
+                                                  ids[index], &error);
     SetCursor(prev);
     SetWindowTextW(g_app->hwnd_status_label, L"Ready");
-    if (g_app->cinp_video_bytes.empty()) return L"the referenced movie could not be read from the archive";
+    if (g_app->cinp_video_bytes.empty()) {
+        return error.empty() ? L"the referenced movie could not be read from the archive"
+                             : L"the referenced movie could not be read: " + utf8_to_wide(error);
+    }
 
     g_app->cinp_video_sel = index;
     // Each movie is its own CSCN sequence with its own timeline, so only that

@@ -20,6 +20,7 @@
 #include <cstdint>
 #include <random>
 #include <span>
+#include <string_view>
 #include <vector>
 
 namespace {
@@ -106,6 +107,55 @@ CM_TEST(method0, truncated_entry_is_rejected) {
     bool threw = false;
     try {
         castlemist::cmp::decompress_entry(tiny);
+    } catch (const castlemist::cmp::decode_error&) {
+        threw = true;
+    }
+    CHECK(threw);
+}
+
+
+CM_TEST(method0, decode_entry_keeps_the_last_word_of_a_full_crc_frame) {
+    const auto input = noise(2 * 0xFFFC, 0xCAFE);
+    const auto framed = castlemist::cmp::add_crc32_framing(input);
+    CHECK_EQ(framed.size(), size_t{0x20000});
+    CHECK_EQ(castlemist::cmp::decode_entry(framed, false), input);
+}
+
+CM_TEST(method0, decode_entry_honors_max_output) {
+    const auto input = noise(0x20000, 0xC0DE);
+    const size_t prefix_size = 0xFFFC + 5;
+    const std::vector<uint8_t> prefix(input.begin(), input.begin() + prefix_size);
+    const auto compressed = castlemist::cmp::compress_entry(input);
+    const auto framed = castlemist::cmp::add_crc32_framing(input);
+    CHECK_EQ(castlemist::cmp::decode_entry(compressed, true, prefix_size), prefix);
+    CHECK_EQ(castlemist::cmp::decode_entry(framed, false, prefix_size), prefix);
+    CHECK(castlemist::cmp::decode_entry(compressed, true, 0).empty());
+    CHECK(castlemist::cmp::decode_entry(framed, false, 0).empty());
+}
+
+CM_TEST(method0, oversized_entry_claim_is_rejected_before_full_inflate) {
+    const auto input = noise(256, 0xC0DE);
+    auto compressed = castlemist::cmp::compress_entry(input);
+    for (size_t i = 4; i < 8; ++i) compressed[i] = 0xFF;
+
+    bool threw = false;
+    try {
+        castlemist::cmp::decode_entry(compressed, true);
+    } catch (const castlemist::cmp::entry_too_large& ex) {
+        threw = std::string_view(ex.what()) == "entry output exceeds 256 MiB";
+    }
+    CHECK(threw);
+
+    const std::vector<uint8_t> prefix(input.begin(), input.begin() + 16);
+    CHECK_EQ(castlemist::cmp::decode_entry(compressed, true, 16), prefix);
+}
+
+CM_TEST(method0, truncated_entry_payload_is_rejected) {
+    auto compressed = castlemist::cmp::compress_entry(noise(0x2000, 0xC0DE));
+    compressed.resize(12);
+    bool threw = false;
+    try {
+        castlemist::cmp::decode_entry(compressed, true);
     } catch (const castlemist::cmp::decode_error&) {
         threw = true;
     }

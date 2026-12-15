@@ -270,7 +270,9 @@ uint32_t find_video_subtitles(const std::string& dat_path,
                               uint32_t video_file_id, std::vector<SubtitleLine>& out);
 
 /// @brief Read one Bink movie out of the dat by fileId.
+/// @param error Receives the read or decode error, if requested.
 /// @return The bytes `castlemist::vid::open` wants; empty on failure or if the entry is not a Bink.
-std::vector<uint8_t> load_video_by_fileid(const std::string& dat_path, uint32_t file_id);
+std::vector<uint8_t> load_video_by_fileid(const std::string& dat_path, uint32_t file_id,
+                                         std::string* error = nullptr);
 
 /// @}

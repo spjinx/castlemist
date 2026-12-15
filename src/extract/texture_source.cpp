@@ -35,14 +35,7 @@ static bool read_mft_atex_bytes(Gw2Dat& dat, size_t i0, std::vector<uint8_t>& by
     const MftData& e = dat.mft_data_list[i0];
     try {
         std::vector<uint8_t> raw = read_entry_bytes(dat.file_info.file_path, e);
-        std::vector<uint8_t> stripped = castlemist::cmp::strip_crc32(std::span<const uint8_t>(raw));
-        if (e.compression_flag == 0) {
-            bytes = std::move(stripped);
-        } else {
-            if (stripped.size() < 8) return false;
-            uint32_t usz = stripped[4] | (stripped[5] << 8) | (stripped[6] << 16) | ((uint32_t)stripped[7] << 24);
-            bytes = castlemist::cmp::decompress_method0(std::span<const uint8_t>(stripped).subspan(8), usz);
-        }
+        bytes = castlemist::cmp::decode_entry(raw, e.compression_flag != 0);
         if (bytes.size() >= 4 && bytes[0] == 'C') bytes[0] = 'A'; // CTEX -> ATEX alias
         return bytes.size() >= 12;
     } catch (const std::exception&) {
@@ -70,15 +63,18 @@ bool parse_atex_header(const uint8_t* data, size_t n, AtexHeader& out) {
 }
 
 int estimate_mip_count(const AtexHeader& h, size_t totalSize) {
+    // parse_atex_header only accepts block formats.
+    const int side = std::min(h.width, h.height);
+    if (side < 4) return 0;
     if (h.firstMipSize >= 8 && static_cast<size_t>(12) + h.firstMipSize + 8 > totalSize) return 1;
-    int n = 1;
-    for (int m = std::max(h.width, h.height); m > 1; m >>= 1) ++n;
+    int n = 0;
+    for (int m = side; m >= 4; m >>= 1) ++n;
     return n;
 }
 
 // Header of an entry's ATEX without reading or inflating the whole thing: the
 // first 0x10000 raw bytes only, and for compressed entries just the first few
-// output bytes of the bitstream (decompress_method0 stops at output_size). Any
+// output bytes of the bitstream. Any
 // failure falls back to the full read, so the answer never differs.
 static bool peek_mft_header(Gw2Dat& dat, size_t i0, AtexHeader& h, size_t* totalSize = nullptr) {
     if (i0 >= dat.mft_data_list.size()) return false;
@@ -92,19 +88,14 @@ static bool peek_mft_header(Gw2Dat& dat, size_t i0, AtexHeader& h, size_t* total
                 file.seekg(static_cast<std::streamoff>(e.offset));
                 file.read(reinterpret_cast<char*>(raw.data()), static_cast<std::streamsize>(want));
                 if (file.gcount() == static_cast<std::streamsize>(want)) {
-                    std::vector<uint8_t> stripped = castlemist::cmp::strip_crc32(std::span<const uint8_t>(raw));
-                    std::vector<uint8_t> head;
-                    size_t total = 0;
-                    if (e.compression_flag == 0) {
-                        head = std::move(stripped);
-                        total = e.size - (e.size / 0x10000 + 1) * 4;
-                    } else if (stripped.size() >= 8) {
-                        total = stripped[4] | (stripped[5] << 8) | (stripped[6] << 16) | (static_cast<size_t>(stripped[7]) << 24);
-                        head = castlemist::cmp::decompress_method0(std::span<const uint8_t>(stripped).subspan(8),
-                                                                    std::min<size_t>(total, 16));
-                    }
+                    const bool compressed = e.compression_flag != 0;
+                    const auto head = castlemist::cmp::decode_entry(raw, compressed, 16);
                     if (parse_atex_header(head.data(), head.size(), h)) {
-                        if (totalSize) *totalSize = total;
+                        if (totalSize) {
+                            *totalSize = compressed
+                                ? castlemist::cmp::compressed_entry_size(raw)
+                                : castlemist::cmp::unframed_size(e.size);
+                        }
                         return true;
                     }
                 }

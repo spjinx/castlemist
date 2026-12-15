@@ -380,8 +380,9 @@ int run(HINSTANCE hInstance, int cmd_show) {
                         }
                         // Load + open the first movie exactly as the UI would.
                         if (!e.cinp_video_ids.empty()) {
+                            std::string read_error;
                             std::vector<uint8_t> mv = load_video_by_fileid(
-                                g_app->data_gw2.file_info.file_path, e.cinp_video_ids[0]);
+                                g_app->data_gw2.file_info.file_path, e.cinp_video_ids[0], &read_error);
                             log("    loaded movie 1: %zu bytes\n", mv.size());
                             if (!mv.empty() && castlemist::vid::open(mv.data(), mv.size())) {
                                 log("    opened %ux%u %u frames, %u track(s)\n", castlemist::vid::info().width,
@@ -390,7 +391,8 @@ int run(HINSTANCE hInstance, int cmd_show) {
                                     log("      %s\n", castlemist::vid::track_label(ti).c_str());
                                 castlemist::vid::close();
                             } else {
-                                log("    open FAILED: %s\n", castlemist::vid::last_error().c_str());
+                                log("    open FAILED: %s\n",
+                                    (read_error.empty() ? castlemist::vid::last_error() : read_error).c_str());
                             }
                         }
                         log("\n");

@@ -703,14 +703,13 @@ GuessRead decompress_for_guess(std::span<const uint8_t> raw, bool compressed, st
         return GuessRead::Ok;
     }
     // The declared size is the stream's own header (bytes 4..7, before the first CRC
-    // at 0xFFFC), checked before decompress_method0 reserves it.
-    if (raw.size() < 8) return GuessRead::Malformed;
-    const uint32_t declared = raw[4] | (raw[5] << 8) | (raw[6] << 16) | (static_cast<uint32_t>(raw[7]) << 24);
-    if (declared > limits.max_decompressed_bytes) return GuessRead::TooLarge;
+    // at 0xFFFC). Check the guesser's own budget as well as the decoder's.
+    if (castlemist::cmp::unframed_size(raw.size()) < 8) return GuessRead::Malformed;
+    if (castlemist::cmp::compressed_entry_size(raw) >
+        std::min(limits.max_decompressed_bytes, castlemist::cmp::max_entry_output))
+        return GuessRead::TooLarge;
     try {
-        const std::vector<uint8_t> stripped = castlemist::cmp::strip_crc32(raw);
-        if (stripped.size() < 8) return GuessRead::Malformed;
-        out = castlemist::cmp::decompress_method0(std::span<const uint8_t>(stripped).subspan(8), declared);
+        out = castlemist::cmp::decompress_entry(raw);
         return GuessRead::Ok;
     } catch (const std::bad_alloc&) {
         out.clear();

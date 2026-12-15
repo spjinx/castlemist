@@ -125,7 +125,11 @@ def main():
     blend = os.path.join(fixture, "research.blend")  # outside SentinelDir: its own path is no leak
     if os.path.exists(blend):
         os.remove(blend)
-    cr.main([glb, blend])
+    archive_commit = os.environ.get("CASTLEMIST_TEST_ARCHIVE_COMMIT")
+    importer_args = [glb, blend]
+    if archive_commit:
+        importer_args += ["--commit", archive_commit]
+    cr.main(importer_args)
     bpy.ops.wm.open_mainfile(filepath=blend)  # everything below reads the saved file
     fails = []
     unit = float(exp["unitScale"])
@@ -353,8 +357,11 @@ def main():
                      ("castlemist_glb_sha256", side["glb"]["sha256"]), ("castlemist_sidecar_version", 2)):
         if sc.get(key) != val:
             fails.append("scene %s=%r" % (key, sc.get(key)))
-    if not sc.get("castlemist_commit") or sc.get("blender_version") != bpy.app.version_string:
-        fails.append("commit/blender version")
+    recorded_commit = sc.get("castlemist_commit")
+    if not recorded_commit or (archive_commit and recorded_commit != archive_commit):
+        fails.append("source commit")
+    if sc.get("blender_version") != bpy.app.version_string:
+        fails.append("Blender version")
     settings = json.loads(sc.get("castlemist_import_settings", "{}"))
     if settings.get("arguments", {}).get("bone_heuristic") != "TEMPERANCE" or "glb" in settings or "sidecar" in settings:
         fails.append("import settings %r" % settings)

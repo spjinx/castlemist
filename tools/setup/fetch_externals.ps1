@@ -26,10 +26,10 @@
     the same inline functions (an ODR mismatch that crashed a test). After a
     re-fetch, build every existing tree once with --clean-first anyway.
 
-    -WithBgfx also clones the bgfx / bx / bimg trio at the commits Guild Wars 2
-    itself ships (needs git). Without them castlemist still builds; only the
-    optional "Game 1:1" render mode is hidden. bgfx is looked up under the source
-    tree's own external/, and the commits are pinned below; it is not in the lock.
+    -WithBgfx also clones the bgfx / bx / bimg trio matching Guild Wars 2
+    (needs git). Without them castlemist still builds and hides the optional
+    "Game 1:1" render mode. CMake looks for the trio in CASTLEMIST_EXTERNAL_DIR.
+    Their commits are pinned below, outside the archive lock.
 
     Exit code: 0 every library matches the lock, 1 one does not (or a download failed).
 
@@ -114,7 +114,12 @@ function Get-Commit([string]$Folder, [string]$Repo, [string]$Sha) {
     $target = Join-Path $Dest $Folder
     if (Test-Path -LiteralPath (Join-Path $target 'src')) {
         $head = "$(git -C $target rev-parse HEAD 2>$null)".Trim()
-        if ($head -ne $Sha) { throw "$Folder is at $head, not the pinned $Sha" }
+        if ($head -ne $Sha) {
+            $fetch = "powershell -ExecutionPolicy Bypass -File tools/setup/fetch_externals.ps1 -WithBgfx -Dest `"$Dest`""
+            throw ("$Folder is at '$head' but requires $Sha. Move '$target' to a backup location, " +
+                   "then run from the castlemist checkout:`n  $fetch`n" +
+                   "-Replace does not replace these Git checkouts.")
+        }
         Write-Host "  ok       $Folder"; return
     }
     Write-Host "  cloning  $Folder @ $($Sha.Substring(0, 10))"
@@ -153,7 +158,7 @@ try {
 
     if ($WithBgfx -and -not $Verify) {
         if (-not (Get-Command git -ErrorAction SilentlyContinue)) { throw '-WithBgfx needs git on PATH' }
-        Get-Commit 'bgfx' 'https://github.com/bkaradzic/bgfx' 'a476c5b9a42d3779af59a0099d4d222fa8898d36'
+        Get-Commit 'bgfx' 'https://github.com/bkaradzic/bgfx' '2529e1abc7fbc26a2fe5344d6f607055bfb63323'
         Get-Commit 'bx'   'https://github.com/bkaradzic/bx'   'e7ede513dc8b90386960587e348c73b241f7735d'
         Get-Commit 'bimg' 'https://github.com/bkaradzic/bimg' '2afa64c14c1e3dd5d28412ee03bee0dfe7242f03'
     }
@@ -167,8 +172,10 @@ finally {
 }
 if ($bad.Count) {
     Write-Host ''
-    Write-Host "$($bad.Count) library(ies) do not match $LockFile."
-    if (-not $Verify) { Write-Host 'Re-run with -Replace to download them again, or fetch into an empty -Dest.' }
+    Write-Host "External setup failed ($($bad.Count) problems)."
+    if (-not $Verify) {
+        Write-Host 'For archive lock mismatches, re-run with -Replace or fetch into an empty -Dest.'
+    }
     exit 1
 }
 if (-not $Verify) {

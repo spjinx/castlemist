@@ -300,10 +300,12 @@ bool matches(const Filter& f, Kind kind, uint32_t base_id, const Header& h) {
 }
 
 bool decode_image(std::vector<uint8_t> bytes, int min_side, Rgba& out) {
+    out.incomplete_mips = false;
     try {
         if (is_anet_texture(bytes.data(), bytes.size())) {
             bytes[0] = 'A';
             const atex::Texture t = atex::parse(bytes.data(), bytes.size());
+            out.incomplete_mips = !t.complete;
             if (t.mips.empty()) return false;
             size_t level = 0;
             if (min_side > 0)
@@ -332,6 +334,7 @@ bool decode_image(std::vector<uint8_t> bytes, int min_side, Rgba& out) {
 
 Thumb make_thumb(const Rgba& img, int box) {
     Thumb t;
+    t.incomplete_mips = img.incomplete_mips;
     if (img.width <= 0 || img.height <= 0 || box <= 0 ||
         img.px.size() < static_cast<size_t>(img.width) * img.height * 4)
         return t;
@@ -399,27 +402,15 @@ void ThumbCache::clear() {
 }
 
 std::vector<uint8_t> read_prefix(std::ifstream& dat, const MftData& e, size_t want) {
-    // Gw2.dat puts a CRC32C every 0x10000 raw bytes; stay below the first so the
-    // prefix needs no unframing beyond the trailing one strip_crc32 assumes.
-    constexpr size_t kPrefixRaw = 0x8000;
-    if (e.size <= kPrefixRaw) {
-        std::vector<uint8_t> all = read_whole(dat, e);
-        if (all.size() > want) all.resize(want);
-        return all;
-    }
-    std::vector<uint8_t> raw(kPrefixRaw + 4);  // + 4: the bytes strip_crc32 takes as a trailing CRC
+    // A gallery header needs at most 512 decoded bytes. A short read leaves
+    // ample input even after decode_entry treats the last word as framing.
+    const size_t raw_limit = want <= 512 ? 0x8004 : 0x10000;
+    std::vector<uint8_t> raw(std::min<size_t>(e.size, raw_limit));
     dat.clear();
     dat.seekg(static_cast<std::streamoff>(e.offset));
     dat.read(reinterpret_cast<char*>(raw.data()), static_cast<std::streamsize>(raw.size()));
     if (dat.gcount() != static_cast<std::streamsize>(raw.size())) throw std::runtime_error("short read");
-    std::vector<uint8_t> stripped = cmp::strip_crc32(raw);
-    if (e.compression_flag == 0) {
-        if (stripped.size() > want) stripped.resize(want);
-        return stripped;
-    }
-    if (stripped.size() < 8) throw std::runtime_error("entry too small for a Method0 header");
-    const size_t usize = le32(stripped.data() + 4);
-    return cmp::decompress_method0(std::span<const uint8_t>(stripped).subspan(8), std::min(usize, want));
+    return cmp::decode_entry(raw, e.compression_flag != 0, want);
 }
 
 std::vector<uint8_t> read_whole(std::ifstream& dat, const MftData& e) {
@@ -429,10 +420,7 @@ std::vector<uint8_t> read_whole(std::ifstream& dat, const MftData& e) {
     dat.seekg(static_cast<std::streamoff>(e.offset));
     dat.read(reinterpret_cast<char*>(raw.data()), e.size);
     if (dat.gcount() != static_cast<std::streamsize>(e.size)) throw std::runtime_error("short read");
-    std::vector<uint8_t> stripped = cmp::strip_crc32(raw);
-    if (e.compression_flag == 0) return stripped;
-    if (stripped.size() < 8) throw std::runtime_error("entry too small for a Method0 header");
-    return cmp::decompress_method0(std::span<const uint8_t>(stripped).subspan(8), le32(stripped.data() + 4));
+    return cmp::decode_entry(raw, e.compression_flag != 0);
 }
 
 namespace {

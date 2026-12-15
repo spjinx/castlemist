@@ -59,6 +59,20 @@ Only the source trees are needed; none of these are built with their own build
 system. castlemist compiles the handful of translation units it actually uses,
 which is why `libjpeg-turbo` and `libwebp` need no configure step.
 
+## Optional Game 1:1 renderer
+
+CMake looks for the trio below in `CASTLEMIST_EXTERNAL_DIR`, which defaults to
+this directory. `fetch_externals.ps1 -WithBgfx` fetches these commits.
+
+| Directory | Commit |
+| --- | --- |
+| `bgfx/` | `2529e1abc7fbc26a2fe5344d6f607055bfb63323` (revision 8775, API 128) |
+| `bx/` | `e7ede513dc8b90386960587e348c73b241f7735d` |
+| `bimg/` | `2afa64c14c1e3dd5d28412ee03bee0dfe7242f03` |
+
+See the [bgfx version note](../docs/research/gw2-bgfx-vendored-version.md)
+for the ABI and shader fingerprints checked during configuration.
+
 ## Used by the research tooling, not by the app
 
 `Granny-3D-SDK-main/` (MODL animation reference), `MinHook_134_*` and

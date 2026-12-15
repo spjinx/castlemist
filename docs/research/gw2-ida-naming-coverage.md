@@ -107,8 +107,8 @@ case IMG_FILE_TYPE_DDS:
 
 ## Findings from the 2026-08-16 render pass
 
-**bgfx is vendored upstream, and the version is pinnable.** Commit `a476c5b9`, rev 8775,
-API 128 — read out of the immediates at the banner call site, not just the SHA string.
+**bgfx is vendored upstream, and the version is pinnable.** The client banner reports
+SHA `a476c5b9`, revision 8775 and API 128. The matching source checkout is `2529e1a`.
 This matters because `bgfx-master` has 26 attribs where this build has 18, so a
 `VertexLayout` copied from master is silently wrong. Full write-up and three
 independent fingerprints in [[gw2-bgfx-vendored-version]].

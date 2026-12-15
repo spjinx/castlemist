@@ -293,6 +293,7 @@ def gw2_decode_texture(
     Handles the full ANet pipeline: Method0 decompress -> ATEX inflate ->
     BCn/3DCX -> RGBA8888 -> PNG. Returns width/height, source format (e.g.
     DXT5, BC7, 3DCX), and mip count. `mip` selects the mip level.
+    `complete` is false when only the intact levels of a damaged texture could be read.
 
     GW2 often stores a texture as a pair at consecutive MFT indices: baseId B =
     full resolution, baseId B-1 = the half-resolution version (same format,

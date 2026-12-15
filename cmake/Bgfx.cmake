@@ -35,29 +35,48 @@
 # bgfx::VertexLayout is sized off both counts, so a mismatched header shifts
 # every offset past m_stride.
 #
-# The three fingerprints verified below do not depend on trusting the SHA
-# string, and are what to re-check after any client patch. Note that
-# src/version.h at this commit reads 8762/f37ffe97 -- it is auto-generated and
-# was last regenerated 13 commits earlier -- so it is deliberately NOT one of
-# the checks. Likewise BGFX_API_VERSION reads 127 here against the client's
-# 128: ArenaNet's checkout is a handful of commits later than the SHA baked
-# into their version.h. Neither number touches anything used below.
+# The fingerprints verified below do not depend on trusting the SHA
+# string, and are what to re-check after any client patch. The upstream
+# source pin 2529e1a carries the same generated version banner as the client:
+# revision 8775, API 128 and embedded SHA a476c5b9. The embedded SHA describes
+# the version generation input and differs from the source checkout SHA.
 # =============================================================================
 
-set(BGFX_DIR "${PROJECT_SOURCE_DIR}/external/bgfx")
-set(BX_DIR   "${PROJECT_SOURCE_DIR}/external/bx")
-set(BIMG_DIR "${PROJECT_SOURCE_DIR}/external/bimg")
+set(BGFX_DIR "${CASTLEMIST_EXTERNAL_DIR}/bgfx")
+set(BX_DIR   "${CASTLEMIST_EXTERNAL_DIR}/bx")
+set(BIMG_DIR "${CASTLEMIST_EXTERNAL_DIR}/bimg")
 
 foreach(_d BGFX BX BIMG)
     if (NOT EXISTS "${${_d}_DIR}/src")
         message(FATAL_ERROR
             "external/${_d} is missing. Fetch the pinned trio:\n"
-            "  bgfx a476c5b9a42d3779af59a0099d4d222fa8898d36\n"
+            "  bgfx 2529e1abc7fbc26a2fe5344d6f607055bfb63323\n"
             "  bx   e7ede513dc8b90386960587e348c73b241f7735d\n"
             "  bimg 2afa64c14c1e3dd5d28412ee03bee0dfe7242f03\n"
             "See docs/research/gw2-bgfx-vendored-version.md.")
     endif()
 endforeach()
+
+# The older checkout at the banner SHA also passes the layout and shader checks.
+set(_bgfx_version "${BGFX_DIR}/src/version.h")
+set(_bgfx_defines "${BGFX_DIR}/include/bgfx/defines.h")
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
+    "${_bgfx_version}" "${_bgfx_defines}")
+if (EXISTS "${_bgfx_version}" AND EXISTS "${_bgfx_defines}")
+    file(STRINGS "${_bgfx_version}" _bgfx_rev REGEX "^#define[ \t]+BGFX_REV_NUMBER[ \t]+")
+    file(STRINGS "${_bgfx_defines}" _bgfx_api REGEX "^#define[ \t]+BGFX_API_VERSION[ \t]+")
+endif()
+if (NOT _bgfx_rev MATCHES "^#define[ \t]+BGFX_REV_NUMBER[ \t]+8775[ \t]*$" OR
+    NOT _bgfx_api MATCHES "^#define[ \t]+BGFX_API_VERSION[ \t]+UINT32_C[(]128[)][ \t]*$")
+    message(FATAL_ERROR
+        "${BGFX_DIR} must be bgfx 2529e1abc7fbc26a2fe5344d6f607055bfb63323 "
+        "(revision 8775, API 128). Found '${_bgfx_rev}' and '${_bgfx_api}'.\n"
+        "Move '${BGFX_DIR}' to a backup location, then run from the castlemist checkout:\n"
+        "  powershell -ExecutionPolicy Bypass -File tools/setup/fetch_externals.ps1 "
+        "-WithBgfx -Dest \"${CASTLEMIST_EXTERNAL_DIR}\"\n"
+        "Alternatively, configure with -DCASTLEMIST_EXTERNAL_DIR pointing to an external tree "
+        "with the new pin.")
+endif()
 
 # -----------------------------------------------------------------------------
 # Fingerprint 1 + 2: the two enum counts VertexLayout is sized off.
@@ -95,7 +114,7 @@ if (NOT _shaderc_cpp MATCHES "define BGFX_SHADER_BIN_VERSION 11")
         "reject the client's VSH\\x0b / FSH\\x0b blobs.")
 endif()
 
-message(STATUS "bgfx: pinned tree verified (Attrib::Count=18, "
+message(STATUS "bgfx: pinned tree verified (revision 8775, API 128, Attrib::Count=18, "
                "AttribType::Count=5, shader bin version 11)")
 
 # -----------------------------------------------------------------------------

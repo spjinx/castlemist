@@ -18,6 +18,7 @@
 
 #include "detail/app_state.h"
 #include "detail/texture_gallery.h"
+#include "castlemist/native/cmp_decompress_method0.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -133,7 +134,12 @@ void worker_main(std::shared_ptr<Shared> sh) {
                 std::vector<uint8_t> bytes = gl::read_whole(dat, sh->mft[job]);
                 sh->publish(job, gl::read_header(bytes.data(), bytes.size()));
                 gl::Rgba img;
-                if (gl::decode_image(std::move(bytes), kThumbBox, img)) done->thumb = gl::make_thumb(img, kThumbBox);
+                if (gl::decode_image(std::move(bytes), kThumbBox, img))
+                    done->thumb = gl::make_thumb(img, kThumbBox);
+                else
+                    done->thumb.incomplete_mips = img.incomplete_mips;
+            } catch (const castlemist::cmp::entry_too_large&) {
+                done->thumb.entry_too_large = true;
             } catch (const std::exception&) {
             }
             {
@@ -332,7 +338,8 @@ void paint_grid(HDC dc, const RECT& rc) {
             if (g_tg->selected.count(e)) FillRect(dc, &cell, theme_brush(kColAccent));
             else if (static_cast<int>(pos) == g_tg->anchor) FillRect(dc, &cell, theme_brush(kColHover));
             const int bx = x + (m.cell_w - box) / 2, by = y + kPad / 2;
-            if (const gl::Thumb* t = g_tg->cache.get(e); t && t->width > 0) {
+            const gl::Thumb* t = g_tg->cache.get(e);
+            if (t && t->width > 0) {
                 // Downscale smoothly; small art scales up by a whole factor, unblurred.
                 double s = std::min(static_cast<double>(box) / t->width, static_cast<double>(box) / t->height);
                 if (s > 1.0) s = std::floor(s);
@@ -347,7 +354,13 @@ void paint_grid(HDC dc, const RECT& rc) {
                 RECT tr{bx, by, bx + box, by + box};
                 FrameRect(dc, &tr, theme_brush(kColBorder));
                 SetTextColor(dc, kColSubtle);
-                DrawTextW(dc, t ? L"(no preview)" : L"\x2026", -1, &tr, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+                const wchar_t* note = L"\x2026";
+                if (t) {
+                    if (t->entry_too_large) note = L"(over 256 MiB)";
+                    else if (t->incomplete_mips) note = L"(damaged texture)";
+                    else note = L"(no preview)";
+                }
+                DrawTextW(dc, note, -1, &tr, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
             }
             // Id, size, format: one line each.
             const gl::Header h = header_of(e);
@@ -355,7 +368,8 @@ void paint_grid(HDC dc, const RECT& rc) {
             swprintf(lines[0], 32, L"%u", g_tg->sh->ids[e]);
             if (h.known && h.image) {
                 swprintf(lines[1], 32, L"%u\x00D7%u", h.width, h.height);
-                swprintf(lines[2], 32, L"%hs", gl::format_label(h.format).c_str());
+                swprintf(lines[2], 32, L"%hs%ls", gl::format_label(h.format).c_str(),
+                         t && t->width > 0 && t->incomplete_mips ? L" (partial)" : L"");
             }
             for (int i = 0; i < 3; ++i) {
                 SetTextColor(dc, i == 0 || g_tg->selected.count(e) ? kColText : kColSubtle);

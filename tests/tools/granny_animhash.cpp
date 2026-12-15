@@ -48,11 +48,7 @@ int usage(const std::string& why) {
 }
 
 std::vector<uint8_t> decompress(const std::vector<uint8_t>& raw, uint16_t flag) {
-    std::vector<uint8_t> s = castlemist::cmp::strip_crc32(std::span<const uint8_t>(raw));
-    if (flag == 0) return s;
-    if (s.size() < 8) throw std::runtime_error("entry too small for a Method0 header");
-    const uint32_t size = (uint32_t)s[4] | ((uint32_t)s[5] << 8) | ((uint32_t)s[6] << 16) | ((uint32_t)s[7] << 24);
-    return castlemist::cmp::decompress_method0(std::span<const uint8_t>(s).subspan(8), size);
+    return castlemist::cmp::decode_entry(raw, flag != 0);
 }
 
 } // namespace

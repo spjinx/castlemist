@@ -33,7 +33,8 @@ from pathlib import Path
 # Rows, as (payload, kind). Row r holds baseId r + 1. Neighbours differ in type,
 # so reading the wrong row shows up as the wrong type.
 ROW_PAYLOADS = [
-    b"ATEXDXT5" + bytes(24),                    # row 0 / baseId 1: texture
+    # row 0 / baseId 1: an 8x8 DXT1 texture with a truncated second mip
+    b"ATEXDXT1" + struct.pack("<HHII", 8, 8, 40, 0) + bytes(32) + struct.pack("<I", 16),
     None,                                       # row 1 / baseId 2: the file-id table
     b"PF\x01\x00\x00\x00\x00\x00MODL" + bytes(20),  # row 2 / baseId 3: packfile MODL
     b"RIFF" + bytes(28),                        # row 3 / baseId 4: riff
@@ -269,6 +270,14 @@ def test_mcp(exe: str, dat: str, repo: Path) -> None:
     b = server.gw2_sniff(base_id=4, dat_path=dat)
     c = server.gw2_sniff(file_id=7001, dat_path=dat)
     check(a.get("type") == b.get("type") == c.get("type") == "riff", f"gw2_sniff index/base_id/file_id: {a} {b} {c}")
+
+    out = str(Path(dat).parent / "unused.png")
+    r = server.gw2_decode_texture(out, file_id=7002, mip=1, dat_path=dat)
+    check(r == {"ok": False, "error": "texture decode failed: ATEX: no mip level 1 "
+                                    "(truncated or corrupt mip data, 1 available)"},
+          f"gw2_decode_texture(mip=1) should report the damaged mip: {r}")
+    r = server.gw2_decode_texture(out, file_id=7002, mip=(1 << 32), dat_path=dat)
+    check(out_of_range(r, "--mip"), f"gw2_decode_texture should reject an overflowing mip level: {r}")
 
     # Overflow is refused by the wrapper (same wording as the CLI's parse_id),
     # and, with the wrapper's check bypassed, by the CLI itself.

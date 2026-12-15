@@ -35,6 +35,8 @@ names an address, that is `Gw2-64.exe` with ASLR disabled, imagebase
 | note | what it settles |
 | ---- | --------------- |
 | [gw2-atex-atep-decode.md](gw2-atex-atep-decode.md) | the ATEX family. The container magic flag turns out to be write-only, so ATEP decodes identically to ATEX |
+| [gw2_atex_fix.md](gw2_atex_fix.md) | ATEX inflate trace covering the dictionary codec, fill passes, raw planes and mip limits |
+| [atex-bc7-fix-spec.md](atex-bc7-fix-spec.md) | Why mip flag `0x8` also applies to BC7 |
 | [atex-debug-notes.md](atex-debug-notes.md) | the decoder debugging trail, kept for the failure modes |
 
 ## Models, animation and physics
@@ -70,7 +72,7 @@ names an address, that is `Gw2-64.exe` with ASLR disabled, imagebase
 
 | note | what it settles |
 | ---- | --------------- |
-| [gw2-bgfx-vendored-version.md](gw2-bgfx-vendored-version.md) | GW2 vendors **upstream bgfx verbatim** at commit `a476c5b9`, rev 8775, API 128. A `bgfx-master` checkout is not a drop-in reference: `Attrib::Count` is 18 there and 26 on master, so `VertexLayout` copied from master is silently wrong. Three offsets in the binary pin the version without trusting the SHA |
+| [gw2-bgfx-vendored-version.md](gw2-bgfx-vendored-version.md) | Castlemist pins upstream bgfx `2529e1a`, matching GW2 revision 8775 and API 128. The three fingerprints cover the vertex-layout attribute count, attribute type count and shader version |
 | [gw2-shaders-dxbc.md](gw2-shaders-dxbc.md) | the game's DXBC shaders live in AMAT entries and load in D3D11 |
 | [gw2-exe-shaders.md](gw2-exe-shaders.md) | ~2275 more bgfx blobs are embedded in the exe; how they are ordered |
 | [gw2-amat-shader-roles.md](gw2-amat-shader-roles.md) | an AMAT holds *every* frame-pass shader. Picking the normal pre-pass is what renders models flat green, and `shaderPassFlags` cannot tell you which is which |

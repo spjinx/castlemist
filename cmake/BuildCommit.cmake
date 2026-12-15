@@ -1,7 +1,8 @@
 # Writes castlemist_build_commit.h: the commit the source tree is at, for the
 # avatar manifest's castlemistCommit (src/ripper/build_commit.cpp).
 #
-#   cmake -DSOURCE_DIR=<tree> -DOUTPUT=<header> [-DGIT_EXECUTABLE=<git>] -P BuildCommit.cmake
+#   cmake -DSOURCE_DIR=<tree> -DOUTPUT=<header> [-DGIT_EXECUTABLE=<git>]
+#         [-DARCHIVE_COMMIT=<sha>] -P BuildCommit.cmake
 #
 # Run on every build by the castlemist_build_commit target (CMakeLists.txt), not
 # at configure time: a configure-time value goes stale on the next commit. The
@@ -15,7 +16,16 @@
 
 set(_commit "unknown")
 set(_dirty -1)
-if (GIT_EXECUTABLE AND EXISTS "${SOURCE_DIR}")
+if (ARCHIVE_COMMIT)
+    # The gate obtained this SHA from the same git revision it exported.
+    # Use it even if the archive directory is nested in a different checkout.
+    string(LENGTH "${ARCHIVE_COMMIT}" _length)
+    if (NOT ARCHIVE_COMMIT MATCHES "^[0-9a-f]+$" OR NOT (_length EQUAL 40 OR _length EQUAL 64))
+        message(FATAL_ERROR "Invalid source archive commit SHA: ${ARCHIVE_COMMIT}")
+    endif()
+    set(_commit "${ARCHIVE_COMMIT}")
+    set(_dirty 0)
+elseif (GIT_EXECUTABLE AND EXISTS "${SOURCE_DIR}")
     # safe.directory for this tree only: the build already trusts it, and a checkout
     # owned by another account would otherwise read as "unknown".
     execute_process(

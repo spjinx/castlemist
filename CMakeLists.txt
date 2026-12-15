@@ -81,7 +81,7 @@ castlemist_gate_input(external_dir "${CASTLEMIST_EXTERNAL_DIR}")
 # No longer gated on CASTLEMIST_BUILD_TOOLS, since the app itself wants it. A
 # clone without external/bgfx still configures: gw2bgfx_view.cpp compiles to a
 # stub whose available() returns false, and the UI hides the mode.
-if (EXISTS "${PROJECT_SOURCE_DIR}/external/bgfx/src")
+if (EXISTS "${CASTLEMIST_EXTERNAL_DIR}/bgfx/src")
     include(Bgfx)
     set(CASTLEMIST_HAVE_BGFX ON)
 
@@ -94,11 +94,10 @@ if (EXISTS "${PROJECT_SOURCE_DIR}/external/bgfx/src")
     target_include_directories(gw2bgfx_core PUBLIC tools/viewer/gw2bgfx)
     target_link_libraries(gw2bgfx_core PUBLIC ext::bgfx)
     set_target_properties(gw2bgfx_core PROPERTIES FOLDER "castlemist/tools")
-    castlemist_gate_input(bgfx_dir "${PROJECT_SOURCE_DIR}/external/bgfx")
+    castlemist_gate_input(bgfx_dir "${BGFX_DIR}")
 else()
-    # Looked for under the source tree, not CASTLEMIST_EXTERNAL_DIR (cmake/Bgfx.cmake).
     castlemist_gate_omit("gw2bgfx_selftest and the Game 1:1 surface"
-        "no ${PROJECT_SOURCE_DIR}/external/bgfx/src (bgfx is looked up under the source tree, not CASTLEMIST_EXTERNAL_DIR)")
+        "no ${CASTLEMIST_EXTERNAL_DIR}/bgfx/src")
 endif()
 
 message(STATUS "castlemist: build type   = ${CMAKE_BUILD_TYPE}")
@@ -188,7 +187,7 @@ find_package(Git QUIET)
 set(CASTLEMIST_BUILD_COMMIT_H "${CMAKE_BINARY_DIR}/generated/ripper/castlemist_build_commit.h")
 add_custom_target(castlemist_build_commit
     COMMAND "${CMAKE_COMMAND}" "-DSOURCE_DIR=${PROJECT_SOURCE_DIR}" "-DOUTPUT=${CASTLEMIST_BUILD_COMMIT_H}"
-            "-DGIT_EXECUTABLE=${GIT_EXECUTABLE}" -P "${PROJECT_SOURCE_DIR}/cmake/BuildCommit.cmake"
+            "-DGIT_EXECUTABLE=${GIT_EXECUTABLE}" "-DARCHIVE_COMMIT=${CASTLEMIST_ARCHIVE_COMMIT}" -P "${PROJECT_SOURCE_DIR}/cmake/BuildCommit.cmake"
     BYPRODUCTS "${CASTLEMIST_BUILD_COMMIT_H}"
     COMMENT "castlemist build commit"
     VERBATIM)

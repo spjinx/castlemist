@@ -19,13 +19,14 @@
  *   Engine\ModelFileFormat\    MODL chunk parsing + Granny interop
  *
  * !! VERSION WARNING !!
- * The vendored bgfx is commit a476c5b9a42d3779af59a0099d4d222fa8898d36 and is
- * OLDER than external_source/bgfx-master. Two ABI-visible differences:
+ * The client banner reports a476c5b9a42d3779af59a0099d4d222fa8898d36.
+ * The matching source checkout is 2529e1a, older than external_source/bgfx-master.
+ * Two ABI-visible differences:
  *   Attrib::Count      binary = 18 (TexCoord0..7)   master = 26 (TexCoord0..15)
  *   AttribType::Count  binary =  5 {Uint8,Uint10,Int16,Half,Float}
  *                      master =  9 {Int8,Uint8,Uint10,Int16,Uint16,Half,Float,Int32,Uint32}
- * The struct below uses the *binary's* counts. Check out that commit before
- * diffing pseudocode against bgfx-master sources.
+ * The struct below uses the binary's counts. Use source checkout 2529e1a
+ * when comparing pseudocode against bgfx sources.
  * ==========================================================================*/
 
 /* ---------------------------------------------------------------- bgfx ---

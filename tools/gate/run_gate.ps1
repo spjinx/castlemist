@@ -71,8 +71,8 @@ param(
     # owns and removes after a pass; the folder itself is never removed or cleaned). Default: the
     # system temp folder.
     [string]$TempDir = '',
-    # After a pass, remove the runner's own source export and build tree (src/ and build/ under
-    # -OutDir), keeping the reports, logs and gate_config.json. Without it they are kept.
+    # After a pass, remove the runner's own source export and build tree under
+    # -OutDir and keep the reports, logs and gate_config.json.
     [switch]$CleanOnPass
 )
 
@@ -339,6 +339,10 @@ try {
 
     # ------------------------------------------------------------- source --
     $srcDir = if ($InPlace) { $Repo } else { Join-Path $OutDir 'src' }
+    if (-not $InPlace) {
+        # The CLI locates the Blender scripts by walking up from its executable.
+        $buildDir = Join-Path $srcDir 'build'
+    }
     if ($InPlace) {
         if ($dirty) { $reasons.Add('the working tree was tested in place with uncommitted changes, so the result is not one of the recorded SHA') }
         if ($headSha -ne $sha) { $problems.Add("-InPlace tests the checkout, which is at $headSha, not $sha") }
@@ -389,7 +393,9 @@ try {
     $canTest = $problems.Count -eq 0
     if ($canTest) {
         $t = Get-Date
-        $c = Invoke-Logged 'cmake' @('--preset', $Preset, '-S', $srcDir, '-B', $buildDir, "-DCASTLEMIST_EXTERNAL_DIR=$ExternalDir") (Join-Path $OutDir 'configure.log') $srcDir
+        $configureArgs = @('--preset', $Preset, '-S', $srcDir, '-B', $buildDir, "-DCASTLEMIST_EXTERNAL_DIR=$ExternalDir")
+        if (-not $InPlace) { $configureArgs += "-DCASTLEMIST_ARCHIVE_COMMIT=$sha" }
+        $c = Invoke-Logged 'cmake' $configureArgs (Join-Path $OutDir 'configure.log') $srcDir
         $phase['configure'] = [ordered]@{ exit = $c; seconds = [math]::Round(((Get-Date) - $t).TotalSeconds, 1) }
         if ($c -ne 0) { $problems.Add('configure failed (configure.log)'); $canTest = $false }
     }
@@ -577,12 +583,11 @@ if (-not $claimed) {
     exit 2
 }
 
-# After a pass: remove only what this run made (its TMP child; with -CleanOnPass its src/ and build/).
+# After a pass: remove only what this run made (its TMP child and, with -CleanOnPass, its source and build).
 $cleanup = [ordered]@{}
 if ($verdict -eq 'pass') {
     try { if ($temp.dir) { $temp.cleanup = Remove-OwnedDir $temp.dir '.cm-gate-owner' } } catch { $temp.cleanup = "failed: $($_.Exception.Message)" }
     if ($CleanOnPass) {
-        try { if (-not $InPlace -and $srcDir) { $cleanup.src = Remove-OwnedDir $srcDir '.gate-run' } } catch { $cleanup.src = "failed: $($_.Exception.Message)" }
         try {
             if ($buildDir -and (Test-Path -LiteralPath $buildDir)) {
                 # build/ is made by this run inside the claimed OutDir; its marker is OutDir's own.
@@ -590,6 +595,7 @@ if ($verdict -eq 'pass') {
                 else { $cleanup.build = 'kept: OutDir is not this run''s' }
             }
         } catch { $cleanup.build = "failed: $($_.Exception.Message)" }
+        try { if (-not $InPlace -and $srcDir) { $cleanup.src = Remove-OwnedDir $srcDir '.gate-run' } } catch { $cleanup.src = "failed: $($_.Exception.Message)" }
     }
 } else {
     $temp.cleanup = 'kept for inspection (the gate did not pass)'

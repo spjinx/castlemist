@@ -15,6 +15,7 @@
 #include "castlemist/db/index_db.h"
 #include "castlemist/native/gw2dat.h"
 #include "castlemist/native/cmp_compress_method0.hpp"
+#include "castlemist/native/cmp_decompress_method0.hpp"
 
 #include "sqlite3.h"
 
@@ -62,6 +63,7 @@ namespace {
 struct Row {
     std::string payload;  ///< Ignored for row 1.
     uint32_t crc = 0;     ///< The MFT's CRC field: part of every row fingerprint.
+    uint16_t compression_flag = 0;
 };
 
 struct Archive {
@@ -133,7 +135,7 @@ void write_archive(const fs::path& path, const Archive& a) {
     for (size_t r = 0; r < a.rows.size(); ++r) {
         put<uint64_t>(mft, at[r].first);
         put<uint32_t>(mft, at[r].second);
-        put<uint16_t>(mft, 0);  // compression flag
+        put<uint16_t>(mft, a.rows[r].compression_flag);
         put<uint16_t>(mft, 0);  // entry flag
         put<uint32_t>(mft, 0);  // counter
         put<uint32_t>(mft, a.rows[r].crc);
@@ -902,6 +904,42 @@ CM_TEST(index_generation, a_payload_that_fails_its_crc_fails_the_build) {
     CHECK_FALSE(fs::exists(s.db));
     write_archive(s.dat, v1());
     CHECK(s.build().ok());
+}
+
+CM_TEST(index_generation, oversized_compressed_entry_has_its_own_error) {
+    Sandbox s("entry_too_large");
+    Archive a = v1();
+    // Both rows have suspicious payloads. The first hits the size cap before decode,
+    // while the second fails Method 0 and is indexed using its unwrapped magic.
+    a.rows[0].payload = "ATEX";
+    put<uint32_t>(a.rows[0].payload, castlemist::cmp::max_entry_output + 1);
+    a.rows[0].compression_flag = 1;
+    a.rows[3].payload = bytes("RIFF\x01\x00\x00\x00\x00\x00\x00\xF0", 12);
+    a.rows[3].compression_flag = 1;
+    write_archive(s.dat, a);
+    CHECK(s.build().ok());
+    CHECK_EQ(entry_text(s.db, 1, "error"), std::string("entry-too-large"));
+    CHECK_EQ(entry_text(s.db, 1, "magic"), std::string(""));
+    CHECK_EQ(entry_text(s.db, 4, "error"), std::string("flagged-compressed-but-not"));
+    CHECK_EQ(entry_text(s.db, 4, "type"), std::string("riff"));
+}
+
+CM_TEST(index_generation, a_normal_rebuild_re_reads_rows_from_parser_version_one) {
+    Sandbox s("old_parser");
+    write_archive(s.dat, v1());
+    CHECK(s.build().ok());
+    CHECK(exec_on(s.db, "UPDATE meta SET value='1' WHERE key='parser_version'; "
+                        "UPDATE entries SET size_stripped=123 WHERE base_id=3;"));
+    std::string why;
+    CHECK(castlemist::db::open(s.db.wstring(), why));
+    castlemist::db::bind_archive(identity_of(s.dat).to_string());
+    CHECK(castlemist::db::usable_for_archive());
+    castlemist::db::close();
+
+    CHECK_EQ(processed_by(s), v1().rows.size());
+    const Peek rebuilt = peek(s.db);
+    CHECK_EQ(rebuilt.meta.at("parser_version"), std::string("2"));
+    CHECK_EQ(entry_text(s.db, 3, "size_stripped"), std::to_string(packfile().size()));
 }
 
 // #1/#12: a legacy row that recorded a read error is re-read, never certified.

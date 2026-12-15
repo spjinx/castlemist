@@ -82,7 +82,7 @@ inline constexpr const char* kMetaBuildKind = "build_kind";  ///< "full" | "incr
 inline constexpr const char* kIndexSchemaVersion = "2";
 /// What process_entry() records for a payload. Bump when classification, chunk parsing
 /// or the row columns change meaning: rows from another parser version are re-read.
-inline constexpr const char* kParserVersion = "1";
+inline constexpr const char* kParserVersion = "2";
 /// template_digest when the build had no struct template.
 inline constexpr const char* kNoTemplate = "none";
 /// "1" in a complete stamp when the clue tables (clue_reads, model_textures, map_models;

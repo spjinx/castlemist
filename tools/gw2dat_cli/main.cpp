@@ -210,6 +210,8 @@
 #define STB_IMAGE_IMPLEMENTATION
 #include "stb_image.h"
 
+#include <climits>
+
 using json = nlohmann::json;
 
 // ---------------------------------------------------------------------------
@@ -368,16 +370,7 @@ uint32_t resolve_index(Gw2Dat& dat, const Args& a) {
 // Replicates entry_extractor.cpp's decompress_raw_entry() minus the GUI image
 // path: strip the per-chunk CRC32C framing, then (if compressed) run Method0.
 std::vector<uint8_t> decompress_entry(const std::vector<uint8_t>& raw, uint16_t compression_flag) {
-    std::vector<uint8_t> stripped = castlemist::cmp::strip_crc32(std::span<const uint8_t>(raw));
-    if (compression_flag == 0) {
-        return stripped;
-    }
-    if (stripped.size() < 8) throw std::runtime_error("entry too small to contain a Method0 header");
-    uint32_t uncompressed_size = static_cast<uint32_t>(stripped[4]) |
-                                 (static_cast<uint32_t>(stripped[5]) << 8) |
-                                 (static_cast<uint32_t>(stripped[6]) << 16) |
-                                 (static_cast<uint32_t>(stripped[7]) << 24);
-    return castlemist::cmp::decompress_method0(std::span<const uint8_t>(stripped).subspan(8), uncompressed_size);
+    return castlemist::cmp::decode_entry(raw, compression_flag != 0);
 }
 
 // The ATEX-family texture magics gw2atex understands, plus the "C" siblings
@@ -981,7 +974,9 @@ void cmd_texture(const Args& a) {
         emit({{"ok", true}, {"out", out}, {"width", t.width}, {"height", t.height}, {"exactWidth", exact}});
         return;
     }
-    int mip = has(a, "mip") ? static_cast<int>(to_u64(a.at("mip"))) : 0;
+    const uint32_t requested_mip = has(a, "mip") ? id_arg(a, "mip") : 0;
+    if (requested_mip > INT_MAX) fail("--mip is out of range: " + std::to_string(requested_mip));
+    const int mip = static_cast<int>(requested_mip);
     int idx = -1;
 
     // Source: raw decompressed file (--data) or a DAT entry.
@@ -1019,6 +1014,7 @@ void cmd_texture(const Args& a) {
         if (!aliased.empty()) j["aliasedFrom"] = aliased; // original C-family magic
         j["mip"] = mip;
         j["mipCount"] = tex.mips.size();
+        j["complete"] = tex.complete;
 
         // GW2 often stores a texture as a pair at consecutive MFT indices:
         // baseId B = full resolution, baseId B-1 = the half-resolution version
@@ -1253,24 +1249,16 @@ void cmd_amat_census(const Args& a) {
         }
         const MftData& e = dat.mft_data_list[i];
         if (e.size == 0) continue;
-        // Peek: decode only the first 16 bytes (Method0 stops at output_size) and skip
-        // non-AMAT entries before paying for a full decompress.
+        // Skip non-AMAT entries before paying for a full decode.
         std::vector<uint8_t> data;
         try {
-            std::vector<uint8_t> stripped = castlemist::cmp::strip_crc32(
-                std::span<const uint8_t>(read_entry_bytes(dat.file_info.file_path, e)));
-            if (e.compression_flag == 0) data = std::move(stripped);
-            else {
-                if (stripped.size() < 8) continue;
-                const uint32_t usz = uint32_t(stripped[4]) | (uint32_t(stripped[5]) << 8) |
-                                     (uint32_t(stripped[6]) << 16) | (uint32_t(stripped[7]) << 24);
-                const std::span<const uint8_t> comp = std::span<const uint8_t>(stripped).subspan(8);
-                std::vector<uint8_t> head = castlemist::cmp::decompress_method0(comp, std::min<size_t>(16, usz));
-                if (head.size() < 16 || head[0] != 'P' || head[1] != 'F' || tag_at(head, 8) != "AMAT") continue;
-                data = castlemist::cmp::decompress_method0(comp, usz);
-            }
+            const auto raw = read_entry_bytes(dat.file_info.file_path, e);
+            const bool compressed = e.compression_flag != 0;
+            const auto head = castlemist::cmp::decode_entry(raw, compressed, 16);
+            if (head.size() < 16 || head[0] != 'P' || head[1] != 'F' || tag_at(head, 8) != "AMAT")
+                continue;
+            data = castlemist::cmp::decode_entry(raw, compressed);
         } catch (...) { continue; }
-        if (data.size() < 16 || data[0] != 'P' || data[1] != 'F' || tag_at(data, 8) != "AMAT") continue;
         ++amats;
         json j;
         j["index"] = i;

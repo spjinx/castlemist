@@ -12,7 +12,7 @@ implementation:
   - tools/ida_restore_symbols.py
 samples: []
 name: gw2-bgfx-vendored-version
-description: "Which bgfx GW2 actually vendors — commit a476c5b9, rev 8775, API 128 — and three offsets in the binary that pin it without trusting the SHA string"
+description: "Which bgfx GW2 vendors (banner SHA a476c5b9, source 2529e1a, revision 8775, API 128) and three offsets in the binary that identify it"
 metadata:
   node_type: memory
   type: project
@@ -49,25 +49,18 @@ mov  [rsp+6A0h+var_658], 80h     ; BGFX_API_VERSION = 128
 lea  rax, bgfx_aVersionBanner    ; "... / Version 1.%d.%d (commit: a476c5b9a42...)"
 ```
 
-> **bgfx 1.128.8775, commit `a476c5b9a42d3779af59a0099d4d222fa8898d36`**
+The client banner reports bgfx **1.128.8775** with embedded SHA
+`a476c5b9a42d3779af59a0099d4d222fa8898d36`. The matching upstream source
+checkout is `2529e1abc7fbc26a2fe5344d6f607055bfb63323`. Its generated
+`src/version.h` carries that banner SHA and revision 8775, and
+`include/bgfx/defines.h` carries API version 128. See the
+[reference checkout](gw2-bgfx-reference-checkout.md) for the distinction
+between the generated header and the source commit.
 
-```bash
-git clone https://github.com/bkaradzic/bgfx && cd bgfx
-git checkout a476c5b9a42d3779af59a0099d4d222fa8898d36
-```
-
-`src/version.h` is committed in the repo, so after checkout it should read back
-`BGFX_REV_NUMBER 8775` and that same SHA, and `include/bgfx/defines.h` should read
-`BGFX_API_VERSION UINT32_C(128)`. Three numbers, all checkable offline — no guessing.
-
-`bx` and `bimg` are separate repos with no submodule pinning at that commit, so
-date-match them:
-
-```bash
-git -C bgfx show -s --format=%cI a476c5b9a42d3779af59a0099d4d222fa8898d36
-git -C bx   rev-list -n 1 --before="<that date>" master
-git -C bimg rev-list -n 1 --before="<that date>" master
-```
+Castlemist pins bx at `e7ede513dc8b90386960587e348c73b241f7735d` and
+bimg at `2afa64c14c1e3dd5d28412ee03bee0dfe7242f03`. Fetch this trio with
+`tools/setup/fetch_externals.ps1 -WithBgfx`. CMake resolves it under
+`CASTLEMIST_EXTERNAL_DIR`.
 
 ## Why this matters more than it sounds
 
@@ -136,11 +129,3 @@ out of `bgfx_p.h` entirely, which is itself a tell that you are on the wrong tre
 
 Note the case split: lowercase `bgfx_` is vendored upstream API, capitalised `Bgfx*`
 is ArenaNet's wrapper. `tools/ida_restore_symbols.py` carries both prefixes.
-
-## Caveat
-
-The commit hash is read out of the binary; it has not been resolved against GitHub
-from here. If the checkout fails, rev 8775 brackets it —
-`git rev-list --count HEAD` on master minus 8775 is how far back to walk.
-
-See also: [[gw2-render-asset-pipeline]], [[gw2-texture-upload]], [[vertex-fvf]].

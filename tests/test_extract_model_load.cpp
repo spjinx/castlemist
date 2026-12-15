@@ -165,7 +165,11 @@ CM_TEST(model_load, header_from_prefix_matches_full) {
     CHECK_EQ(h.height, full.height);
     CHECK(h.fmt == full.fmt_name);
     CHECK_EQ(estimate_mip_count(h, a.size()), (int)full.mips.size());
-    CHECK_EQ(estimate_mip_count(h, a.size() + 100), 4);   // more data than mip 0: full chain 8,4,2,1
+    CHECK_EQ(estimate_mip_count(h, a.size() + 100), 2);   // 8x8 and 4x4
+    h.width = 32;
+    CHECK_EQ(estimate_mip_count(h, a.size() + 100), 2);   // 32x8 and 16x4
+    h.height = 3;
+    CHECK_EQ(estimate_mip_count(h, a.size() + 100), 0);
     std::vector<uint8_t> bad = a;
     bad[0] = 'Z';
     CHECK_FALSE(parse_atex_header(bad.data(), bad.size(), h));

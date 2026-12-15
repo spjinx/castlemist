@@ -108,6 +108,7 @@ bool matches(const Filter& f, Kind kind, uint32_t base_id, const Header& h);
 struct Rgba {
     int width = 0, height = 0;
     std::vector<uint8_t> px;
+    bool incomplete_mips = false;
 };
 
 /// @brief Decodes a whole decompressed entry. With @p min_side > 0 an ATEX
@@ -120,6 +121,8 @@ bool decode_image(std::vector<uint8_t> bytes, int min_side, Rgba& out);
 struct Thumb {
     int width = 0, height = 0;
     std::vector<uint8_t> bgra;
+    bool incomplete_mips = false;
+    bool entry_too_large = false;
     size_t bytes() const { return bgra.size() + sizeof(Thumb); }
 };
 

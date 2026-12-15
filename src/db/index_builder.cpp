@@ -318,23 +318,32 @@ ReadFailure process_entry(ArchiveReader& rd, const MftData& e, bool framed, uint
         return ReadFailure::Crc;
     }
 
-    std::vector<uint8_t> stripped = castlemist::cmp::strip_crc32(std::span<const uint8_t>(raw));
-    r.size_stripped = (uint32_t)stripped.size();
+    // size once the CRC that ends every 64 KB block is removed
+    const size_t stripped_size = castlemist::cmp::unframed_size(raw.size());
+    r.size_stripped = (uint32_t)stripped_size;
+    if (stripped_size > castlemist::cmp::max_entry_output) {
+        r.error = "entry-too-large";
+        classify({}, r);
+        return ReadFailure::None;
+    }
 
     std::vector<uint8_t> final_bytes;
-    if (e.compression_flag != 0 && stripped.size() >= 8) {
-        uint32_t usize = stripped[4] | (stripped[5] << 8) | (stripped[6] << 16) | ((uint32_t)stripped[7] << 24);
+    if (e.compression_flag != 0 && stripped_size >= 8) {
         try {
-            final_bytes = castlemist::cmp::decompress_method0(std::span<const uint8_t>(stripped).subspan(8), usize);
+            final_bytes = castlemist::cmp::decompress_entry(raw);
             r.actually_compressed = 1;
+        } catch (const castlemist::cmp::entry_too_large&) {
+            r.error = "entry-too-large";
+            classify({}, r);
+            return ReadFailure::None;
         } catch (const std::exception&) {
             // Flagged compressed but the payload is not a valid Method0 stream.
             r.actually_compressed = 0;
             r.error = "flagged-compressed-but-not";
-            final_bytes = stripped; // index what it actually is
+            final_bytes = castlemist::cmp::strip_crc32(raw); // index what it actually is
         }
     } else {
-        final_bytes = std::move(stripped);
+        final_bytes = castlemist::cmp::strip_crc32(raw);
     }
     r.size_final = (uint32_t)final_bytes.size();
 
