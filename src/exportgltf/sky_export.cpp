@@ -406,6 +406,8 @@ void load_sky_textures(Gw2Dat& dat, const json& tpl, SkyInputs& in, bool approx)
         }
         if (!in.stars.present) {
             in.decodeWarnings.push_back("fileId " + std::to_string(sf) + ": not a STAR packfile");
+        } else if (!in.stars.error.empty()) {
+            in.decodeWarnings.push_back("fileId " + std::to_string(sf) + ": " + in.stars.error);
         } else if (const uint32_t at = in.stars.atlas) {
             Image img;
             try {

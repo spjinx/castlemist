@@ -1520,6 +1520,131 @@ CM_TEST(mapstars, star_file_187544) {
     CHECK(rectsOk);
 }
 
+// The browser's star map (PreviewKind::StarField) of starFile 187544: the bounded reader
+// (format/star_field.h) gives what parseStars gave above, and the atlas 187543 decodes as
+// the plain 256 x 256 DDS of §8.2.
+CM_TEST(mapstars, star_field_preview_187544) {
+    const ExtractedEntry e = extract_fixture(187544, "STAR");
+    CHECK(e.kind == PreviewKind::StarField);
+    const StarFieldPreview& sf = e.star_field;
+    CHECK(sf.field.ok());
+    CHECK_EQ(sf.field.stars.size(), size_t{1699});
+    CHECK_EQ(sf.field.scale, 0.125f);
+    CHECK_EQ(sf.field.atlas, 187543u);
+    CHECK_EQ(sf.atlas_width, 256);
+    CHECK_EQ(sf.atlas_height, 256);
+    CHECK_EQ(sf.atlas_rgba.size(), size_t{256 * 256 * 4});
+    CHECK_EQ(sf.atlas_status, std::string("256 x 256 DDS"));
+    const castlemist::format::StarFieldRange r = castlemist::format::star_field_range(sf.field);
+    CHECK(r.any);
+    CHECK_EQ(r.non_finite, size_t{0});
+    CHECK_NEAR(r.az_min, -1.557f, 1e-3f);   // §8.2: e0 in [-1.557, 4.702], e1 in [0, 1.549]
+    CHECK_NEAR(r.az_max, 4.702f, 1e-3f);
+    CHECK_NEAR(r.el_min, 0.0f, 1e-3f);
+    CHECK_NEAR(r.el_max, 1.549f, 1e-3f);
+    // The template-driven reader the sky bake uses sees the same stars.
+    if (ensure_template()) {
+        const auto ms = castlemist::model::Extractor(e.decompressed, *castlemist::tpl::get()).parseStars();
+        CHECK(ms.error.empty());
+        CHECK_EQ(ms.stars.size(), sf.field.stars.size());
+        for (size_t i = 0; i < ms.stars.size() && i < sf.field.stars.size(); i += 97) {
+            CHECK_EQ(ms.stars[i].e0, sf.field.stars[i].e0);
+            CHECK_EQ(ms.stars[i].e1, sf.field.stars[i].e1);
+            CHECK_EQ(ms.stars[i].u0, sf.field.stars[i].u0);
+            CHECK_EQ(ms.stars[i].v1, sf.field.stars[i].v1);
+        }
+    }
+    // Every star lands on both maps.
+    const std::string csv = castlemist::format::star_field_csv(sf.field);
+    CHECK_EQ(static_cast<size_t>(std::count(csv.begin(), csv.end(), '\n')), size_t{1700});
+    CHECK(e.text_preview.find(L"1699 stars") != std::wstring::npos);
+}
+
+// With the index open, the browser routes a STAR entry by its indexed container.
+CM_TEST(mapstars, star_field_routes_through_the_index) {
+    Gw2Dat& dat = shared_dat();
+    const char* index_path = std::getenv("GW2_TEST_INDEX_DB");
+    if (!index_path || !std::filesystem::exists(index_path)) SKIP_NO_DATA("set GW2_TEST_INDEX_DB");
+    const uint32_t row = FIXTURE_ROW(dat, 187544, "STAR");
+    struct CloseIndex {
+        ~CloseIndex() {
+            castlemist::db::close();
+            castlemist::db::bind_archive({});
+        }
+    } close;
+    std::string error;
+    if (!castlemist::db::open(std::filesystem::path(index_path).wstring(), error))
+        castlemist::test::fail(__FILE__, __LINE__, error);
+    castlemist::db::bind_archive(castlemist::db::archive_identity_of(dat).to_string());
+    if (!castlemist::db::usable_for_archive()) SKIP_NO_DATA("GW2_TEST_INDEX_DB is not an index of this Gw2.dat");
+    CHECK_EQ(castlemist::db::lookup(row + 1).container, std::string("STAR"));
+    const ExtractedEntry e = extract_entry_indexed(dat.file_info.file_path, dat.mft_data_list[row], row);
+    CHECK(e.kind == PreviewKind::StarField);
+    CHECK_EQ(e.star_field.field.stars.size(), size_t{1699});
+    CHECK_EQ(e.star_field.atlas_width, 256);
+}
+
+#ifdef CM_GW2DAT_CLI
+namespace {
+/// Run gw2dat_cli with @p args; its stdout, and its exit code in @p rc.
+std::string run_cli(const std::string& args, int& rc) {
+    // cmd /c strips one pair of outer quotes: wrap the whole line in one more.
+    const std::string cmd = "\"\"" + std::string(CM_GW2DAT_CLI) + "\" " + args + " 2>NUL\"";
+    std::string out;
+    FILE* p = _popen(cmd.c_str(), "rb");
+    if (!p) return out;
+    char buf[65536];
+    for (size_t n; (n = std::fread(buf, 1, sizeof buf, p)) > 0;) out.append(buf, n);
+    rc = _pclose(p);
+    return out;
+}
+} // namespace
+
+// gw2dat_cli star-field: the JSON for starFile 187544, and an error for its atlas (not a STAR file).
+CM_TEST(mapstars, star_field_cli_187544) {
+    Gw2Dat& dat = shared_dat();
+    const uint32_t row = FIXTURE_ROW(dat, 187544, "STAR");
+    const std::string quoted = "\"" + dat.file_info.file_path + "\"";
+    int rc = -1;
+    const std::string out = run_cli("star-field --dat " + quoted + " --file-id 187544", rc);
+    CHECK_EQ(rc, 0);
+    const nlohmann::json j = nlohmann::json::parse(out, nullptr, false);
+    CHECK(j.is_object());
+    if (!j.is_object()) return;
+    CHECK(j.value("ok", false));
+    CHECK_EQ(j.value("index", 0u), row);
+    CHECK_EQ(j.value("baseId", 0u), row + 1);
+    const auto fids = j.value("fileIds", std::vector<uint32_t>{});
+    CHECK(std::find(fids.begin(), fids.end(), 187544u) != fids.end());
+    CHECK_EQ(j.value("count", 0u), 1699u);
+    CHECK_EQ(j.value("scale", 0.0), 0.125);
+    CHECK_EQ(j.value("atlasFileId", 0u), 187543u);
+    CHECK_NEAR(j["azimuth"]["min"].get<double>(), -1.557, 1e-3);
+    CHECK_NEAR(j["azimuth"]["max"].get<double>(), 4.702, 1e-3);
+    CHECK_NEAR(j["elevation"]["min"].get<double>(), 0.0, 1e-3);
+    CHECK_NEAR(j["elevation"]["max"].get<double>(), 1.549, 1e-3);
+    CHECK_EQ(j["stars"].size(), size_t{1699});
+    // Each value reads back to the float the file holds.
+    const std::vector<uint8_t> bytes = packfile_by_file_id(187544, "STAR");
+    const auto field = castlemist::format::read_star_field(bytes.data(), bytes.size());
+    for (size_t i = 0; i < field.stars.size() && i < j["stars"].size(); i += 211) {
+        const nlohmann::json& s = j["stars"][i];
+        CHECK_EQ(s.value("index", size_t{0}), i);
+        CHECK_EQ(static_cast<float>(s["azimuth"].get<double>()), field.stars[i].e0);
+        CHECK_EQ(static_cast<float>(s["elevation"].get<double>()), field.stars[i].e1);
+        CHECK_EQ(static_cast<float>(s["u0"].get<double>()), field.stars[i].u0);
+        CHECK_EQ(static_cast<float>(s["v1"].get<double>()), field.stars[i].v1);
+    }
+    // The atlas is a DDS, not a STAR packfile.
+    rc = -1;
+    const nlohmann::json bad = nlohmann::json::parse(run_cli("star-field --dat " + quoted + " --file-id 187543", rc),
+                                                     nullptr, false);
+    CHECK_EQ(rc, 1);
+    CHECK(bad.is_object() && !bad.value("ok", true));
+    CHECK_EQ(bad.value("error", std::string()), std::string("not a packfile"));
+}
+#endif
+
 // A map packfile has no STAR chunk.
 CM_TEST(mapstars, no_star_chunk) {
     if (!ensure_template()) SKIP_NO_DATA("no gw2_packfile.json struct template");

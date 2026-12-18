@@ -198,6 +198,12 @@ ExtractedEntry decompress_raw_entry(std::vector<uint8_t> raw_bytes, uint16_t com
                     if (tpl && build_anim_machine_preview(result, result.decompressed, dat_path, *tpl))
                         return result;
                 }
+                // A sky's star field (gw2-sky.md §8.2): the star map preview. A
+                // malformed one still lands here and shows its error.
+                if (ie.container == "STAR") {
+                    build_star_field_preview(result, dat_path);
+                    return result;
+                }
                 if (db_has_chunk("CSCN") && castlemist::core::is_packfile(result.decompressed, "CINP")) {
                     // Fall through to the sniffers below: the CINP path also reads
                     // referenced Bink fileIds and subtitles, logic that only lives
@@ -403,6 +409,12 @@ ExtractedEntry decompress_raw_entry(std::vector<uint8_t> raw_bytes, uint16_t com
                 return result;
             }
         }
+    }
+
+    // STAR packfile (a sky's starFile) -> the star map preview.
+    if (castlemist::core::is_packfile(result.decompressed, "STAR")) {
+        build_star_field_preview(result, dat_path);
+        return result;
     }
 
     // PIMG paged-image atlas -> composite its referenced tiles into a preview image.

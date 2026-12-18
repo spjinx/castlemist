@@ -11,6 +11,8 @@
 
 #include "castlemist/native/gw2dat.h"
 
+#include "castlemist/format/star_field.h"
+
 #include "castlemist/extract/content_types.h"
 #include "castlemist/extract/map_types.h"
 #include "castlemist/extract/media_types.h"
@@ -31,6 +33,18 @@ enum class PreviewKind {
     Content,   ///< cntc content datastore -> the interactive asset browser.
     Video,     ///< Bink cinematic (KB2*/BIK*), played straight out of `decompressed`.
     Cinematic, ///< CINP scene script -> the movies it drives plus its subtitles.
+    StarField, ///< STAR packfile (a sky's `starFile`) -> the star map; ExtractedEntry::star_field.
+};
+
+/// @brief A sky's star field as the preview draws it (docs/research/gw2-sky.md §8).
+struct StarFieldPreview {
+    /// The stars as read; `field.error` says why a malformed file did not read.
+    castlemist::format::StarField field;
+    int atlas_width = 0;                ///< Pixels; 0 when the atlas was not decoded.
+    int atlas_height = 0;
+    std::vector<uint8_t> atlas_rgba;    ///< The atlas as RGBA8, top row first; empty: stars drawn as dots.
+    /// How the atlas read: "256 x 256 DDS", or why it is missing ("not decodable", ...).
+    std::string atlas_status;
 };
 
 /// @brief Everything the UI needs to display one .dat entry.
@@ -112,6 +126,9 @@ struct ExtractedEntry {
 
     /// @brief Filled for PreviewKind::Content: the objects that hold those assets.
     std::vector<ContentObject> content_objects;
+
+    /// @brief Filled for PreviewKind::StarField.
+    StarFieldPreview star_field;
 };
 
 /// @brief Extract and decompress one MFT entry.
@@ -130,6 +147,7 @@ struct ExtractedEntry {
 /// | `PF` + `prp2` | map scene |
 /// | `PF` + `ASND`/`ABNK`/`AMSP`, raw `asnd` | audio |
 /// | `PF` + `cntc` | content datastore |
+/// | `PF` + `STAR` | a sky's star field |
 /// | `KB2*`/`BIK*` | Bink video |
 /// | anything printable | plain text |
 ///

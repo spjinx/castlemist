@@ -34,6 +34,10 @@
 //            -- every map's highest height and its samples at exactly V, against the cut hole tiles
 //   cinematic-tracks --dat <path> (--index N | --base-id N | --file-id N)
 //   sniff    --dat <path> (--index N | --base-id N | --file-id N)
+//   star-field --dat <path> (--index N | --base-id N | --file-id N)
+//            -- a sky's star field (STAR packfile, docs/research/gw2-sky.md §8.2): scale S,
+//            count, atlasFileId, the azimuth / elevation {min, max} (radians) and every star
+//            {index, azimuth, elevation, u0, u1, v0, v1}; a malformed file is an error
 //   map      (--dat <path> (--index N | --file-id N) | --data <bin>) --template <json>
 //            -- a map's props, terrain, collision and zones (zon2 placements: count,
 //            byType, layerUnresolved). zones: the client decode of flags (count, value
@@ -153,6 +157,7 @@
 #include "castlemist/format/chat_link.h"
 #include "castlemist/format/sdk_image.h"
 #include "castlemist/format/collision_manifest.h"
+#include "castlemist/format/star_field.h"
 #include "castlemist/format/content_map.h"
 #include "castlemist/extract/content_names.h"
 #include "castlemist/character/fetch.h"
@@ -875,6 +880,26 @@ void cmd_amsp_token(const Args& a) {
         std::cout << json{{"baseId", b}, {"fileIds", f}, {"size", data.size()}, {"tokens", found}}.dump() << std::endl;
     }
     std::cerr << "done: " << done << " scripts, " << hits << " hits" << std::endl;
+}
+
+// star-field: a STAR packfile's stars as JSON (format/star_field.h star_field_json), with the
+// entry's index, baseId and fileIds. Not a STAR packfile, or one whose chunk does not hold
+// together (count x 24 bytes past the chunk, the atlas reference outside it, ...): an error.
+void cmd_star_field(const Args& a) {
+    Gw2Dat dat;
+    load_cli_dat(dat, need(a, "dat"));
+    uint32_t row = 0;
+    const std::vector<uint8_t> bytes = extract_bytes(dat, a, row);
+    if (!castlemist::core::is_packfile(bytes)) fail("not a packfile");
+    if (!castlemist::core::is_packfile(bytes, "STAR")) fail("not a STAR packfile");
+    const castlemist::format::StarField field = castlemist::format::read_star_field(bytes.data(), bytes.size());
+    if (!field.ok()) fail(field.error);
+    json j = castlemist::format::star_field_json(field);
+    j["ok"] = true;
+    j["index"] = row;
+    j["baseId"] = row + 1;
+    j["fileIds"] = get_by_file_id(dat, row + 1);
+    emit(j);
 }
 
 void cmd_sniff(const Args& a) {
@@ -6823,6 +6848,7 @@ void cmd_profile_audit(const Args& a) {
           {"cinematic-tracks", "gw2dat_cli cinematic-tracks --dat <Gw2.dat> "
                                "(--file-id N | --base-id N | --index N)"},
           {"gen-template", "gw2dat_cli gen-template --exe <Gw2-64.exe> --out <gw2_packfile.json>"},
+          {"star-field", "gw2dat_cli star-field --dat <Gw2.dat> (--file-id N | --base-id N | --index N)"},
           {"history", "gw2dat_cli history <record|list|events|backfill> [--history DB] [--index DB] "
                       "[--since REV] [--observed-at YYYY-MM-DDTHH:MM:SSZ]"},
           {"ids", "fileId, baseId and --index arguments are decimal digits only, at most 4294967295; "
@@ -6856,7 +6882,7 @@ int main(int argc, char** argv) {
     }
     if (argc < 2) {
         fail("usage: gw2dat_cli <info|list|lookup|resolve|extract|texture|parse|cinematic-tracks|collision-manifest|gen-template|sniff|"
-             "compress|decompress|content|encode-texture|scananim|map|skybox|world|world-export|terrain-splats|world-fbx|character|keys|character-export|"
+             "compress|decompress|content|encode-texture|scananim|map|skybox|star-field|world|world-export|terrain-splats|world-fbx|character|keys|character-export|"
              "character-assemble|evtc-pairs|skillfx-export|history> [--flags] (skillfx-export --help)");
     }
     std::string cmd = argv[1];
@@ -6902,6 +6928,7 @@ int main(int argc, char** argv) {
         else if (cmd == "collision-manifest") cmd_collision_manifest(a);
         else if (cmd == "gen-template") cmd_gen_template(a);
         else if (cmd == "sniff") cmd_sniff(a);
+        else if (cmd == "star-field") cmd_star_field(a);
         else if (cmd == "audio-extract") cmd_audio_extract(a);
         else if (cmd == "music-list") cmd_music_list(a);
         else if (cmd == "resolve") cmd_resolve(a);

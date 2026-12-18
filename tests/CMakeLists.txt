@@ -203,6 +203,7 @@ castlemist_add_test(format
             test_format_composite.cpp
             test_format_struct_template.cpp
             test_format_template_generator.cpp
+            test_format_star_field.cpp
     DEPS    castlemist::format)
 
 castlemist_add_test(character
@@ -277,6 +278,11 @@ castlemist_add_harness_ctest(dat_index_clues cm_test_dat TIMEOUT 900
     ARGS --require-match --group=index_clues_dat)
 # world_export_dat.spirit_vale runs tools/world/validate_manifest.py from the source tree.
 target_compile_definitions(cm_test_dat PRIVATE CM_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
+# mapstars.star_field_cli_187544 runs gw2dat_cli star-field against the real file.
+if (CASTLEMIST_BUILD_TOOLS)
+    target_compile_definitions(cm_test_dat PRIVATE CM_GW2DAT_CLI="$<TARGET_FILE:gw2dat_cli>")
+    add_dependencies(cm_test_dat gw2dat_cli)
+endif()
 # long_path.h's remove_tree: the Spirit Vale export now holds paths past MAX_PATH;
 # bink_search.h: the data-free gate's guard on the Bink runtime search; src/ for
 # "extract/internal.h", the PIMG and AMSP readers test_small_formats_dat.cpp runs
@@ -835,7 +841,7 @@ castlemist_add_test(ui
             test_ui_content_links.cpp test_ui_data_status.cpp
             test_ui_map_window.cpp test_ui_texture_gallery.cpp test_ui_particle_browser.cpp
             test_ui_name_guesses.cpp test_ui_mft_listview.cpp test_ui_setup_wizard.cpp test_ui_index_build.cpp
-            test_ui_asset_age.cpp test_ui_submesh_names.cpp
+            test_ui_asset_age.cpp test_ui_submesh_names.cpp test_ui_star_view.cpp
     DEPS    castlemist::ui ext::sqlite
     PRIVATE_HEADERS "${PROJECT_SOURCE_DIR}/src/ui")
 

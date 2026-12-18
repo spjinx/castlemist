@@ -102,7 +102,12 @@ void layout_children(int client_w, int client_h) {
     bool show_audio = show_preview && ek == PreviewKind::Audio;
     // strs gets its own table surface instead of the plain-text control.
     bool show_strs = show_preview && ek == PreviewKind::Strs;
-    bool show_text = show_preview && !show_image && !show_model && !show_audio && !show_strs;
+    // A STAR star field gets the star map (star_view.cpp); one that did not read
+    // shows its error on the text surface. (A STAR asset inside the cntc browser
+    // previews as text: the star view follows the selected entry only.)
+    bool show_stars = show_preview && !content_mode && ek == PreviewKind::StarField && se.star_field.field.ok() &&
+                      g_app->hwnd_star_view != nullptr;
+    bool show_text = show_preview && !show_image && !show_model && !show_audio && !show_strs && !show_stars;
     // cntc browser tables: Types | Entries (side by side, top) + Assets (below).
     // All three are always visible in content mode -- the asset table is a real
     // pane in the left column now, not a dropdown floating over the preview toolbar.
@@ -123,6 +128,7 @@ void layout_children(int client_w, int client_h) {
         ShowWindow(g_app->hwnd_model_bgfx, use_bgfx ? SW_SHOW : SW_HIDE);
     ShowWindow(g_app->hwnd_text_preview, show_text ? SW_SHOW : SW_HIDE);
     ShowWindow(g_app->hwnd_strs_list, show_strs ? SW_SHOW : SW_HIDE);
+    if (g_app->hwnd_star_view != nullptr) ShowWindow(g_app->hwnd_star_view, show_stars ? SW_SHOW : SW_HIDE);
     bool show_still = show_image && !show_video;
     ShowWindow(g_app->hwnd_zoom_in, show_still ? SW_SHOW : SW_HIDE);
     ShowWindow(g_app->hwnd_zoom_out, show_still ? SW_SHOW : SW_HIDE);
@@ -424,6 +430,9 @@ void layout_children(int client_w, int client_h) {
         } else if (show_strs) {
             // strs: the record table fills the whole pane (no toolbar of its own).
             MoveWindow(g_app->hwnd_strs_list, pane_x, content_y, pane_w, content_h, TRUE);
+        } else if (show_stars) {
+            // The star view carries its own toolbar row above the map.
+            MoveWindow(g_app->hwnd_star_view, pane_x, content_y, pane_w, content_h, TRUE);
         } else {
             // text / unrecognized / content summary: full-height text control.
             // Nothing floats over the toolbar band anymore, so it can fill the pane.

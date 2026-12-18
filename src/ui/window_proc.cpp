@@ -860,6 +860,8 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) 
             WS_EX_CLIENTEDGE, L"EDIT", L"",
             WS_CHILD | WS_VSCROLL | WS_HSCROLL | ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL | ES_AUTOHSCROLL, 0, 0,
             0, 0, hwnd, nullptr, g_hinstance, nullptr);
+        // STAR star field: its own toolbar and map (star_view.cpp), hidden until a STAR entry shows.
+        g_app->hwnd_star_view = star_view_create(hwnd);
         // cntc content browser = three sortable report-view tables:
         //   Types (name | count) | Entries (id | assets)   -- side by side, top
         //   Assets (# | fileId | kind)                     -- stacked below them

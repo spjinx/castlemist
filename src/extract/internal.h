@@ -458,6 +458,13 @@ void cscn_counts(const std::vector<uint8_t>& blob, int& version, uint32_t& seque
 /// @brief Peek an entry by fileId and report whether it is a Bink movie.
 bool peek_is_bink_fileid(Gw2Dat& dat, uint32_t file_id);
 
+/// @brief Fill a STAR packfile's preview (star_field_preview.cpp): the stars
+///        from `result.decompressed`, read with their bounds checked, and the
+///        atlas the chunk names, decoded from @p dat_path when it is given. A
+///        malformed file still becomes PreviewKind::StarField, with its error in
+///        `result.star_field.field.error`.
+void build_star_field_preview(ExtractedEntry& result, const std::string& dat_path);
+
 // ------------------------------------------------------------ the dispatcher --
 // entry_extractor.cpp
 

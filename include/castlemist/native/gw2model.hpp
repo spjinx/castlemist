@@ -3577,24 +3577,57 @@ public:
         float scale = 0;                         // S
         uint32_t atlas = 0;                      // atlas texture fileId, 0 if none
         std::vector<MapStar> stars;
+        std::string error;                       // set: the chunk does not hold together (stars empty)
     };
 
+    // Every read is checked against the STAR chunk itself, not just the file:
+    // the header must fit, the count x 24 bytes of stars must lie inside the
+    // chunk (checked in 64 bits before anything is reserved, so a corrupt count
+    // cannot ask for gigabytes) and the atlas filename must point into it. A
+    // chunk that fails any of these comes back present, with `error` set and no
+    // stars; nothing here throws for it.
     MapStars parseStars() {
         MapStars out;
-        size_t c = findChunk("STAR");
-        if (!c) return out;
+        size_t c = 0, end = 0;
+        uint16_t ver = 0;
+        try {
+            if (!findChunkSpan("STAR", c, end, ver)) return out;
+        } catch (const std::exception&) {
+            return out;   // the chunk table itself is cut short: no STAR chunk to speak of
+        }
         out.present = true;
+        auto bad = [&](const std::string& why) {
+            out.stars.clear();
+            out.atlas = 0;
+            out.error = "STAR: " + why;
+            return out;
+        };
+        if (end > n_) return bad("chunk runs past the end of the file");
+        if (ver != 0) return bad("unsupported chunk version " + std::to_string(ver) + " (only v0 is known)");
+        const size_t head = 8 + 2 * (size_t)ptr_;   // S, count, star array, atlas filename
+        if (end < c || end - c < head) return bad("chunk too short for its header");
         out.scale = rdf(c);
-        uint32_t n = 0;
-        size_t base = arrayAt(c + 4, n);
-        if (base && base + (uint64_t)n * 24 <= n_) {
-            out.stars.reserve(n);
+        const uint32_t n = rd32(c + 4);
+        const size_t arr = c + 8;
+        const uint64_t rel = rdPtr(arr);
+        if (n) {
+            if (!rel) return bad(std::to_string(n) + " stars but a null star array");
+            const uint64_t base = (uint64_t)arr + rel;   // a backward pointer wraps far past `end`
+            if (base < c || base > end || (uint64_t)n * 24 > end - base)
+                return bad(std::to_string(n) + " stars (" + std::to_string((uint64_t)n * 24) +
+                           " bytes) do not fit in the chunk");
+            out.stars.reserve(n);   // bounded by the chunk's size / 24
             for (uint32_t i = 0; i < n; ++i) {
-                size_t e = base + (size_t)i * 24;
+                size_t e = (size_t)base + (size_t)i * 24;
                 out.stars.push_back({rdf(e), rdf(e + 4), rdf(e + 8), rdf(e + 12), rdf(e + 16), rdf(e + 20)});
             }
         }
-        out.atlas = decodeFilenameAt(c + 4 + 4 + ptr_);
+        const size_t name = arr + ptr_;
+        if (const uint64_t nrel = rdPtr(name)) {
+            const uint64_t t = (uint64_t)name + nrel;
+            if (t < c || t > end || end - t < 4) return bad("atlas filename reference points outside the chunk");
+            out.atlas = decodeFilenameAt(name);
+        }
         return out;
     }
 
@@ -5493,6 +5526,28 @@ private:
             pos = next;
         }
         return out;
+    }
+
+    // findChunk with the chunk's extent: `start` is its data start, `end` one past
+    // its last byte as the chunk header states it (may be past the file: callers
+    // check). False when there is no such chunk.
+    bool findChunkSpan(const std::string& want, size_t& start, size_t& end, uint16_t& version) const {
+        size_t pos = rd16(6); // headerSize
+        while (pos + 16 <= n_) {
+            char fourcc[5] = {0};
+            std::memcpy(fourcc, d_ + pos, 4);
+            const uint32_t chunkSize = rd32(pos + 4);
+            if (want == fourcc) {
+                version = rd16(pos + 8);
+                start = pos + rd16(pos + 10);
+                end = pos + 8 + (size_t)chunkSize;
+                return true;
+            }
+            size_t next = pos + 8 + chunkSize;
+            if (next <= pos) break;
+            pos = next;
+        }
+        return false;
     }
 
     // walk chunks; return the data-start offset of the first matching fourcc (0 if none)

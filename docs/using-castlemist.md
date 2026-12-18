@@ -132,6 +132,14 @@ box.
 - **Content packs (cntc):** a browser of the game's content database. Pick a
   **type** (Item, Skin, Map, ...), then an **entry** (with its **Name** and
   **API id**), then one of its **assets** to preview it.
+- **Star fields (STAR):** a sky's stars, each drawn with its own sprite from
+  the atlas the file names, added together as the game does. **Dome** shows the
+  sky seen from below (zenith in the centre, horizon on the rim, north up, east
+  left); **Panorama** unrolls it (N, E, S, W from left to right, horizon at the
+  bottom). **Grid** adds altitude/azimuth lines and **Size** scales the stars.
+  Hover a star for its index, azimuth and elevation, atlas rectangle and a zoom
+  of its sprite. **Export CSV...** writes every star; **Open atlas** opens the
+  atlas texture. A file that does not read shows why instead.
 
 ### The right-hand panel
 
@@ -429,6 +437,7 @@ gw2dat_cli texture --dat $dat --base-id 46403  --out icon.png        # decoded t
 gw2dat_cli model   --dat $dat --file-id 1766522 --template dumps\packfile\gw2_packfile.json --glb dagger.glb
 gw2dat_cli model   --dat $dat --file-id 1766522 --template dumps\packfile\gw2_packfile.json --vrchat out   # folder out\model_1766522 for VRChat
 gw2dat_cli skybox  --dat $dat --file-id 187611  --template dumps\packfile\gw2_packfile.json --out skies    # folder skies\map_187611 (--name, --size <face px>, --ground black|white|skirt, --ground-fade <deg>)
+gw2dat_cli star-field --dat $dat --file-id 187544    # a sky's stars as JSON: scale, atlasFileId, azimuth/elevation ranges, every star
 
 # A whole map as one scene (terrain, props, collision, water, sky): a JSON summary
 # whose warnings include every dat chunk nothing reads yet

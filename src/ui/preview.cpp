@@ -507,6 +507,14 @@ void apply_extracted_entry(uint32_t mft_index, ExtractedEntry&& entry) {
                        cinematic_info_text(g_app->current_entry, err).c_str());
         break;
     }
+    case PreviewKind::StarField:
+        // The star map (star_view.cpp) keeps its own copy of the stars and atlas;
+        // the text surface carries the summary, or the error of a file that did not read.
+        castlemist::gfx::clear_texture();
+        castlemist::render::clear_model();
+        star_view_set_entry(&g_app->current_entry.star_field);
+        SetWindowTextW(g_app->hwnd_text_preview, g_app->current_entry.text_preview.c_str());
+        break;
     case PreviewKind::Content: {
         castlemist::gfx::clear_texture();
         castlemist::render::clear_model();
@@ -565,6 +573,7 @@ void on_entry_selected(uint32_t mft_index) {
     castlemist::gfx::clear_texture();
     castlemist::render::clear_model();
     castlemist::texpanel::set_model(g_app->hwnd_tex_info, nullptr);
+    star_view_set_entry(nullptr);
     SetWindowTextW(g_app->hwnd_text_preview, L"");
     InvalidateRect(g_app->hwnd_preview, nullptr, FALSE);
     InvalidateRect(g_app->hwnd_model, nullptr, FALSE);

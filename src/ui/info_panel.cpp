@@ -6,6 +6,7 @@
 #include "castlemist/core/text.h"           // from_ascii
 #include "castlemist/native/gw2model.hpp" // castlemist::model::describeFvf
 #include "castlemist/db/index_db.h"   // pre-computed sizes/type from the gw2index SQLite
+#include "detail/star_view.h"          // the star-field section (star_view_model.cpp)
 
 namespace castlemist::info {
 
@@ -265,6 +266,7 @@ void show_entry_info(HWND panel, const Gw2Dat& data_gw2, uint32_t mft_index, con
     case PreviewKind::Content: kind_name = L"Content datastore (cntc)"; break;
     case PreviewKind::Video: kind_name = L"Video (Bink)"; break;
     case PreviewKind::Cinematic: kind_name = L"Cinematic (CINP)"; break;
+    case PreviewKind::StarField: kind_name = L"Star field (STAR)"; break;
     default: break;
     }
 
@@ -350,6 +352,11 @@ void show_entry_info(HWND panel, const Gw2Dat& data_gw2, uint32_t mft_index, con
         text += L"\r\n--- Map ---\r\n";
         text += L"The preview shows the map's world_summary. Open it with Tools > Map Window...; "
                 L"export it with File > Export World (Map)...\r\n";
+    } else if (entry.kind == PreviewKind::StarField) {
+        text += castlemist::ui::stars::info_text(entry.star_field.field, entry.star_field.atlas_status);
+        if (entry.star_field.field.ok())
+            text += L"Hover a star for its details. Open atlas (preview toolbar) opens the atlas entry; "
+                    L"Export CSV... writes every star; gw2dat_cli star-field dumps them as JSON.\r\n";
     }
 
     text += extra;

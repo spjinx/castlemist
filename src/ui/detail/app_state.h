@@ -585,6 +585,7 @@ struct AppState {
     HWND hwnd_model = nullptr;        // model D3D surface (gw2m3d)
     HWND hwnd_text_preview = nullptr; // text read-only edit
     HWND hwnd_strs_list = nullptr;    // strs string table as a sortable report table
+    HWND hwnd_star_view = nullptr;    // STAR star field: dome / panorama map with its own toolbar (star_view.cpp)
     HWND hwnd_content_list = nullptr;  // master: cntc content TYPES (kind == Content)
     HWND hwnd_content_child = nullptr; // child: the entries (objects) of the selected type
     int content_type_sel = -1;         // selected master type row (into content_types)
@@ -1472,6 +1473,12 @@ void do_open_index(HWND hwnd);
 /// Exe-relative places the gw2index database may live, best first.
 std::vector<std::wstring> index_db_candidates();
 void try_autoload_index(HWND hwnd);
+
+// ---- star_view.cpp -- the STAR star-field preview surface
+/// Creates the star view (its toolbar and map) as a hidden child of @p parent.
+HWND star_view_create(HWND parent);
+/// Shows @p sf in the star view (copied); nullptr clears it.
+void star_view_set_entry(const StarFieldPreview* sf);
 
 // ---- window_proc.cpp -- the menu and the three window procedures
 HMENU build_menu();
