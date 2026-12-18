@@ -40,9 +40,20 @@ enum class WorldLayer { Terrain = 0, Props, Collision, Water, Foliage, Count };
 ///        props, props beyond WorldMaterialSettings::shaderRange or past
 ///        shaderMaxInstances, and props whose game materials are missing,
 ///        failed or still building -- in the Materials look (stats() counts
-///        them). The sky (set_sky) shows under Materials and Shader only.
-///        Materials after create().
-enum class WorldShading { Geometry, Materials, Shader };
+///        them). InGame (docs/research/map-game-look-plan.md) is the whole
+///        scene on the game's shaders: every static prop in the view's far
+///        plane and frustum, with no range or instance cap (LOD by screen
+///        size, an adaptive draw budget, game materials built as they
+///        stream in); what is not on a game shader yet falls back to the
+///        Materials look, counted in stats() and named in warnings(). The sky
+///        (set_sky) shows under Materials, Shader and InGame. Materials after
+///        create().
+enum class WorldShading { Geometry, Materials, Shader, InGame };
+
+/// @brief True for the shadings that draw with the game's shaders (Shader, InGame).
+inline bool world_shading_uses_game(WorldShading s) {
+    return s == WorldShading::Shader || s == WorldShading::InGame;
+}
 
 /// @brief A free camera in map space (up = -Z). `fwd` and `up` need not be
 ///        unit or exactly perpendicular; the view orthonormalizes them.
@@ -103,8 +114,18 @@ struct WorldViewStats {
     /// submesh has none or failed to build (`shaderNoShader`), or the
     /// placement plays a clip (`shaderAnimated`). `shaderCapped`: in range
     /// but past shaderMaxInstances. All 0 under Geometry and Materials.
+    /// Under InGame there is no range or cap: the counts cover every prop in
+    /// the far plane and frustum, and `shaderOverBudget` counts those past
+    /// the frame's draw budget (GameDrawBudget; drawn in the Materials look).
     int shaderInstances = 0, shaderDraws = 0;
     int shaderPending = 0, shaderNoShader = 0, shaderAnimated = 0, shaderCapped = 0;
+    int shaderOverBudget = 0;
+    /// InGame: the draw budget the next frame runs under, -1 = unlimited.
+    int shaderBudget = -1;
+    /// The built game models' vertex and index buffers, MB (cumulative since set_world).
+    float shaderMB = 0;
+    /// In-game: the env haze slot the game shaders fog with (0 day, 1 night), -1 = no fog.
+    int gameFog = -1;
     /// Models whose game materials are built on the GPU / failed to build
     /// (cumulative since set_world); built submeshes whose shader samples the
     /// light buffer (served by the Shader pass's light pre-pass).
@@ -120,12 +141,24 @@ struct WorldViewStats {
     /// tiles kept by the cull and the instances dropped past
     /// kFoliageMaxVisible. zoneTrees: Collider instances; zoneUnlinked: the
     /// scene's colliders with no tree model (ZoneScatter::collidersUnlinked).
-    /// shaderFoliage: under Shader shading, the foliage instances drawn in
-    /// the Materials look (all of them; 0 otherwise). The foliage counts are
+    /// shaderFoliage: under Shader and In-game shading, the foliage instances
+    /// drawn in the Materials look (Shader: all of them; 0 otherwise);
+    /// shaderFoliageGame: In-game, those drawn with their game shader; of the
+    /// rest, shaderFoliageFading are in their fade band (castlemist's dither),
+    /// shaderFoliagePending wait for their game material, shaderFoliageNoShader have none. The foliage counts are
     /// included in visible, draws and ktris above.
     int foliageInstances = 0, foliagePlaced = 0, foliageVisible = 0, foliageDraws = 0, foliageKtris = 0,
-        foliageTiles = 0, foliageCapped = 0, zoneTrees = 0, zoneUnlinked = 0, shaderFoliage = 0;
+        foliageTiles = 0, foliageCapped = 0, zoneTrees = 0, zoneUnlinked = 0, shaderFoliage = 0, shaderFoliageGame = 0,
+        shaderFoliageFading = 0, shaderFoliagePending = 0, shaderFoliageNoShader = 0;
     float foliageCullMs = 0;   ///< CPU ms of last frame's foliage cull and bucketing
+    /// In-game, last frame: terrain chunks drawn with their game material
+    /// (lo-res AMAT), and those in view that kept the Materials terrain (no
+    /// trace for their AMAT yet, the trace failed, or their textures are
+    /// pending). Both 0 under the other shadings.
+    int terrainGame = 0, terrainGameFallback = 0;
+    /// Terrain AMATs traced (add_terrain_game_materials) / failed, and
+    /// chunks built for the game shaders / failed (cumulative since set_world).
+    int terrainAmats = 0, terrainAmatsFailed = 0, terrainChunksBuilt = 0, terrainChunksFailed = 0;
 };
 
 /// @brief WorldView::bench's frame times, ms: median and max of each.
@@ -254,6 +287,14 @@ public:
     ///        ignored after the first. Does nothing before create() or while
     ///        device_lost(). Call it on the thread that renders.
     void add_game_materials(const std::vector<WorldGameLoad>& batch);
+    /// @brief Records worker-traced terrain AMATs (In-game shading;
+    ///        world_terrain_amats, trace_terrain_game_material): CPU data only;
+    ///        each chunk on that AMAT is built for the game shaders by
+    ///        prepare_shader / render() under In-game. An AMAT already given
+    ///        is ignored; a null `game` counts failed (its chunks keep the
+    ///        Materials terrain). Does nothing before create() or while
+    ///        device_lost(). Call it on the thread that renders.
+    void add_terrain_game_materials(const std::vector<WorldTerrainGameLoad>& batch);
     /// @brief Builds the game-shader GPU state (shaders from a cache by DXBC
     ///        bytes, input layouts, a GVertex buffer, blend states) of models
     ///        with an instance within shaderRange of @p cam, nearest first,

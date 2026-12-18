@@ -20,6 +20,16 @@ struct TerrainUvData {
     float rotation = 0;
 };
 
+/// @brief What the texture at one `texIndexArray` position is, by its token
+///        (TerrainMaterial::texIndexRoles; docs/research/gw2-world-frame.md §4.1).
+enum class TerrainTexRole : uint8_t {
+    Other = 0,   ///< any other token ("ramp", ...), or an entry past texFileArray
+    Color,       ///< "color", "colorb", "colorc", "colord"
+    Normal,      ///< "normal", "normalb", "normalc", "normald"
+    Blend,       ///< the layer 0 page ("blend")
+    Modx,        ///< the layer 1 page ("modx")
+};
+
 /// @brief The textures and blend pages one terrain chunk is painted with
 ///        (docs/research/gw2-world-frame.md §4).
 struct TerrainMaterial {
@@ -46,6 +56,9 @@ struct TerrainMaterial {
     uint8_t tiling[3] = {0, 0, 0};          ///< the chunk's `tiling` bytes as stored (meaning UNPROVEN, §4.4)
     /// texFiles[texIndexArray[j]].fileId by position j; 0 for a page entry or an index past texFileArray.
     std::vector<uint32_t> texIndexFileIds;
+    /// The role of position j, index-aligned with texIndexFileIds. The game's terrain shader binds its
+    /// samplers by position (consistent with the DXBC, UNPROVEN in client code; gw2-world-materials.md §1.1).
+    std::vector<TerrainTexRole> texIndexRoles;
     uint32_t hiResMaterialFileId = 0;       ///< hiResMaterial.materialFile
     bool hasUvData = false;                 ///< the chunk has a non-null `uvData`
     TerrainUvData uvData;                   ///< as stored

@@ -233,6 +233,47 @@ void mapwin_start_sky(HWND wnd, uint64_t gen, std::shared_ptr<Gw2Dat> dat,
     }).detach();
 }
 
+void mapwin_start_terrain_game(HWND wnd, uint64_t gen, std::shared_ptr<Gw2Dat> dat,
+                               std::shared_ptr<const castlemist::world::WorldScene> scene,
+                               std::shared_ptr<MapWinTextureClaims> claims) {
+    std::thread([wnd, gen, dat, scene, claims]() {
+        MapWinLiveThread live;
+        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+        try {
+            auto r = std::make_unique<MapWinShaderMsg>();
+            r->gen = gen;
+            for (const auto& [amat, positions] : castlemist::render::world_terrain_amats(*scene)) {
+                if (cancelled(gen)) return;
+                castlemist::render::WorldTerrainGameLoad l;
+                l.amatFileId = amat;
+                try {
+                    l.game = trace_terrain_game_material(*dat, amat, positions);
+                } catch (...) {
+                    l.game.reset();   // counted as failed
+                }
+                r->terrain.push_back(std::move(l));
+            }
+            // The positional textures the Materials terrain did not decode
+            // (posted with the traces: the chunks build once both are in).
+            for (uint32_t id : castlemist::render::world_terrain_game_texture_ids(*scene)) {
+                if (cancelled(gen)) return;
+                if (!claims || !claims->claim(id)) continue;
+                r->textures.push_back(decode_for_cache(*dat, id));
+            }
+            r->terrainDone = true;
+            post(wnd, WM_APP_MAPWIN_SHADER, gen, std::move(r));
+        } catch (...) {
+            try {   // still tell the window the thread ended
+                auto done = std::make_unique<MapWinShaderMsg>();
+                done->gen = gen;
+                done->terrainDone = true;
+                post(wnd, WM_APP_MAPWIN_SHADER, gen, std::move(done));
+            } catch (...) {
+            }
+        }
+    }).detach();
+}
+
 int mapwin_shader_pool_size(unsigned hw) { return std::max(1, (static_cast<int>(hw) - 1) / 2); }
 
 int mapwin_start_shader_models(HWND wnd, uint64_t gen, std::shared_ptr<Gw2Dat> dat,

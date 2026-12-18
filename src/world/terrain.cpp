@@ -546,6 +546,7 @@ void resolve_terrain_materials(Terrain& t, const castlemist::model::Extractor::M
             mat.uvData.rotation = c.uv.rotation;
         }
         mat.texIndexFileIds.assign(c.texIndices.size(), 0);
+        mat.texIndexRoles.assign(c.texIndices.size(), TerrainTexRole::Other);
         mat.textureFileIds.assign(4, 0);
         mat.normalFileIds.assign(4, 0);
         mat.pickerScale = perPage ? 1.0f / (float)perPage : 0.0f;
@@ -563,13 +564,16 @@ void resolve_terrain_materials(Terrain& t, const castlemist::model::Extractor::M
             mat.texIndexFileIds[j] = tex.fileId;
             const std::string name = token_name(tex.token);
             if (int s = slot_of(name, "color"); s >= 0) {
+                mat.texIndexRoles[j] = TerrainTexRole::Color;
                 mat.textureFileIds[(size_t)s] = tex.fileId;
                 anyColour = anyColour || tex.fileId != 0;
             } else if (int n = slot_of(name, "normal"); n >= 0) {
+                mat.texIndexRoles[j] = TerrainTexRole::Normal;
                 mat.normalFileIds[(size_t)n] = tex.fileId;
             } else if (name == "blend" || name == "modx") {
                 // §4.2: a page reference: no filename, coord in chunks, the PIMG layer.
                 const uint32_t layer = name == "blend" ? 0u : 1u;
+                mat.texIndexRoles[j] = layer == 0 ? TerrainTexRole::Blend : TerrainTexRole::Modx;
                 if (tex.layer != layer || tex.coord[0] != (uint32_t)ch.cx || tex.coord[1] != (uint32_t)ch.cy) {
                     warnings.push_back("terrain materials: " + chunk_name(i, ch) + " '" + name + "' names layer " +
                                        std::to_string(tex.layer) + " coord (" + std::to_string(tex.coord[0]) + ", " +

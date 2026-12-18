@@ -68,6 +68,7 @@ names an address, that is `Gw2-64.exe` with ASLR disabled, imagebase
 | [gw2-terrain-heightmap.md](gw2-terrain-heightmap.md) | the heightmap is chunk-**tiled**, 35x35 verts at stride 32 with 3 overlapping. Read flat, terrain renders as a squeezed wavy mat |
 | [gw2-sky.md](gw2-sky.md) | how GW2 draws its sky: the hemicube skybox, sky layers, the axis map to Unity, and (amendment 2026-10-17) haze, the material card and the approximate sky the Map Window and `--sky-approx` use |
 | [gw2-map-lighting.md](gw2-map-lighting.md) | the per-map env sun and fill rig, and the tone mapping that stopped props blowing out to white |
+| [map-game-look-plan.md](map-game-look-plan.md) | design note for the Map window's In-game mode: what terrain, water, foliage, animated props, fog and sky need on the game's shaders, what is proven, the frame order and the streaming budget |
 
 ## Shaders and the frame
 

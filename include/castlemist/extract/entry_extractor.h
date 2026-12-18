@@ -297,6 +297,20 @@ struct ModelLoadOptions {
 
 /// @brief As the bool overload, with explicit options.
 std::shared_ptr<ModelPreview> load_model_by_fileid(Gw2Dat& dat, uint32_t file_id, const ModelLoadOptions& opts);
+
+/// @brief A terrain chunk material's game shaders, traced like a MODL material's
+///        (the AMAT's default colour effect, no material token): the Map
+///        window's In-game shading draws terrain with them
+///        (docs/research/map-game-look-plan.md, gw2-world-materials.md §2).
+///
+/// Terrain binds its textures by `texIndexArray` position (§1.1), so the trace
+/// is positional: every material sampler's `gameTex` is the position
+/// (0 .. @p positions - 1) whose texture it samples, for the caller to resolve
+/// per chunk; an engine-global slot keeps `gameTex` -1 and its `global` role,
+/// as does a sampler past @p positions. No constants (a terrain material has
+/// none: `constArray` is empty on the test maps). Null when the AMAT does not
+/// load or has no usable colour effect. Thread-safe like load_model_by_fileid.
+std::shared_ptr<const GameMaterial> trace_terrain_game_material(Gw2Dat& dat, uint32_t amatFileId, size_t positions);
 bool texture_full_res();              ///< Current preference.
 /// @}
 

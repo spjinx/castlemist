@@ -24,6 +24,7 @@
 #include <d3d11.h>
 #include <wrl/client.h>
 
+#include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <unordered_map>
@@ -34,13 +35,21 @@
 
 #include "detail/game_uniforms.h"
 #include "detail/math.h"
+#include "world_ingame.h"
 #include "world_materials.h"
 
 namespace castlemist::render {
 
+/// The most LODs a game model keeps: the screen-size rule (game_lod) picks 0..3.
+inline constexpr size_t kGameMaxLods = 4;
+
+
 /// The engine uniforms that change per frame or per instance.
+/// The fog uniforms are per frame too (In-game sets them from the map's haze,
+/// world_ingame.h game_fog_uniforms; Shader leaves them zero, as the static
+/// base uniforms had them).
 enum class GameDyn : uint8_t { World, WorldViewProjection, WorldView, ViewProjection, View, CameraPosition, ScreenDims,
-                               Time, Count };
+                               Time, FogColorNearMinusFar, FogColorFar, FogColorHeight, FogDepthCue, FogParam0, Count };
 
 /// The GameDyn a bgfx uniform name is, or Count for any other.
 GameDyn game_dyn_of(const std::string& name);
@@ -58,6 +67,9 @@ struct GameMatWorld {
     /// 2 grey env cube, 3 white shadow map, 4 far depth). -1 = unbound.
     uint32_t texFile[16] = {};
     int8_t global[16];
+    /// Per-draw textures that are neither a cached fileId nor a stand-in (a
+    /// terrain chunk's solid page, a flat normal): (slot, view), bound last.
+    std::vector<std::pair<int, Microsoft::WRL::ComPtr<ID3D11ShaderResourceView>>> fixedSrv;
     /// The cbuffers: their bytes with every static uniform and material
     /// constant in place, and where the GameDyn values go.
     struct Dyn { uint16_t off; GameDyn var; uint8_t vec4s; };
@@ -80,8 +92,12 @@ struct GameModelWorld {
     std::shared_ptr<const ModelPreview> game;   ///< add(): gameMaterials + texture headers
     Microsoft::WRL::ComPtr<ID3D11Buffer> vb, ib;
     struct Sub { uint32_t first = 0, count = 0, mat = 0; };
-    std::vector<Sub> subs;            ///< LOD0, one per non-empty mesh
+    /// Per LOD, one per non-empty mesh: lodSubs[0] is LOD0 (`indices`), lodSubs[k]
+    /// each mesh's index set k clamped to the sets it has (mesh_bake.cpp flatten's
+    /// packing, so the game pass and the Materials look agree on a LOD).
+    std::vector<std::vector<Sub>> lodSubs;
     std::vector<GameMatWorld> mats;   ///< by ModelMaterialCPU::index
+    UINT stride = sizeof(GVertex);    ///< sizeof(GameTerrainVtx) for a terrain slot
     State state = State::NoData;
     bool built = false;               ///< build() ran (Ready or NoShader)
     bool texturesSettled = false;     ///< every material texture Ready or Failed
@@ -102,7 +118,28 @@ public:
     /// The stand-in textures and the sampler. False on failure.
     bool create(ID3D11Device* dev);
     /// Drops every model's state (set_world); keeps the program cache.
-    void reset(size_t models);
+    /// @p terrainSlots more slots follow the models, one per terrain chunk
+    /// (terrain_slot), drawn by the same functions as a model.
+    void reset(size_t models, size_t terrainSlots = 0);
+    /// The slot of terrain chunk @p chunk (after the models).
+    uint32_t terrain_slot(size_t chunk) const { return static_cast<uint32_t>(terrainBase_ + chunk); }
+    /// Whether terrain slot @p slot was built (Waiting, Ready or NoShader).
+    bool terrain_built(uint32_t slot) const { return slot < models_.size() && models_[slot].built; }
+    /// Builds terrain slot @p slot from its AMAT's positional trace @p c
+    /// (trace_terrain_game_material): material sampler at position j binds
+    /// @p posOverride[j] when set, else @p posFileIds[j] from the texture
+    /// cache (0: grey). One LOD; the vertices @p verts and the chunk's index
+    /// buffer @p ib (@p ibCount indices, shared, not copied). NoShader when
+    /// the material fails to build or its VS reads past GameTerrainVtx.
+    void build_terrain(ID3D11Device* dev, uint32_t slot, const GameMaterial& c, const std::vector<uint32_t>& posFileIds,
+                       const std::vector<Microsoft::WRL::ComPtr<ID3D11ShaderResourceView>>& posOverride,
+                       const std::vector<GameTerrainVtx>& verts, ID3D11Buffer* ib, uint32_t ibCount,
+                       const GameVals& vals);
+    /// Terrain slot @p slot's state: NoData before build_terrain, Waiting
+    /// until its cached textures settle in @p tex, then Ready or NoShader.
+    GameModelWorld::State terrain_state(uint32_t slot, const TextureCache& tex);
+    int terrain_built_count() const { return terrainBuilt_; }
+    int terrain_failed_count() const { return terrainFailed_; }
     /// Some built game material scrolls a UV set: the view needs frames while Motion runs.
     bool scrolls() const { return scrolls_; }
     /// Records a traced model; false when @p m is out of range or already had data.
@@ -121,38 +158,50 @@ public:
     void begin_frame(const GameFrame& f) { frame_ = f; }
     /// Binds the shared sampler on slots 0-15 and the topology.
     void bind_common(ID3D11DeviceContext* ctx);
-    /// Draws instance @p world of Ready model @p m: the opaque submeshes
-    /// (@p blendedPass false) or the blended ones. Returns draw calls, adds
-    /// triangles to @p tris.
+    /// Draws instance @p world of Ready model @p m at LOD @p lod (clamped to
+    /// its LODs): the opaque submeshes (@p blendedPass false) or the blended
+    /// ones. Returns draw calls, adds triangles to @p tris.
     int draw_instance(ID3D11Device* dev, ID3D11DeviceContext* ctx, uint32_t m, const Mat4& world, bool blendedPass,
                       const TextureCache& tex, ID3D11DepthStencilState* dss, ID3D11DepthStencilState* dssNoWrite,
-                      size_t& tris);
+                      size_t& tris, int lod = 0);
     /// Compiles the light pre-pass (kNormalGBuffer, kLightAccum). False on failure.
     bool create_prepass(ID3D11Device* dev);
     /// (Re)creates the pre-pass targets at @p w x @p h; false on failure
     /// (the pass then binds the grey stand-in).
     bool resize_prepass(ID3D11Device* dev, int w, int h);
-    /// The light pre-pass over the opaque submeshes of @p insts (model,
-    /// world) using @p dsv (cleared here): fills the light buffer the draws
-    /// then bind at their global-1 slots. @p vals carries the SH rig. Leaves
-    /// the context's targets unbound.
-    void light_prepass(ID3D11DeviceContext* ctx, const std::vector<std::pair<uint32_t, const Mat4*>>& insts,
+    /// One instance of the light pre-pass: model, world, LOD.
+    struct PrepassInst {
+        uint32_t m = 0;
+        const Mat4* world = nullptr;
+        int lod = 0;
+    };
+    /// The light pre-pass over the opaque submeshes of @p insts using @p dsv
+    /// (cleared here): fills the light buffer the draws then bind at their
+    /// global-1 slots. @p vals carries the SH rig. Leaves the context's
+    /// targets unbound.
+    void light_prepass(ID3D11DeviceContext* ctx, const std::vector<PrepassInst>& insts,
                        ID3D11DepthStencilView* dsv, ID3D11DepthStencilState* dss, ID3D11RasterizerState* rs,
                        const TextureCache& tex, const GameVals& vals, int w, int h);
     /// Forgets the frame's light buffer (the next draws bind the stand-in).
     void clear_light() { lightValid_ = false; }
-    /// Draws the opaque submeshes of Ready model @p m for every world in
-    /// @p worlds: each material is bound once, then per instance only the
-    /// cbuffers that read per-instance values are rewritten. Returns draw calls.
+    /// Draws the opaque submeshes of Ready model @p m at LOD @p lod for every
+    /// world in @p worlds: each material is bound once, then per instance only
+    /// the cbuffers that read per-instance values are rewritten. Returns draw calls.
     int draw_opaque_group(ID3D11Device* dev, ID3D11DeviceContext* ctx, uint32_t m, const std::vector<const Mat4*>& worlds,
-                          const TextureCache& tex, ID3D11DepthStencilState* dss, size_t& tris);
+                          const TextureCache& tex, ID3D11DepthStencilState* dss, size_t& tris, int lod = 0);
     /// Whether Ready model @p m has any blended submesh.
     bool has_blended(uint32_t m) const;
+    /// How many LODs Ready model @p m has (0 when it is not built).
+    int lod_count(uint32_t m) const;
+    /// Draw calls one instance of Ready model @p m costs at LOD @p lod (both passes).
+    int draws_per_instance(uint32_t m, int lod) const;
 
     int models_built() const { return built_; }
     int models_failed() const { return failed_; }
     int programs() const { return static_cast<int>(vs_.size() + ps_.size()); }
     int light_stand_ins() const { return lightStandIns_; }
+    /// Bytes of the built models' vertex and index buffers (cumulative since reset()).
+    size_t gpu_bytes() const { return gpuBytes_; }
 
 private:
     bool build_mat(ID3D11Device* dev, const GameMaterial& c, const ModelPreview& game, const GameVals& vals,
@@ -165,6 +214,10 @@ private:
                        const TextureCache& tex);
     /// inst_ for one instance.
     void set_instance(const Mat4& world);
+    /// @p m's submeshes at LOD @p lod, clamped to its LODs (null when it has none).
+    const std::vector<GameModelWorld::Sub>* subs_at(uint32_t m, int lod) const;
+    /// Ready once every cached texture of @p g's materials settled (state()'s rule).
+    GameModelWorld::State settle(GameModelWorld& g, const TextureCache& tex);
 
     std::vector<GameModelWorld> models_;
     std::unordered_map<uint64_t, Microsoft::WRL::ComPtr<ID3D11VertexShader>> vs_;
@@ -187,6 +240,9 @@ private:
     float inst_[3][16] = {};   ///< World, WorldViewProjection, WorldView of the instance being drawn
     std::vector<uint8_t> scratch_;
     int built_ = 0, failed_ = 0, lightStandIns_ = 0;
+    int terrainBuilt_ = 0, terrainFailed_ = 0;
+    size_t terrainBase_ = 0;
+    size_t gpuBytes_ = 0;
 };
 
 } // namespace castlemist::render

@@ -17,6 +17,7 @@
 #include "castlemist/world/world_scene.h"
 
 struct ModelPreview;   // castlemist/extract/model_types.h
+struct GameMaterial;   // castlemist/extract/model_types.h
 
 namespace castlemist::render {
 
@@ -55,6 +56,11 @@ struct WorldMaterialSettings {
     /// instance per call: the map's instanced Materials pass draws the rest.
     float shaderRange = 6000;
     int shaderMaxInstances = 1500;
+    /// castlemist's choice (In-game shading, map-game-look-plan.md §3): the UI
+    /// thread's frame time (ms, CPU) the adaptive draw budget aims at; <= 0
+    /// turns the budget off (every candidate draws with its game shader).
+    /// Neither shaderRange nor shaderMaxInstances applies under In-game.
+    float inGameTargetMs = 16;
 };
 
 /// @brief The terrain and water textures of @p s, for the terrain-texture
@@ -64,6 +70,12 @@ struct WorldMaterialSettings {
 ///        `environment.water[light.presetIndex].textureFileIds[cfg.waterBumpTextureIndex]`
 ///        when it exists. No Direct3D; safe on any thread.
 std::vector<uint32_t> world_texture_ids(const castlemist::world::WorldScene& s, const WorldMaterialSettings& cfg);
+
+/// @brief The textures In-game terrain binds by position: every nonzero
+///        `texIndexFileIds` entry of a resolved chunk, deduplicated, in chunk
+///        order (the AMAT may sample more than the Materials slots, e.g. Spirit
+///        Vale's "ramp"). No Direct3D; safe on any thread.
+std::vector<uint32_t> world_terrain_game_texture_ids(const castlemist::world::WorldScene& s);
 
 /// @brief One streamed model, ready for WorldView::add_models.
 ///
@@ -113,6 +125,19 @@ struct WorldGameLoad {
     uint32_t model = 0;                        ///< index into WorldScene::models
     std::shared_ptr<const ModelPreview> game;
 };
+
+/// @brief One terrain AMAT's game shaders for WorldView::add_terrain_game_materials
+///        (In-game shading): trace_terrain_game_material's positional trace.
+struct WorldTerrainGameLoad {
+    uint32_t amatFileId = 0;                    ///< a chunk's loResMaterial.materialFile
+    std::shared_ptr<const GameMaterial> game;   ///< null = the trace failed
+};
+
+/// @brief The terrain AMATs In-game shading traces: each distinct
+///        `materialFileId` (loResMaterial) of a resolved chunk with the most
+///        `texIndexFileIds` positions any of its chunks has, ascending by AMAT.
+///        No Direct3D; safe on any thread.
+std::vector<std::pair<uint32_t, size_t>> world_terrain_amats(const castlemist::world::WorldScene& s);
 
 /// @brief prepare_world_model (flatten, AO bake, MatVtx, per-submesh ranges,
 ///        SkinVtx when @p withSkin) on a shared, immutable result. Touches no

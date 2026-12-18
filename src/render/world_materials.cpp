@@ -14,6 +14,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <map>
 #include <string>
 #include <unordered_set>
 #include <vector>
@@ -101,6 +102,28 @@ std::vector<uint32_t> world_texture_ids(const castlemist::world::WorldScene& s, 
         if (static_cast<size_t>(ti) < tex.size()) take(tex[static_cast<size_t>(ti)]);
     }
     return out;
+}
+
+std::vector<uint32_t> world_terrain_game_texture_ids(const castlemist::world::WorldScene& s) {
+    std::vector<uint32_t> out;
+    std::unordered_set<uint32_t> seen;
+    for (const castlemist::world::TerrainChunk& c : s.terrain.chunks) {
+        if (!c.material.resolved) continue;
+        for (uint32_t id : c.material.texIndexFileIds)
+            if (id && seen.insert(id).second) out.push_back(id);
+    }
+    return out;
+}
+
+std::vector<std::pair<uint32_t, size_t>> world_terrain_amats(const castlemist::world::WorldScene& s) {
+    std::map<uint32_t, size_t> amats;
+    for (const castlemist::world::TerrainChunk& c : s.terrain.chunks) {
+        const castlemist::world::TerrainMaterial& m = c.material;
+        if (!m.resolved || m.materialFileId == 0 || m.texIndexFileIds.empty()) continue;
+        size_t& n = amats[m.materialFileId];
+        n = std::max(n, m.texIndexFileIds.size());
+    }
+    return {amats.begin(), amats.end()};
 }
 
 std::vector<std::string> material_setting_warnings(const WorldMaterialSettings& s) {

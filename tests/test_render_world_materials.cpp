@@ -250,6 +250,32 @@ CM_TEST(world_materials, chunk_albedo_matches_cpu_bake) {
     CHECK_FALSE(v.capture_chunk_albedo(0, 0, out));    // no size
 }
 
+CM_TEST(world_materials, terrain_amats_and_positional_textures) {
+    castlemist::world::WorldScene s;
+    auto chunk = [](bool resolved, uint32_t amat, std::vector<uint32_t> pos) {
+        castlemist::world::TerrainChunk c;
+        c.material.resolved = resolved;
+        c.material.materialFileId = amat;
+        c.material.texIndexFileIds = std::move(pos);
+        return c;
+    };
+    s.terrain.chunks.push_back(chunk(true, 187795, {11, 0, 12}));
+    s.terrain.chunks.push_back(chunk(true, 187795, {11, 0, 12, 13, 14}));   // more positions: 5
+    s.terrain.chunks.push_back(chunk(true, 1151160, {15}));
+    s.terrain.chunks.push_back(chunk(false, 999, {16}));                    // unresolved: neither
+    s.terrain.chunks.push_back(chunk(true, 0, {17}));                       // no AMAT: not traced
+    s.terrain.chunks.push_back(chunk(true, 188000, {}));                    // no positions: not traced
+    const auto amats = world_terrain_amats(s);
+    CHECK_EQ(amats.size(), size_t(2));
+    CHECK(amats[0] == (std::pair<uint32_t, size_t>(187795, 5)));
+    CHECK(amats[1] == (std::pair<uint32_t, size_t>(1151160, 1)));
+    // The positional textures: resolved chunks' nonzero entries, once each, in chunk order.
+    const std::vector<uint32_t> want = {11, 12, 13, 14, 15, 17};
+    CHECK(world_terrain_game_texture_ids(s) == want);
+    // The Materials texture list does not take them (In-game decodes its own).
+    for (uint32_t id : world_texture_ids(s, WorldMaterialSettings{})) CHECK(id != 13 && id != 14);
+}
+
 CM_TEST(world_materials, unresolved_chunk_draws_ao_look) {
     HWND wnd = hidden_window(64, 64);
     if (!wnd) SKIP_NO_DEVICE("no window");

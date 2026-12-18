@@ -9,6 +9,7 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <string>
 #include <thread>
 
 using namespace castlemist::ui;
@@ -209,6 +210,56 @@ CM_TEST(map_window, shading_from_text) {
     CHECK(mapwin_shading_from_text("materials") == WorldShading::Materials);
     CHECK(mapwin_shading_from_text("") == WorldShading::Materials);
     CHECK(mapwin_shading_from_text("shaders") == WorldShading::Materials);
+    CHECK(mapwin_shading_from_text("ingame") == WorldShading::InGame);
+    CHECK(mapwin_shading_from_text("In-Game") == WorldShading::InGame);
+    CHECK(mapwin_shading_from_text("in game") == WorldShading::Materials);
+}
+
+CM_TEST(map_window, shading_names) {
+    using castlemist::render::WorldShading;
+    CHECK(std::string(mapwin_shading_name(WorldShading::Geometry)) == "geometry");
+    CHECK(std::string(mapwin_shading_name(WorldShading::Materials)) == "materials");
+    CHECK(std::string(mapwin_shading_name(WorldShading::Shader)) == "shader");
+    CHECK(std::string(mapwin_shading_name(WorldShading::InGame)) == "ingame");
+    // The name reads back as the same shading.
+    for (WorldShading s : {WorldShading::Geometry, WorldShading::Materials, WorldShading::Shader, WorldShading::InGame})
+        CHECK(mapwin_shading_from_text(mapwin_shading_name(s)) == s);
+    CHECK(castlemist::render::world_shading_uses_game(WorldShading::Shader));
+    CHECK(castlemist::render::world_shading_uses_game(WorldShading::InGame));
+    CHECK(!castlemist::render::world_shading_uses_game(WorldShading::Materials));
+    CHECK(!castlemist::render::world_shading_uses_game(WorldShading::Geometry));
+}
+
+CM_TEST(map_window, ingame_status_text) {
+    using castlemist::render::WorldShading;
+    castlemist::render::WorldViewStats st;
+    st.shaderInstances = 1134;
+    st.shaderDraws = 2564;
+    st.shaderMB = 270.6f;
+    CHECK(mapwin_shader_status(WorldShading::InGame, st) == L"in-game 1134 inst, 2564 draws, game 271 MB");
+    st.shaderBudget = 2564;
+    st.shaderOverBudget = 838;
+    st.shaderNoShader = 41;
+    st.shaderAnimated = 54;
+    CHECK(mapwin_shader_status(WorldShading::InGame, st) ==
+          L"in-game 1134 inst, 2564 draws, budget 2564 (933 to Materials: 0 pending, 41 no shader, 54 animated, "
+          L"838 over budget), game 271 MB");
+    // Terrain: the chunks in view on their game material, then failed AMATs.
+    castlemist::render::WorldViewStats t;
+    t.shaderMB = 12.0f;
+    t.terrainGame = 40;
+    t.terrainGameFallback = 2;
+    CHECK(mapwin_shader_status(WorldShading::InGame, t) == L"in-game 0 inst, 0 draws, terrain 40/42 chunks, game 12 MB");
+    t.shaderFoliageGame = 7;
+    CHECK(mapwin_shader_status(WorldShading::InGame, t) ==
+          L"in-game 0 inst, 0 draws, foliage 7, terrain 40/42 chunks, game 12 MB");
+    t.shaderFoliageGame = 0;
+    t.terrainAmatsFailed = 1;
+    CHECK(mapwin_shader_status(WorldShading::InGame, t) ==
+          L"in-game 0 inst, 0 draws, terrain 40/42 chunks (1 terrain AMAT failed), game 12 MB");
+    // The Shader text is unchanged by the In-game counts.
+    st.shaderPending = st.shaderNoShader = st.shaderAnimated = 0;
+    CHECK(mapwin_shader_status(WorldShading::Shader, st) == L"shader 1134 inst");
 }
 
 CM_TEST(map_window, shader_status_text) {
@@ -283,4 +334,86 @@ CM_TEST(map_window, clock_step) {
     CHECK(std::fabs(mapwin_clock_step(1.0, 0.05f, true) - 1.05) < 1e-6);
     CHECK(std::fabs(mapwin_clock_step(1.0, 5.0f, true) - 1.1) < 1e-6);   // a stall adds at most 0.1
     CHECK(mapwin_clock_step(1.0, -2.0f, true) == 1.0);                    // negative dt is 0
+}
+
+// Walk mode looks like a person turning their head: yaw about WORLD up, pitch
+// clamped short of vertical, and never any roll. Fly mode's free look lets
+// circles of the mouse build up roll, which tipped the whole view in walk mode.
+CM_TEST(map_window, walk_mouse_circles_never_roll) {
+    FlyState s = make_state();
+    s.fwd[0] = 1; s.fwd[1] = 0; s.fwd[2] = 0;
+    s.up[0] = 0; s.up[1] = 0; s.up[2] = -1;
+    // Hundreds of small circles: the motion that rolled the free-look camera.
+    for (int i = 0; i < 4000; ++i) {
+        const float a = static_cast<float>(i) * 0.3f;
+        walk_mouse(s, 12 * std::cos(a), 12 * std::sin(a));
+        float right[3];
+        fly_right(s, right);
+        CHECK_NEAR(right[2], 0.0f, 1e-4);   // right stays horizontal: no roll
+        CHECK(s.up[2] < 0);                 // camera up stays on the world-up side
+        CHECK_NEAR(len3(s.fwd), 1.0f, 1e-4);
+        CHECK_NEAR(dot3(s.fwd, s.up), 0.0f, 1e-4);
+    }
+    // The same circles in fly mode do roll, which is why walk needs its own look.
+    FlyState f = make_state();
+    f.fwd[0] = 1; f.fwd[1] = 0; f.fwd[2] = 0;
+    f.up[0] = 0; f.up[1] = 0; f.up[2] = -1;
+    for (int i = 0; i < 4000; ++i) {
+        const float a = static_cast<float>(i) * 0.3f;
+        fly_mouse(f, 12 * std::cos(a), 12 * std::sin(a));
+    }
+    float fr[3];
+    fly_right(f, fr);
+    CHECK(std::fabs(fr[2]) > 0.05f);
+}
+
+CM_TEST(map_window, walk_mouse_turns_like_fly_and_clamps_pitch) {
+    FlyState s = make_state();
+    s.fwd[0] = 1; s.fwd[1] = 0; s.fwd[2] = 0;
+    s.up[0] = 0; s.up[1] = 0; s.up[2] = -1;
+    float right[3];
+    fly_right(s, right);
+    walk_mouse(s, 50, 0);
+    CHECK(dot3(s.fwd, right) > 0.1f);   // drag right turns right
+    CHECK_NEAR(s.fwd[2], 0, 1e-4);
+    walk_mouse(s, 0, 40);
+    CHECK(s.fwd[2] > 0.05f);            // drag down looks down (+Z is down)
+    // Far past vertical either way: pitch stops short of straight down/up, no flip.
+    for (int i = 0; i < 400; ++i) walk_mouse(s, 0, 20);
+    CHECK(s.fwd[2] < 0.999f);
+    CHECK(s.fwd[2] > 0.99f);
+    CHECK(s.up[2] < 0);
+    for (int i = 0; i < 800; ++i) walk_mouse(s, 0, -20);
+    CHECK(s.fwd[2] > -0.999f);
+    CHECK(s.fwd[2] < -0.99f);
+    CHECK(s.up[2] < 0);
+}
+
+CM_TEST(map_window, level_roll_keeps_heading_and_pitch) {
+    FlyState s = make_state();
+    // A rolled, pitched fly camera: forward 30 degrees down toward +X, rolled 40 degrees.
+    const float p = 30.0f * 3.14159265f / 180.0f;
+    s.fwd[0] = std::cos(p); s.fwd[1] = 0; s.fwd[2] = std::sin(p);
+    s.up[0] = std::sin(p); s.up[1] = 0; s.up[2] = -std::cos(p);
+    fly_mouse(s, 0, 0);
+    const float before[3] = {s.fwd[0], s.fwd[1], s.fwd[2]};
+    // Roll it: rotate up about forward.
+    const float c = std::cos(0.7f), sn = std::sin(0.7f);
+    float right[3];
+    fly_right(s, right);
+    for (int k = 0; k < 3; ++k) s.up[k] = s.up[k] * c + right[k] * sn;
+    level_roll(s);
+    fly_right(s, right);
+    CHECK_NEAR(right[2], 0.0f, 1e-4);
+    CHECK(s.up[2] < 0);
+    CHECK(dot3(s.fwd, before) > 0.9999f);
+    // Straight down: heading is lost, but the basis stays valid.
+    FlyState d = make_state();
+    d.fwd[0] = 0; d.fwd[1] = 0; d.fwd[2] = 1;
+    d.up[0] = 1; d.up[1] = 0; d.up[2] = 0;
+    level_roll(d);
+    CHECK_NEAR(len3(d.fwd), 1.0f, 1e-4);
+    CHECK_NEAR(len3(d.up), 1.0f, 1e-4);
+    CHECK_NEAR(dot3(d.fwd, d.up), 0.0f, 1e-4);
+    CHECK(d.fwd[2] < 0.999f);
 }

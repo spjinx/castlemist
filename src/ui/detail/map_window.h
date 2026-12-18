@@ -51,6 +51,16 @@ bool fly_step(FlyState& s, const bool keys[8], float dt);
 ///        No clamp: the view rotates through vertical without flipping.
 void fly_mouse(FlyState& s, float dx, float dy);
 
+/// @brief Walk-mode mouse look: yaw about WORLD up, pitch about the camera
+///        right, clamped to 85 degrees above or below the horizon, and no roll
+///        (right stays horizontal). Same sensitivity and directions as
+///        fly_mouse. Circling the mouse cannot tip the view.
+void walk_mouse(FlyState& s, float dx, float dy);
+
+/// @brief Removes roll and clamps pitch to walk mode's 85 degrees, keeping the
+///        heading (from `up` when looking straight down or up).
+void level_roll(FlyState& s);
+
 /// @brief Wheel: speed *= 1.25^notches, clamped to [1, 200000].
 void fly_adjust_speed(FlyState& s, float notches);
 
@@ -68,7 +78,11 @@ struct MapWinHeadless {
     std::string statsPath;
     HWND quitWindow = nullptr;
     bool geometry = false;        ///< GW2_MAPWIN_SHADING=geometry
-    bool shader = false;          ///< GW2_MAPWIN_SHADING=shader (waits for the shader pool too)
+    bool shader = false;          ///< GW2_MAPWIN_SHADING=shader or ingame (waits for the shader pool too)
+    bool inGame = false;          ///< GW2_MAPWIN_SHADING=ingame: In-game shading
+    /// GW2_MAPWIN_INGAME_TARGET_MS: WorldMaterialSettings::inGameTargetMs
+    /// (0 = no draw budget); < 0 keeps the default.
+    float inGameTargetMs = -1;
     /// GW2_MAPWIN_SKY=day|night|off and/or approx|proven (comma separated,
     /// parse_world_sky): the sky's time of day (Day when unset) and which bake
     /// it shows (the approximate sky when unset).
@@ -113,12 +127,22 @@ int mapwin_foliage_from_text(const std::string& text);
 std::wstring mapwin_foliage_status(const castlemist::render::WorldViewStats& st);
 
 /// @brief GW2_MAPWIN_SHADING's value: "geometry" -> Geometry, "shader" ->
-///        Shader (any case); anything else -> Materials.
+///        Shader, "ingame" or "in-game" -> InGame (any case); anything else
+///        -> Materials.
 castlemist::render::WorldShading mapwin_shading_from_text(const std::string& text);
+
+/// @brief The stats line's name of @p s: "geometry", "materials", "shader", "ingame".
+const char* mapwin_shading_name(castlemist::render::WorldShading s);
 
 /// @brief Status-line text for Shader shading: L"shader %d inst" and, when
 ///        any fell back, L" (%d to Materials: %d pending, %d no shader, %d
-///        animated, %d over cap)"; empty unless @p shading is Shader.
+///        animated, %d over cap)". For InGame: L"in-game %d inst, %d draws"
+///        plus L", budget %d" while the draw budget holds some back, then
+///        the fallbacks L" (%d to Materials: %d pending, %d no shader, %d
+///        animated, %d over budget)", then L", foliage %d" (game-drawn
+///        foliage), L", terrain %d/%d chunks" and L" (%d terrain AMAT failed)"
+///        when there are any, then L", game %.0f MB". Empty for
+///        Geometry and Materials.
 std::wstring mapwin_shader_status(castlemist::render::WorldShading shading, const castlemist::render::WorldViewStats& st);
 
 /// @brief Levels @p c: forward loses its vertical (z) part and up becomes

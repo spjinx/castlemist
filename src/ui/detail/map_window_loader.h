@@ -169,9 +169,23 @@ struct MapWinSkyMsg {
 struct MapWinShaderMsg {
     uint64_t gen = 0;
     std::vector<castlemist::render::WorldGameLoad> batch;
+    /// In-game: the terrain thread's positional AMAT traces (mapwin_start_terrain_game), in one post.
+    std::vector<castlemist::render::WorldTerrainGameLoad> terrain;
+    bool terrainDone = false;   ///< the terrain thread's post (it may carry no AMAT)
     std::vector<std::shared_ptr<const CappedTexture>> textures;
     bool workerDone = false;
 };
+
+/// @brief Starts the terrain thread (In-game shading): traces each distinct
+///        terrain AMAT of @p scene (world_terrain_amats) with
+///        trace_terrain_game_material and posts them all in one
+///        WM_APP_MAPWIN_SHADER (`terrain`, never `workerDone`), with the
+///        world_terrain_game_texture_ids it claim()s from @p claims, decoded.
+///        A failed trace is delivered null (counted, its chunks keep the
+///        Materials terrain).
+void mapwin_start_terrain_game(HWND wnd, uint64_t gen, std::shared_ptr<Gw2Dat> dat,
+                               std::shared_ptr<const castlemist::world::WorldScene> scene,
+                               std::shared_ptr<MapWinTextureClaims> claims);
 
 /// @brief Equirect width of the Map window's sky (height = width / 2).
 inline constexpr int kMapWinSkyWidth = 2048;

@@ -799,3 +799,25 @@ std::shared_ptr<ModelPreview> load_model_by_fileid(Gw2Dat& dat, uint32_t file_id
     if (bytes.empty()) return nullptr;
     return castlemist::extract::build_model_preview(bytes, dat, *tpl, opts);
 }
+
+std::shared_ptr<const GameMaterial> trace_terrain_game_material(Gw2Dat& dat, uint32_t amatFileId, size_t positions) {
+    if (amatFileId == 0 || positions == 0 || positions > 255) return nullptr;
+    auto tpl = castlemist::tpl::get_or_auto_load();
+    if (!tpl) return nullptr;
+    // A stand-in MODL material: texture j has the made-up fileId j + 1, which
+    // the callback maps back to position j (the chunk's own fileIds are
+    // resolved by the caller, per chunk).
+    castlemist::model::Material m;
+    m.materialFile = amatFileId;
+    m.textures.resize(positions);
+    for (size_t j = 0; j < positions; ++j) m.textures[j].fileId = static_cast<uint32_t>(j + 1);
+    try {
+        GameMaterial g = castlemist::extract::extract_game_material(
+            dat, *tpl, m, [](uint32_t fid) { return static_cast<int>(fid) - 1; }, false);
+        if (!g.ok) return nullptr;
+        g.source.reset();   // the stand-in material means nothing to a reader
+        return std::make_shared<const GameMaterial>(std::move(g));
+    } catch (const std::exception&) {
+        return nullptr;
+    }
+}

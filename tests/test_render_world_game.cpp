@@ -3,23 +3,33 @@
 ///        it shares with the main renderer, and (device tests) the game-shader
 ///        prop pass and its fallbacks.
 
+#include "gw2_fixture.h"
 #include "test_framework.h"
 #include "render_view_device.h"
 
+#include "castlemist/extract/entry_extractor.h"
 #include "castlemist/extract/model_types.h"
 #include "castlemist/native/gw2model.hpp"
+#include "castlemist/render/world_foliage_grid.h"
+#include "castlemist/render/world_prep.h"
+#include "castlemist/render/world_sky.h"
 #include "castlemist/render/world_view.h"
+#include "castlemist/world/load_world.h"
+#include "castlemist/world/terrain.h"
 
 #include "detail/game_uniforms.h"
 #include "detail/light_calib.h"
 #include "world_game.h"
+#include "world_ingame.h"
 
 #include <d3dcompiler.h>
 #include <wrl/client.h>
 
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <set>
 #include <memory>
 #include <string>
 #include <vector>
@@ -193,6 +203,8 @@ CM_TEST(world_game, dynamic_uniform_names) {
     CHECK(game_dyn_of("WorldViewProjection") == GameDyn::WorldViewProjection);
     CHECK(game_dyn_of("ScreenDims") == GameDyn::ScreenDims);
     CHECK(game_dyn_of("shSun") == GameDyn::Count);   // static: the env rig
+    CHECK(game_dyn_of("FogParam0") == GameDyn::FogParam0);   // per frame: In-game's haze
+    CHECK(game_dyn_of("FogColorFar") == GameDyn::FogColorFar);
 }
 
 // ---------------------------------------------------------------------------
@@ -419,6 +431,338 @@ CM_TEST(world_game, unusable_game_material_falls_back) {
     CHECK_EQ(v2.stats().shaderNoShader, 1);
 }
 
+// In-game: no range and no instance cap (map-game-look-plan.md §3), only the
+// view's far plane; the Shader pass's settings do not apply.
+CM_TEST(world_game, ingame_draws_past_the_shader_range_and_cap) {
+    const int W = 160, H = 120;
+    HWND wnd = game_window(W, H);
+    if (!wnd) SKIP_NO_DEVICE("no window");
+    struct Closer { HWND h; ~Closer() { DestroyWindow(h); } } closer{wnd};
+    WorldView v;
+    CREATE_VIEW_OR_SKIP(v, wnd);
+    // A 4000-unit cube 10000 units east: past shaderRange (6000).
+    castlemist::world::WorldScene s = one_prop(10000);
+    s.props[0].world[0] = s.props[0].world[5] = s.props[0].world[10] = 40;
+    s.props[0].scale = 40;
+    v.set_world(s);
+    v.add_models({{0u, plain_cube()}});
+    v.add_textures({white_701()});
+    v.add_game_materials({{0u, game_cube()}});
+    WorldCamera cam;
+    cam.farDist = 20000;
+
+    v.set_shading(WorldShading::Shader);
+    v.render(cam);
+    CHECK_EQ(v.stats().shaderInstances, 0);
+    CHECK_EQ(v.stats().shaderPending + v.stats().shaderCapped, 0);   // out of range: not a candidate
+    CHECK_EQ(v.stats().shaderOverBudget, 0);
+    CHECK_EQ(v.stats().shaderBudget, -1);
+
+    v.set_shading(WorldShading::InGame);
+    CHECK_EQ(v.prepare_shader(cam, 0), 0);
+    WorldMaterialSettings ms = v.material_settings();
+    ms.shaderMaxInstances = 0;   // the Shader cap: ignored by In-game
+    ms.shaderRange = 100;
+    v.set_material_settings(ms);
+    v.render(cam);
+    CHECK_EQ(v.stats().shaderInstances, 1);
+    CHECK_EQ(v.stats().shaderDraws, 1);
+    CHECK_EQ(v.stats().shaderCapped, 0);
+    CHECK_EQ(v.stats().shaderBudget, -1);   // one draw: well under any budget
+    CHECK(v.stats().shaderMB > 0);
+    int px[3];
+    CHECK(centre_pixel(v, W, H, px));
+    CHECK_NEAR(px[0], 128, 2);
+    CHECK_EQ(px[1], 255);
+    CHECK_NEAR(px[2], 64, 2);
+
+    // Beyond the far plane: neither drawn nor counted.
+    cam.farDist = 5000;
+    v.render(cam);
+    CHECK_EQ(v.stats().shaderInstances, 0);
+    CHECK_EQ(v.stats().shaderPending + v.stats().shaderNoShader + v.stats().shaderOverBudget, 0);
+}
+
+// In-game draws a far instance at a coarser LOD: here a second mesh whose LOD1
+// index set is empty, so the far instance costs one draw instead of two.
+CM_TEST(world_game, ingame_far_instance_uses_its_lod) {
+    HWND wnd = game_window(160, 120);
+    if (!wnd) SKIP_NO_DEVICE("no window");
+    struct Closer { HWND h; ~Closer() { DestroyWindow(h); } } closer{wnd};
+    auto two = std::make_shared<ModelPreview>(*plain_cube());
+    ModelMeshCPU second = two->meshes[0];
+    second.lodIndices = {std::vector<uint32_t>{}};
+    two->meshes[0].lodIndices = {two->meshes[0].indices};
+    two->meshes.push_back(second);
+    for (float x : {300.0f, 4000.0f}) {
+        WorldView v;
+        if (x == 300.0f) {
+            CREATE_VIEW_OR_SKIP(v, wnd);
+        } else {
+            RECREATE_VIEW(v, wnd);
+        }
+        v.set_world(one_prop(x));
+        v.add_models({{0u, two}});
+        v.add_textures({white_701()});
+        v.add_game_materials({{0u, game_cube()}});
+        v.set_shading(WorldShading::InGame);
+        WorldCamera cam;
+        cam.farDist = 20000;
+        CHECK_EQ(v.prepare_shader(cam, 0), 0);
+        v.render(cam);
+        CHECK_EQ(v.stats().shaderInstances, 1);
+        // radius 86.6: 0.29 of the distance at 300 (LOD 0), 0.02 at 4000 (LOD 1 of 2).
+        CHECK_EQ(v.stats().shaderDraws, x == 300.0f ? 2 : 1);
+    }
+}
+
+// ---- In-game terrain: a chunk on its AMAT's game shaders --------------------------
+
+namespace {
+
+/// A positional terrain trace (trace_terrain_game_material's shape): kGameVS /
+/// kGamePS, the PS's t0 sampling position 0.
+std::shared_ptr<const GameMaterial> terrain_amat(bool ok = true) {
+    auto m = std::make_shared<GameMaterial>();
+    m->ok = ok;
+    m->vsDXBC = compile(kGameVS, "VSMain", "vs_5_0");
+    m->psDXBC = compile(kGamePS, "PSMain", "ps_5_0");
+    m->vsUniforms = {{"WorldViewProjection", 4, 0, 0, 4}};
+    m->psUniforms = {{"tintc", 2, 1, 0, 1}};
+    GameConstOverride c;
+    c.byteOff = 0;
+    c.value[0] = 0.5f; c.value[1] = 1.0f; c.value[2] = 0.25f; c.value[3] = 1.0f;
+    m->psConsts = {c};
+    GameSamplerCPU smp;
+    smp.slot = 0;
+    smp.gameTex = 0;
+    m->samplers = {smp};
+    return m;
+}
+
+/// One flat 17x17 chunk over (0,0)-(1600,1600) on AMAT 187795: position 0 is
+/// the colour texture 701, position 1 the blend page (a solid colour here).
+castlemist::world::WorldScene terrain_scene() {
+    castlemist::world::WorldScene s;
+    s.terrain.present = true;
+    s.terrain.chunksX = s.terrain.chunksY = 1;
+    castlemist::world::TerrainChunk c;
+    c.rect[0] = 0; c.rect[1] = 0; c.rect[2] = 1600; c.rect[3] = 1600;
+    c.samples = 17;
+    c.heights.assign(17 * 17, 0.0f);
+    c.material.resolved = true;
+    c.material.materialFileId = 187795;
+    c.material.textureFileIds = {701, 0, 0, 0};
+    c.material.normalFileIds = {0, 0, 0, 0};
+    c.material.pickerScale = 0.25f;
+    c.material.texIndexFileIds = {701, 0};
+    c.material.texIndexRoles = {castlemist::world::TerrainTexRole::Color, castlemist::world::TerrainTexRole::Blend};
+    s.terrain.chunks.push_back(std::move(c));
+    return s;
+}
+
+} // namespace
+
+CM_TEST(world_game, ingame_terrain_draws_with_its_amat) {
+    const int W = 160, H = 120;
+    HWND wnd = game_window(W, H);
+    if (!wnd) SKIP_NO_DEVICE("no window");
+    struct Closer { HWND h; ~Closer() { DestroyWindow(h); } } closer{wnd};
+    WorldView v;
+    CREATE_VIEW_OR_SKIP(v, wnd);
+    v.set_world(terrain_scene());
+    v.add_textures({white_701()});
+    v.set_shading(WorldShading::InGame);
+    const WorldCamera cam = v.frame_all(nullptr);
+
+    v.render(cam);   // no trace yet: the Materials terrain, counted
+    CHECK_EQ(v.stats().terrainGame, 0);
+    CHECK_EQ(v.stats().terrainGameFallback, 1);
+    CHECK_EQ(v.stats().visible, 1);
+    CHECK_EQ(v.prepare_shader(cam, 0), 1);   // waiting for its AMAT
+
+    v.add_terrain_game_materials({{187795u, terrain_amat()}});
+    CHECK_EQ(v.prepare_shader(cam, 0), 0);
+    CHECK_EQ(v.stats().terrainAmats, 1);
+    CHECK_EQ(v.stats().terrainChunksBuilt, 1);
+    v.render(cam);
+    CHECK_EQ(v.stats().terrainGame, 1);
+    CHECK_EQ(v.stats().terrainGameFallback, 0);
+    CHECK_EQ(v.stats().shaderDraws, 1);
+    CHECK_EQ(v.stats().visible, 1);
+    CHECK(v.stats().shaderMB > 0);
+    int px[3];
+    CHECK(centre_pixel(v, W, H, px));
+    CHECK_NEAR(px[0], 128, 2);   // texture 701 (position 0) * tintc
+    CHECK_EQ(px[1], 255);
+    CHECK_NEAR(px[2], 64, 2);
+    bool named = false;
+    for (const std::string& w : v.warnings()) named = named || w.find("lo-res AMAT") != std::string::npos;
+    CHECK(named);
+
+    // Materials and Shader shading keep the Materials terrain.
+    v.set_shading(WorldShading::Shader);
+    v.render(cam);
+    CHECK_EQ(v.stats().terrainGame + v.stats().terrainGameFallback, 0);
+    CHECK_EQ(v.stats().shaderDraws, 0);
+    v.set_shading(WorldShading::Materials);
+    v.render(cam);
+    CHECK_EQ(v.stats().terrainGame, 0);
+}
+
+CM_TEST(world_game, ingame_terrain_failed_trace_keeps_materials_terrain) {
+    HWND wnd = game_window(160, 120);
+    if (!wnd) SKIP_NO_DEVICE("no window");
+    struct Closer { HWND h; ~Closer() { DestroyWindow(h); } } closer{wnd};
+    for (int k = 0; k < 2; ++k) {   // a failed trace (null), then an unusable one
+        WorldView v;
+        if (k == 0) {
+            CREATE_VIEW_OR_SKIP(v, wnd);
+        } else {
+            RECREATE_VIEW(v, wnd);
+        }
+        v.set_world(terrain_scene());
+        v.add_textures({white_701()});
+        v.set_shading(WorldShading::InGame);
+        v.add_terrain_game_materials({{187795u, k == 0 ? nullptr : terrain_amat(/*ok=*/false)}});
+        const WorldCamera cam = v.frame_all(nullptr);
+        CHECK_EQ(v.prepare_shader(cam, 0), 0);
+        v.render(cam);
+        CHECK_EQ(v.stats().terrainGame, 0);
+        CHECK_EQ(v.stats().terrainGameFallback, 1);
+        CHECK_EQ(v.stats().visible, 1);
+        CHECK_EQ(v.stats().terrainAmatsFailed, k == 0 ? 1 : 0);
+        CHECK_EQ(v.stats().terrainChunksFailed, k == 0 ? 0 : 1);
+    }
+}
+
+// In-game draws a fully faded-in zone instance (foliage) with its model's
+// game shader, in the same pass as the props; Shader leaves foliage alone.
+CM_TEST(world_game, ingame_foliage_draws_with_its_game_shader) {
+    const int W = 160, H = 120;
+    HWND wnd = game_window(W, H);
+    if (!wnd) SKIP_NO_DEVICE("no window");
+    struct Closer { HWND h; ~Closer() { DestroyWindow(h); } } closer{wnd};
+    castlemist::world::WorldScene s;
+    s.hasBounds = true;
+    s.bounds[0] = -1000; s.bounds[1] = -1000; s.bounds[2] = 5144; s.bounds[3] = 5144;
+    s.models.push_back({9001});
+    castlemist::world::ZoneLayer L;
+    L.type = 3;
+    L.fadeRange[0] = 50000; L.fadeRange[1] = 60000;   // fully in at 400 units
+    s.zones.present = true;
+    s.zones.layers.push_back(L);
+    castlemist::world::ZoneInstance zi;
+    zi.model = 0;
+    zi.layer = 0;
+    zi.source = castlemist::world::ZoneSource::Collider;
+    zi.world[0] = zi.world[5] = zi.world[10] = zi.world[15] = 1;
+    zi.world[12] = 400;
+    s.zones.instances.push_back(zi);
+    WorldView v;
+    CREATE_VIEW_OR_SKIP(v, wnd);
+    v.set_world(s, std::make_unique<FoliageGrid>(build_foliage_grid(s)));
+    v.add_models({{0u, plain_cube()}});
+    v.add_textures({white_701()});
+    v.add_game_materials({{0u, game_cube()}});
+    v.set_shading(WorldShading::InGame);
+    WorldCamera cam;   // at the origin, looking east
+    cam.farDist = 5000;
+
+    v.render(cam);   // the model is not built yet: the Materials look
+    CHECK_EQ(v.stats().foliageVisible, 1);
+    CHECK_EQ(v.stats().shaderFoliageGame, 0);
+    CHECK_EQ(v.stats().shaderFoliage, 1);
+    CHECK_EQ(v.prepare_shader(cam, 0), 0);   // built from last frame's foliage
+    v.render(cam);
+    CHECK_EQ(v.stats().foliageVisible, 1);
+    CHECK_EQ(v.stats().shaderFoliageGame, 1);
+    CHECK_EQ(v.stats().shaderFoliage, 0);
+    CHECK_EQ(v.stats().shaderInstances, 0);   // no props
+    CHECK_EQ(v.stats().shaderDraws, 1);
+    int px[3];
+    CHECK(centre_pixel(v, W, H, px));
+    CHECK_NEAR(px[0], 128, 2);
+    CHECK_EQ(px[1], 255);
+    CHECK_NEAR(px[2], 64, 2);
+
+    v.set_shading(WorldShading::Shader);
+    v.render(cam);
+    CHECK_EQ(v.stats().shaderFoliageGame, 0);
+    CHECK_EQ(v.stats().shaderFoliage, 1);
+    CHECK_EQ(v.stats().shaderDraws, 0);
+}
+
+// In-game fogs the game shaders from the map's haze (per frame, GameDyn);
+// Shader leaves the fog uniforms zero, as before.
+CM_TEST(world_game, ingame_fog_uniforms_reach_the_game_shader) {
+    const int W = 160, H = 120;
+    HWND wnd = game_window(W, H);
+    if (!wnd) SKIP_NO_DEVICE("no window");
+    struct Closer { HWND h; ~Closer() { DestroyWindow(h); } } closer{wnd};
+    // The PS shows FogColorFar + FogParam0.x * 1000 in red (so both reach it).
+    const char* const vs =
+        "cbuffer U : register(b0) { float4x4 WorldViewProjection; };\n"
+        "float4 VSMain(float3 p : POSITION) : SV_Position { return mul(float4(p, 1.0), WorldViewProjection); }\n";
+    const char* const ps =
+        "cbuffer U : register(b0) { float4 FogColorFar; float4 FogParam0; };\n"
+        "float4 PSMain(float4 pos : SV_Position) : SV_Target {\n"
+        "  return float4(FogColorFar.r + FogParam0.x * 1000.0, FogColorFar.gb, 1); }\n";
+    auto g = std::make_shared<ModelPreview>();
+    GameMaterial m;
+    m.index = 0;
+    m.ok = true;
+    m.vsDXBC = compile(vs, "VSMain", "vs_5_0");
+    m.psDXBC = compile(ps, "PSMain", "ps_5_0");
+    m.vsUniforms = {{"WorldViewProjection", 4, 0, 0, 4}};
+    m.psUniforms = {{"FogColorFar", 2, 1, 0, 1}, {"FogParam0", 2, 1, 16, 1}};
+    g->gameMaterials.push_back(std::move(m));
+
+    castlemist::world::WorldScene s = one_prop(400);
+    s.environment.sky.present = true;
+    s.environment.sky.haze.resize(2);
+    auto& day = s.environment.sky.haze[0];
+    day.farColor[0] = 0.25f; day.farColor[1] = 0.5f; day.farColor[2] = 0.75f; day.farColor[3] = 1;
+    day.distRange[0] = 0; day.distRange[1] = 4000;   // FogParam0.x = 1/4000: +0.25 red
+    auto& night = s.environment.sky.haze[1];
+    night.farColor[1] = 1; night.farColor[3] = 1;
+    night.distRange[0] = 0; night.distRange[1] = 1e9f;
+    WorldView v;
+    CREATE_VIEW_OR_SKIP(v, wnd);
+    v.set_world(s);
+    v.add_models({{0u, plain_cube()}});
+    v.add_game_materials({{0u, g}});
+    WorldCamera cam;
+    cam.farDist = 5000;
+    int px[3];
+
+    v.set_shading(WorldShading::Shader);
+    CHECK_EQ(v.prepare_shader(cam, 0), 0);
+    v.render(cam);
+    CHECK_EQ(v.stats().shaderDraws, 1);
+    CHECK_EQ(v.stats().gameFog, -1);
+    CHECK(centre_pixel(v, W, H, px));
+    CHECK_EQ(px[0] + px[1] + px[2], 0);   // no fog uniforms under Shader
+
+    v.set_shading(WorldShading::InGame);
+    v.render(cam);
+    CHECK_EQ(v.stats().gameFog, 0);
+    CHECK(centre_pixel(v, W, H, px));
+    CHECK_NEAR(px[0], 128, 2);   // 0.25 + 0.25
+    CHECK_NEAR(px[1], 128, 2);
+    CHECK_NEAR(px[2], 191, 2);
+    bool named = false;
+    for (const std::string& w : v.warnings()) named = named || w.find("dataGlobal haze[0]") != std::string::npos;
+    CHECK(named);
+
+    v.set_sky_time(WorldSkyTime::Night);   // the night slot
+    v.render(cam);
+    CHECK_EQ(v.stats().gameFog, 1);
+    CHECK(centre_pixel(v, W, H, px));
+    CHECK_NEAR(px[0], 0, 1);
+    CHECK_EQ(px[1], 255);
+}
+
 // ---- Clip-driven UV offsets and constants (clip_material_anim.h) ---------------------
 
 namespace {
@@ -509,4 +853,128 @@ CM_TEST(world_game, clip_const_slots_bind_by_decoded_name_and_win_over_the_mater
     std::memcpy(x, buf.data(), sizeof x);
     CHECK_NEAR(x[0], 2.0f, 0.0f);    // glow
     CHECK_NEAR(x[4], 0.25f, 0.0f);   // opacity: the clip's, appended last, wins
+}
+
+// ---- Real data: In-game terrain and fog on Queensdale and Lion's Arch ----------------
+// Skips without Gw2.dat (GW2_TEST_DAT) or the struct template (GW2_TEST_TEMPLATE).
+
+namespace {
+
+Gw2Dat& ingame_dat_or_skip() {
+    static Gw2Dat dat;
+    static bool tried = false, ok = false;
+    if (!tried && !::castlemist::test::gate_data_free()) {
+        tried = true;
+        const char* env = std::getenv("GW2_TEST_DAT");
+        if (env && *env) {
+            if (FILE* f = std::fopen(env, "rb")) {
+                std::fclose(f);
+                try {
+                    load_dat_file(dat, env);
+                    ok = !dat.mft_data_list.empty();
+                } catch (const std::exception&) {
+                    ok = false;
+                }
+            }
+        }
+    }
+    if (!ok) SKIP_NO_DATA("no Gw2.dat (set GW2_TEST_DAT)");
+    if (!::castlemist::test::gw2::ensure_template()) SKIP_NO_DATA("no struct template (set GW2_TEST_TEMPLATE)");
+    return dat;
+}
+
+} // namespace
+
+// Each map's terrain shares one lo-res AMAT (187795) over 10 texIndexArray
+// positions; its positional trace samples only those positions, at least a
+// colour layer and the blend page, and its VS reads nothing past the 72-byte
+// terrain vertex. Every chunk with tiles then builds for the game shaders on
+// a device, and the day haze gives a distance fog term.
+CM_TEST(world_game, ingame_real_terrain_amats_build_and_fog) {
+    Gw2Dat& dat = ingame_dat_or_skip();
+    for (const uint32_t mapId : {192711u, 191000u}) {
+        const castlemist::world::WorldScene s = castlemist::world::load_world(dat, mapId, *castlemist::tpl::get());
+        const auto amats = world_terrain_amats(s);
+        std::printf("    map %u: %zu terrain AMAT(s)", mapId, amats.size());
+        for (const auto& [a, n] : amats) std::printf(" %u (%zu positions)", a, n);
+        std::printf("\n");
+        CHECK_EQ(amats.size(), size_t(1));
+        if (amats.empty()) continue;
+        CHECK_EQ(amats[0].first, 187795u);
+        CHECK_EQ(amats[0].second, size_t(10));
+        const auto g = trace_terrain_game_material(dat, amats[0].first, amats[0].second);
+        CHECK(g != nullptr);
+        if (!g) continue;
+        CHECK(g->ok);
+        // Positions sampled, and their roles in the first resolved chunk.
+        const castlemist::world::TerrainMaterial* tm = nullptr;
+        for (const auto& c : s.terrain.chunks)
+            if (c.material.resolved && c.material.texIndexRoles.size() == amats[0].second) { tm = &c.material; break; }
+        CHECK(tm != nullptr);
+        if (!tm) continue;
+        std::set<castlemist::world::TerrainTexRole> roles;
+        int sampled = 0;
+        for (const GameSamplerCPU& smp : g->samplers) {
+            if (smp.gameTex < 0) continue;
+            CHECK(static_cast<size_t>(smp.gameTex) < amats[0].second);
+            if (static_cast<size_t>(smp.gameTex) < tm->texIndexRoles.size()) roles.insert(tm->texIndexRoles[smp.gameTex]);
+            ++sampled;
+        }
+        std::printf("    map %u: %d positional samplers, %zu roles\n", mapId, sampled, roles.size());
+        CHECK(roles.count(castlemist::world::TerrainTexRole::Color) == 1);
+        CHECK(roles.count(castlemist::world::TerrainTexRole::Blend) == 1);
+        std::vector<std::string> names;
+        std::vector<D3D11_INPUT_ELEMENT_DESC> el;
+        CHECK(game_input_layout(g->vsDXBC, names, el));
+        for (const D3D11_INPUT_ELEMENT_DESC& e : el) {
+            const UINT size = e.Format == DXGI_FORMAT_R32G32_FLOAT ? 8u : 12u;
+            CHECK(e.AlignedByteOffset + size <= sizeof(GameTerrainVtx));
+        }
+
+        // Fog: the haze slot the view takes (choose_env_block), day.
+        const auto& sky = s.environment.sky;
+        CHECK(sky.present);
+        const auto block = castlemist::exportgltf::sky::choose_env_block(sky);
+        const castlemist::model::Extractor::MapHaze* h =
+            block.zone >= 0 && !sky.zones[static_cast<size_t>(block.zone)].haze.empty()
+                ? &sky.zones[static_cast<size_t>(block.zone)].haze[0]
+                : (sky.haze.empty() ? nullptr : &sky.haze[0]);
+        CHECK(h != nullptr);
+        if (h) {
+            GameHaze gh;
+            std::memcpy(gh.farColor, h->farColor, sizeof gh.farColor);
+            std::memcpy(gh.nearColor, h->nearColor, sizeof gh.nearColor);
+            std::memcpy(gh.distRange, h->distRange, sizeof gh.distRange);
+            std::memcpy(gh.heightRange, h->heightRange, sizeof gh.heightRange);
+            const GameFog f = game_fog_uniforms(gh);
+            std::printf("    map %u: day haze distance %.0f..%.0f, height %.0f..%.0f, far (%.2f %.2f %.2f %.2f)\n",
+                        mapId, h->distRange[0], h->distRange[1], h->heightRange[0], h->heightRange[1],
+                        h->farColor[0], h->farColor[1], h->farColor[2], h->farColor[3]);
+            CHECK(f.param0[0] > 0);
+        }
+
+        // Every chunk with tiles builds on a device.
+        HWND wnd = game_window(160, 120);
+        if (!wnd) SKIP_NO_DEVICE("no window");
+        struct Closer { HWND h; ~Closer() { DestroyWindow(h); } } closer{wnd};
+        WorldView v;
+        CREATE_VIEW_OR_SKIP(v, wnd);
+        v.set_world(s);
+        v.set_shading(WorldShading::InGame);
+        v.add_terrain_game_materials({{amats[0].first, g}});
+        const WorldCamera cam = v.frame_all(nullptr);
+        v.prepare_shader(cam, 0);
+        size_t withTiles = 0;
+        for (const auto& c : s.terrain.chunks) {
+            if (!c.material.resolved || c.material.texIndexRoles.size() != c.material.texIndexFileIds.size() ||
+                c.material.texIndexFileIds.empty() || c.material.materialFileId == 0)
+                continue;
+            withTiles += castlemist::world::terrain_grid_indices(c).size() > 0 || c.holes.empty();
+        }
+        std::printf("    map %u: %d chunks built, %d failed, of %zu with tiles\n", mapId, v.stats().terrainChunksBuilt,
+                    v.stats().terrainChunksFailed, withTiles);
+        CHECK_EQ(v.stats().terrainChunksFailed, 0);
+        CHECK_EQ(static_cast<size_t>(v.stats().terrainChunksBuilt), withTiles);
+        CHECK_EQ(v.stats().gameFog, 0);
+    }
 }
