@@ -23,6 +23,7 @@
 #include "test_framework.h"
 
 #include "castlemist/core/bytes.h"
+#include "castlemist/db/archive_identity.h"
 #include "castlemist/db/index_db.h"
 #include "castlemist/exportgltf/gltf_export.h"
 #include "castlemist/exportgltf/sky_export.h"
@@ -36,7 +37,9 @@
 #include "castlemist/native/cmp_compress_method0.hpp"
 #include "castlemist/native/cmp_decompress_method0.hpp"
 #include "castlemist/native/gw2model.hpp"
+#include "castlemist/native/gw2_audio.hpp"
 #include "castlemist/fxsim/sim.h"
+#include "castlemist/media/audio_player.h"
 
 #include <algorithm>
 #include <array>
@@ -610,6 +613,176 @@ CM_TEST(dat, splits_an_abnk_bank_into_several_clips) {
     ExtractedEntry e = extract_fixture(kAbnk, "ABNK");
     CHECK(e.kind == PreviewKind::Audio);
     CHECK(e.audio_clips.size() >= 1);
+}
+
+// ABNK banks walked by struct (EXT1 row 3): three banks of the 2026-12-16 census, by fileId.
+// 157762: nine MP3 voices 3400..3409, slot 5 empty. 168037: six MP3 voices, five of whose ASNDs
+// carry an `otherData` packfile after the audio. 994585: ten voices 281320..281329, all encrypted.
+constexpr uint32_t kAbnkMp3 = 157762;
+constexpr uint32_t kAbnkOtherData = 168037;
+constexpr uint32_t kAbnkEncrypted = 994585;
+
+CM_TEST(dat, abnk_clips_carry_their_voice_ids_and_play_whole) {
+    ExtractedEntry e = extract_fixture(kAbnkMp3, "ABNK");
+    CHECK(e.kind == PreviewKind::Audio);
+    CHECK_EQ(e.audio_clips.size(), size_t{9});
+    const std::vector<uint32_t> want = {3400, 3401, 3402, 3403, 3404, 3406, 3407, 3408, 3409};
+    for (size_t i = 0; i < e.audio_clips.size() && i < want.size(); ++i) {
+        const AudioClipCPU& c = e.audio_clips[i];
+        CHECK_EQ(c.voice_id, want[i]);
+        CHECK(c.playable());
+        CHECK_EQ(c.codec, std::string("MP3"));
+        // The player re-reads the clip bytes: they must come back as one whole clip.
+        const auto again = castlemist::audio::extract(c.data.data(), c.data.size());
+        CHECK(again.size() == 1 && again[0].data.size() == c.data.size());
+    }
+}
+
+CM_TEST(dat, abnk_clip_ends_at_its_audio_data_not_the_entry) {
+    ExtractedEntry e = extract_fixture(kAbnkOtherData, "ABNK");
+    CHECK(e.kind == PreviewKind::Audio);
+    const castlemist::audio::BankWalk w = castlemist::audio::walkBank(e.decompressed.data(), e.decompressed.size());
+    CHECK(w.ok);
+    size_t withOther = 0;
+    for (const auto& s : w.entries) {
+        if (s.state != castlemist::audio::BankEntry::Audio) continue;
+        castlemist::audio::AsndInfo ai;
+        CHECK(castlemist::audio::parseAsnd(e.decompressed.data() + s.dataOff, s.dataLen, ai));
+        if (ai.otherLen) {
+            ++withOther;
+            CHECK(s.audioLen < s.dataLen - ai.otherLen);   // the clip stops before otherData
+        }
+        bool found = false;
+        for (const AudioClipCPU& c : e.audio_clips)
+            if (c.voice_id == s.voiceId) { found = true; CHECK_EQ(c.data.size(), s.audioLen); }
+        CHECK(found);
+    }
+    CHECK_EQ(withOther, size_t{5});
+}
+
+CM_TEST(dat, an_encrypted_abnk_lists_its_voices_as_encrypted) {
+    ExtractedEntry e = extract_fixture(kAbnkEncrypted, "ABNK");
+    CHECK(e.kind == PreviewKind::Audio);
+    CHECK_EQ(e.audio_clips.size(), size_t{10});
+    for (size_t i = 0; i < e.audio_clips.size(); ++i) {
+        CHECK_FALSE(e.audio_clips[i].playable());
+        CHECK_EQ(e.audio_clips[i].status, std::string("likely encrypted"));   // R46b M5b
+        CHECK_EQ(e.audio_clips[i].voice_id, uint32_t(281320 + i));
+    }
+    // Nothing playable comes out of it either: no clip is cut from the ciphertext.
+    CHECK(castlemist::audio::extract(e.decompressed.data(), e.decompressed.size()).empty());
+}
+
+// An Ogg ASND the old signature scan missed altogether: a frame-like header in the struct
+// bytes before `OggS` sent it down the MP3 path, which found nothing. Read by struct, it is
+// the whole 14 s Ogg, which decodes. (fileId 1947645; one of 3 such in the 2026-12-16 census.)
+constexpr uint32_t kAsndOggOldScanMissed = 1947645;
+
+CM_TEST(dat, an_ogg_asnd_is_read_by_struct_and_decodes) {
+    ExtractedEntry e = extract_fixture(kAsndOggOldScanMissed, "ASND");
+    CHECK(e.kind == PreviewKind::Audio);
+    CHECK_EQ(e.audio_clips.size(), size_t{1});
+    if (e.audio_clips.empty()) return;
+    const AudioClipCPU& c = e.audio_clips[0];
+    CHECK_EQ(c.codec, std::string("Ogg Vorbis"));
+    castlemist::audio::AsndInfo ai;
+    CHECK(castlemist::audio::parseAsnd(e.decompressed.data(), e.decompressed.size(), ai));
+    CHECK_EQ(c.data.size(), ai.audioLen);
+    const castlemist::snd::ClipInfo info = castlemist::snd::probe(c.data.data(), c.data.size());
+    CHECK(info.ok);
+    CHECK_NEAR(info.seconds, double(ai.length - ai.offset), 0.01);
+    CHECK(castlemist::audio::extractByFrameScan(e.decompressed.data(), e.decompressed.size()).empty());
+}
+
+// With an index open, each bank voice is linked to its txtv textId. The expected pairs are read
+// from the txtv here (the ids change every patch, so none is pinned).
+CM_TEST(dat, abnk_voices_link_to_their_txtv_text_ids) {
+    const char* index_path = std::getenv("GW2_TEST_INDEX_DB");
+    Gw2Dat& dat = shared_dat();
+    if (!index_path || !std::filesystem::exists(index_path)) SKIP_NO_DATA("set GW2_TEST_INDEX_DB");
+    struct CloseIndex {
+        ~CloseIndex() {
+            castlemist::db::close();
+            castlemist::db::bind_archive({});
+        }
+    } close;
+    // With no index open the voices are not linked.
+    if (!castlemist::db::is_open()) {
+        const ExtractedEntry before = extract_fixture(kAbnkMp3, "ABNK");
+        for (const AudioClipCPU& c : before.audio_clips) CHECK_EQ(c.text_id, 0u);
+    }
+    std::string error;
+    if (!castlemist::db::open(std::filesystem::path(index_path).wstring(), error))
+        castlemist::test::fail(__FILE__, __LINE__, error);
+    castlemist::db::bind_archive(castlemist::db::archive_identity_of(dat).to_string());
+    if (!castlemist::db::usable_for_archive()) SKIP_NO_DATA("GW2_TEST_INDEX_DB is not an index of this Gw2.dat");
+
+    std::map<uint32_t, uint32_t> text_of_voice;
+    for (uint32_t base : castlemist::db::query_base_ids("", "txtv", 0, false, false, 4)) {
+        const std::vector<uint8_t> d = castlemist::test::gw2::row_bytes(dat, base - 1);
+        castlemist::core::Bytes b(d);
+        // PF header, then chunk "txtv" v0: TextPackVoices {array_ptr voices -> {u32 textId, u32 voiceId}}.
+        const size_t root = size_t(b.u16(6)) + 16;
+        const uint32_t n = b.u32(root);
+        const int ps = (b.u16(2) & 4) ? 8 : 4;
+        const int64_t rel = ps == 8 ? b.i64(root + 4) : b.i32(root + 4);
+        const size_t first = size_t(int64_t(root + 4) + rel);
+        for (uint32_t i = 0; i < n && first + size_t(i) * 8 + 8 <= d.size(); ++i)
+            text_of_voice[b.u32(first + size_t(i) * 8 + 4)] = b.u32(first + size_t(i) * 8);
+    }
+    CHECK(!text_of_voice.empty());
+
+    ExtractedEntry e = extract_fixture(kAbnkMp3, "ABNK");
+    CHECK_EQ(e.audio_clips.size(), size_t{9});
+    for (const AudioClipCPU& c : e.audio_clips) {
+        auto it = text_of_voice.find(c.voice_id);
+        CHECK(it != text_of_voice.end());
+        if (it != text_of_voice.end()) CHECK_EQ(c.text_id, it->second);
+    }
+
+    // Review R46 M4: the map follows the index. At 18d9f05 the pairs built while the index was
+    // open kept answering after it closed (voice 3400 kept its textId).
+    castlemist::db::close();
+    castlemist::db::bind_archive({});
+    const ExtractedEntry closed = extract_fixture(kAbnkMp3, "ABNK");
+    CHECK_EQ(closed.audio_clips.size(), size_t{9});
+    for (const AudioClipCPU& c : closed.audio_clips) CHECK_EQ(c.text_id, 0u);
+    // And reopening links them again.
+    if (!castlemist::db::open(std::filesystem::path(index_path).wstring(), error))
+        castlemist::test::fail(__FILE__, __LINE__, error);
+    castlemist::db::bind_archive(castlemist::db::archive_identity_of(dat).to_string());
+    const ExtractedEntry reopened = extract_fixture(kAbnkMp3, "ABNK");
+    for (const AudioClipCPU& c : reopened.audio_clips) {
+        auto it = text_of_voice.find(c.voice_id);
+        if (it != text_of_voice.end()) CHECK_EQ(c.text_id, it->second);
+    }
+}
+
+// Review R46 L2: the boundaries of one voice the old frame scan cut short, pinned from an
+// independent read of bank 157779's headers and relative arrays (R46, 2026-12-17): voice 3572's
+// audioData starts at bank offset 17,568 and is 7,728 bytes; the old scan started 1,128 bytes
+// later (18,696, 6,600 bytes). These numbers do not come from walkBank, so a walk that lost the
+// first frames but kept a valid chain would fail here.
+constexpr uint32_t kAbnkVoice3572 = 157779;
+
+CM_TEST(dat, abnk_voice_3572_has_its_independently_read_boundaries) {
+    ExtractedEntry e = extract_fixture(kAbnkVoice3572, "ABNK");
+    CHECK(e.kind == PreviewKind::Audio);
+    const AudioClipCPU* clip = nullptr;
+    for (const AudioClipCPU& c : e.audio_clips) if (c.voice_id == 3572) clip = &c;
+    CHECK(clip != nullptr);
+    if (!clip) return;
+    CHECK(clip->playable());
+    CHECK_EQ(clip->data.size(), size_t{7728});
+    CHECK(e.decompressed.size() >= 17568u + 7728u);
+    if (e.decompressed.size() < 17568u + 7728u) return;
+    const std::vector<uint8_t> want(e.decompressed.begin() + 17568, e.decompressed.begin() + 17568 + 7728);
+    CHECK(clip->data == want);
+    // voice-export's lookup gives the same span.
+    const castlemist::audio::VoiceLookup v = castlemist::audio::findVoice(e.decompressed.data(), e.decompressed.size(), 3572);
+    CHECK(v.result == castlemist::audio::VoiceLookup::Found);
+    CHECK_EQ(v.entry.audioOff, size_t{17568});
+    CHECK_EQ(v.entry.audioLen, size_t{7728});
 }
 
 // kCntc is the first cntc by baseId in the 2026-12-04 index (32 of them ship);

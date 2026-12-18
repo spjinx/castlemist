@@ -14,6 +14,7 @@
 #include <windows.h>
 #include <commctrl.h>
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <memory>
@@ -819,6 +820,61 @@ inline LodControlState lod_control_state(bool gameView, bool sideBySide, bool ro
     st.combo = !gameView && !sideBySide;
     return st;
 }
+/// Where the audio row's controls go in a pane @p paneW wide (review R46b L3). Each x is
+/// from the pane's left edge; a width of 0 hides the control. The full row is Play, Stop,
+/// the sound selector (@p multi: more than one sound), the seek bar and the time readout.
+/// When it does not fit, the time readout goes first, then the seek bar; then the selector
+/// shrinks from 100 px to 60 px, then Stop goes, then the selector. Play always shows.
+/// Nothing shown ends past paneW - 6 unless the pane is too narrow for Play alone.
+struct AudioRowSlot {
+    int x = 0;
+    int w = 0;
+    bool shown() const { return w > 0; }
+};
+struct AudioRowLayout {
+    AudioRowSlot play, stop, combo, seek, time;
+};
+inline AudioRowLayout audio_row_layout(int paneW, bool multi, bool voices) {
+    constexpr int kGap = 6, kButtonW = 70, kSeekMin = 80, kTimeW = 96, kComboMin = 100, kComboFloor = 60;
+    const int want = voices ? 250 : 160;   // a voice row ("10 / 10  voice 281329 ...") is long
+    const int right = paneW - kGap;        // where the last control must end
+    const int after_play = kGap + kButtonW + kGap;
+    bool stop = true, seek = true, time = true, combo = multi;
+    int combo_min = kComboMin;
+    // The right edge of the row with what is still kept, the selector at combo_min.
+    auto end = [&]() {
+        int e = after_play;
+        if (stop) e += kButtonW + kGap;
+        if (combo) e += combo_min + kGap;
+        if (seek) e += kSeekMin + kGap;
+        if (time) e += kTimeW + kGap;
+        return e - kGap;
+    };
+    if (end() > right) time = false;
+    if (end() > right) seek = false;
+    if (combo && end() > right) combo_min = std::max(kComboFloor, right - (end() - combo_min));
+    if (end() > right) stop = false;
+    if (end() > right) combo = false;
+
+    AudioRowLayout r;
+    r.play = {kGap, kButtonW};
+    int x = after_play;
+    if (stop) {
+        r.stop = {x, kButtonW};
+        x += kButtonW + kGap;
+    }
+    if (combo) {
+        const int room = right - x - (seek ? kGap + kSeekMin : 0) - (time ? kGap + kTimeW : 0);
+        r.combo = {x, std::clamp(room, combo_min, std::max(combo_min, want))};
+        x += r.combo.w + kGap;
+    }
+    if (seek) {
+        r.seek = {x, std::max(kSeekMin, right - x - (time ? kGap + kTimeW : 0))};
+        x += r.seek.w + kGap;
+    }
+    if (time) r.time = {x, kTimeW};
+    return r;
+}
 
 /// One level of the side-by-side row, for lod_row_status.
 struct LodRowLevel {
@@ -905,6 +961,8 @@ ExtractedEntry& active_audio_entry();
 int audio_selected_index();
 size_t populate_strs_table(const std::vector<uint8_t>& bytes, long long base);
 void update_audio_info(int sel);
+/// Fill the sound selector for @p clips (empty when there is only one).
+void fill_audio_combo(const std::vector<AudioClipCPU>& clips);
 void update_audio_seek_ui(bool reset);
 
 // ---- video_ui.cpp -- the Bink transport, subtitles and cinematic clips

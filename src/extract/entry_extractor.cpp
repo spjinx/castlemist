@@ -359,16 +359,47 @@ ExtractedEntry decompress_raw_entry(std::vector<uint8_t> raw_bytes, uint16_t com
                 return result;
             }
         } else {
-            // ASND / ABNK bank / raw asnd: the audio is embedded.
-            auto clips = castlemist::audio::extract(result.decompressed.data(), result.decompressed.size());
+            const std::vector<uint8_t>& d = result.decompressed;
+            const bool isAbnk = d.size() >= 12 && std::memcmp(d.data() + 8, "ABNK", 4) == 0;
+            // ABNK bank: every voice slot by struct, encrypted ones listed (not mis-split).
+            if (isAbnk && build_bank_audio(d, dat_path, result)) {
+                result.kind = PreviewKind::Audio;
+                return result;
+            }
+            // ASND / raw asnd (or a bank the struct walk cannot read): the audio is embedded.
+            auto clips = castlemist::audio::extract(d.data(), d.size());
             if (!clips.empty()) {
                 result.kind = PreviewKind::Audio;
                 for (auto& c : clips) {
                     AudioClipCPU cc;
                     cc.codec = castlemist::audio::codecName(c.codec);
+                    cc.voice_id = c.voiceId;
                     cc.data = std::move(c.data);
+                    cc.status = castlemist::audio::exportOnlyStatus(c.codec);   // "" for MP3 / Ogg Vorbis
                     result.audio_clips.push_back(std::move(cc));
                 }
+                return result;
+            }
+            // An ASND whose struct reads but whose audioData is not a whole audio file: say why
+            // (castlemist::audio::classifyAudio), in the bank rows' words.
+            castlemist::audio::AsndInfo ai;
+            std::string why;
+            if (!isAbnk && castlemist::audio::parseAsnd(d.data(), d.size(), ai, &why) && !ai.whole()) {
+                AudioClipCPU cc;
+                cc.status = castlemist::audio::audioCheckStatus(ai.check);
+                result.audio_clips.push_back(std::move(cc));
+                result.kind = PreviewKind::Audio;
+                return result;
+            }
+            // An ASND or ABNK the struct read refuses (cut short, say) and in which the fallback
+            // found no whole file (review R46c M5a): one row saying why, rather than nothing.
+            const bool isAsnd = d.size() >= 12 && d[0] == 'P' && d[1] == 'F' && std::memcmp(d.data() + 8, "ASND", 4) == 0;
+            if (isAbnk) why = castlemist::audio::walkBank(d.data(), d.size()).error;
+            if ((isAsnd || isAbnk) && !why.empty()) {
+                AudioClipCPU cc;
+                cc.status = "unreadable: " + why;
+                result.audio_clips.push_back(std::move(cc));
+                result.kind = PreviewKind::Audio;
                 return result;
             }
         }

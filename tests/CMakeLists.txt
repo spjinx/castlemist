@@ -180,6 +180,7 @@ castlemist_add_test(native
     SOURCES test_native_method0.cpp test_native_atex.cpp test_native_amat.cpp test_native_pose.cpp
             test_native_dat_lookup.cpp test_native_materials.cpp test_native_dxbc_ir.cpp
             test_native_granny_anim.cpp test_native_granny_animhash.cpp test_native_token64.cpp
+            test_native_audio_bank.cpp
     DEPS    castlemist::native)
 # test_native_dxbc_ir reads the shader fixtures under tests/data/amat (no Gw2.dat).
 target_compile_definitions(cm_test_native PRIVATE
@@ -196,6 +197,7 @@ castlemist_add_test(format
     SOURCES test_format_dds.cpp
             test_format_chat_link.cpp
             test_format_strs.cpp
+            test_format_strs_keys.cpp
             test_format_content_schema.cpp
             test_format_collision_manifest.cpp
             test_format_composite.cpp
@@ -247,6 +249,7 @@ castlemist_add_test(extract
             test_extract_lod_view.cpp
             test_extract_name_guess.cpp
             test_extract_name_guess_reader.cpp
+            test_extract_audio_bank.cpp
     DEPS    castlemist::extract
     PRIVATE_HEADERS "${PROJECT_SOURCE_DIR}/src/extract")
 
@@ -775,6 +778,11 @@ if (CASTLEMIST_PYTHON)
                  COMMAND "${CASTLEMIST_PYTHON}" -I -B "${CMAKE_CURRENT_SOURCE_DIR}/tools/test_gw2index_path.py"
                          "$<TARGET_FILE:gw2index>" "${PROJECT_SOURCE_DIR}" "${CMAKE_CURRENT_BINARY_DIR}/fs_sandbox")
         set_tests_properties(gw2index_path PROPERTIES PASS_REGULAR_EXPRESSION "OK gw2index path" TIMEOUT 120)
+        # gw2dat_cli's voice commands on a synthetic .dat with txtv maps, a bank index and voice banks (review R46b).
+        castlemist_add_checked_test(gw2dat_audio EXIT 0
+                 COMMAND "${CASTLEMIST_PYTHON}" -I -B "${CMAKE_CURRENT_SOURCE_DIR}/tools/test_gw2dat_audio.py"
+                         "$<TARGET_FILE:gw2dat_cli>" "${CMAKE_CURRENT_BINARY_DIR}/fs_sandbox")
+        set_tests_properties(gw2dat_audio PROPERTIES PASS_REGULAR_EXPRESSION "OK gw2dat audio" TIMEOUT 120)
     endif()
 endif()
 

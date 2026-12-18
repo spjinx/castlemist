@@ -138,7 +138,9 @@
 
 #include "castlemist/native/gw2dat.h"
 #include "castlemist/native/gw2_audio.hpp"
+#include "castlemist/media/audio_player.h"
 #include "castlemist/format/strs_keys.h"
+#include "castlemist/format/text_voices.h"
 #include "castlemist/core/packfile.h"
 #include "castlemist/native/cmp_decompress_method0.hpp"
 #include "castlemist/native/cmp_compress_method0.hpp"
@@ -714,7 +716,7 @@ void cmd_extract(const Args& a) {
     emit(j);
 }
 
-// The audio of each --file-ids (comma separated) as <out-dir>/<fileId>.<mp3|ogg|wav|flac> (ASND / ABNK:
+// The audio of each --file-ids (comma separated) as <out-dir>/<fileId>.<mp3|mp2|mp1|ogg|wav|flac> (ASND / ABNK:
 // the first decodable clip), e.g. a music playlist's files (2026-10-26).
 void cmd_audio_extract(const Args& a) {
     Gw2Dat dat;
@@ -735,8 +737,7 @@ void cmd_audio_extract(const Args& a) {
         const castlemist::audio::Clip* c = nullptr;
         for (const auto& k : clips) if (!k.data.empty() && k.codec != castlemist::audio::CODEC_UNKNOWN) { c = &k; break; }
         if (!c) { files.push_back({{"fileId", id}, {"error", "no decodable audio"}}); continue; }
-        const char* ext = c->codec == castlemist::audio::CODEC_MP3 ? ".mp3" : c->codec == castlemist::audio::CODEC_OGG ? ".ogg"
-                        : c->codec == castlemist::audio::CODEC_WAV ? ".wav" : ".flac";
+        const char* ext = castlemist::audio::fileExtension(c->codec);
         const std::filesystem::path out = dir / (id + ext);
         std::ofstream of(out, std::ios::binary);
         of.write(reinterpret_cast<const char*>(c->data.data()), static_cast<std::streamsize>(c->data.size()));
@@ -5213,15 +5214,12 @@ std::vector<uint8_t> bytes_by_fileid(Gw2Dat& dat, uint32_t fileId) {
     return decompress_entry(read_entry_bytes(dat.file_info.file_path, e), e.compression_flag);
 }
 
-/// txtv: every {textId, voiceId}.
-std::vector<std::pair<uint32_t, uint32_t>> read_text_voices(Gw2Dat& dat, uint32_t fileId) {
+/// txtv: every {textId, voiceId}, in file order, through the browser's checked reader (castlemist::txtv::read;
+/// review R46b M7: a declared count the chunk cannot hold is refused, never read past the pairs).
+std::vector<castlemist::txtv::TextVoice> read_text_voices(Gw2Dat& dat, uint32_t fileId) {
     std::vector<uint8_t> d = bytes_by_fileid(dat, fileId);
-    castlemist::core::PackfileReader r; size_t root;
-    if (!castlemist::core::open_chunk(d, "txtv", r, root)) fail("fileId " + std::to_string(fileId) + " is not a txtv voice map");
-    size_t off; uint32_t n = r.array(root, off);
-    std::vector<std::pair<uint32_t, uint32_t>> out;
-    out.reserve(n);
-    for (uint32_t i = 0; i < n; ++i) out.push_back({r.u32(off + size_t(i) * 8), r.u32(off + size_t(i) * 8 + 4)});
+    std::vector<castlemist::txtv::TextVoice> out;
+    if (!castlemist::txtv::read(d, out)) fail("fileId " + std::to_string(fileId) + " is not a txtv voice map that reads");
     return out;
 }
 
@@ -5260,7 +5258,7 @@ void cmd_text_voices(const Args& a) {
     auto v = read_text_voices(dat, has(a, "file-id") ? id_arg(a, "file-id") : 198300);
     std::ofstream of(need(a, "out"));
     of << "textId,voiceId\n";
-    for (auto& [t, vo] : v) of << t << "," << vo << "\n";
+    for (const auto& r : v) of << r.text_id << "," << r.voice_id << "\n";
     emit({{"ok", true}, {"rows", v.size()}});
 }
 
@@ -5269,11 +5267,13 @@ void cmd_text_voices(const Args& a) {
 void cmd_text_lines(const Args& a) {
     Gw2Dat dat;
     load_cli_dat(dat, need(a, "dat"));
-    if (castlemist::skeys::load_keys(std::filesystem::u8path(need(a, "keys")).wstring()) < 0) fail("cannot read the keys");
-    if (castlemist::skeys::load_textbase(std::filesystem::u8path(need(a, "textbase")).wstring()) < 0) fail("cannot read the textbase");
+    const castlemist::skeys::PairLoad loaded = castlemist::skeys::load_keys_and_textbase(
+        std::filesystem::u8path(need(a, "keys")).wstring(), std::filesystem::u8path(need(a, "textbase")).wstring());
+    if (loaded.keys < 0) fail("cannot read the keys");
+    if (loaded.textbase < 0) fail("cannot read the textbase");
     auto voices = read_text_voices(dat, has(a, "voices-file-id") ? id_arg(a, "voices-file-id") : 198300);
     std::unordered_map<uint32_t, uint32_t> voice;
-    for (auto& [t, v] : voices) voice[t] = v;
+    for (const auto& r : voices) voice[r.text_id] = r.voice_id;
     const long around = has(a, "around") ? static_cast<long>(to_u64(a.at("around"))) : 0;
     std::set<uint32_t> ids;
     {
@@ -5287,10 +5287,12 @@ void cmd_text_lines(const Args& a) {
     }
     std::unordered_map<uint32_t, std::vector<uint8_t>> cache;
     json rows = json::array();
+    const castlemist::skeys::Snapshot tables = castlemist::skeys::snapshot();   // file, base and text agree (R46b M6)
     for (uint32_t t : ids) {
         std::wstring text;
-        if (uint32_t f = castlemist::skeys::fileid_for_textid(t)) {
-            long long base = castlemist::skeys::base_for_fileids({f});
+        const castlemist::skeys::TextLocation loc = castlemist::skeys::locate_textid(tables, t);
+        if (uint32_t f = loc.file_id) {
+            const long long base = loc.base;
             auto it = cache.find(f);
             if (it == cache.end()) {
                 std::vector<uint8_t> b;
@@ -5298,7 +5300,7 @@ void cmd_text_lines(const Args& a) {
                 it = cache.emplace(f, std::move(b)).first;
             }
             if (base >= 0 && t >= base && it->second.size() >= 4)
-                text = castlemist::skeys::decode_record_text(it->second.data(), it->second.size(), base, uint32_t(t - base));
+                text = castlemist::skeys::decode_record_text(tables, it->second.data(), it->second.size(), base, uint32_t(t - base));
         }
         auto vi = voice.find(t);
         rows.push_back({{"textId", t}, {"voiceId", vi != voice.end() ? json(vi->second) : json()}, {"text", std::filesystem::path(text).string()}});
@@ -5306,63 +5308,425 @@ void cmd_text_lines(const Args& a) {
     emit({{"ok", true}, {"lines", rows}});
 }
 
-/// A spoken line's audio (the whole ASND, an MP3 inside) by its txtv voiceId (2026-11-02): the voice bank index
-/// (ABIX, BankIndexData; the 49317-entry one, fileId 184691) lists per language one bank per ten voices, its entry
-/// voiceId / 10 a filename (self-relative pointer to a fileref); the bank (ABNK / BKCK, BankFileData V0..V2) lists
-/// its AsndFileData by voiceId, each with the ASND bytes. Language 0 is English. Empty when the bank is not local.
-std::vector<uint8_t> voice_audio(Gw2Dat& dat, uint32_t voiceId, uint32_t indexFileId, uint32_t language, uint32_t* bankOut) {
+/// A spoken line's audio by its txtv voiceId (2026-11-02): the voice bank index (ABIX, BankIndexData; the
+/// 49317-entry one, fileId 184691) lists per language one bank per ten voices, its entry voiceId / 10 a filename
+/// (self-relative pointer to a fileref); the bank (ABNK / BKCK, BankFileData V0..V2) is read by
+/// castlemist::audio::findVoice, the same walk the browser lists the bank's voices from, so the two agree on
+/// what each voice holds (review R46 M3). Language 0 is English.
+struct VoiceBank {
+    uint32_t bank = 0;                     // the bank's fileId; 0 when the index names none
+    bool local = false;                    // the bank's bytes were read from this dat
+    std::vector<uint8_t> bytes;
+    castlemist::audio::VoiceLookup voice;  // what the bank says about the voice
+};
+VoiceBank voice_audio(Gw2Dat& dat, uint32_t voiceId, uint32_t indexFileId, uint32_t language) {
+    namespace au = castlemist::audio;
+    VoiceBank v;
     std::vector<uint8_t> idx = bytes_by_fileid(dat, indexFileId);
-    castlemist::core::PackfileReader r; size_t root;
-    if (!castlemist::core::open_chunk(idx, "BIDX", r, root)) fail("not a BIDX bank index");
-    size_t langs; uint32_t nl = r.array(root, langs);
-    if (language >= nl) fail("no such language in the bank index");
-    size_t names; uint32_t nb = r.array(langs + size_t(language) * r.array_ptr_size(), names);
-    if (voiceId / 10 >= nb) return {};
-    const uint32_t bank = r.fileref(names + size_t(voiceId / 10) * r.pointer_size());
-    if (bankOut) *bankOut = bank;
-    if (!bank) return {};
-    std::vector<uint8_t> bk;
-    try { bk = bytes_by_fileid(dat, bank); } catch (...) { return {}; }
-    castlemist::core::PackfileReader br; size_t broot;
-    if (!castlemist::core::open_chunk(bk, "BKCK", br, broot)) return {};
-    const uint32_t ver = bk.size() > 22 ? uint32_t(bk[20] | (bk[21] << 8)) : 0;   // first chunk's header: version
-    const size_t head = ver >= 2 ? 16 : 8;                                         // reserved dwords before asndFile
-    const size_t stride = ver >= 2 ? 36 + br.array_ptr_size() : 24 + br.array_ptr_size();
-    size_t first; uint32_t n = br.array(broot + head, first);
-    for (uint32_t i = 0; i < n; ++i) {
-        const size_t e = first + size_t(i) * stride;
-        if (br.u32(e) != voiceId) continue;
-        size_t data; uint32_t len = br.array(e + stride - br.array_ptr_size(), data);
-        if (!len || data + len > bk.size()) return {};
-        return std::vector<uint8_t>(bk.begin() + static_cast<std::ptrdiff_t>(data), bk.begin() + static_cast<std::ptrdiff_t>(data + len));
+    // Every level is read inside the BIDX chunk (review R46b, adjacent to M7), through the reader the browser's
+    // summary uses too (review R46c).
+    au::BankIndex ix;
+    std::string why;
+    if (!au::openBankIndex(idx.data(), idx.size(), ix, why)) {
+        fail(why.rfind("the bank index", 0) == 0 ? why : "not a readable BIDX bank index: " + why);
     }
-    return {};
+    uint32_t nb = 0;
+    size_t names = 0;
+    if (!au::bankIndexList(ix, language, nb, names, why)) fail(why);
+    if (voiceId / 10 >= nb) return v;
+    uint32_t bank = 0;
+    if (!au::bankIndexFileId(ix, names, voiceId / 10, bank))
+        fail("the bank index's entry for voice " + std::to_string(voiceId) + " points outside its BIDX chunk");
+    v.bank = bank;
+    if (!v.bank) return v;                                           // no bank for these ten voices
+    try { v.bytes = bytes_by_fileid(dat, v.bank); v.local = true; } catch (...) { return v; }
+    v.voice = castlemist::audio::findVoice(v.bytes.data(), v.bytes.size(), voiceId);
+    return v;
 }
 
 // voice-export --dat D --voice-id N --out <stem> [--index-file-id 184691] [--language 0]: the spoken line's audio as
-// <stem>.<mp3|ogg|wav|flac>, from its voice bank (voice_audio).
+// <stem>.<mp3|mp2|mp1|ogg|wav|flac>, from its voice bank (voice_audio). Each failure says which it is: no bank for the
+// voice, a bank that is not local, a bank whose slot table does not read, a voice the bank does not hold, or a
+// voice whose slot holds no whole audio file (with the browser's reason: likely encrypted, unsupported or
+// unreadable). A whole WAV / FLAC is written and reported "export only", as the browser lists it.
 void cmd_voice_export(const Args& a) {
+    namespace au = castlemist::audio;
     const uint32_t vid = id_arg(a, "voice-id");   // before the dat loads (R8-6)
     Gw2Dat dat;
     load_cli_dat(dat, need(a, "dat"));
-    uint32_t bank = 0;
-    std::vector<uint8_t> d = voice_audio(dat, vid, has(a, "index-file-id") ? id_arg(a, "index-file-id") : 184691,
-                                         has(a, "language") ? static_cast<uint32_t>(to_u64(a.at("language"))) : 0, &bank);
-    if (d.empty()) fail("voice " + std::to_string(vid) + ": not in bank " + std::to_string(bank) + " (or the bank is not local)");
-    auto clips = castlemist::audio::extract(d.data(), d.size());
-    if (clips.empty()) fail(std::string("no audio in voice ") + std::to_string(vid) + " (" + sniff_type(d) + ")");
+    const VoiceBank v = voice_audio(dat, vid, has(a, "index-file-id") ? id_arg(a, "index-file-id") : 184691,
+                                    has(a, "language") ? static_cast<uint32_t>(to_u64(a.at("language"))) : 0);
+    const std::string voice = "voice " + std::to_string(vid), bank = "bank " + std::to_string(v.bank);
+    if (!v.bank) fail(voice + ": the bank index names no bank for it");
+    if (!v.local) fail(voice + ": " + bank + " is not in this dat");
+    if (v.voice.result == au::VoiceLookup::BankUnreadable)
+        fail(voice + ": " + bank + "'s slot table could not be read (" + v.voice.error + ")");
+    if (v.voice.result == au::VoiceLookup::NotInBank) fail(voice + ": not in " + bank);
+    const au::BankEntry& e = v.voice.entry;
+    if (e.state != au::BankEntry::Audio) fail(voice + " (" + bank + "): not playable: " + au::bankEntryStatus(e));
+    // A whole, validated file (walkBank): written whatever its codec. Like the browser, say whether the player
+    // decodes it: "export only" for WAV / FLAC (review R46b M5a), and a probe for MP3 / Ogg Vorbis, whose failure
+    // is its own diagnostic ("decode": "failed").
+    const char* ext = au::fileExtension(e.codec);
+    const std::string out = need(a, "out") + ext;
+    std::ofstream of(out, std::ios::binary);
+    if (!of) fail("cannot write output file: " + out);
+    of.write(reinterpret_cast<const char*>(v.bytes.data() + e.audioOff), static_cast<std::streamsize>(e.audioLen));
+    const bool playable = au::playableCodec(e.codec);
+    const char* decode = !playable ? "not tried"
+                       : castlemist::snd::probe(v.bytes.data() + e.audioOff, e.audioLen).ok ? "ok" : "failed";
     json files = json::array();
-    const std::string stem = need(a, "out");
-    for (size_t k = 0; k < clips.size(); ++k) {
-        const auto& c = clips[k];
-        const char* ext = c.codec == castlemist::audio::CODEC_OGG ? ".ogg" : c.codec == castlemist::audio::CODEC_WAV ? ".wav"
-                        : c.codec == castlemist::audio::CODEC_FLAC ? ".flac" : ".mp3";
-        std::string out = stem + (clips.size() > 1 ? "_" + std::to_string(k) : std::string()) + ext;
-        std::ofstream of(out, std::ios::binary);
-        of.write(reinterpret_cast<const char*>(c.data.data()), static_cast<std::streamsize>(c.data.size()));
-        files.push_back({{"file", out}, {"codec", castlemist::audio::codecName(c.codec)}, {"bytes", c.data.size()}});
+    files.push_back({{"file", out}, {"codec", au::codecName(e.codec)}, {"bytes", e.audioLen}, {"slot", e.slot}, {"offset", e.audioOff},
+                     {"playable", playable}, {"status", au::bankEntryStatus(e)}, {"decode", decode}});
+    emit({{"ok", true}, {"bank", v.bank}, {"files", files}});
+}
+
+// ---- audio-bank-census (EXT1 row 3, 2026-12-16) ----
+// audio-bank-census --dat D --index DB [--limit N] [--examples K] [--decode 0|1] [--voices-file-id 198300]
+//                   [--asnd 1] [--banks 0]:
+// every ABNK the index lists, walked by struct (castlemist::audio::walkBank) and, side by side, by the old
+// MP3 frame scan (extractByFrameScan; for a bank the walk cannot read, also what the validated fallback,
+// recoverClips, keeps of it). Only codecs the player decodes are probed; a whole WAV / FLAC is counted export-only
+// (decode_not_tried_export_only, export_only_<codec>). One JSON object: bank and slot counts per state and codec, the flags
+// and ASND format byte against the state, proofs that each playable span is in bounds, disjoint and a
+// complete MP3 frame chain / Ogg page chain that decodes (snd::probe) to the stored length, the clip
+// counts before and after, and example banks whose boundaries changed. --asnd 1 also compares every ASND
+// (--banks 0 skips the banks).
+namespace {
+
+/// The MP3 frame chain from b[0]: frames walked, and where it stopped (an ID3v2 tag is skipped first).
+struct Mp3Chain { size_t frames = 0; size_t end = 0; };
+Mp3Chain mp3_chain(const uint8_t* b, size_t n) {
+    Mp3Chain c;
+    size_t i = 0;
+    if (n >= 10 && b[0] == 'I' && b[1] == 'D' && b[2] == '3')
+        i = 10 + ((size_t(b[6] & 0x7F) << 21) | (size_t(b[7] & 0x7F) << 14) | (size_t(b[8] & 0x7F) << 7) | size_t(b[9] & 0x7F));
+    while (i + 4 <= n) {
+        const size_t l = castlemist::audio::detail::mp3FrameLen(b, n, i);
+        if (!l) break;
+        i += l; ++c.frames;
     }
-    emit({{"ok", true}, {"bank", bank}, {"files", files}});
+    c.end = i;
+    return c;
+}
+
+/// The Ogg page chain from b[0]: pages walked, where it stopped, and whether the last page is end-of-stream.
+struct OggChain { size_t pages = 0; size_t end = 0; bool eos = false; };
+OggChain ogg_chain(const uint8_t* b, size_t n) {
+    OggChain c;
+    size_t i = 0;
+    while (i + 27 <= n && std::memcmp(b + i, "OggS", 4) == 0) {
+        const size_t segs = b[i + 26];
+        if (i + 27 + segs > n) break;
+        size_t body = 0;
+        for (size_t k = 0; k < segs; ++k) body += b[i + 27 + k];
+        const size_t next = i + 27 + segs + body;
+        if (next > n) break;
+        c.eos = (b[i + 5] & 4) != 0;
+        i = next; ++c.pages;
+    }
+    c.end = i;
+    return c;
+}
+
+double byte_entropy(const uint8_t* b, size_t n) {
+    if (!n) return 0;
+    size_t h[256] = {};
+    for (size_t i = 0; i < n; ++i) ++h[b[i]];
+    double e = 0;
+    for (size_t k : h) if (k) { const double p = double(k) / double(n); e -= p * std::log2(p); }
+    return e;
+}
+
+} // namespace
+
+void cmd_audio_bank_census(const Args& a) {
+    namespace au = castlemist::audio;
+    Gw2Dat dat;
+    load_cli_dat(dat, need(a, "dat"));
+    open_index(a);
+    if (!castlemist::db::is_open()) fail("no index DB: pass --index");
+    const size_t limit = has(a, "limit") ? to_u64(a.at("limit")) : 0;
+    const size_t maxExamples = has(a, "examples") ? to_u64(a.at("examples")) : 8;
+    const bool decode = !has(a, "decode") || a.at("decode") != "0";
+    std::unordered_map<uint32_t, uint32_t> voiceText;   // voiceId -> textId
+    try {
+        for (const auto& r : read_text_voices(dat, has(a, "voices-file-id") ? id_arg(a, "voices-file-id") : 198300)) voiceText[r.voice_id] = r.text_id;
+    } catch (const std::exception&) {}
+
+    std::map<std::string, size_t> c;                     // named counters
+    std::map<std::string, size_t> fallbackWhy, unreadableWhy, unsupportedWhy, flagsByState, formatByCodec, versions;
+    std::map<long, size_t> oldMinusNew;                  // per bank: old clip count - new playable count
+    json examples = json::array(), worst = json::array();
+    double maxLenErr = 0, sumLenErr = 0; size_t nLenErr = 0;
+    double minEncEntropy = 9, sumEncEntropy = 0; size_t nEnc = 0;
+    double minAudioEntropy = 9;
+
+    std::vector<uint32_t> bases = castlemist::db::query_base_ids("", "ABNK", 0, false, false, 1000000);
+    if (limit && bases.size() > limit) bases.resize(limit);
+    if (has(a, "banks") && a.at("banks") == "0") bases.clear();   // --banks 0: the ASND pass only
+    c["index_banks"] = bases.size();
+    size_t done = 0;
+    for (uint32_t b : bases) {
+        if (++done % 2000 == 0) std::cerr << done << "/" << bases.size() << std::endl;
+        if (b == 0 || b - 1 >= dat.mft_data_list.size()) { ++c["banks_missing_in_dat"]; continue; }
+        std::vector<uint8_t> d;
+        try { d = decompress_entry(read_entry_bytes(dat.file_info.file_path, dat.mft_data_list[b - 1]), dat.mft_data_list[b - 1].compression_flag); }
+        catch (...) { ++c["banks_read_error"]; continue; }
+        if (d.size() < 12 || d[0] != 'P' || d[1] != 'F' || std::memcmp(d.data() + 8, "ABNK", 4) != 0) { ++c["banks_not_abnk_now"]; continue; }
+        ++c["banks"];
+
+        const std::vector<au::Clip> old = au::extractByFrameScan(d.data(), d.size());
+        c["old_clips"] += old.size();
+        c["old_clips_ogg_or_other"] += static_cast<size_t>(std::count_if(old.begin(), old.end(), [](const au::Clip& k) { return k.codec != au::CODEC_MP3; }));
+        const au::BankWalk w = au::walkBank(d.data(), d.size());
+        if (!w.ok) {
+            // extract() falls back to the scan for these, and keeps only the whole files it finds (recoverClips,
+            // review R46c M5a): the raw scan's count against what the fallback actually offers.
+            const size_t recovered = au::recoverClips(d.data(), d.size()).size();
+            ++c["banks_fallback"]; ++fallbackWhy[w.error];
+            c["fallback_raw_scan_clips"] += old.size();
+            c["fallback_recovered_clips"] += recovered;
+            c["new_clips"] += recovered;
+            continue;
+        }
+        ++c["banks_struct"];
+        ++versions["BKCK v" + std::to_string(w.version) + (w.pointerSize == 8 ? " 64-bit" : " 32-bit")];
+
+        // Slot spans: in bounds (walkBank guarantees it), ordered and disjoint.
+        std::vector<std::pair<size_t, size_t>> spans;
+        uint32_t bankGroup = UINT32_MAX; bool groupOk = true, slotOk = true;
+        size_t playable = 0, encrypted = 0, filled = 0;   // playable: whole audio files (export-only ones too)
+        json bankAudio = json::array();
+        for (const au::BankEntry& e : w.entries) {
+            ++c["slots"];
+            ++c[std::string("slots_") + au::bankEntryStateName(e.state)];
+            ++flagsByState[std::string(au::bankEntryStateName(e.state)) + " flags=0x" + [&] { char h[16]; std::snprintf(h, 16, "%x", e.flags); return std::string(h); }()];
+            if (e.state == au::BankEntry::Empty) { if (e.voiceId) ++c["empty_slots_with_voiceId"]; continue; }
+            ++filled;   // every state but Empty (review R46b L4: unsupported and unreadable slots count too)
+            if (e.flags) ++c[std::string("flagged_slots_offset_") + (e.offset != 0.0f ? "nonzero" : "zero")];
+            else if (e.offset != 0.0f) ++c["unflagged_slots_offset_nonzero"];
+            spans.emplace_back(e.dataOff, e.dataOff + e.dataLen);
+            if (bankGroup == UINT32_MAX) bankGroup = e.voiceId / 10;
+            if (e.voiceId / 10 != bankGroup) groupOk = false;
+            if (e.voiceId % 10 != e.slot) slotOk = false;
+            if (e.voiceId == 0) ++c["filled_slots_voiceId_0"];
+            if (voiceText.count(e.voiceId)) ++c["filled_slots_voiceId_in_txtv"];
+            if (e.state == au::BankEntry::Unreadable) { ++unreadableWhy[e.note]; continue; }
+            if (e.state == au::BankEntry::Unsupported) { ++unsupportedWhy[e.note]; continue; }
+            if (e.state == au::BankEntry::Audio && !e.note.empty()) ++c["audio_slots_" + e.note];
+            au::AsndInfo ai;
+            au::parseAsnd(d.data() + e.dataOff, e.dataLen, ai);
+            ++formatByCodec[std::string(e.state == au::BankEntry::Audio ? au::codecName(e.codec) : "encrypted") + " format=" + std::to_string(ai.format)];
+            if (ai.otherLen) {
+                ++c[std::string("slots_with_otherData_") + au::bankEntryStateName(e.state)];
+                const uint8_t* od = d.data() + e.dataOff + ai.otherOff;
+                const bool pfModl = ai.otherLen >= 12 && od[0] == 'P' && od[1] == 'F' && std::memcmp(od + 8, "MODL", 4) == 0;
+                ++c[std::string("otherData_") + (pfModl ? (od[2] & 4 ? "PF_v5_MODL" : "PF_v1_MODL") : "other") + "_" + au::bankEntryStateName(e.state)];
+            }
+            if (std::fabs(ai.length - e.length) > 1e-4f) ++c["slots_bank_length_ne_asnd_length"];
+            const uint8_t* s = d.data() + e.audioOff;
+            if (e.state == au::BankEntry::Encrypted) {
+                ++encrypted;
+                if (au::codecAt(s, e.audioLen) != au::CODEC_UNKNOWN) ++c["encrypted_with_lone_signature_at_0"];
+                const double h = byte_entropy(s, e.audioLen);
+                minEncEntropy = std::min(minEncEntropy, h); sumEncEntropy += h; ++nEnc;
+                size_t at = 0;
+                if (au::findAudioStart(s, e.audioLen, 0, at) != au::CODEC_UNKNOWN && at < 64) ++c["encrypted_with_signature_within_64B"];
+                // Old-scan clips that started inside this encrypted span: garbage the old split produced.
+                for (const au::Clip& k : old) if (k.offset >= e.audioOff && k.offset < e.audioOff + e.audioLen) ++c["old_clips_inside_encrypted_spans"];
+                continue;
+            }
+            ++playable;
+            ++c[std::string("audio_") + au::codecName(e.codec)];
+            if (!au::playableCodec(e.codec)) ++c["audio_export_only"];
+            minAudioEntropy = std::min(minAudioEntropy, byte_entropy(s, e.audioLen));
+            // Chain proof: the stream starts at the span start and ends exactly at the span end.
+            if (au::isMpeg(e.codec)) {
+                const Mp3Chain ch = mp3_chain(s, e.audioLen);
+                const size_t tail = e.audioLen - std::min(ch.end, e.audioLen);
+                if (ch.end == e.audioLen) ++c["mp3_chain_exact"];
+                else if (ch.end > e.audioLen) ++c["mp3_chain_last_frame_truncated"];
+                else { ++c["mp3_chain_stops_early"]; c["mp3_chain_early_tail_bytes"] += tail; c["mp3_chain_early_tail_max"] = std::max(c["mp3_chain_early_tail_max"], tail); }
+            } else if (e.codec == au::CODEC_OGG) {
+                const OggChain ch = ogg_chain(s, e.audioLen);
+                if (ch.end == e.audioLen) ++c["ogg_chain_exact"]; else ++c["ogg_chain_not_exact"];
+                if (ch.eos) ++c["ogg_last_page_eos"];
+            }
+            // The player re-runs extract() on the clip: it must come back whole.
+            const std::vector<au::Clip> again = au::extract(s, e.audioLen);
+            if (again.size() == 1 && again[0].data.size() == e.audioLen) ++c["reextract_whole"]; else ++c["reextract_changed"];
+            // Did the old scan find exactly this span?
+            bool same = false;
+            for (const au::Clip& k : old) if (k.offset == e.audioOff && k.data.size() == e.audioLen) same = true;
+            ++c[same ? "spans_matching_old_clip" : "spans_not_matching_old_clip"];
+            if (!same) {
+                // How the old scan cut it: same end but a later start (the dropped-start case), or otherwise.
+                bool laterStartSameEnd = false;
+                for (const au::Clip& k : old)
+                    if (k.offset > e.audioOff && k.offset < e.audioOff + e.audioLen && k.offset + k.data.size() == e.audioOff + e.audioLen)
+                        laterStartSameEnd = true;
+                ++c[laterStartSameEnd ? "changed_spans_old_started_later_same_end" : "changed_spans_other"];
+                if (laterStartSameEnd)
+                    for (const au::Clip& k : old)
+                        if (k.offset > e.audioOff && k.offset < e.audioOff + e.audioLen && k.offset + k.data.size() == e.audioOff + e.audioLen) {
+                            const size_t lost = k.offset - e.audioOff;
+                            if (!c.count("changed_spans_dropped_bytes_min") || lost < c["changed_spans_dropped_bytes_min"]) c["changed_spans_dropped_bytes_min"] = lost;
+                            c["changed_spans_dropped_bytes_max"] = std::max(c["changed_spans_dropped_bytes_max"], lost);
+                        }
+            }
+            // Recorded before decoding: the bank's boundary comparison below must see every span,
+            // decodable or not (review R46 L4).
+            bankAudio.push_back({{"voiceId", e.voiceId}, {"codec", au::codecName(e.codec)}, {"offset", e.audioOff}, {"bytes", e.audioLen}, {"length_s", e.length}});
+            // Only a codec the player decodes is probed: a whole WAV / FLAC is export-only, not a decode failure
+            // (review R46c).
+            if (decode && !au::playableCodec(e.codec)) ++c["decode_not_tried_export_only"];
+            if (decode && au::playableCodec(e.codec)) {
+                const castlemist::snd::ClipInfo info = castlemist::snd::probe(s, e.audioLen);
+                if (!info.ok) { ++c["decode_failed"]; continue; }
+                ++c["decode_ok"];
+                // `length` may include the start `offset` (seen: decoded = length - offset).
+                const double errL = std::fabs(info.seconds - double(e.length));
+                const double errLO = std::fabs(info.seconds - double(e.length - e.offset));
+                const double err = std::min(errL, errLO);
+                maxLenErr = std::max(maxLenErr, err); sumLenErr += err; ++nLenErr;
+                if (e.offset != 0.0f) ++c[errLO < errL ? "offset_slots_decoded_eq_length_minus_offset" : "offset_slots_decoded_eq_length"];
+                if (err > 0.1) ++c["decode_length_off_by_more_than_0.1s"];
+                if (err > 0.1 && worst.size() < maxExamples)
+                    worst.push_back({{"baseId", b}, {"voiceId", e.voiceId}, {"codec", au::codecName(e.codec)}, {"stored_s", e.length},
+                                     {"offset_s", e.offset}, {"decoded_s", info.seconds}});
+            }
+        }
+        for (size_t k = 1; k < spans.size(); ++k) if (spans[k].first < spans[k - 1].first) { ++c["banks_slot_data_not_in_slot_order"]; break; }
+        std::sort(spans.begin(), spans.end());
+        for (size_t k = 1; k < spans.size(); ++k) if (spans[k].first < spans[k - 1].second) { ++c["banks_with_overlapping_slots"]; break; }
+        if (!groupOk) ++c["banks_voiceIds_span_several_tens"];
+        if (!slotOk) ++c["banks_slot_ne_voiceId_mod_10"];
+        if (filled == 0) ++c["banks_no_filled_slot"];
+        else if (encrypted == filled) ++c["banks_all_encrypted"];
+        else if (playable == 0) ++c["banks_no_audio_slot"];   // filled, but none of it whole audio nor all encrypted
+        c["new_clips"] += playable;
+        c["new_encrypted_listed"] += encrypted;
+        for (const au::Clip& k : old) {
+            bool inAudio = false;
+            for (const au::BankEntry& e : w.entries)
+                if (e.state == au::BankEntry::Audio && k.offset >= e.audioOff && k.offset < e.audioOff + e.audioLen) inAudio = true;
+            if (!inAudio) ++c["old_clips_outside_every_audio_span"];
+        }
+        const long diff = long(old.size()) - long(playable);
+        ++oldMinusNew[diff];
+        if (diff != 0) ++c["banks_clip_count_changed"];
+        // Boundaries changed: a different count, or a playable span the old scan did not cut exactly.
+        bool changed = diff != 0;
+        for (const json& j : bankAudio) {
+            bool same = false;
+            for (const au::Clip& k : old) if (k.offset == j["offset"].get<size_t>() && k.data.size() == j["bytes"].get<size_t>()) same = true;
+            if (!same) changed = true;
+        }
+        if (changed) {
+            ++c["banks_boundaries_changed"];
+            if (examples.size() < maxExamples || diff != 0) {
+                json oldj = json::array();
+                for (const au::Clip& k : old) oldj.push_back({{"codec", au::codecName(k.codec)}, {"offset", k.offset}, {"bytes", k.data.size()}});
+                std::vector<uint32_t> f = get_by_file_id(dat, b);
+                examples.push_back({{"baseId", b}, {"fileId", f.empty() ? 0u : *std::min_element(f.begin(), f.end())},
+                                    {"encrypted_slots", encrypted}, {"new", bankAudio}, {"old", oldj}});
+            }
+        }
+    }
+
+    json out = {{"ok", true}, {"counts", c}, {"fallback_reasons", fallbackWhy}, {"unreadable_reasons", unreadableWhy}, {"unsupported_reasons", unsupportedWhy},
+                {"bank_versions", versions}, {"flags_by_state", flagsByState}, {"asnd_format_by_codec", formatByCodec},
+                {"txtv_voices", voiceText.size()}, {"examples_boundaries_changed", examples}, {"worst_length_mismatch", worst}};
+    json hist = json::object();
+    for (auto& [k, v] : oldMinusNew) hist[std::to_string(k)] = v;
+    out["banks_by_old_minus_new_clips"] = hist;
+    out["decode_length_abs_error_s"] = {{"max", maxLenErr}, {"mean", nLenErr ? sumLenErr / double(nLenErr) : 0.0}, {"n", nLenErr}};
+    out["entropy_bits_per_byte"] = {{"encrypted_min", nEnc ? minEncEntropy : 0.0}, {"encrypted_mean", nEnc ? sumEncEntropy / double(nEnc) : 0.0},
+                                    {"playable_min", minAudioEntropy}};
+
+    // Every standalone ASND as well: the struct read against the old scan.
+    if (has(a, "asnd") && a.at("asnd") != "0") {
+        std::map<std::string, size_t> s;
+        std::vector<uint32_t> ab = castlemist::db::query_base_ids("", "ASND", 0, false, false, 1000000);
+        if (limit && ab.size() > limit) ab.resize(limit);
+        json ex = json::array();
+        for (uint32_t b : ab) {
+            if (b == 0 || b - 1 >= dat.mft_data_list.size()) { ++s["missing_in_dat"]; continue; }
+            std::vector<uint8_t> d;
+            try { d = decompress_entry(read_entry_bytes(dat.file_info.file_path, dat.mft_data_list[b - 1]), dat.mft_data_list[b - 1].compression_flag); }
+            catch (...) { ++s["read_error"]; continue; }
+            if (d.size() < 12 || d[0] != 'P' || d[1] != 'F' || std::memcmp(d.data() + 8, "ASND", 4) != 0) { ++s["not_asnd_now"]; continue; }
+            ++s["asnd"];
+            au::AsndInfo ai; std::string why;
+            const std::vector<au::Clip> old = au::extractByFrameScan(d.data(), d.size());
+            if (!au::parseAsnd(d.data(), d.size(), ai, &why)) {
+                ++s["struct_failed: " + why];
+                s["struct_failed_raw_scan_clips"] += old.size();
+                s["struct_failed_recovered_clips"] += au::recoverClips(d.data(), d.size()).size();   // review R46c M5a
+                continue;
+            }
+            ++s["ASND v" + std::to_string(ai.version)];
+            if (!ai.dataLen) { ++s["no_audioData"]; continue; }
+            if (ai.otherLen) ++s["with_otherData"];
+            if (ai.check.kind == au::AudioCheck::Unsupported) { ++s["unsupported: " + ai.check.note]; continue; }
+            if (ai.check.kind == au::AudioCheck::Encrypted) {
+                ++s["encrypted"];
+                if (!old.empty()) { ++s["encrypted_but_old_scan_found_clips"]; s["old_garbage_clips"] += old.size(); }
+                continue;
+            }
+            if (ai.check.pad) ++s["audio_after_zero_padding"];
+            ++s[std::string("audio_") + au::codecName(ai.codec)];
+            const uint8_t* sp = d.data() + ai.audioOff;
+            if (au::isMpeg(ai.codec)) {
+                const Mp3Chain ch = mp3_chain(sp, ai.audioLen);
+                ++s[ch.end == ai.audioLen ? "mp3_chain_exact" : ch.end > ai.audioLen ? "mp3_chain_last_frame_truncated" : "mp3_chain_stops_early"];
+            } else if (ai.codec == au::CODEC_OGG) {
+                const OggChain ch = ogg_chain(sp, ai.audioLen);
+                ++s[ch.end == ai.audioLen ? "ogg_chain_exact" : "ogg_chain_not_exact"];
+                if (ch.eos) ++s["ogg_last_page_eos"];
+            }
+            const std::vector<au::Clip> again = au::extract(sp, ai.audioLen);
+            ++s[again.size() == 1 && again[0].data.size() == ai.audioLen ? "reextract_whole" : "reextract_changed"];
+            if (decode && !au::playableCodec(ai.codec)) ++s[std::string("export_only_") + au::codecName(ai.codec)];   // review R46c
+            if (decode && au::playableCodec(ai.codec)) {
+                const castlemist::snd::ClipInfo info = castlemist::snd::probe(sp, ai.audioLen);
+                if (!info.ok) {
+                    ++s[std::string("decode_failed_") + au::codecName(ai.codec)];
+                    const Mp3Chain ch = mp3_chain(sp, ai.audioLen);
+                    ex.push_back({{"baseId", b}, {"decode_failed", true}, {"codec", au::codecName(ai.codec)}, {"audioData", {ai.audioOff, ai.audioLen}},
+                                  {"mp3_frames", ch.frames}, {"stored_s", ai.length}, {"old_clips", old.size()}});
+                }
+                else {
+                    ++s[std::string("decode_ok_") + au::codecName(ai.codec)];
+                    const double err = std::min(std::fabs(info.seconds - double(ai.length)), std::fabs(info.seconds - double(ai.length - ai.offset)));
+                    if (err > 0.1) {
+                        ++s[std::string("decode_length_off_by_more_than_0.1s_") + au::codecName(ai.codec)];
+                        if (ex.size() < 2 * maxExamples)
+                            ex.push_back({{"baseId", b}, {"length_mismatch", true}, {"codec", au::codecName(ai.codec)}, {"stored_s", ai.length},
+                                          {"offset_s", ai.offset}, {"decoded_s", info.seconds}});
+                    }
+                }
+            }
+            if (old.empty()) {
+                ++s["old_scan_found_nothing"];
+                ex.push_back({{"baseId", b}, {"old_found_nothing", true}, {"codec", au::codecName(ai.codec)}, {"audioData", {ai.audioOff, ai.audioLen}},
+                              {"mp3_frames", mp3_chain(sp, ai.audioLen).frames}, {"stored_s", ai.length}});
+                continue;
+            }
+            if (old.size() > 1) ++s["old_scan_split_into_several"];
+            const au::Clip& o = old.front();
+            const bool sameStart = o.offset == ai.audioOff, sameEnd = o.offset + o.data.size() == ai.audioOff + ai.audioLen;
+            ++s[sameStart && sameEnd ? "old_first_clip_identical" : sameStart ? "old_first_clip_same_start_other_end" : "old_first_clip_other_start"];
+            if (sameStart && !sameEnd && o.offset + o.data.size() > ai.audioOff + ai.audioLen) ++s["old_clip_ran_past_audioData"];
+            if (!(sameStart && sameEnd) && ex.size() < maxExamples)
+                ex.push_back({{"baseId", b}, {"codec", au::codecName(ai.codec)}, {"struct", {ai.audioOff, ai.audioLen}}, {"old", {o.offset, o.data.size()}},
+                              {"old_clips", old.size()}, {"otherData", ai.otherLen}});
+        }
+        out["asnd"] = s;
+        out["asnd_examples_changed"] = ex;
+    }
+    emit(out);
 }
 
 void cmd_composite_find(const Args& a) {
@@ -6595,6 +6959,7 @@ int main(int argc, char** argv) {
         else if (cmd == "text-voices") cmd_text_voices(a);
         else if (cmd == "text-lines") cmd_text_lines(a);
         else if (cmd == "voice-export") cmd_voice_export(a);
+        else if (cmd == "audio-bank-census") cmd_audio_bank_census(a);
         else if (cmd == "look-set") cmd_look_set(a);
         else if (cmd == "look-thumbs") cmd_look_thumbs(a);
         else if (cmd == "character-vrchat") cmd_character_vrchat(a);

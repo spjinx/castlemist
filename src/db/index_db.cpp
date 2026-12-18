@@ -5,6 +5,7 @@
 #include <windows.h>
 
 #include <algorithm>
+#include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <map>
@@ -52,6 +53,7 @@ struct Conn {
     // (complete stamps only; "1" otherwise). See index_db.h.
     std::string guard = "1";
     size_t rows = 0;      // COUNT(*) FROM entries, at open
+    uint64_t serial = 0;  // ConnectionState::connection: unique per open() in this process
     std::unique_ptr<ClueConn> clue;  // when gen.clue_tables
     Conn() = default;
     Conn(const Conn&) = delete;
@@ -64,6 +66,7 @@ struct Conn {
 std::mutex g_mutex;                 // guards g_conn (the pointer, not the connection) and g_bound
 std::shared_ptr<const Conn> g_conn;
 std::string g_bound;                // the archive revision lookups must match; empty = none
+std::atomic<uint64_t> g_next_serial{0};   // Conn::serial of the next open()
 
 std::shared_ptr<const Conn> current() {
     std::lock_guard<std::mutex> lock(g_mutex);
@@ -101,9 +104,11 @@ struct Answer {
         return bound ? c->guard : kAlways;
     }
 };
-Answer answering() {
+/// @p serial nonzero: only that connection answers (query_base_ids_on).
+Answer answering(uint64_t serial = 0) {
     std::lock_guard<std::mutex> lock(g_mutex);
     if (!g_conn || !usable(*g_conn, g_bound, nullptr)) return {};
+    if (serial && g_conn->serial != serial) return {};
     return {g_conn, !g_bound.empty()};
 }
 
@@ -233,6 +238,7 @@ bool open(const std::wstring& db_path, std::string& err) {
             c->clue = std::move(cc);
     }
     c->meta = std::move(meta);
+    c->serial = ++g_next_serial;
     std::shared_ptr<const Conn> old;
     {
         std::lock_guard<std::mutex> lock(g_mutex);
@@ -291,6 +297,34 @@ bool usable_for_archive(std::string* why) {
         return false;
     }
     return usable(*g_conn, g_bound, why);
+}
+
+ConnectionState connection_state() {
+    ConnectionState s;
+    std::lock_guard<std::mutex> lock(g_mutex);
+    s.bound = g_bound;
+    if (!g_conn) return s;
+    s.connection = g_conn->serial;
+    s.usable = usable(*g_conn, g_bound, nullptr);
+    s.path = g_conn->path;
+    if (g_conn->gen.revision) s.revision = g_conn->gen.revision->to_string();
+    s.generation_id = g_conn->gen.generation_id;
+    return s;
+}
+
+ChangeToken change_token(uint64_t connection) {
+    ChangeToken t;
+    const Answer c = connection ? answering(connection) : Answer{};
+    if (!c) return t;
+    // One statement, so one snapshot: the commit counter and the generation guard together.
+    const std::string sql = "SELECT (SELECT data_version FROM pragma_data_version()), " + c.guard();
+    sqlite3_stmt* st = nullptr;
+    if (sqlite3_prepare_v2(c->db, sql.c_str(), -1, &st, nullptr) == SQLITE_OK && sqlite3_step(st) == SQLITE_ROW) {
+        t.version = sqlite3_column_int64(st, 0);
+        t.current = sqlite3_column_int(st, 1) != 0;
+    }
+    sqlite3_finalize(st);
+    return t;
 }
 
 bool is_open_file(const std::wstring& path) {
@@ -458,11 +492,16 @@ std::optional<uint32_t> model_collision_file_id(uint32_t model_file_id) {
     return out;
 }
 
-std::vector<uint32_t> query_base_ids(const std::string& type, const std::string& container,
-                                     const ContentFilter& content,
-                                     uint32_t id_value, bool id_by_fileid, bool id_active, int limit) {
+namespace {
+/// @p complete (optional): the statement ran to SQLITE_DONE and every base_id was an integer
+/// that fits a uint32_t (review R46c M4). Rows read before an error are still returned; a
+/// base_id that does not fit is skipped, never narrowed.
+std::vector<uint32_t> query_base_ids_with(const Answer& c, const std::string& type, const std::string& container,
+                                          const ContentFilter& content,
+                                          uint32_t id_value, bool id_by_fileid, bool id_active, int limit,
+                                          bool* complete = nullptr) {
     std::vector<uint32_t> out;
-    const auto c = answering();
+    if (complete) *complete = false;
     if (!c) return out;
     std::string sql = "SELECT base_id FROM entries WHERE " + c.guard();
     if (!type.empty())      sql += " AND type=?";
@@ -495,15 +534,38 @@ std::vector<uint32_t> query_base_ids(const std::string& type, const std::string&
         sqlite3_bind_text(st, p++, content.exclude_chunk.c_str(), -1, SQLITE_TRANSIENT);
     if (id_active)          sqlite3_bind_int64(st, p++, id_value);
     sqlite3_bind_int(st, p++, limit);
-    while (sqlite3_step(st) == SQLITE_ROW)
-        out.push_back(static_cast<uint32_t>(sqlite3_column_int64(st, 0)));
+    bool fits = true;
+    int rc;
+    while ((rc = sqlite3_step(st)) == SQLITE_ROW) {
+        const sqlite3_int64 v = sqlite3_column_int64(st, 0);
+        if (sqlite3_column_type(st, 0) != SQLITE_INTEGER || v < 0 || v > sqlite3_int64(UINT32_MAX)) {
+            fits = false;
+            continue;
+        }
+        out.push_back(static_cast<uint32_t>(v));
+    }
     sqlite3_finalize(st);
+    if (complete) *complete = rc == SQLITE_DONE && fits;
     return out;
+}
+} // namespace
+
+std::vector<uint32_t> query_base_ids(const std::string& type, const std::string& container,
+                                     const ContentFilter& content,
+                                     uint32_t id_value, bool id_by_fileid, bool id_active, int limit) {
+    return query_base_ids_with(answering(), type, container, content, id_value, id_by_fileid, id_active, limit);
 }
 
 std::vector<uint32_t> query_base_ids(const std::string& type, const std::string& container,
                                      uint32_t id_value, bool id_by_fileid, bool id_active, int limit) {
     return query_base_ids(type, container, ContentFilter{}, id_value, id_by_fileid, id_active, limit);
+}
+
+std::vector<uint32_t> query_base_ids_on(uint64_t connection, const std::string& type, const std::string& container,
+                                        int limit, bool* stale, bool* complete) {
+    const Answer c = connection ? answering(connection) : Answer{};
+    if (stale) *stale = !c;
+    return query_base_ids_with(c, type, container, ContentFilter{}, 0, false, false, limit, complete);
 }
 
 EntryInfo lookup(uint32_t base_id) {

@@ -3511,8 +3511,13 @@ class AudioModelSource : public tw::SyntheticModelSource {
 public:
     std::vector<uint8_t> file(uint32_t fileId) override {
         if (fileId == 901 || fileId == 902) {
-            std::vector<uint8_t> w = {'R', 'I', 'F', 'F', 8, 0, 0, 0, 'W', 'A', 'V', 'E', 'd', 'a', 't', 'a'};
+            // A whole WAV (8-bit mono PCM, two samples): the sound export writes only whole
+            // audio files (castlemist::audio::extract, review R46c M5a).
+            std::vector<uint8_t> w = {'R', 'I', 'F', 'F', 38, 0, 0, 0, 'W', 'A', 'V', 'E',
+                                      'f', 'm', 't', ' ', 16, 0, 0, 0, 1, 0, 1, 0, 0x40, 0x1F, 0, 0, 0x40, 0x1F, 0, 0, 1, 0, 8, 0,
+                                      'd', 'a', 't', 'a', 2, 0, 0, 0};
             w.push_back(uint8_t(fileId));
+            w.push_back(0x80);
             return w;
         }
         if (fileId != 900) return {};

@@ -72,6 +72,53 @@ std::string bound_archive();
 /// revision. @p why (optional) gets one sentence for the user when they do not.
 bool usable_for_archive(std::string* why = nullptr);
 
+/// @brief Which index answers, sampled in one step (review R46b M4).
+///
+/// A cache of something read through the index keys on this, not on the path and revision
+/// read by separate calls: a file closed and replaced at the same path (a repaired
+/// generation of the same revision, or the same file reopened) is another `connection`,
+/// and the fields cannot straddle an open() or close() because they are read under one lock.
+struct ConnectionState {
+    uint64_t connection = 0;    ///< Names the open connection: new at every open(), never reused; 0 when none is open.
+    bool usable = false;        ///< usable_for_archive() for that connection and `bound`.
+    std::wstring path;          ///< The connection's database file.
+    std::string revision;       ///< Its meta.archive_revision (empty for a legacy index).
+    std::string generation_id;  ///< Its meta.generation_id (empty for a legacy index).
+    std::string bound;          ///< bound_archive() at the same instant.
+    bool operator==(const ConnectionState&) const = default;
+};
+ConnectionState connection_state();
+
+/// @brief Whether connection @p connection still answers as it did, read in one statement
+/// (review R46c M4).
+///
+/// A connection names an open(), not the file's contents: a builder's working file can be
+/// rewritten in place by another connection while it is open (see above). So a cache of
+/// something read through the index also keeps this token from before its build, compares it
+/// again before it publishes, and on every later use. `current`: @p connection is the open,
+/// usable one and, with an archive bound, the file still holds the generation open() saw (the
+/// guard each data query adds). `version`: SQLite's PRAGMA data_version on that connection,
+/// which changes whenever another connection commits to the file. {false, 0} when the
+/// connection is gone or the statement fails.
+struct ChangeToken {
+    bool current = false;
+    int64_t version = 0;
+    bool operator==(const ChangeToken&) const = default;
+};
+ChangeToken change_token(uint64_t connection);
+
+/// @brief query_base_ids(type, container, 0, false, false, limit), answered only by
+/// connection @p connection (ConnectionState::connection).
+///
+/// Empty, with @p stale (optional) set, when that connection is no longer the open one or
+/// no longer usable: a caller that sampled the connection, then waited, never gets rows
+/// of another generation under the old one's name. @p complete (optional) is true only when
+/// the statement ran to its end and every base_id fit a uint32_t: rows read before an SQLite
+/// error are returned with it false, and a base_id that does not fit is skipped, not narrowed
+/// (review R46c M4). A caller that must know it has every row asks for one more than it uses.
+std::vector<uint32_t> query_base_ids_on(uint64_t connection, const std::string& type, const std::string& container,
+                                        int limit, bool* stale = nullptr, bool* complete = nullptr);
+
 std::wstring dat_path();      // meta.dat_path (the archive this index was built from)
 /// Entries, through the same gate as the data queries: 0 when !usable_for_archive().
 /// (status().rows is the file's own count, for inspection.)

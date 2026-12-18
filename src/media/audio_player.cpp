@@ -75,13 +75,13 @@ bool decode_ogg(const uint8_t* data, size_t size, std::vector<int16_t>& pcm,
     return true;
 }
 
-// Decode any supported clip (MP3 or Ogg) to interleaved s16 PCM.
+// Decode any supported clip (MPEG audio of any layer, or Ogg Vorbis) to interleaved s16 PCM.
 bool decode_clip(const uint8_t* data, size_t size, std::vector<int16_t>& pcm,
                  unsigned& channels, unsigned& sampleRate, double& seconds) {
     auto clips = castlemist::audio::extract(data, size);
     if (clips.empty()) return false;
     const auto& c = clips.front();
-    if (c.codec == castlemist::audio::CODEC_MP3) return decode_mp3(c.data.data(), c.data.size(), pcm, channels, sampleRate, seconds);
+    if (castlemist::audio::isMpeg(c.codec)) return decode_mp3(c.data.data(), c.data.size(), pcm, channels, sampleRate, seconds);
     if (c.codec == castlemist::audio::CODEC_OGG) return decode_ogg(c.data.data(), c.data.size(), pcm, channels, sampleRate, seconds);
     return false;
 }

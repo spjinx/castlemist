@@ -30,14 +30,7 @@ void render_content_sub() {
         populate_lod_controls();
         update_gizmo_readout();
     } else if (e.kind == PreviewKind::Audio && !e.audio_clips.empty()) {
-        SendMessageW(g_app->hwnd_audio_combo, CB_RESETCONTENT, 0, 0);
-        if (e.audio_clips.size() > 1) {
-            for (size_t i = 0; i < e.audio_clips.size(); ++i) {
-                wchar_t it[48]; swprintf(it, 48, L"Sound %zu / %zu", i + 1, e.audio_clips.size());
-                SendMessageW(g_app->hwnd_audio_combo, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(it));
-            }
-            SendMessageW(g_app->hwnd_audio_combo, CB_SETCURSEL, 0, 0);
-        }
+        fill_audio_combo(e.audio_clips);
         update_audio_info(0);
         update_audio_seek_ui(true);
     } else {

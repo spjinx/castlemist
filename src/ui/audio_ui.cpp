@@ -11,6 +11,7 @@
 
 #include "castlemist/format/strs_view.h"
 #include "castlemist/format/strs_keys.h"
+#include "castlemist/native/gw2_audio.hpp"
 
 namespace castlemist::ui {
 
@@ -61,6 +62,60 @@ size_t populate_strs_table(const std::vector<uint8_t>& bytes, long long base) {
 
 // "m:ss" for a duration in seconds (negative/NaN -> 0:00).
 
+// Why a clip is not played, from its status (castlemist::audio::bankEntryStatus's words,
+// the same gw2dat_cli voice-export prints).
+enum class Unplayable { None, ExportOnly, Encrypted, Unsupported, Unreadable };
+static Unplayable unplayable(const AudioClipCPU& c) {
+    if (c.playable()) return Unplayable::None;
+    if (c.status.rfind("export only", 0) == 0) return Unplayable::ExportOnly;
+    if (c.status == castlemist::audio::kLikelyEncrypted) return Unplayable::Encrypted;
+    if (c.status.rfind("unsupported", 0) == 0) return Unplayable::Unsupported;
+    return Unplayable::Unreadable;
+}
+
+// The sound selector's rows: "Sound i / n", or for a voice bank the slot's voiceId and,
+// when it cannot be played, why.
+void fill_audio_combo(const std::vector<AudioClipCPU>& clips) {
+    SendMessageW(g_app->hwnd_audio_combo, CB_RESETCONTENT, 0, 0);
+    if (clips.size() <= 1) return;
+    for (size_t i = 0; i < clips.size(); ++i) {
+        const AudioClipCPU& c = clips[i];
+        const Unplayable u = unplayable(c);
+        const wchar_t* why = u == Unplayable::None ? L""
+                           : u == Unplayable::ExportOnly ? L"  (export only)"
+                           : u == Unplayable::Encrypted ? L"  (likely encrypted)"
+                           : u == Unplayable::Unsupported ? L"  (unsupported)" : L"  (unreadable)";
+        wchar_t item[96];
+        if (c.voice_id)
+            swprintf(item, 96, L"%zu / %zu  voice %u%ls", i + 1, clips.size(), c.voice_id, why);
+        else
+            swprintf(item, 96, L"Sound %zu / %zu%ls", i + 1, clips.size(), why);
+        SendMessageW(g_app->hwnd_audio_combo, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(item));
+    }
+    SendMessageW(g_app->hwnd_audio_combo, CB_SETCURSEL, 0, 0);
+}
+
+// A bank clip's voice rows: its voiceId, the txtv textId and the spoken line when known.
+static std::wstring voice_lines(const AudioClipCPU& c) {
+    if (!c.voice_id) return {};
+    std::wstring s = L"Voice ID     " + std::to_wstring(c.voice_id) + L"\r\n";
+    if (c.text_id) s += L"Text ID      " + std::to_wstring(c.text_id) + L"  (txtv)\r\n";
+    if (!c.text.empty()) {
+        std::wstring one = c.text;
+        for (auto& ch : one) if (ch == L'\r' || ch == L'\n' || ch == L'\t') ch = L' ';
+        s += L"Line         “" + one + L"”\r\n";
+    }
+    return s;
+}
+
+static const wchar_t kRule[] = L"────────────────────────────────\r\n";
+
+// Play and the seek bar act on the selected sound; Stop stays, for one still playing.
+static void set_audio_transport_enabled(bool on) {
+    if (g_app->hwnd_audio_play) EnableWindow(g_app->hwnd_audio_play, on ? TRUE : FALSE);
+    if (g_app->hwnd_audio_seek) EnableWindow(g_app->hwnd_audio_seek, on ? TRUE : FALSE);
+}
+
 void update_audio_info(int sel) {
     const auto& clips = active_audio_entry().audio_clips;
     if (sel < 0 || sel >= static_cast<int>(clips.size())) {
@@ -68,8 +123,49 @@ void update_audio_info(int sel) {
         return;
     }
     const auto& c = clips[sel];
+    size_t locked = 0;
+    for (const auto& k : clips) if (!k.playable()) ++locked;
+
+    // A sound the browser does not play: say why instead of "could not decode", and grey out
+    // the transport, which would do nothing.
+    if (!c.playable()) {
+        g_app->audio_sel_info = castlemist::snd::ClipInfo{};
+        set_audio_transport_enabled(false);
+        const Unplayable u = unplayable(c);
+        const std::wstring codec(c.codec.begin(), c.codec.end());
+        std::wstring s = u == Unplayable::ExportOnly ? L"Audio — " + codec + L", export only\r\n"
+                       : u == Unplayable::Encrypted ? L"Audio — likely encrypted\r\n"
+                       : u == Unplayable::Unsupported ? L"Audio — unsupported\r\n" : L"Audio — unreadable\r\n";
+        s += kRule;
+        s += L"Sound        " + std::to_wstring(sel + 1) + L" of " + std::to_wstring(clips.size()) + L"\r\n";
+        if (u == Unplayable::ExportOnly) s += L"Encoded size " + std::to_wstring(c.data.size()) + L" bytes\r\n";
+        s += voice_lines(c);
+        const std::wstring why(c.status.begin(), c.status.end());
+        const size_t colon = why.find(L": ");
+        const std::wstring detail = colon == std::wstring::npos ? why : why.substr(colon + 2);
+        if (u == Unplayable::ExportOnly)
+            s += L"\r\nThis is a whole " + codec + L" file, but the player decodes only\r\n" +
+                 castlemist::core::from_ascii(castlemist::audio::kPlayerCodecs) +
+                 L", so it is not played here.\r\ngw2dat_cli voice-export writes it.";
+        else if (u == Unplayable::Encrypted)
+            s += L"\r\nThis sound's audio data holds no audio stream and its bytes look\r\n"
+                 L"random, which is what encrypted (or compressed) data looks like.\r\n"
+                 L"It cannot be played or exported here.";
+        else if (u == Unplayable::Unsupported)
+            s += L"\r\nThis sound's audio data is not a whole audio file of a known kind\r\n(" +
+                 detail + L"), so it is not played or exported here.";
+        else
+            s += L"\r\nThis bank slot does not hold a readable sound (" + detail + L").";
+        if (clips.size() > 1)
+            s += L"\r\n\r\nThis bank: " + std::to_wstring(clips.size() - locked) + L" playable, " +
+                 std::to_wstring(locked) + L" not playable.";
+        SetWindowTextW(g_app->hwnd_text_preview, s.c_str());
+        return;
+    }
+
     castlemist::snd::ClipInfo info = castlemist::snd::probe(c.data.data(), c.data.size());
     g_app->audio_sel_info = info;   // drives the seek bar's total time
+    set_audio_transport_enabled(info.ok);
 
     wchar_t buf[900];
     if (info.ok) {
@@ -87,9 +183,7 @@ void update_audio_info(int sel) {
                  L"Bit depth    16-bit PCM (decoded)\r\n"
                  L"Samples      %llu frames\r\n"
                  L"Bitrate      ~%.0f kbps\r\n"
-                 L"Encoded size %zu bytes\r\n"
-                 L"────────────────────────────────\r\n"
-                 L"Press  ▶ Play  to listen; drag the bar to seek.",
+                 L"Encoded size %zu bytes\r\n",
                  c.codec.c_str(), clips.size() > 1 ? L"  (bank)" : L"",
                  sel + 1, clips.size(),
                  info.seconds, castlemist::core::format_mmss(info.seconds).c_str(),
@@ -98,13 +192,23 @@ void update_audio_info(int sel) {
                  frames, kbps, c.data.size());
     } else {
         swprintf(buf, 900,
-                 L"Audio — %hs\r\n────────────────────────────────\r\n"
+                 L"Audio — %hs, decode failed\r\n────────────────────────────────\r\n"
                  L"Sound        %d of %zu\r\n"
-                 L"Encoded size %zu bytes\r\n\r\n"
-                 L"Could not decode this sound for playback.",
+                 L"Encoded size %zu bytes\r\n",
                  c.codec.c_str(), sel + 1, clips.size(), c.data.size());
     }
-    SetWindowTextW(g_app->hwnd_text_preview, buf);
+    std::wstring s = buf;
+    s += voice_lines(c);
+    if (locked)
+        s += L"Bank         " + std::to_wstring(clips.size() - locked) + L" playable, " +
+             std::to_wstring(locked) + L" not playable\r\n";
+    s += kRule;
+    // A whole, valid stream the decoder still refuses (R46b found two real standalone MP3s):
+    // its own diagnostic, distinct from the kinds the browser does not try to play.
+    s += info.ok ? L"Press  ▶ Play  to listen; drag the bar to seek."
+                 : L"\r\nThis is a whole " + std::wstring(c.codec.begin(), c.codec.end()) +
+                       L" stream, but the player could not decode it.";
+    SetWindowTextW(g_app->hwnd_text_preview, s.c_str());
 }
 
 // Reflect the live playback head onto the seek trackbar + "pos / dur" label.

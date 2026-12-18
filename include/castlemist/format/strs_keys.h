@@ -10,14 +10,50 @@
 //   * textbase : fileId,baseTextId   (from TextPackManifest -> strs_textbase.csv)
 // The record's global textId = baseTextId(for this file's fileId) + recordIndex.
 // Without both tables the packed records stay flagged (same as before).
+//
+// Thread safety: the tables are published as immutable snapshots. A load (UI thread)
+// swaps in a new snapshot; each lookup below reads one snapshot for its whole call, so
+// preview workers may call them while the keys are reloaded. A caller that needs several
+// lookups to agree (a textId's file, its base and its decoded text) takes one Snapshot
+// and passes it to each (review R46b M6): separate calls may each see a different load.
 
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <vector>
 
 #include "castlemist/format/strs_view.h"   // castlemist::strs::Record
 
 namespace castlemist::skeys {
+
+/// @brief Both tables as one load left them (immutable; see the thread-safety note).
+struct Tables;
+using Snapshot = std::shared_ptr<const Tables>;
+
+/// The tables as they are now. Never null.
+Snapshot snapshot();
+
+/// Where a textId's string is: the strs file and that file's baseTextId, from one snapshot.
+struct TextLocation {
+    uint32_t file_id = 0;   ///< 0: unknown (no textbase, or no file whose span holds the textId)
+    long long base = -1;    ///< the file's baseTextId; the record is textId - base
+};
+TextLocation locate_textid(const Snapshot& tables, long long textId);
+
+/// decode_record_text (below) with the keys of @p tables.
+std::wstring decode_record_text(const Snapshot& tables, const uint8_t* data, size_t size, long long baseTextId,
+                                uint32_t index);
+
+bool textbase_ready(const Snapshot& tables);
+
+/// @brief Load "textId,key8_hex" rows from @p keys_path and "fileId,baseTextId" rows from
+/// @p textbase_path, and publish both in one snapshot, so no lookup sees one without the
+/// other (review R46b M6). A file that cannot be opened leaves its table as it was.
+struct PairLoad {
+    long keys = -1;       ///< keys after the load (as load_keys), -1 when the file did not open
+    long textbase = -1;   ///< rows read (as load_textbase), -1 when the file did not open
+};
+PairLoad load_keys_and_textbase(const std::wstring& keys_path, const std::wstring& textbase_path);
 
 /// Same framing as castlemist::strs::records(), but packed records are also RC4-decrypted
 /// when a key for their textId is loaded (textId = baseTextId + index; pass

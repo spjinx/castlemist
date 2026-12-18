@@ -21,8 +21,11 @@
 #include <set>
 #include <string>
 #include <thread>
+#include <unordered_map>
+#include <utility>
 #include <vector>
 
+#include "castlemist/format/strs_keys.h"
 #include "castlemist/native/gw2dat.h"
 #include "castlemist/native/gw2model.hpp"
 
@@ -346,6 +349,49 @@ std::vector<uint32_t> parse_amsp_sound_ids(const std::vector<uint8_t>& blob, con
 bool build_amsp_audio(const std::vector<uint8_t>& amsp, const std::string& dat_path,
                       ExtractedEntry& result, std::string* why = nullptr);
 
+/// @brief List an ABNK bank's voice slots in `result.audio_clips`, walked by struct.
+///
+/// Every filled slot becomes a clip carrying its voiceId: a whole audio file keeps its
+/// bytes (playable with an empty `status`, or "export only: ..." for WAV / FLAC), the
+/// others have empty data and a `status` (castlemist::audio::bankEntryStatus: "likely
+/// encrypted", "unsupported: ...", "unreadable: ..."; the same words gw2dat_cli
+/// voice-export uses). Each voiceId is linked to its txtv
+/// textId when an index is open, and to the spoken line when the textbase is loaded
+/// (see voice_text_id). The archive is loaded at most once per call.
+/// @return false when the struct walk cannot read the bank's slot table (the caller
+///         falls back to the MP3 frame scan, which castlemist::audio::extract logs), or
+///         every slot is empty.
+bool build_bank_audio(const std::vector<uint8_t>& abnk, const std::string& dat_path,
+                      ExtractedEntry& result);
+
+/// @brief The textId whose spoken line is @p voiceId, from the dat's txtv (TextPackVoices).
+///
+/// txtv is one-to-one (256,169 textIds, as many distinct voiceIds, 2026-12-16 dat), so the
+/// reverse map is exact. The map is cached with what it was built from: the dat file
+/// (path, size, write time), the index connection (castlemist::db::connection_state:
+/// bound revision, index revision and generation id, and a token that is new at every
+/// open) and the file behind it (castlemist::db::change_token: still that generation, and
+/// no commit by another connection since). A change to any of them rebuilds it, so closing
+/// the index unlinks the voices, a repaired index reopened at the same path is read again
+/// (review R46b M4), so is a working index rewritten in place while open (review R46c M4),
+/// and so is a patched dat. The build queries only that connection, and a build that is not the whole
+/// answer (a read failed, a txtv does not parse, the index names a baseId the dat lacks,
+/// or the state moved while it ran) is used once and not cached. 0 when no usable index is
+/// open, the dat has no txtv, or the voiceId is not in it.
+uint32_t voice_text_id(const std::string& dat_path, uint32_t voiceId);
+/// @brief voice_text_id, loading the archive through @p get_dat when the map has to be built
+/// (null: dat_path could not be loaded). For tests: the archive load is the point between
+/// reading the index's txtv list and publishing the map.
+uint32_t voice_text_id(const std::string& dat_path, uint32_t voiceId, const std::function<Gw2Dat*()>& get_dat);
+
+/// @brief The most txtv entries a voice map reads. The 2026-12-16 dat has one; an index that
+/// lists more gets a map of the first ones that is used once and not cached (review R46c M4).
+inline constexpr int kVoiceMapMaxTxtv = 16;
+
+/// @brief Whether a voice map built from dat_path's current state is cached (for tests:
+/// a build that was not the whole answer must not be).
+bool voice_text_map_published(const std::string& dat_path);
+
 // ------------------------------------------------------------ content store --
 // content_store.cpp
 
@@ -372,6 +418,18 @@ std::wstring parse_abix_summary(const std::vector<uint8_t>& blob);  ///< `ABIX`/
 /// @brief `txtm` / `txtv` / `txtV` text-pack manifests.
 /// @param dat_path Needed to resolve referenced string entries inline.
 std::wstring parse_textpack_summary(const std::vector<uint8_t>& blob, const std::string& dat_path);
+
+/// @brief A global textId's (English) string via the loaded textbase and RC4 keys; empty when unresolvable.
+/// @param cache strs bytes by fileId, shared across the lookups of one caller.
+///
+/// The file, its base and the decoded text all come from @p tables, one snapshot of the
+/// string-key tables (review R46b M6: separate lookups during a reload could take the file
+/// from one load and the base from another, and return nothing or another record's text).
+/// Without @p tables, one snapshot is taken for this call.
+std::wstring resolve_textid_string(Gw2Dat& dat, uint32_t textId,
+                                   std::unordered_map<uint32_t, std::vector<uint8_t>>& cache);
+std::wstring resolve_textid_string(const castlemist::skeys::Snapshot& tables, Gw2Dat& dat, uint32_t textId,
+                                   std::unordered_map<uint32_t, std::vector<uint8_t>>& cache);
 
 // ---------------------------------------------------------------- cinematics --
 // cinematic.cpp

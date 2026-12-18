@@ -473,15 +473,7 @@ void apply_extracted_entry(uint32_t mft_index, ExtractedEntry&& entry) {
         castlemist::gfx::clear_texture();
         castlemist::render::clear_model();
         const auto& clips = g_app->current_entry.audio_clips;
-        SendMessageW(g_app->hwnd_audio_combo, CB_RESETCONTENT, 0, 0);
-        if (clips.size() > 1) {
-            for (size_t i = 0; i < clips.size(); ++i) {
-                wchar_t item[64];
-                swprintf(item, 64, L"Sound %zu / %zu", i + 1, clips.size());
-                SendMessageW(g_app->hwnd_audio_combo, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(item));
-            }
-            SendMessageW(g_app->hwnd_audio_combo, CB_SETCURSEL, 0, 0);
-        }
+        fill_audio_combo(clips);
         update_audio_info(0);
         update_audio_seek_ui(true);
         break;

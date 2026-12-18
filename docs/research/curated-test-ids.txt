@@ -62,6 +62,10 @@ ABNK    165780   165780   fileid test
 ABNK    166027   166027   fileid
 ABNK    166634   166634   fileid
 ABNK    166893   166893   fileid
+ABNK    157762   -        test   nine MP3 voices 3400..3409, slot 5 empty (EXT1 bank census, 2026-12-16)
+ABNK    168037   -        test   five of six MP3 voices carry an ASND otherData packfile after the audio
+ABNK    994585   -        test   ten voices 281320..281329, every one encrypted
+ABNK    157779   -        test   voice 3572 at 17,568+7,728, read independently (R46 L2); the old scan started 1,128 bytes later
 ASND    8204     2878     same   test
 ASND    8192     2883     pick   the ASND test used old baseId 2883, a hvkC now
 ASND    8193     2914     pick
@@ -75,5 +79,6 @@ txtV    198298   156894   pick   listed as TXTV; the dat has one txtV and one tx
 txtv    198300   69220    pick   listed as TXTV
 txtm    110865   58570    pick   listed as TXTM; the only one
 ASND    1192533  395051   same   listed as "ASND(chunk)"
+ASND    1947645  -        test   14 s Ogg the old signature scan missed entirely (EXT1 bank census, 2026-12-16)
 -       -        228501   gone   listed as "ASND(chunk)": every ASND holds exactly one
 -       -        441240   gone   ASND chunk, so nothing says which entries were meant

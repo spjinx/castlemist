@@ -31,12 +31,16 @@ is the *research narrative* + the unfinished threads.
 ## 1. DONE — implemented & verified in castlemist
 
 ### Audio (ASND / ABNK / raw asnd / AMSP) — plays MP3 + Ogg
-- **ASND** (container `ASND`, PF v1): chunk ASND → `AsndFileData` → embedded **MP3**
-  (0xFF sync + Xing). `gw2_audio.hpp` finds it by signature; `dr_mp3` decodes; Win32
-  **waveOut** plays. UI: `PreviewKind::Audio` + ▶Play/■Stop.
-- **ABNK** (container `ABNK`, chunk `BKCK`, PF v5): a bank of N MP3s. `gw2_audio.hpp`
-  **frame-walks** MP3 frames (`mp3FrameLen`, full MPEG tables) to split sounds. UI adds
-  a sound-selector combo (ID_AUDIO_COMBO). Verified 159071 = 10 sounds.
+- **ASND** (container `ASND`): chunk ASND v2 → `WaveformDataV2`; its `audioData` is the
+  clip exactly (**MP3**, or **Ogg** in 4,145 of 83,751), `otherData` after it is not audio.
+  `gw2_audio.hpp` `parseAsnd` reads it by struct (2026-12-16; it used to scan for a
+  signature); `dr_mp3`/`stb_vorbis` decode; Win32 **waveOut** plays. UI: `PreviewKind::Audio`
+  + ▶Play/■Stop. See [gw2-audio-banks.md](gw2-audio-banks.md).
+- **ABNK** (container `ABNK`, chunk `BKCK` v2, PF v5): one ten-voice group per bank, each
+  slot `AsndFileDataV2 {voiceId, ..., audioData = a nested PF ASND}`. `walkBank` reads it by
+  struct (2026-12-16; it used to frame-walk MP3s); encrypted voices (165,880 of 269,081
+  filled slots) are listed as such. UI: sound selector names each voiceId; the info pane
+  links it to its txtv textId and line. See [gw2-audio-banks.md](gw2-audio-banks.md).
 - **raw `asnd`** (magic `asnd`, not PF, e.g. 756508): 36 B header + MP3, found by scan.
 - **AMSP** (container `AMSP`, PF v5, 64-bit ptrs, chunk AMSP v33): a sound BANK/SCRIPT
   whose audio lives in **external ASND entries by fileId**. `parse_amsp_sound_ids`

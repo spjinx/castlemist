@@ -11,14 +11,31 @@
 /// @addtogroup extract
 /// @{
 
-/// @brief One decoded sound.
+/// @brief One sound of an audio entry.
 ///
 /// An ASND entry or a raw `asnd` blob yields a single clip; an ABNK bank and an
-/// AMSP sound script yield many. @ref data is always a *complete* audio file, so
-/// it can be handed straight to `castlemist::snd::play` or `castlemist::snd::probe`.
+/// AMSP sound script yield many. A clip with @ref data holds a *complete*, validated
+/// audio file (castlemist::audio::classifyAudio). It is playable -- it can be handed
+/// straight to `castlemist::snd::play` or `castlemist::snd::probe` -- when @ref status is
+/// empty; a whole WAV or FLAC keeps its data but has status "export only: ..." (the player
+/// decodes MP1, MP2, MP3 and Ogg Vorbis: castlemist::audio::kPlayerCodecs). A sound the
+/// browser cannot play or export (likely encrypted, unsupported, or a bank slot that does
+/// not read) is listed too, with empty
+/// @ref data and @ref status saying why, so the bank shows every voice it has. These are
+/// castlemist::audio::bankEntryStatus's words, the same gw2dat_cli voice-export prints.
+/// A playable clip can still fail to decode: the transport says so after its probe.
 struct AudioClipCPU {
-    std::string codec;         ///< "MP3", "Ogg Vorbis", ...
-    std::vector<uint8_t> data; ///< A complete, self-contained audio file.
+    std::string codec;         ///< "MP3", "MP2", "MP1", "Ogg Vorbis", "WAV", "FLAC"; empty without data.
+    std::vector<uint8_t> data; ///< A complete, self-contained audio file; empty when there is none.
+    uint32_t voice_id = 0;     ///< The ABNK slot's voiceId; 0 outside banks.
+    uint32_t text_id = 0;      ///< The textId txtv maps to @ref voice_id; 0 when unknown.
+    /// Empty when playable; else "export only: ...", "likely encrypted", "unsupported: <why>"
+    /// or "unreadable: <why>".
+    std::string status;
+    std::wstring text;         ///< The spoken line of @ref text_id, when the textbase resolves it.
+
+    bool playable() const { return !data.empty() && status.empty(); }  ///< A codec the player decodes.
+    bool exportable() const { return !data.empty(); }                  ///< A whole audio file, playable or not.
 };
 
 /// @brief One dialogue line of a cinematic, from the CINP/CSCN timeline.

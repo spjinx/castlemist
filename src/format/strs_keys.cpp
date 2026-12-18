@@ -3,13 +3,32 @@
 #include <cstdio>
 #include <cstring>
 #include <cwchar>
+#include <memory>
+#include <mutex>
 #include <unordered_map>
 
 namespace castlemist::skeys {
+
+// The two tables, published as immutable snapshots (review R46 M6). A load builds a new
+// snapshot from the current one plus the file and swaps it in; every reader takes one
+// snapshot for the whole call (or is handed one: review R46b M6), so a reload on the UI
+// thread never mutates (or rehashes) a map a preview worker is iterating. The mutex only
+// guards the pointer swap.
+struct Tables {
+    std::unordered_map<uint32_t, uint64_t>  keys;      // textId -> 8-byte password
+    std::unordered_map<uint32_t, long long> textbase;  // fileId -> baseTextId
+};
+
 namespace {
 
-std::unordered_map<uint32_t, uint64_t>  g_keys;      // textId -> 8-byte password
-std::unordered_map<uint32_t, long long> g_textbase;  // fileId -> baseTextId
+std::mutex g_tables_mutex;
+std::shared_ptr<const Tables> g_tables = std::make_shared<const Tables>();
+std::mutex g_load_mutex;   // loads one at a time, so two loads cannot drop each other's rows
+
+void publish(std::shared_ptr<const Tables> t) {
+    std::lock_guard<std::mutex> lock(g_tables_mutex);
+    g_tables = std::move(t);
+}
 
 uint16_t rd16(const uint8_t* p) { return static_cast<uint16_t>(p[0] | (p[1] << 8)); }
 
@@ -106,32 +125,66 @@ long parse_csv(const std::wstring& path, F&& cb) {
     return n;
 }
 
-} // namespace
-
-long load_keys(const std::wstring& path) {
-    long r = parse_csv(path, [](const char* a, const char* b) {
+// Merge the rows of a "textId,key8_hex" file into t.keys: the key count after, or -1.
+long read_keys(const std::wstring& path, Tables& t) {
+    const long r = parse_csv(path, [&](const char* a, const char* b) {
         uint32_t id = static_cast<uint32_t>(strtoul(a, nullptr, 10));
         uint64_t key = strtoull(b, nullptr, 16);
-        if (id != 0xFFFFFFFFu && key) g_keys[id] = key;
+        if (id != 0xFFFFFFFFu && key) t.keys[id] = key;
     });
-    return r < 0 ? -1 : static_cast<long>(g_keys.size());
+    return r < 0 ? -1 : static_cast<long>(t.keys.size());
+}
+
+// Merge the rows of a "fileId,baseTextId" file into t.textbase: rows read, or -1.
+long read_textbase(const std::wstring& path, Tables& t) {
+    return parse_csv(path, [&](const char* a, const char* b) {
+        t.textbase[static_cast<uint32_t>(strtoul(a, nullptr, 10))] = static_cast<long long>(strtoll(b, nullptr, 10));
+    });
+}
+
+} // namespace
+
+Snapshot snapshot() {
+    std::lock_guard<std::mutex> lock(g_tables_mutex);
+    return g_tables;
+}
+
+long load_keys(const std::wstring& path) {
+    std::lock_guard<std::mutex> loading(g_load_mutex);
+    auto next = std::make_shared<Tables>(*snapshot());
+    const long n = read_keys(path, *next);
+    if (n >= 0) publish(std::move(next));
+    return n;
 }
 
 long load_textbase(const std::wstring& path) {
-    return parse_csv(path, [](const char* a, const char* b) {
-        g_textbase[static_cast<uint32_t>(strtoul(a, nullptr, 10))] =
-            static_cast<long long>(strtoll(b, nullptr, 10));
-    });
+    std::lock_guard<std::mutex> loading(g_load_mutex);
+    auto next = std::make_shared<Tables>(*snapshot());
+    const long r = read_textbase(path, *next);
+    if (r >= 0) publish(std::move(next));
+    return r;
 }
 
-bool   keys_ready()     { return !g_keys.empty(); }
-size_t key_count()      { return g_keys.size(); }
-bool   textbase_ready() { return !g_textbase.empty(); }
+PairLoad load_keys_and_textbase(const std::wstring& keys_path, const std::wstring& textbase_path) {
+    std::lock_guard<std::mutex> loading(g_load_mutex);
+    auto next = std::make_shared<Tables>(*snapshot());
+    PairLoad r;   // a file that does not open (-1) adds no rows: parse_csv stops before reading
+    r.keys = read_keys(keys_path, *next);
+    r.textbase = read_textbase(textbase_path, *next);
+    if (r.keys >= 0 || r.textbase >= 0) publish(std::move(next));
+    return r;
+}
+
+bool   keys_ready()     { return !snapshot()->keys.empty(); }
+size_t key_count()      { return snapshot()->keys.size(); }
+bool   textbase_ready() { return !snapshot()->textbase.empty(); }
+bool   textbase_ready(const Snapshot& t) { return !t->textbase.empty(); }
 
 long long base_for_fileids(const std::vector<uint32_t>& file_ids) {
+    const auto t = snapshot();
     for (uint32_t fid : file_ids) {
-        auto it = g_textbase.find(fid);
-        if (it != g_textbase.end()) return it->second;
+        auto it = t->textbase.find(fid);
+        if (it != t->textbase.end()) return it->second;
     }
     return -1;
 }
@@ -139,6 +192,8 @@ long long base_for_fileids(const std::vector<uint32_t>& file_ids) {
 std::vector<castlemist::strs::Record> records(const uint8_t* data, size_t size, long long baseTextId) {
     std::vector<castlemist::strs::Record> recs = castlemist::strs::records(data, size);
     if (size < 4 || std::memcmp(data, "strs", 4) != 0) return recs;
+    const auto t = snapshot();
+    const auto& keys = t->keys;
     // Walk the payloads again in lockstep so packed records can be decrypted.
     size_t off = 4;
     for (auto& r : recs) {
@@ -147,8 +202,8 @@ std::vector<castlemist::strs::Record> records(const uint8_t* data, size_t size, 
         size_t payload_len = (r.recLen >= 6) ? (size_t)r.recLen - 6 : 0;
         r.textId = (baseTextId >= 0) ? baseTextId + r.index : -1;
         if (r.packed) {
-            auto it = (r.textId >= 0) ? g_keys.find((uint32_t)r.textId) : g_keys.end();
-            if (it != g_keys.end()) {
+            auto it = (r.textId >= 0) ? keys.find((uint32_t)r.textId) : keys.end();
+            if (it != keys.end()) {
                 std::vector<uint8_t> buf(payload, payload + payload_len);
                 uint8_t key20[20];
                 expand_key(it->second, key20);
@@ -162,20 +217,31 @@ std::vector<castlemist::strs::Record> records(const uint8_t* data, size_t size, 
     return recs;
 }
 
-uint32_t fileid_for_textid(long long textId) {
-    if (textId < 0 || g_textbase.empty()) return 0;
+TextLocation locate_textid(const Snapshot& t, long long textId) {
+    TextLocation loc;
+    if (textId < 0 || t->textbase.empty()) return loc;
     uint32_t best = 0; long long bestBase = -1;
-    for (const auto& kv : g_textbase) {
+    for (const auto& kv : t->textbase) {
         if (kv.second <= textId && kv.second > bestBase) { bestBase = kv.second; best = kv.first; }
     }
     // Guard against picking a file the textId doesn't actually fall inside (files
     // hold ~1024 strings; reject if the gap is implausibly large).
-    if (bestBase < 0 || textId - bestBase >= 4096) return 0;
-    return best;
+    if (bestBase < 0 || textId - bestBase >= 4096) return loc;
+    loc.file_id = best;
+    loc.base = bestBase;
+    return loc;
 }
 
+uint32_t fileid_for_textid(long long textId) { return locate_textid(snapshot(), textId).file_id; }
+
 std::wstring decode_record_text(const uint8_t* data, size_t size, long long baseTextId, uint32_t target) {
+    return decode_record_text(snapshot(), data, size, baseTextId, target);
+}
+
+std::wstring decode_record_text(const Snapshot& t, const uint8_t* data, size_t size, long long baseTextId,
+                                uint32_t target) {
     if (size < 4 || std::memcmp(data, "strs", 4) != 0) return {};
+    const auto& keys = t->keys;
     size_t off = 4; uint32_t index = 0;
     while (off + 6 <= size) {
         uint16_t rec_len = rd16(data + off);
@@ -191,8 +257,8 @@ std::wstring decode_record_text(const uint8_t* data, size_t size, long long base
                 return text;
             }
             long long textId = (baseTextId >= 0) ? baseTextId + index : -1;
-            auto it = (textId >= 0) ? g_keys.find(static_cast<uint32_t>(textId)) : g_keys.end();
-            if (it != g_keys.end()) {
+            auto it = (textId >= 0) ? keys.find(static_cast<uint32_t>(textId)) : keys.end();
+            if (it != keys.end()) {
                 std::vector<uint8_t> buf(payload, payload + payload_len);
                 uint8_t key20[20];
                 expand_key(it->second, key20);
@@ -208,6 +274,8 @@ std::wstring decode_record_text(const uint8_t* data, size_t size, long long base
 
 std::wstring decode(const uint8_t* data, size_t size, long long baseTextId) {
     if (size < 4 || std::memcmp(data, "strs", 4) != 0) return L"(not a strs container)";
+    const auto t = snapshot();
+    const auto& keys = t->keys;
     std::wstring out;
     wchar_t line[160];
     size_t off = 4;
@@ -229,8 +297,8 @@ std::wstring decode(const uint8_t* data, size_t size, long long baseTextId) {
             ++raw_count;
         } else {
             long long textId = (baseTextId >= 0) ? baseTextId + index : -1;
-            auto it = (textId >= 0) ? g_keys.find(static_cast<uint32_t>(textId)) : g_keys.end();
-            if (it != g_keys.end()) {
+            auto it = (textId >= 0) ? keys.find(static_cast<uint32_t>(textId)) : keys.end();
+            if (it != keys.end()) {
                 std::vector<uint8_t> buf(payload, payload + payload_len);
                 uint8_t key20[20];
                 expand_key(it->second, key20);
@@ -256,7 +324,7 @@ std::wstring decode(const uint8_t* data, size_t size, long long baseTextId) {
     swprintf(header, 320,
              L"=== strs string table ===\r\n%u records (%u raw UTF-16, %u decrypted, %u locked)"
              L"  [keys loaded: %zu]\r\n\r\n",
-             index, raw_count, dec_count, locked_count, g_keys.size());
+             index, raw_count, dec_count, locked_count, keys.size());
     return std::wstring(header) + out;
 }
 

@@ -627,15 +627,15 @@ std::wstring g_string_keys_path;  // the textkeys.csv in use
 std::wstring loaded_string_keys_path() { return g_string_keys_path; }
 
 // Loads a string-key CSV (textId,key8_hex); also pulls a sibling strs_textbase.csv
-// (fileId,baseTextId). With both, packed strs records decrypt in the preview.
+// (fileId,baseTextId). With both, packed strs records decrypt in the preview. The two are
+// published together (review R46b M6), so no preview sees the new keys with the old textbase.
 void load_keys_from(const std::wstring& csv_path) {
-    castlemist::skeys::load_keys(csv_path);
-    g_string_keys_path = csv_path;
-    request_data_status_refresh();
     std::wstring dir = csv_path;
     size_t slash = dir.find_last_of(L"\\/");
     dir = (slash == std::wstring::npos) ? L"" : dir.substr(0, slash + 1);
-    castlemist::skeys::load_textbase(dir + L"strs_textbase.csv");
+    castlemist::skeys::load_keys_and_textbase(csv_path, dir + L"strs_textbase.csv");
+    g_string_keys_path = csv_path;
+    request_data_status_refresh();
     if (g_app && g_app->hwnd_status_label) {
         wchar_t msg[192];
         swprintf(msg, 192, L"String keys loaded: %zu  (textbase: %s)",
@@ -673,8 +673,7 @@ void try_autoload_keys() {
     for (const wchar_t* r : rel) {
         std::wstring base = dir + r;
         if (GetFileAttributesW((base + L"textkeys.csv").c_str()) != INVALID_FILE_ATTRIBUTES) {
-            castlemist::skeys::load_keys(base + L"textkeys.csv");
-            castlemist::skeys::load_textbase(base + L"strs_textbase.csv");
+            castlemist::skeys::load_keys_and_textbase(base + L"textkeys.csv", base + L"strs_textbase.csv");
             g_string_keys_path = base + L"textkeys.csv";
             return;
         }

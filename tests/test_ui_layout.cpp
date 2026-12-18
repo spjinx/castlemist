@@ -333,3 +333,57 @@ CM_TEST(ui, side_by_side_off_clears_its_status) {
     const std::wstring same = lod_row_status({{L"LOD 0", 3, false}, {L"LOD 1", 3, true}});
     CHECK(lod_side_by_side_status(false, same, levels) == same);
 }
+
+// Review R46b L3: below the width the whole audio row needs, the secondary controls go (time,
+// then seek, then Stop, then the selector) instead of running past the pane. At a956e3e a
+// 400 px pane put the time readout's right edge at 446 px.
+CM_TEST(ui, audio_row_fits_the_pane) {
+    for (bool multi : {false, true}) {
+        for (bool voices : {false, true}) {
+            if (voices && !multi) continue;
+            AudioRowLayout prev = audio_row_layout(1600, multi, voices);
+            for (int w = 1600; w >= kMinPaneSize; --w) {
+                const AudioRowLayout r = audio_row_layout(w, multi, voices);
+                const AudioRowSlot slots[] = {r.play, r.stop, r.combo, r.seek, r.time};
+                CHECK(r.play.shown());
+                int edge = 0;
+                for (const AudioRowSlot& s : slots) {
+                    if (!s.shown()) continue;
+                    CHECK(s.x >= edge + 6);   // in order, 6 px apart, none overlapping
+                    edge = s.x + s.w;
+                }
+                if (w >= 6 + 70 + 6) CHECK(edge <= w - 6);
+                if (!multi) CHECK_FALSE(r.combo.shown());
+                if (r.combo.shown()) CHECK(r.combo.w >= 60);
+                if (r.seek.shown()) CHECK(r.seek.w >= 80);
+                // Narrowing never brings a control back.
+                const AudioRowSlot was[] = {prev.stop, prev.combo, prev.seek, prev.time};
+                const AudioRowSlot now[] = {r.stop, r.combo, r.seek, r.time};
+                for (int i = 0; i < 4; ++i) CHECK(was[i].shown() || !now[i].shown());
+                // The drop order: time, then seek, then Stop, then the selector.
+                if (r.seek.shown()) CHECK(r.stop.shown() && r.combo.shown() == multi);
+                if (r.time.shown()) CHECK(r.seek.shown());
+                if (r.stop.shown() && multi) CHECK(r.combo.shown());
+                prev = r;
+            }
+        }
+    }
+    // The review's widths: 550 px keeps the whole row; 400 px drops the time readout; a
+    // content-mode pane of 254 px keeps Play, Stop and the selector.
+    const AudioRowLayout w550 = audio_row_layout(550, true, true);
+    CHECK(w550.time.shown());
+    CHECK_EQ(w550.time.x + w550.time.w, 544);
+    const AudioRowLayout w400 = audio_row_layout(400, true, true);
+    CHECK_FALSE(w400.time.shown());
+    CHECK(w400.seek.shown());
+    CHECK(w400.seek.x + w400.seek.w <= 394);
+    const AudioRowLayout w254 = audio_row_layout(254, true, true);
+    CHECK(w254.stop.shown());
+    CHECK(w254.combo.shown());
+    CHECK_FALSE(w254.seek.shown());
+    // Wide: the selector takes what it wants and the seek bar the rest.
+    const AudioRowLayout wide = audio_row_layout(1000, true, true);
+    CHECK_EQ(wide.combo.w, 250);
+    CHECK_EQ(wide.time.x + wide.time.w, 994);
+    CHECK_EQ(audio_row_layout(1000, false, false).combo.w, 0);
+}

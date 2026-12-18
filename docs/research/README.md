@@ -90,6 +90,7 @@ names an address, that is `Gw2-64.exe` with ASLR disabled, imagebase
 | ---- | --------------- |
 | [gw2-strs-decrypt.md](gw2-strs-decrypt.md) | packed strs are RC4 with a per-stringId key that exists only in the running client |
 | [gw2-text-pack.md](gw2-text-pack.md) | how cntc content names and voice lines resolve through txtm/txtv/txtV |
+| [gw2-audio-banks.md](gw2-audio-banks.md) | ABNK voice banks and ASND sounds read by struct: one ten-voice group per bank, 165,880 encrypted voices, `otherData` is a nested MODL, and what the old MP3 frame scan got wrong |
 | [gw2-chat-links.md](gw2-chat-links.md) | `&[base64]` links: two systems, classic header-dispatch and message-pack templates |
 | [gw2-bink-video.md](gw2-bink-video.md) | KB2i/KB2j playback through the game's own DLL, and why seeks are expensive |
 | [gw2-cinematic-tracks.md](gw2-cinematic-tracks.md) | CSCN curves and flags, including the change in group type 14 between v35 and v36 |

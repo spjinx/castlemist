@@ -13,6 +13,8 @@
 #include "castlemist/format/composite.h"
 #include "castlemist/format/strs_keys.h"
 #include "castlemist/format/strs_view.h"
+#include "castlemist/format/text_voices.h"
+#include "castlemist/native/gw2_audio.hpp"
 
 namespace castlemist::extract {
 
@@ -72,27 +74,38 @@ std::wstring parse_eula_summary(const std::vector<uint8_t>& d) {
 }
 
 // ABIX (BankIndexDataV0): audio-bank index -- per-language lists of bank ASND
-// filenames (fileIds). Note ABIX is PF v1 => 32-bit pointers.
+// filenames (fileIds). Read level by level inside the BIDX chunk with the reader
+// gw2dat_cli voice-export uses (castlemist::audio::openBankIndex, review R46c): a level
+// that leaves the chunk is named, not followed.
 std::wstring parse_abix_summary(const std::vector<uint8_t>& d) {
-    castlemist::core::PackfileReader r; size_t root;
-    if (!castlemist::core::is_packfile(d, "ABIX") || !castlemist::core::open_chunk(d, "BIDX", r, root)) return {};
-    size_t langOff; uint32_t langCnt = r.array(root, langOff);
+    namespace au = castlemist::audio;
+    if (!castlemist::core::is_packfile(d, "ABIX")) return {};
     std::wstring s = L"GW2 audio bank index (ABIX / BankIndexDataV0)\r\n";
-    s += std::to_wstring(langCnt) + L" language slot(s)";
-    s += (r.pointer_size() == 4) ? L"  (PF v1, 32-bit ptrs)\r\n\r\n" : L"  (PF v5, 64-bit ptrs)\r\n\r\n";
-    const size_t langStride = r.array_ptr_size();               // BankLanguageDataV0 = one array_ptr
+    auto wide = [](const std::string& a) { return std::wstring(a.begin(), a.end()); };
+    au::BankIndex ix;
+    std::string why;
+    if (!au::openBankIndex(d.data(), d.size(), ix, why)) return s + L"(" + wide(why) + L")\r\n";
+    s += std::to_wstring(ix.languages) + L" language slot(s)";
+    s += (ix.v.ps == 4) ? L"  (PF v1, 32-bit ptrs)\r\n\r\n" : L"  (PF v5, 64-bit ptrs)\r\n\r\n";
     uint32_t total = 0;
-    uint32_t nn = langCnt < 24 ? langCnt : 24;
+    const uint32_t nn = ix.languages < 24 ? ix.languages : 24;
     for (uint32_t i = 0; i < nn; ++i) {
-        size_t le = langOff + (size_t)i * langStride;
-        size_t fnOff; uint32_t fnCnt = r.array(le, fnOff);
+        uint32_t fnCnt = 0;
+        size_t fnOff = 0;
+        if (!au::bankIndexList(ix, i, fnCnt, fnOff, why)) {
+            s += L"[" + std::wstring(castlemist::core::language_name(i)) + L"]  (" + wide(why) + L")\r\n";
+            continue;
+        }
         wchar_t hdr[64];
         swprintf(hdr, 64, L"[%ls]  %u bank file(s)\r\n", castlemist::core::language_name(i), fnCnt);
         s += hdr;
-        uint32_t fn = fnCnt < 64 ? fnCnt : 64;
+        const uint32_t fn = fnCnt < 64 ? fnCnt : 64;
         for (uint32_t j = 0; j < fn; ++j) {
-            size_t fe = fnOff + (size_t)j * r.pointer_size();    // BankFileNameDataV0 = one filename
-            uint32_t fid = r.fileref(fe);
+            uint32_t fid = 0;
+            if (!au::bankIndexFileId(ix, fnOff, j, fid)) {
+                s += L"    (entry " + std::to_wstring(j) + L" points outside its BIDX chunk)\r\n";
+                continue;
+            }
             if (fid) { s += L"    fileId " + std::to_wstring(fid) + L"\r\n"; total++; }
         }
     }
@@ -107,10 +120,16 @@ std::wstring parse_abix_summary(const std::vector<uint8_t>& d) {
 // record is RC4-packed and its key wasn't captured).
 std::wstring resolve_textid_string(Gw2Dat& dat, uint32_t textId,
                                    std::unordered_map<uint32_t, std::vector<uint8_t>>& cache) {
-    uint32_t fid = castlemist::skeys::fileid_for_textid(textId);
-    if (!fid) return {};
-    long long base = castlemist::skeys::base_for_fileids(std::vector<uint32_t>{fid});
-    if (base < 0 || textId < base) return {};
+    return resolve_textid_string(castlemist::skeys::snapshot(), dat, textId, cache);
+}
+
+std::wstring resolve_textid_string(const castlemist::skeys::Snapshot& tables, Gw2Dat& dat, uint32_t textId,
+                                   std::unordered_map<uint32_t, std::vector<uint8_t>>& cache) {
+    // The file and its base together, from the same tables as the decode below (R46b M6).
+    const castlemist::skeys::TextLocation loc = castlemist::skeys::locate_textid(tables, textId);
+    const uint32_t fid = loc.file_id;
+    const long long base = loc.base;
+    if (!fid || base < 0 || textId < base) return {};
     auto it = cache.find(fid);
     if (it == cache.end()) {
         std::vector<uint8_t> bytes;
@@ -119,14 +138,14 @@ std::wstring resolve_textid_string(Gw2Dat& dat, uint32_t textId,
     }
     const std::vector<uint8_t>& b = it->second;
     if (b.size() < 4) return {};
-    return castlemist::skeys::decode_record_text(b.data(), b.size(), base, (uint32_t)(textId - base));
+    return castlemist::skeys::decode_record_text(tables, b.data(), b.size(), base, (uint32_t)(textId - base));
 }
 
 // One-line, quote-wrapped rendering of a resolved textId (or "" if unresolved),
 // with newlines/CRs collapsed so it stays on a single summary line.
-std::wstring textid_inline(Gw2Dat& dat, uint32_t textId,
+std::wstring textid_inline(const castlemist::skeys::Snapshot& tables, Gw2Dat& dat, uint32_t textId,
                            std::unordered_map<uint32_t, std::vector<uint8_t>>& cache) {
-    std::wstring s = resolve_textid_string(dat, textId, cache);
+    std::wstring s = resolve_textid_string(tables, dat, textId, cache);
     if (s.empty()) return {};
     std::wstring one;
     for (wchar_t c : s) { if (c == L'\r' || c == L'\n') { one += L' '; } else one += c; }
@@ -147,13 +166,14 @@ std::wstring parse_textpack_summary(const std::vector<uint8_t>& d, const std::st
     Gw2Dat resDat;
     bool resReady = false;
     std::unordered_map<uint32_t, std::vector<uint8_t>> strsCache;
+    const castlemist::skeys::Snapshot tables = castlemist::skeys::snapshot();   // one for the whole summary (R46b M6)
     auto resolver = [&](uint32_t textId) -> std::wstring {
-        if (dat_path.empty() || !castlemist::skeys::textbase_ready()) return {};
+        if (dat_path.empty() || !castlemist::skeys::textbase_ready(tables)) return {};
         if (!resReady) {
             try { load_dat_file(resDat, dat_path); resReady = true; }
             catch (const std::exception&) { return {}; }
         }
-        return textid_inline(resDat, textId, strsCache);
+        return textid_inline(tables, resDat, textId, strsCache);
     };
     if (castlemist::core::is_packfile(d, "txtm") && castlemist::core::open_chunk(d, "txtm", r, root)) {           // TextPackManifest
         uint32_t stringsPerFile = r.u32(root);
@@ -172,22 +192,23 @@ std::wstring parse_textpack_summary(const std::vector<uint8_t>& d, const std::st
              L"resolve through (see txtv for voices, txtV for gender variants).\r\n";
         return s;
     }
-    if (castlemist::core::is_packfile(d, "txtv") && castlemist::core::open_chunk(d, "txtv", r, root)) {           // TextPackVoices
-        size_t off; uint32_t cnt = r.array(root, off);
+    if (castlemist::core::is_packfile(d, "txtv")) {                                                              // TextPackVoices
+        // The same checked reader as the voice links and gw2dat_cli (review R46b M7).
+        std::vector<castlemist::txtv::TextVoice> rows;
         s  = L"GW2 voice map (txtv / TextPackVoices)\r\n";
-        s += std::to_wstring(cnt) + L" textId -> voiceId mapping(s).\r\n\r\n"
+        if (!castlemist::txtv::read(d, rows))
+            return s + L"The voice map does not read: its txtv chunk or its row array runs outside the file.\r\n";
+        s += std::to_wstring(rows.size()) + L" textId -> voiceId mapping(s).\r\n\r\n"
              L"Resolves a spoken line's textId to its voice-audio id (ASND/ABNK).\r\n\r\n";
-        uint32_t nn = cnt < 40 ? cnt : 40;
-        for (uint32_t i = 0; i < nn; ++i) {
-            size_t e = off + (size_t)i * 8; // {dword textId; dword voiceId}
-            uint32_t tid = r.u32(e);
+        const size_t nn = rows.size() < 40 ? rows.size() : 40;
+        for (size_t i = 0; i < nn; ++i) {
             wchar_t line[64];
-            swprintf(line, 64, L"  textId %-10u -> voiceId %-10u", tid, r.u32(e + 4));
+            swprintf(line, 64, L"  textId %-10u -> voiceId %-10u", rows[i].text_id, rows[i].voice_id);
             s += line;
-            s += resolver(tid);   // the actual spoken line, when resolvable
+            s += resolver(rows[i].text_id);   // the actual spoken line, when resolvable
             s += L"\r\n";
         }
-        if (cnt > nn) s += L"  ...\r\n";
+        if (rows.size() > nn) s += L"  ...\r\n";
         return s;
     }
     if (castlemist::core::is_packfile(d, "txtV") && castlemist::core::open_chunk(d, "vari", r, root)) {           // TextPackVariants

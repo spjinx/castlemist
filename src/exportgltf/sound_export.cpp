@@ -62,9 +62,7 @@ std::string write_audio_file(uint32_t fileId, const std::function<std::vector<ui
         warnings.push_back("sound file " + std::to_string(fileId) + " has no MP3 / Ogg / WAV audio");
         return {};
     }
-    const char* ext = c->codec == castlemist::audio::CODEC_MP3 ? ".mp3"
-                    : c->codec == castlemist::audio::CODEC_OGG ? ".ogg"
-                    : c->codec == castlemist::audio::CODEC_WAV ? ".wav" : ".flac";
+    const char* ext = castlemist::audio::fileExtension(c->codec);
     const fs::path folder = fs::u8path(folderUtf8);
     const std::string name = std::to_string(fileId) + ext;
     std::error_code ec;

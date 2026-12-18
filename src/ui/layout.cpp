@@ -188,12 +188,15 @@ void layout_children(int client_w, int client_h) {
     ShowWindow(g_app->hwnd_gizmo_readout, gizmo_ui ? SW_SHOW : SW_HIDE);
     ShowWindow(g_app->hwnd_tex_panel,
                (gizmo_ui && castlemist::texpanel::row_count(g_app->hwnd_tex_info) > 0) ? SW_SHOW : SW_HIDE);
-    bool audio_multi = show_audio && se.audio_clips.size() > 1;
+    // The audio row: Play here; the rest where the audio pane is placed below, which knows
+    // how much of the row fits (review R46b L3).
     ShowWindow(g_app->hwnd_audio_play, show_audio ? SW_SHOW : SW_HIDE);
-    ShowWindow(g_app->hwnd_audio_stop, show_audio ? SW_SHOW : SW_HIDE);
-    ShowWindow(g_app->hwnd_audio_combo, audio_multi ? SW_SHOW : SW_HIDE);
-    ShowWindow(g_app->hwnd_audio_seek, show_audio ? SW_SHOW : SW_HIDE);
-    ShowWindow(g_app->hwnd_audio_time, show_audio ? SW_SHOW : SW_HIDE);
+    if (!show_audio) {
+        ShowWindow(g_app->hwnd_audio_stop, SW_HIDE);
+        ShowWindow(g_app->hwnd_audio_combo, SW_HIDE);
+        ShowWindow(g_app->hwnd_audio_seek, SW_HIDE);
+        ShowWindow(g_app->hwnd_audio_time, SW_HIDE);
+    }
     ShowWindow(g_app->hwnd_layer_prop, show_map ? SW_SHOW : SW_HIDE);
     ShowWindow(g_app->hwnd_layer_zone, show_map ? SW_SHOW : SW_HIDE);
     ShowWindow(g_app->hwnd_layer_coll, show_map ? SW_SHOW : SW_HIDE);
@@ -396,19 +399,27 @@ void layout_children(int client_w, int client_h) {
                 castlemist::render::render();
             }
         } else if (show_audio) {
-            // Audio: a Play/Stop row + a seek bar + "m:ss / m:ss" time readout above
-            // the info text (with a sound selector for multi-sound banks).
-            place_button(g_app->hwnd_audio_play, 0);
-            place_button(g_app->hwnd_audio_stop, 1);
-            int cx = pane_x + kGap + (kButtonW + kGap) * 2;
-            if (se.audio_clips.size() > 1) {
-                MoveWindow(g_app->hwnd_audio_combo, cx, content_y + 3, 160, 300, TRUE);
-                cx += 160 + kGap;
-            }
-            const int time_w = 96;
-            int seek_w = std::max(80, (pane_x + pane_w - kGap) - cx - time_w - kGap);
-            MoveWindow(g_app->hwnd_audio_seek, cx, content_y + 3, seek_w, kButtonH, TRUE);
-            MoveWindow(g_app->hwnd_audio_time, cx + seek_w + kGap, content_y + 3, time_w, kButtonH, TRUE);
+            // Audio: Play, Stop, a sound selector (banks with more than one sound), a seek bar
+            // and an "m:ss / m:ss" readout above the info text. audio_row_layout fits them to
+            // the pane: in a narrow one the readout goes first, then the seek bar, then Stop,
+            // then the selector. A voice bank's rows ("10 / 10  voice 281329  (likely
+            // encrypted)") want more room than "Sound 3 / 9"; the open list is wide enough for
+            // whole rows, as the filter combos' are.
+            const bool multi = se.audio_clips.size() > 1;
+            const bool voices = std::any_of(se.audio_clips.begin(), se.audio_clips.end(),
+                                            [](const AudioClipCPU& c) { return c.voice_id != 0; });
+            const AudioRowLayout row = audio_row_layout(pane_w, multi, voices);
+            auto place = [&](HWND h, const AudioRowSlot& s, int height) {
+                ShowWindow(h, s.shown() ? SW_SHOW : SW_HIDE);
+                if (s.shown()) MoveWindow(h, pane_x + s.x, content_y + 3, s.w, height, TRUE);
+            };
+            place(g_app->hwnd_audio_play, row.play, kButtonH);
+            place(g_app->hwnd_audio_stop, row.stop, kButtonH);
+            place(g_app->hwnd_audio_combo, row.combo, 300);
+            if (row.combo.shown())
+                SendMessageW(g_app->hwnd_audio_combo, CB_SETDROPPEDWIDTH, static_cast<WPARAM>(voices ? 300 : 160), 0);
+            place(g_app->hwnd_audio_seek, row.seek, kButtonH);
+            place(g_app->hwnd_audio_time, row.time, kButtonH);
             MoveWindow(g_app->hwnd_text_preview, pane_x, surface_y, pane_w, surface_h, TRUE);
         } else if (show_strs) {
             // strs: the record table fills the whole pane (no toolbar of its own).
