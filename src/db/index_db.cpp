@@ -269,6 +269,7 @@ IndexStatus status() {
     if (c->gen.revision) st.revision = c->gen.revision->to_string();
     st.matched = st.generation == IndexGeneration::Complete && !bound.empty() && st.revision == bound;
     st.clue_tables = c->gen.clue_tables;
+    st.clue_provenance = c->gen.clue_provenance;
     return st;
 }
 
@@ -402,6 +403,58 @@ void load_size_map(const std::function<void(uint32_t, long long)>& cb) {
             cb(static_cast<uint32_t>(sqlite3_column_int64(st, 0)), sqlite3_column_int64(st, 1));
     }
     sqlite3_finalize(st);
+}
+
+std::vector<uint32_t> packfiles_with_chunk(const std::string& fourcc, uint16_t version) {
+    const auto c = answering();
+    if (!c || fourcc.size() != 4) return {};
+    std::vector<uint32_t> out;
+    sqlite3_stmt* st = nullptr;
+    const std::string sql = "SELECT DISTINCT c.base_id FROM chunks c JOIN entries e ON e.base_id = c.base_id "
+                            "WHERE e.type = 'packfile' AND c.fourcc = ? AND c.version = ? AND " +
+                            c.guard() + " ORDER BY c.base_id";
+    if (sqlite3_prepare_v2(c->db, sql.c_str(), -1, &st, nullptr) == SQLITE_OK) {
+        sqlite3_bind_text(st, 1, fourcc.c_str(), 4, SQLITE_TRANSIENT);
+        sqlite3_bind_int(st, 2, version);
+        while (sqlite3_step(st) == SQLITE_ROW)
+            out.push_back(static_cast<uint32_t>(sqlite3_column_int64(st, 0)));
+    }
+    sqlite3_finalize(st);
+    return out;
+}
+
+void load_model_asset_paths(const std::function<void(uint32_t, const char*)>& cb) {
+    const auto c = answering();
+    if (!c || !c->gen.clue_tables) return;
+    const std::string sql = "SELECT f.base_id, m.asset_path FROM manifest_models m "
+                            "JOIN file_ids f ON f.file_id = m.model_file_id "
+                            "WHERE m.asset_path <> '' AND " + c.guard() +
+                            " ORDER BY m.base_id, m.ordinal";
+    sqlite3_stmt* st = nullptr;
+    // An index from before cmaC has the original clue tables only.
+    if (sqlite3_prepare_v2(c->db, sql.c_str(), -1, &st, nullptr) == SQLITE_OK) {
+        while (sqlite3_step(st) == SQLITE_ROW)
+            cb(static_cast<uint32_t>(sqlite3_column_int64(st, 0)), col_text(st, 1));
+    }
+    sqlite3_finalize(st);
+}
+
+std::optional<uint32_t> model_collision_file_id(uint32_t model_file_id) {
+    const auto c = answering();
+    if (!c || !c->gen.clue_tables || model_file_id == 0) return std::nullopt;
+    const std::string sql = "SELECT collision_file_id FROM manifest_models WHERE model_file_id IN ("
+                            "SELECT ?1 UNION SELECT alias.file_id FROM file_ids f "
+                            "JOIN file_ids alias ON alias.base_id = f.base_id WHERE f.file_id = ?1) "
+                            "AND collision_file_id BETWEEN 1 AND 4294967295 AND " + c.guard() +
+                            " ORDER BY model_file_id <> ?1, base_id, ordinal LIMIT 1";
+    sqlite3_stmt* st = nullptr;
+    std::optional<uint32_t> out;
+    if (sqlite3_prepare_v2(c->db, sql.c_str(), -1, &st, nullptr) == SQLITE_OK) {
+        sqlite3_bind_int64(st, 1, model_file_id);
+        if (sqlite3_step(st) == SQLITE_ROW) out = static_cast<uint32_t>(sqlite3_column_int64(st, 0));
+    }
+    sqlite3_finalize(st);
+    return out;
 }
 
 std::vector<uint32_t> query_base_ids(const std::string& type, const std::string& container,

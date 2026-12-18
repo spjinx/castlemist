@@ -18,6 +18,7 @@
 #include "castlemist/extract/name_guess.h"
 
 #include "castlemist/db/index_builder.h"
+#include "castlemist/format/collision_manifest.h"
 #include "castlemist/native/cmp_decompress_method0.hpp"
 #include "castlemist/native/gw2model.hpp"  // detokenizeName64
 
@@ -677,6 +678,20 @@ GuessReadLimits index_clue_limits() {
 void read_index_clues(const std::string& container, const std::vector<uint8_t>& bytes, const nlohmann::json& tpl,
                       castlemist::db::EntryClues& out) {
     out = {};
+    if (container == "cmaC") {
+        using format::CollisionManifestRead;
+        std::vector<format::CollisionManifestEntry> rows;
+        const auto status = format::read_collision_manifest(bytes, tpl, rows);
+        if (status == CollisionManifestRead::Ok) {
+            out.status = castlemist::db::ClueRead::Ok;
+            out.manifest_models.reserve(rows.size());
+            for (auto& row : rows)
+                out.manifest_models.push_back({row.model_file_id, row.collision_file_id, std::move(row.asset_path)});
+        } else if (status == CollisionManifestRead::Unsupported) {
+            out.status = castlemist::db::ClueRead::Unsupported;
+        }
+        return;
+    }
     GuessRead r = GuessRead::NotModel;
     if (container == "MODL")
         r = read_model_textures(bytes, tpl, out.textures, index_clue_limits());

@@ -1717,10 +1717,108 @@ const std::set<std::tuple<long long, long long, long long>> kFakeMaps = {{7, 800
 CM_TEST(index_clues, only_containers_with_clues_are_read_for_them) {
     CHECK(is_clue_container("MODL"));
     CHECK(is_clue_container("mapc"));
+    CHECK(is_clue_container("cmaC"));
     CHECK_FALSE(is_clue_container("modl"));
     CHECK_FALSE(is_clue_container("MODL "));
     CHECK_FALSE(is_clue_container("ASND"));
     CHECK_FALSE(is_clue_container(""));
+}
+
+CM_TEST(index_clues, manifest_paths_and_links_survive_index_upgrade_and_replacement) {
+    Sandbox s("manifest_clues");
+    Archive archive = clue_archive();
+    // A complete main v1 chunk header. The fake clue reader supplies its rows.
+    archive.rows.back() = {bytes("PF\x05\x00\x00\x00\x0c\x00", 8) + "cmaCmain" +
+                           bytes("\x08\x00\x00\x00\x01\x00\x10\x00\x00\x00\x00\x00", 12)};
+    archive.table.emplace_back(8103, 3);
+    archive.table.emplace_back(8203, 3);
+    write_archive(s.dat, archive);
+    const fs::path tpl = write_template(s, "tpl.json", R"({"chunks": {}})");
+    const ClueReader reader = [](const std::string& container, const std::vector<uint8_t>&,
+                                 const nlohmann::json&, EntryClues& out) {
+        out.status = ClueRead::Ok;
+        if (container == "cmaC")
+            out.manifest_models = {{8203, 126, ""}, {8003, 0, ""}, {8003, 123, "Creature\\Crab.amdl2"},
+                                   {8003, 124, "Creature\\Other.amdl2"}, {8006, 125, ""}};
+    };
+    CHECK_EQ(clue_build(s, reader, tpl.string(), false, nullptr, "2"), size_t{9});
+    // Simulate a published generation from before cmaC had clue rows.
+    CHECK(exec_on(s.db, "DROP TABLE manifest_models; DELETE FROM clue_reads WHERE base_id=9;"));
+    CHECK_EQ(clue_build(s, reader, tpl.string(), false, nullptr, "2"), size_t{0});
+    auto check_index = [&](bool has_clues) {
+        std::string error;
+        CHECK_MSG(castlemist::db::open(s.db.wstring(), error), error);
+        castlemist::db::bind_archive(identity_of(s.dat).to_string());
+        std::map<uint32_t, std::string> paths;
+        castlemist::db::load_model_asset_paths([&](uint32_t model, const char* path) {
+            paths.try_emplace(model, path);
+        });
+        const auto link = castlemist::db::model_collision_file_id(8003);
+        const auto alias = castlemist::db::model_collision_file_id(8103);
+        CHECK(link.has_value() == has_clues);
+        CHECK(alias.has_value() == has_clues);
+        if (has_clues) {
+            CHECK_EQ(*link, 123u);
+            CHECK_EQ(*alias, 126u);
+            const auto exact_alias = castlemist::db::model_collision_file_id(8203);
+            CHECK(exact_alias.has_value());
+            CHECK_EQ(*exact_alias, 126u);
+            CHECK(!castlemist::db::model_collision_file_id(8008));
+            CHECK_EQ(paths.size(), size_t{1});
+            CHECK_EQ(paths.at(3), "Creature\\Crab.amdl2");
+            CHECK(castlemist::db::packfiles_with_chunk("main", 1) == std::vector<uint32_t>{9});
+        } else {
+            CHECK(paths.empty());
+        }
+        castlemist::db::bind_archive("other");
+        CHECK(castlemist::db::packfiles_with_chunk("main", 1).empty());
+        CHECK(!castlemist::db::model_collision_file_id(8003));
+        castlemist::db::close();
+        castlemist::db::bind_archive({});
+    };
+    check_index(false);
+    CHECK_EQ(clue_build(s, reader, tpl.string(), false, nullptr, "3"), size_t{5});
+    check_index(true);
+
+    // Losing just the table leaves the stamp and the cmaC read record intact.
+    // The same reader must reject that generation instead of reporting it up to date.
+    CHECK(exec_on(s.db, "DROP TABLE manifest_models"));
+    const auto damaged = slurp(s.db);
+    auto options = s.options();
+    options.template_path = tpl.string();
+    options.clues = reader;
+    options.clue_revision = "3";
+    const auto result = build_index(options, nullptr, nullptr);
+    CHECK(result.outcome == BuildOutcome::Failed);
+    CHECK_MSG(result.message.find("manifest_models") != std::string::npos, result.message);
+    CHECK(slurp(s.db) == damaged);
+
+    // On a patch the old index seeds a new one. Re-read the manifest as well as
+    // the changed entry, even though its read record still matches.
+    ++archive.rows[0].crc;
+    write_archive(s.dat, archive);
+    CHECK_EQ(clue_build(s, reader, tpl.string(), false, nullptr, "3"), size_t{2});
+    check_index(true);
+
+    // The table alone is insufficient too. Keep a working copy from before the
+    // damage, then check that resuming it also invalidates reads for a lost table.
+    CHECK(fs::copy_file(s.db, s.working()));
+    CHECK(exec_on(s.working(), "UPDATE meta SET value='working' WHERE key='generation_state';"
+                               "DROP TABLE manifest_models;"));
+    CHECK(exec_on(s.db, "DELETE FROM clue_reads WHERE base_id=9"));
+    const auto uncovered = build_index(options, nullptr, nullptr);
+    CHECK(uncovered.outcome == BuildOutcome::Failed);
+    CHECK_MSG(uncovered.message.find("incomplete clue provenance") != std::string::npos, uncovered.message);
+    ++archive.rows[0].crc;
+    write_archive(s.dat, archive);
+    CHECK_EQ(clue_build(s, reader, tpl.string(), false, nullptr, "3"), size_t{2});
+    check_index(true);
+
+    // A manifest changed to another type loses its rows.
+    archive.rows.back() = {"strs" + std::string(28, '\0')};
+    write_archive(s.dat, archive);
+    CHECK_EQ(clue_build(s, reader, tpl.string(), false, nullptr, "3"), size_t{1});
+    check_index(false);
 }
 
 // Clue tables need a reader and a template; with both, every model and map has a

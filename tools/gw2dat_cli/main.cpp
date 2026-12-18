@@ -25,6 +25,8 @@
 //            texture --full --file-id N: the full-resolution copy
 //   parse    (--dat <path> (--index N | --file-id N) | --data <bin>) --template <json>
 //                                            [--max-depth D] [--max-nodes N] [--out <json>]
+//   collision-manifest --dat <path> --index <db> --template <json>
+//            -- dump the cmaC manifests, including original asset paths and collision fileIds
 //   gen-template --exe <Gw2-64.exe> --out <gw2_packfile.json>
 //   sniff    --dat <path> (--index N | --base-id N | --file-id N)
 //   map      (--dat <path> (--index N | --file-id N) | --data <bin>) --template <json>
@@ -140,6 +142,7 @@
 #include "castlemist/native/granny_anim.hpp"
 #include "castlemist/format/chat_link.h"
 #include "castlemist/format/sdk_image.h"
+#include "castlemist/format/collision_manifest.h"
 #include "castlemist/format/content_map.h"
 #include "castlemist/character/fetch.h"
 #include "castlemist/character/key_source.h"
@@ -2807,6 +2810,49 @@ void open_index(const Args& a) {
         castlemist::db::bind_archive(id->to_string());
     }
     close_unusable_index();
+}
+
+void cmd_collision_manifest(const Args& a) {
+    need(a, "index");
+    need(a, "template");
+    Gw2Dat dat;
+    load_cli_dat(dat, need(a, "dat"));
+    open_index(a);
+    if (!castlemist::db::is_open()) fail("--index must be a complete index of this archive");
+
+    const auto utf8 = utf8_arg("--template");
+    const auto path = std::filesystem::path(std::u8string(utf8.begin(), utf8.end()));
+    std::ifstream input(path, std::ios::binary);
+    if (!input) fail("cannot open --template");
+    json tpl;
+    input >> tpl;
+
+    using castlemist::format::CollisionManifestRead;
+    json manifests = json::array();
+    for (uint32_t base_id : castlemist::db::packfiles_with_chunk("main", 1)) {
+        uint32_t row = 0;
+        if (!mft_row_of_base_id(dat, base_id, row)) fail("manifest candidate has no MFT row");
+        const auto& mft = dat.mft_data_list[row];
+        const auto bytes = decompress_entry(read_entry_bytes(dat.file_info.file_path, mft), mft.compression_flag);
+        std::vector<castlemist::format::CollisionManifestEntry> entries;
+        size_t dropped_paths = 0;
+        const auto status = castlemist::format::read_collision_manifest(bytes, tpl, entries, &dropped_paths);
+        if (status == CollisionManifestRead::NotManifest) continue;
+        if (status == CollisionManifestRead::Unsupported) fail("--template lacks the collision manifest layout");
+        if (status == CollisionManifestRead::Malformed)
+            fail("malformed collision manifest at baseId " + std::to_string(base_id));
+
+        json rows = json::array();
+        for (const auto& entry : entries) {
+            rows.push_back({{"modelFileId", entry.model_file_id}, {"collisionFileId", entry.collision_file_id},
+                            {"path", entry.asset_path}, {"scales", entry.scales}});
+        }
+        const auto ids = get_by_file_id(dat, base_id);
+        manifests.push_back({{"fileId", ids.empty() ? json(nullptr) : json(ids.front())}, {"fileIds", ids},
+                             {"baseId", base_id}, {"mftIndex", row}, {"entryCount", rows.size()},
+                             {"droppedPaths", dropped_paths}, {"entries", std::move(rows)}});
+    }
+    emit({{"ok", true}, {"manifests", std::move(manifests)}});
 }
 
 // The revision a content map must have for this command: the bound archive's, else
@@ -5903,7 +5949,7 @@ int main(int argc, char** argv) {
             if (std::strcmp(argv[i], "--help") == 0) print_help();
     }
     if (argc < 2) {
-        fail("usage: gw2dat_cli <info|list|lookup|resolve|extract|texture|parse|gen-template|sniff|"
+        fail("usage: gw2dat_cli <info|list|lookup|resolve|extract|texture|parse|collision-manifest|gen-template|sniff|"
              "compress|decompress|encode-texture|scananim|map|skybox|world|world-export|terrain-splats|world-fbx|character|keys|character-export|"
              "character-assemble|evtc-pairs|skillfx-export|history> [--flags] (skillfx-export --help)");
     }
@@ -5946,6 +5992,7 @@ int main(int argc, char** argv) {
         else if (cmd == "texbatch") cmd_texbatch(a);
         else if (cmd == "modelscan") cmd_modelscan(a);
         else if (cmd == "parse") cmd_parse(a);
+        else if (cmd == "collision-manifest") cmd_collision_manifest(a);
         else if (cmd == "gen-template") cmd_gen_template(a);
         else if (cmd == "sniff") cmd_sniff(a);
         else if (cmd == "audio-extract") cmd_audio_extract(a);

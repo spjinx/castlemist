@@ -386,8 +386,9 @@ std::wstring name_guess_text(uint32_t mft_index) {
     // Only an archive entry, and only the one on show: a loose file or an NPC dialog's
     // model comes with UINT32_MAX and must not land a guess on some list row.
     if (mft_index >= g_app->data_gw2.mft_data_list.size() || mft_index != g_app->current_mft_index) return {};
-    if (content_map_building() || has_real_name(mft_index)) return {};
     const uint32_t base_id = mft_index + 1;
+    if (g_app->index_asset_paths.contains(base_id) || content_map_building() || has_real_name(mft_index))
+        return {};
     const ModelPreview& m = *g_app->current_entry.model;
     try {
         const std::shared_ptr<const nlohmann::json>& tpl = current_template();

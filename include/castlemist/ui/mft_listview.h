@@ -69,8 +69,13 @@ void set_size_provider(HWND listview, SizeProvider provider);
 using NameProvider = std::function<bool(const std::vector<uint32_t>& file_ids, bool fetch, std::wstring& name)>;
 void set_name_provider(HWND listview, NameProvider provider);
 
-/// Optional provider for a GUESSED name (name_guess.h), asked only for rows the
-/// NameProvider leaves blank. The list shows it as "~ <text>" in the theme's
+/// Optional provider for a developer asset path, between API names and guesses.
+/// The returned path is used immediately. Return nullptr when the row has no path.
+using AssetPathProvider = std::function<const std::wstring*(uint32_t base_id)>;
+void set_asset_path_provider(HWND listview, AssetPathProvider provider);
+
+/// Optional provider for a GUESSED name (name_guess.h), asked only for rows with
+/// neither an API name nor an asset path. The list shows it as "~ <text>" in the theme's
 /// subtle (grey) colour -- the selected or hot row keeps the control's own text
 /// colour -- and sorts guessed rows after named ones. `fetch` as above: false =
 /// answer from what is known, start no work. Return false to leave the cell blank.

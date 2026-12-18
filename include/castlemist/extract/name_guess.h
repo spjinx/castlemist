@@ -10,7 +10,8 @@
 ///
 /// A guess is never a name. Callers mark it as one wherever it is shown (the list
 /// prefixes "~" and greys it) and never store it with real names (the API name
-/// cache, exports).
+/// cache, exports). The browser orders API names first, developer asset paths
+/// from the collision manifest second, and guesses third.
 ///
 /// Clue priority, strongest first (guess_model_name() takes the first that yields
 /// something; a clue that yields only generic tokens yields nothing):
@@ -254,13 +255,13 @@ GuessRead read_guess_clues(std::span<const uint8_t> modl, const nlohmann::json& 
 GuessRead read_guess_rig_trait(std::span<const uint8_t> modl, const nlohmann::json& tpl, std::string& trait,
                                const GuessReadLimits& limits = {});
 
-// ---- the index's clue reader (db::ClueReader): textures and map props
+// ---- the index's clue reader (db::ClueReader): textures, map props and collision manifests
 
 /// The revision of read_index_clues() (db::BuildOptions::clue_revision). Every clue row
 /// records it with the struct template's digest; a build whose reader or template differs
 /// reads those entries again (review R25 H1). Bump it whenever the reader can answer
 /// differently for the same bytes and template.
-inline constexpr const char* kIndexClueRevision = "2";
+inline constexpr const char* kIndexClueRevision = "3";
 
 /// The texture fileIds (distinct, ascending) the materials of a decompressed MODL list:
 /// permutation 0's materials' textures, as the model extractor reads them. Same reader
@@ -287,8 +288,8 @@ GuessRead read_map_models(std::span<const uint8_t> mapc, const nlohmann::json& t
 GuessReadLimits index_clue_limits();
 
 /// The clue reader the index builder runs (castlemist::db::ClueReader): textures of a
-/// "MODL", placements of a "mapc", status Ok / Unsupported (the template lacks the
-/// chunk's struct) / Failed (anything else), never throws.
+/// "MODL", placements of a "mapc", and paths and links from a "cmaC". The result is
+/// Ok, Unsupported (the template lacks the layout), or Failed (the bytes are invalid).
 void read_index_clues(const std::string& container, const std::vector<uint8_t>& bytes, const nlohmann::json& tpl,
                       castlemist::db::EntryClues& out);
 

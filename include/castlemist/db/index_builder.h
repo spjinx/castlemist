@@ -54,6 +54,13 @@ enum class ClueRead : uint8_t {
     Failed = 2,       ///< Malformed, over the reader's budget or over a cap: no rows, and no point re-reading.
 };
 
+/// @brief A cmaC row used by the asset-path and collision lookups.
+struct ManifestModelClue {
+    uint32_t model_file_id = 0;
+    uint32_t collision_file_id = 0;
+    std::string asset_path;  ///< UTF-8.
+};
+
 /// @brief One entry's rows in the clue tables.
 struct EntryClues {
     ClueRead status = ClueRead::Failed;
@@ -61,22 +68,25 @@ struct EntryClues {
     std::vector<uint32_t> textures;
     /// mapc: (model fileId, placements) for every model its props place (map_models).
     std::vector<std::pair<uint32_t, uint32_t>> placements;
+    /// cmaC: model fileId, collision fileId and original asset path, in manifest order.
+    std::vector<ManifestModelClue> manifest_models;
 };
 
 /// @brief Reads the clue rows of one decompressed packfile.
 ///
-/// The clue tables record two things the name guesses use (castlemist::extract,
-/// name_guess.h) and nothing else needs:
-///   - clue_reads(base_id, status, fingerprint, provenance): which MODL and mapc entries
+/// The clue tables store archive data for name guesses, asset paths and collision links:
+///   - clue_reads(base_id, status, fingerprint, provenance): which MODL, mapc and cmaC entries
 ///     the reader has seen, the entry fingerprint (offset|size|crc|flag of its MFT row)
 ///     its bytes had then, and the reader revision and template digest that read them;
 ///   - model_textures(base_id, texture_file_id): the textures each model's materials use;
-///   - map_models(base_id, model_file_id, placements): the models each map places.
+///   - map_models(base_id, model_file_id, placements): the models each map places;
+///   - manifest_models(base_id, ordinal, model_file_id, collision_file_id, asset_path):
+///     the paths and collision links from each manifest.
 /// The reader lives above this layer (castlemist::extract::read_index_clues, which the
-/// app and gw2index pass in), so db stays free of the model and map parsers.
+/// app and gw2index pass in), so db stays free of the packfile parsers.
 ///
-/// Called from the build's worker threads, concurrently, with @p container "MODL" or
-/// "mapc" and the entry's decompressed bytes. It must be pure. An exception it throws
+/// Called from the build's worker threads, concurrently, with @p container "MODL", "mapc"
+/// or "cmaC" and the entry's decompressed bytes. It must be pure. An exception it throws
 /// counts as ClueRead::Failed for that entry, never as a failed build.
 using ClueReader = std::function<void(const std::string& container, const std::vector<uint8_t>& bytes,
                                       const nlohmann::json& tpl, EntryClues& out)>;
@@ -88,6 +98,8 @@ bool is_clue_container(const std::string& container);
 /// (castlemist::extract::index_clue_limits() stops the read as soon as one is passed.)
 inline constexpr size_t kMaxClueTextures = 4096;
 inline constexpr size_t kMaxCluePlacements = 65536;
+inline constexpr size_t kMaxClueManifestModels = 32768;
+inline constexpr size_t kMaxClueManifestPathBytes = 4u << 20;
 
 /// @brief What to index and how hard to work at it.
 struct BuildOptions {
@@ -109,14 +121,14 @@ struct BuildOptions {
     /// Fills the clue tables (ClueReader). Empty, or no template_path: the tables get no
     /// new rows and the published index is not stamped clue_tables.
     ///
-    /// With a reader and a template, every MODL and mapc entry whose clue_reads row is
+    /// With a reader and a template, every MODL, mapc and cmaC entry whose clue_reads row is
     /// missing, was read from other bytes (its fingerprint), or was read by another
     /// reader revision or template (its provenance: clue_revision and the template's
     /// digest) is read again; the other rows are reused as usual. So the first such build
-    /// over an index from before the tables re-reads only the models and maps, and so does
+    /// over an index from before the tables re-reads only the clue containers, and so does
     /// a build with another template or reader revision (review R25 H1: a template can
     /// change what an entry's bytes decode to, so no clue row outlives the template it was
-    /// read with). The stamp is written only when every MODL and mapc row carries this
+    /// read with). The stamp is written only when every MODL, mapc and cmaC row carries this
     /// build's provenance, whatever other builds (with or without clues) ran in between.
     ///
     /// A build that finds the published index already complete for this archive,
@@ -223,10 +235,9 @@ std::optional<std::string> index_destination_identity(const std::string& db_path
 ///     generation of the same parser version; a different struct template re-resolves
 ///     variants without reading the archive; rows of a legacy index are validated, and
 ///     the ones that fail (read errors, incomplete chunk lists) are re-read. With a clue
-///     reader and a template, every MODL and mapc entry also gets its clue rows
-///     (clue_reads, model_textures, map_models) in the same batch as its entry row;
-///     clue rows are reused, deleted and re-read with that row, and the models and maps
-///     whose clue_reads row is missing or carries another fingerprint or clue provenance
+///     reader and a template, every MODL, mapc and cmaC entry also gets its clue rows
+///     in the same batch as its entry row. Clue rows are reused, deleted and re-read with
+///     that row. Entries whose clue_reads row is missing or carries another fingerprint or clue provenance
 ///     (BuildOptions::clues) are re-read. The writer's queue holds a bounded payload: a
 ///     producer waits while it is full, and stops waiting on a cancel or a writer error.
 ///  3. When every row is written: the revision is re-read from disk and compared; then one
@@ -234,8 +245,8 @@ std::optional<std::string> index_destination_identity(const std::string& db_path
 ///     the archive, checks that every baseId 1..N is present with the current fingerprint
 ///     and no recorded read error, and stamps generation_state=complete with the revision
 ///     and provenance. Clue rows without a matching entry are removed, and clue_tables=1
-///     (with clue_provenance) is stamped only when clues were read and every MODL and
-///     mapc entry has its clue_reads row with its current fingerprint and this build's
+///     (with clue_provenance) is stamped only when clues were read and every MODL, mapc
+///     and cmaC entry has its clue_reads row with its current fingerprint and this build's
 ///     clue provenance; such an entry may still be Failed or Unsupported, with no clue
 ///     rows. The WAL is checkpointed, the file switched to a self-contained
 ///     rollback journal, and the connection closed, all checked.

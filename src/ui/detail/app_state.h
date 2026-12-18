@@ -503,6 +503,7 @@ struct AppState {
     // base_id is both the smallest and fastest choice (~6MB for 808k entries) --
     // the list asks for this on every visible-row repaint.
     std::vector<uint64_t> index_usize;
+    std::unordered_map<uint32_t, std::wstring> index_asset_paths;  // model baseId -> developer path
     bool has_loaded_entry = false; // current_entry reflects a *completed* extraction, safe to export
 
     // Its generation is bumped on every new selection (and on opening a new archive);
@@ -1087,6 +1088,7 @@ void stop_name_guesses();
 /// The info panel's "Name guess" section for the selected model entry, or "" when it
 /// is not a model or has a real (or pending) game name.
 std::wstring name_guess_text(uint32_t mft_index);
+std::wstring asset_path_text(uint32_t mft_index);
 
 /// Opens a dat fileId in the main window as a click on its row would: brings the window
 /// forward, clears the Type / Container / Content / Era / Seen filters (they could hide

@@ -215,23 +215,29 @@ revision and provenance match the request.
 
 **Name-guess clues.** With a template, a build also records which textures each
 model's materials use (`model_textures`) and which models each map places, and how
-often (`map_models`). Each model and map gets a `clue_reads` row saying whether that
-read worked (0 ok, 1 unsupported: the template lacks a layout the reader needs, 2
-failed: malformed, over a cap or the reader threw), with the entry's fingerprint and
-the clue provenance, `r<reader revision>:<first 16 hex digits of the template's
+often (`map_models`), and reads the collision model manifest (`cmaC`) into
+`manifest_models`: each model's developer asset path and collision fileId. Each model,
+map and collision manifest gets a `clue_reads` row saying whether that read worked
+(0 ok, 1 unsupported: the template lacks a layout the reader needs, 2 failed:
+malformed, over a cap or the reader threw), with the entry's fingerprint and the clue
+provenance, `r<reader revision>:<first 16 hex digits of the template's
 SHA-256>`. The app's guessed names use these tables: "~ like: <name>" for a model
 that shares rare textures with a model a skin or mount skin names, "~ <label> (like:
 <name>)" when the model has an artist label as well, and "~ prop from <map>", "~ prop
 in N maps" or "~ prop in N map entries" (when not every map file was looked at) for a
-map prop. An index whose every model and map has a `clue_reads` row with its current
-fingerprint and this build's provenance records `clue_tables=1` and
-`clue_provenance` in its `meta`. Being covered means being read, not having rows: a
+map prop. An index whose every model, map and collision manifest has a `clue_reads`
+row with its current fingerprint and this build's provenance records `clue_tables=1`
+and `clue_provenance` in its `meta`. Being covered means being read, not having rows: a
 covered entry may be unsupported or failed and have no clue rows. Without that stamp
 the app still opens the index and guesses as before, and says once that rebuilding
 adds the clues. Rebuilding an older index over the same file re-reads only its
-models and maps (the other rows are reused as above), and so does a build with
+models, maps and collision manifest (the other rows are reused as above), and so does a build with
 another template or another clue reader revision: every clue row is re-read when
-its provenance differs. Without `--template` no clues are read and the stamp is not
+its provenance differs. Clue revision 3 added `manifest_models`, so the first build
+of an index stamped `r1` or `r2` re-reads every model and map as well as the collision
+manifest: about 201,000 entries in the 2026-12-16 archive, which took about 140 s with
+a debug build and 8 threads. The clue rows it writes for models and maps are the same
+as before. Without `--template` no clues are read and the stamp is not
 set -- except that a build which finds the published index already complete for
 this archive, parser and template does nothing at all, and that index keeps the
 clue stamp it has. In the app, File > Build Index DB reads clues only when a struct
@@ -251,8 +257,10 @@ rows on trust. A row is re-read when it records a read error, has a missing
 column, or is a packfile whose chunk list does not walk exactly to its
 decompressed size (sequence `0..n-1`, `12 + Σ(8 + chunk size)`). Chunk rows on
 a non-packfile, or with no entry, also count. Every other row whose fingerprint
-is unchanged is copied over. On the current retail archive the upgrade re-reads
-nothing and takes about 30 s (Debug build).
+is unchanged is copied over. The roughly 30 s retail measurement (Debug build)
+covered an upgrade that needed no payload reads. With `--template`, populating
+missing or outdated clues also requires reading the models, maps and collision
+manifest. See the revision 3 timing under **Name-guess clues** above.
 
 **Stamped complete vs matched.** "Complete" is what an index says about itself.
 It is *matched* only when its `archive_revision` was compared with the Gw2.dat
@@ -277,9 +285,11 @@ entries(base_id PK, offset, size, comp_flag, crc, mft_usize, fingerprint,
 file_ids(file_id PK, base_id)
 chunks(base_id, seq, fourcc, version, struct_variant, chunk_size)
 meta(key, value)              -- 'dat_path' is the archive it was built from
-clue_reads(base_id PK, status, fingerprint, provenance)  -- each MODL and mapc: 0 ok, 1 unsupported, 2 failed
+clue_reads(base_id PK, status, fingerprint, provenance)  -- each MODL, mapc and cmaC: 0 ok, 1 unsupported, 2 failed
 model_textures(base_id, texture_file_id)        -- a model's material textures (permutation 0)
 map_models(base_id, model_file_id, placements)  -- a map's props, by model
+manifest_models(base_id, ordinal, model_file_id, collision_file_id, asset_path)
+                              -- a cmaC manifest's rows, in order; PK (base_id, ordinal)
 ```
 
 The clue tables store fileIds as the files list them. Queries go through `file_ids`

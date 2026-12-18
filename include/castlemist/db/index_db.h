@@ -15,6 +15,7 @@
 #include <atomic>
 #include <cstdint>
 #include <functional>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -58,6 +59,7 @@ struct IndexStatus {
     /// Complete and stamped with clue tables (kMetaClueTables): the clue queries below
     /// can answer. False for an index built before them -- rebuilding adds them.
     bool clue_tables = false;
+    std::string clue_provenance;  ///< meta.clue_provenance; empty when no clue stamp is present.
 };
 IndexStatus status();
 
@@ -135,6 +137,18 @@ struct EntryInfo {
     std::vector<std::string> chunks;  // "fourcc v# (variant)"
 };
 EntryInfo lookup(uint32_t base_id);
+
+/// Packfile baseIds with the given chunk fourcc and version, in baseId order.
+std::vector<uint32_t> packfiles_with_chunk(const std::string& fourcc, uint16_t version);
+
+/// Stream (model baseId, UTF-8 asset path) from manifest clues. If a model has several
+/// paths, the first in manifest baseId and row order is the display path.
+void load_model_asset_paths(const std::function<void(uint32_t, const char*)>& cb);
+
+/// Collision fileId for a model fileId, if indexed. Prefers links for that fileId,
+/// then links for other fileIds of the same model baseId. Within either group,
+/// returns the first nonzero link in manifest baseId and row order.
+std::optional<uint32_t> model_collision_file_id(uint32_t model_file_id);
 
 // ---- the clue tables (index_builder.h ClueReader): clues for name guesses.
 // Through the same gate as the data queries, and empty unless status().clue_tables.

@@ -85,8 +85,9 @@ inline constexpr const char* kIndexSchemaVersion = "2";
 inline constexpr const char* kParserVersion = "2";
 /// template_digest when the build had no struct template.
 inline constexpr const char* kNoTemplate = "none";
-/// "1" in a complete stamp when the clue tables (clue_reads, model_textures, map_models;
-/// index_builder.h) cover every MODL and mapc entry. Absent otherwise: an index built
+/// "1" in a complete stamp when the clue tables (clue_reads, model_textures, map_models,
+/// manifest_models; index_builder.h) cover every MODL, mapc and cmaC entry for that clue
+/// revision. Absent otherwise: an index built
 /// before the tables existed, or without a clue reader or a struct template. Readers
 /// use the tables only when it is "1" and kMetaClueProvenance is set beside it. A
 /// separate key rather than a schema_version bump, so readers that require

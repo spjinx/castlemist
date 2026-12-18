@@ -74,19 +74,11 @@ const char* container_type_name(const std::string& container) {
     if (container == "PIMG") return "Image Atlas";            // PGTB -> PagedImageTableDataVn
     if (container == "cntc") return "Content Database";
 
-    // Circumstantial, NOT struct-variant confirmed under their own real
-    // container key (unlike every entry above) -- both extracted clean from a
-    // real archive with no readable strings, so this is contextual inference,
-    // not evidence read out of the file the way "bone" was:
-    //   - "cmaC"'s only chunk is "main" v1. The struct template has no
-    //     "cmaC" entry, but it resolves that exact chunk+version under a
-    //     DIFFERENT container key, "main", to CollideModelManifest_30680 --
-    //     same chunk fourcc and version, just filed under the wrong key.
-    //   - "mMet"'s only chunk is "Main" v0 (empty struct_variant, no
-    //     template entry either). The container's own name is a plain
-    //     abbreviation of "Map Metadata", and it is a small (~4 KB),
-    //     per-entry file, consistent with one map's metadata blob.
+    // Verified against archive bytes by the manifest reader. The template
+    // registers "main" v1 under the container key "main".
     if (container == "cmaC") return "Collision Model Manifest";
+    // "mMet" has a single "Main" v0 chunk, with no struct variant in the
+    // template. Its small (~4 KB), per-entry size is consistent with map metadata.
     if (container == "mMet") return "Map Metadata";
     return nullptr;
 }

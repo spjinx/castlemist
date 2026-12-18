@@ -192,6 +192,7 @@ castlemist_add_test(format
             test_format_chat_link.cpp
             test_format_strs.cpp
             test_format_content_schema.cpp
+            test_format_collision_manifest.cpp
             test_format_composite.cpp
             test_format_struct_template.cpp
             test_format_template_generator.cpp
@@ -254,7 +255,8 @@ castlemist_add_test(extract
 # dat_extract takes every group the others do not name, so a new group is never left
 # unregistered.
 castlemist_add_test(dat NO_CTEST
-    SOURCES test_extract_dat.cpp test_exportgltf_world_dat.cpp test_media_bink_dat.cpp test_extract_name_guess_dat.cpp
+    SOURCES test_extract_dat.cpp test_exportgltf_world_dat.cpp test_media_bink_dat.cpp
+            test_extract_name_guess_dat.cpp test_collision_manifest_dat.cpp
     DEPS    castlemist::extract castlemist::exportgltf castlemist::world castlemist::fxsim ext::json ext::stb)
 castlemist_add_harness_ctest(dat_extract cm_test_dat TIMEOUT 1200
     ARGS --exclude-group=world_export_dat --exclude-group=bink_dat --exclude-group=index_clues_dat)

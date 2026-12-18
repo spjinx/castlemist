@@ -14,7 +14,9 @@
 #include <commctrl.h>
 #include <windows.h>
 
+#include <algorithm>
 #include <cstdint>
+#include <iterator>
 #include <string>
 #include <vector>
 
@@ -68,6 +70,139 @@ struct List {
 };
 
 } // namespace
+
+CM_TEST(mft_list, name_column_ranks_api_then_asset_path_then_guess) {
+    List list(5);
+    // Directories in the opposite order to the leaves, so sorting by the whole path fails.
+    const std::wstring a = L"World\\Animal\\Antelope.amdl2";
+    const std::wstring z = L"Creature\\Props\\Zigzag.amdl2";
+    // An asset path shows as its leaf, marked, and sorts by that leaf, not by directory.
+    const std::wstring a_cell = L"◇ Antelope";
+    const std::wstring z_cell = L"◇ Zigzag";
+    bool api_arrived = false;
+    mft::set_name_provider(g_list, [&](const std::vector<uint32_t>& ids, bool, std::wstring& text) {
+        if (ids.front() == 1005) text = L"Zebra";
+        else if (ids.front() == 1004) text = api_arrived ? L"Crab" : L"\x2026";
+        else return false;
+        return true;
+    });
+    mft::set_asset_path_provider(g_list, [&](uint32_t base_id) -> const std::wstring* {
+        if (base_id == 3) return &a;
+        if (base_id == 4 || base_id == 5) return &z;
+        return nullptr;
+    });
+    mft::set_guess_provider(g_list, [](uint32_t base_id, bool, std::wstring& text) {
+        if (base_id == 1) return false;
+        text = L"A guess";
+        return true;
+    }, {});
+    auto cell = [](int row) {
+        wchar_t text[128]{};
+        NMLVDISPINFOW request{};
+        request.hdr.code = LVN_GETDISPINFOW;
+        request.item.mask = LVIF_TEXT;
+        request.item.iItem = row;
+        request.item.iSubItem = 9;
+        request.item.pszText = text;
+        request.item.cchTextMax = 128;
+        mft::handle_notify(g_list, &request.hdr);
+        return std::wstring(text);
+    };
+    auto sort = [] {
+        NMLISTVIEW click{};
+        click.hdr.code = LVN_COLUMNCLICK;
+        click.iSubItem = 9;
+        mft::handle_notify(g_list, &click.hdr);
+    };
+    CHECK(cell(1) == L"~ A guess");
+    CHECK(cell(3) == z_cell);  // remains visible while the API lookup is pending
+    CHECK(cell(4) == L"Zebra");
+    sort();
+    CHECK(cell(0) == L"Zebra");
+    CHECK(cell(1) == a_cell);
+    CHECK(cell(2) == z_cell);
+    CHECK(cell(3) == L"~ A guess");
+    CHECK(cell(4).empty());
+    sort();
+    CHECK(cell(0) == L"Zebra");
+    CHECK(cell(1) == z_cell);
+    CHECK(cell(2) == a_cell);
+    // The full path is the row's tooltip; a row with any other name has none.
+    auto tip = [](int row) {
+        wchar_t text[256]{};
+        NMLVGETINFOTIPW request{};
+        request.hdr.code = LVN_GETINFOTIPW;
+        request.iItem = row;
+        request.pszText = text;
+        request.cchTextMax = 256;
+        mft::handle_notify(g_list, &request.hdr);
+        return std::wstring(text);
+    };
+    CHECK(tip(2) == L"Asset path: " + a);
+    CHECK(tip(0).empty());
+    api_arrived = true;
+    CHECK(cell(1) == L"Crab");
+}
+
+// The asset-path tooltip: the control asks for info tips, the provider is asked once
+// per request (a provider may answer only once), and odd paths, short buffers and
+// rows outside the list never overrun or crash.
+CM_TEST(mft_list, asset_path_tooltip_and_leaf_edges) {
+    List list(6);
+    CHECK((ListView_GetExtendedListViewStyle(g_list) & LVS_EX_INFOTIP) != 0);
+    const std::wstring paths[] = {L"NoSeparator", L"Props/Lamp.post.modl", L"Dir\\.hidden", L"Dir\\Trailing\\",
+                                  L"Creature\\Animal\\Crab\\Crab.amdl2"};
+    int calls_for_5 = 0;
+    mft::set_asset_path_provider(g_list, [&](uint32_t base_id) -> const std::wstring* {
+        if (base_id == 5 && ++calls_for_5 > 1) return nullptr;  // answers once per row
+        return base_id >= 1 && base_id <= 5 ? &paths[base_id - 1] : nullptr;
+    });
+    auto cell = [](int row) {
+        wchar_t text[128]{};
+        NMLVDISPINFOW request{};
+        request.hdr.code = LVN_GETDISPINFOW;
+        request.item.mask = LVIF_TEXT;
+        request.item.iItem = row;
+        request.item.iSubItem = 9;
+        request.item.pszText = text;
+        request.item.cchTextMax = 128;
+        mft::handle_notify(g_list, &request.hdr);
+        return std::wstring(text);
+    };
+    auto tip = [](int row, int cch, wchar_t* buf) {
+        NMLVGETINFOTIPW request{};
+        request.hdr.code = LVN_GETINFOTIPW;
+        request.iItem = row;
+        request.pszText = buf;
+        request.cchTextMax = cch;
+        mft::handle_notify(g_list, &request.hdr);
+        return std::wstring(buf);
+    };
+    CHECK(cell(0) == L"◇ NoSeparator");
+    CHECK(cell(1) == L"◇ Lamp.post");
+    CHECK(cell(2) == L"◇ .hidden");             // a leading dot is not an extension
+    CHECK(cell(3) == L"◇ Dir\\Trailing\\");     // no leaf: the whole path
+    CHECK(cell(5).empty());                         // no path, no marker
+
+    calls_for_5 = 0;
+    wchar_t big[256]{};
+    CHECK(tip(4, 256, big) == L"Asset path: Creature\\Animal\\Crab\\Crab.amdl2");  // one provider call
+    CHECK_EQ(calls_for_5, 1);
+
+    wchar_t one[1] = {L'x'};
+    CHECK(tip(0, 1, one).empty());                  // room for the terminator only
+    wchar_t small[9];
+    std::fill(std::begin(small), std::end(small), L'#');
+    small[8] = L'G';                                // guard past the advertised size
+    tip(0, 8, small);
+    CHECK(std::wstring(small, 7) == L"Asset p");
+    CHECK(small[7] == L'\0');
+    CHECK(small[8] == L'G');
+    for (int bad : {-1, 6, 1000}) {
+        wchar_t buf[32]{};
+        CHECK(tip(bad, 32, buf).empty());
+    }
+}
 
 CM_TEST(mft_list, display_row_of) {
     const std::vector<size_t> order = {7, 3, 9, 0};

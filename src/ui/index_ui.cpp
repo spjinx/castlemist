@@ -23,11 +23,19 @@ void reject_open_index() {
     g_app->index_loaded = false;
     g_app->index_meta.clear();
     g_app->index_usize.clear();
+    g_app->index_asset_paths.clear();
     g_app->idx_type_names.clear();
     g_app->idx_cont_names.clear();
     reset_asset_ages();  // the Era / First seen columns go blank, their filters hide
     on_index_changed_for_guesses();
     request_data_status_refresh();
+}
+
+std::wstring asset_path_text(uint32_t mft_index) {
+    if (mft_index >= g_app->data_gw2.mft_data_list.size()) return {};
+    const auto path = g_app->index_asset_paths.find(mft_index + 1);
+    if (path == g_app->index_asset_paths.end()) return {};
+    return L"\r\n--- Asset path ---\r\n" + path->second + L"\r\n";
 }
 
 void finish_open_index(HWND hwnd, bool silent) {
@@ -89,6 +97,16 @@ void finish_open_index(HWND hwnd, bool silent) {
         if (v == 0) return false;   // unknown -> let the MFT field show through
         usize = v;
         return true;
+    });
+
+    g_app->index_asset_paths.clear();
+    castlemist::db::load_model_asset_paths([](uint32_t base_id, const char* path) {
+        if (!g_app->index_asset_paths.contains(base_id))
+            g_app->index_asset_paths.emplace(base_id, utf8_to_wide(path));
+    });
+    castlemist::mft::set_asset_path_provider(g_app->hwnd_list, [](uint32_t base_id) -> const std::wstring* {
+        const auto path = g_app->index_asset_paths.find(base_id);
+        return path == g_app->index_asset_paths.end() ? nullptr : &path->second;
     });
 
     castlemist::mft::set_metadata_provider(g_app->hwnd_list,

@@ -341,7 +341,12 @@ again and it continues from where it stopped.
 Without the download, names still appear; they're fetched for whatever rows
 you scroll past, just more slowly.
 
-Models nothing in the API names get a **guessed name** instead, in grey with a
+Models the game's collision manifest lists, but nothing in the API names, show
+their **asset name** with a `◇` marker: the last part of the developer's file
+path, for example `◇ Crab` for `Creature\Animal\Crab\Crab.amdl2`. Hover the row
+for the full path; the info panel shows it too.
+
+Models with neither get a **guessed name** instead, in grey with a
 `~` (for example `~ like: Astralaria` or `~ prop from Lion's Arch`). They are
 only hints: never saved, searched or exported.
 [using-castlemist.md](using-castlemist.md#guessed-names) explains them.
