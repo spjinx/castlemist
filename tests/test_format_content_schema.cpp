@@ -12,13 +12,14 @@
 #include "test_framework.h"
 
 #include "castlemist/format/content_map.h"
-#include "castlemist/format/content_schema.h"
+#include "castlemist/format/content_names.h"
 
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
+#include <limits>
 #include <string>
 #include <vector>
 
@@ -41,7 +42,10 @@ struct PackBuilder {
     std::vector<uint8_t> d;
 
     void ensure(size_t sz) {
-        if (d.size() < sz) d.resize(sz, 0);
+        if (d.size() >= sz) return;
+        d.resize(sz, 0);
+        const auto chunk_size = static_cast<uint32_t>(sz - (kChunkPos + 8));
+        for (int i = 0; i < 4; ++i) d[kChunkPos + 4 + i] = static_cast<uint8_t>(chunk_size >> (8 * i));
     }
     void put_u32(size_t pos, uint32_t v) {
         ensure(pos + 4);
@@ -67,18 +71,162 @@ struct PackBuilder {
         if (count != 0) put_i64(p + 4, static_cast<int64_t>(target) - static_cast<int64_t>(p + 4));
     }
 
-    PackBuilder() {
-        put_bytes(0, {'P', 'F'});
-        put_u32(6, kChunkPos);  // put_u32 writes 4 bytes; only the low u16 (offset 6-7) is read as `pos`
-        put_bytes(8, {'c', 'n', 't', 'c'});
+    PackBuilder() : d(kArrDescEnd, 0) {
+        put_bytes(0, {'P', 'F', 5, 0, 0, 0, kChunkPos, 0, 'c', 'n', 't', 'c'});
         put_bytes(kChunkPos, {'M', 'a', 'i', 'n'});
-        put_u32(kChunkPos + 4, 1000);  // chunk size; never consulted once "Main" matches on the first try
-        put_u32(kBase, 0);             // flags
-        for (int i = 0; i <= 10; ++i) set_dynarray(i, 0, 0);  // start every array empty; tests fill in what they need
+        put_u32(kChunkPos + 4, kArrDescEnd - (kChunkPos + 8));
     }
 };
 
+void check_namespace_table_rejected(const PackBuilder& b) {
+    const auto metadata = parse_content_metadata(b.d);
+    CHECK(metadata.has_value());
+    CHECK_FALSE(metadata->namespaces.has_value());
+}
+
 } // namespace
+
+CM_TEST(content_names, mangle_reproduces_the_three_gw2_anchors) {
+    CHECK(mangle_name(u"Gw2") == u"PhM58");
+    CHECK(mangle_name(u"Gw2.World") == u"o5W9b");
+    CHECK(mangle_name(u"Gw2.Common") == u"1q3GI");
+    CHECK(mangle_name(u"Gw2.world") == u"eK7oP");
+    CHECK(mangle_name(u"Gw2.world") != u"o5W9b");
+    CHECK(mangle_name(u"Gw2.\u6771\U0001f409") == u"asd4K");
+    CHECK(mangle_name(std::u16string(28, u'a')) == u"ky3xF");
+    CHECK(mangle_name(std::u16string(32, u'a')) == u"q8MfQ");
+}
+
+CM_TEST(content_names, mangles_multiple_utf16_chunks) {
+    CHECK(mangle_name(std::u16string(33, u'a')) == u"VLh0s");
+    CHECK(mangle_name(u"Gw2.World.Tyria.Wild.Delta.Audio.Areas.Events.Music") == u"RzQBz");
+}
+
+CM_TEST(content_names, walks_a_synthetic_tree_in_parent_order) {
+    const std::vector<ContentNamespace> rows{
+        {mangle_name(u"Root.Child.Leaf"), 2, 3},
+        {mangle_name(u"Root"), 1, std::nullopt},
+        {mangle_name(u"Root.Other"), 2, 1},
+        {mangle_name(u"Root.Child"), 2, 1},
+    };
+    const std::vector<std::u16string> words{u"Other", u"Leaf", u"Child", u"Child"};
+    const auto result = verify_namespace_names(rows, u"Root", words);
+    CHECK(result.names == (std::vector<std::u16string>{
+        u"Root.Child.Leaf", u"Root", u"Root.Other", u"Root.Child"}));
+    CHECK_EQ(result.attempts, 6u);
+    CHECK(result.has_verified_child == (std::vector<bool>{false, true, false, true}));
+    CHECK_EQ(result.expected_incidental_matches, 9 * 0x1p-30);
+    CHECK_FALSE(result.candidate_limit_reached);
+    CHECK_FALSE(result.attempt_budget_limited);
+    CHECK_FALSE(result.name_length_limited);
+}
+
+CM_TEST(content_names, rejects_unanchored_parent_duplicates_and_cycles) {
+    const std::vector<ContentNamespace> rows{
+        {u"PhM58", 1, std::nullopt},
+        {u"o5W9b", 2, 2},  // Real World hash, wrong parent.
+        {mangle_name(u"Gw2.Missing"), 2, 0},
+        {u"1q3GI", 2, 0},
+        {u"1q3GI", 2, 0},  // Two rows under the same parent have the same code.
+        {mangle_name(u"Gw2.Common.Leaf"), 2, 3},
+        {u"o5W9b", 2, 6},
+        {u"o5W9b", 2, 999},
+    };
+    const std::vector<std::u16string> words{u"World", u"Common", u"Leaf", u"Missing.Child"};
+    const auto result = verify_namespace_names(rows, u"Gw2", words);
+    CHECK(result.names[0] == u"Gw2");
+    for (size_t i = 1; i < rows.size(); ++i) CHECK(result.names[i].empty());
+    CHECK_EQ(result.ambiguous_rows, 2u);
+    CHECK_EQ(result.expected_incidental_matches, 6 * 0x1p-30);
+    CHECK_FALSE(result.has_verified_child[0]);
+    CHECK(verify_namespace_names(rows, u"GW2", words).names[0].empty());
+}
+
+CM_TEST(content_names, leaves_a_match_blank_for_colliding_words_or_incomplete_search) {
+    const std::vector<ContentNamespace> rows{{u"PhM58", 1, std::nullopt}, {u"o4+6I", 2, 0}};
+    const std::vector<std::u16string> words{u"Word7895", u"Word13644"};
+    CHECK(mangle_name(u"Gw2.Word7895") == u"o4+6I");
+    CHECK(mangle_name(u"Gw2.Word13644") == u"o4+6I");
+
+    const auto result = verify_namespace_names(rows, u"Gw2", words);
+    CHECK(result.names[1].empty());
+    CHECK_EQ(result.ambiguous_rows, 1u);
+    CHECK_EQ(result.attempts, 2u);
+
+    const auto limited = verify_namespace_names(rows, u"Gw2", words, 1);
+    CHECK(limited.names[0] == u"Gw2");
+    CHECK(limited.names[1].empty());
+    CHECK(limited.attempt_budget_limited);
+    CHECK_FALSE(limited.candidate_limit_reached);
+    CHECK_FALSE(limited.name_length_limited);
+    CHECK_EQ(limited.attempts, 0u);
+    CHECK_EQ(limited.expected_incidental_matches, 0.0);
+}
+
+CM_TEST(content_names, requires_a_unique_parentless_root) {
+    const std::vector<ContentNamespace> rows{
+        {u"PhM58", 1, std::nullopt}, {u"PhM58", 1, std::nullopt}, {u"o5W9b", 2, 0},
+    };
+    const auto result = verify_namespace_names(rows, u"Gw2", std::vector<std::u16string>{u"World"});
+    CHECK(result.names == std::vector<std::u16string>(rows.size()));
+    CHECK_EQ(result.attempts, 0u);
+}
+
+CM_TEST(content_names, caps_candidates_before_deduplication) {
+    const std::vector<ContentNamespace> rows{{u"PhM58", 1, std::nullopt}, {u"o5W9b", 2, 0}};
+    std::vector<std::u16string> words(kNamespaceCandidateLimit, u"Common");
+    words.push_back(u"World");
+    const auto result = verify_namespace_names(rows, u"Gw2", words);
+    CHECK(result.candidate_limit_reached);
+    CHECK_FALSE(result.attempt_budget_limited);
+    CHECK_FALSE(result.name_length_limited);
+    CHECK(result.names[1].empty());
+    CHECK_EQ(result.attempts, 1u);
+}
+
+CM_TEST(content_names, accepts_the_300_unit_boundary_and_skips_longer_names) {
+    const std::u16string segment(64, u'a');
+    const std::u16string boundary(40, u'b');
+    const std::vector<std::u16string> words{segment, boundary};
+    std::u16string name = segment;
+    std::vector<ContentNamespace> rows{{mangle_name(name), 1, std::nullopt}};
+    for (uint32_t i = 0; i < 3; ++i) {
+        name += u'.' + segment;
+        rows.push_back({mangle_name(name), 2, i});
+    }
+    name += u'.' + boundary;
+    CHECK_EQ(name.size(), 300u);
+    rows.push_back({mangle_name(name), 2, 3});
+    rows.push_back({mangle_name(name + u'.' + segment), 2, 4});
+
+    const auto result = verify_namespace_names(rows, segment, words, 7);
+    CHECK(result.names[4] == name);
+    CHECK(result.names[5].empty());
+    CHECK(result.name_length_limited);
+    CHECK_FALSE(result.attempt_budget_limited);
+    CHECK_FALSE(result.candidate_limit_reached);
+    CHECK_EQ(result.attempts, 7u);
+    CHECK_EQ(result.expected_incidental_matches, 7 * 0x1p-30);
+}
+
+CM_TEST(content_schema, reads_a_bounded_string_table_without_content_objects) {
+    PackBuilder b;
+    const size_t strings = kArrDescEnd;
+    const size_t label = strings + 16;
+    b.set_dynarray(9, 2, strings);
+    b.put_i64(strings, 16);
+    b.put_i64(strings + 8, 0);
+    b.put_bytes(label, {'A', 0, 'B', 0, 'C', 0, 0, 0});
+    const auto limited = parse_content_strings(b.d, 1, 2);
+    CHECK(limited.has_value());
+    CHECK(*limited == (std::vector<std::wstring>{L"AB"}));
+    const auto both = parse_content_strings(b.d, 2, 8);
+    CHECK(both.has_value());
+    CHECK(*both == (std::vector<std::wstring>{L"ABC", L""}));
+
+    b.put_i64(arr_desc(9) + 4, 0);
+    CHECK_FALSE(parse_content_strings(b.d, 1, 2).has_value());
+}
 
 CM_TEST(content_schema, decode_fileref_pair_reconstructs_a_biased_two_u16_id) {
     // low=0x02F3 (755), high=0x0100 (256): filename = 0xff00*0 + (755-256) + 1 = 500.
@@ -89,6 +237,302 @@ CM_TEST(content_schema, decode_fileref_pair_reconstructs_a_biased_two_u16_id) {
 CM_TEST(content_schema, decode_fileref_pair_treats_a_sub_256_half_as_a_terminator) {
     std::vector<uint8_t> unset{0x00, 0x00, 0x00, 0x00};
     CHECK_EQ(decode_fileref_pair(unset, 0), 0u);
+}
+
+CM_TEST(content_schema, reads_packed_type_rows_and_namespace_codes) {
+    PackBuilder b;
+    const size_t types = kArrDescEnd;
+    const size_t root_code = types + 34;
+    const size_t namespaces = root_code + 12;
+    const size_t child_code = namespaces + 32;
+    b.set_dynarray(0, 2, types);
+    b.put_u32(types, 0);
+    b.put_u32(types + 4, 20);
+    b.put_u32(types + 8, 40);
+    b.put_u32(types + 12, 24);
+    b.put_bytes(types + 16, {1});
+    for (size_t field = 0; field < 16; field += 4) b.put_u32(types + 17 + field, UINT32_MAX);
+    b.put_bytes(types + 33, {0});
+
+    b.set_dynarray(1, 2, namespaces);
+    b.put_bytes(root_code, {'P', 0, 'h', 0, 'M', 0, '5', 0, '8', 0, 0, 0});
+    b.put_i64(namespaces, -12);  // Backward pointer to the root's name code.
+    b.put_u32(namespaces + 8, 1);
+    b.put_u32(namespaces + 12, UINT32_MAX);
+    b.put_i64(namespaces + 16, 16);
+    b.put_u32(namespaces + 24, 2);
+    b.put_u32(namespaces + 28, 0);
+    b.put_bytes(child_code, {'1', 0, 'q', 0, '3', 0, 'G', 0, 'I', 0, 0, 0});
+
+    const auto metadata = parse_content_metadata(b.d);
+    CHECK(metadata.has_value());
+    CHECK(metadata->type_infos.has_value());
+    CHECK(metadata->namespaces.has_value());
+    const auto& type_infos = *metadata->type_infos;
+    const auto& rows = *metadata->namespaces;
+    CHECK_EQ(type_infos.size(), 2u);
+    CHECK(type_infos[0].guid_offset == 0u);
+    CHECK(type_infos[0].uid_offset == 20u);
+    CHECK(type_infos[0].data_id_offset == 40u);
+    CHECK(type_infos[0].name_offset == 24u);
+    CHECK(type_infos[0].track_references);
+    CHECK_FALSE(type_infos[1].guid_offset.has_value());
+    CHECK_FALSE(type_infos[1].uid_offset.has_value());
+    CHECK_FALSE(type_infos[1].data_id_offset.has_value());
+    CHECK_FALSE(type_infos[1].name_offset.has_value());
+    CHECK_FALSE(type_infos[1].track_references);
+    CHECK_EQ(rows.size(), 2u);
+    CHECK(rows[0].name_code == u"PhM58");
+    CHECK_EQ(rows[0].domain, 1u);
+    CHECK_FALSE(rows[0].parent_index.has_value());
+    CHECK(rows[1].name_code == u"1q3GI");
+    CHECK_EQ(rows[1].domain, 2u);
+    CHECK(rows[1].parent_index == 0u);
+}
+
+CM_TEST(content_schema, rejects_truncated_or_invalid_metadata_arrays) {
+    PackBuilder b;
+    const auto empty = parse_content_metadata(b.d);
+    CHECK(empty.has_value());
+    CHECK(empty->type_infos && empty->type_infos->empty());
+    CHECK(empty->namespaces && empty->namespaces->empty());
+
+    b.d.pop_back();
+    CHECK_FALSE(parse_content_metadata(b.d).has_value());
+
+    for (int index : {0, 1}) {
+        b = PackBuilder{};
+        const auto check_invalid_table = [&] {
+            const auto metadata = parse_content_metadata(b.d);
+            CHECK(metadata.has_value());
+            CHECK_EQ(metadata->type_infos.has_value(), index != 0);
+            CHECK_EQ(metadata->namespaces.has_value(), index != 1);
+            CHECK_EQ(parse_content_type_infos(b.d).has_value(), index != 0);
+        };
+        const size_t stride = index == 0 ? 17 : 16;
+        b.ensure(kArrDescEnd + stride - 1);
+        b.set_dynarray(index, 1, kArrDescEnd);
+        check_invalid_table();
+
+        // A byte outside Main cannot satisfy an array's bounds.
+        b.d.push_back(0);
+        check_invalid_table();
+
+        b.ensure(kArrDescEnd + stride + 1);
+        b.set_dynarray(index, UINT32_MAX, kArrDescEnd);
+        check_invalid_table();
+
+        b.set_dynarray(index, 1, kArrDescEnd);
+        for (const int64_t rel : {int64_t{0}, std::numeric_limits<int64_t>::min(),
+                                  std::numeric_limits<int64_t>::max()}) {
+            b.put_i64(arr_desc(index) + 4, rel);
+            check_invalid_table();
+        }
+    }
+}
+
+CM_TEST(content_schema, rejects_invalid_namespace_parents_and_name_targets) {
+    PackBuilder b;
+    const size_t ns = kArrDescEnd;
+    const size_t name = ns + 16;
+    b.set_dynarray(1, 1, ns);
+    b.put_i64(ns, 16);
+    b.put_u32(ns + 12, 1);  // First index outside the table.
+    b.put_bytes(name, {'X', 0, 0, 0});
+    check_namespace_table_rejected(b);
+
+    b.put_u32(ns + 12, UINT32_MAX);
+    const auto valid = parse_content_metadata(b.d);
+    CHECK(valid && valid->namespaces);
+    b.put_i64(ns, std::numeric_limits<int64_t>::min());
+    check_namespace_table_rejected(b);
+    b.put_i64(ns, std::numeric_limits<int64_t>::max());
+    check_namespace_table_rejected(b);
+
+    b.put_i64(ns, 16);
+    b.put_bytes(name + 2, {'Y', 0});  // No terminator before the end of Main.
+    check_namespace_table_rejected(b);
+}
+
+CM_TEST(content_schema, rejects_a_missing_or_malformed_main_chunk) {
+    CHECK(parse_content_metadata(PackBuilder{}.d).has_value());
+
+    PackBuilder b;
+    b.d[2] = 1;  // PF32: the array pointers are not 64-bit.
+    CHECK_FALSE(parse_content_metadata(b.d).has_value());
+
+    b = PackBuilder{};
+    b.d[kChunkPos] = 'X';  // The only chunk is not Main.
+    CHECK_FALSE(parse_content_metadata(b.d).has_value());
+
+    b = PackBuilder{};
+    b.put_u32(kChunkPos + 4, 7);  // Smaller than the chunk's own sub-header.
+    CHECK_FALSE(parse_content_metadata(b.d).has_value());
+
+    b = PackBuilder{};
+    b.put_u32(kChunkPos + 4, static_cast<uint32_t>(b.d.size()));  // Runs past the end.
+    CHECK_FALSE(parse_content_metadata(b.d).has_value());
+
+    b = PackBuilder{};
+    b.put_u32(kChunkPos + 4, 8 + 11 * 12);  // Too short for flags and 11 descriptors.
+    CHECK_FALSE(parse_content_metadata(b.d).has_value());
+}
+
+CM_TEST(content_schema, bounds_namespace_names_and_their_targets) {
+    PackBuilder b;
+    const size_t ns = kArrDescEnd;
+    const size_t name = ns + 16;
+    b.set_dynarray(1, 1, ns);
+    b.put_i64(ns, 16);
+    b.put_u32(ns + 12, UINT32_MAX);
+    for (size_t i = 0; i < 300; ++i) b.put_bytes(name + i * 2, {'a', 0});
+    b.put_bytes(name + 600, {0, 0});
+    const auto longest = parse_content_metadata(b.d);
+    CHECK(longest && longest->namespaces);
+    CHECK_EQ(longest->namespaces->front().name_code.size(), size_t{300});
+
+    b.put_bytes(name + 600, {'a', 0, 0, 0});  // 301 units.
+    check_namespace_table_rejected(b);
+
+    // A name pointer back into the descriptor block.
+    b.put_i64(ns, static_cast<int64_t>(arr_desc(0)) - static_cast<int64_t>(ns));
+    check_namespace_table_rejected(b);
+
+    // Parents are only range-checked; a self-reference is reported as stored.
+    b.put_i64(ns, 0);
+    b.put_u32(ns + 12, 0);
+    const auto self = parse_content_metadata(b.d);
+    CHECK(self && self->namespaces);
+    CHECK(self->namespaces->front().name_code.empty());
+    CHECK(self->namespaces->front().parent_index == 0u);
+}
+
+CM_TEST(content_schema, each_bad_metadata_table_leaves_the_other_table_and_objects_decodable) {
+    PackBuilder b;
+    const size_t entries = kArrDescEnd;
+    b.put_u32(entries, CONTENT_TYPE_SKINS);
+    b.ensure(entries + 16);
+    b.set_dynarray(3, 1, entries);
+    const size_t content = entries + 16;
+    b.put_u32(content + 20, 7);
+    b.put_u32(content + 40, 1234);
+    b.ensure(content + 48);
+    b.set_dynarray(10, 48, content);
+
+    const size_t types = content + 48;
+    const size_t namespaces = types + (CONTENT_TYPE_ITEMS + 1) * 17;
+    b.ensure(namespaces + 16);
+    b.set_dynarray(0, CONTENT_TYPE_ITEMS + 1, types);
+    b.put_u32(types + CONTENT_TYPE_ITEMS * 17 + 8, 44);
+    b.set_dynarray(1, 1, namespaces);
+    b.put_i64(namespaces, 16);
+    b.put_u32(namespaces + 12, 1);  // Invalid parent.
+    b.put_bytes(namespaces + 16, {'P', 0, 'h', 0, 'M', 0, '5', 0, '8', 0, 0, 0});
+
+    const auto check_skin = [](const ContentPack& pack) {
+        const auto skins = get_objects_of_type(pack, CONTENT_TYPE_SKINS);
+        CHECK_EQ(skins.size(), size_t{1});
+        CHECK_EQ(skins[0].unique_id(), 7u);
+        CHECK_EQ(skins[0].data_id(), 1234u);
+    };
+    auto pack = parse_content_pack(b.d);
+    CHECK(pack.has_value());
+    CHECK_FALSE(pack->metadata.namespaces.has_value());
+    CHECK(pack->metadata.type_infos.has_value());
+    CHECK(pack->metadata.type_infos->at(CONTENT_TYPE_ITEMS).data_id_offset == 44u);
+    const auto type_infos = parse_content_type_infos(b.d);
+    CHECK(type_infos.has_value());
+    CHECK(type_infos->at(CONTENT_TYPE_ITEMS).data_id_offset == 44u);
+    check_skin(*pack);
+
+    b.put_u32(namespaces + 12, UINT32_MAX);
+    b.put_i64(arr_desc(0) + 4, 0);  // A nonempty type table with a null pointer.
+    pack = parse_content_pack(b.d);
+    CHECK(pack.has_value());
+    CHECK_FALSE(pack->metadata.type_infos.has_value());
+    CHECK(pack->metadata.namespaces.has_value());
+    CHECK(pack->metadata.namespaces->front().name_code == u"PhM58");
+    check_skin(*pack);
+}
+
+CM_TEST(content_schema, bounds_decoded_metadata_even_when_names_share_a_target) {
+    PackBuilder b;
+    const size_t entries = kArrDescEnd;
+    const size_t content = entries + 16;
+    const size_t namespaces = content + 24;
+    constexpr uint32_t rows = 16000;
+    const size_t name = namespaces + rows * 16;
+    b.set_dynarray(3, 1, entries);
+    b.put_u32(entries, CONTENT_TYPE_SKINS);
+    b.set_dynarray(10, 24, content);
+    b.put_u32(content + CONTENT_UID_OFFSET, 7);
+    b.set_dynarray(1, rows, namespaces);
+    b.ensure(name + 602);
+    for (size_t i = 0; i < 300; ++i) b.d[name + i * 2] = 'a';
+    for (size_t row = namespaces; row < name; row += 16) {
+        b.put_i64(row, static_cast<int64_t>(name - row));
+        b.put_u32(row + 12, UINT32_MAX);
+    }
+
+    // The disk table fits and each name is valid, but the decoded names alone
+    // would exceed the table budget.
+    const auto pack = parse_content_pack(b.d);
+    CHECK(pack.has_value());
+    CHECK(pack->metadata.type_infos && pack->metadata.type_infos->empty());
+    CHECK_FALSE(pack->metadata.namespaces.has_value());
+    const auto objects = get_objects(*pack);
+    CHECK_EQ(objects.size(), 1u);
+    CHECK_EQ(objects.front().unique_id(), 7u);
+
+    b.set_dynarray(1, 2, namespaces);
+    const auto metadata = parse_content_metadata(b.d);
+    CHECK(metadata && metadata->namespaces);
+    CHECK_EQ(metadata->namespaces->at(0).name_code.size(), 300u);
+    CHECK(metadata->namespaces->at(0).name_code == metadata->namespaces->at(1).name_code);
+
+    // In-bounds type rows also have a decoded size limit.
+    constexpr uint32_t type_count = 300000;
+    const size_t types = name + 602;
+    b.ensure(types + type_count * 17);
+    b.set_dynarray(0, type_count, types);
+    const auto oversized_types = parse_content_metadata(b.d);
+    CHECK(oversized_types && oversized_types->namespaces);
+    CHECK_FALSE(oversized_types->type_infos.has_value());
+    CHECK_FALSE(parse_content_type_infos(b.d).has_value());
+}
+
+CM_TEST(content_schema, uses_only_in_range_offsets_and_requires_uid_in_each_slice) {
+    ContentPack pack;
+    pack.content.resize(56);
+    pack.content[32 + CONTENT_UID_OFFSET] = 7;
+    pack.index_entries = {{CONTENT_TYPE_ITEMS, 0}, {CONTENT_TYPE_SKINS, 32},
+                          {CONTENT_TYPE_MAPS, 8}, {CONTENT_TYPE_ITEMS, 56},
+                          {CONTENT_TYPE_ITEMS, 100}};
+
+    const auto objects = get_objects(pack);
+    CHECK_EQ(objects.size(), 2u);
+    CHECK_EQ(objects[0].begin, 8u);
+    CHECK_EQ(objects[0].end, 32u);
+    CHECK_EQ(objects[1].begin, 32u);
+    CHECK_EQ(objects[1].end, 56u);
+    CHECK_EQ(objects[1].unique_id(), 7u);
+}
+
+CM_TEST(content_schema, warns_on_missing_types_and_different_field_offsets) {
+    namespace cmap = castlemist::cmap;
+    std::vector<ContentTypeInfo> types(303, {0, 20, 40, 24, false});
+    types[cmap::CONTENT_TYPE_CONTAINER].data_id_offset.reset();
+    types[cmap::CONTENT_TYPE_PALETTE].data_id_offset.reset();
+    CHECK(content_type_warnings(types).empty());
+
+    types[cmap::CONTENT_TYPE_ITEM].uid_offset = 28;
+    types[cmap::CONTENT_TYPE_CONTAINER].data_id_offset = 40;
+    types.pop_back();
+    const auto warnings = content_type_warnings(types);
+    CHECK_EQ(warnings.size(), 3u);
+    CHECK_EQ(warnings[0], std::string("Item (type 35) uid: game declares +28, Castlemist expects +20"));
+    CHECK_EQ(warnings[1], std::string("Container (type 240) dataId: game declares +40, Castlemist expects absent"));
+    CHECK_EQ(warnings[2], std::string("Mount Skin (type 302) is missing from the type list"));
 }
 
 CM_TEST(content_schema, parses_item_fields_and_resolves_its_icon_through_file_refs) {

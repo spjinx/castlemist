@@ -305,4 +305,7 @@ GuessRead decompress_for_guess(std::span<const uint8_t> raw, bool compressed, st
 GuessRead read_entry_for_guess(const std::string& dat_path, const MftData& entry, std::vector<uint8_t>& out,
                                const GuessReadLimits& limits = {}, const std::atomic<bool>* cancel = nullptr);
 
+/// Existing mesh and material label vocabulary, also usable as offline candidate words.
+std::vector<std::string_view> name_guess_vocabulary();
+
 } // namespace castlemist::extract

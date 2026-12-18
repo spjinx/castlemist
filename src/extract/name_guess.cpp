@@ -17,6 +17,7 @@
 #include <cctype>
 #include <cstdio>
 #include <map>
+#include <span>
 #include <tuple>
 
 namespace castlemist::extract {
@@ -33,37 +34,55 @@ std::string lower(std::string_view s) {
     return r;
 }
 
-bool in(const std::string& w, std::initializer_list<const char*> list) {
-    for (const char* x : list)
-        if (w == x) return true;
-    return false;
+bool in(std::string_view word, std::span<const std::string_view> list) {
+    return std::find(list.begin(), list.end(), word) != list.end();
 }
 
 // Words that only ever describe the tool or the shader slot, dropped from a label.
+constexpr std::string_view kGenericWords[] = {
+    "amat", "shader", "shaders", "mat", "mtl", "material", "materials", "tex", "texture",
+    "textures", "diffuse", "alpha", "lod", "lambert", "blinn", "phong", "default", "test",
+    "temp", "tmp", "pasted", "import", "orig", "copy", "new", "old", "final", "double", "single",
+    "geo", "mesh", "sg", "standard", "shading", "group", "main", "mask", "masks", "low", "high",
+    "med", "res",
+};
+
 bool generic_word(const std::string& w) {
-    return in(w, {"amat", "shader", "shaders", "mat", "mtl", "material", "materials", "tex", "texture",
-                  "textures", "diffuse", "alpha", "lod", "lambert", "blinn", "phong", "default", "test",
-                  "temp", "tmp", "pasted", "import", "orig", "copy", "new", "old", "final", "double", "single",
-                  "geo", "mesh", "sg", "standard", "shading", "group", "main", "mask", "masks", "low", "high",
-                  "med", "res"});
+    return in(w, kGenericWords);
 }
 
 // Labels that are a word or two of tool output on their own: no guess from them.
+constexpr std::string_view kWeakLabels[] = {
+    "armor", "skin", "icon", "decal", "glow", "tile", "solid", "opaque", "transparent", "cutout",
+    "add", "fx", "vfx", "light", "dark", "base", "body", "default", "color", "colour", "black",
+    "white", "blank", "dummy", "null", "unknown", "untitled", "object", "model",
+};
+
 bool weak_label(const std::string& joined_lower) {
-    return in(joined_lower, {"armor", "skin", "icon", "decal", "glow", "tile", "solid", "opaque",
-                             "transparent", "cutout", "add", "fx", "vfx", "light", "dark", "base", "body",
-                             "default", "color", "colour", "black", "white", "blank", "dummy", "null",
-                             "unknown", "untitled", "object", "model"});
+    return in(joined_lower, kWeakLabels);
 }
 
 // A label that names a surface rather than a thing: kept, but outranked by any other.
+constexpr std::string_view kSurfaceLabels[] = {
+    "wood", "metal", "stone", "brick", "rock", "rocks", "grass", "leaves", "leaf", "plaster",
+    "thatch", "rope", "ropes", "trim", "water", "mud", "glass", "fur", "hair", "eyes", "cloth",
+    "leather", "gold", "iron", "sand", "dirt", "moss", "ivy", "bark", "roof", "tiles", "plank",
+    "planks", "fabric", "paper", "crystal", "ice", "snow", "lava", "steel", "bone", "bones",
+    "teeth", "tooth",
+};
+
 bool surface_label(const std::string& joined_lower) {
-    return in(joined_lower, {"wood", "metal", "stone", "brick", "rock", "rocks", "grass", "leaves", "leaf",
-                             "plaster", "thatch", "rope", "ropes", "trim", "water", "mud", "glass", "fur",
-                             "hair", "eyes", "cloth", "leather", "gold", "iron", "sand", "dirt", "moss", "ivy",
-                             "bark", "roof", "tiles", "plank", "planks", "fabric", "paper", "crystal", "ice",
-                             "snow", "lava", "steel", "bone", "bones", "teeth", "tooth"});
+    return in(joined_lower, kSurfaceLabels);
 }
+
+constexpr std::string_view kWeakMeshLabels[] = {
+    "panel", "pannel", "lod", "mesh", "pasted", "base", "import", "pcube", "pcylinder",
+    "psphere", "pplane", "ptorus", "pcone", "ppipe", "conegeo", "decalvolume", "decal", "asset",
+    "root", "roots", "clean", "glow", "lines", "shell", "geo", "object", "group", "model",
+    "null", "default", "temp", "poly", "shape", "transform", "node", "surface", "plane", "cube",
+    "sphere", "cylinder", "box", "collision", "coll", "shadow", "cloth", "body", "polysurf",
+    "combined", "merged", "polys",
+};
 
 // Up to the first NUL (the file stores C strings) and kMaxRaw bytes.
 std::string_view c_string(std::string_view s) {
@@ -130,6 +149,16 @@ std::string title_word(const std::string& w) {
 // without its digit suffix, an "sg" (shading group) or "shape" suffix and the digits
 // before that. Only a whole '_'-separated part matches, so a real compound name
 // that merely contains such a word ("CubeHouse", "BlinnLantern") is kept.
+constexpr std::string_view kToolDefaults[] = {
+    "pcube", "pcylinder", "psphere", "pplane", "ptorus", "pcone", "ppipe", "pprism", "ppyramid",
+    "phelix", "psoccerball", "polysurface", "polysurf", "polygon", "nurbssphere", "nurbscube",
+    "nurbsplane", "nurbscylinder", "nurbscone", "nurbstorus", "nurbscircle", "extrudedsurface",
+    "lambert", "blinn", "phong", "phonge", "anisotropic", "rampshader", "surfaceshader",
+    "layeredshader", "usebackground", "standardsurface", "aistandardsurface", "aistandard",
+    "initialshadinggroup", "initialparticlese", "initialmaterialinfo", "defaultmaterial",
+    "default", "material", "transform", "group", "null", "mesh", "shader", "stingraypbs",
+};
+
 bool tool_default(std::string_view part) {
     std::string w = lower(part);
     auto strip_digits = [&] {
@@ -143,13 +172,7 @@ bool tool_default(std::string_view part) {
             strip_digits();
         }
     }
-    return in(w, {"pcube", "pcylinder", "psphere", "pplane", "ptorus", "pcone", "ppipe", "pprism", "ppyramid",
-                  "phelix", "psoccerball", "polysurface", "polysurf", "polygon", "nurbssphere", "nurbscube",
-                  "nurbsplane", "nurbscylinder", "nurbscone", "nurbstorus", "nurbscircle", "extrudedsurface",
-                  "lambert", "blinn", "phong", "phonge", "anisotropic", "rampshader", "surfaceshader",
-                  "layeredshader", "usebackground", "standardsurface", "aistandardsurface", "aistandard",
-                  "initialshadinggroup", "initialparticlese", "initialmaterialinfo", "defaultmaterial",
-                  "default", "material", "transform", "group", "null", "mesh", "shader", "stingraypbs"});
+    return in(w, kToolDefaults);
 }
 
 // One ':'-separated part of a material name as a label, or "".
@@ -474,6 +497,20 @@ NameGuess from_shape(const ModelShape& s) {
 
 } // namespace
 
+std::vector<std::string_view> name_guess_vocabulary() {
+    std::vector<std::string_view> words;
+    for (const std::span<const std::string_view> group : {
+             std::span<const std::string_view>(kGenericWords),
+             std::span<const std::string_view>(kWeakLabels),
+             std::span<const std::string_view>(kSurfaceLabels),
+             std::span<const std::string_view>(kToolDefaults),
+             std::span<const std::string_view>(kWeakMeshLabels),
+         }) {
+        words.insert(words.end(), group.begin(), group.end());
+    }
+    return words;
+}
+
 std::string material_label(std::string_view raw) {
     raw = c_string(raw);
     if (raw.empty() || !printable_ascii(raw)) return {};
@@ -499,11 +536,7 @@ std::string mesh_label(std::string_view raw) {
             w = w.substr(std::char_traits<char>::length(p));
     for (const char* p : {"polysurface", "clothstatic", "extrudedsurf", "temppoly", "polygon", "nurbs"})
         if (w.rfind(p, 0) == 0) return {};
-    if (in(w, {"panel", "pannel", "lod", "mesh", "pasted", "base", "import", "pcube", "pcylinder", "psphere",
-               "pplane", "ptorus", "pcone", "ppipe", "conegeo", "decalvolume", "decal", "asset", "root", "roots",
-               "clean", "glow", "lines", "shell", "geo", "object", "group", "model", "null", "default", "temp",
-               "poly", "shape", "transform", "node", "surface", "plane", "cube", "sphere", "cylinder", "box",
-               "collision", "coll", "shadow", "cloth", "body", "polysurf", "combined", "merged", "polys"}))
+    if (in(w, kWeakMeshLabels))
         return {};
     return w;
 }

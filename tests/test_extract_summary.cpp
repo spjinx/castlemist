@@ -8,7 +8,12 @@
 
 #include "test_framework.h"
 
+#include "castlemist/format/content_schema.h"
 #include "internal.h"
+
+#include "castlemist/extract/content_names.h"
+
+#include <algorithm>
 
 #include <string>
 #include <vector>
@@ -127,6 +132,96 @@ CM_TEST(cntc, rejects_anything_that_is_not_a_cntc_packfile) {
     CHECK(parse_cntc_summary(packfile("MODL", "GEOM")).empty());
     CHECK(cntc_referenced_asset_ids(packfile("MODL", "GEOM"), 100).empty());
     CHECK(parse_cntc_objects(packfile("MODL", "GEOM"), 100).empty());
+}
+
+CM_TEST(cntc, summary_reports_type_and_namespace_tables_independently) {
+    constexpr size_t descriptors = 4 + 11 * 12;
+    constexpr uint32_t item = castlemist::cschema::CONTENT_TYPE_ITEMS;
+    constexpr size_t types = 28 + descriptors;
+    constexpr size_t type_bytes = (item + 1) * 17;
+    constexpr size_t root_row = types + type_bytes;
+    constexpr size_t child_row = root_row + 16;
+    constexpr size_t name = child_row + 16;
+    auto d = packfile("cntc", "Main", descriptors + type_bytes + 32 + 12);
+    const auto put_u32 = [&](size_t pos, uint32_t value) {
+        for (size_t i = 0; i < 4; ++i) d[pos + i] = static_cast<uint8_t>(value >> (8 * i));
+    };
+    d[2] = 5;  // PF64
+    put_u32(32, item + 1);
+    put_u32(36, types - 36);
+    put_u32(types + item * 17 + 4, 20);
+    put_u32(types + item * 17 + 8, 44);
+    put_u32(44, 2);
+    put_u32(48, root_row - 48);
+    put_u32(root_row, name - root_row);
+    put_u32(root_row + 12, UINT32_MAX);
+    put_u32(child_row, name + 10 - child_row);  // Non-null RefString16 pointing to a NUL.
+    const std::u16string code = u"PhM58";
+    for (size_t i = 0; i < code.size(); ++i) d[name + i * 2] = static_cast<uint8_t>(code[i]);
+
+    constexpr auto item_warning =
+        L"Warning: Item (type 35) dataId: game declares +44, Castlemist expects +40";
+    auto summary = parse_cntc_summary(d);
+    CHECK(summary.find(L"  [0] PhM58 (root)\r\n  [1] (empty)\r\n") != std::wstring::npos);
+    CHECK(summary.find(L"Hash-verified namespace names") != std::wstring::npos);
+    CHECK(summary.find(L"  [0] Gw2 (PhM58)\r\n") != std::wstring::npos);
+    CHECK(summary.find(item_warning) != std::wstring::npos);
+
+    put_u32(child_row + 12, 2);  // A parent outside the namespace table.
+    summary = parse_cntc_summary(d);
+    CHECK(summary.find(L"Warning: invalid cntc namespace table") != std::wstring::npos);
+    CHECK(summary.find(item_warning) != std::wstring::npos);
+    CHECK(summary.find(L"Namespaces:") == std::wstring::npos);
+    CHECK(summary.find(L"Hash-verified namespace names") == std::wstring::npos);
+
+    put_u32(child_row + 12, 0);
+    put_u32(36, 0);  // A nonempty type table with a null pointer.
+    summary = parse_cntc_summary(d);
+    CHECK(summary.find(L"Warning: invalid cntc type table") != std::wstring::npos);
+    CHECK(summary.find(L"  [0] PhM58 (root)\r\n  [1] (empty)\r\n") != std::wstring::npos);
+    CHECK(summary.find(L"Hash-verified namespace names") != std::wstring::npos);
+    CHECK(summary.find(L"  [0] Gw2 (PhM58)\r\n") != std::wstring::npos);
+    CHECK(summary.find(item_warning) == std::wstring::npos);
+
+    d[name] = 'X';  // A valid table with no matching root.
+    summary = parse_cntc_summary(d);
+    CHECK(summary.find(L"  [0] XhM58 (root)") != std::wstring::npos);
+    CHECK(summary.find(L"Hash-verified namespace names") == std::wstring::npos);
+}
+
+CM_TEST(cntc, namespace_candidates_keep_literals_and_join_only_neighbors) {
+    NamespaceCandidates words;
+    words.add("BlackLion");
+    words.add(L"Snow owl");
+    words.add("vl8Av.4gynM");
+    words.begin_variants();
+    words.add("BlackLion");
+    words.add(L"Snow owl");
+    words.add("vl8Av.4gynM");
+    const auto has_word = [&](std::u16string_view word) {
+        return std::find(words.words().begin(), words.words().end(), word) != words.words().end();
+    };
+    CHECK(has_word(u"BlackLion"));
+    CHECK(has_word(u"Lion"));
+    CHECK(has_word(u"SnowOwl"));
+    CHECK_FALSE(has_word(u"LionSnow"));
+    CHECK_FALSE(has_word(u"vl8Av"));
+
+    NamespaceCandidates capped(4);
+    capped.add("BlackLion");
+    capped.add(L"LaterSource");
+    capped.begin_variants();
+    capped.add("BlackLion");
+    CHECK(capped.words() ==
+          (std::vector<std::u16string>{u"World", u"Common", u"BlackLion", u"LaterSource"}));
+    CHECK(capped.limited());
+}
+
+CM_TEST(cntc, namespace_schema_words_include_all_rarities_and_armor_slots) {
+    NamespaceCandidates words;
+    add_namespace_schema_words(words, {});
+    CHECK(std::find(words.words().begin(), words.words().end(), u"Ascended") != words.words().end());
+    CHECK(std::find(words.words().begin(), words.words().end(), u"Shoulders") != words.words().end());
 }
 
 // Each summary parser is keyed to its own container: handing one another's

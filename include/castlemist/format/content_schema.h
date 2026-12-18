@@ -16,11 +16,10 @@
 // the indexEntries/fileIndices array shapes, and the object header's
 // embeddedType@+16).
 //
-// PackContent "Main" chunk: a u32 `flags` field, then 10 arrays of
-// {u32 count, i64 self-relative pointer} (content_map.cpp calls this
-// pattern out as "11 arrays" -- flags plus the 10 below):
-//   0 typeInfos        {guidOffset,uidOffset,dataIdOffset,nameOffset:u32,trackReferences:u8}
-//   1 namespaces       {name:RefString16, domain,parentIndex:u32}
+// PackContent "Main" chunk: a u32 `flags` field, then 11 arrays of
+// {u32 count, i64 self-relative pointer}:
+//   0 typeInfos        {guidOffset,uidOffset,dataIdOffset,nameOffset:u32,trackReferences:u8} (17 B)
+//   1 namespaces       {name:RefString16, domain,parentIndex:u32} (16 B)
 //   2 fileRefs         array of `Fileref` (self-relative ptr -> compressed fileId, see decode_fileref_pair)
 //   3 indexEntries     {type,offset,namespaceIndex,rootIndex:u32}          (16 B; content_map.cpp already reads this)
 //   4 localOffsets     {relocOffset:u32}
@@ -31,12 +30,9 @@
 //   9 strings          array of RefString16 (self-relative ptr -> UTF-16LE, NUL-terminated)
 //  10 content          raw bytes                                         (content_map.cpp already reads this)
 //
-// Arrays 0, 1, 4, 7, 8 are not decoded here: nothing in this pass (or in
-// t3d's own schema code) resolves an object's field offsets through
-// typeInfos at runtime -- both projects use offsets empirically observed
-// per content type instead -- so parsing their exact struct stride isn't
-// needed yet and would be a guess without a live capture to check it
-// against.
+// The root pack carries the shared typeInfos, namespaces and fileRefs
+// tables. The typeInfos are checked against the offsets used by the
+// decoders. Arrays 4, 7 and 8 are skipped by this reader.
 //
 // An object's TYPE comes from its PackContentIndexEntry (array 3) itself --
 // {type, offset, namespaceIndex, rootIndex}, all u32, offset at +4 -- NOT
@@ -66,6 +62,53 @@ namespace castlemist::cschema {
 constexpr uint32_t CONTENT_TYPE_ITEMS = 35;
 constexpr uint32_t CONTENT_TYPE_MAPS = 45;
 constexpr uint32_t CONTENT_TYPE_SKINS = 66;
+constexpr uint32_t CONTENT_ROOT_FILE_ID = 1282830;
+constexpr uint32_t CONTENT_UID_OFFSET = 20;
+constexpr uint32_t CONTENT_DATA_ID_OFFSET = 40;
+
+/// Array 0 record. Its row number is the content type. Offsets are relative
+/// to the start of an object. On disk, 0xFFFFFFFF means the field is absent.
+struct ContentTypeInfo {
+    std::optional<uint32_t> guid_offset;
+    std::optional<uint32_t> uid_offset;
+    std::optional<uint32_t> data_id_offset;
+    std::optional<uint32_t> name_offset;
+    bool track_references = false;
+};
+
+/// Array 1 record. A parent indexes another row in the same namespace table;
+/// 0xFFFFFFFF denotes a root. The name code preserves the stored UTF-16 units.
+/// A parent is only checked to be inside the table: a self-reference or a cycle
+/// is not rejected, so a walk up the parents must bound its own length.
+struct ContentNamespace {
+    std::u16string name_code;     // empty for a null RefString16 or an empty string
+    uint32_t domain = 0;
+    std::optional<uint32_t> parent_index;
+};
+
+struct ContentMetadata {
+    std::optional<std::vector<ContentTypeInfo>> type_infos;
+    std::optional<std::vector<ContentNamespace>> namespaces;
+};
+
+/// Parse arrays 0 and 1 independently. Returns nullopt if the decompressed
+/// PF64 cntc Main header is invalid. Each table is nullopt if malformed or
+/// over the 8 MiB decoded size limit. Namespace names may contain at most 300
+/// UTF-16 units. A present, empty vector is a valid empty array.
+std::optional<ContentMetadata> parse_content_metadata(std::span<const uint8_t> decompressed);
+
+/// Parse array 0 alone, without decoding namespaces. Same validity rules.
+std::optional<std::vector<ContentTypeInfo>> parse_content_type_infos(
+    std::span<const uint8_t> decompressed);
+
+/// Read a bounded prefix of array 9, independently of the other arrays. Each
+/// string is limited to max_length UTF-16 units. Nullopt means a malformed array.
+std::optional<std::vector<std::wstring>> parse_content_strings(
+    std::span<const uint8_t> decompressed, size_t max_count, size_t max_length);
+
+/// Describe missing type rows and uid/dataId offset disagreements for the
+/// types with known layouts. Decoding still uses the hard-coded offsets.
+std::vector<std::string> content_type_warnings(std::span<const ContentTypeInfo> type_infos);
 
 struct IndexEntry {
     uint32_t type = 0;    // @+0
@@ -91,6 +134,7 @@ struct ContentPack {
     std::vector<FileIndexFixup> file_indices;            // array 6
     std::vector<std::wstring> strings;                   // array 9
     std::vector<uint8_t> content;                        // array 10
+    ContentMetadata metadata;                          // arrays 0 and 1, independently optional
 };
 
 /// One content object's [begin,end) slice within a ContentPack::content.
@@ -109,7 +153,9 @@ struct ContentObject {
 /// slot (either half < 0x100).
 uint32_t decode_fileref_pair(std::span<const uint8_t> data, size_t at);
 
-/// Parses one decompressed cntc "Main" chunk. nullopt if it isn't one.
+/// Parses one decompressed PF64 cntc "Main" chunk. nullopt if it isn't one,
+/// if array 3 or 10 is empty, or if array 2, 3, 5, 6, 9 or 10 runs outside the
+/// chunk. Malformed arrays 0 and 1 only clear their own metadata table.
 std::optional<ContentPack> parse_content_pack(std::span<const uint8_t> decompressed);
 
 std::vector<ContentObject> get_objects(const ContentPack& pack);

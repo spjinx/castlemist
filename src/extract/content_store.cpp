@@ -9,6 +9,7 @@
 #include <unordered_map>
 
 #include "castlemist/core/bytes.h"
+#include "castlemist/extract/content_names.h"
 
 #include <set>
 #include "castlemist/core/packfile.h"
@@ -54,20 +55,63 @@ std::wstring parse_cntc_summary(const std::vector<uint8_t>& d) {
     wchar_t line[128];
     for (int i = 0; i < 11; ++i) { swprintf(line, 128, L"  %-22ls %u\r\n", kNames[i], cnt[i]); s += line; }
 
-    // Namespace names (present in master-manifest cntc files): wchar_ptr + domain + parentIndex (16 B).
-    if (cnt[1] > 0) {
-        s += L"\r\nNamespaces:\r\n";
-        uint32_t nn = cnt[1] < 60 ? cnt[1] : 60;
-        for (uint32_t i = 0; i < nn; ++i) {
-            size_t ep = off[1] + (size_t)i * 16;
-            int64_t rel = rd64(ep);
-            size_t sp = (size_t)(ep + rel);
-            std::wstring name;
-            for (size_t q = sp; q + 2 <= d.size() && name.size() < 120; q += 2) {
-                wchar_t ch = (wchar_t)(d[q] | (d[q + 1] << 8)); if (!ch) break; name += ch;
+    if (cnt[0] > 0 || cnt[1] > 0) {
+        const auto metadata = cschema::parse_content_metadata(d);
+        if (cnt[0] > 0) {
+            if (metadata && metadata->type_infos) {
+                for (const auto& warning : cschema::content_type_warnings(*metadata->type_infos)) {
+                    s += L"\r\nWarning: " + std::wstring(warning.begin(), warning.end()) + L"\r\n";
+                }
+            } else {
+                s += L"\r\nWarning: invalid cntc type table\r\n";
             }
-            if (rel == 0) name = L"(root)";
-            s += L"  " + name + L"\r\n";
+        }
+        if (cnt[1] > 0) {
+            if (metadata && metadata->namespaces) {
+                const auto& namespaces = *metadata->namespaces;
+                s += L"\r\nNamespaces:\r\n";
+                const size_t count = std::min<size_t>(namespaces.size(), 60);
+                for (size_t i = 0; i < count; ++i) {
+                    const auto& ns = namespaces[i];
+                    s += L"  [" + std::to_wstring(i) + L"] ";
+                    if (ns.name_code.empty()) {
+                        s += ns.parent_index ? L"(empty)" : L"(root)";
+                    } else {
+                        s.append(ns.name_code.begin(), ns.name_code.end());
+                        if (!ns.parent_index) s += L" (root)";
+                    }
+                    s += L"\r\n";
+                }
+
+                NamespaceCandidates words(2048);
+                const auto strings = cschema::parse_content_strings(d, 4096, 129);
+                const auto types = metadata->type_infos
+                    ? std::span<const cschema::ContentTypeInfo>(*metadata->type_infos)
+                    : std::span<const cschema::ContentTypeInfo>{};
+                const auto add_words = [&] {
+                    add_namespace_schema_words(words, types);
+                    add_namespace_guess_words(words);
+                    if (strings) add_namespace_string_words(words, *strings);
+                };
+                add_words();
+                if (!words.limited()) {
+                    words.begin_variants();
+                    add_words();
+                }
+                const auto verified =
+                    cschema::verify_namespace_names(namespaces, u"Gw2", words.words(), 262'144);
+                size_t shown = 0;
+                for (size_t i = 0; i < namespaces.size() && shown < 60; ++i) {
+                    const auto& name = verified.names[i];
+                    if (name.empty()) continue;
+                    if (shown++ == 0) s += L"\r\nHash-verified namespace names:\r\n";
+                    const auto& code = namespaces[i].name_code;
+                    s += L"  [" + std::to_wstring(i) + L"] " + std::wstring(name.begin(), name.end()) +
+                         L" (" + std::wstring(code.begin(), code.end()) + L")\r\n";
+                }
+            } else {
+                s += L"\r\nWarning: invalid cntc namespace table\r\n";
+            }
         }
     }
 
@@ -203,8 +247,10 @@ std::vector<ContentObject> parse_cntc_objects(const std::vector<uint8_t>& d, siz
         if (cOff + o + 24 > n) continue;
         ContentObject obj;
         obj.type = ies[k].type;
-        obj.id = rd32(cOff + o + 20);
-        if (cOff + o + 44 <= n) obj.data_id = rd32(cOff + o + 40);
+        obj.id = rd32(cOff + o + cschema::CONTENT_UID_OFFSET);
+        if (cOff + o + cschema::CONTENT_DATA_ID_OFFSET + 4 <= n) {
+            obj.data_id = rd32(cOff + o + cschema::CONTENT_DATA_ID_OFFSET);
+        }
         for (auto f = std::lower_bound(fi.begin(), fi.end(), o);
              f != fi.end() && *f < nextOff && obj.assets.size() < 16; ++f) {
             uint32_t v = rd32(cOff + *f);

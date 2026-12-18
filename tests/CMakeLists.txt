@@ -447,6 +447,11 @@ endforeach()
 
 # character-assemble refuses invalid mode combinations before it opens the dat (R3).
 if (CASTLEMIST_BUILD_TOOLS)  # gw2dat_cli (tools/ is added after tests/)
+    add_test(NAME cli_content_names
+             COMMAND "${CMAKE_COMMAND}" -DCLI=$<TARGET_FILE:gw2dat_cli>
+                     -DDIR=${CMAKE_BINARY_DIR}/tests/fs_sandbox/cli_content_names
+                     -P "${PROJECT_SOURCE_DIR}/tests/cli/content_names.cmake")
+    set_tests_properties(cli_content_names PROPERTIES TIMEOUT 60)
     add_test(NAME cli_gen_template
              COMMAND "${CMAKE_COMMAND}" -DCLI=$<TARGET_FILE:gw2dat_cli>
                      -DDIR=${CMAKE_BINARY_DIR}/tests/fs_sandbox/cli_gen_template

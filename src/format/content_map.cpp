@@ -1,6 +1,7 @@
 #include "castlemist/format/content_map.h"
 
 #include "castlemist/core/write_atomic.h"
+#include "castlemist/format/content_schema.h"
 
 #include <algorithm>
 #include <array>
@@ -73,8 +74,8 @@ constexpr size_t kMaxLinksPerItem = 64;
 // through localOffsets (the dword is an object offset in the same pack) or
 // externalOffsets {reloc, targetFileIndex} (the dword is an object offset in the
 // pack at targetFileIndex, counted in fileId order from the pack that carries
-// fileRefs -- the cntc packs' fileIds are contiguous). Pointers always land on an
-// object's first byte. Measured against a live Gw2.dat + the GW2 API:
+// fileRefs). Pointers always land on an object's first byte.
+// Measured against a live Gw2.dat + the GW2 API:
 //   Astralaria 76158         +176 external -> skin 6506
 //   Claw of the Khan-Ur 87109 +176 local   -> skin 8051
 //   Dark Monarch Skyscale Skin 93703 +264  -> mount skin 292
@@ -190,6 +191,17 @@ void parse_cntc(const std::vector<uint8_t>& d, uint32_t base_id, uint32_t file_i
     }
     if (pos + 16 > n) return;
     size_t base = pos + 16;
+    if (file_id == cschema::CONTENT_ROOT_FILE_ID || u32(base + 4)) {
+        if (const auto types = cschema::parse_content_type_infos(d)) {
+            for (const auto& warning : cschema::content_type_warnings(*types)) {
+                std::fprintf(stderr, "[content_map] cntc fileId %u, baseId %u: warning: %s\n",
+                             file_id, base_id, warning.c_str());
+            }
+        } else {
+            std::fprintf(stderr, "[content_map] cntc fileId %u, baseId %u: warning: invalid type table\n",
+                         file_id, base_id);
+        }
+    }
     auto arr = [&](int i, size_t& off) -> uint32_t {
         size_t p = base + 4 + (size_t)i * 12;
         off = (size_t)((p + 4) + i64(p + 4));
@@ -272,9 +284,9 @@ void parse_cntc(const std::vector<uint8_t>& d, uint32_t base_id, uint32_t file_i
     for (size_t k = 0; k < offs.size(); ++k) {
         uint32_t o = offs[k];
         uint32_t nextOff = (k + 1 < offs.size()) ? offs[k + 1] : cCnt;
-        if (cOff + o + 44 > n) continue;
+        if (cOff + o + cschema::CONTENT_DATA_ID_OFFSET + 4 > n) continue;
         uint32_t type = u32(cOff + o + 16);
-        uint32_t id = u32(cOff + o + 40);
+        uint32_t id = u32(cOff + o + cschema::CONTENT_DATA_ID_OFFSET);
 
         if (is_graph_node(type)) g_obj_at[key(pack, o)] = {type, id};
         if (type == CONTENT_TYPE_ITEM || type == CONTENT_TYPE_CONTAINER) {
@@ -305,7 +317,8 @@ void parse_cntc(const std::vector<uint8_t>& d, uint32_t base_id, uint32_t file_i
         }
         if (type == CONTENT_TYPE_PALETTE && o + 64 <= nextOff) {
             // Keyed by its uid (+20): +40, a dataId elsewhere, holds the base colour here.
-            PendingPalette pal{u32(cOff + o + 20), pack, {d[cOff + o + 42], d[cOff + o + 41], d[cOff + o + 40]}, {}};
+            PendingPalette pal{u32(cOff + o + cschema::CONTENT_UID_OFFSET), pack,
+                               {d[cOff + o + 42], d[cOff + o + 41], d[cOff + o + 40]}, {}};
             const uint64_t at = u64_at(cOff + o + 48);
             const uint32_t cnt = u32(cOff + o + 56);
             for (uint32_t i = 0; i < cnt && at >= o && at + 24 * (i + 1) <= nextOff && cOff + at + 24 * (i + 1) <= n; ++i) {

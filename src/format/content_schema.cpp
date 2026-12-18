@@ -1,15 +1,157 @@
 #include "castlemist/format/content_schema.h"
 
+#include "castlemist/core/bytes.h"
+#include "castlemist/format/content_map.h"
+
 #include <algorithm>
-#include <cstring>
+#include <array>
+#include <utility>
 
 namespace castlemist::cschema {
 namespace {
 
+using core::Bytes;
+
+constexpr size_t kDescriptorBytes = 4 + 11 * 12;  // flags + 11 array descriptors
+constexpr uint32_t kAbsent = UINT32_MAX;
+constexpr size_t kMaxNamespaceName = 300;  // Same UTF-16 limit as the cntc string reader.
+// Allow growth beyond the observed root tables while bounding heap use per
+// optional table, including copies of names that point to the same bytes.
+constexpr size_t kMaxMetadataTableBytes = 8 * 1024 * 1024;
+
 uint32_t read_u32(std::span<const uint8_t> bytes, size_t offset) {
-    if (offset + 4 > bytes.size()) return 0;
-    return bytes[offset] | (static_cast<uint32_t>(bytes[offset + 1]) << 8) |
-           (static_cast<uint32_t>(bytes[offset + 2]) << 16) | (static_cast<uint32_t>(bytes[offset + 3]) << 24);
+    return Bytes(bytes.data(), bytes.size()).u32(offset);
+}
+
+Bytes content_main(std::span<const uint8_t> bytes) {
+    const Bytes pf(bytes.data(), bytes.size());
+    if (!pf.match(0, "PF", 2) || !pf.match(8, "cntc", 4) || !(pf.u16(2) & 4)) return {};
+    size_t pos = pf.u16(6);
+    if (pos < 12) return {};
+    while (pf.has(pos, 16)) {
+        const size_t size = pf.u32(pos + 4);
+        if (size < 8 || !pf.has(pos + 8, size)) return {};
+        if (pf.match(pos, "Main", 4)) {
+            if (size - 8 < kDescriptorBytes) return {};
+            return Bytes(pf.data() + pos + 16, size - 8);
+        }
+        pos += 8 + size;
+    }
+    return {};
+}
+
+// Resolve a signed delta without overflowing on INT64_MIN or INT64_MAX.
+std::optional<size_t> relative_target(const Bytes& main, size_t field, int64_t rel) {
+    if (!main.has(field, 8)) return std::nullopt;
+    if (rel < 0) {
+        const uint64_t back = uint64_t{0} - static_cast<uint64_t>(rel);
+        if (back > field) return std::nullopt;
+        return field - static_cast<size_t>(back);
+    }
+    if (rel == 0 || static_cast<uint64_t>(rel) > main.size() - field) return std::nullopt;
+    return field + static_cast<size_t>(rel);
+}
+
+struct Array {
+    size_t offset = 0;
+    uint32_t count = 0;
+};
+
+std::optional<Array> array(const Bytes& main, size_t index, size_t stride) {
+    const size_t desc = 4 + index * 12;
+    const uint32_t count = main.u32(desc);
+    if (count == 0) return Array{};
+    const auto target = relative_target(main, desc + 4, main.i64(desc + 4));
+    if (!target || *target < kDescriptorBytes || count > (main.size() - *target) / stride) {
+        return std::nullopt;
+    }
+    return Array{*target, count};
+}
+
+std::optional<uint32_t> present(uint32_t value) {
+    if (value == kAbsent) return std::nullopt;
+    return value;
+}
+
+std::optional<std::vector<ContentTypeInfo>> read_type_infos(const Bytes& main) {
+    constexpr size_t kTypeStride = 17;
+    const auto types = array(main, 0, kTypeStride);
+    if (!types || types->count > kMaxMetadataTableBytes / sizeof(ContentTypeInfo)) {
+        return std::nullopt;
+    }
+
+    std::vector<ContentTypeInfo> out;
+    out.reserve(types->count);
+    for (uint32_t i = 0; i < types->count; ++i) {
+        const size_t p = types->offset + i * kTypeStride;
+        out.push_back({
+            present(main.u32(p)), present(main.u32(p + 4)), present(main.u32(p + 8)),
+            present(main.u32(p + 12)), main.u8(p + 16) != 0,
+        });
+    }
+    return out;
+}
+
+std::optional<std::vector<ContentNamespace>> read_namespaces(const Bytes& main) {
+    constexpr size_t kNamespaceStride = 16;
+    const auto namespaces = array(main, 1, kNamespaceStride);
+    if (!namespaces || namespaces->count > kMaxMetadataTableBytes / sizeof(ContentNamespace)) {
+        return std::nullopt;
+    }
+
+    size_t remaining = kMaxMetadataTableBytes - namespaces->count * sizeof(ContentNamespace);
+    std::vector<ContentNamespace> out;
+    out.reserve(namespaces->count);
+    for (uint32_t i = 0; i < namespaces->count; ++i) {
+        const size_t p = namespaces->offset + i * kNamespaceStride;
+        ContentNamespace ns;
+        ns.domain = main.u32(p + 8);
+        ns.parent_index = present(main.u32(p + 12));
+        if (ns.parent_index && *ns.parent_index >= namespaces->count) return std::nullopt;
+        const int64_t rel = main.i64(p);
+        if (rel != 0) {
+            const auto target = relative_target(main, p, rel);
+            if (!target || *target < kDescriptorBytes) return std::nullopt;
+            std::array<char16_t, kMaxNamespaceName> code;
+            size_t length = 0;
+            size_t q = *target;
+            for (; length < code.size() && main.has(q, 2); ++length, q += 2) {
+                const uint16_t unit = main.u16(q);
+                if (unit == 0) break;
+                code[length] = static_cast<char16_t>(unit);
+            }
+            if (!main.has(q, 2) || main.u16(q) != 0) return std::nullopt;
+            if (length != 0) {
+                const size_t bytes = (length + 1) * sizeof(char16_t);
+                if (bytes > remaining) return std::nullopt;
+                remaining -= bytes;
+                ns.name_code.assign(code.data(), length);
+            }
+        }
+        out.push_back(std::move(ns));
+    }
+    return out;
+}
+
+std::vector<std::wstring> read_strings(const Bytes& main, const Array& strings,
+                                       size_t max_count, size_t max_length) {
+    const size_t count = std::min<size_t>(strings.count, max_count);
+    std::vector<std::wstring> out;
+    out.reserve(count);
+    for (size_t i = 0; i < count; ++i) {
+        const size_t p = strings.offset + i * 8;
+        const auto target = relative_target(main, p, main.i64(p));
+        std::wstring s;
+        if (target) {
+            for (size_t q = *target; s.size() < max_length && main.has(q, 2); q += 2) {
+                const uint16_t ch = main.u16(q);
+                if (ch == 0) break;
+                s.push_back(static_cast<wchar_t>(ch));
+            }
+        }
+        out.push_back(std::move(s));
+    }
+    return out;
 }
 
 constexpr uint32_t kItemSkinFixupHint = 176;  // t3d's ITEM_SKIN_FIXUP_HINT
@@ -17,111 +159,133 @@ constexpr uint32_t kPackSearchSpan = 64;      // t3d's PACK_SEARCH_SPAN
 
 } // namespace
 
-uint32_t ContentObject::unique_id() const { return read_u32(bytes, 20); }
-uint32_t ContentObject::data_id() const { return read_u32(bytes, 40); }
+uint32_t ContentObject::unique_id() const { return read_u32(bytes, CONTENT_UID_OFFSET); }
+uint32_t ContentObject::data_id() const { return read_u32(bytes, CONTENT_DATA_ID_OFFSET); }
 
 uint32_t decode_fileref_pair(std::span<const uint8_t> data, size_t at) {
-    if (at + 4 > data.size()) return 0;
-    uint32_t low = data[at] | (static_cast<uint32_t>(data[at + 1]) << 8);
-    uint32_t high = data[at + 2] | (static_cast<uint32_t>(data[at + 3]) << 8);
-    if (low < 0x100 || high < 0x100) return 0;  // terminator / unset slot
-    return 0xff00u * (high - 0x100u) + (low - 0x100u) + 1u;
+    const Bytes bytes(data.data(), data.size());
+    if (!bytes.has(at, 4)) return 0;
+    return core::decode_fileref(bytes.u16(at), bytes.u16(at + 2));
+}
+
+std::optional<ContentMetadata> parse_content_metadata(std::span<const uint8_t> d) {
+    const Bytes main = content_main(d);
+    if (main.empty()) return std::nullopt;
+    return ContentMetadata{read_type_infos(main), read_namespaces(main)};
+}
+
+std::optional<std::vector<ContentTypeInfo>> parse_content_type_infos(std::span<const uint8_t> d) {
+    const Bytes main = content_main(d);
+    return main.empty() ? std::nullopt : read_type_infos(main);
+}
+
+std::optional<std::vector<std::wstring>> parse_content_strings(std::span<const uint8_t> d,
+                                                               size_t max_count, size_t max_length) {
+    const Bytes main = content_main(d);
+    if (main.empty()) return std::nullopt;
+    const auto strings = array(main, 9, 8);
+    if (!strings) return std::nullopt;
+    return read_strings(main, *strings, max_count, max_length);
+}
+
+std::vector<std::string> content_type_warnings(std::span<const ContentTypeInfo> type_infos) {
+    static_assert(CONTENT_TYPE_ITEMS == cmap::CONTENT_TYPE_ITEM);
+    static_assert(CONTENT_TYPE_SKINS == cmap::CONTENT_TYPE_SKIN);
+    constexpr struct {
+        uint32_t type;
+        const char* name;
+        std::optional<uint32_t> data_id_offset;
+    } expected[] = {
+        {cmap::CONTENT_TYPE_COLOR, "Color", CONTENT_DATA_ID_OFFSET},
+        {cmap::CONTENT_TYPE_ITEM, "Item", CONTENT_DATA_ID_OFFSET},
+        {CONTENT_TYPE_MAPS, "Map", CONTENT_DATA_ID_OFFSET},
+        {cmap::CONTENT_TYPE_OUTFIT, "Outfit", CONTENT_DATA_ID_OFFSET},
+        {cmap::CONTENT_TYPE_SKIN, "Skin", CONTENT_DATA_ID_OFFSET},
+        {cmap::CONTENT_TYPE_PALETTE, "Palette", std::nullopt},
+        {cmap::CONTENT_TYPE_CONTAINER, "Container", std::nullopt},
+        {cmap::CONTENT_TYPE_MOUNT_SKIN, "Mount Skin", CONTENT_DATA_ID_OFFSET},
+    };
+
+    const auto describe = [](std::optional<uint32_t> offset) -> std::string {
+        return offset ? "+" + std::to_string(*offset) : "absent";
+    };
+    std::vector<std::string> warnings;
+    for (const auto& e : expected) {
+        const auto label = [&] {
+            return std::string(e.name) + " (type " + std::to_string(e.type) + ")";
+        };
+        if (e.type >= type_infos.size()) {
+            warnings.push_back(label() + " is missing from the type list");
+            continue;
+        }
+        const ContentTypeInfo& actual = type_infos[e.type];
+        const auto compare = [&](const char* field, std::optional<uint32_t> game,
+                                 std::optional<uint32_t> known) {
+            if (game != known) {
+                warnings.push_back(label() + " " + field + ": game declares " + describe(game) +
+                                   ", Castlemist expects " + describe(known));
+            }
+        };
+        compare("uid", actual.uid_offset, CONTENT_UID_OFFSET);
+        compare("dataId", actual.data_id_offset, e.data_id_offset);
+    }
+    return warnings;
 }
 
 std::optional<ContentPack> parse_content_pack(std::span<const uint8_t> d) {
-    const size_t n = d.size();
-    if (n < 16 || d[0] != 'P' || d[1] != 'F' || n < 12 || std::memcmp(d.data() + 8, "cntc", 4) != 0) {
-        return std::nullopt;
-    }
-    auto u16 = [&](size_t p) -> uint32_t { return (p + 2 <= n) ? (d[p] | (d[p + 1] << 8)) : 0; };
-    auto u32 = [&](size_t p) -> uint32_t {
-        return (p + 4 <= n) ? (d[p] | (d[p + 1] << 8) | (d[p + 2] << 16) | (static_cast<uint32_t>(d[p + 3]) << 24)) : 0;
-    };
-    auto i64 = [&](size_t p) -> int64_t {
-        if (p + 8 > n) return 0;
-        int64_t v;
-        std::memcpy(&v, d.data() + p, 8);
-        return v;
-    };
-
-    // Walk PF chunks looking for "Main" -- same walk content_map.cpp does.
-    size_t pos = u16(6);
-    while (pos + 8 <= n && std::memcmp(d.data() + pos, "Main", 4) != 0) {
-        size_t next = pos + 8 + u32(pos + 4);
-        if (next <= pos) return std::nullopt;
-        pos = next;
-    }
-    if (pos + 16 > n) return std::nullopt;
-    size_t base = pos + 16;
-
-    // array i's {count, self-relative pointer} descriptor sits at base+4+i*12
-    // (the leading 4 bytes at `base` are PackContent::flags, unused here).
-    auto arr = [&](int i, size_t& elem_off) -> uint32_t {
-        size_t p = base + 4 + static_cast<size_t>(i) * 12;
-        elem_off = static_cast<size_t>((p + 4) + i64(p + 4));
-        return u32(p);
-    };
-
-    size_t frOff = 0, ieOff = 0, eoOff = 0, fiOff = 0, strOff = 0, cOff = 0;
-    uint32_t frCnt = arr(2, frOff);
-    uint32_t ieCnt = arr(3, ieOff);
-    uint32_t eoCnt = arr(5, eoOff);
-    uint32_t fiCnt = arr(6, fiOff);
-    uint32_t strCnt = arr(9, strOff);
-    uint32_t cCnt = arr(10, cOff);
-    if (ieCnt == 0 || cCnt == 0 || cOff + cCnt > n) return std::nullopt;
+    const Bytes main = content_main(d);
+    if (main.empty()) return std::nullopt;
+    const auto refs = array(main, 2, 8);
+    const auto entries = array(main, 3, 16);
+    const auto external = array(main, 5, 8);
+    const auto indices = array(main, 6, 4);
+    const auto strings = array(main, 9, 8);
+    const auto content = array(main, 10, 1);
+    if (!refs || !entries || !external || !indices || !strings || !content ||
+        entries->count == 0 || content->count == 0) return std::nullopt;
 
     ContentPack pack;
+    const std::span<const uint8_t> bytes(main.data(), main.size());
 
-    pack.file_refs.reserve(frCnt);
-    for (uint32_t i = 0; i < frCnt; ++i) {
-        size_t p = frOff + static_cast<size_t>(i) * 8;
-        int64_t rel = i64(p);
-        pack.file_refs.push_back(rel == 0 ? 0u : decode_fileref_pair(d, static_cast<size_t>(p + rel)));
+    pack.file_refs.reserve(refs->count);
+    for (uint32_t i = 0; i < refs->count; ++i) {
+        const size_t p = refs->offset + static_cast<size_t>(i) * 8;
+        const auto target = relative_target(main, p, main.i64(p));
+        pack.file_refs.push_back(target ? decode_fileref_pair(bytes, *target) : 0u);
     }
 
-    pack.index_entries.reserve(ieCnt);
-    for (uint32_t i = 0; i < ieCnt; ++i) {
-        size_t p = ieOff + static_cast<size_t>(i) * 16;
-        pack.index_entries.push_back({u32(p), u32(p + 4)});
+    pack.index_entries.reserve(entries->count);
+    for (uint32_t i = 0; i < entries->count; ++i) {
+        const size_t p = entries->offset + static_cast<size_t>(i) * 16;
+        pack.index_entries.push_back({main.u32(p), main.u32(p + 4)});
     }
 
-    pack.external_offsets.reserve(eoCnt);
-    for (uint32_t i = 0; i < eoCnt; ++i) {
-        size_t p = eoOff + static_cast<size_t>(i) * 8;
-        pack.external_offsets.push_back({u32(p), u32(p + 4)});
+    pack.external_offsets.reserve(external->count);
+    for (uint32_t i = 0; i < external->count; ++i) {
+        const size_t p = external->offset + static_cast<size_t>(i) * 8;
+        pack.external_offsets.push_back({main.u32(p), main.u32(p + 4)});
     }
 
-    pack.file_indices.reserve(fiCnt);
-    for (uint32_t i = 0; i < fiCnt; ++i) {
-        pack.file_indices.push_back({u32(fiOff + static_cast<size_t>(i) * 4)});
+    pack.file_indices.reserve(indices->count);
+    for (uint32_t i = 0; i < indices->count; ++i) {
+        pack.file_indices.push_back({main.u32(indices->offset + static_cast<size_t>(i) * 4)});
     }
 
-    pack.strings.reserve(strCnt);
-    for (uint32_t i = 0; i < strCnt; ++i) {
-        size_t p = strOff + static_cast<size_t>(i) * 8;
-        int64_t rel = i64(p);
-        std::wstring s;
-        if (rel != 0) {
-            size_t sp = static_cast<size_t>(p + rel);
-            while (sp + 2 <= n) {
-                uint32_t ch = u16(sp);
-                if (ch == 0) break;
-                s.push_back(static_cast<wchar_t>(ch));
-                sp += 2;
-            }
-        }
-        pack.strings.push_back(std::move(s));
-    }
+    pack.strings = read_strings(main, *strings, strings->count, SIZE_MAX);
 
-    pack.content.assign(d.begin() + static_cast<ptrdiff_t>(cOff), d.begin() + static_cast<ptrdiff_t>(cOff + cCnt));
+    const auto data = bytes.subspan(content->offset, content->count);
+    pack.content.assign(data.begin(), data.end());
+    pack.metadata = {read_type_infos(main), read_namespaces(main)};
     return pack;
 }
 
 std::vector<ContentObject> get_objects(const ContentPack& pack) {
-    // Sort by offset and drop duplicate offsets (keeping the first entry seen
-    // for that offset), matching castlemist::extract::parse_cntc_objects().
-    std::vector<IndexEntry> entries = pack.index_entries;
+    // Only in-range offsets can delimit a slice. Keep one entry per offset.
+    std::vector<IndexEntry> entries;
+    entries.reserve(pack.index_entries.size());
+    for (const auto& entry : pack.index_entries) {
+        if (entry.offset < pack.content.size()) entries.push_back(entry);
+    }
     std::sort(entries.begin(), entries.end(), [](const IndexEntry& a, const IndexEntry& b) {
         return a.offset < b.offset;
     });
@@ -132,9 +296,10 @@ std::vector<ContentObject> get_objects(const ContentPack& pack) {
     std::vector<ContentObject> out;
     out.reserve(entries.size());
     for (size_t k = 0; k < entries.size(); ++k) {
-        uint32_t begin = entries[k].offset;
-        uint32_t end = (k + 1 < entries.size()) ? entries[k + 1].offset : static_cast<uint32_t>(pack.content.size());
-        if (begin > end || begin + 24 > pack.content.size()) continue;
+        const uint32_t begin = entries[k].offset;
+        const uint32_t end = k + 1 < entries.size() ? entries[k + 1].offset
+                                                    : static_cast<uint32_t>(pack.content.size());
+        if (end < begin || end - begin < CONTENT_UID_OFFSET + 4) continue;
         std::span<const uint8_t> bytes(pack.content.data() + begin, end - begin);
         out.push_back({entries[k].type, begin, end, bytes});
     }

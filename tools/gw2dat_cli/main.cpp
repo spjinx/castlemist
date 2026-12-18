@@ -69,6 +69,8 @@
 //            [--hair-color2 ID] [--ears N] [--eye-color ID] [--pattern N] [--pattern-color ID]
 //            [--glow-color ID] [--glow-intensity 0..1] [--physique N] [--remove]
 //            -- saves the look character-assemble applies
+//   content --dat <path> --namespaces [--verify-names] [--name-source <source>]
+//           [--word-list <file>] [--literal-words] [--max-name-attempts <N>]
 //   cntc-dump --dat <path> --out-dir <dir>   -- research: every content pack, decompressed
 //   composite-types --race R --gender G --dat <path> [--type N]
 //            -- research: a race's Composite entries by piece type, physiques, face presets
@@ -144,6 +146,7 @@
 #include "castlemist/format/sdk_image.h"
 #include "castlemist/format/collision_manifest.h"
 #include "castlemist/format/content_map.h"
+#include "castlemist/extract/content_names.h"
 #include "castlemist/character/fetch.h"
 #include "castlemist/character/key_source.h"
 #include "castlemist/character/key_store.h"
@@ -3553,6 +3556,141 @@ void cmd_palette(const Args& a) {
     emit({{"ok", true}, {"palettes", out}});
 }
 
+// Read the bounded list once so both candidate passes use the same labels.
+std::vector<std::string> read_namespace_word_list() {
+    const auto arg = utf8_arg("--word-list");
+    const auto path = std::filesystem::path(std::u8string(arg.begin(), arg.end()));
+    std::ifstream list(path);
+    if (!list) fail("cannot open --word-list");
+
+    std::vector<std::string> labels;
+    char line[129];
+    constexpr size_t kMaxWordListLines = 100'000;
+    while (labels.size() < kMaxWordListLines && list.getline(line, sizeof line)) {
+        // getline counts the consumed newline, unless this is the last unterminated line.
+        const size_t length = static_cast<size_t>(list.gcount()) - (list.eof() ? 0 : 1);
+        if (std::string_view(line, length).find('\0') != std::string_view::npos)
+            fail("--word-list contains an unreadable or overlong line");
+        labels.emplace_back(line, length);
+    }
+    if (list.bad() || (list.fail() && list.gcount() != 0))
+        fail("--word-list contains an unreadable or overlong line");
+    if (labels.size() == kMaxWordListLines && list.peek() != std::char_traits<char>::eof())
+        fail("--word-list exceeds 100,000 lines");
+    return labels;
+}
+
+// Namespace inspection needs only the archive's fileId map, not an index or the API.
+void cmd_content(const Args& a) {
+    namespace cs = castlemist::cschema;
+    namespace ex = castlemist::extract;
+    if (!has(a, "namespaces")) fail("content requires --namespaces");
+    const bool verify = has(a, "verify-names");
+    const bool word_list = has(a, "word-list");
+    const bool variants = !has(a, "literal-words");
+    const bool custom_budget = has(a, "max-name-attempts");
+    if (!verify && (word_list || !variants || custom_budget || has(a, "name-source")))
+        fail("name source options require --verify-names");
+    const std::string source = has(a, "name-source") ? a.at("name-source") : "combined";
+    const bool combined = source == "combined";
+    if (!combined && source != "schema" && source != "name-guess" &&
+        source != "strings" && source != "word-list") {
+        fail("--name-source must be combined, schema, name-guess, strings or word-list");
+    }
+    if (source == "word-list" && !word_list) fail("--name-source word-list requires --word-list");
+    if (word_list && !combined && source != "word-list")
+        fail("--word-list requires --name-source combined or word-list");
+    const uint32_t budget = custom_budget ? id_arg(a, "max-name-attempts") : 12'000'000;
+    if (budget == 0 || budget > 32'000'000)
+        fail("--max-name-attempts must be between 1 and 32000000");
+
+    const auto labels = word_list ? read_namespace_word_list() : std::vector<std::string>{};
+
+    Gw2Dat dat;
+    load_cli_dat(dat, need(a, "dat"));
+    const auto read_pack = [&](uint32_t file_id) -> std::vector<uint8_t> {
+        const uint32_t base = get_by_base_id(dat, file_id);
+        if (base == 0 || base > dat.mft_data_list.size()) return {};
+        const auto& row = dat.mft_data_list[base - 1];
+        return castlemist::cntc::decompress_cntc(
+            read_entry_bytes(dat.file_info.file_path, row), row.compression_flag != 0);
+    };
+    const auto root = read_pack(cs::CONTENT_ROOT_FILE_ID);
+    const auto metadata = cs::parse_content_metadata(root);
+    if (!metadata || !metadata->namespaces || metadata->namespaces->empty())
+        fail("cannot read cntc root namespace table");
+    const auto& namespaces = *metadata->namespaces;
+
+    json stats;
+    cs::NamespaceVerification verified;
+    if (verify) {
+        ex::NamespaceCandidates words;
+        const auto add_words = [&] {
+            if (combined || source == "schema") {
+                ex::add_namespace_schema_words(words, metadata->type_infos
+                    ? std::span<const cs::ContentTypeInfo>(*metadata->type_infos)
+                    : std::span<const cs::ContentTypeInfo>{});
+            }
+            if (combined || source == "name-guess") ex::add_namespace_guess_words(words);
+            for (const auto& label : labels) {
+                if (words.limited()) break;
+                words.add(label);
+            }
+            if (combined || source == "strings") {
+                // Sample the datastore's contiguous fileIds until a pack is missing,
+                // unusable or the candidate or pack cap is reached.
+                constexpr uint32_t kMaxPacks = 64;
+                for (uint32_t offset = 0; offset < kMaxPacks && !words.limited(); ++offset) {
+                    const auto bytes = offset == 0 ? std::vector<uint8_t>{}
+                                                   : read_pack(cs::CONTENT_ROOT_FILE_ID + offset);
+                    const auto strings =
+                        cs::parse_content_strings(offset == 0 ? root : bytes, 40'000, 129);
+                    if (!strings) break;
+                    ex::add_namespace_string_words(words, *strings);
+                }
+            }
+        };
+        add_words();
+        if (variants && !words.limited()) {
+            words.begin_variants();
+            add_words();
+        }
+        verified = cs::verify_namespace_names(namespaces, u"Gw2", words.words(), budget);
+        stats = {{"source", source}, {"variants", variants}, {"candidates", words.words().size()},
+                 {"attempts", verified.attempts}, {"max_attempts", budget},
+                 {"ambiguous_rows", verified.ambiguous_rows},
+                 {"expected_incidental_matches", verified.expected_incidental_matches},
+                 {"candidate_limit_reached", words.limited() || verified.candidate_limit_reached},
+                 {"attempt_budget_limited", verified.attempt_budget_limited},
+                 {"name_length_limited", verified.name_length_limited}};
+    }
+
+    const auto utf8 = [](std::u16string_view value) -> std::string {
+        if (value.empty()) return {};
+        const std::wstring wide(value.begin(), value.end());
+        const int count = static_cast<int>(wide.size());
+        const int size = WideCharToMultiByte(CP_UTF8, 0, wide.data(), count, nullptr, 0, nullptr, nullptr);
+        std::string result(size, '\0');
+        WideCharToMultiByte(CP_UTF8, 0, wide.data(), count, result.data(), size, nullptr, nullptr);
+        return result;
+    };
+    json rows = json::array();
+    for (size_t i = 0; i < namespaces.size(); ++i) {
+        const auto& row = namespaces[i];
+        json entry = {{"index", i}, {"code", utf8(row.name_code)}, {"domain", row.domain},
+                      {"parent_index", row.parent_index ? json(*row.parent_index) : json(nullptr)}};
+        if (verify) {
+            entry["hash_verified_name"] = utf8(verified.names[i]);
+            entry["has_verified_child"] = verified.has_verified_child[i];
+        }
+        rows.push_back(std::move(entry));
+    }
+    json out = {{"ok", true}, {"namespaces", std::move(rows)}};
+    if (verify) out["hash_verification"] = std::move(stats);
+    emit(out);
+}
+
+
 // Research aid: every content pack (cntc), decompressed, as <out-dir>/cntc_<baseId>.bin, and
 // <out-dir>/cntc_manifest.json: what it prints, each pack's baseId, fileId and bytes. Packs that do not
 // decompress or parse are kept (0 bytes or their bytes): cross-pack refs count every slot in fileId order,
@@ -6034,6 +6172,9 @@ void cmd_profile_audit(const Args& a) {
     emit({{"ok", true},
           {"usage", "gw2dat_cli <command> [--flags]; commands and flags are listed at the top of "
                     "tools/gw2dat_cli/main.cpp and in docs/using-castlemist.md"},
+          {"content", "gw2dat_cli content --dat <Gw2.dat> --namespaces [--verify-names] "
+                      "[--name-source <source>] [--word-list <file>] [--literal-words] "
+                      "[--max-name-attempts <N>]"},
           {"gen-template", "gw2dat_cli gen-template --exe <Gw2-64.exe> --out <gw2_packfile.json>"},
           {"history", "gw2dat_cli history <record|list|events|backfill> [--history DB] [--index DB] "
                       "[--since REV] [--observed-at YYYY-MM-DDTHH:MM:SSZ]"},
@@ -6068,7 +6209,7 @@ int main(int argc, char** argv) {
     }
     if (argc < 2) {
         fail("usage: gw2dat_cli <info|list|lookup|resolve|extract|texture|parse|collision-manifest|gen-template|sniff|"
-             "compress|decompress|encode-texture|scananim|map|skybox|world|world-export|terrain-splats|world-fbx|character|keys|character-export|"
+             "compress|decompress|content|encode-texture|scananim|map|skybox|world|world-export|terrain-splats|world-fbx|character|keys|character-export|"
              "character-assemble|evtc-pairs|skillfx-export|history> [--flags] (skillfx-export --help)");
     }
     std::string cmd = argv[1];
@@ -6145,6 +6286,7 @@ int main(int argc, char** argv) {
         else if (cmd == "compress") cmd_compress(a);
         else if (cmd == "decompress") cmd_decompress(a);
         else if (cmd == "encode-texture") cmd_encode_texture(a);
+        else if (cmd == "content") cmd_content(a);
         else if (cmd == "cntc-dump") cmd_cntc_dump(a);
         else if (cmd == "cgraph") cmd_cgraph(a);
         else if (cmd == "evtc-pairs") cmd_evtc_pairs(a);

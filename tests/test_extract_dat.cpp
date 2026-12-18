@@ -23,11 +23,13 @@
 #include "test_framework.h"
 
 #include "castlemist/core/bytes.h"
+#include "castlemist/db/index_db.h"
 #include "castlemist/exportgltf/sky_export.h"
 #include "castlemist/extract/entry_extractor.h"
 #include "castlemist/extract/material_edit.h"
 #include "castlemist/extract/model_lod_view.h"
 #include "castlemist/extract/shader_recipe.h"
+#include "castlemist/extract/content_names.h"
 #include "castlemist/format/struct_template.h"
 #include "castlemist/native/cmp_compress_method0.hpp"
 #include "castlemist/native/cmp_decompress_method0.hpp"
@@ -36,11 +38,13 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <memory>
 #include <string>
 
@@ -106,6 +110,9 @@ constexpr uint32_t kStrs = 2440813;      // strs  (was baseId 2925, an ATEU now)
 constexpr uint32_t kAsnd = 8204;         // ASND  (was baseId 2883, a hvkC now)
 constexpr uint32_t kAbnk = 165780;       // ABNK  (the curated id, which was a fileId all along)
 constexpr uint32_t kCntc = 1282837;      // cntc, the first by baseId (was baseId 3203, a strs now)
+// The revision measured for the cntc snapshot documented in gw2-text-pack.md.
+constexpr const char* kCntcSnapshotRevision =
+    "cmrev1:823655:1129291:a9b50cc672fff79d1c3cd4a0366736d2862865d161771e4a3bf01bb6c6e03868";
 constexpr uint32_t kModel = 3171942;     // MODL, weapon skin 11871 (was baseId 291821, a DDS now)
 constexpr uint32_t kRiggedBoss = 1634661;  // MODL, 302 joints (was baseId 146007, another MODL now)
 constexpr uint32_t kTokenModel = 2163020;  // MODL, Holographic Dawn (was baseId 143918, an ASND now)
@@ -288,6 +295,126 @@ CM_TEST(dat, recognises_a_cntc_content_datastore) {
     for (const ContentObject& o : e.content_objects)
         if (!o.name.empty()) ++with_slug;
     CHECK(with_slug > 0);
+}
+
+CM_TEST(dat, cntc_root_has_shared_type_infos_and_namespaces) {
+    namespace cs = castlemist::cschema;
+    const auto bytes = packfile_by_file_id(cs::CONTENT_ROOT_FILE_ID, "cntc");
+
+    // Time the additive work in a content-map build. The bytes are already
+    // decompressed, as they are at the cross-check call site.
+    const auto start = std::chrono::steady_clock::now();
+    const auto types = cs::parse_content_type_infos(bytes);
+    CHECK(types && !types->empty());
+    const auto warnings = cs::content_type_warnings(*types);
+    const std::chrono::duration<double, std::milli> elapsed =
+        std::chrono::steady_clock::now() - start;
+
+    const auto pack = cs::parse_content_pack(bytes);
+    CHECK(pack.has_value());
+    CHECK(pack->metadata.type_infos && pack->metadata.type_infos->size() == types->size());
+    CHECK(pack->metadata.namespaces && !pack->metadata.namespaces->empty());
+    CHECK_FALSE(pack->file_refs.empty());
+    const auto& namespaces = *pack->metadata.namespaces;
+    std::printf("    root cntc: %zu typeInfos, %zu namespaces, %zu fileRefs, "
+                "%zu disagreements (type check %.3f ms)\n",
+                types->size(), namespaces.size(), pack->file_refs.size(), warnings.size(),
+                elapsed.count());
+    for (const auto& warning : warnings) std::printf("    %s\n", warning.c_str());
+    CHECK_EQ(warnings.size(), 0u);
+
+    const auto root = std::find_if(namespaces.begin(), namespaces.end(), [](const auto& ns) {
+        return ns.name_code == u"PhM58" && !ns.parent_index;
+    });
+    CHECK(root != namespaces.end());
+    CHECK_EQ(root->domain, 1u);
+    const auto root_index = static_cast<uint32_t>(root - namespaces.begin());
+    CHECK(std::any_of(namespaces.begin(), namespaces.end(), [root_index](const auto& ns) {
+        return ns.name_code == u"1q3GI" && ns.parent_index == root_index;
+    }));
+
+    if (castlemist::db::archive_identity_of(shared_dat()).to_string() == kCntcSnapshotRevision) {
+        CHECK_EQ(types->size(), 486u);
+        CHECK_EQ(namespaces.size(), 36743u);
+        CHECK_EQ(pack->file_refs.size(), 91624u);
+    }
+}
+
+CM_TEST(dat, hash_verifies_the_root_and_both_gw2_namespace_children) {
+    namespace cs = castlemist::cschema;
+    const auto bytes = packfile_by_file_id(cs::CONTENT_ROOT_FILE_ID, "cntc");
+    const auto metadata = cs::parse_content_metadata(bytes);
+    CHECK(metadata && metadata->namespaces);
+    const castlemist::extract::NamespaceCandidates words;
+    const auto verified = cs::verify_namespace_names(*metadata->namespaces, u"Gw2", words.words());
+    size_t roots = 0, children = 0;
+    for (size_t i = 0; i < verified.names.size(); ++i) {
+        const auto& row = (*metadata->namespaces)[i];
+        if (verified.names[i] == u"Gw2") {
+            CHECK_FALSE(row.parent_index.has_value());
+            CHECK(row.name_code == u"PhM58");
+            ++roots;
+        } else if (verified.names[i] == u"Gw2.World" || verified.names[i] == u"Gw2.Common") {
+            CHECK(row.parent_index.has_value());
+            CHECK(verified.names[*row.parent_index] == u"Gw2");
+            const auto expected = verified.names[i] == u"Gw2.World" ? u"o5W9b" : u"1q3GI";
+            CHECK(row.name_code == expected);
+            ++children;
+        }
+    }
+    CHECK_EQ(roots, 1u);
+    CHECK_EQ(children, 2u);
+}
+
+// The matching index enumerates archive entries once even when multiple fileIds
+// alias the same pack. Every pack decodes, and only the root has shared tables.
+CM_TEST(dat, every_cntc_pack_decodes_and_only_the_root_has_metadata) {
+    namespace cs = castlemist::cschema;
+    namespace db = castlemist::db;
+    namespace gw2 = castlemist::test::gw2;
+    Gw2Dat& dat = shared_dat();
+    const wchar_t* index = _wgetenv(L"GW2_TEST_INDEX_DB");
+    if (!index || !*index) SKIP_NO_DATA("needs GW2_TEST_INDEX_DB");
+    struct CloseIndex {
+        ~CloseIndex() {
+            db::close();
+            db::bind_archive("");
+        }
+    } close_index;
+    std::string why;
+    if (!db::open(index, why)) {
+        castlemist::test::fail(__FILE__, __LINE__, "GW2_TEST_INDEX_DB did not open: " + why);
+    }
+    const std::string revision = db::archive_identity_of(dat).to_string();
+    db::bind_archive(revision);
+    if (!db::usable_for_archive(&why)) {
+        castlemist::test::fail(__FILE__, __LINE__, "GW2_TEST_INDEX_DB is not for this Gw2.dat: " + why);
+    }
+
+    const uint32_t root_base = get_by_base_id(dat, cs::CONTENT_ROOT_FILE_ID);
+    CHECK(root_base > 0 && root_base <= dat.mft_data_list.size());
+    const auto bases = db::query_base_ids("", "cntc", 0, false, false, std::numeric_limits<int>::max());
+    CHECK(std::binary_search(bases.begin(), bases.end(), root_base));
+    size_t shards = 0;
+    for (const uint32_t base : bases) {
+        CHECK(base > 0 && base <= dat.mft_data_list.size());
+        const auto bytes = gw2::row_bytes(dat, base - 1);
+        CHECK_EQ(gw2::type_tag(bytes), std::string("cntc"));
+        const auto pack = cs::parse_content_pack(bytes);
+        CHECK(pack.has_value());
+        CHECK_FALSE(cs::get_objects(*pack).empty());
+        CHECK(pack->metadata.type_infos.has_value());
+        CHECK(pack->metadata.namespaces.has_value());
+        const bool is_shard = base != root_base;
+        CHECK_EQ(pack->metadata.type_infos->empty(), is_shard);
+        CHECK_EQ(pack->metadata.namespaces->empty(), is_shard);
+        CHECK_EQ(pack->file_refs.empty(), is_shard);
+        if (is_shard) ++shards;
+    }
+    CHECK(shards > 0);
+    std::printf("    %zu indexed cntc packs (root fileId %u, %zu shards)\n",
+                bases.size(), cs::CONTENT_ROOT_FILE_ID, shards);
+    if (revision == kCntcSnapshotRevision) CHECK_EQ(bases.size(), 32u);
 }
 
 // Models need the struct template; without it the entry is still recognised as
