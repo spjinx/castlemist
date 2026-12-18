@@ -84,22 +84,53 @@ constexpr int kFullAtlasButtonW = 80;
 /// stays (clipped on a pane narrower than itself) rather than wrap again.
 inline bool toolbar_wraps(int x, int w, int row_left, int right) { return x > row_left && x + w > right; }
 
-/// Where "Full atlas" goes on the image toolbar of a preview pane @p pane_w wide: @p x from
-/// the pane's left edge, on toolbar row @p row. It follows Zoom in .. Alpha and the channel
-/// buttons on the first row, or starts a second row when it would pass the pane's edge (a
-/// 1000 px window's default 590 px pane), instead of running over the splitter and the info
-/// panel.
+/// A control's place on a wrapping toolbar: @p x from the pane's left edge, on row @p row.
 struct ToolbarPlace {
     int x = 0;
     int row = 0;
 };
-inline ToolbarPlace full_atlas_button_place(int pane_w) {
-    const int channels_end = kToolbarGap + (kToolbarButtonW + kToolbarGap) * 5 + kToolbarGap + (kChannelButtonW + 8) +
-                             4 * kChannelButtonW;
-    const int x = channels_end + 2 * kToolbarGap;
-    if (toolbar_wraps(x, kFullAtlasButtonW, kToolbarGap, pane_w - kToolbarGap)) return {kToolbarGap, 1};
-    return {x, 0};
+
+/// @brief The still-image toolbar of a preview pane @p pane_w wide (review R45b L1).
+///
+/// Its groups, in order: Zoom in, Zoom out, Rotate, Fit and Alpha (one 70 px button each;
+/// Alpha off shows RGB, on composites over a checkerboard); the channel buttons RGB, R, G,
+/// B, A as one group (A alone is the alpha mask as greyscale); and, for a PIMG atlas, Full
+/// atlas. A group that would pass the pane's edge starts the next row, so on a narrow pane
+/// nothing runs over the splitter and the info panel and nothing overlaps; the image
+/// surface starts below the last row. On a wide pane every group stays on the first row,
+/// where it always was.
+struct ImageToolbarLayout {
+    std::array<ToolbarPlace, 5> buttons{};  ///< Zoom in, Zoom out, Rotate, Fit, Alpha
+    ToolbarPlace channels{};                ///< the left edge of the RGB, R, G, B, A group
+    ToolbarPlace full_atlas{};              ///< meaningful when laid out with the button
+    int rows = 1;
+};
+/// The channel group's width: "RGB" is 8 px wider than R, G, B and A.
+inline constexpr int kChannelGroupW = (kChannelButtonW + 8) + 4 * kChannelButtonW;
+inline ImageToolbarLayout image_toolbar_layout(int pane_w, bool full_atlas) {
+    ImageToolbarLayout l;
+    const int right = pane_w - kToolbarGap;
+    int x = kToolbarGap, row = 0;  // x: where the previous control ended (the row's left edge at first)
+    auto place = [&](int w, int gap) {
+        int at = x == kToolbarGap ? x : x + gap;
+        if (toolbar_wraps(at, w, kToolbarGap, right)) {
+            ++row;
+            at = kToolbarGap;
+        }
+        x = at + w;
+        return ToolbarPlace{at, row};
+    };
+    for (auto& b : l.buttons) b = place(kToolbarButtonW, kToolbarGap);
+    l.channels = place(kChannelGroupW, 2 * kToolbarGap);
+    if (full_atlas) l.full_atlas = place(kFullAtlasButtonW, 2 * kToolbarGap);
+    l.rows = row + 1;
+    return l;
 }
+
+/// Where "Full atlas" goes on the image toolbar of a preview pane @p pane_w wide: after the
+/// channel buttons on their row, or at the start of the next row when it would pass the
+/// pane's edge (a 1000 px window's default 590 px pane).
+inline ToolbarPlace full_atlas_button_place(int pane_w) { return image_toolbar_layout(pane_w, true).full_atlas; }
 
 constexpr UINT_PTR ID_FILE_OPEN = 1001;
 constexpr UINT_PTR ID_FILE_EXPORT_COMPRESSED = 1002;

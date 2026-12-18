@@ -231,8 +231,12 @@ void upload_view_cbuffer() {
     }
     D3D11_MAPPED_SUBRESOURCE mapped{};
     if (SUCCEEDED(g_context->Map(g_view_cbuffer.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped))) {
+        // Video frames are opaque and always drawn as plain RGB. The still-image
+        // settings are left alone, so a texture viewed after a video keeps them.
+        const bool still = !g_video_texture;
         ViewParams params{g_zoom, g_pan_x, g_pan_y, static_cast<float>(g_rotation_quarters) * (kPi * 0.5f),
-                          g_alpha_aware ? 1.0f : 0.0f, static_cast<float>(g_channel), {0.0f, 0.0f}};
+                          still && g_alpha_aware ? 1.0f : 0.0f, still ? static_cast<float>(g_channel) : 0.0f,
+                          {0.0f, 0.0f}};
         std::memcpy(mapped.pData, &params, sizeof(params));
         g_context->Unmap(g_view_cbuffer.Get(), 0);
     }

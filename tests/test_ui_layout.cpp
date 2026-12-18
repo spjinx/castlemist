@@ -12,6 +12,7 @@
 
 #include "detail/app_state.h"
 
+#include <algorithm>
 #include <map>
 #include <string>
 #include <vector>
@@ -259,6 +260,52 @@ CM_TEST(layout, full_atlas_button_wraps_on_a_narrow_preview) {
     CHECK_FALSE(toolbar_wraps(6, 500, 6, 100));
     CHECK(toolbar_wraps(7, 94, 6, 100));
     CHECK_FALSE(toolbar_wraps(7, 93, 6, 100));
+}
+
+// The whole still-image toolbar wraps by group: Zoom in .. Alpha (Alpha off = RGB, on =
+// checkerboard composite), the RGB/R/G/B/A channel group (A = the alpha mask) and Full
+// atlas. At any pane width no control passes the pane's right edge (unless the pane is
+// narrower than that control alone, at the start of its row) and no two overlap.
+CM_TEST(layout, image_toolbar_never_overlaps_at_any_width) {
+    struct Box {
+        int x, row, w;
+    };
+    for (const bool atlas : {false, true}) {
+        // Wide: one row, where the controls always were.
+        const ImageToolbarLayout wide = image_toolbar_layout(1200, atlas);
+        CHECK_EQ(wide.rows, 1);
+        for (int b = 0; b < 5; ++b) CHECK_EQ(wide.buttons[b].x, kToolbarGap + (kToolbarButtonW + kToolbarGap) * b);
+        CHECK_EQ(wide.channels.x, kToolbarGap + (kToolbarButtonW + kToolbarGap) * 5 + kToolbarGap);
+        if (atlas) CHECK_EQ(wide.full_atlas.x, 592);
+        int last_rows = 0;
+        for (int w = 60; w <= 2000; ++w) {
+            const ImageToolbarLayout l = image_toolbar_layout(w, atlas);
+            std::vector<Box> boxes;
+            for (const ToolbarPlace& b : l.buttons) boxes.push_back({b.x, b.row, kToolbarButtonW});
+            boxes.push_back({l.channels.x, l.channels.row, kChannelGroupW});
+            if (atlas) boxes.push_back({l.full_atlas.x, l.full_atlas.row, kFullAtlasButtonW});
+            int max_row = 0;
+            for (size_t i = 0; i < boxes.size(); ++i) {
+                const Box& a = boxes[i];
+                max_row = std::max(max_row, a.row);
+                CHECK(a.x >= kToolbarGap);
+                if (a.x + a.w > w - kToolbarGap && a.x != kToolbarGap)
+                    ::castlemist::test::fail(__FILE__, __LINE__, "control past the edge at width " + std::to_string(w));
+                for (size_t j = i + 1; j < boxes.size(); ++j) {
+                    const Box& b = boxes[j];
+                    // Later controls come later: on a later row, or further right on the same one.
+                    if (!(b.row > a.row || (b.row == a.row && b.x >= a.x + a.w + kToolbarGap)))
+                        ::castlemist::test::fail(__FILE__, __LINE__, "controls overlap at width " + std::to_string(w));
+                }
+            }
+            CHECK_EQ(l.rows, max_row + 1);
+            if (w > 60) CHECK(l.rows <= last_rows);  // a wider pane never needs more rows
+            last_rows = l.rows;
+        }
+        // The default 1000 px window's 590 px pane keeps one row without the atlas button.
+        CHECK_EQ(image_toolbar_layout(590, false).rows, 1);
+        CHECK_EQ(image_toolbar_layout(590, true).rows, 2);
+    }
 }
 
 CM_TEST(theme, brushes_are_cached_per_colour) {

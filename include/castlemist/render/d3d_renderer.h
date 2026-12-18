@@ -50,7 +50,8 @@ void set_rotation(int quarter_turns);
 /// Preview alpha handling. When true (default), transparent texels are composited
 /// over a checkerboard so a texture's don't-care colour under alpha==0 (often flat
 /// red on ArenaNet decals) is not shown. When false, RGB is drawn as-is, ignoring
-/// the alpha channel (useful for inspecting mask/data textures).
+/// the alpha channel (useful for inspecting mask/data textures). Video frames are
+/// always drawn as opaque RGB, whatever this and set_channel() say.
 void set_alpha_aware(bool on);
 bool alpha_aware();
 

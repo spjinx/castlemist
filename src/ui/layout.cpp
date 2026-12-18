@@ -300,24 +300,23 @@ void layout_children(int client_w, int client_h) {
                 MoveWindow(g_app->hwnd_video_seek, vx, content_y + 3, vseek_w, kButtonH, TRUE);
                 MoveWindow(g_app->hwnd_video_time, vx + vseek_w + kGap, content_y + 3, vtime_w, kButtonH, TRUE);
             } else {
-                place_button(g_app->hwnd_zoom_in, 0);
-                place_button(g_app->hwnd_zoom_out, 1);
-                place_button(g_app->hwnd_rotate, 2);
-                place_button(g_app->hwnd_fit, 3);
-                place_button(g_app->hwnd_alpha, 4);
-                int cx = pane_x + kGap + (kButtonW + kGap) * 5 + kGap;
+                // Groups that do not fit the pane wrap to further rows (image_toolbar_layout).
+                const ImageToolbarLayout tl = image_toolbar_layout(pane_w, show_pimg_full);
+                auto row_y = [&](const ToolbarPlace& at) { return content_y + 3 + at.row * kToolbarHeight; };
+                const HWND buttons[5] = {g_app->hwnd_zoom_in, g_app->hwnd_zoom_out, g_app->hwnd_rotate,
+                                         g_app->hwnd_fit, g_app->hwnd_alpha};
+                for (int b = 0; b < 5; ++b)
+                    MoveWindow(buttons[b], pane_x + tl.buttons[b].x, row_y(tl.buttons[b]), kButtonW, kButtonH, TRUE);
+                int cx = pane_x + tl.channels.x;
                 for (int c = 0; c < 5; ++c) {
                     const int w = c == 0 ? kChannelButtonW + 8 : kChannelButtonW;
-                    MoveWindow(g_app->hwnd_channel[c], cx, content_y + 3, w, kButtonH, TRUE);
+                    MoveWindow(g_app->hwnd_channel[c], cx, row_y(tl.channels), w, kButtonH, TRUE);
                     cx += w;
                 }
-                if (show_pimg_full) {
-                    // After the channel buttons, or on a second row when the pane is too narrow.
-                    const ToolbarPlace at = full_atlas_button_place(pane_w);
-                    MoveWindow(g_app->hwnd_pimg_full, pane_x + at.x, content_y + 3 + at.row * kToolbarHeight,
+                if (show_pimg_full)
+                    MoveWindow(g_app->hwnd_pimg_full, pane_x + tl.full_atlas.x, row_y(tl.full_atlas),
                                kFullAtlasButtonW, kButtonH, TRUE);
-                    image_toolbar_h = (at.row + 1) * kToolbarHeight;
-                }
+                image_toolbar_h = tl.rows * kToolbarHeight;
             }
             surface_y = content_y + image_toolbar_h;
             surface_h = std::max(0, content_h - image_toolbar_h);
