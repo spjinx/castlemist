@@ -11,8 +11,9 @@
 /// a light panel in a dark frame, which the clip changes from rest -- so a blank frame, or
 /// one that is wrong the same way every time, cannot pass.
 ///
-/// Also here, on the same surface: a uniform no draw has a value for gets zeros, not the last
-/// value any draw set (the tavern's `prjfall`, seeded through an override); and a load that
+/// Also here, on the same surface: a uniform override, once cleared, leaves no trace (the tavern's
+/// `prjfall`, which its material supplies since the j/z fold; the zero fallback itself is covered
+/// data-free in test_render_gw2bgfx_uniforms.cpp); and a load that
 /// runs out of uniform handles (GW2_GAME11_UNIFORM_LIMIT) fails cleanly and leaves nothing
 /// behind that changes the next load.
 ///
@@ -47,7 +48,7 @@ namespace {
 constexpr uint32_t kDoorFileId = 499261;      // the haunted door: clips, a rig, 11 draws
 constexpr uint32_t kWarclawFileId = 3376226;  // Aurene's Prismatic Warclaw
 constexpr uint32_t kHallFileId = 1018796;     // the guild hall
-constexpr uint32_t kTavernFileId = 2602147;   // the guild tavern: declares `prjfall`, which nothing sets
+constexpr uint32_t kTavernFileId = 2602147;   // the guild tavern: declares `prjfall`, its material sets it (as `prkfall`)
 constexpr int kW = 480, kH = 384;
 constexpr size_t kBmpBytes = 54 + size_t(kW) * kH * 4;
 
@@ -261,9 +262,11 @@ CM_TEST(gw2bgfx_reload, door_draws_the_same_after_any_earlier_load) {
     }
 }
 
-// The tavern declares `prjfall` and no draw has a value for it (1e30269), so it draws with zeros. Seeded
-// with a value through an override for one frame, then cleared, the next frame must match the
-// unseeded one: without the zero fallback the uniform would keep the seeded value.
+// Seeded through an override for one frame, then cleared, the tavern's next frame must match the
+// unseeded one. When written (1e30269) no draw had a value for the tavern's `prjfall`, so this pinned
+// the zero fallback. Since the j/z name fold (852dee1) the material supplies it (as `prkfall`), so
+// this now checks that a cleared override leaves no trace, not the zero fallback itself: that is
+// covered data-free in test_render_gw2bgfx_uniforms.cpp (a seeded uniform the next draw lacks).
 CM_TEST(gw2bgfx_reload, uniform_without_a_value_is_zero_not_the_last_one_set) {
     Gw2Dat& dat = dat_or_skip();
     const uint32_t tavern = FIXTURE_ROW(dat, kTavernFileId, "MODL");

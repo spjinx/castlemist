@@ -96,6 +96,7 @@ const std::string& last_status() { return kUnavailable; }
 #include "gr_fvf.h"
 #include "gr_token.h"
 #include "gw2bgfx_order.h"
+#include "gw2bgfx_uniforms.h"
 #include "reversed_twins.h"
 
 using namespace gw2bgfx;
@@ -319,6 +320,29 @@ struct Draw {
     int rigidBone = -1;
 };
 
+/// The uniform side of bgfx, for the host's uniform table (render/gw2bgfx_uniforms.h).
+struct BgfxUniforms {
+    using Handle = bgfx::UniformHandle;
+    using Type = bgfx::UniformType::Enum;
+    static Handle invalid() { return BGFX_INVALID_HANDLE; }
+    static bool valid(Handle h) { return bgfx::isValid(h); }
+    static const char* typeName(Type t) {
+        switch (t) {
+            case bgfx::UniformType::Sampler: return "Sampler";
+            case bgfx::UniformType::Mat3:    return "Mat3";
+            case bgfx::UniformType::Mat4:    return "Mat4";
+            default:                         return "Vec4";
+        }
+    }
+    uint32_t inUse() { return bgfx::getStats()->numUniforms; }
+    void flush() {
+        bgfx::touch(0);
+        bgfx::frame();
+    }
+    Handle create(const std::string& name, Type type, uint16_t num) { return bgfx::createUniform(name.c_str(), type, num); }
+    void destroy(Handle h) { bgfx::destroy(h); }
+};
+
 struct State {
     bool inited = false;
     HWND hwnd = nullptr;
@@ -356,11 +380,7 @@ struct State {
     /// declare, made by set_model() before it creates any shader (reserveUniform) and
     /// released with the model (destroyDraws), so a name does not hold one of bgfx's
     /// handles past the model that declared it. Never holds an invalid handle.
-    struct HostUniform {
-        bgfx::UniformHandle handle = BGFX_INVALID_HANDLE;
-        bgfx::UniformType::Enum type = bgfx::UniformType::Vec4;
-    };
-    std::map<std::string, HostUniform> uniforms;
+    castlemist::render::Gw2bgfxUniformTable<BgfxUniforms> uniforms;
 
     /// Bounding-sphere centre in the MODEL's own space, kept so the render-space
     /// centre can be re-derived whenever `base` changes. Storing only the mapped
@@ -485,15 +505,6 @@ bgfx::UniformType::Enum uniformType(const BgfxBlobUniform& u) {
     return bgfx::UniformType::Vec4;
 }
 
-const char* uniformTypeName(bgfx::UniformType::Enum t) {
-    switch (t) {
-        case bgfx::UniformType::Sampler: return "Sampler";
-        case bgfx::UniformType::Mat3:    return "Mat3";
-        case bgfx::UniformType::Mat4:    return "Mat4";
-        default:                         return "Vec4";
-    }
-}
-
 /// How many uniform handles a load may have in use: bgfx's own limit
 /// (BGFX_CONFIG_MAX_UNIFORMS), or less with GW2_GAME11_UNIFORM_LIMIT=<n> set -- a
 /// debug knob, read per load, so a test can run a load out of handles without
@@ -509,64 +520,30 @@ uint32_t uniformBudget() {
     return budget;
 }
 
-/// Makes the host's handle for @p u, or checks the one already made for its name.
-/// Called for every uniform a draw's shaders declare BEFORE the shaders are made:
-/// bgfx makes each declared name again while parsing a shader and keeps whatever it
-/// gets, an invalid handle included, so a name has to be in hand by then -- after
-/// that, bgfx's own makes only add a reference. False, with @p why filled, when a
-/// new name would take the uniforms in use past @p budget or bgfx has no handle
-/// left, or when the name was already made as another type (bgfx asserts on that in
-/// a debug build and keeps the larger type in a release one, which would hand a
-/// matrix setter a vec4's worth of data). Uniforms freed since the last frame still
-/// count until bgfx's next frame frees them, so the first time a load runs short it
-/// flushes one frame (@p drained) and checks again.
+/// Makes the host's handle for @p u, or checks the one already made for its name
+/// (Gw2bgfxUniformTable::reserve, which says why it has to come before the shaders).
 bool reserveUniform(const BgfxBlobUniform& u, uint32_t budget, bool& drained, std::string& why) {
-    const bgfx::UniformType::Enum type = uniformType(u);
-    auto it = g.uniforms.find(u.name);
-    if (it != g.uniforms.end()) {
-        if (it->second.type == type) return true;
-        why = "uniform '" + u.name + "' is declared as both " + uniformTypeName(it->second.type) + " and " +
-              uniformTypeName(type);
-        return false;
-    }
-    if (bgfx::getStats()->numUniforms >= budget && !drained) {
-        drained = true;
-        bgfx::touch(0);
-        bgfx::frame();
-    }
-    const uint32_t inUse = bgfx::getStats()->numUniforms;
-    bgfx::UniformHandle h = BGFX_INVALID_HANDLE;
-    if (inUse < budget) h = bgfx::createUniform(u.name.c_str(), type, std::max<uint8_t>(1, u.num));
-    if (!bgfx::isValid(h)) {
-        why = "out of uniform handles at '" + u.name + "' (" + std::to_string(inUse) + " of " +
-              std::to_string(budget) + " in use)";
-        return false;
-    }
-    g.uniforms[u.name] = State::HostUniform{h, type};
-    return true;
+    BgfxUniforms dev;
+    return g.uniforms.reserve(dev, u.name, uniformType(u), u.num, budget, drained, why);
 }
 
 /// The handle set_model() reserved for @p u's name, or an invalid one (which every
 /// caller skips) for a name it did not: the draw loops never make a uniform.
-bgfx::UniformHandle uniformFor(const BgfxBlobUniform& u) {
-    auto it = g.uniforms.find(u.name);
-    return it != g.uniforms.end() ? it->second.handle : bgfx::UniformHandle BGFX_INVALID_HANDLE;
-}
+bgfx::UniformHandle uniformFor(const BgfxBlobUniform& u) { return g.uniforms.find(u.name); }
 
 void releaseUniforms() {
-    for (auto& kv : g.uniforms)
-        if (bgfx::isValid(kv.second.handle)) bgfx::destroy(kv.second.handle);
-    g.uniforms.clear();
+    BgfxUniforms dev;
+    g.uniforms.release(dev);
 }
 
-/// The value of a uniform a draw has nothing for: zeros, as the Shader view's cbuffers
-/// start out (game_fill_cb). A bgfx uniform not set for a draw keeps whatever was set
-/// last, by any draw -- of this model, or of the one loaded before -- so leaving it
-/// unset would make the picture depend on what came before. Sized for the largest
-/// uniform bgfx can hold under this name (255 Mat4s), whichever type it settled on.
-void setUniformZero(bgfx::UniformHandle h, const BgfxBlobUniform& u) {
-    static const std::vector<float> zeros(255 * 16, 0.0f);
-    if (bgfx::isValid(h)) bgfx::setUniform(h, zeros.data(), std::max<uint16_t>(1, u.num));
+/// Sets @p u from a live override, the draw's material constant @p matConsts or the engine
+/// table -- or zeros when none has it (gw2bgfx_uniform_value): a bgfx uniform not set for a
+/// draw keeps whatever was set last, by any draw, of this model or of the one before.
+void setUniformValue(bgfx::UniformHandle h, const BgfxBlobUniform& u, const std::map<std::string, Vec4>& matConsts) {
+    if (!bgfx::isValid(h)) return;
+    const castlemist::render::Gw2bgfxUniformValue v =
+        castlemist::render::gw2bgfx_uniform_value(u.name, u.num, g.overrides, matConsts, kEngineUniforms);
+    bgfx::setUniform(h, v.data, v.num);
 }
 
 void destroyDraws() {
@@ -1783,13 +1760,7 @@ void render() {
                         continue;
                     }
                 }
-                auto ov = g.overrides.find(u.name);
-                if (ov != g.overrides.end()) { bgfx::setUniform(h, ov->second.v); continue; }
-                auto mc = d.matConsts.find(u.name);
-                if (mc != d.matConsts.end()) { bgfx::setUniform(h, mc->second.v); continue; }
-                auto eg = kEngineUniforms.find(u.name);
-                if (eg != kEngineUniforms.end()) { bgfx::setUniform(h, eg->second.v); continue; }
-                setUniformZero(h, u);
+                setUniformValue(h, u, d.matConsts);
             }
         };
         setAll(d.vsU, d.vsClip);
@@ -2005,13 +1976,7 @@ bool bake_model_textures(ModelPreview& model) {
                     }
                     if (u.name == "CameraPosition") { bgfx::setUniform(uh, camPos); continue; }
                     if (u.name == "Time") { bgfx::setUniform(uh, timeVal); continue; }
-                    auto ov = g.overrides.find(u.name);
-                    if (ov != g.overrides.end()) { bgfx::setUniform(uh, ov->second.v); continue; }
-                    auto mc = d.matConsts.find(u.name);
-                    if (mc != d.matConsts.end()) { bgfx::setUniform(uh, mc->second.v); continue; }
-                    auto eg = kEngineUniforms.find(u.name);
-                    if (eg != kEngineUniforms.end()) { bgfx::setUniform(uh, eg->second.v); continue; }
-                    setUniformZero(uh, u);
+                    setUniformValue(uh, u, d.matConsts);
                 }
             };
             setAll(d.vsU);
@@ -2310,13 +2275,7 @@ bool bake_model_atlas(ModelPreview& model, uint32_t resolution, const std::set<u
                     }
                     if (u.name == "CameraPosition") { bgfx::setUniform(uh, camPos); continue; }
                     if (u.name == "Time") { bgfx::setUniform(uh, timeVal); continue; }
-                    auto ov = g.overrides.find(u.name);
-                    if (ov != g.overrides.end()) { bgfx::setUniform(uh, ov->second.v); continue; }
-                    auto mc = rd.matConsts.find(u.name);
-                    if (mc != rd.matConsts.end()) { bgfx::setUniform(uh, mc->second.v); continue; }
-                    auto eg = kEngineUniforms.find(u.name);
-                    if (eg != kEngineUniforms.end()) { bgfx::setUniform(uh, eg->second.v); continue; }
-                    setUniformZero(uh, u);
+                    setUniformValue(uh, u, rd.matConsts);
                 }
             };
             setAll(rd.vsU);
