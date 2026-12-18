@@ -396,7 +396,10 @@ CM_TEST(world_dat, props_match_reference) {
             CHECK(mine.count(group) == 1);
             if (!mine.count(group)) continue;
             const auto& mp = mine[group];
-            CHECK_EQ(rows.size(), std::min<size_t>(50, ref["propCounts"][group].get<size_t>()));
+            // By value: std::min returns a reference to its temporaries, which CHECK_EQ
+            // would bind past their lifetime.
+            const size_t wantRows = std::min<size_t>(50, ref["propCounts"][group].get<size_t>());
+            CHECK_EQ(rows.size(), wantRows);
             CHECK(mp.size() >= rows.size());
             for (size_t k = 0; k < rows.size() && k < mp.size(); ++k) {
                 const auto& r = *rows[k];
