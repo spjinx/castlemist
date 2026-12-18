@@ -1222,7 +1222,7 @@ enum class DataFix {
 };
 /// Which file a row is about, for code that reads the rows (the setup window).
 /// CheckFailed: the check itself failed, and this lone row's detail says why.
-enum class DataItem { Other, Dat, Index, Template, ContentMap, Names, CheckFailed };
+enum class DataItem { Other, Dat, Index, NameGuessClues, Template, ContentMap, Names, CheckFailed };
 struct DataRow {
     std::wstring name, role, path, detail;
     castlemist::db::Freshness state = castlemist::db::Freshness::Unknown;
@@ -1244,7 +1244,7 @@ void update_data_badge();
 COLORREF data_badge_colour();
 std::wstring data_status_summary();
 /// One line naming every stale input, for dialogs that export; empty when none.
-std::wstring data_status_export_warning();
+std::wstring data_status_export_warning(const std::vector<DataRow>& rows);
 /// Record that `key` ("content_map", "content_names") was just built from the
 /// dat with fingerprint `fp`. Any thread.
 void stamp_data_file(const char* key, const castlemist::db::DatFingerprint& fp);

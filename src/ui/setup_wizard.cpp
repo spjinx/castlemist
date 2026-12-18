@@ -289,6 +289,7 @@ su::Inputs gather() {
         case DataItem::ContentMap: in.cmap_row = r.state; break;
         case DataItem::Names: in.names_row = r.state; break;
         case DataItem::CheckFailed: in.status_error = r.detail.empty() ? L"unknown error" : r.detail; break;
+        case DataItem::NameGuessClues:
         case DataItem::Other: break;
         }
     }

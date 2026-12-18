@@ -4,6 +4,7 @@
 
 #include "test_framework.h"
 
+#include "castlemist/db/archive_identity.h"
 #include "castlemist/db/data_status.h"
 
 #include <nlohmann/json.hpp>
@@ -130,6 +131,39 @@ CM_TEST(data_status, a_complete_generation_is_judged_by_its_archive_revision) {
     // Revision not computed: the weak fingerprint still works for a verified generation.
     CHECK(judge_index(meta, kOld, 5, "E:\\Games\\Gw2.dat").state == Freshness::Ok);
     CHECK(judge_index(meta, kNew, 5, "E:\\Games\\Gw2.dat").state == Freshness::Stale);
+}
+
+CM_TEST(data_status, stale_clues_do_not_change_the_index_verdict) {
+    const std::string rev = "cmrev1:5:6:" + std::string(64, 'a');
+    const std::string path = "E:\\Games\\Gw2.dat";
+    std::map<std::string, std::string> meta{{kMetaSchemaVersion, kIndexSchemaVersion},
+                                            {kMetaGenerationState, "complete"},
+                                            {kMetaArchiveRevision, rev}, {"dat_path", path},
+                                            {"dat_fingerprint", kOld.to_string()}};
+    CHECK(judge_index_clues(meta).state == Freshness::Optional);
+    meta[kMetaClueTables] = "1";
+    CHECK(judge_index_clues(meta).state == Freshness::Unknown);
+
+    meta[kMetaClueProvenance] = "r2:f3e1ee3657c417f2";
+    const Verdict stale = judge_index_clues(meta);  // independent of whether Gw2.dat is open
+    CHECK(stale.state == Freshness::Stale);
+    CHECK(stale.detail == "Rebuild the index to refresh name guesses.");
+    CHECK(judge_index(meta, kOld, 5, path, rev).state == Freshness::Ok);
+    CHECK(judge_index(meta, kOld, 5, path).state == Freshness::Ok);
+    CHECK(judge_index(meta, {}, 0, "").state == Freshness::Unknown);
+    CHECK(judge_index(meta, kNew, 5, path).state == Freshness::Stale);
+
+    meta[kMetaClueProvenance] = std::string("r") + kIndexClueRevision + ":f3e1ee3657c417f2";
+    CHECK(judge_index_clues(meta).state == Freshness::Ok);
+    meta[kMetaClueProvenance] = "r10:f3e1ee3657c417f2";
+    const Verdict newer = judge_index_clues(meta);
+    CHECK(newer.state == Freshness::Unknown);
+    CHECK(newer.detail.find("newer version") != std::string::npos);
+    CHECK(newer.detail.find("Rebuild") == std::string::npos);
+    meta[kMetaClueProvenance] = "r2oops:f3e1ee3657c417f2";
+    CHECK(judge_index_clues(meta).state == Freshness::Unknown);
+    meta.erase(kMetaClueTables);
+    CHECK(judge_index_clues(meta).state == Freshness::Unknown);
 }
 
 CM_TEST(data_status, mtime_rule_needs_a_seen_patch_to_call_anything_stale) {

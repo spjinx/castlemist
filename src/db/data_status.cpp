@@ -7,9 +7,11 @@
 
 #include <nlohmann/json.hpp>
 
+#include <charconv>
 #include <cstdio>
 #include <fstream>
 #include <set>
+#include <string_view>
 #include <tuple>
 
 namespace castlemist::db {
@@ -149,8 +151,8 @@ Verdict judge_index(const std::map<std::string, std::string>& meta, const DatFin
         auto it = meta.find(k);
         return it == meta.end() ? std::string() : it->second;
     };
-    if (!now.valid()) return {Freshness::Unknown, "Open Gw2.dat to compare."};
     const GenerationInfo gen = classify_generation(meta);
+    if (!now.valid()) return {Freshness::Unknown, "Open Gw2.dat to compare."};
     if (gen.state == IndexGeneration::Working)
         return {Freshness::Stale, "The index is an unfinished build. Build it again to finish it (it resumes)."};
     if (gen.state == IndexGeneration::Complete && !now_revision.empty()) {
@@ -192,6 +194,36 @@ Verdict judge_index(const std::map<std::string, std::string>& meta, const DatFin
     }
     return {Freshness::Stale, "Archive size or entry count differ from the current Gw2.dat: the game has patched "
                               "since. Rebuild (only changed entries are re-read)."};
+}
+
+Verdict judge_index_clues(const std::map<std::string, std::string>& meta) {
+    // Builds without a struct template and indexes that predate clues omit both keys.
+    if (!meta.contains(kMetaClueTables) && !meta.contains(kMetaClueProvenance))
+        return {Freshness::Optional, "This index was built without clues for name guesses."};
+
+    const GenerationInfo gen = classify_generation(meta);
+    const std::string_view stamp = gen.clue_provenance;
+    const size_t colon = stamp.find(':');
+    if (!gen.clue_tables || !stamp.starts_with('r') || colon == std::string_view::npos ||
+        colon + 1 == stamp.size())
+        return {Freshness::Unknown, "Could not check when the name-guess clues were built."};
+
+    const auto revision = [](std::string_view digits) -> std::optional<uint32_t> {
+        uint32_t n = 0;
+        const auto end = digits.data() + digits.size();
+        const auto result = std::from_chars(digits.data(), end, n);
+        if (result.ec != std::errc{} || result.ptr != end) return std::nullopt;
+        return n;
+    };
+    const auto built = revision(stamp.substr(1, colon - 1));
+    const auto current = revision(kIndexClueRevision);
+    if (!built || !current)
+        return {Freshness::Unknown, "Could not check when the name-guess clues were built."};
+    if (*built > *current)
+        return {Freshness::Unknown, "A newer version of castlemist built these clues."};
+    if (*built < *current)
+        return {Freshness::Stale, "Rebuild the index to refresh name guesses."};
+    return {Freshness::Ok, "Name-guess clues are up to date."};
 }
 
 Verdict judge_by_mtime(int64_t file_mtime, int64_t dat_first_seen) {

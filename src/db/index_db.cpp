@@ -11,6 +11,7 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <unordered_set>
 #include <utility>
 
 namespace castlemist::db {
@@ -657,32 +658,27 @@ ModelClues model_clues(uint32_t base_id, const ModelClueLimits& lim, const std::
             if (rc != SQLITE_DONE) throw StepError{rc};
             return false;
         };
-        Query textures(cc.db, "SELECT texture_file_id FROM model_textures WHERE base_id=? ORDER BY texture_file_id "
-                              "LIMIT ?");
-        Query entry_of(cc.db, "SELECT base_id FROM file_ids WHERE file_id=?");
+        Query textures(cc.db, "SELECT t.texture_file_id, f.base_id FROM model_textures t "
+                              "LEFT JOIN file_ids f ON f.file_id=t.texture_file_id "
+                              "WHERE t.base_id=? ORDER BY t.texture_file_id LIMIT ?");
         Query files_of(cc.db, "SELECT file_id FROM file_ids WHERE base_id=? ORDER BY file_id LIMIT ?");
         // No ORDER BY, no DISTINCT: rows stream from the covering index and the loop stops
         // one past the cap. (model, texture) rows are distinct, so per fileId they are
         // distinct models.
         Query users_of(cc.db, "SELECT base_id FROM model_textures WHERE texture_file_id=? LIMIT ?");
         Query placed(cc.db, "SELECT base_id, placements FROM map_models WHERE model_file_id=?");
-        for (Query* q : {&textures, &entry_of, &files_of, &users_of, &placed})
+        for (Query* q : {&textures, &files_of, &users_of, &placed})
             if (!q->ok()) throw StepError{SQLITE_ERROR};
 
-        // The model's textures, lowest fileId first.
-        std::vector<uint32_t> fids;
-        textures.reset().bind(1, base_id).bind(2, static_cast<int64_t>(lim.max_textures));
-        while (next(textures)) {
+        // Rank by distinct users of the entry across its aliases. Read the model's
+        // fileIds in order so the first one seen for each entry is the tie-breaker.
+        std::unordered_set<uint32_t> seen;
+        textures.bind(1, base_id).bind(2, lim.max_texture_rows);
+        while (lim.max_textures != 0 && lim.max_models != 0 && next(textures)) {
             ++out.rows_read;
-            fids.push_back(static_cast<uint32_t>(textures.col(0)));
-        }
-        std::vector<uint32_t> seen;  // texture entries already answered
-        for (uint32_t fid : fids) {
-            if (lim.max_models == 0) break;
-            entry_of.reset().bind(1, fid);
-            const uint32_t tex = next(entry_of) ? static_cast<uint32_t>(entry_of.col(0)) : 0;
-            if (tex && std::find(seen.begin(), seen.end(), tex) != seen.end()) continue;
-            if (tex) seen.push_back(tex);
+            const uint32_t fid = static_cast<uint32_t>(textures.col(0));
+            const uint32_t tex = static_cast<uint32_t>(textures.col(1));
+            if (tex && !seen.insert(tex).second) continue;
             // Every fileId of the texture's entry (two fileIds of one texture are one texture).
             std::vector<uint32_t> files;
             if (tex) {
@@ -703,15 +699,19 @@ ModelClues model_clues(uint32_t base_id, const ModelClueLimits& lim, const std::
                 }
                 if (over) break;
             }
-            if (over) continue;
+            if (over || users.size() < 2) continue;
             TextureShare share;
             share.texture_file_id = fid;
             share.texture_base_id = tex;
             share.models = static_cast<uint32_t>(users.size());
             for (uint32_t u : users)
                 if (u != base_id) share.others.push_back(u);
-            if (!share.others.empty()) out.shares.push_back(std::move(share));
+            out.shares.push_back(std::move(share));
         }
+        std::sort(out.shares.begin(), out.shares.end(), [](const TextureShare& x, const TextureShare& y) {
+            return x.models != y.models ? x.models < y.models : x.texture_file_id < y.texture_file_id;
+        });
+        if (out.shares.size() > lim.max_textures) out.shares.resize(lim.max_textures);
 
         // The maps placing any fileId of the model, summed per map.
         std::map<uint32_t, uint64_t> per_map;

@@ -217,11 +217,19 @@ std::vector<DataRow> evaluate(const Inputs& in) {
                            {Freshness::Missing, "Not open. File > Build Index DB from .dat."}, DataFix::BuildIndex));
         rows.back().item = DataItem::Index;
     } else {
-        Verdict v = castlemist::db::judge_index(castlemist::db::index_meta(in.index_path), in.fp, in.entries,
-                                                wide_to_utf8(in.dat_path.wstring()), in.revision);
+        const auto meta = castlemist::db::index_meta(in.index_path);
+        const Verdict v = castlemist::db::judge_index(meta, in.fp, in.entries, wide_to_utf8(in.dat_path.wstring()),
+                                                      in.revision);
         rows.push_back(row(L"Index (gw2_index.db)", L"Builds the content map; type filters", in.index_path, v,
                            v.state == Freshness::Ok ? DataFix::None : DataFix::BuildIndex));
         rows.back().item = DataItem::Index;
+
+        Verdict clues = castlemist::db::judge_index_clues(meta);
+        if (clues.state == Freshness::Stale && !in.dat_loaded)
+            clues.detail = "Choose Gw2.dat and rebuild the index to refresh name guesses.";
+        rows.push_back(row(L"Name-guess clues", L"Name guesses and related models", in.index_path, clues,
+                           clues.state == Freshness::Stale ? DataFix::BuildIndex : DataFix::None));
+        rows.back().item = DataItem::NameGuessClues;
     }
 
     // ---- the struct template
@@ -602,6 +610,7 @@ uint64_t data_status_rows_archive_generation() { return g_rows_archive_gen; }
 DataBadge data_badge(const std::vector<DataRow>& rows) {
     DataBadge b;
     for (const DataRow& r : rows) {
+        if (r.item == DataItem::NameGuessClues) continue;
         if (r.state == Freshness::Stale) ++b.stale;
         if (r.state == Freshness::Missing) ++b.missing;
         if (r.state == Freshness::Unknown) ++b.unknown;
@@ -627,16 +636,17 @@ std::wstring data_status_summary() {
            L" missing. Select a row and click the fix button (or double-click it).";
 }
 
-std::wstring data_status_export_warning() {
+std::wstring data_status_export_warning(const std::vector<DataRow>& rows) {
     std::wstring names;
-    for (const DataRow& r : g_rows) {
-        if (r.state != Freshness::Stale) continue;
+    for (const DataRow& r : rows) {
+        if (r.state != Freshness::Stale || r.item == DataItem::NameGuessClues) continue;
         // "Content map (content_map.bin)" -> "Content map"
         const std::wstring shortname = r.name.substr(0, r.name.find(L" ("));
         names += (names.empty() ? L"" : L", ") + shortname;
     }
     if (names.empty()) return {};
-    return L"Heads up: stale for this game build: " + names + L". Tools > Data status before exporting.";
+    return L"Heads up: " + names + (names.find(L", ") == std::wstring::npos ? L" is" : L" are") +
+           L" stale. Tools > Data status before exporting.";
 }
 
 void update_data_badge() {
@@ -693,8 +703,7 @@ void open_data_status_dialog(HWND owner) {
     };
 
     mk(L"STATIC",
-       L"What each export reads, checked against the open Gw2.dat. \"Stale\" means it was made for an older game "
-       L"build; rebuild it before exporting.",
+       L"Checks data against the open Gw2.dat and this version of castlemist. Select a row for available fixes.",
        SS_LEFT, 10, 10, W - 40, 20, 0);
     g_ds_list = mk(WC_LISTVIEWW, L"", WS_BORDER | LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS, 10, 36, W - 36,
                    H - 140, ID_DS_LIST);

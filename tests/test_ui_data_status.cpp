@@ -45,3 +45,20 @@ CM_TEST(data_badge, missing_files_need_attention) {
     CHECK(data_badge({r(Freshness::Missing)}).text == L"⚠ Data: 1 needs attention");
     CHECK(data_badge({r(Freshness::Missing), r(Freshness::Stale)}).text == L"⚠ Data: 2 need attention");
 }
+
+CM_TEST(data_badge, stale_name_guess_clues_do_not_trigger_export_or_badge_warnings) {
+    DataRow clues = r(Freshness::Stale);
+    clues.name = L"Name-guess clues";
+    clues.item = DataItem::NameGuessClues;
+    DataRow index = r(Freshness::Ok);
+    index.name = L"Index (gw2_index.db)";
+    index.item = DataItem::Index;
+
+    CHECK(data_badge({index, clues}).text == L"Data: up to date");
+    CHECK(data_status_export_warning({index, clues}).empty());
+
+    index.state = Freshness::Stale;
+    CHECK_EQ(data_badge({index, clues}).stale, 1);
+    CHECK(data_status_export_warning({index, clues}) ==
+          L"Heads up: Index is stale. Tools > Data status before exporting.");
+}

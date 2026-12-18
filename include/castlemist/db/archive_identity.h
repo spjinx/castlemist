@@ -121,6 +121,10 @@ inline constexpr const char* kMetaClueTables = "clue_tables";
 /// stamp without it (written by a builder that did not check each row's provenance) does
 /// not count.
 inline constexpr const char* kMetaClueProvenance = "clue_provenance";
+/// Current revision of extract::read_index_clues(). Bump it whenever the reader can
+/// answer differently for the same bytes and template. Builders record it with the
+/// template digest and re-read clues when either changes (review R25 H1).
+inline constexpr const char* kIndexClueRevision = "3";
 /// PRAGMA application_id of every index file this builder writes ('CMIX'): how it
 /// recognises its own working file before deleting anything at that name.
 inline constexpr int32_t kIndexApplicationId = 0x434D4958;

@@ -26,6 +26,7 @@
 #include "test_framework.h"
 
 #include "castlemist/db/archive_identity.h"
+#include "castlemist/db/index_builder.h"
 #include "castlemist/db/index_db.h"
 #include "castlemist/exportgltf/world_lods.h"
 #include "castlemist/extract/entry_extractor.h"
@@ -535,10 +536,15 @@ std::vector<ex::GuessMap> map_inputs(Gw2Dat& dat, const std::vector<castlemist::
     return out;
 }
 
-// The list's lookup: both clue queries at once, with the worker's limits.
-castlemist::db::ModelClues list_clues(uint32_t b) {
+// The list's lookup, with the worker's limits by default.
+castlemist::db::ModelClues list_clues(uint32_t b,
+                                    size_t max_textures = castlemist::db::ModelClueLimits{}.max_textures) {
     castlemist::db::ModelClueLimits lim;
     lim.max_models = kSiblingN;
+    lim.max_textures = max_textures;
+    // A diagnostic full-window lookup must scan all the builder can store.
+    if (max_textures == castlemist::db::kMaxClueTextures)
+        lim.max_texture_rows = castlemist::db::kMaxClueTextures;
     lim.max_maps = 64;
     return castlemist::db::model_clues(b, lim);
 }
@@ -675,7 +681,7 @@ CM_TEST(index_clues_dat, index_clues_hold_on_real_data) {
     std::printf("  maps a Map object lists: %zu of %zu\n", named_maps, all_maps.size());
 
     std::map<std::string, int> tiers_before, tiers_after;
-    int sampled = 0, with_shares = 0, with_maps = 0, changed = 0, related = 0, map_checked = 0;
+    int sampled = 0, with_shares = 0, with_maps = 0, changed = 0, related = 0, past_window = 0, map_checked = 0;
     for (size_t i = 0; i < all_models.size(); i += 97) {
         const uint32_t b = all_models[i];
         ++sampled;
@@ -696,22 +702,26 @@ CM_TEST(index_clues_dat, index_clues_hold_on_real_data) {
                 CHECK(o != b);
                 CHECK_EQ(castlemist::db::lookup(o).container, std::string("MODL"));
             }
-            // Review R25 L3: the relation is exact both ways -- each other model shares
-            // that texture entry back, with the same users.
+            // Try the list's window first. When the other model has 32 higher-ranked textures,
+            // the underlying relation must still hold with the builder's full bound.
             if (related < 200 && !s.others.empty()) {
                 ++related;
-                const castlemist::db::ModelClues back = list_clues(s.others.front());
-                bool found = false;
-                for (const auto& t : back.shares)
-                    if (t.texture_base_id == s.texture_base_id) {
-                        found = true;
-                        CHECK_EQ(t.models, s.models);
-                        CHECK(std::binary_search(t.others.begin(), t.others.end(), b));
-                    }
-                if (!found && back.shares.size() < 32)
-                    std::printf("    model %u does not share texture entry %u back\n", s.others.front(),
-                                s.texture_base_id);
-                CHECK(found || back.shares.size() >= 32);  // past 32 textures the entry may not be looked at
+                const uint32_t o = s.others.front();
+                castlemist::db::ModelClues back = list_clues(o);
+                CHECK(back.answer == castlemist::db::ClueAnswer::Answered);
+                auto is_texture = [&](const auto& t) { return t.texture_base_id == s.texture_base_id; };
+                auto t = std::find_if(back.shares.begin(), back.shares.end(), is_texture);
+                if (t == back.shares.end()) {
+                    ++past_window;
+                    back = list_clues(o, castlemist::db::kMaxClueTextures);
+                    CHECK(back.answer == castlemist::db::ClueAnswer::Answered);
+                    t = std::find_if(back.shares.begin(), back.shares.end(), is_texture);
+                }
+                if (t == back.shares.end())
+                    castlemist::test::fail(__FILE__, __LINE__, "model " + std::to_string(o) +
+                                              " did not share texture entry " + std::to_string(s.texture_base_id));
+                CHECK_EQ(t->models, s.models);
+                CHECK(std::binary_search(t->others.begin(), t->others.end(), b));
             }
         }
         CHECK(total >= maps.size());
@@ -758,17 +768,41 @@ CM_TEST(index_clues_dat, index_clues_hold_on_real_data) {
             CHECK(after.source == ex::GuessSource::ArtistLabel || after.source == ex::GuessSource::LabelAndSibling);
     }
     std::printf("  sample: %d models (every 97th); %d share a rare texture (N=%u), %d are placed in a map; %d guesses "
-                "change; %d shares checked both ways, %d map counts against the map's bytes\n",
-                sampled, with_shares, kSiblingN, with_maps, changed, related, map_checked);
+                "change; %d shares checked both ways (%d past the texture window), %d map "
+                "counts against the map's bytes\n",
+                sampled, with_shares, kSiblingN, with_maps, changed, related, past_window, map_checked);
     for (const char* t : {"sibling", "label+sib", "label", "map", "shape", "none"})
         std::printf("    %-9s before %5d  after %5d\n", t, tiers_before[t], tiers_after[t]);
     // Review R25 L3: a stamped index must actually carry clues for this archive.
     CHECK(with_shares > 0);
     CHECK(with_maps > 0);
     CHECK(related > 0);
+    // Allow archive drift, but catch a return to the fileId window (11 of 200).
+    CHECK(past_window <= 5);
     CHECK(map_checked > 0);
     CHECK(tiers_after["sibling"] + tiers_after["label+sib"] > 0);
     CHECK(tiers_after["map"] > 0);
+    castlemist::db::bind_archive("");
+    castlemist::db::close();
+}
+
+// Both models use 83706, which the second model lists as the highest of its 33
+// texture fileIds. A fileId-ordered window made this clue one-way.
+CM_TEST(index_clues_dat, rare_texture_past_the_old_window_links_both_ways) {
+    Gw2Dat& dat = shared_dat();
+    if (!open_clue_index(dat)) SKIP_NO_DATA("GW2_TEST_INDEX_DB has no clue tables (built before them: rebuild it)");
+    const uint32_t a = FIXTURE_ROW(dat, 85718u, "MODL") + 1;
+    const uint32_t b = FIXTURE_ROW(dat, 83708u, "MODL") + 1;
+    for (const auto& [model, other] : {std::pair{a, b}, std::pair{b, a}}) {
+        const auto clues = list_clues(model);
+        CHECK(clues.answer == castlemist::db::ClueAnswer::Answered);
+        const auto share = std::find_if(clues.shares.begin(), clues.shares.end(), [](const auto& s) {
+            return s.texture_file_id == 83706u;
+        });
+        if (share == clues.shares.end())
+            castlemist::test::fail(__FILE__, __LINE__, "model " + std::to_string(model) + " did not list texture 83706");
+        CHECK(std::binary_search(share->others.begin(), share->others.end(), other));
+    }
     castlemist::db::bind_archive("");
     castlemist::db::close();
 }

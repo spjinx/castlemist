@@ -1990,6 +1990,27 @@ CM_TEST(index_clues, an_index_without_the_tables_reads_and_upgrades) {
     CHECK(clue_dump(s.db).textures == kFakeTextures);
 }
 
+CM_TEST(index_clues, the_reader_still_answers_with_older_clues) {
+    Sandbox s("clue_revision");
+    write_archive(s.dat, clue_archive());
+    const FakeClues fake;
+    const fs::path tpl = write_template(s, "tpl.json", R"({"chunks": {}})");
+    const std::string archive = identity_of(s.dat).to_string();
+    for (const char* revision : {"2", kIndexClueRevision}) {
+        CHECK(clue_build(s, fake.reader(), tpl.string(), false, nullptr, revision) > 0);
+        std::string err;
+        CHECK(castlemist::db::open(s.db.wstring(), err));
+        castlemist::db::bind_archive(archive);
+        const IndexStatus st = castlemist::db::status();
+        CHECK(st.matched && st.clue_tables);
+        const ModelClues clues = model_clues(3);
+        CHECK(clues.answer == ClueAnswer::Answered);
+        CHECK_EQ(clues.shares.size(), size_t{2});
+        castlemist::db::close();
+    }
+    castlemist::db::bind_archive("");
+}
+
 // The queries the guess worker makes: rare shared textures (compared by entry, so two
 // fileIds of one texture are one texture) and the maps placing a model.
 CM_TEST(index_clues, queries_answer_rare_textures_and_maps) {
@@ -2467,6 +2488,7 @@ CM_TEST(index_clues, many_alias_hits_stay_within_the_query_limits) {
     Sandbox s("clue_alias");
     // baseId 1: texture T (fileIds 8000..8299), 2: table, 3: texture U (9001),
     // 4..303: models; model i lists T's alias 8000 + (i - 4); models 4 and 5 also list U.
+    // Model 4 also lists an unshared texture (8999).
     // 304..306: maps placing model 4 (fileId 10004).
     Archive a;
     const std::string tex = "ATEXDXT5" + std::string(24, '\0');
@@ -2489,6 +2511,7 @@ CM_TEST(index_clues, many_alias_hits_stay_within_the_query_limits) {
         }
         const uint32_t b = (*next_model)++;
         out.textures = {8000 + (b - 4)};
+        if (b == 4) out.textures.push_back(8999);
         if (b == 4 || b == 5) out.textures.push_back(9001);
     };
     const fs::path tpl = write_template(s, "tpl.json", R"({"chunks": {}})");
@@ -2506,12 +2529,27 @@ CM_TEST(index_clues, many_alias_hits_stay_within_the_query_limits) {
         CHECK_EQ(c.shares[0].texture_base_id, 3u);
         CHECK(c.shares[0].others == std::vector<uint32_t>{5});
     }
-    // Two of the model's texture rows, eleven of T's users, U's two, three map rows.
-    CHECK_MSG(c.rows_read <= 2 + 11 + 2 + 3, "read " + std::to_string(c.rows_read) + " rows");
+    // Three of the model's texture rows, eleven of T's users, one of 8999's,
+    // two of U's, and three map rows.
+    CHECK_MSG(c.rows_read <= 3 + 11 + 1 + 2 + 3, "read " + std::to_string(c.rows_read) + " rows");
     CHECK_EQ(c.map_total, size_t{3});
     CHECK_FALSE(c.map_total_capped);
 
     ModelClueLimits lim;
+    lim.max_textures = 1;
+    c = model_clues(4, lim);
+    CHECK(c.answer == ClueAnswer::Answered);
+    CHECK_EQ(c.shares.size(), size_t{1});
+    CHECK_EQ(c.shares[0].texture_file_id, 9001u);
+
+    lim.max_texture_rows = 2;
+    c = model_clues(4, lim);
+    CHECK(c.answer == ClueAnswer::Answered);
+    CHECK(c.shares.empty());  // U is past the scan cap.
+    CHECK_EQ(c.map_total, size_t{3});
+    CHECK_MSG(c.rows_read <= 2 + 11 + 1 + 3, "read " + std::to_string(c.rows_read) + " rows");
+
+    lim = {};
     lim.max_map_rows = 2;
     c = model_clues(4, lim);
     CHECK(c.map_total_capped);
@@ -2524,7 +2562,9 @@ CM_TEST(index_clues, many_alias_hits_stay_within_the_query_limits) {
     lim.max_texture_files = 1000;
     c = model_clues(4, lim);
     CHECK(c.answer == ClueAnswer::Answered);
-    CHECK(c.shares.size() == 2 && c.shares[0].models == 300u);
+    CHECK_EQ(c.shares.size(), size_t{2});
+    CHECK_EQ(c.shares[0].models, 2u);
+    CHECK_EQ(c.shares[1].models, 300u);
     std::atomic<bool> cancel{true};
     c = model_clues(4, lim, &cancel);
     CHECK(c.answer == ClueAnswer::Cancelled);

@@ -157,9 +157,9 @@ std::optional<uint32_t> model_collision_file_id(uint32_t model_file_id);
 // time), inside one read transaction that first re-checks the stamp open() saw --
 // generation, revision, clue_tables and clue provenance -- so both lookups of a model
 // come from one snapshot of the generation the caller was told about (review R25 H2,
-// M5). They read rows through covering indexes and stop at their limits rather than
-// gather and sort, and a cancel flag or a work budget interrupts them on that
-// connection only.
+// M5). They use covering indexes, cap the model's texture and placement rows and
+// the users read per texture, and can be interrupted by a cancel flag or a work budget
+// on that connection only.
 
 /// @brief A texture one model shares with few other models.
 struct TextureShare {
@@ -169,10 +169,10 @@ struct TextureShare {
     std::vector<uint32_t> others;  ///< those entries' baseIds but the model's own, ascending
 };
 
-/// The textures of model @p base_id that at most @p max_models models use in all (the
-/// model included; textures are compared by entry, so two fileIds of one texture are
-/// one texture), with the other models, by texture fileId. At most @p max_textures of
-/// the model's textures are looked at, lowest fileId first.
+/// Up to @p max_textures shared textures from the model's first 512 texture fileIds.
+/// Entries with 2 to @p max_models users (including @p base_id) qualify for the window.
+/// Rank by fewest users, then by the lowest fileId the model lists for the entry.
+/// Multiple fileIds of one entry count as one texture.
 std::vector<TextureShare> rare_texture_shares(uint32_t base_id, uint32_t max_models, size_t max_textures = 64);
 
 /// @brief A map that places a model.
@@ -197,11 +197,12 @@ enum class ClueAnswer : uint8_t {
 /// @brief model_clues()' bounds.
 struct ModelClueLimits {
     uint32_t max_models = 10;     ///< rare_texture_shares' cap (the model included)
-    size_t max_textures = 32;     ///< the model's textures looked at, lowest fileId first
+    size_t max_textures = 32;     ///< texture entries in the window, fewest users first, then fileId
     size_t max_maps = 16;         ///< maps returned (most placements first)
     size_t max_map_rows = 8192;   ///< placement rows read; past it map_total is a lower bound
     size_t max_texture_files = 64;  ///< fileIds of one texture entry followed
     uint64_t max_steps = 20000000;  ///< SQLite VM steps in all (sqlite3_progress_handler)
+    uint32_t max_texture_rows = 512;  ///< texture fileIds scanned for the model, lowest first
 };
 
 /// @brief Both clue lookups of one model, from one snapshot.

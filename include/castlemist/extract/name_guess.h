@@ -64,6 +64,7 @@
 
 #include <nlohmann/json_fwd.hpp>
 
+#include "castlemist/db/archive_identity.h"
 #include "castlemist/native/gw2dat.h"
 
 namespace castlemist::db {
@@ -295,11 +296,7 @@ GuessRead read_guess_rig_trait(std::span<const uint8_t> modl, const nlohmann::js
 
 // ---- the index's clue reader (db::ClueReader): textures, map props and collision manifests
 
-/// The revision of read_index_clues() (db::BuildOptions::clue_revision). Every clue row
-/// records it with the struct template's digest; a build whose reader or template differs
-/// reads those entries again (review R25 H1). Bump it whenever the reader can answer
-/// differently for the same bytes and template.
-inline constexpr const char* kIndexClueRevision = "3";
+using db::kIndexClueRevision;
 
 /// The texture fileIds (distinct, ascending) the materials of a decompressed MODL list:
 /// permutation 0's materials' textures, as the model extractor reads them. Same reader

@@ -120,6 +120,11 @@ Verdict judge_stamped(const std::optional<Stamp>& stamp, const DatFingerprint& n
 Verdict judge_index(const std::map<std::string, std::string>& meta, const DatFingerprint& now,
                     size_t now_entries, const std::string& now_dat_path, const std::string& now_revision = {});
 
+/// Name-guess and sibling clues in the index, judged independently of the archive.
+/// An older clue revision is Stale even without an open archive. A newer revision
+/// or an incomplete stamp is Unknown. Clues are optional when there is no stamp.
+Verdict judge_index_clues(const std::map<std::string, std::string>& meta);
+
 /// A file only an outside tool writes, judged by modification time against
 /// when the current dat was first seen (0 = unknown).
 Verdict judge_by_mtime(int64_t file_mtime, int64_t dat_first_seen);
