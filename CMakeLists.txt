@@ -96,7 +96,7 @@ if (EXISTS "${CASTLEMIST_EXTERNAL_DIR}/bgfx/src")
     set_target_properties(gw2bgfx_core PROPERTIES FOLDER "castlemist/tools")
     castlemist_gate_input(bgfx_dir "${BGFX_DIR}")
 else()
-    castlemist_gate_omit("gw2bgfx_selftest and the Game 1:1 surface"
+    castlemist_gate_omit("gw2bgfx_selftest, the Game 1:1 surface and its render test (gw2bgfx_reload.*)"
         "no ${CASTLEMIST_EXTERNAL_DIR}/bgfx/src")
 endif()
 

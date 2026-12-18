@@ -49,7 +49,12 @@ void on_resize(int width, int height);
 
 /// @brief Loads and frames one model.
 /// @param mft_index Index into @p dat 's MFT list -- i.e. `baseId - 1`.
-/// @return false and fills @p error if the entry is not a usable model.
+/// @return false and fills @p error if the entry is not a usable model, or when its
+///         shaders declare more uniforms than bgfx has handles for (or one name as two
+///         types); then nothing of it is loaded. `GW2_GAME11_UNIFORM_LIMIT=<n>`, read at
+///         each call, lowers that budget to n handles, for testing the failure. A pass
+///         whose shaders, program or buffers bgfx will not make is left out of an
+///         otherwise good load, and last_status() counts it ("N passes not built").
 bool set_model(Gw2Dat& dat, uint32_t mft_index, std::string& error);
 
 /// @brief Stand-ins for the character armor atlas the game fills at runtime: a
@@ -174,7 +179,8 @@ void render();
 
 /// @brief Renders until bgfx hands back the frame, and writes it to @p path as a
 ///        32-bit BMP. The headless check behind `GW2_GAMESHOT`.
-/// @return False when the view is not initialised or no frame came back.
+/// @return False when the view is not initialised, no frame came back, or the file
+///         could not be written in full (then it is removed).
 bool save_screenshot(const char* path);
 
 /// @brief Bakes every material of the currently loaded model (see set_model())

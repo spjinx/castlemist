@@ -17,6 +17,7 @@
 #include <string>
 #include <vector>
 
+#include "castlemist/extract/clip_material_anim.h"
 #include "castlemist/extract/map_types.h"
 #include "castlemist/extract/model_types.h"
 
@@ -81,6 +82,7 @@ struct GameUvScroll {
     int byteOff = 0;
     int axis = 0;
     float rate = 0;
+    int uvSet = -1;   ///< The n of TexTransform<n>.
 };
 /// @brief The scrolling registers of a cbuffer: for the first animating @p tts entry
 ///        of each uvIndex, its TexTransform<uvIndex>A/B if @p u declares them.
@@ -91,5 +93,33 @@ float game_uv_scroll_offset(float rate, double seconds, float unitSeconds);
 
 void game_tex_transform_consts(const std::vector<GameShaderUniform>& u, const std::vector<ModelTexTransformCPU>& tts,
                                double seconds, std::vector<GameConstOverride>& out);
+
+/// @brief game_tex_transform_consts plus a clip's UV offsets (clip_material_anim.h).
+///
+/// For each UV set n whose TexTransform<n>A/B @p u declares: the static scroll's
+/// offset (as above, wrapped to [0, 1)) plus @p clip's offset for n when the clip drives
+/// it (not wrapped: the sampler's address mode decides what 1.0 means), written as
+/// A = (1, 0, offU, 0), B = (0, 1, offV, 0). A set neither scrolls nor a clip drives is
+/// not written. @p clip may be null: then exactly game_tex_transform_consts.
+void game_uv_transform_consts(const std::vector<GameShaderUniform>& u, const std::vector<ModelTexTransformCPU>& tts,
+                              double seconds, const castlemist::extract::ClipMaterialFrame* clip,
+                              std::vector<GameConstOverride>& out);
+
+/// @brief Where one clip-animated material constant lives in the cbuffers.
+struct GameClipConstSlot {
+    uint32_t token = 0;   ///< The constant's token32 name (ModelMatConstAnimCPU::constToken).
+    int byteOff = 0;      ///< Its uniform's byte offset.
+    bool pixel = false;   ///< In the pixel cbuffer (else the vertex one).
+};
+/// @brief The cbuffer slots of @p tokens: every material uniform of @p vsU / @p psU whose
+///        name matches a token's decoded name (canonicalTokenName23, as game_shader.cpp binds
+///        MatConstants; engine-filled uniforms are never a match). A token with no live
+///        uniform has no slot.
+void game_clip_const_slots(const std::vector<GameShaderUniform>& vsU, const std::vector<GameShaderUniform>& psU,
+                           const std::vector<uint32_t>& tokens, std::vector<GameClipConstSlot>& out);
+/// @brief Appends @p f's constants at their @p slots, after the material's own constants
+///        so they win (game_fill_cb writes the list in order).
+void game_clip_const_overrides(const std::vector<GameClipConstSlot>& slots, const castlemist::extract::ClipMaterialFrame& f,
+                               std::vector<GameConstOverride>& vs, std::vector<GameConstOverride>& ps);
 
 } // namespace castlemist::render

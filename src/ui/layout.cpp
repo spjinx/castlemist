@@ -153,9 +153,13 @@ void layout_children(int client_w, int client_h) {
         ShowWindow(g_app->hwnd_mode_gw2bgfx, show_model ? SW_SHOW : SW_HIDE);
     ShowWindow(g_app->hwnd_model_reset, show_model ? SW_SHOW : SW_HIDE);
     ShowWindow(g_app->hwnd_skel_toggle, (show_model && !show_map) ? SW_SHOW : SW_HIDE);
-    bool show_anim = show_model && !show_map && castlemist::render::has_skeleton();
+    // Any clip at all, rig or not: a rig-less model's clips can still move its materials
+    // (564426's tentacles, clip_material_anim.h).
+    bool show_anim = show_model && !show_map && castlemist::render::animation_count() > 0;
     ShowWindow(g_app->hwnd_anim_combo, show_anim ? SW_SHOW : SW_HIDE);
     ShowWindow(g_app->hwnd_anim_play, show_anim ? SW_SHOW : SW_HIDE);
+    ShowWindow(g_app->hwnd_anim_seek, show_anim ? SW_SHOW : SW_HIDE);
+    ShowWindow(g_app->hwnd_anim_time, show_anim ? SW_SHOW : SW_HIDE);
     ShowWindow(g_app->hwnd_tex_fullres, (show_model && !show_map) ? SW_SHOW : SW_HIDE);
     ShowWindow(g_app->hwnd_armor_dyes, (show_model && !show_map && g_app->armor_pristine) ? SW_SHOW : SW_HIDE);
     ShowWindow(g_app->hwnd_materials, (show_model && !show_map) ? SW_SHOW : SW_HIDE);
@@ -333,6 +337,8 @@ void layout_children(int client_w, int client_h) {
                 if (show_anim) {
                     tb.push_back({g_app->hwnd_anim_combo, 150, comboH, 0});
                     tb.push_back({g_app->hwnd_anim_play, 56, kButtonH, 0});
+                    tb.push_back({g_app->hwnd_anim_seek, 160, kButtonH, 0});
+                    tb.push_back({g_app->hwnd_anim_time, 92, kButtonH, 0});
                 }
                 tb.push_back({g_app->hwnd_tex_fullres, 90, kButtonH, 0});
                 if (g_app->armor_pristine) tb.push_back({g_app->hwnd_armor_dyes, 56, kButtonH, 0});

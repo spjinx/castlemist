@@ -237,6 +237,7 @@ castlemist_add_test(extract
             test_extract_summary.cpp
             test_extract_material_slots.cpp
             test_extract_material_edit.cpp
+            test_extract_clip_material_anim.cpp
             test_extract_model_load.cpp
             test_extract_lod_view.cpp
             test_extract_name_guess.cpp
@@ -784,11 +785,21 @@ castlemist_add_harness_ctest(ripper_real_data_filtered cm_test_ripper TIMEOUT 60
     ARGS --require-match export.exports_sylvari_female_warden_coat
     REPEATS export.exports_sylvari_female_warden_coat)
 
+# test_render_gw2bgfx_order is pure (the draw order rule) and always built.
+# test_render_gw2bgfx_reload drives the Game 1:1 surface, which a build without
+# external/bgfx does not have: it is left out there, and the top-level CMakeLists
+# records the omission (castlemist_gate_omit), rather than built to skip -- the Real
+# Data gate fails a plain skip.
+set(_cm_render_bgfx_tests "")
+if (CASTLEMIST_HAVE_BGFX)
+    set(_cm_render_bgfx_tests test_render_gw2bgfx_reload.cpp)
+endif()
 castlemist_add_test(render
     SOURCES test_render_math.cpp test_render_preview_rig.cpp test_render_world_view.cpp
             test_render_world_materials.cpp test_render_world_game.cpp
             test_render_world_sky.cpp test_render_effects.cpp test_render_dxbc_recipe.cpp
             test_render_lod_view.cpp test_render_reversed_twins.cpp
+            test_render_gw2bgfx_order.cpp ${_cm_render_bgfx_tests}
     DEPS    castlemist::render
     PRIVATE_HEADERS "${PROJECT_SOURCE_DIR}/src/render")
 # test_render_dxbc_recipe: synthetic D3DCompile snippets (this target already links d3dcompiler)

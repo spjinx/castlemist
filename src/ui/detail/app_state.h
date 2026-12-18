@@ -274,6 +274,7 @@ constexpr UINT_PTR ID_SUBMESH_COMBO = 2062;
 constexpr UINT_PTR ID_LOD_COMBO = 2063;
 constexpr UINT_PTR ID_TEX_REDUCED = 2064;
 constexpr UINT_PTR ID_LOD_SIDE_BY_SIDE = 2242;  // single model: every LOD level in a row
+constexpr UINT_PTR ID_ANIM_SEEK = 2243;         // model view: animation scrub trackbar (permille of the clip)
 constexpr UINT_PTR ID_EFFECTS_TOGGLE = 2065;
 constexpr UINT_PTR ID_LIGHT_SLIDER = 2081;   // model light intensity trackbar
 constexpr UINT_PTR ID_LIGHT_ANGLE = 2090;    // model headlight angle trackbar
@@ -316,6 +317,7 @@ constexpr UINT_PTR ID_VIDEO_CLIP = 2102;    // which movie of a CINP cinematic t
 constexpr UINT_PTR TIMER_ANIM = 1;
 constexpr UINT_PTR TIMER_AUDIO = 2;         // ~10 Hz refresh of the audio seek bar / time
 constexpr UINT_PTR TIMER_VIDEO = 3;         // video frame pump (see on_video_tick)
+constexpr int kAnimSeekMax = 1000;          // animation scrub trackbar range (permille of the clip)
 constexpr int kAudioSeekMax = 1000;         // seek trackbar range (permille of duration)
 constexpr int kVideoSeekMax = 1000;         // video seek trackbar range (permille of frames)
 // Data status window (data_status_ui.cpp) and the status-bar badge that opens it.
@@ -603,6 +605,9 @@ struct AppState {
     HWND hwnd_skel_toggle = nullptr;
     HWND hwnd_anim_combo = nullptr;
     HWND hwnd_anim_play = nullptr;
+    HWND hwnd_anim_seek = nullptr;   // the selected clip's playhead: trackbar over [0, duration] (permille)
+    HWND hwnd_anim_time = nullptr;   // "t / duration s" readout beside it
+    bool anim_seek_dragging = false; // the user holds the thumb: playback paused, the timer leaves it alone
     HWND hwnd_tex_fullres = nullptr;
     HWND hwnd_armor_dyes = nullptr;   // "Dyes" button, shown for armor with a rebuilt atlas
     HWND hwnd_dye_wnd = nullptr;      // the Dyes window, while open
@@ -814,6 +819,16 @@ void reset_model_view();
 /// playback, cloth, enabled effects, or a Shader-mode material scrolling its UVs.
 /// Call after any of those changes (model load, mode switch, the toggles).
 void sync_anim_timer();
+/// Puts the animation scrub bar and its readout on the visible surface's playhead (at 0 when
+/// @p reset), enabled only while a clip is selected. Leaves the thumb alone while it is dragged.
+void update_anim_seek_ui(bool reset);
+/// "Game 1:1" has just (re)loaded the current entry, which clears its clip: give it the
+/// Direct3D 11 renderer's clip, then its playhead, then its playing state, in that order
+/// (set_animation zeroes the time). Called by sync_bgfx_view after a successful load.
+void carry_anim_to_bgfx();
+/// Leaving "Game 1:1": the Direct3D 11 renderer takes its playhead (same clip) and playing
+/// state, its clock re-anchored so the time it sat hidden does not jump the pose.
+void carry_anim_from_bgfx();
 void update_gizmo_readout();
 void set_gizmo_mode_ui(castlemist::render::GizmoMode m);
 int lod_target_submesh();

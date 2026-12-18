@@ -41,6 +41,8 @@ void clear_model() {
     g_has_skeleton = false;
     g_joints.clear();
     g_clips.clear();
+    g_clip_uvs.clear();
+    g_clip_consts.clear();
     g_clip_index = -1;
     g_anim_time = 0.0f;
     g_anim_playing = false;

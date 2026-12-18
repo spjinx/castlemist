@@ -797,9 +797,18 @@ void do_export_gltf_model_atlas(HWND hwnd) {
         HCURSOR old_cursor = SetCursor(LoadCursorW(nullptr, IDC_WAIT));
         SetWindowTextW(g_app->hwnd_status_label, L"Generating UV atlas and baking materials...");
         std::string bakeError;
+        // The bake reloads the entry under the Game 1:1 view, which clears its clip:
+        // put its clip, playhead and playing state back afterwards (R36).
+        const int bakeClip = castlemist::gw2bgfxview::current_animation();
+        const float bakeTime = castlemist::gw2bgfxview::anim_time();
+        const bool bakePlaying = castlemist::gw2bgfxview::is_playing();
         if (castlemist::gw2bgfxview::initialize(g_app->hwnd_model_bgfx) &&
             castlemist::gw2bgfxview::set_model(g_app->data_gw2, g_app->current_mft_index, bakeError)) {
             castlemist::gw2bgfxview::bake_model_atlas(*model, 2048, &sel.selected);
+            castlemist::gw2bgfxview::set_animation(bakeClip);
+            if (bakeClip >= 0 && castlemist::gw2bgfxview::current_animation() == bakeClip)
+                castlemist::gw2bgfxview::set_anim_time(bakeTime);
+            castlemist::gw2bgfxview::set_playing(bakePlaying);
         }
         SetCursor(old_cursor);
     }

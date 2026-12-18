@@ -5,6 +5,7 @@
 #include <cstdio>
 #include "internal.h"
 #include "castlemist/extract/entry_extractor.h"
+#include "castlemist/extract/clip_material_anim.h"
 
 #include <algorithm>
 #include <cmath>
@@ -77,18 +78,9 @@ void append_decoded_clips(const std::vector<castlemist::model::AnimClip>& clips,
                 out.animClipErrors.push_back({c.token, c.bankFileId, clip.name, clip.error});
             continue;
         }
-        std::vector<ModelMatConstAnimCPU> consts;   // before `clip` moves: its vector tracks
-        for (const auto& m : c.matConstAnims) {
-            ModelMatConstAnimCPU k;
-            k.materialId = m.materialId;
-            k.constToken = m.constToken;
-            for (int q = 0; q < 4; ++q) k.initial[q] = m.initial[q];
-            if (const castlemist::granny::VectorTrack* vt = clip.vectorTrack(m.trackGroup, m.vectorTrack)) {
-                k.hasTrack = true;
-                k.curve = vt->curve;
-            }
-            consts.push_back(std::move(k));
-        }
+        std::vector<ModelUvAnimCPU> uvs;             // before `clip` moves: its vector tracks
+        std::vector<ModelMatConstAnimCPU> consts;
+        clip_material_tracks(c, clip, uvs, consts);
         std::vector<EffectTrackCPU> tracks;          // likewise; joints are resolved with the effects
         for (const auto& t : c.effectTracks) {
             EffectTrackCPU k;
@@ -100,18 +92,6 @@ void append_decoded_clips(const std::vector<castlemist::model::AnimClip>& clips,
                 k.curve = vt->curve;
             }
             tracks.push_back(std::move(k));
-        }
-        std::vector<ModelUvAnimCPU> uvs;
-        for (const auto& u : c.uvAnims) {
-            ModelUvAnimCPU k;
-            k.uvAnimId = u.uvAnimId;
-            k.type = u.type;
-            for (int q = 0; q < 4; ++q) k.initial[q] = u.initial[q];
-            if (const castlemist::granny::VectorTrack* vt = clip.vectorTrack(u.trackGroup, u.vectorTrack)) {
-                k.hasTrack = true;
-                k.curve = vt->curve;
-            }
-            uvs.push_back(std::move(k));
         }
         out.animClips.push_back(std::move(clip));
         out.animClipBank.push_back(c.bankFileId);
@@ -245,6 +225,7 @@ std::shared_ptr<ModelPreview> build_model_preview(const std::vector<uint8_t>& mo
         // filled from the composite atlas) and keep only those layers. Roles are
         // the material's token up to its first '_' ("mask", "decal", "glow", ...).
         std::vector<MaterialTextureSlot> slots;
+        mat.uvAnimBindings = uv_anim_bindings(m);
         for (const auto& t : m.textures) {
             slots.push_back({t.fileId, castlemist::model::detokenizeName64(t.token), t.uvIndex, t.uvAnimId});
             if (t.blitId && t.fileId) mat.blitSlots.push_back({t.fileId, castlemist::model::detokenizeName64(t.blitId)});

@@ -136,6 +136,8 @@ void build_skeleton(const ModelPreview& model) {
     g_has_skeleton = false;
     g_joints = model.joints;
     g_clips = model.animClips;
+    g_clip_uvs = model.animClipUvs;
+    g_clip_consts = model.animClipConsts;
     g_clip_index = -1;
     g_anim_time = 0.0f;
     g_anim_playing = false;
@@ -195,12 +197,18 @@ static bool curve_has_motion(const castlemist::granny::Curve& c) {
 // A clip has real motion if any transform curve is keyframed with varying values.
 // Mount/prop models embed only a static "zeropose"; character/boss/weapon models
 // embed many real keyframed clips that actually move the rig.
+// A clip that moves only material state (UVs, constants; clip_material_anim.h) counts too:
+// 564426's SandL slides its tentacles' mask and fades its cloud and poses no bone.
 bool animation_has_motion(int i) {
     if (i < 0 || i >= static_cast<int>(g_clips.size())) return false;
     for (const castlemist::granny::Track& tr : g_clips[i].tracks)
         if (curve_has_motion(tr.ori) || curve_has_motion(tr.pos) || curve_has_motion(tr.sca))
             return true;
-    return false;
+    const size_t c = static_cast<size_t>(i);
+    static const std::vector<ModelUvAnimCPU> kNoUvs;
+    static const std::vector<ModelMatConstAnimCPU> kNoConsts;
+    return castlemist::extract::clip_material_has_motion(c < g_clip_uvs.size() ? g_clip_uvs[c] : kNoUvs,
+                                                         c < g_clip_consts.size() ? g_clip_consts[c] : kNoConsts);
 }
 int first_motion_animation() {
     // Prefer a substantial clip: the static "zeropose" can carry a couple of

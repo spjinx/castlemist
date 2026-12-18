@@ -7,6 +7,7 @@
 #include "render_view_device.h"
 
 #include "castlemist/extract/model_types.h"
+#include "castlemist/native/gw2model.hpp"
 #include "castlemist/render/world_view.h"
 
 #include "detail/game_uniforms.h"
@@ -416,4 +417,96 @@ CM_TEST(world_game, unusable_game_material_falls_back) {
     v2.add_game_materials({{0u, nullptr}});
     v2.render(cam);
     CHECK_EQ(v2.stats().shaderNoShader, 1);
+}
+
+// ---- Clip-driven UV offsets and constants (clip_material_anim.h) ---------------------
+
+namespace {
+// The token32 a lowercase name packs to: the inverse of model::decodeToken23 (first
+// letter is the least significant base-23 digit).
+uint32_t token23(const std::string& name) {
+    static const std::string kAlpha = "abcdefghiklmnopvrstuwxy";
+    uint32_t v = 0;
+    for (size_t i = name.size(); i-- > 0;) v = v * 23u + static_cast<uint32_t>(kAlpha.find(name[i]));
+    return v + 0x30000000u;
+}
+}  // namespace
+
+// Without a clip the result is game_tex_transform_consts', byte for byte.
+CM_TEST(world_game, uv_transform_consts_without_a_clip_match_the_static_scroll) {
+    std::vector<GameShaderUniform> u = {{"TexTransform1A", 2, 0, 32, 1}, {"TexTransform1B", 2, 0, 48, 1},
+                                        {"TexTransform3A", 2, 0, 64, 1}, {"TexTransform3B", 2, 0, 80, 1}};
+    std::vector<ModelTexTransformCPU> tts = {scroll_entry(1, 0, -0.15f), scroll_entry(3, 0, 0)};
+    std::vector<GameConstOverride> a, b;
+    game_tex_transform_consts(u, tts, 2.0, a);
+    game_uv_transform_consts(u, tts, 2.0, nullptr, b);
+    CHECK_EQ(a.size(), b.size());
+    for (size_t i = 0; i < a.size() && i < b.size(); ++i) {
+        CHECK_EQ(a[i].byteOff, b[i].byteOff);
+        for (int q = 0; q < 4; ++q) CHECK_NEAR(a[i].value[q], b[i].value[q], 0.0f);
+    }
+    // An empty frame changes nothing either.
+    castlemist::extract::ClipMaterialFrame none;
+    b.clear();
+    game_uv_transform_consts(u, tts, 2.0, &none, b);
+    CHECK_EQ(a.size(), b.size());
+}
+
+// MODL 2155705's SandL drives UV2's U (type 3); a set that also scrolls adds the two;
+// the clip's offset is not wrapped.
+CM_TEST(world_game, uv_transform_consts_add_the_clip_offset_per_uv_set) {
+    std::vector<GameShaderUniform> u = {{"TexTransform1A", 2, 0, 0, 1}, {"TexTransform1B", 2, 0, 16, 1},
+                                        {"TexTransform2A", 2, 0, 32, 1}, {"TexTransform2B", 2, 0, 48, 1}};
+    castlemist::extract::ClipMaterialFrame f;
+    f.uvDriven = (1 << 2) | (1 << 1) | (1 << 5);   // set 5: the shader has no pair, nothing written
+    f.uvOffset[2][0] = 1.0f;
+    f.uvOffset[1][1] = -0.5f;
+    std::vector<GameConstOverride> out;
+    game_uv_transform_consts(u, {scroll_entry(1, 0, 0.25f)}, 1.0, &f, out);
+    CHECK_EQ(out.size(), size_t{4});
+    for (const auto& o : out) {
+        if (o.byteOff == 0) { CHECK_NEAR(o.value[0], 1.0f, 0.0f); CHECK_NEAR(o.value[2], 0.0f, 0.0f); }
+        if (o.byteOff == 16) { CHECK_NEAR(o.value[1], 1.0f, 0.0f); CHECK_NEAR(o.value[2], -0.25f, 1e-6f); }
+        if (o.byteOff == 32) CHECK_NEAR(o.value[2], 1.0f, 0.0f);   // 1.0, not frac(1.0) = 0
+        if (o.byteOff == 48) CHECK_NEAR(o.value[2], 0.0f, 0.0f);
+    }
+}
+
+// MODL 2155705's cloud (materialId 21) animates glow / opacity / modcol ...: each binds
+// to the material uniform its token decodes to, in either stage; engine uniforms never.
+CM_TEST(world_game, clip_const_slots_bind_by_decoded_name_and_win_over_the_material) {
+    CHECK_EQ(castlemist::model::decodeToken23(token23("glow")), std::string("glow"));
+    std::vector<GameShaderUniform> vs = {{"World", 4, 0, 0, 4}, {"glow", 2, 0, 64, 1}};
+    std::vector<GameShaderUniform> ps = {{"s_mask", 0, 2, 0, 1}, {"glow", 2, 1, 0, 1},
+                                         {"opacity", 2, 1, 16, 1}, {"stafreq", 2, 1, 32, 1}};
+    const uint32_t glow = token23("glow"), opacity = token23("opacity"), stafrev = token23("stafrev"),
+                   world = token23("world"), missing = token23("nothere");
+    std::vector<GameClipConstSlot> slots;
+    game_clip_const_slots(vs, ps, {glow, opacity, stafrev, world, missing}, slots);
+    CHECK_EQ(slots.size(), size_t{4});   // glow x2, opacity, stafreq; not World, not nothere
+    int glowVs = 0, glowPs = 0;
+    for (const auto& s : slots) {
+        if (s.token == glow && !s.pixel) { ++glowVs; CHECK_EQ(s.byteOff, 64); }
+        if (s.token == glow && s.pixel) { ++glowPs; CHECK_EQ(s.byteOff, 0); }
+        if (s.token == stafrev) CHECK_EQ(s.byteOff, 32);   // q is read as v
+        CHECK(s.token != world);
+    }
+    CHECK_EQ(glowVs, 1);
+    CHECK_EQ(glowPs, 1);
+
+    castlemist::extract::ClipMaterialFrame f;
+    f.consts.push_back({opacity, {0.25f, 0, 0, 0}});
+    f.consts.push_back({glow, {2.0f, 2.0f, 2.0f, 1.0f}});
+    std::vector<GameConstOverride> vsOv, psOv = {{16, {1.0f, 0, 0, 0}}};   // the material's own opacity
+    game_clip_const_overrides(slots, f, vsOv, psOv);
+    CHECK_EQ(vsOv.size(), size_t{1});
+    CHECK_EQ(psOv.size(), size_t{3});
+
+    GameVals v;
+    std::vector<uint8_t> buf(48, 0);
+    game_fill_cb(buf, ps, v, psOv);
+    float x[12];
+    std::memcpy(x, buf.data(), sizeof x);
+    CHECK_NEAR(x[0], 2.0f, 0.0f);    // glow
+    CHECK_NEAR(x[4], 0.25f, 0.0f);   // opacity: the clip's, appended last, wins
 }

@@ -96,9 +96,20 @@ static void render_game_copy(ID3D11Buffer* vbUse) {
     float tf = static_cast<float>(tsec);
     g_game_vals[kTime].assign({tf, tf, tf, tf});
 
+    // A material the clips animate takes the selected clip's state at the playhead, or the
+    // rest state with no clip selected (clip_material_anim.h). Its plan was resolved at load;
+    // the frame is re-evaluated only when the clip or the playhead changed (orbiting, effects
+    // and the LOD row's copies redraw at the same playhead).
+    const int clipNow = (g_clip_index >= 0 && g_clip_index < static_cast<int>(g_clips.size())) ? g_clip_index : -1;
+    const float clipT = clipNow >= 0 ? g_anim_time : 0.0f;
     for (auto& g : g_game_mats) {
         if (!g.ok) continue;
-        game_update_mat_cbs(g, g_game_vals, tsec);   // scrolls its UV sets by Time
+        if (g.clipAnimated && (g.clipFrameClip != clipNow || g.clipFrameTime != clipT)) {
+            castlemist::extract::eval_clip_material(g.clipPlan, g_clip_uvs, g_clip_consts, clipNow, clipT, g.clipFrame);
+            g.clipFrameClip = clipNow;
+            g.clipFrameTime = clipT;
+        }
+        game_update_mat_cbs(g, g_game_vals, tsec, g.clipAnimated ? &g.clipFrame : nullptr);   // scrolls its UV sets by Time
     }
 
     const float bf[4] = {0, 0, 0, 0};

@@ -155,6 +155,13 @@ struct ModelUvAnimCPU {
     castlemist::granny::Curve curve;
 };
 
+/// @brief One material texture a clip's uvAnim can move: its UV set (MatTexture::uvIndex)
+///        and MatTexture::uvAnimId (nonzero).
+struct ModelUvAnimBinding {
+    uint8_t uvIndex = 0;
+    uint8_t uvAnimId = 0;
+};
+
 /// @brief A model material as the reconstruction renderer needs it.
 struct ModelMaterialCPU {
     std::vector<ModelTexTransformCPU> texTransforms; ///< Copied as stored.
@@ -182,6 +189,11 @@ struct ModelMaterialCPU {
     ///        the clips' ModelUvAnimCPU entries with this id move its UVs (0 = none).
     uint8_t diffuseUvAnim = 0;
     uint8_t normalUvAnim = 0;
+    /// @brief Every texture of the material with a nonzero MatTexture::uvAnimId, in the
+    ///        material's texture order, decoded or not: the UV sets a clip's uvAnim moves
+    ///        (clip_material_anim.h). Unlike diffuseUvAnim / extraTextures this keeps the
+    ///        slots whose texture failed to load or names fileId 0.
+    std::vector<ModelUvAnimBinding> uvAnimBindings;
     /// @brief The UV channel of the material's `diffuse` / `normal` slot when that
     ///        slot names fileId 0, else -1. Character armor does this: the game
     ///        fills the slot at runtime with the character's composited armor

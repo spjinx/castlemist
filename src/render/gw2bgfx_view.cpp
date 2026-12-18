@@ -66,6 +66,7 @@ const std::string& last_status() { return kUnavailable; }
 #include <cmath>
 #include <cstdarg>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <map>
 #include <set>
@@ -78,7 +79,9 @@ const std::string& last_status() { return kUnavailable; }
 
 #include <xatlas.h>
 
+#include "castlemist/extract/clip_material_anim.h"
 #include "castlemist/extract/entry_extractor.h"
+#include "castlemist/extract/material_edit.h"
 #include "castlemist/extract/model_lod_view.h"
 #include "castlemist/format/struct_template.h"
 #include "castlemist/native/cmp_decompress_method0.hpp"
@@ -91,6 +94,7 @@ const std::string& last_status() { return kUnavailable; }
 #include "bgfx_draw.h"
 #include "gr_fvf.h"
 #include "gr_token.h"
+#include "gw2bgfx_order.h"
 #include "reversed_twins.h"
 
 using namespace gw2bgfx;
@@ -183,25 +187,31 @@ struct Callback : public bgfx::CallbackI {
     bool cacheRead(uint64_t, void*, uint32_t) override { return false; }
     void cacheWrite(uint64_t, const void*, uint32_t) override {}
     /// Writes the BGRA backbuffer bgfx hands back as a 32-bit BMP. Only ever
-    /// requested by save_screenshot(), the headless GW2_GAMESHOT hook.
+    /// requested by save_screenshot(), the headless GW2_GAMESHOT hook. Marks the shot
+    /// done only once the file is written and closed (shotOk: whether that worked); a
+    /// file it could not finish is removed, so nothing reads half a frame as a whole one.
     void screenShot(const char* path, uint32_t w, uint32_t h, uint32_t pitch, const void* data, uint32_t,
                     bool yflip) override {
+        shotOk = writeBmp(path, w, h, pitch, static_cast<const uint8_t*>(data), yflip);
+        if (!shotOk) std::remove(path);
         shotDone = true;
+    }
+    static bool writeBmp(const char* path, uint32_t w, uint32_t h, uint32_t pitch, const uint8_t* px, bool yflip) {
         FILE* f = std::fopen(path, "wb");
-        if (!f) return;
+        if (!f) return false;
         const uint32_t row = w * 4, img = row * h;
         uint8_t hdr[54] = {'B', 'M'};
         auto put32 = [&](int at, uint32_t v) { for (int i = 0; i < 4; ++i) hdr[at + i] = uint8_t(v >> (8 * i)); };
         put32(2, 54 + img); put32(10, 54); put32(14, 40); put32(18, w);
         put32(22, uint32_t(-int32_t(h)));  // negative height: rows top-down
         hdr[26] = 1; hdr[28] = 32; put32(34, img);
-        std::fwrite(hdr, 1, sizeof hdr, f);
-        const uint8_t* px = static_cast<const uint8_t*>(data);
-        for (uint32_t y = 0; y < h; ++y)
-            std::fwrite(px + size_t(yflip ? h - 1 - y : y) * pitch, 1, row, f);
-        std::fclose(f);
+        bool ok = std::fwrite(hdr, 1, sizeof hdr, f) == sizeof hdr;
+        for (uint32_t y = 0; ok && y < h; ++y)
+            ok = std::fwrite(px + size_t(yflip ? h - 1 - y : y) * pitch, 1, row, f) == row;
+        return std::fclose(f) == 0 && ok;
     }
     bool shotDone = false;
+    bool shotOk = false;
     void captureBegin(uint32_t, uint32_t, uint32_t, bgfx::TextureFormat::Enum, bool) override {}
     void captureEnd() override {}
     void captureFrame(const void*, uint32_t) override {}
@@ -216,6 +226,16 @@ struct Draw {
     std::vector<BgfxBlobUniform> vsU, psU;
     std::vector<std::pair<uint8_t, bgfx::TextureHandle>> textures;
     std::map<std::string, Vec4> matConsts;
+    /// @name Clip-driven material state (clip_material_anim.h)
+    /// @{
+    /// clipMat: this draw's entry in State::clipMats (its MODL material's plan and current
+    /// frame, shared by every draw of that material), -1 when no clip animates it.
+    /// vsClip / psClip, parallel to vsU / psU and resolved at load: what of that frame each
+    /// uniform takes -- -1 nothing, n / 8 + n TexTransform<n>A / B of a driven UV set n,
+    /// 16 + k the frame's k-th animated constant.
+    int clipMat = -1;
+    std::vector<int16_t> vsClip, psClip;
+    /// @}
 
     /// This geoset's MODL material index -- the same numbering
     /// ModelMaterialCPU::index uses, so bake_model_textures() can group draws
@@ -304,6 +324,12 @@ struct State {
     bool sizeDirty = false;
 
     std::vector<Draw> draws;
+    /// The order `draws` are drawn in (indices; gw2bgfx_order.h): bgfx's default sort with
+    /// the program handle replaced by where in the load the program was first made. render()
+    /// submits in it, skipping hidden draws; bake_model_textures() walks it too. View 0 and
+    /// the bake view are Sequential, so this IS the draw order -- not bgfx's default sort
+    /// itself, whose handle numbers depend on what was loaded before.
+    std::vector<uint32_t> drawOrder;
     /// Owned textures, by fileId, so a model swap can free them. The 1x1
     /// stand-ins are tracked separately and outlive individual models.
     std::map<uint32_t, bgfx::TextureHandle> texByFileId;
@@ -324,8 +350,15 @@ struct State {
     /// game_shader.cpp kRoleSceneDepth for why that is right for both readers.
     bgfx::TextureHandle texFarDepth = BGFX_INVALID_HANDLE;
     /// bgfx dedupes uniforms by name internally, but the host still needs a
-    /// handle per name to call setUniform. Kept for the device's lifetime.
-    std::map<std::string, bgfx::UniformHandle> uniforms;
+    /// handle per name to call setUniform. One per name the loaded model's shaders
+    /// declare, made by set_model() before it creates any shader (reserveUniform) and
+    /// released with the model (destroyDraws), so a name does not hold one of bgfx's
+    /// handles past the model that declared it. Never holds an invalid handle.
+    struct HostUniform {
+        bgfx::UniformHandle handle = BGFX_INVALID_HANDLE;
+        bgfx::UniformType::Enum type = bgfx::UniformType::Vec4;
+    };
+    std::map<std::string, HostUniform> uniforms;
 
     /// Bounding-sphere centre in the MODEL's own space, kept so the render-space
     /// centre can be re-derived whenever `base` changes. Storing only the mapped
@@ -388,6 +421,23 @@ struct State {
     /// filter castlemist::render's ModelPreview applies, so clip N means the
     /// same clip in both views and one UI selection can drive both.
     std::vector<castlemist::granny::Anim> clips;
+    /// Parallel to `clips`: what each animates on the materials (uvAnims / matConstAnims with
+    /// their tracks; extract::clip_material_tracks), as ModelPreview::animClipUvs / animClipConsts.
+    std::vector<std::vector<ModelUvAnimCPU>> clipUvs;
+    std::vector<std::vector<ModelMatConstAnimCPU>> clipConsts;
+    /// The clip the materials' rest state reads first (extract::rest_clip_index), -1 = none.
+    int restClip = -1;
+    /// One per MODL material (by ModelMaterialData index) the clips animate: its plan,
+    /// built at load, and its frame at (frameClip, frameTime), re-evaluated by render()
+    /// only when the clip or the playhead changes. Draw::clipMat indexes it.
+    struct ClipMat {
+        uint32_t materialIndex = 0;
+        castlemist::extract::ClipMaterialPlan plan;
+        castlemist::extract::ClipMaterialFrame frame;
+        int frameClip = -2;   // -2: not evaluated yet
+        float frameTime = 0.0f;
+    };
+    std::vector<ClipMat> clipMats;
     /// Parallel to `clips`: 0 = the model's own ANIM chunk, else the fileId of
     /// the imported animation bank the clip came from.
     std::vector<uint32_t> clipBank;
@@ -410,6 +460,12 @@ struct State {
     int rigidDraws = 0;
     /// @}
 
+    /// Debug: GW2_GAME11_TIME=<seconds> pins the `Time` uniform (read at each initialize), so
+    /// a headless shot of a material that animates by wall-clock time (the warclaw's
+    /// prismatic sheen) comes out the same on every run. Only a finite value >= 0 pins;
+    /// anything else is reported and ignored. Here, < 0 = not pinned: the wall clock.
+    float pinnedTime = -1.0f;
+
     std::string status;
 };
 State g;
@@ -420,18 +476,95 @@ std::vector<uint8_t> decomp(Gw2Dat& dat, uint32_t idx) {
     return castlemist::cmp::decode_entry(raw, e.compression_flag != 0);
 }
 
+bgfx::UniformType::Enum uniformType(const BgfxBlobUniform& u) {
+    if (u.isSampler())  return bgfx::UniformType::Sampler;
+    if (u.type() == 3)  return bgfx::UniformType::Mat3;
+    if (u.type() == 4)  return bgfx::UniformType::Mat4;
+    return bgfx::UniformType::Vec4;
+}
+
+const char* uniformTypeName(bgfx::UniformType::Enum t) {
+    switch (t) {
+        case bgfx::UniformType::Sampler: return "Sampler";
+        case bgfx::UniformType::Mat3:    return "Mat3";
+        case bgfx::UniformType::Mat4:    return "Mat4";
+        default:                         return "Vec4";
+    }
+}
+
+/// How many uniform handles a load may have in use: bgfx's own limit
+/// (BGFX_CONFIG_MAX_UNIFORMS), or less with GW2_GAME11_UNIFORM_LIMIT=<n> set -- a
+/// debug knob, read per load, so a test can run a load out of handles without
+/// first filling 512 of them.
+uint32_t uniformBudget() {
+    uint32_t budget = bgfx::getCaps()->limits.maxUniforms;
+    if (const char* lim = std::getenv("GW2_GAME11_UNIFORM_LIMIT"); lim && *lim) {
+        char* end = nullptr;
+        const unsigned long n = std::strtoul(lim, &end, 10);
+        if (end && *end == '\0' && n > 0) budget = std::min<uint32_t>(budget, (uint32_t)std::min(n, 65535ul));
+        else std::fprintf(stderr, "[gw2bgfx] GW2_GAME11_UNIFORM_LIMIT=%s ignored: not a positive integer\n", lim);
+    }
+    return budget;
+}
+
+/// Makes the host's handle for @p u, or checks the one already made for its name.
+/// Called for every uniform a draw's shaders declare BEFORE the shaders are made:
+/// bgfx makes each declared name again while parsing a shader and keeps whatever it
+/// gets, an invalid handle included, so a name has to be in hand by then -- after
+/// that, bgfx's own makes only add a reference. False, with @p why filled, when a
+/// new name would take the uniforms in use past @p budget or bgfx has no handle
+/// left, or when the name was already made as another type (bgfx asserts on that in
+/// a debug build and keeps the larger type in a release one, which would hand a
+/// matrix setter a vec4's worth of data). Uniforms freed since the last frame still
+/// count until bgfx's next frame frees them, so the first time a load runs short it
+/// flushes one frame (@p drained) and checks again.
+bool reserveUniform(const BgfxBlobUniform& u, uint32_t budget, bool& drained, std::string& why) {
+    const bgfx::UniformType::Enum type = uniformType(u);
+    auto it = g.uniforms.find(u.name);
+    if (it != g.uniforms.end()) {
+        if (it->second.type == type) return true;
+        why = "uniform '" + u.name + "' is declared as both " + uniformTypeName(it->second.type) + " and " +
+              uniformTypeName(type);
+        return false;
+    }
+    if (bgfx::getStats()->numUniforms >= budget && !drained) {
+        drained = true;
+        bgfx::touch(0);
+        bgfx::frame();
+    }
+    const uint32_t inUse = bgfx::getStats()->numUniforms;
+    bgfx::UniformHandle h = BGFX_INVALID_HANDLE;
+    if (inUse < budget) h = bgfx::createUniform(u.name.c_str(), type, std::max<uint8_t>(1, u.num));
+    if (!bgfx::isValid(h)) {
+        why = "out of uniform handles at '" + u.name + "' (" + std::to_string(inUse) + " of " +
+              std::to_string(budget) + " in use)";
+        return false;
+    }
+    g.uniforms[u.name] = State::HostUniform{h, type};
+    return true;
+}
+
+/// The handle set_model() reserved for @p u's name, or an invalid one (which every
+/// caller skips) for a name it did not: the draw loops never make a uniform.
 bgfx::UniformHandle uniformFor(const BgfxBlobUniform& u) {
     auto it = g.uniforms.find(u.name);
-    if (it != g.uniforms.end()) return it->second;
+    return it != g.uniforms.end() ? it->second.handle : bgfx::UniformHandle BGFX_INVALID_HANDLE;
+}
 
-    bgfx::UniformType::Enum type = bgfx::UniformType::Vec4;
-    if (u.isSampler())      type = bgfx::UniformType::Sampler;
-    else if (u.type() == 3) type = bgfx::UniformType::Mat3;
-    else if (u.type() == 4) type = bgfx::UniformType::Mat4;
+void releaseUniforms() {
+    for (auto& kv : g.uniforms)
+        if (bgfx::isValid(kv.second.handle)) bgfx::destroy(kv.second.handle);
+    g.uniforms.clear();
+}
 
-    bgfx::UniformHandle h = bgfx::createUniform(u.name.c_str(), type, std::max<uint8_t>(1, u.num));
-    g.uniforms[u.name] = h;
-    return h;
+/// The value of a uniform a draw has nothing for: zeros, as the Shader view's cbuffers
+/// start out (game_fill_cb). A bgfx uniform not set for a draw keeps whatever was set
+/// last, by any draw -- of this model, or of the one loaded before -- so leaving it
+/// unset would make the picture depend on what came before. Sized for the largest
+/// uniform bgfx can hold under this name (255 Mat4s), whichever type it settled on.
+void setUniformZero(bgfx::UniformHandle h, const BgfxBlobUniform& u) {
+    static const std::vector<float> zeros(255 * 16, 0.0f);
+    if (bgfx::isValid(h)) bgfx::setUniform(h, zeros.data(), std::max<uint16_t>(1, u.num));
 }
 
 void destroyDraws() {
@@ -442,6 +575,9 @@ void destroyDraws() {
         if (bgfx::isValid(d.program)) bgfx::destroy(d.program);
     }
     g.draws.clear();
+    g.drawOrder.clear();
+    // After the programs: their shaders hold references of their own to the same names.
+    releaseUniforms();
     // Textures are shared between draws via the fileId cache, so they are freed
     // here rather than per draw. The 1x1 stand-ins are not in this map.
     for (auto& kv : g.texByFileId)
@@ -455,6 +591,10 @@ void destroyDraws() {
     g.poseBones.clear();
     g.skel = mdl::Skeleton{};
     g.clips.clear();
+    g.clipUvs.clear();
+    g.clipConsts.clear();
+    g.restClip = -1;
+    g.clipMats.clear();
     g.clipBank.clear();
     g.clipFaults.clear();
     g.trackByName.clear();
@@ -557,6 +697,16 @@ bool initialize(HWND target_window) {
     }
     bgfx::setViewClear(0, BGFX_CLEAR_COLOR | BGFX_CLEAR_DEPTH, 0x20242bff, 1.0f, 0);
     bgfx::setViewRect(0, 0, 0, uint16_t(g.width), uint16_t(g.height));
+    // Draw in the order render() submits (State::drawOrder). The default mode sorts by
+    // program handle, whose numbers depend on what loaded before (gw2bgfx_order.h).
+    bgfx::setViewMode(0, bgfx::ViewMode::Sequential);
+    g.pinnedTime = -1.0f;   // a pin from an earlier initialize does not outlive its shutdown
+    if (const char* pt = std::getenv("GW2_GAME11_TIME"); pt && *pt) {
+        char* end = nullptr;
+        const float t = std::strtof(pt, &end);
+        if (end && *end == '\0' && std::isfinite(t) && t >= 0.0f) g.pinnedTime = t;
+        else std::fprintf(stderr, "[gw2bgfx] GW2_GAME11_TIME=%s ignored: not a finite number of seconds >= 0\n", pt);
+    }
 
     // Shared stand-ins for engine globals we have no offline source for. White
     // at gSs15 means "unshadowed"; the reflection cube is neutral grey, not
@@ -606,9 +756,6 @@ bool initialize(HWND target_window) {
 void shutdown() {
     if (!g.inited) return;
     destroyDraws();
-    for (auto& kv : g.uniforms)
-        if (bgfx::isValid(kv.second)) bgfx::destroy(kv.second);
-    g.uniforms.clear();
     if (bgfx::isValid(g.texWhite)) bgfx::destroy(g.texWhite);
     if (bgfx::isValid(g.texCube)) bgfx::destroy(g.texCube);
     if (bgfx::isValid(g.texLightBuf)) bgfx::destroy(g.texLightBuf);
@@ -625,10 +772,11 @@ void shutdown() {
 bool save_screenshot(const char* path) {
     if (!g.inited || !path) return false;
     g_callback.shotDone = false;
+    g_callback.shotOk = false;
     bgfx::requestScreenShot(BGFX_INVALID_HANDLE, path);
     // The backbuffer is read back a frame or two after the request.
     for (int i = 0; i < 6 && !g_callback.shotDone; ++i) render();
-    return g_callback.shotDone;
+    return g_callback.shotDone && g_callback.shotOk;
 }
 
 void on_resize(int width, int height) {
@@ -730,9 +878,16 @@ void set_playing(bool playing) {
 }
 bool is_playing() { return g.playing; }
 
+// True when the selected clip moves something here: the rig, or material state (a clip of a
+// model with no rig, like 564426's SandL, still slides UVs and fades constants).
+bool clip_moves_materials(int clip) {
+    if (clip < 0 || clip >= (int)g.clipUvs.size()) return false;
+    return !g.clipUvs[clip].empty() || (clip < (int)g.clipConsts.size() && !g.clipConsts[clip].empty());
+}
+
 bool is_animating() {
     return g.playing && g.clipIndex >= 0 && g.clipIndex < (int)g.clips.size() &&
-           !g.poseBones.empty();
+           (!g.poseBones.empty() || clip_moves_materials(g.clipIndex));
 }
 
 const std::string& last_status() { return g.status; }
@@ -834,35 +989,50 @@ bool set_model(Gw2Dat& dat, uint32_t mft_index, std::string& error) {
     // valid ones matches ModelPreview's filter, which is what keeps clip
     // indices identical between this view and castlemist::render.
     //
-    // Skipped entirely without a rig. Decoding is not cheap -- a boss's ANIM
-    // chunk is 1.78 MB over 10 clips, and set_model runs on the UI thread inside
-    // WM_PAINT -- and with no bones there is nothing any of it could pose.
-    // Plenty of rigged-looking assets land here: an armour piece keeps its bone
-    // bindings but references no skeleton, because the character assembly
-    // supplies one at runtime.
+    // Skipped without a rig unless a clip animates material state (uvAnimData /
+    // matConstAnim: 564426's tentacles and cloud). Decoding is not cheap -- a boss's
+    // ANIM chunk is 1.78 MB over 10 clips, and set_model runs on the UI thread inside
+    // WM_PAINT -- and a rig-less model whose clips touch no material has nothing any of
+    // it could move. Plenty of rigged-looking assets land here: an armour piece keeps its
+    // bone bindings but references no skeleton, because the character assembly supplies
+    // one at runtime. When it decodes, it decodes every clip, so the indices still match
+    // ModelPreview's.
     //
-    // Before decoding, follow the model's external animation banks. A rigged
+    // Before deciding, follow the model's external animation banks. A rigged
     // MODL typically carries one static zeropose and names the files holding
     // its actual locomotion in ModelFileAnimationBank.imports; skipping them is
-    // why a character used to load with a rig and nothing to play.
-    if (!g.skel.bones.empty()) {
+    // why a character used to load with a rig and nothing to play. A rig-less
+    // model's material tracks can live only in a bank too, so a model that names
+    // any is followed whatever its rig, as ModelPreview does (model_preview.cpp
+    // resolves every model's imports): only then is it known whether a clip moves
+    // a material. That read is one bank file per import, without the decode.
+    const bool rigged = !g.skel.bones.empty();
+    if (rigged || !model.anim.imports.empty())
         mdl::resolveAnimImports(model, tpl, [&](uint32_t fileId) {
             std::vector<uint8_t> bytes;
             uint32_t base = get_by_base_id(dat, fileId);
             if (base && base - 1 < dat.mft_data_list.size()) bytes = decomp(dat, base - 1);
             return bytes;
         });
+    if (rigged || castlemist::extract::clips_touch_materials(model.anim.clips)) {
         // granny::decodeClips is the decode ModelPreview uses too (decodeClip per
         // clip, malformed ones split out), so the playable list and its order are
         // the same in both views. A malformed clip is not dropped silently: its
         // token, bank and fault go to clipFaults and the status line.
         castlemist::granny::DecodedClips decoded = castlemist::granny::decodeClips(model.anim.clips);
         for (size_t i = 0; i < decoded.playable.size(); ++i) {
+            const mdl::AnimClip& src = model.anim.clips[decoded.source[i]];
+            std::vector<ModelUvAnimCPU> uvs;
+            std::vector<ModelMatConstAnimCPU> consts;
+            castlemist::extract::clip_material_tracks(src, decoded.playable[i], uvs, consts);
+            g.clipUvs.push_back(std::move(uvs));
+            g.clipConsts.push_back(std::move(consts));
             g.clips.push_back(std::move(decoded.playable[i]));
-            g.clipBank.push_back(model.anim.clips[decoded.source[i]].bankFileId);
+            g.clipBank.push_back(src.bankFileId);
         }
         for (const castlemist::granny::ClipFault& f : decoded.faults)
             g.clipFaults.push_back(castlemist::granny::describe(f));
+        g.restClip = castlemist::extract::rest_clip_index(g.clips);
     }
 
     // boneBindings token64 -> skeleton index, via the engine's own bone-name
@@ -990,8 +1160,16 @@ bool set_model(Gw2Dat& dat, uint32_t mft_index, std::string& error) {
 
     std::map<uint32_t, AmatPackage> amatByMaterial;
     int skipped = 0;
+    // Passes selected but not built: a shader or program bgfx would not make, or no
+    // vertex/index buffer handle left. The load still draws the rest, and says so.
+    int brokenPasses = 0;
+    // Uniform handles this load may use, and whether it has flushed a frame to get back
+    // the ones the previous model freed (reserveUniform).
+    const uint32_t uniformLimit = uniformBudget();
+    bool uniformsDrained = false;
 
-    for (const mdl::GeosetRaw& gs : geosets) {
+    for (size_t gi = 0; gi < geosets.size(); ++gi) {
+        const mdl::GeosetRaw& gs = geosets[gi];
         if (gs.vertexBytes.empty() || gs.indices.empty()) { ++skipped; continue; }
 
         bgfx::VertexLayout layout = grFvfBuildVertexLayout(gs.fvf);
@@ -1082,18 +1260,32 @@ bool set_model(Gw2Dat& dat, uint32_t mft_index, std::string& error) {
             const AmatShaderBinary& vsBin = pkg.shaders[sel.vertexShaderIndex].dx11Shader;
             const AmatShaderBinary& psBin = pkg.shaders[sel.pixelShaderIndex].dx11Shader;
 
-            bgfx::ShaderHandle vsh = bgfx::createShader(bgfx::copy(vsBin.data.data(), (uint32_t)vsBin.data.size()));
-            bgfx::ShaderHandle fsh = bgfx::createShader(bgfx::copy(psBin.data.data(), (uint32_t)psBin.data.size()));
-            if (!bgfx::isValid(vsh) || !bgfx::isValid(fsh)) continue;
-
+            // Every uniform the pair declares gets its host handle first (reserveUniform):
+            // a load that runs out stops here, before bgfx parses a shader into an invalid one.
             Draw d;
-            d.program = bgfx::createProgram(vsh, fsh, true);
-            if (!bgfx::isValid(d.program)) continue;
-
             d.vsU = parseBgfxBlobUniforms(vsBin.data);
             d.psU = parseBgfxBlobUniforms(psBin.data);
-            for (const auto& u : d.vsU) uniformFor(u);
-            for (const auto& u : d.psU) uniformFor(u);
+            for (const auto* us : {&d.vsU, &d.psU})
+                for (const auto& u : *us) {
+                    std::string why;
+                    if (reserveUniform(u, uniformLimit, uniformsDrained, why)) continue;
+                    destroyDraws();
+                    error = "Game 1:1 cannot load this model: " + why + ", at geoset " + std::to_string(gi) +
+                            " pass " + std::to_string(passIdx);
+                    g.status = error;
+                    std::fprintf(stderr, "[gw2bgfx] %s\n", error.c_str());
+                    return false;
+                }
+
+            bgfx::ShaderHandle vsh = bgfx::createShader(bgfx::copy(vsBin.data.data(), (uint32_t)vsBin.data.size()));
+            bgfx::ShaderHandle fsh = bgfx::createShader(bgfx::copy(psBin.data.data(), (uint32_t)psBin.data.size()));
+            // The program keeps references of its own; the load's are dropped either way.
+            // Not createProgram(.., true): that gives the shaders up on some failures
+            // (no program handle left) and not on others (a pair that does not link).
+            if (bgfx::isValid(vsh) && bgfx::isValid(fsh)) d.program = bgfx::createProgram(vsh, fsh, false);
+            if (bgfx::isValid(vsh)) bgfx::destroy(vsh);
+            if (bgfx::isValid(fsh)) bgfx::destroy(fsh);
+            if (!bgfx::isValid(d.program)) { ++brokenPasses; continue; }
 
             // Which registers the pixel shader declares as cubes -- read from its
             // DXBC, since GW2's blobs leave the uniform texInfo at 0.
@@ -1137,6 +1329,53 @@ bool set_model(Gw2Dat& dat, uint32_t mft_index, std::string& error) {
                         if (mdl::canonicalTokenName23(u.name) == name) d.matConsts[u.name] = v;
             }
 
+            // What the clips animate on this material: one plan per MODL material, shared by
+            // its draws (passes), and which of this draw's uniforms take what of its frame.
+            d.clipMat = -1;
+            d.vsClip.clear();
+            d.psClip.clear();
+            if (const std::vector<ModelUvAnimBinding> bindings = castlemist::extract::uv_anim_bindings(*mat);
+                castlemist::extract::material_has_clip_anims(g.clipUvs, g.clipConsts, mat->materialId, bindings)) {
+                for (size_t ci = 0; ci < g.clipMats.size(); ++ci)
+                    if (g.clipMats[ci].materialIndex == gs.materialIndex) { d.clipMat = (int)ci; break; }
+                if (d.clipMat < 0) {
+                    State::ClipMat cm;
+                    cm.materialIndex = gs.materialIndex;
+                    cm.plan = castlemist::extract::build_clip_material_plan(g.clipUvs, g.clipConsts, g.restClip,
+                                                                           mat->materialId, bindings);
+                    if (cm.plan.animated()) {
+                        d.clipMat = (int)g.clipMats.size();
+                        g.clipMats.push_back(std::move(cm));
+                    }
+                }
+            }
+            if (d.clipMat >= 0) {
+                const castlemist::extract::ClipMaterialPlan& plan = g.clipMats[(size_t)d.clipMat].plan;
+                std::vector<std::string> constNames;   // decoded once per draw, by frame index
+                for (const auto& c : plan.rest.consts) constNames.push_back(tokenDecode32(c.token));
+                auto codes = [&](const std::vector<BgfxBlobUniform>& us, std::vector<int16_t>& out) {
+                    out.assign(us.size(), -1);
+                    for (size_t i = 0; i < us.size(); ++i) {
+                        const BgfxBlobUniform& u = us[i];
+                        if (u.isSampler()) continue;
+                        // TexTransform<n>A / B of a UV set the clips drive.
+                        if (u.name.size() == 14 && u.name.compare(0, 12, "TexTransform") == 0 && u.name[12] >= '0' &&
+                            u.name[12] < '0' + castlemist::extract::kClipUvSets && (u.name[13] == 'A' || u.name[13] == 'B')) {
+                            const int n = u.name[12] - '0';
+                            if (plan.rest.uvDriven >> n & 1u) out[i] = (int16_t)((u.name[13] == 'B' ? 8 : 0) + n);
+                            continue;
+                        }
+                        // An animated constant, matched as the MODL constants above.
+                        if (castlemist::extract::is_engine_uniform(u.name)) continue;
+                        const std::string canon = mdl::canonicalTokenName23(u.name);
+                        for (size_t k = 0; k < constNames.size(); ++k)
+                            if (!constNames[k].empty() && constNames[k] == canon) { out[i] = (int16_t)(16 + k); break; }
+                    }
+                };
+                codes(d.vsU, d.vsClip);
+                codes(d.psU, d.psClip);
+            }
+
             GrSurfaceState surf;
             surf.materialToken = effectToken;
             // NOT mat->materialFlags. That is ModelMaterialDataV*::materialFlags, a
@@ -1162,6 +1401,17 @@ bool set_model(Gw2Dat& dat, uint32_t mft_index, std::string& error) {
             surfTwoSided.materialFlags = 0x4000u;
             d.stateTwoSided = grComposeDrawState(*sel.effect, passIdx, surfTwoSided).state;
 
+            const bgfx::Memory* vmem = bgfx::copy(gs.vertexBytes.data(), (uint32_t)gs.vertexBytes.size());
+            d.vb = bgfx::createVertexBuffer(vmem, layout);
+            d.ib = bgfx::createIndexBuffer(bgfx::copy(gs.indices.data(), (uint32_t)(gs.indices.size() * 2)));
+            if (!bgfx::isValid(d.vb) || !bgfx::isValid(d.ib)) {   // out of buffer handles
+                if (bgfx::isValid(d.vb)) bgfx::destroy(d.vb);
+                if (bgfx::isValid(d.ib)) bgfx::destroy(d.ib);
+                bgfx::destroy(d.program);
+                ++brokenPasses;
+                continue;
+            }
+
             d.skinned = skinned;
             d.rigidBone = rigidBone;
             // Only the vertex-indexed path reads the slot table; a rigid draw has
@@ -1174,10 +1424,6 @@ bool set_model(Gw2Dat& dat, uint32_t mft_index, std::string& error) {
             d.vertexBytes = gs.vertexBytes;
             d.layout = layout;
             d.meshFlags = gs.flags;
-
-            const bgfx::Memory* vmem = bgfx::copy(gs.vertexBytes.data(), (uint32_t)gs.vertexBytes.size());
-            d.vb = bgfx::createVertexBuffer(vmem, layout);
-            d.ib = bgfx::createIndexBuffer(bgfx::copy(gs.indices.data(), (uint32_t)(gs.indices.size() * 2)));
             d.indexCount = (uint32_t)gs.indices.size();
             // Reversed pairs first, so each half of the forced-two-sided draw is one
             // contiguous slice (see Draw::pairedIndexCount). Only worth sorting when
@@ -1251,10 +1497,26 @@ bool set_model(Gw2Dat& dat, uint32_t mft_index, std::string& error) {
             if (g.draws[i].hidden) ++hiddenDraws;
         }
     }
+    // The submission order, fixed now (gw2bgfx_order.h). Both cull variants of a draw share
+    // its blend and alpha-reference bits, so the two-sided toggle does not change it. A
+    // program handle stands for its shader pair here only: bgfx gives a draw whose pair is
+    // already made the same program, and every handle stays alive as long as the model.
+    {
+        std::vector<uint8_t> rank;
+        std::vector<uint32_t> program;
+        for (const Draw& d : g.draws) {
+            rank.push_back(castlemist::render::gw2bgfx_blend_rank(
+                (uint8_t)((d.state & BGFX_STATE_BLEND_MASK) >> BGFX_STATE_BLEND_SHIFT),
+                (uint8_t)((d.state & BGFX_STATE_ALPHA_REF_MASK) >> BGFX_STATE_ALPHA_REF_SHIFT)));
+            program.push_back(d.program.idx);
+        }
+        g.drawOrder = castlemist::render::gw2bgfx_draw_order(rank, program);
+    }
 
     char buf[256];
-    std::snprintf(buf, sizeof(buf), "%zu draws from %zu geosets%s%s%s", g.draws.size(), geosets.size(),
+    std::snprintf(buf, sizeof(buf), "%zu draws from %zu geosets%s%s%s%s", g.draws.size(), geosets.size(),
                   skipped ? (" (" + std::to_string(skipped) + " skipped)").c_str() : "",
+                  brokenPasses ? (", " + std::to_string(brokenPasses) + " passes not built").c_str() : "",
                   hiddenDraws ? (", " + std::to_string(hiddenDraws) + " stand-in draws hidden").c_str() : "",
                   g.skel.bones.empty()
                       ? (g.clips.empty() ? "" : " -- clips present but no rig in this file")
@@ -1351,30 +1613,47 @@ void render() {
     // the bind pose too: `InverseBind * BindWorld` is identity, so a bind-pose
     // slot must upload `world`, NOT identity.
     // ------------------------------------------------------------------
-    const bool posed = (g.clipIndex >= 0 && g.clipIndex < (int)g.clips.size() && !g.poseBones.empty());
-    if (posed) {
+    const bool clipOn = g.clipIndex >= 0 && g.clipIndex < (int)g.clips.size();
+    const bool posed = clipOn && !g.poseBones.empty();
+    float clipT = g.animTime;   // the playhead: poses the rig and drives the clip's material state
+    if (clipOn) {
         const castlemist::granny::Anim& clip = g.clips[g.clipIndex];
         if (g.playing) {
             const uint64_t now = GetTickCount64();
             if (g.lastTickMs != 0 && now > g.lastTickMs)
                 g.animTime += float(now - g.lastTickMs) * 0.001f;
             g.lastTickMs = now;
+            // Playing wraps, so a clip loops instead of freezing on its last key.
+            // granny_anim.hpp's sampler replicates boundary knots and does not loop
+            // by itself -- that is a playback decision, not a curve one. Wrapped in
+            // place (as the Shader view does), so a pause keeps a time inside the clip.
+            if (clip.duration > 1e-6f && g.animTime > clip.duration) g.animTime = std::fmod(g.animTime, clip.duration);
         }
-        // Wrap rather than clamp, so a clip loops instead of freezing on its
-        // last key. granny_anim.hpp's sampler replicates boundary knots and does
-        // not loop by itself -- that is a playback decision, not a curve one.
-        float t = g.animTime;
-        if (clip.duration > 1e-6f) {
-            t = std::fmod(t, clip.duration);
-            if (t < 0.0f) t += clip.duration;
+        // A scrubbed time is held in range: its end (the last key) stays reachable.
+        clipT = std::clamp(g.animTime, 0.0f, std::max(clip.duration, 0.0f));
+    }
+    if (posed) castlemist::granny::composePose(g.poseBones, &g.clips[g.clipIndex], clipT, g.pose, &g.trackByName);
+    // Each clip-animated material's state at the playhead, evaluated once here for all of its
+    // draws, and only when the clip or the playhead moved since the last frame (orbiting and
+    // effect repaints keep the cached frame).
+    {
+        const int clipNow = clipOn ? g.clipIndex : -1;
+        const float clipTNow = clipOn ? clipT : 0.0f;
+        for (State::ClipMat& cm : g.clipMats) {
+            if (cm.frameClip == clipNow && cm.frameTime == clipTNow) continue;
+            castlemist::extract::eval_clip_material(cm.plan, g.clipUvs, g.clipConsts, clipNow, clipTNow, cm.frame);
+            cm.frameClip = clipNow;
+            cm.frameTime = clipTNow;
         }
-        castlemist::granny::composePose(g.poseBones, &clip, t, g.pose, &g.trackByName);
     }
 
     // Scratch for one draw's palette, reused across draws and frames.
     std::vector<float> palette;
 
-    for (const Draw& d : g.draws) {
+    // In State::drawOrder, which is the draw order (view 0 is Sequential): as bgfx's default
+    // sort puts the draws on a fresh device.
+    for (const uint32_t di : g.drawOrder) {
+        const Draw& d = g.draws[di];
         if (d.hidden) continue;   // a LOD stand-in over the full-detail geosets
         // --------------------------------------------------------------
         // This draw's own world matrix.
@@ -1388,6 +1667,10 @@ void render() {
         // AnimatedWorld * world -- so an unposed or unattached draw falls back
         // to plain `g.world` and nothing moves.
         // --------------------------------------------------------------
+        // The draw's clip-driven values (TexTransform<n>A/B, animated constants), or null.
+        const castlemist::extract::ClipMaterialFrame* clipFrame =
+            d.clipMat >= 0 && d.clipMat < (int)g.clipMats.size() ? &g.clipMats[(size_t)d.clipMat].frame : nullptr;
+
         float drawWorldT[16], drawWorldViewT[16];
         if (posed && d.rigidBone >= 0 && d.rigidBone < (int)g.pose.size()) {
             float sk[16], dw[16], dwv[16];
@@ -1401,10 +1684,12 @@ void render() {
             std::memcpy(drawWorldViewT, worldViewT, sizeof drawWorldViewT);
         }
 
-        auto setAll = [&](const std::vector<BgfxBlobUniform>& list) {
-            for (const auto& u : list) {
+        auto setAll = [&](const std::vector<BgfxBlobUniform>& list, const std::vector<int16_t>& clipCodes) {
+            for (size_t ui = 0; ui < list.size(); ++ui) {
+                const BgfxBlobUniform& u = list[ui];
                 if (u.isSampler()) continue;
                 bgfx::UniformHandle h = uniformFor(u);
+                if (!bgfx::isValid(h)) continue;
                 if (u.name == "ViewProjection") { bgfx::setUniform(h, viewProjT); continue; }
                 if (u.name == "World")          { bgfx::setUniform(h, drawWorldT); continue; }
                 if (u.name == "WorldView")      { bgfx::setUniform(h, drawWorldViewT); continue; }
@@ -1473,10 +1758,28 @@ void render() {
                     continue;
                 }
                 if (u.name == "Time") {
-                    const float t = float(GetTickCount64() % 100000) * 0.001f;
+                    const float t = g.pinnedTime >= 0.0f ? g.pinnedTime : float(GetTickCount64() % 100000) * 0.001f;
                     const float v[4] = {t, t, t, t};
                     bgfx::setUniform(h, v);
                     continue;
+                }
+                // The clip's value wins over a live edit and the material's own, as in the
+                // Shader view (game_update_mat_cbs). A = (1, 0, offU, 0), B = (0, 1, offV, 0):
+                // the identity kEngineUniforms holds, moved (render/detail/game_uniforms.h
+                // game_uv_transform_consts; this surface has no static scroll).
+                if (clipFrame && ui < clipCodes.size() && clipCodes[ui] >= 0) {
+                    const int code = clipCodes[ui];
+                    if (code < 16) {
+                        const int n = code & 7;
+                        const float a[4] = {1, 0, clipFrame->uvOffset[n][0], 0};
+                        const float b[4] = {0, 1, clipFrame->uvOffset[n][1], 0};
+                        bgfx::setUniform(h, code < 8 ? a : b);
+                        continue;
+                    }
+                    if ((size_t)(code - 16) < clipFrame->consts.size()) {
+                        bgfx::setUniform(h, clipFrame->consts[(size_t)(code - 16)].value);
+                        continue;
+                    }
                 }
                 auto ov = g.overrides.find(u.name);
                 if (ov != g.overrides.end()) { bgfx::setUniform(h, ov->second.v); continue; }
@@ -1484,16 +1787,18 @@ void render() {
                 if (mc != d.matConsts.end()) { bgfx::setUniform(h, mc->second.v); continue; }
                 auto eg = kEngineUniforms.find(u.name);
                 if (eg != kEngineUniforms.end()) { bgfx::setUniform(h, eg->second.v); continue; }
+                setUniformZero(h, u);
             }
         };
-        setAll(d.vsU);
-        setAll(d.psU);
+        setAll(d.vsU, d.vsClip);
+        setAll(d.psU, d.psClip);
 
         for (size_t i = 0; i < d.textures.size(); ++i) {
             const uint8_t slot = d.textures[i].first;
             for (const auto& u : d.psU) {
                 if (!u.isSampler() || u.regIndex != slot) continue;
-                bgfx::setTexture(slot, uniformFor(u), d.textures[i].second);
+                if (const bgfx::UniformHandle sh = uniformFor(u); bgfx::isValid(sh))
+                    bgfx::setTexture(slot, sh, d.textures[i].second);
                 break;
             }
         }
@@ -1568,9 +1873,11 @@ bool bake_model_textures(ModelPreview& model) {
     // Group this view's own draws by MODL material index, so a material with
     // several geosets (common -- Jormag's hide materials span multiple) bakes
     // all of them into the same target.
+    // In State::drawOrder: the bake view has no depth test, so the order decides which
+    // triangle lands where two overlap, and it is the order the model view draws in.
     std::map<uint32_t, std::vector<const Draw*>> byMaterial;
-    for (const Draw& d : g.draws)
-        if (d.passIndex == 0) byMaterial[d.materialIndex].push_back(&d);
+    for (const uint32_t di : g.drawOrder)
+        if (g.draws[di].passIndex == 0) byMaterial[g.draws[di].materialIndex].push_back(&g.draws[di]);
 
     // Snapshot every diffuseTex an in-use material references BEFORE any
     // baking starts. GW2 materials that share one diffuseTex are not
@@ -1658,6 +1965,9 @@ bool bake_model_textures(ModelPreview& model) {
         bgfx::setViewFrameBuffer(kBakeView, fb);
         bgfx::setViewRect(kBakeView, 0, 0, w, h);
         bgfx::setViewClear(kBakeView, BGFX_CLEAR_COLOR, 0x000000ff);
+        // No depth test here, so the order decides which triangle lands: submit order, not
+        // bgfx's default program-handle sort (gw2bgfx_order.h).
+        bgfx::setViewMode(kBakeView, bgfx::ViewMode::Sequential);
 
         std::vector<bgfx::VertexBufferHandle> scratchVb; // destroyed after this texture's submits
 
@@ -1677,6 +1987,7 @@ bool bake_model_textures(ModelPreview& model) {
                 for (const auto& u : list) {
                     if (u.isSampler()) continue;
                     bgfx::UniformHandle uh = uniformFor(u);
+                    if (!bgfx::isValid(uh)) continue;
                     if (u.name == "ViewProjection" || u.name == "World" || u.name == "WorldView" ||
                         u.name == "View") {
                         bgfx::setUniform(uh, identity);
@@ -1698,6 +2009,7 @@ bool bake_model_textures(ModelPreview& model) {
                     if (mc != d.matConsts.end()) { bgfx::setUniform(uh, mc->second.v); continue; }
                     auto eg = kEngineUniforms.find(u.name);
                     if (eg != kEngineUniforms.end()) { bgfx::setUniform(uh, eg->second.v); continue; }
+                    setUniformZero(uh, u);
                 }
             };
             setAll(d.vsU);
@@ -1707,7 +2019,8 @@ bool bake_model_textures(ModelPreview& model) {
                 const uint8_t slot = d.textures[i].first;
                 for (const auto& u : d.psU) {
                     if (!u.isSampler() || u.regIndex != slot) continue;
-                    bgfx::setTexture(slot, uniformFor(u), d.textures[i].second);
+                    if (const bgfx::UniformHandle sh = uniformFor(u); bgfx::isValid(sh))
+                        bgfx::setTexture(slot, sh, d.textures[i].second);
                     break;
                 }
             }
@@ -1983,6 +2296,9 @@ bool bake_model_atlas(ModelPreview& model, uint32_t resolution, const std::set<u
         bgfx::setViewFrameBuffer(kBakeView, fb);
         bgfx::setViewRect(kBakeView, 0, 0, w, h);
         bgfx::setViewClear(kBakeView, BGFX_CLEAR_COLOR, 0x000000ff);
+        // No depth test here, so the order decides which triangle lands: submit order, not
+        // bgfx's default program-handle sort (gw2bgfx_order.h).
+        bgfx::setViewMode(kBakeView, bgfx::ViewMode::Sequential);
 
         std::vector<bgfx::VertexBufferHandle> scratchVb;
         std::vector<bgfx::IndexBufferHandle> scratchIb;
@@ -2076,6 +2392,7 @@ bool bake_model_atlas(ModelPreview& model, uint32_t resolution, const std::set<u
                 for (const auto& u : list) {
                     if (u.isSampler()) continue;
                     bgfx::UniformHandle uh = uniformFor(u);
+                    if (!bgfx::isValid(uh)) continue;
                     if (u.name == "ViewProjection" || u.name == "World" || u.name == "WorldView" ||
                         u.name == "View") {
                         bgfx::setUniform(uh, identity);
@@ -2097,6 +2414,7 @@ bool bake_model_atlas(ModelPreview& model, uint32_t resolution, const std::set<u
                     if (mc != rd.matConsts.end()) { bgfx::setUniform(uh, mc->second.v); continue; }
                     auto eg = kEngineUniforms.find(u.name);
                     if (eg != kEngineUniforms.end()) { bgfx::setUniform(uh, eg->second.v); continue; }
+                    setUniformZero(uh, u);
                 }
             };
             setAll(rd.vsU);
@@ -2105,7 +2423,8 @@ bool bake_model_atlas(ModelPreview& model, uint32_t resolution, const std::set<u
                 const uint8_t slot = rd.textures[i].first;
                 for (const auto& u : rd.psU) {
                     if (!u.isSampler() || u.regIndex != slot) continue;
-                    bgfx::setTexture(slot, uniformFor(u), rd.textures[i].second);
+                    if (const bgfx::UniformHandle sh = uniformFor(u); bgfx::isValid(sh))
+                        bgfx::setTexture(slot, sh, rd.textures[i].second);
                     break;
                 }
             }

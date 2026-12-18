@@ -4,6 +4,8 @@
 #include "detail/state.h"
 
 #include "detail/game_uniforms.h"
+#include "castlemist/extract/material_edit.h"
+#include "castlemist/native/gw2model.hpp"
 
 #include "detail/light_calib.h"
 #include "detail/preview_rig.h"
@@ -210,8 +212,8 @@ void game_uv_scrolls(const std::vector<GameShaderUniform>& u, const std::vector<
         const GameShaderUniform* b = find(k + "B");
         if (!a && !b) continue;
         done |= 1u << t.uvIndex;
-        if (a) out.push_back({a->byteOff, 0, t.scroll[0]});
-        if (b) out.push_back({b->byteOff, 1, t.scroll[1]});
+        if (a) out.push_back({a->byteOff, 0, t.scroll[0], t.uvIndex});
+        if (b) out.push_back({b->byteOff, 1, t.scroll[1], t.uvIndex});
     }
 }
 
@@ -225,13 +227,65 @@ float game_uv_scroll_offset(float rate, double seconds, float unitSeconds) {
 
 void game_tex_transform_consts(const std::vector<GameShaderUniform>& u, const std::vector<ModelTexTransformCPU>& tts,
                                double seconds, std::vector<GameConstOverride>& out) {
+    game_uv_transform_consts(u, tts, seconds, nullptr, out);
+}
+
+void game_uv_transform_consts(const std::vector<GameShaderUniform>& u, const std::vector<ModelTexTransformCPU>& tts,
+                              double seconds, const castlemist::extract::ClipMaterialFrame* clip,
+                              std::vector<GameConstOverride>& out) {
+    // Per UV set: the static scroll's wrapped offset per axis, and whether the set has one.
+    float off[kGameTexTransforms][2] = {};
+    uint32_t written = 0;
     std::vector<GameUvScroll> s;
     game_uv_scrolls(u, tts, s);
     for (const GameUvScroll& x : s) {
-        const float off = game_uv_scroll_offset(x.rate, seconds, 1.0f);
-        if (x.axis == 0) out.push_back({x.byteOff, {1, 0, off, 0}});
-        else out.push_back({x.byteOff, {0, 1, off, 0}});
+        if (x.uvSet < 0 || x.uvSet >= kGameTexTransforms) continue;
+        off[x.uvSet][x.axis] = game_uv_scroll_offset(x.rate, seconds, 1.0f);
+        written |= 1u << x.uvSet;
     }
+    if (clip)
+        for (int n = 0; n < kGameTexTransforms && n < castlemist::extract::kClipUvSets; ++n) {
+            if (!(clip->uvDriven >> n & 1u)) continue;
+            off[n][0] += clip->uvOffset[n][0];
+            off[n][1] += clip->uvOffset[n][1];
+            written |= 1u << n;
+        }
+    for (int n = 0; n < kGameTexTransforms; ++n) {
+        if (!(written >> n & 1u)) continue;
+        const std::string k = "TexTransform" + std::to_string(n);
+        for (const auto& x : u) {
+            if (x.type == 0) continue;
+            if (x.name == k + "A") out.push_back({x.byteOff, {1, 0, off[n][0], 0}});
+            else if (x.name == k + "B") out.push_back({x.byteOff, {0, 1, off[n][1], 0}});
+        }
+    }
+}
+
+void game_clip_const_slots(const std::vector<GameShaderUniform>& vsU, const std::vector<GameShaderUniform>& psU,
+                           const std::vector<uint32_t>& tokens, std::vector<GameClipConstSlot>& out) {
+    for (uint32_t t : tokens) {
+        const std::string name = castlemist::model::decodeToken23(t);
+        if (name.empty()) continue;
+        for (int stage = 0; stage < 2; ++stage)
+            for (const auto& x : stage ? psU : vsU) {
+                if (x.type == 0 || castlemist::extract::is_engine_uniform(x.name)) continue;
+                if (castlemist::model::canonicalTokenName23(x.name) != name) continue;
+                out.push_back({t, x.byteOff, stage == 1});
+                break;   // the first live uniform of that name, as game_shader.cpp's bind_consts
+            }
+    }
+}
+
+void game_clip_const_overrides(const std::vector<GameClipConstSlot>& slots, const castlemist::extract::ClipMaterialFrame& f,
+                               std::vector<GameConstOverride>& vs, std::vector<GameConstOverride>& ps) {
+    for (const auto& c : f.consts)
+        for (const GameClipConstSlot& sl : slots) {
+            if (sl.token != c.token) continue;
+            GameConstOverride o;
+            o.byteOff = sl.byteOff;
+            for (int q = 0; q < 4; ++q) o.value[q] = c.value[q];
+            (sl.pixel ? ps : vs).push_back(o);
+        }
 }
 
 bool game_mat_scrolls(const GameMatGPU& g) {
@@ -241,16 +295,20 @@ bool game_mat_scrolls(const GameMatGPU& g) {
     return !probe.empty();
 }
 
-void game_update_mat_cbs(GameMatGPU& g, const std::map<std::string, std::vector<float>>& vals, double seconds) {
-    if (g.texTransforms.empty()) {
+void game_update_mat_cbs(GameMatGPU& g, const std::map<std::string, std::vector<float>>& vals, double seconds,
+                         const castlemist::extract::ClipMaterialFrame* clip) {
+    if (clip && clip->empty()) clip = nullptr;
+    if (g.texTransforms.empty() && !clip) {
         game_update_cb(g.vcb.Get(), g.vsU, g.vsCB, vals, g.vsConsts);
         game_update_cb(g.pcb.Get(), g.psU, g.psCB, vals, g.psConsts);
         return;
     }
     g.vsFrame = g.vsConsts;
-    game_tex_transform_consts(g.vsU, g.texTransforms, seconds, g.vsFrame);
+    game_uv_transform_consts(g.vsU, g.texTransforms, seconds, clip, g.vsFrame);
     g.psFrame = g.psConsts;
-    game_tex_transform_consts(g.psU, g.texTransforms, seconds, g.psFrame);
+    game_uv_transform_consts(g.psU, g.texTransforms, seconds, clip, g.psFrame);
+    // The clip's constants last, so they win over the material's own (and a live edit's).
+    if (clip) game_clip_const_overrides(g.clipConstSlots, *clip, g.vsFrame, g.psFrame);
     game_update_cb(g.vcb.Get(), g.vsU, g.vsCB, vals, g.vsFrame);
     game_update_cb(g.pcb.Get(), g.psU, g.psCB, vals, g.psFrame);
 }
@@ -524,8 +582,30 @@ bool build_one_game_mat(const GameMaterial& c, const ModelPreview& model, GameMa
     g.vsU = c.vsUniforms; g.psU = c.psUniforms; g.vsCB = c.vsConstBuf; g.psCB = c.psConstBuf;
     g.vsConsts = c.vsConsts; g.psConsts = c.psConsts;
     g.texTransforms.clear();
+    g.clipPlan = castlemist::extract::ClipMaterialPlan{};
+    g.clipConstSlots.clear();
+    g.clipAnimated = false;
+    g.clipFrame.clear();
+    g.clipFrameClip = -2;
     for (const auto& m : model.materials)
-        if (m.index == c.index) { g.texTransforms = m.texTransforms; break; }
+        if (m.index == c.index) {
+            g.texTransforms = m.texTransforms;
+            // What the model's clips animate on this material (clip_material_anim.h), resolved
+            // once here: the rest frame, which clip entries reach which target, and the cbuffer
+            // slots of its animated constants. render_game_copy then only samples the selected
+            // clip's own entries, and only when the playhead moves.
+            if (castlemist::extract::material_has_clip_anims(model.animClipUvs, model.animClipConsts, m.materialId,
+                                                             m.uvAnimBindings)) {
+                g.clipPlan = castlemist::extract::build_clip_material_plan(
+                    model.animClipUvs, model.animClipConsts,
+                    castlemist::extract::rest_clip_index(model.animClips), m.materialId, m.uvAnimBindings);
+                g.clipAnimated = g.clipPlan.animated();
+            }
+            std::vector<uint32_t> tokens;
+            for (const auto& k : g.clipPlan.rest.consts) tokens.push_back(k.token);
+            game_clip_const_slots(c.vsUniforms, c.psUniforms, tokens, g.clipConstSlots);
+            break;
+        }
     g.vcb =game_build_cb(g.vsU, g.vsCB, g_game_vals, g.vsConsts);
     g.pcb = game_build_cb(g.psU, g.psCB, g_game_vals, g.psConsts);
 

@@ -25,6 +25,7 @@
 #include "castlemist/sim/cloth_sim.h"
 #include "castlemist/fxsim/sim.h"
 
+#include "detail/game_uniforms.h"
 #include "detail/math.h"
 
 namespace castlemist::render {
@@ -103,6 +104,16 @@ struct GameMatGPU {
     // the per-frame constants that scroll them (game_update_mat_cbs).
     std::vector<ModelTexTransformCPU> texTransforms;
     std::vector<GameConstOverride> vsFrame, psFrame;
+    // What the model's clips animate on this material (clip_material_anim.h), resolved at
+    // load: the rest frame and per-clip bindings (clipPlan), and the cbuffer slots of the
+    // constants they animate. clipAnimated: there is something to apply. clipFrame is the
+    // state at (clipFrameClip, clipFrameTime), re-evaluated only when the playhead moves.
+    castlemist::extract::ClipMaterialPlan clipPlan;
+    std::vector<GameClipConstSlot> clipConstSlots;
+    bool clipAnimated = false;
+    castlemist::extract::ClipMaterialFrame clipFrame;
+    int clipFrameClip = -2;   // -2: not evaluated yet
+    float clipFrameTime = 0.0f;
     uint32_t vsCB = 0, psCB = 0;
     uint64_t renderState = 0;
     uint32_t passFlags = 0;         // effect's shaderPassFlags (write mask / depth bits)
@@ -412,6 +423,11 @@ inline float g_giz_start_dist = 1.0f;    // scale mode: screen distance from piv
 // Skeleton + decoded animation clips (owned copies, for runtime posing).
 inline std::vector<ModelJoint> g_joints;
 inline std::vector<castlemist::granny::Anim> g_clips;
+// Parallel to g_clips: what each clip animates on the materials (ModelPreview::animClipUvs /
+// animClipConsts), read through each material's ClipMaterialPlan when the playhead moves
+// (render_game_copy; clip_material_anim.h).
+inline std::vector<std::vector<ModelUvAnimCPU>> g_clip_uvs;
+inline std::vector<std::vector<ModelMatConstAnimCPU>> g_clip_consts;
 inline int g_clip_index = -1;         // -1 = bind pose
 inline float g_anim_time = 0.0f;
 inline bool g_anim_playing = false;
@@ -570,7 +586,10 @@ void game_update_cb(ID3D11Buffer* b, const std::vector<GameShaderUniform>& u, ui
 /// Refills both of @p g's cbuffers from @p vals and its constants, scrolling its UV
 /// sets by its texTransforms at @p seconds (game_tex_transform_consts). @p seconds is
 /// the caller's double clock: the float `Time` uniform steps by 62.5 ms after ~6 days.
-void game_update_mat_cbs(GameMatGPU& g, const std::map<std::string, std::vector<float>>& vals, double seconds);
+/// @p clip (may be null): the material's clip-driven state this frame (eval_clip_material),
+/// its UV offsets added to the scroll and its constants written over the material's.
+void game_update_mat_cbs(GameMatGPU& g, const std::map<std::string, std::vector<float>>& vals, double seconds,
+                         const castlemist::extract::ClipMaterialFrame* clip = nullptr);
 /// True when @p g scrolls a UV set its shaders transform (it needs repainting to move).
 bool game_mat_scrolls(const GameMatGPU& g);
 UINT game_sem_off(const char* semantic, UINT index);

@@ -395,10 +395,14 @@ void apply_extracted_entry(uint32_t mft_index, ExtractedEntry&& entry) {
             castlemist::gw2bgfxview::set_animation(-1);
             SendMessageW(g_app->hwnd_anim_combo, CB_RESETCONTENT, 0, 0);
             int nclips = castlemist::render::animation_count();
-            if (castlemist::render::has_skeleton()) {
-                // Item 0 = bind pose, 1..nclips = embedded clips.
+            g_app->anim_seek_dragging = false;
+            // Any clip, rig or not: a rig-less model's clips can still move its materials
+            // (clip_material_anim.h), and item 0 is then the materials' rest state.
+            if (nclips > 0) {
+                // Item 0 = bind pose / rest, 1..nclips = embedded clips.
                 SendMessageW(g_app->hwnd_anim_combo, CB_ADDSTRING, 0,
-                             reinterpret_cast<LPARAM>(L"Bind pose (rest)"));
+                             reinterpret_cast<LPARAM>(castlemist::render::has_skeleton() ? L"Bind pose (rest)"
+                                                                                           : L"Rest (no clip)"));
                 for (int i = 0; i < nclips; ++i) {
                     // The name comes out of the archive: checked UTF-8, cut to 95
                     // units with an ellipsis, "clip" when empty or invalid (R19 H2;
@@ -414,6 +418,7 @@ void apply_extracted_entry(uint32_t mft_index, ExtractedEntry&& entry) {
                 SendMessageW(g_app->hwnd_anim_combo, CB_SETCURSEL, 0, 0);
                 castlemist::render::set_animation(-1);
             }
+            update_anim_seek_ui(true);
             populate_lod_controls();
             update_gizmo_readout();
             // Baked particle/light effects run on their own spawn timers, so keep

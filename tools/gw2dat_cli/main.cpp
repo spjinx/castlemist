@@ -165,6 +165,7 @@
 #include "castlemist/skillfx/export.h"
 #include "castlemist/skillfx/pairing.h"
 #include "castlemist/skillfx/skill_set.h"
+#include "castlemist/extract/clip_material_anim.h"
 #include "castlemist/extract/entry_extractor.h"
 #include "castlemist/exportgltf/vrchat_export.h"
 #include "castlemist/exportgltf/sound_export.h"
@@ -1350,7 +1351,8 @@ void cmd_scancloth(const Args& a) {
 //     model names its external animation banks in the file itself.
 //   * withClips     -- has at least one decodable clip of its own.
 // --ids <file> takes a list of MFT indices (one per line); otherwise
-// --offset/--count/--step walk a range.
+// --offset/--count/--step walk a range. --uv-census adds the clips' uvAnim entries by type
+// (uvTypes) and how often a model's clips disagree on a target's initial value.
 void cmd_scananim(const Args& a) {
     Gw2Dat dat;
     load_cli_dat(dat, need(a, "dat"));
@@ -1373,6 +1375,16 @@ void cmd_scananim(const Args& a) {
 
     json hits = json::array();
     size_t scanned = 0, modl = 0, withImports = 0, animOnly = 0, withClips = 0;
+    // --uv-census: every clip uvAnim entry (AnimClip::UvAnim) by type -- entries, models, the
+    // initial x range and up to 8 example MFT indices; and whether the clips of a model agree on
+    // a target's initial. Where they disagree the rest state is a choice: clip_material_anim.h's
+    // rest rule takes the zeropose clip's initial, and only a target zeropose does not list (or
+    // a model without zeropose) falls back to the first clip in file order that lists it.
+    const bool uvCensus = has(a, "uv-census");
+    struct UvTypeStats { size_t entries = 0, models = 0; float lo = 1e30f, hi = -1e30f; json examples = json::array(); };
+    std::map<uint32_t, UvTypeStats> uvTypes;
+    size_t uvModels = 0, uvModelsInitialDisagree = 0, constModels = 0, constModelsInitialDisagree = 0;
+    json disagreeExamples = json::array();
     for (size_t idx : ids) {
         if (idx >= dat.mft_data_list.size()) continue;
         const MftData& e = dat.mft_data_list[idx];
@@ -1387,6 +1399,35 @@ void cmd_scananim(const Args& a) {
         try { m = castlemist::model::Extractor(data, tpl).extract(); } catch (...) { continue; }
         if (!m.anim.present) continue;
         if (!m.anim.clips.empty()) ++withClips;
+        if (uvCensus) {
+            std::set<uint32_t> typesHere;
+            std::map<std::pair<uint32_t, uint32_t>, float> uvInit;   // (uvAnimId, type) -> first initial x
+            std::map<std::pair<uint32_t, uint32_t>, std::array<float, 4>> cInit;   // (materialId, token)
+            bool uvDis = false, cDis = false;
+            for (const auto& c : m.anim.clips) {
+                for (const auto& u : c.uvAnims) {
+                    UvTypeStats& st = uvTypes[u.type];
+                    ++st.entries;
+                    st.lo = std::min(st.lo, u.initial[0]); st.hi = std::max(st.hi, u.initial[0]);
+                    if (typesHere.insert(u.type).second) {
+                        ++st.models;
+                        if (st.examples.size() < 8) st.examples.push_back(idx);
+                    }
+                    auto [it, fresh] = uvInit.emplace(std::make_pair(u.uvAnimId, u.type), u.initial[0]);
+                    if (!fresh && std::fabs(it->second - u.initial[0]) > 1e-5f) uvDis = true;
+                }
+                for (const auto& k : c.matConstAnims) {
+                    std::array<float, 4> v{k.initial[0], k.initial[1], k.initial[2], k.initial[3]};
+                    auto [it, fresh] = cInit.emplace(std::make_pair(k.materialId, k.constToken), v);
+                    if (!fresh)
+                        for (int q = 0; q < 4; ++q) if (std::fabs(it->second[q] - v[q]) > 1e-5f) cDis = true;
+                }
+            }
+            if (!uvInit.empty()) { ++uvModels; if (uvDis) ++uvModelsInitialDisagree; }
+            if (!cInit.empty()) { ++constModels; if (cDis) ++constModelsInitialDisagree; }
+            if ((uvDis || cDis) && disagreeExamples.size() < 16)
+                disagreeExamples.push_back({{"index", idx}, {"uv", uvDis}, {"const", cDis}});
+        }
         if (m.meshes.empty() && !m.anim.clips.empty()) ++animOnly;
         if (m.anim.imports.empty()) continue;
         ++withImports;
@@ -1402,6 +1443,16 @@ void cmd_scananim(const Args& a) {
     j["ok"] = true; j["scanned"] = scanned; j["modl"] = modl;
     j["withClips"] = withClips; j["animationOnly"] = animOnly; j["withImports"] = withImports;
     j["hits"] = std::move(hits);
+    if (uvCensus) {
+        json types = json::object();
+        for (auto& [t, st] : uvTypes)
+            types[std::to_string(t)] = {{"entries", st.entries}, {"models", st.models},
+                                        {"initialMin", st.lo}, {"initialMax", st.hi}, {"examples", st.examples}};
+        j["uvTypes"] = std::move(types);
+        j["uvModels"] = uvModels; j["uvModelsInitialDisagree"] = uvModelsInitialDisagree;
+        j["constModels"] = constModels; j["constModelsInitialDisagree"] = constModelsInitialDisagree;
+        j["initialDisagreeExamples"] = std::move(disagreeExamples);
+    }
     emit(j);
 }
 
@@ -3291,6 +3342,8 @@ void cmd_npc_model(const Args& a) {
 }
 
 // Research: one model's rig and animations, by --file-id (works for skeleton-only files too).
+// --material-anims adds each clip's uvAnims / constAnims sampled over it and each material's
+// uvAnimBindings (clip_material_anim.h).
 void cmd_clips(const Args& a) {
     Gw2Dat dat;
     load_cli_dat(dat, need(a, "dat"));
@@ -3307,12 +3360,77 @@ void cmd_clips(const Args& a) {
             e["accumulationFlags"] = c.accumulationFlags;
             e["loopTranslation"] = {c.loopTranslation[0], c.loopTranslation[1], c.loopTranslation[2]};
         }
+        if (has(a, "material-anims")) {   // the clip's uvAnims / matConstAnims, sampled at 0, 1/4 .. 1 of it
+            const size_t ci = names.size();
+            // Read as the renderers read it (extract::sample_clip_track): a spline that ends
+            // before its clip holds its last knot's value there instead of extrapolating.
+            auto samples = [&](bool hasTrack, const castlemist::granny::Curve& cv, const float* init) {
+                json out = json::array();
+                for (int q = 0; q <= 4; ++q) {
+                    const float t = c.duration * static_cast<float>(q) / 4.0f;
+                    float v[4];
+                    castlemist::extract::sample_clip_track(hasTrack, cv, init, t, v);
+                    out.push_back({t, v[0], v[1], v[2], v[3]});
+                }
+                return out;
+            };
+            json uvs = json::array(), consts = json::array();
+            if (ci < m->animClipUvs.size())
+                for (const auto& u : m->animClipUvs[ci])
+                    uvs.push_back({{"uvAnimId", u.uvAnimId}, {"type", u.type},
+                                   {"initial", {u.initial[0], u.initial[1], u.initial[2], u.initial[3]}},
+                                   {"track", u.hasTrack}, {"dim", u.curve.dim},
+                                   {"samples", samples(u.hasTrack, u.curve, u.initial)}});
+            if (ci < m->animClipConsts.size())
+                for (const auto& k : m->animClipConsts[ci])
+                    consts.push_back({{"materialId", k.materialId},
+                                      {"constant", castlemist::model::decodeToken23(k.constToken)},
+                                      {"initial", {k.initial[0], k.initial[1], k.initial[2], k.initial[3]}},
+                                      {"track", k.hasTrack}, {"dim", k.curve.dim},
+                                      {"samples", samples(k.hasTrack, k.curve, k.initial)}});
+            e["uvAnims"] = std::move(uvs);
+            e["constAnims"] = std::move(consts);
+        }
         names.push_back(e);
     }
-    emit({{"ok", true}, {"joints", m->joints.size()}, {"meshes", m->meshes.size()}, {"clips", m->animClips.size()},
-          {"clip_tokens", m->animationTokens.size()},
-          {"imports", m->animationImports}, {"animation_model_ref", m->animationModelRef},
-          {"external_skeleton", m->externalSkeletonRef}, {"clip_names", names}});
+    json out{{"ok", true}, {"joints", m->joints.size()}, {"meshes", m->meshes.size()}, {"clips", m->animClips.size()},
+             {"clip_tokens", m->animationTokens.size()},
+             {"imports", m->animationImports}, {"animation_model_ref", m->animationModelRef},
+             {"external_skeleton", m->externalSkeletonRef}, {"clip_names", names}};
+    // Only with --material-anims: a caller can tell the report was asked for by the key.
+    if (has(a, "material-anims")) {
+        json matAnims = json::array();
+        for (const auto& mt : m->materials) {
+            json b = json::array();
+            for (const auto& x : mt.uvAnimBindings) {
+                // The bound UV set's extent over this material's meshes: where its texels sit at
+                // rest. Missing (null, "vertices": 0) when no mesh of the material has a vertex,
+                // or when the set is past UV7, which no TexTransform reaches (the renderers skip it).
+                const bool reachable = x.uvIndex < castlemist::extract::kClipUvSets;
+                float lo[2] = {0, 0}, hi[2] = {0, 0};
+                size_t measured = 0;
+                for (const auto& me : m->meshes) {
+                    if (!reachable) break;
+                    if (me.materialIndex >= m->materials.size() || m->materials[me.materialIndex].index != mt.index) continue;
+                    for (const auto& v : me.vertices) {
+                        const float uu = x.uvIndex == 0 ? v.u : v.uv1[x.uvIndex - 1][0];
+                        const float vv = x.uvIndex == 0 ? v.v : v.uv1[x.uvIndex - 1][1];
+                        if (measured++ == 0) { lo[0] = hi[0] = uu; lo[1] = hi[1] = vv; continue; }
+                        lo[0] = std::min(lo[0], uu); hi[0] = std::max(hi[0], uu);
+                        lo[1] = std::min(lo[1], vv); hi[1] = std::max(hi[1], vv);
+                    }
+                }
+                json e{{"uv", x.uvIndex}, {"uvAnimId", x.uvAnimId}, {"vertices", measured}};
+                e["uRange"] = measured ? json{lo[0], hi[0]} : json(nullptr);
+                e["vRange"] = measured ? json{lo[1], hi[1]} : json(nullptr);
+                if (!reachable) e["outOfRange"] = true;
+                b.push_back(std::move(e));
+            }
+            matAnims.push_back({{"index", mt.index}, {"materialId", mt.materialId}, {"uvAnimBindings", std::move(b)}});
+        }
+        out["materialUvAnims"] = std::move(matAnims);
+    }
+    emit(out);
 }
 
 // Names the minipet characters from the public GW2 API (/v2/minis; goes online, no key) and re-saves the cache.

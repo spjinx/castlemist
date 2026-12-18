@@ -26,6 +26,8 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
+#include <cstdint>
 #include <cstdlib>
 #include <cstdio>
 #include <cwchar>
@@ -735,6 +737,100 @@ int run(HINSTANCE hInstance, int cmd_show) {
                 // Real game (bgfx DXBC) shaders: bind pose first.
                 castlemist::render::set_mode(castlemist::render::RenderMode::GameShader);
                 castlemist::render::save_screenshot(dump_path("shot_shader.bmp").c_str());
+                // Debug: GW2_CLIPSHOT="<clip name>:<t>,<t>,..." selects that clip in both views and
+                // writes shot_clip_<name>_<t>_shader.bmp (Shader mode) and, with GW2_GAMESHOT,
+                // shot_clip_<name>_<t>_game11.bmp at each time in seconds: clip-driven material
+                // state (clip_material_anim.h) checked headlessly. "rest" as the time is no clip.
+                // With GW2_GAMESHOT it then checks the surface switch (R36): the clip and time
+                // are set on the Shader view only, the "Game 1:1" button is pressed through its
+                // own WM_COMMAND (which reloads that view), and shot_clip_<name>_<t>_switch_game11.bmp
+                // must match the direct shot. stderr gets what each view and the toolbar show.
+                if (const char* cs = std::getenv("GW2_CLIPSHOT")) {
+                    const std::string spec = cs;
+                    const size_t colon = spec.find(':');
+                    const std::string name = spec.substr(0, colon);
+                    int clip = -1;
+                    for (int ci = 0; ci < castlemist::render::animation_count(); ++ci)
+                        if (name == castlemist::render::animation_name(ci)) { clip = ci; break; }
+                    std::fprintf(stderr, "CLIPSHOT: clip '%s' = %d\n", name.c_str(), clip);
+                    const bool game11 = std::getenv("GW2_GAMESHOT") && castlemist::gw2bgfxview::has_model();
+                    std::vector<std::string> toks;
+                    for (size_t at = colon == std::string::npos ? spec.size() : colon + 1; at < spec.size();) {
+                        const size_t end = std::min(spec.find(',', at), spec.size());
+                        toks.push_back(spec.substr(at, end - at));
+                        at = end + 1;
+                    }
+                    for (const std::string& tok : toks) {
+                        const bool rest = tok == "rest";
+                        if (!rest && clip < 0) continue;
+                        const float t = rest ? 0.0f : static_cast<float>(std::atof(tok.c_str()));
+                        castlemist::render::set_animation(rest ? -1 : clip);
+                        castlemist::render::set_anim_time(t);
+                        const std::string stem = "shot_clip_" + name + "_" + tok;
+                        castlemist::render::save_screenshot(dump_path((stem + "_shader.bmp").c_str()).c_str());
+                        if (game11) {
+                            castlemist::gw2bgfxview::set_animation(rest ? -1 : clip);
+                            castlemist::gw2bgfxview::set_anim_time(t);
+                            castlemist::gw2bgfxview::save_screenshot(dump_path((stem + "_game11.bmp").c_str()).c_str());
+                        }
+                    }
+                    if (game11 && clip >= 0 && g_app->hwnd_mode_gw2bgfx != nullptr) {
+                        auto press = [](bool on) {   // the toolbar's "Game 1:1" toggle, as a click
+                            SendMessageW(g_app->hwnd_mode_gw2bgfx, BM_SETCHECK, on ? BST_CHECKED : BST_UNCHECKED, 0);
+                            SendMessageW(g_app->hwnd_main, WM_COMMAND, MAKEWPARAM(ID_MODE_GW2BGFX, BN_CLICKED),
+                                         reinterpret_cast<LPARAM>(g_app->hwnd_mode_gw2bgfx));
+                        };
+                        auto toolbar = [] {
+                            wchar_t w[64] = L"";
+                            if (g_app->hwnd_anim_time) GetWindowTextW(g_app->hwnd_anim_time, w, 64);
+                            const int pos = g_app->hwnd_anim_seek
+                                                ? static_cast<int>(SendMessageW(g_app->hwnd_anim_seek, TBM_GETPOS, 0, 0))
+                                                : -1;
+                            return std::to_string(pos) + " \"" + wide_to_utf8(w) + "\"";
+                        };
+                        for (const std::string& tok : toks) {
+                            if (tok == "rest") continue;
+                            const float t = static_cast<float>(std::atof(tok.c_str()));
+                            castlemist::gw2bgfxview::set_animation(-1);   // as a stale view would be
+                            castlemist::render::set_animation(clip);
+                            castlemist::render::set_anim_time(t);
+                            castlemist::render::set_playing(false);
+                            press(true);
+                            castlemist::gw2bgfxview::on_resize(1000, 800);   // the direct shots' size
+                            const std::string stem = "shot_clip_" + name + "_" + tok;
+                            castlemist::gw2bgfxview::save_screenshot(
+                                dump_path((stem + "_switch_game11.bmp").c_str()).c_str());
+                            std::fprintf(stderr, "CLIPSHOT switch %s: game11 clip=%d '%s' t=%.3f playing=%d toolbar=%s\n",
+                                         tok.c_str(), castlemist::gw2bgfxview::current_animation(),
+                                         castlemist::gw2bgfxview::animation_name(castlemist::gw2bgfxview::current_animation()),
+                                         castlemist::gw2bgfxview::anim_time(),
+                                         castlemist::gw2bgfxview::is_playing() ? 1 : 0, toolbar().c_str());
+                            castlemist::gw2bgfxview::set_anim_time(t + 0.125f);   // moved while shown
+                            press(false);
+                            std::fprintf(stderr, "CLIPSHOT switch back %s: shader clip=%d t=%.3f toolbar=%s\n",
+                                         tok.c_str(), castlemist::render::current_animation(),
+                                         castlemist::render::anim_time(), toolbar().c_str());
+                        }
+                        // Playing carries over too.
+                        castlemist::render::set_animation(clip);
+                        castlemist::render::set_playing(true);
+                        press(true);
+                        std::fprintf(stderr, "CLIPSHOT switch playing: game11 clip=%d playing=%d\n",
+                                     castlemist::gw2bgfxview::current_animation(),
+                                     castlemist::gw2bgfxview::is_playing() ? 1 : 0);
+                        press(false);
+                        std::fprintf(stderr, "CLIPSHOT switch back playing: shader playing=%d\n",
+                                     castlemist::render::is_playing() ? 1 : 0);
+                        castlemist::render::set_playing(false);
+                        castlemist::gw2bgfxview::set_playing(false);
+                        // The toggle relaid the window out and so resized both views: put back the
+                        // hook's size for the shots that follow.
+                        castlemist::gw2bgfxview::on_resize(1000, 800);
+                        castlemist::render::on_resize(1000, 800);
+                    }
+                    castlemist::render::set_animation(-1);
+                    if (game11) castlemist::gw2bgfxview::set_animation(-1);
+                }
                 // Debug: GW2_SCROLLTEST=<ms> writes shot_shader_later.bmp that long after
                 // shot_shader.bmp: a material scrolling its UVs (texTransforms) differs.
                 if (const char* st = std::getenv("GW2_SCROLLTEST")) {
@@ -793,6 +889,145 @@ int run(HINSTANCE hInstance, int cmd_show) {
                         castlemist::render::save_screenshot(dump_path("shot_clip.bmp").c_str());
                     }
                     castlemist::render::set_animation(-1);
+                }
+                // Debug: GW2_RELOADSEQ="<mft>[@<clip>:<t>],..." (or f<fileId>) loads each entry in turn, in one
+                // process, as a list click does, and writes shot_seq_<i>_<mft>[_<clip>_<t>]_shader.bmp
+                // and (with GW2_GAMESHOT) _game11.bmp: the same entry shot after different earlier
+                // ones must come out the same, or something a load leaves behind decides what
+                // the next one draws. The clip is looked up by name in each view. A step that
+                // cannot be shot as asked (a malformed entry, a time that is not a finite number
+                // >= 0, a clip a view does not have, a failed load or capture) writes no image for
+                // that view and says why on stderr ("RELOADSEQ <i>: ..."), so no file is labelled
+                // with a clip it does not show.
+                if (const char* rs = std::getenv("GW2_RELOADSEQ")) {
+                    const std::string spec = rs;
+                    int step = 0;
+                    for (size_t at = 0; at < spec.size(); ++step) {
+                        const size_t end = std::min(spec.find(',', at), spec.size());
+                        const std::string tok = spec.substr(at, end - at);
+                        at = end + 1;
+                        const size_t atSign = tok.find('@');
+                        const std::string idText = tok.substr(0, atSign);
+                        const bool byFileId = !idText.empty() && idText[0] == 'f';
+                        // "f<fileId>" names the entry by file id (as the hall's 1018796 is known).
+                        char* idEnd = nullptr;
+                        const char* idDigits = idText.c_str() + (byFileId ? 1 : 0);
+                        const unsigned long idNum = std::strtoul(idDigits, &idEnd, 10);
+                        if (*idDigits < '0' || *idDigits > '9' || *idEnd != '\0' || idNum > UINT32_MAX) {
+                            std::fprintf(stderr, "RELOADSEQ %d: '%s' is not <mft>[@<clip>:<t>] or f<fileId>[...]; skipped\n",
+                                         step, tok.c_str());
+                            continue;
+                        }
+                        uint32_t sIdx = static_cast<uint32_t>(idNum);
+                        if (byFileId) {
+                            const uint32_t base = get_by_base_id(g_app->data_gw2, sIdx);
+                            if (base == 0) {
+                                std::fprintf(stderr, "RELOADSEQ %d: no entry has fileId %u; skipped\n", step, sIdx);
+                                continue;
+                            }
+                            sIdx = base - 1;
+                        }
+                        std::string clipName;
+                        float clipT = 0.0f;
+                        if (atSign != std::string::npos) {
+                            const std::string c = tok.substr(atSign + 1);
+                            const size_t colon = c.find(':');
+                            clipName = c.substr(0, colon);
+                            if (colon != std::string::npos) {
+                                char* tEnd = nullptr;
+                                const char* tText = c.c_str() + colon + 1;
+                                clipT = std::strtof(tText, &tEnd);
+                                if (tEnd == tText || *tEnd != '\0' || !std::isfinite(clipT) || clipT < 0.0f) {
+                                    std::fprintf(stderr, "RELOADSEQ %d: time '%s' is not a finite number of seconds >= 0; skipped\n",
+                                                 step, tText);
+                                    continue;
+                                }
+                            }
+                            if (clipName.empty()) {
+                                std::fprintf(stderr, "RELOADSEQ %d: '%s' names no clip after '@'; skipped\n", step, tok.c_str());
+                                continue;
+                            }
+                        }
+                        std::string stem = "shot_seq_" + std::to_string(step) + "_" + std::to_string(sIdx);
+                        if (!clipName.empty()) {
+                            char tb[32];
+                            std::snprintf(tb, sizeof tb, "%.3f", clipT);
+                            stem += "_" + clipName + "_" + tb;
+                        }
+                        try {
+                            apply_extracted_entry(sIdx, extract_entry(g_app->data_gw2, sIdx));
+                        } catch (const std::exception& ex) {
+                            std::fprintf(stderr, "RELOADSEQ %d: %u failed: %s\n", step, sIdx, ex.what());
+                            continue;
+                        }
+                        castlemist::render::on_resize(1000, 800);
+                        castlemist::render::set_show_skeleton(false);
+                        castlemist::render::set_mode(castlemist::render::RenderMode::GameShader);
+                        int rc = -1;
+                        for (int ci = 0; ci < castlemist::render::animation_count(); ++ci)
+                            if (clipName == castlemist::render::animation_name(ci)) { rc = ci; break; }
+                        // -1: none asked; -2: asked for but missing; -3: capture failed.
+                        if (!clipName.empty() && rc < 0) {
+                            std::fprintf(stderr, "RELOADSEQ %d: %u has no clip '%s' in the Shader view (%d clips); no shader shot\n",
+                                         step, sIdx, clipName.c_str(), castlemist::render::animation_count());
+                            rc = -2;
+                        } else {
+                            castlemist::render::set_animation(rc);
+                            castlemist::render::set_anim_time(clipT);
+                            // The Shader view's capture returns nothing: a file that is not there
+                            // afterwards (an earlier one is removed first) is the failure.
+                            const std::string shaderShot = dump_path((stem + "_shader.bmp").c_str());
+                            std::remove(shaderShot.c_str());
+                            castlemist::render::save_screenshot(shaderShot.c_str());
+                            FILE* written = std::fopen(shaderShot.c_str(), "rb");
+                            const bool shotOk = written && std::fgetc(written) != EOF;
+                            if (written) std::fclose(written);
+                            if (!shotOk) {
+                                std::fprintf(stderr, "RELOADSEQ %d: %u shader shot failed\n", step, sIdx);
+                                rc = -3;
+                            }
+                            castlemist::render::set_animation(-1);
+                        }
+                        // -4: Game 1:1 not asked for (no GW2_GAMESHOT) or not built; -5: no device; -6: load failed.
+                        int gc = -4;
+                        if (std::getenv("GW2_GAMESHOT") && castlemist::gw2bgfxview::available()) {
+                            std::string gerr;
+                            if (!castlemist::gw2bgfxview::initialize(g_app->hwnd_model_bgfx)) {
+                                std::fprintf(stderr, "RELOADSEQ %d: Game 1:1 did not initialise: %s\n", step,
+                                             castlemist::gw2bgfxview::last_status().c_str());
+                                gc = -5;
+                            } else {
+                                castlemist::gw2bgfxview::on_resize(1000, 800);
+                                if (!castlemist::gw2bgfxview::set_model(g_app->data_gw2, sIdx, gerr)) {
+                                    std::fprintf(stderr, "RELOADSEQ %d: %u did not load in Game 1:1: %s\n", step, sIdx,
+                                                 gerr.c_str());
+                                    gc = -6;
+                                } else {
+                                    gc = -1;
+                                    for (int ci = 0; ci < castlemist::gw2bgfxview::animation_count(); ++ci)
+                                        if (clipName == castlemist::gw2bgfxview::animation_name(ci)) { gc = ci; break; }
+                                    if (!clipName.empty() && gc < 0) {
+                                        std::fprintf(stderr,
+                                                     "RELOADSEQ %d: %u has no clip '%s' in Game 1:1 (%d clips); no game11 shot\n",
+                                                     step, sIdx, clipName.c_str(),
+                                                     castlemist::gw2bgfxview::animation_count());
+                                        gc = -2;
+                                    } else {
+                                        castlemist::gw2bgfxview::set_animation(gc);
+                                        castlemist::gw2bgfxview::set_anim_time(clipT);
+                                        if (!castlemist::gw2bgfxview::save_screenshot(
+                                                dump_path((stem + "_game11.bmp").c_str()).c_str())) {
+                                            std::fprintf(stderr, "RELOADSEQ %d: %u game11 shot failed\n", step, sIdx);
+                                            gc = -3;
+                                        }
+                                        castlemist::gw2bgfxview::set_animation(-1);
+                                    }
+                                }
+                            }
+                        }
+                        std::fprintf(stderr, "RELOADSEQ %d: %u clip '%s' shader=%d game11=%d t=%.3f\n", step, sIdx,
+                                     clipName.c_str(), rc, gc, clipT);
+                    }
                 }
             }
         } catch (const std::exception& ex) {

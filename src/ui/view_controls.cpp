@@ -7,6 +7,7 @@
 #include "castlemist/render/gw2bgfx_view.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cwchar>
 
 namespace castlemist::ui {
@@ -95,10 +96,12 @@ void set_model_mode(castlemist::render::RenderMode mode) {
         g_app->bgfx_view_active = false;
         if (g_app->hwnd_mode_gw2bgfx != nullptr)
             SendMessageW(g_app->hwnd_mode_gw2bgfx, BM_SETCHECK, BST_UNCHECKED, 0);
+        carry_anim_from_bgfx();   // Game 1:1's playhead was the one on screen
         relayout();
     }
     castlemist::render::set_mode(mode);
     sync_anim_timer();   // Shader mode may show a scrolling material
+    update_anim_seek_ui(false);
     InvalidateRect(g_app->hwnd_model, nullptr, FALSE);
 }
 
@@ -109,6 +112,47 @@ void sync_anim_timer() {
                         r::has_scrolling_materials();
     if (moving) SetTimer(g_app->hwnd_main, TIMER_ANIM, 16, nullptr);   // ~60 fps
     else KillTimer(g_app->hwnd_main, TIMER_ANIM);
+}
+
+void update_anim_seek_ui(bool reset) {
+    if (g_app == nullptr || g_app->hwnd_anim_seek == nullptr) return;
+    namespace r = castlemist::render;
+    namespace gv = castlemist::gw2bgfxview;
+    // The clip index means the same clip in both views; the time is the visible surface's,
+    // as the two keep their own clocks.
+    const int clip = r::current_animation();
+    const float dur = clip >= 0 ? std::max(0.0f, r::animation_duration(clip)) : 0.0f;
+    EnableWindow(g_app->hwnd_anim_seek, clip >= 0 && dur > 0.0f);
+    if (g_app->anim_seek_dragging) return;   // the thumb and the readout are the user's
+    float t = 0.0f;
+    if (clip >= 0 && !reset) t = (g_app->bgfx_view_active && gv::has_model()) ? gv::anim_time() : r::anim_time();
+    t = dur > 0.0f ? std::clamp(t, 0.0f, dur) : 0.0f;
+    const int pos = dur > 0.0f ? static_cast<int>(std::lround(t / dur * kAnimSeekMax)) : 0;
+    if (static_cast<int>(SendMessageW(g_app->hwnd_anim_seek, TBM_GETPOS, 0, 0)) != pos)
+        SendMessageW(g_app->hwnd_anim_seek, TBM_SETPOS, TRUE, pos);
+    wchar_t buf[64], cur[64] = L"";
+    std::swprintf(buf, 64, L"%.2f / %.2f s", t, dur);
+    GetWindowTextW(g_app->hwnd_anim_time, cur, 64);
+    if (std::wcscmp(buf, cur) != 0) SetWindowTextW(g_app->hwnd_anim_time, buf);   // ~60 Hz: only on change
+}
+
+void carry_anim_to_bgfx() {
+    namespace r = castlemist::render;
+    namespace gv = castlemist::gw2bgfxview;
+    if (!gv::has_model()) return;
+    const int clip = r::current_animation();
+    gv::set_animation(clip);   // -1 when this view could not decode that clip
+    if (clip >= 0 && gv::current_animation() == clip) gv::set_anim_time(r::anim_time());
+    gv::set_playing(r::is_playing());
+}
+
+void carry_anim_from_bgfx() {
+    namespace r = castlemist::render;
+    namespace gv = castlemist::gw2bgfxview;
+    if (!gv::has_model()) return;
+    const int clip = r::current_animation();
+    if (clip >= 0 && gv::current_animation() == clip) r::set_anim_time(gv::anim_time());
+    r::set_playing(gv::is_playing());   // re-anchors the clock: hidden, it was not ticking
 }
 
 void reset_model_view() {

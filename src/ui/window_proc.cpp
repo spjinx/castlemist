@@ -201,9 +201,16 @@ void sync_bgfx_view() {
 
     std::string error;
     // mft_index is the archive row; the view wants exactly that (baseId - 1).
-    if (!castlemist::gw2bgfxview::set_model(g_app->data_gw2, g_app->current_mft_index, error)) {
+    const bool loaded = castlemist::gw2bgfxview::set_model(g_app->data_gw2, g_app->current_mft_index, error);
+    if (!loaded) {
         castlemist::gw2bgfxview::clear_model();
-    } else if (const int bad = castlemist::gw2bgfxview::malformed_clip_count(); bad > 0) {
+    } else {
+        // The load cleared this view's clip: restore the selection the toolbar shows, its
+        // playhead and whether it plays (R36), so switching surfaces mid-clip lands on the
+        // same frame, and a clip playing in Shader keeps playing here.
+        carry_anim_to_bgfx();
+    }
+    if (const int bad = loaded ? castlemist::gw2bgfxview::malformed_clip_count() : 0; bad > 0) {
         // Game 1:1 decodes the clips itself (with the imports it resolves); a
         // malformed one is left out of its list, so say which and why (R19 M4).
         std::wstring note = L"\r\n\r\nGame 1:1: " + std::to_wstring(bad) + L" malformed clip(s), not decoded:\r\n";
@@ -215,6 +222,10 @@ void sync_bgfx_view() {
         SendMessageW(g_app->hwnd_text_preview, EM_REPLACESEL, FALSE, reinterpret_cast<LPARAM>(note.c_str()));
     }
     g_app->bgfx_model_loaded = true;
+    if (loaded) {
+        sync_anim_timer();
+        update_anim_seek_ui(false);   // the bar now follows this surface's clock
+    }
     InvalidateRect(g_app->hwnd_model_bgfx, nullptr, FALSE);
 }
 
@@ -580,6 +591,17 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) 
         g_app->hwnd_anim_play =
             CreateWindowExW(0, L"BUTTON", L"Play", WS_CHILD | BS_AUTOCHECKBOX | BS_PUSHLIKE, 0, 0, 0, 0, hwnd,
                              reinterpret_cast<HMENU>(ID_ANIM_PLAY), g_hinstance, nullptr);
+        // The selected clip's playhead: drag to scrub (pauses playback), follows playback
+        // otherwise; "t / duration s" beside it. Disabled while no clip is selected.
+        g_app->hwnd_anim_seek =
+            CreateWindowExW(0, TRACKBAR_CLASSW, L"", WS_CHILD | TBS_HORZ | TBS_NOTICKS, 0, 0, 0, 0, hwnd,
+                             reinterpret_cast<HMENU>(ID_ANIM_SEEK), g_hinstance, nullptr);
+        SendMessageW(g_app->hwnd_anim_seek, TBM_SETRANGE, TRUE, MAKELPARAM(0, kAnimSeekMax));
+        SendMessageW(g_app->hwnd_anim_seek, TBM_SETPOS, TRUE, 0);
+        EnableWindow(g_app->hwnd_anim_seek, FALSE);
+        g_app->hwnd_anim_time =
+            CreateWindowExW(0, L"STATIC", L"0.00 / 0.00 s", WS_CHILD | SS_LEFT | SS_CENTERIMAGE, 0, 0, 0, 0, hwnd,
+                             nullptr, g_hinstance, nullptr);
         // Texture resolution: full-res (default, checked) vs the reduced half-size
         // sibling. Toggling reloads the current model with the chosen resolution.
         g_app->hwnd_tex_fullres =
@@ -669,6 +691,9 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) 
             SendMessageW(g_app->hwnd_tooltip, TTM_SETMAXTIPWIDTH, 0, 360);
             SendMessageW(g_app->hwnd_tooltip, TTM_SETDELAYTIME, TTDT_AUTOPOP, 20000);
         }
+        add_tooltip(g_app->hwnd_anim_seek,
+                    L"Scrub the selected clip: drag to any time (this pauses playback); it follows the clip "
+                    L"while it plays. Off while no clip is selected.");
         add_tooltip(g_app->hwnd_lod_side,
                     L"Side by side: shows every LOD level of this model at once, in a row - the most detailed "
                     L"(LOD 0) on the left, then each lower level, then any far stand-in. Compare them to see "
@@ -1025,6 +1050,32 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) 
             int pos = static_cast<int>(SendMessageW(g_app->hwnd_light_angle, TBM_GETPOS, 0, 0));
             castlemist::render::set_light_angle(pos / 100.0f);
             InvalidateRect(g_app->hwnd_model, nullptr, FALSE);
+            return 0;
+        }
+        // Animation scrub bar: the playhead of the selected clip in both views (they keep
+        // separate clocks, so both get the time). Scrubbing pauses playback; the time
+        // applies live while the thumb moves, a pose is cheap to re-evaluate.
+        if (g_app && reinterpret_cast<HWND>(lparam) == g_app->hwnd_anim_seek) {
+            const int code = LOWORD(wparam);
+            g_app->anim_seek_dragging = (code == TB_THUMBTRACK);
+            const int clip = castlemist::render::current_animation();
+            if (clip < 0) return 0;
+            if (castlemist::render::is_playing() || castlemist::gw2bgfxview::is_playing()) {
+                SendMessageW(g_app->hwnd_anim_play, BM_SETCHECK, BST_UNCHECKED, 0);
+                castlemist::render::set_playing(false);
+                castlemist::gw2bgfxview::set_playing(false);
+                sync_anim_timer();
+            }
+            const int pos = static_cast<int>(SendMessageW(g_app->hwnd_anim_seek, TBM_GETPOS, 0, 0));
+            const float dur = castlemist::render::animation_duration(clip);
+            const float t = dur * static_cast<float>(pos) / static_cast<float>(kAnimSeekMax);
+            castlemist::render::set_anim_time(t);
+            castlemist::gw2bgfxview::set_anim_time(t);
+            wchar_t buf[64];
+            swprintf(buf, 64, L"%.2f / %.2f s", t, dur);
+            SetWindowTextW(g_app->hwnd_anim_time, buf);
+            InvalidateRect(g_app->hwnd_model, nullptr, FALSE);
+            if (g_app->hwnd_model_bgfx != nullptr) InvalidateRect(g_app->hwnd_model_bgfx, nullptr, FALSE);
             return 0;
         }
         // Audio seek bar: scrub the playback head. Track thumb drag while it's held
@@ -1406,6 +1457,9 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) 
             g_app->bgfx_view_active =
                 SendMessageW(g_app->hwnd_mode_gw2bgfx, BM_GETCHECK, 0, 0) == BST_CHECKED;
             g_app->bgfx_model_loaded = false;
+            // Leaving Game 1:1: the Direct3D 11 view takes its playhead. Entering it, the
+            // reload sync_bgfx_view does restores the clip state (carry_anim_to_bgfx).
+            if (!g_app->bgfx_view_active) carry_anim_from_bgfx();
             relayout();
             if (g_app->bgfx_view_active) {
                 sync_bgfx_view();
@@ -1413,6 +1467,8 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) 
             } else {
                 InvalidateRect(g_app->hwnd_model, nullptr, FALSE);
             }
+            sync_anim_timer();
+            update_anim_seek_ui(false);   // the time readout and thumb of the surface now shown
             return 0;
         }
         case ID_MODEL_RESET:
@@ -1491,6 +1547,8 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) 
                 // means the same clip in both views -- which is what makes them
                 // comparable frame by frame.
                 castlemist::gw2bgfxview::set_animation(sel - 1);
+                g_app->anim_seek_dragging = false;
+                update_anim_seek_ui(true);   // a new clip starts at 0; the bar is off at rest
                 // Selecting the rig implies the user wants to see it.
                 if (castlemist::render::has_skeleton() && !g_app->show_skeleton) {
                     g_app->show_skeleton = true;
@@ -1513,6 +1571,7 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) 
                     SendMessageW(g_app->hwnd_anim_combo, CB_SETCURSEL, motion + 1, 0); // item0 = bind
                     castlemist::render::set_animation(motion);
                     castlemist::gw2bgfxview::set_animation(motion);
+                    update_anim_seek_ui(true);
                 }
             }
             castlemist::render::set_playing(playing);
@@ -1662,6 +1721,9 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) 
              (castlemist::render::has_effects() && castlemist::render::show_effects()))) {
             InvalidateRect(g_app->hwnd_model, nullptr, FALSE);
         }
+        // The scrub bar follows playback on whichever surface is shown.
+        if (wparam == TIMER_ANIM && (castlemist::render::is_playing() || castlemist::gw2bgfxview::is_playing()))
+            update_anim_seek_ui(false);
         // The two surfaces are alternate modes on the same pane and only the
         // visible one is repainted, so the bgfx view needs its own tick: it
         // advances anim_time from the frame clock inside render(), and without a
