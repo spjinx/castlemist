@@ -100,11 +100,49 @@ From `gw2-world-frame.md` §2-§3 (PROVEN there) and `gw2dat_cli map`:
   | Spirit Vale 1151420 | 10 × 25 | 321 × 801 | 30 720 × 76 800 | −14465.7 .. **4999.9995** | 19 466 |
 
   Queensdale's extremes are ordinary values (its five largest are 1681-1701).
-  Lion's Arch's exact 10000.0 and Spirit Vale's 4999.9995 look like **sentinel
-  or clamp values**; what they mark is UNPROVEN (proof: count and map the
-  samples at those values). They matter here because they stretch the
-  quantisation range (§4.3); in stored z (up = −Z) they are the **lowest**
-  points, so they are not peaks.
+  In stored z (up = −Z) Lion's Arch's exact 10000.0 and Spirit Vale's
+  4999.9995 are the **lowest** points, so they are not peaks.
+
+  **10000.0 is a depth clamp, not a hole marker** (measured 2026-12-16; asked
+  because rustbrowser treats a height of exactly 10000.0 as a hole and leaves
+  it out of its height range). Samples are counted once on the de-tiled grid:
+  - **Lion's Arch 191000:** 21 samples at exactly 10000.0, in 2 groups
+    (the stored array has 28, counting the chunks' shared edges and aprons).
+    They touch **none** of its 10402 cut hole tiles (§1.6; no hole tile has a
+    corner at 10000.0), none sits in a hole-flagged chunk, 4 touch a raw
+    code-2|3 tile in an unflagged chunk, and **none** has havk collision over
+    or under it, while 5153 of the hole tiles do (props fill them) and so do
+    152370 of the 234444 other samples. Their neighbours run into the value:
+    every step from one to a non-10000 neighbour is under 500 units, the median
+    2.7 (the non-10000 samples within two steps span 9630.4 to just under 10000).
+  - **The whole dat** (`gw2dat_cli terrain-census`, all 289 `mapc`): 42 maps
+    have samples at exactly 10000.0 (144947 samples), and on **every one of
+    them 10000.0 is the map's highest own sample**: no map's terrain goes
+    deeper. Values past it occur only in the dropped apron ring (Comosus Isle
+    3718508 stores 10755.2 there, Janthir 3415804 14860.7). 9610 of the
+    144947 touch a cut hole tile and 9242 of the 4040211 hole tiles have a
+    corner at 10000.0, all on 5 maps (969964, 679089, 473765, 285634,
+    908730). On 473765 every one of its 222 samples at 10000.0 touches a
+    cut hole tile; on the other 37 maps none does. So the value can sit at
+    a hole's edge, but it does not mark holes across the dat.
+  - **Comosus Isle and Janthir**, maps with holes: 1130 and 2406 samples at
+    10000.0, none touching a hole tile, median steps 20.6 and 0.17 units.
+
+  So 10000.0 behaves like the floor of a clamped seabed: slopes run into it in
+  small steps, a hole marker laid over ordinary ground would leave large ones.
+  It is kept as terrain: nothing is left out of the height range or cut
+  (`world_dat.terrain_sentinel_heights` pins the numbers). Whether the client
+  draws those samples is not read from the client (UNPROVEN either way).
+
+  **Spirit Vale's 4999.9995 is one float step below 5000.0** and a different
+  shape: 5547 samples in 3 flat pieces, the map's highest own sample (the only
+  map whose maximum it is; 4 others have 7-11 samples at it, and map 282668's
+  maximum is exactly 5000.0). Steps to its neighbours have median 324 and reach
+  7902 units, so it is a floor under much higher ground, not a slope's end.
+  5432 of the samples lie in hole-flagged chunks and 5122 touch a raw code-2|3
+  tile, but those chunks' masks are noise (§1.6) and no tile is cut; 98 have
+  collision over or under them. What sets it is UNPROVEN; it is not a hole
+  marker either, and it is kept.
 - Terrain is a single-valued heightfield: no overhangs. Cliffs, arches, caves
   and raised floors are **props** standing on or above it (Spirit Vale: 1274
   of 2423 props sit more than 500 units above the terrain under them,
@@ -833,9 +871,9 @@ bit-identical (the edges are already bit-identical in the data,
 At 16 bits, one step is `range / 65535`: Queensdale 0.114 units, Lion's Arch
 0.247, Spirit Vale 0.297, i.e. **at most 7.5 mm** at `S = 0.0254` (15 mm if the
 store were effectively 15-bit). The horizontal spacing is 96 units (2.44 m),
-so quantisation is negligible. If the 10000 / 4999.9995 values are sentinels
-(§1.1) they should be excluded from the range (and the quads holed or
-clamped) once their meaning is known; with them, the steps above hold.
+so quantisation is negligible. The 10000 / 4999.9995 values are terrain, not
+hole markers (§1.1, measured 2026-12-16), so they stay in the range and the
+steps above hold.
 
 ### 5.4 Splat layers (splat mode)
 

@@ -28,6 +28,10 @@
 //   collision-manifest --dat <path> --index <db> --template <json>
 //            -- dump the cmaC manifests, including original asset paths and collision fileIds
 //   gen-template --exe <Gw2-64.exe> --out <gw2_packfile.json>
+//   fvf-census --dat <path> --index <db> [--template <json>] [--offset N --count N --examples N]
+//            -- every MODL vertex buffer's FVF: bit counts, bits 24-31, stride fit
+//   terrain-census --dat <path> --index <db> [--template <json>] [--value V, default 10000]
+//            -- every map's highest height and its samples at exactly V, against the cut hole tiles
 //   sniff    --dat <path> (--index N | --base-id N | --file-id N)
 //   map      (--dat <path> (--index N | --file-id N) | --data <bin>) --template <json>
 //            -- a map's props, terrain, collision and zones (zon2 placements: count,
@@ -119,6 +123,7 @@
 #include <stdexcept>
 #include <span>
 #include <iostream>
+#include <limits>
 #include <set>
 #include <sstream>
 #include <string>
@@ -197,6 +202,7 @@
 #include "castlemist/world/dat_read.h"
 #include "castlemist/world/homestead.h"
 #include "castlemist/world/load_world.h"
+#include "castlemist/world/terrain.h"
 
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -3089,6 +3095,196 @@ void cmd_fx_census(const Args& a) {
     }
     emit({{"ok", true}, {"models", models}, {"effectModels", effectModels}, {"failed", failed},
           {"counts", counts}, {"examples", examples}});
+}
+
+// fvf-census --dat D [--template T --index I --offset N --count N --examples N]: every vertex buffer of every
+// MODL entry (from the index DB): GEOM meshes and clothData proxy meshes, undecoded
+// (Extractor::vertexBuffers). Counts each FVF bit, the buffers that set bits 24-31 (only 27 has a decoder,
+// docs/research/vertex-fvf.md §4.3 and §8), and whether each buffer's byte length fits describeFvf's stride:
+// vertexCount * stride for a mesh, a whole multiple for cloth (which declares no count). Buffers with any of
+// bits 24-31 are listed whole (fileId, implied stride); every distinct FVF is listed with its counts.
+void cmd_fvf_census(const Args& a) {
+    std::filesystem::path tpl_path = has(a, "template") ? std::filesystem::path(utf8_arg("--template"))
+        : castlemist::character::find_castlemist_root(exe_dir()) / "dumps" / "packfile" / "gw2_packfile.json";
+    std::ifstream tin(tpl_path, std::ios::binary);
+    if (!tin) fail("cannot open template: " + tpl_path.string());
+    json tpl; try { tin >> tpl; } catch (const std::exception& ex) { fail(std::string("template JSON error: ") + ex.what()); }
+    open_index(a);
+    if (!castlemist::db::is_open()) fail("no index DB: pass --index");
+    Gw2Dat dat;
+    load_cli_dat(dat, need(a, "dat"));
+    std::vector<uint32_t> bases = castlemist::db::query_base_ids("", "MODL", 0, false, false, 1000000);
+    std::sort(bases.begin(), bases.end());
+    const size_t offset = has(a, "offset") ? to_u64(a.at("offset")) : 0;
+    const size_t count = has(a, "count") ? to_u64(a.at("count")) : bases.size();
+    // Saturate: a huge --count must not wrap offset + count and silently scan nothing.
+    const size_t end = offset >= bases.size() ? offset : offset + std::min(count, bases.size() - offset);
+    const size_t maxEx = has(a, "examples") ? to_u64(a.at("examples")) : 4;
+    auto hex = [](uint32_t v) { char b[16]; std::snprintf(b, sizeof b, "0x%08x", v); return std::string(b); };
+    struct Side { size_t buffers = 0, fit = 0, misfit = 0, empty = 0; std::array<size_t, 32> bits{}; };
+    Side geo, cloth;
+    struct FvfStats { size_t buffers = 0, cloth = 0, misfit = 0; int stride = 0; std::vector<uint32_t> examples; };
+    std::map<uint32_t, FvfStats> fvfs;
+    json high = json::array(), misfits = json::array();
+    size_t models = 0, failed = 0, withBuffers = 0, highBuffers = 0;
+    for (size_t i = offset; i < end; ++i) {
+        const uint32_t b = bases[i];
+        if (b == 0 || b - 1 >= dat.mft_data_list.size()) continue;
+        const MftData& e = dat.mft_data_list[b - 1];
+        std::vector<uint8_t> data;
+        try { data = decompress_entry(read_entry_bytes(dat.file_info.file_path, e), e.compression_flag); }
+        catch (...) { ++failed; continue; }
+        if (data.size() < 16 || data[0] != 'P' || data[1] != 'F' || tag_at(data, 8) != "MODL") continue;
+        std::vector<castlemist::model::Extractor::VertexBufferInfo> vbs;
+        try { vbs = castlemist::model::Extractor(data, tpl).vertexBuffers(); } catch (...) { ++failed; continue; }
+        ++models;
+        if (vbs.empty()) continue;
+        ++withBuffers;
+        std::vector<uint32_t> fids = get_by_file_id(dat, b);
+        const uint32_t fid = fids.empty() ? 0 : *std::min_element(fids.begin(), fids.end());
+        for (const auto& v : vbs) {
+            Side& s = v.cloth ? cloth : geo;
+            ++s.buffers;
+            for (int k = 0; k < 32; ++k) s.bits[k] += (v.fvf >> k) & 1u;
+            int stride = 0;
+            (void)castlemist::model::describeFvf(v.fvf, &stride);
+            bool fit;
+            if (v.cloth) fit = stride > 0 && v.bytes % (uint32_t)stride == 0;
+            else fit = stride > 0 && (uint64_t)v.vertexCount * (uint32_t)stride == v.bytes;
+            if (!v.bytes) ++s.empty;
+            else if (fit) ++s.fit;
+            else ++s.misfit;
+            FvfStats& f = fvfs[v.fvf];
+            ++f.buffers;
+            f.cloth += v.cloth;
+            f.stride = stride;
+            if (v.bytes && !fit) ++f.misfit;
+            if (f.examples.size() < maxEx && (f.examples.empty() || f.examples.back() != fid)) f.examples.push_back(fid);
+            json row = {{"fileId", fid}, {"baseId", b}, {"cloth", v.cloth}, {"index", v.index}, {"fvf", hex(v.fvf)},
+                        {"vertexCount", v.vertexCount}, {"bytes", v.bytes}, {"describeStride", stride}};
+            if (v.vertexCount) {
+                row["impliedStride"] = v.bytes / v.vertexCount;
+                row["remainder"] = v.bytes % v.vertexCount;
+            }
+            if (v.fvf & 0xFF000000u) {
+                ++highBuffers;
+                high.push_back(row);
+            } else if (v.bytes && !fit && misfits.size() < 64) {
+                misfits.push_back(row);
+            }
+        }
+    }
+    auto side = [&](const Side& s) {
+        json bits = json::object();
+        for (int k = 0; k < 32; ++k) if (s.bits[k]) bits[std::to_string(k)] = s.bits[k];
+        json hb = json::object();
+        for (int k = 24; k < 32; ++k) hb[std::to_string(k)] = s.bits[k];
+        return json{{"buffers", s.buffers}, {"strideFits", s.fit}, {"strideMisfits", s.misfit},
+                    {"emptyBuffers", s.empty}, {"bitCounts", bits}, {"highBits", hb}};
+    };
+    json fj = json::object();
+    for (const auto& [fvf, f] : fvfs)
+        fj[hex(fvf)] = {{"buffers", f.buffers}, {"cloth", f.cloth}, {"describeStride", f.stride},
+                        {"strideMisfits", f.misfit}, {"examples", f.examples}};
+    emit({{"ok", true}, {"modlEntries", end - std::min(bases.size(), offset)},
+          {"models", models}, {"modelsWithBuffers", withBuffers}, {"failed", failed},
+          {"geoset", side(geo)}, {"cloth", side(cloth)}, {"buffersWithBits24to31", highBuffers},
+          {"distinctFvfs", fvfs.size()}, {"fvfs", std::move(fj)}, {"highBitBuffers", std::move(high)},
+          {"misfitExamples", std::move(misfits)}});
+}
+
+// terrain-census --dat D [--template T --index I --value V --examples N]: every mapc entry's terrain (parseTerrain,
+// build_terrain): its highest stored height and how many samples sit exactly there, and how many sit exactly at V
+// (default 10000, the height rustbrowser reads as a hole). Samples are counted once on the de-tiled grid (chunks
+// share their edges). For the samples at V: how many touch a tile build_terrain cuts as a hole, and how many hole
+// tiles have a corner at V (docs/research/gw2-terrain-to-unity.md §1.1, §1.6).
+void cmd_terrain_census(const Args& a) {
+    namespace cw = castlemist::world;
+    std::filesystem::path tpl_path = has(a, "template") ? std::filesystem::path(utf8_arg("--template"))
+        : castlemist::character::find_castlemist_root(exe_dir()) / "dumps" / "packfile" / "gw2_packfile.json";
+    std::ifstream tin(tpl_path, std::ios::binary);
+    if (!tin) fail("cannot open template: " + tpl_path.string());
+    json tpl; try { tin >> tpl; } catch (const std::exception& ex) { fail(std::string("template JSON error: ") + ex.what()); }
+    open_index(a);
+    if (!castlemist::db::is_open()) fail("no index DB: pass --index");
+    Gw2Dat dat;
+    load_cli_dat(dat, need(a, "dat"));
+    float value = 10000.0f;
+    if (has(a, "value")) {
+        try { value = std::stof(a.at("value")); } catch (const std::exception&) { fail("--value must be a number"); }
+    }
+    std::vector<uint32_t> bases = castlemist::db::query_base_ids("", "mapc", 0, false, false, 1000000);
+    std::sort(bases.begin(), bases.end());
+    json rows = json::array();
+    size_t maps = 0, withTerrain = 0, failed = 0, mapsAtValue = 0, mapsMaxAtValue = 0, mapsMaxAboveValue = 0;
+    float overallMax = -std::numeric_limits<float>::infinity();
+    uint64_t atValue = 0, atValueTouchingHoles = 0, holeTiles = 0, holeTilesWithValueCorner = 0;
+    for (uint32_t b : bases) {
+        if (b == 0 || b - 1 >= dat.mft_data_list.size()) continue;
+        const MftData& e = dat.mft_data_list[b - 1];
+        std::vector<uint8_t> data;
+        try { data = decompress_entry(read_entry_bytes(dat.file_info.file_path, e), e.compression_flag); }
+        catch (...) { ++failed; continue; }
+        ++maps;
+        cw::Terrain T;
+        try {
+            std::vector<std::string> warnings;
+            T = cw::build_terrain(castlemist::model::Extractor(data, tpl).parseTerrain(), warnings);
+        } catch (...) { ++failed; continue; }
+        if (!T.present || T.chunks.empty() || T.chunks[0].samples < 2) continue;
+        ++withTerrain;
+        const int seg = T.chunks[0].samples - 1, NX = seg * T.chunksX + 1, NY = seg * T.chunksY + 1;
+        auto height = [&](int I, int J) {
+            const cw::TerrainChunk& c = T.chunks[(size_t)std::min(J / seg, T.chunksY - 1) * T.chunksX +
+                                                 std::min(I / seg, T.chunksX - 1)];
+            return c.heights[(size_t)(J - c.cy * seg) * (seg + 1) + (I - c.cx * seg)];
+        };
+        auto hole = [&](int I, int J) {
+            return cw::terrain_tile_is_hole(T.chunks[(size_t)(J / seg) * T.chunksX + I / seg], I % seg, J % seg);
+        };
+        float hi = -std::numeric_limits<float>::infinity();
+        uint64_t atHi = 0, atV = 0, touching = 0, holes = 0, holesV = 0;
+        for (int J = 0; J < NY; ++J)
+            for (int I = 0; I < NX; ++I) {
+                const float h = height(I, J);
+                if (h > hi) { hi = h; atHi = 0; }
+                atHi += h == hi;
+                if (h != value) continue;
+                ++atV;
+                bool t = false;
+                for (int tj = J - 1; tj <= J; ++tj)
+                    for (int ti = I - 1; ti <= I; ++ti)
+                        t = t || (ti >= 0 && tj >= 0 && ti < NX - 1 && tj < NY - 1 && hole(ti, tj));
+                touching += t;
+            }
+        for (int J = 0; J + 1 < NY; ++J)
+            for (int I = 0; I + 1 < NX; ++I) {
+                if (!hole(I, J)) continue;
+                ++holes;
+                holesV += height(I, J) == value || height(I + 1, J) == value || height(I, J + 1) == value ||
+                          height(I + 1, J + 1) == value;
+            }
+        atValue += atV;
+        atValueTouchingHoles += touching;
+        holeTiles += holes;
+        holeTilesWithValueCorner += holesV;
+        mapsAtValue += atV > 0;
+        mapsMaxAtValue += hi == value;
+        mapsMaxAboveValue += hi > value;   // a map whose own terrain goes past the value
+        overallMax = std::max(overallMax, hi);
+        if (atV || holes) {
+            std::vector<uint32_t> fids = get_by_file_id(dat, b);
+            rows.push_back({{"fileId", fids.empty() ? 0u : *std::min_element(fids.begin(), fids.end())},
+                            {"baseId", b}, {"samples", (uint64_t)NX * NY}, {"max", hi}, {"atMax", atHi},
+                            {"atValue", atV}, {"atValueTouchingHoles", touching}, {"holeTiles", holes},
+                            {"holeTilesWithValueCorner", holesV}});
+        }
+    }
+    emit({{"ok", true}, {"value", value}, {"maps", maps}, {"withTerrain", withTerrain}, {"failed", failed},
+          {"mapsAtValue", mapsAtValue}, {"mapsWhoseMaxIsValue", mapsMaxAtValue},
+          {"mapsWhoseMaxIsAboveValue", mapsMaxAboveValue}, {"overallMax", withTerrain ? overallMax : 0.0f}, {"atValue", atValue},
+          {"atValueTouchingHoles", atValueTouchingHoles}, {"holeTiles", holeTiles},
+          {"holeTilesWithValueCorner", holeTilesWithValueCorner}, {"perMap", std::move(rows)}});
 }
 
 // fx-sim --dat D --file-id N [--template T --seconds 4 --dt 0.0166667 --seed 1 --frames K]: runs the reference
@@ -6282,6 +6478,8 @@ int main(int argc, char** argv) {
         else if (cmd == "effscan") cmd_effscan(a);
         else if (cmd == "fx-sim") cmd_fx_sim(a);
         else if (cmd == "fx-census") (has(a, "what") && a.at("what") == "effects") ? cmd_effect_census(a) : cmd_fx_census(a);
+        else if (cmd == "fvf-census") cmd_fvf_census(a);
+        else if (cmd == "terrain-census") cmd_terrain_census(a);
         else if (cmd == "animmach") cmd_animmach(a);
         else if (cmd == "matcensus") cmd_matcensus(a);
         else if (cmd == "compress") cmd_compress(a);

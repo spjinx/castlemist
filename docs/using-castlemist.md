@@ -451,6 +451,13 @@ gw2dat_cli users --content-type 66 --content-id 7562                 # the rever
 gw2dat_cli fx-census --dat $dat --template dumps\packfile\gw2_packfile.json > census.json
 gw2dat_cli fx-census --what effects --dat $dat > effects.json
 #   --offset N --count N   a slice of the MODL list; --examples N  fileIds kept per feature
+# Vertex formats: every MODL vertex buffer's FVF (meshes and cloth), its bit counts, the buffers that
+# set bits 24-31, and whether each buffer's length fits the decoder's stride (docs/research/vertex-fvf.md §8)
+gw2dat_cli fvf-census --dat $dat --index dumps\index\gw2_index.db --template dumps\packfile\gw2_packfile.json > fvf.json
+#   --offset N --count N   a slice of the MODL list, to run slices side by side
+# Terrain heights: every map's highest height and its samples at exactly --value (default 10000), against the
+# cut hole tiles (docs/research/gw2-terrain-to-unity.md §1.1)
+gw2dat_cli terrain-census --dat $dat --index dumps\index\gw2_index.db --template dumps\packfile\gw2_packfile.json > terrain.json
 # The reference particle sim on one model: stats (live count per step, spread percentiles, mean
 # speed, alpha and size over life), the approximations it ran with, and the last K steps' particles
 gw2dat_cli fx-sim --dat $dat --template dumps\packfile\gw2_packfile.json --file-id 1450958 --seconds 4 --frames 1

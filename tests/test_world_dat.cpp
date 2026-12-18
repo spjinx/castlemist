@@ -2210,3 +2210,221 @@ CM_TEST(world_dat, terrain_holes_per_map) {
         for (const std::string& s : w.warnings) CHECK(s.find("hole tiles not read") == std::string::npos);
     }
 }
+
+// ---- terrain height sentinels (docs/research/gw2-terrain-to-unity.md §1.1; EXT1 item 7) ----
+
+#include <limits>
+
+namespace {
+
+/// What one map's samples at exactly @p value line up with: the cut hole tiles, the raw tile codes, the chunk
+/// flags, and the havk collision over them. Samples are counted once on the de-tiled grid (chunks share edges).
+struct SentinelReport {
+    uint64_t samples = 0, sentinel = 0;
+    uint64_t sentinelAllHoles = 0, sentinelSomeHoles = 0, sentinelNoHoles = 0;   ///< by the tiles touching it
+    uint64_t sentinelCode2 = 0;           ///< touches a tile whose raw code has bit 2 (codes 2|3), flagged or not
+    uint64_t sentinelFlaggedChunk = 0;    ///< sits in a chunk whose chunkFlags has bit 2 or 4
+    uint64_t sentinelUnderCollision = 0;  ///< a havk triangle somewhere over or under its xy
+    uint64_t sentinelNearCollision = 0;   ///< ... within 500 units of its neighbours' terrain height
+    uint64_t holeTiles = 0, holeTilesAllSentinel = 0, holeTilesAnySentinel = 0;
+    uint64_t holeTilesUnderCollision = 0;
+    uint64_t otherSamplesUnderCollision = 0;   ///< control: non-sentinel samples with collision over or under
+    uint64_t components = 0;              ///< 4-connected groups of sentinel samples
+    float rimMin = 0, rimMax = 0;         ///< heights of the non-sentinel samples within two steps of one
+    float detiledMax = 0;                 ///< the highest own sample (the apron ring is not part of the grid)
+    /// value - h for every non-sentinel 4-neighbour h of a sentinel sample: a clamp leaves small steps (the
+    /// slope runs into it), a marker over ordinary ground large ones.
+    uint64_t steps = 0, stepsUnder100 = 0, stepsUnder500 = 0;
+    float stepMedian = 0, stepMax = 0;
+};
+
+SentinelReport sentinel_report(const castlemist::world::WorldScene& w, const MapUnderTest& m, float value) {
+    namespace cw = castlemist::world;
+    SentinelReport r;
+    const cw::Terrain& T = w.terrain;
+    if (!T.present || T.chunks.empty()) return r;
+    const int seg = T.chunks[0].samples - 1, NX = seg * T.chunksX + 1, NY = seg * T.chunksY + 1;
+    const float cw0 = T.chunks[0].rect[2] - T.chunks[0].rect[0], ch0 = T.chunks[0].rect[3] - T.chunks[0].rect[1];
+    const float X0 = T.chunks[0].rect[0], Y1 = T.chunks[0].rect[3];
+    auto chunk_of = [&](int I, int J) -> const cw::TerrainChunk& {
+        const int cx = std::min(I / seg, T.chunksX - 1), cy = std::min(J / seg, T.chunksY - 1);
+        return T.chunks[(size_t)cy * T.chunksX + cx];
+    };
+    auto height = [&](int I, int J) {
+        const cw::TerrainChunk& c = chunk_of(I, J);
+        return c.heights[(size_t)(J - c.cy * seg) * (seg + 1) + (I - c.cx * seg)];
+    };
+    auto hole = [&](int I, int J) {   // tile (I, J): I from the west, J from the north
+        const cw::TerrainChunk& c = T.chunks[(size_t)(J / seg) * T.chunksX + I / seg];
+        return cw::terrain_tile_is_hole(c, I % seg, J % seg);
+    };
+    auto code2 = [&](int I, int J) {   // raw tileFlagArray code bit 2, as build_terrain reads it
+        const size_t k = (size_t)J * m.raw.dimX + (size_t)I;
+        return (k >> 4) < m.raw.tileFlags.size() && ((m.raw.tileFlags[k >> 4] >> ((k & 15) * 2)) & 2u) != 0;
+    };
+    const cw::CollisionIndex idx = cw::CollisionIndex::build(w, false);
+    auto collision_at = [&](float x, float y, float* z) {
+        const float o[3] = {x, y, -1.0e6f}, d[3] = {0, 0, 1};
+        auto hit = idx.raycast(o, d, 2.0e6f, cw::kHitCollision);
+        if (hit && z) *z = hit->point[2];
+        return hit.has_value();
+    };
+    std::vector<uint8_t> is((size_t)NX * NY, 0);
+    r.detiledMax = -std::numeric_limits<float>::infinity();
+    for (int J = 0; J < NY; ++J)
+        for (int I = 0; I < NX; ++I) {
+            is[(size_t)J * NX + I] = height(I, J) == value;
+            r.detiledMax = std::max(r.detiledMax, height(I, J));
+        }
+    std::vector<float> steps;
+    bool rimAny = false;
+    for (int J = 0; J < NY; ++J)
+        for (int I = 0; I < NX; ++I) {
+            ++r.samples;
+            const float x = X0 + (float)I * cw0 / (float)seg, y = Y1 - (float)J * ch0 / (float)seg;
+            if (!is[(size_t)J * NX + I]) {
+                if (collision_at(x, y, nullptr)) ++r.otherSamplesUnderCollision;
+                continue;
+            }
+            ++r.sentinel;
+            int tiles = 0, holes = 0;
+            bool c2 = false;
+            for (int dj = -1; dj <= 0; ++dj)
+                for (int di = -1; di <= 0; ++di) {
+                    const int ti = I + di, tj = J + dj;
+                    if (ti < 0 || tj < 0 || ti >= NX - 1 || tj >= NY - 1) continue;
+                    ++tiles;
+                    holes += hole(ti, tj);
+                    c2 = c2 || code2(ti, tj);
+                }
+            if (holes && holes == tiles) ++r.sentinelAllHoles;
+            else if (holes) ++r.sentinelSomeHoles;
+            else ++r.sentinelNoHoles;
+            r.sentinelCode2 += c2;
+            const size_t ci = (size_t)std::min(J / seg, T.chunksY - 1) * T.chunksX + std::min(I / seg, T.chunksX - 1);
+            r.sentinelFlaggedChunk += ci < m.raw.chunkFlags.size() && (m.raw.chunkFlags[ci] & 6u) != 0;
+            const int nb4[4][2] = {{I - 1, J}, {I + 1, J}, {I, J - 1}, {I, J + 1}};
+            for (const auto& p : nb4)
+                if (p[0] >= 0 && p[1] >= 0 && p[0] < NX && p[1] < NY && !is[(size_t)p[1] * NX + p[0]])
+                    steps.push_back(value - height(p[0], p[1]));
+            // The rim: non-sentinel samples within two steps.
+            float rim = 0;
+            int rimN = 0;
+            for (int dj = -2; dj <= 2; ++dj)
+                for (int di = -2; di <= 2; ++di) {
+                    const int a = I + di, b = J + dj;
+                    if (a < 0 || b < 0 || a >= NX || b >= NY || is[(size_t)b * NX + a]) continue;
+                    const float h = height(a, b);
+                    rim += h;
+                    ++rimN;
+                    if (!rimAny) { r.rimMin = r.rimMax = h; rimAny = true; }
+                    r.rimMin = std::min(r.rimMin, h);
+                    r.rimMax = std::max(r.rimMax, h);
+                }
+            float cz = 0;
+            if (collision_at(x, y, &cz)) {
+                ++r.sentinelUnderCollision;
+                if (rimN && std::fabs(cz - rim / (float)rimN) <= 500.0f) ++r.sentinelNearCollision;
+            }
+        }
+    for (int J = 0; J + 1 < NY; ++J)
+        for (int I = 0; I + 1 < NX; ++I) {
+            if (!hole(I, J)) continue;
+            ++r.holeTiles;
+            const int corners = is[(size_t)J * NX + I] + is[(size_t)J * NX + I + 1] + is[(size_t)(J + 1) * NX + I] +
+                                is[(size_t)(J + 1) * NX + I + 1];
+            r.holeTilesAllSentinel += corners == 4;
+            r.holeTilesAnySentinel += corners > 0;
+            const float x = X0 + ((float)I + 0.5f) * cw0 / (float)seg, y = Y1 - ((float)J + 0.5f) * ch0 / (float)seg;
+            r.holeTilesUnderCollision += collision_at(x, y, nullptr);
+        }
+    r.steps = steps.size();
+    for (float d : steps) {
+        r.stepsUnder100 += d < 100.0f;
+        r.stepsUnder500 += d < 500.0f;
+        r.stepMax = std::max(r.stepMax, d);
+    }
+    if (!steps.empty()) {
+        std::nth_element(steps.begin(), steps.begin() + steps.size() / 2, steps.end());
+        r.stepMedian = steps[steps.size() / 2];
+    }
+    std::vector<uint8_t> seen(is.size(), 0);
+    for (size_t s = 0; s < is.size(); ++s) {
+        if (!is[s] || seen[s]) continue;
+        ++r.components;
+        std::vector<size_t> stack{s};
+        seen[s] = 1;
+        while (!stack.empty()) {
+            const size_t q = stack.back();
+            stack.pop_back();
+            const int I = (int)(q % NX), J = (int)(q / NX);
+            const int nb[4][2] = {{I - 1, J}, {I + 1, J}, {I, J - 1}, {I, J + 1}};
+            for (const auto& p : nb) {
+                if (p[0] < 0 || p[1] < 0 || p[0] >= NX || p[1] >= NY) continue;
+                const size_t t = (size_t)p[1] * NX + p[0];
+                if (is[t] && !seen[t]) { seen[t] = 1; stack.push_back(t); }
+            }
+        }
+    }
+    return r;
+}
+
+void print_sentinel(uint32_t id, float value, const SentinelReport& r) {
+    std::printf("    map %u value %.9g: samples %llu sentinel %llu (components %llu)\n"
+                "      touching tiles: all holes %llu, some holes %llu, no holes %llu; raw code 2|3 %llu; "
+                "in a flagged chunk %llu\n"
+                "      collision over/under: %llu (within 500 of the rim %llu); rim heights %.6g .. %.6g\n"
+                "      hole tiles %llu: all 4 corners sentinel %llu, any corner %llu, collision over/under %llu\n"
+                "      control: non-sentinel samples with collision over/under %llu of %llu\n"
+                "      de-tiled max %.9g; steps to non-sentinel neighbours %llu: < 100 %llu, < 500 %llu, median %.6g, "
+                "max %.6g\n",
+                id, value, (unsigned long long)r.samples, (unsigned long long)r.sentinel,
+                (unsigned long long)r.components, (unsigned long long)r.sentinelAllHoles,
+                (unsigned long long)r.sentinelSomeHoles, (unsigned long long)r.sentinelNoHoles,
+                (unsigned long long)r.sentinelCode2, (unsigned long long)r.sentinelFlaggedChunk,
+                (unsigned long long)r.sentinelUnderCollision, (unsigned long long)r.sentinelNearCollision, r.rimMin,
+                r.rimMax, (unsigned long long)r.holeTiles, (unsigned long long)r.holeTilesAllSentinel,
+                (unsigned long long)r.holeTilesAnySentinel, (unsigned long long)r.holeTilesUnderCollision,
+                (unsigned long long)r.otherSamplesUnderCollision,
+                (unsigned long long)(r.samples - r.sentinel), r.detiledMax, (unsigned long long)r.steps,
+                (unsigned long long)r.stepsUnder100, (unsigned long long)r.stepsUnder500, r.stepMedian, r.stepMax);
+}
+
+} // namespace
+
+// Is a height of exactly 10000.0 a hole marker (rustbrowser leaves it out of the height range as one)? Measured
+// 2026-12-16, and pinned: no. On Lion's Arch its 21 samples touch none of the 10402 cut hole tiles and have no
+// havk collision over or under them (half the hole tiles do); on Comosus Isle and Janthir, maps with holes, none
+// of their 1130 and 2406 samples touches a hole tile either. Their neighbours run into the value in small steps
+// (median 2.7, 20.6 and 0.17 units), so it reads as a depth clamp: across the dat (gw2dat_cli terrain-census) 42
+// of 289 maps reach 10000.0 and no map's own samples go past it. Spirit Vale's 4999.9995 (one float step below
+// 5000) is a different shape: a flat floor in three pieces, steps median 324 and up to 7902, no holes cut
+// (its code masks are noise), collision over only 98 of 5547. Neither value is left out of any range.
+CM_TEST(world_dat, terrain_sentinel_heights) {
+    Gw2Dat& dat = shared_dat();
+    if (!ensure_template()) SKIP_NO_DATA("no struct template");
+    struct Want { uint32_t id; float value; uint64_t sentinel, components; };
+    for (const Want& want : {Want{191000, 10000.0f, 21, 2}, Want{3718508, 10000.0f, 1130, 8},
+                             Want{3415804, 10000.0f, 2406, 18}, Want{1151420, 4999.9995f, 5547, 3}}) {
+        const castlemist::world::WorldScene w = LOAD_MAP(dat, want.id);
+        const MapUnderTest m = load_map_terrain(want.id);
+        float rawMax = -std::numeric_limits<float>::infinity();
+        for (float h : m.raw.heights) rawMax = std::max(rawMax, h);
+        std::printf("    map %u: stored max with the apron ring %.9g\n", want.id, rawMax);
+        const SentinelReport r = sentinel_report(w, m, want.value);
+        print_sentinel(want.id, want.value, r);
+        CHECK_EQ(r.sentinel, want.sentinel);
+        CHECK_EQ(r.components, want.components);
+        CHECK_EQ(r.detiledMax, want.value);   // nothing on the grid is deeper
+        CHECK_EQ(r.sentinelAllHoles + r.sentinelSomeHoles, uint64_t(0));
+        CHECK_EQ(r.holeTilesAnySentinel, uint64_t(0));
+        if (want.value == 10000.0f) CHECK(r.stepMedian < 100.0f);
+        if (want.id == 191000) {
+            CHECK_EQ(r.holeTiles, uint64_t(10402));
+            CHECK_EQ(r.sentinelUnderCollision, uint64_t(0));
+            CHECK(r.holeTilesUnderCollision > 0);
+            CHECK_EQ(r.stepsUnder500, r.steps);
+        }
+        if (want.id == 1151420) CHECK_EQ(r.holeTiles, uint64_t(0));
+    }
+}

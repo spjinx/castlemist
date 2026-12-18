@@ -597,10 +597,7 @@ CM_TEST(native_materials, anim_uv_read_failure_stays_in_its_clip) {
 namespace {
 
 // Minimal GEOM -> mesh pointer -> geometry pointer -> PackVertexType.
-castlemist::model::Mesh decode_mesh(uint32_t fvf, const std::vector<uint8_t>& vertices,
-                                   uint32_t vertexCount, uint32_t declaredBytes,
-                                   bool badPointer = false,
-                                   const std::vector<uint16_t>& indices = {}) {
+const json& mesh_template() {
     static const json tpl = {
         {"chunks", {{"GEOM", {{"1", "Root"}}}}},
         {"types", {
@@ -616,6 +613,14 @@ castlemist::model::Mesh decode_mesh(uint32_t fvf, const std::vector<uint8_t>& ve
                 {{"name", "vertices"}, {"kind", "array_ptr"}, {"element", "byte"}}}}}}
         }}
     };
+    return tpl;
+}
+
+// One GEOM mesh whose PackVertexType holds @p fvf and @p vertices, in a MODL packfile.
+std::vector<uint8_t> mesh_packfile(uint32_t fvf, const std::vector<uint8_t>& vertices,
+                                   uint32_t vertexCount, uint32_t declaredBytes,
+                                   bool badPointer = false,
+                                   const std::vector<uint16_t>& indices = {}) {
     Payload p;
     const size_t root = p.alloc(8), table = p.alloc(4), mesh = p.alloc(4), geo = p.alloc(24);
     p.arr(root, 1, table);
@@ -632,8 +637,15 @@ castlemist::model::Mesh decode_mesh(uint32_t fvf, const std::vector<uint8_t>& ve
         for (size_t i = 0; i < indices.size(); ++i) p.u16(start + 2 * i, indices[i]);
     }
 
-    const auto bytes = make_packfile("MODL", "GEOM", 1, p.b);
-    auto model = Extractor(bytes, tpl).extract();
+    return make_packfile("MODL", "GEOM", 1, p.b);
+}
+
+castlemist::model::Mesh decode_mesh(uint32_t fvf, const std::vector<uint8_t>& vertices,
+                                   uint32_t vertexCount, uint32_t declaredBytes,
+                                   bool badPointer = false,
+                                   const std::vector<uint16_t>& indices = {}) {
+    const auto bytes = mesh_packfile(fvf, vertices, vertexCount, declaredBytes, badPointer, indices);
+    auto model = Extractor(bytes, mesh_template()).extract();
     CHECK_EQ(model.meshes.size(), size_t{1});
     return std::move(model.meshes[0]);
 }
@@ -873,4 +885,27 @@ CM_TEST(native_vertex, compressed_position_and_normal_need_separate_decoders) {
     const auto normal = decode_mesh(0x04000009, std::vector<uint8_t>(16), 1, 16);
     CHECK(position.vertices.empty());
     CHECK(normal.vertices.empty());
+}
+
+// docs/research/vertex-fvf.md §8: bits 24, 25 and 29-31 have no decoder, and their bytes have no known place in
+// the vertex. A buffer that sets one is declined, not read at the short stride (0x109 is 32 bytes a vertex, so
+// 96 bytes would pass as three vertices), and vertexBuffers still lists it for the census.
+CM_TEST(native_vertex, fvf_bits_without_decoder_are_declined) {
+    const std::vector<uint8_t> three(96);
+    CHECK_EQ(decode_mesh(0x109, three, 1, 96).vertices.size(), size_t{1});
+    for (uint32_t bit : {0x01000000u, 0x02000000u, 0x20000000u, 0x40000000u, 0x80000000u}) {
+        CHECK((castlemist::model::kFvfBitsWithoutDecoder & bit) != 0);
+        CHECK(decode_mesh(0x109 | bit, three, 1, 96).vertices.empty());
+        const auto bytes = mesh_packfile(0x109 | bit, three, 1, 96);
+        const auto buffers = Extractor(bytes, mesh_template()).vertexBuffers();
+        CHECK_EQ(buffers.size(), size_t{1});
+        if (buffers.empty()) continue;
+        CHECK_FALSE(buffers[0].cloth);
+        CHECK_EQ(buffers[0].fvf, 0x109u | bit);
+        CHECK_EQ(buffers[0].vertexCount, 1u);
+        CHECK_EQ(buffers[0].bytes, 96u);
+    }
+    // Exactly bits 24, 25 and 29-31: bit 27 (float4 position) has a decoder; 26 and 28 are declined by their own rule.
+    CHECK_EQ(castlemist::model::kFvfBitsWithoutDecoder, 0xE3000000u);
+    CHECK_EQ(castlemist::model::kFvfBitsWithoutDecoder & 0x1C000000u, 0u);
 }

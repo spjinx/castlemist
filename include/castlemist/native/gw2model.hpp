@@ -36,6 +36,12 @@ namespace castlemist::model {
 
 using nlohmann::json;
 
+/// @brief GrFvf bits Extractor::decodeVertices has no decoder for and declines (no vertices, one
+///        stderr line): 24 (+48 B), 25 (+4 B) and 29 (+12 B) by the client's DDI stride, whose place in
+///        the vertex is unknown, and the undocumented 30-31. Bits 26 and 28 are declined separately.
+///        docs/research/vertex-fvf.md §4.3 and §8 (the census).
+inline constexpr uint32_t kFvfBitsWithoutDecoder = 0x01000000u | 0x02000000u | 0x20000000u | 0xC0000000u;
+
 struct Vertex {
     float px, py, pz;         // offset 0
     float nx, ny, nz;         // 12
@@ -5054,6 +5060,48 @@ public:
         return out;
     }
 
+    /// @brief One vertex buffer as the file declares it, undecoded: a GEOM mesh's
+    ///        (::extractGeosetsRaw) or a clothData piece's proxy mesh (::parseCloth).
+    struct VertexBufferInfo {
+        bool cloth = false;
+        uint32_t index = 0;         ///< mesh or cloth piece index, in file order
+        uint32_t fvf = 0;
+        uint32_t vertexCount = 0;   ///< 0 for cloth, which declares none
+        uint32_t bytes = 0;         ///< the `vertices` byte array's length
+    };
+
+    /// @brief Every vertex buffer's FVF, declared count and byte length. Nothing is
+    ///        decoded, so a buffer ::decodeVertices declines is still listed: this is
+    ///        what `gw2dat_cli fvf-census` counts (docs/research/vertex-fvf.md §8).
+    std::vector<VertexBufferInfo> vertexBuffers() {
+        std::vector<VertexBufferInfo> out;
+        const std::vector<GeosetRaw> geosets = extractGeosetsRaw();
+        for (size_t i = 0; i < geosets.size(); ++i)
+            out.push_back({false, (uint32_t)i, geosets[i].fvf, geosets[i].vertexCount,
+                           (uint32_t)geosets[i].vertexBytes.size()});
+        std::string root; uint16_t ver = 0;
+        const size_t modl = findChunk("MODL", &root, &ver);
+        size_t off; json f;
+        if (!modl || root.empty() || !fieldOffset(root, "clothData", off, f)) return out;
+        const std::string ct = f.contains("element") && f["element"].is_object()
+                                   ? f["element"].value("struct", std::string()) : std::string();
+        const int cs = ct.empty() ? 0 : typeSize(ct);
+        uint32_t n = 0;
+        const size_t base = arrayAt(modl + off, n);
+        size_t o; json ff;
+        if (!base || cs <= 0 || !fieldOffset(ct, "mesh", o, ff)) return out;
+        const std::string pvt = ff.value("type", std::string());
+        size_t fo, vo; json pf;
+        if (!fieldOffset(pvt, "fvf", fo, pf) || !fieldOffset(pvt, "vertices", vo, pf)) return out;
+        for (uint32_t i = 0; i < n; ++i) {
+            const size_t ps = base + (size_t)i * cs + o;
+            uint32_t vb = 0;
+            if (!arrayAt(ps + vo, vb)) vb = 0;
+            out.push_back({true, i, rd32(ps + fo), 0, vb});
+        }
+        return out;
+    }
+
     // -----------------------------------------------------------------------
     /// @brief `mach` -- the model's animation-machine graph (states,
     /// transitions, action blocks), each action decoded from its variant.
@@ -5752,6 +5800,10 @@ private:
         // The compressed-normal and six-byte position layouts need their own
         // decoders. Reading float3 there would consume bytes from the next field.
         if (fvf & (0x04000000 | 0x10000000)) return drop("unsupported position or normal layout");
+        // Bits 24, 25 and 29 add on-disk bytes (48, 4, 12 by the client's DDI stride) whose place in
+        // the vertex is unknown, and 30-31 are undocumented. None occurs in shipped meshes (fvf-census,
+        // docs/research/vertex-fvf.md §8); if one ever does, decline it rather than read at a short stride.
+        if (fvf & kFvfBitsWithoutDecoder) return drop("FVF bits 24, 25 or 29-31 have no decoder");
         if (!base || base > n_ || vbytes > n_ - base) return drop("invalid vertex byte span");
         int stride = 0;
         int posOff = -1, nrmOff = -1, tanOff = -1, bitanOff = -1, tfOff = -1;

@@ -8,7 +8,9 @@ confidence: unassessed
 validation: unassessed
 provenance:
   - legacy research note (pre-vault); sources stated in the body
-implementation: []
+implementation:
+  - include/castlemist/native/gw2model.hpp
+  - tools/gw2dat_cli/main.cpp
 samples: []
 ---
 
@@ -306,7 +308,57 @@ ada di daftar itu dan TIDAK bisa ditentukan dari format gambar. Peran ditentukan
 
 ## 7. TODO / langkah berikut
 - [ ] Struktur **geoset / mesh** di file `.modl` (Pack): lokasi field `fvf` + pointer vertex/index buffer + `vertexCount`.
-- [ ] Konfirmasi byte pasti bit 24/25/28/29 (varian terkompresi) via konverter spesifik.
+- [x] ~~Konfirmasi byte pasti bit 24/25/28/29 (varian terkompresi) via konverter spesifik.~~ Not needed today:
+  no shipped vertex buffer sets any of bits 24-31 (§8).
 - [ ] Catatan Granny3D (`Granny FVF`, `0x141ede840`) & Havok (`hkVertexFormat`, `0x14233a598`) untuk cloth/physics.
 
 *Catatan kepastian: bit 0-23 terverifikasi kuat (layout builder + DDI + konverter). Bit 24/25/28/29 = kepercayaan menengah (jarang dipakai).*
+*(2026-12-16: "rarely used" is "never used" in the current dat; §8.)*
+
+---
+
+## 8. Census of the shipped vertex buffers (2026-12-16)
+
+Asked by EXT1 item 6: two outside parsers (rustbrowser, redux; gw2formats lineage) place bits 24-29
+**after the UVs**, while castlemist swaps bits 26-28 into the Position/Normal slots (§4.7) and has no
+decoder for 24, 25 and 29. Before trusting either layout: which shipped meshes set those bits?
+
+**Method.** `gw2dat_cli fvf-census` (ran, debug build of branch `cm/fvf-terrain-census`, live
+`Gw2.dat`, a copy of the index rebuilt 2026-12-16, in ten `--offset/--count` slices merged by hand).
+It walks every `MODL` entry in the index and lists every vertex buffer undecoded
+(`Extractor::vertexBuffers`): each GEOM mesh's `PackVertexType` and each `clothData` piece's proxy
+mesh, with its `fvf`, declared `vertexCount` and `vertices` byte length. A buffer fits when its byte
+length is `vertexCount x stride` (meshes) or a whole multiple of it (cloth, which declares no count),
+`stride` being `describeFvf`'s, i.e. `decodeVertices`' layout.
+
+| | count |
+|---|---|
+| `MODL` entries | 201,165 (all parsed, 0 failures) |
+| ... with at least one vertex buffer | 178,729 |
+| GEOM mesh buffers | 320,133 |
+| cloth proxy buffers | 9,210 |
+| distinct FVFs | 102 |
+| buffers setting **any of bits 24-31** | **0** (each bit 24, 25, 26, 27, 28, 29, 30, 31: 0) |
+| buffers whose length fits the stride | 329,343 of 329,343 |
+
+Bits that occur: meshes use bits 0-20 only (the highest, bit 20, is a half UV4: 142 buffers);
+cloth uses 0 and 8-11. The most common FVFs: `0x00000381` (92,974 buffers), `0x00000187` (51,439),
+`0x00030081` (34,972), `0x00010081` (22,877), `0x00070081` (17,333). That every length fits also
+says no buffer contradicts the per-bit UV layout (the client counts UV slots up to the highest set
+bit, `GrFvf_TexCoordCountF32/F16`; a gap would make the two strides differ).
+
+**What follows.**
+- The disagreement over bits 24-29 has no shipped data to settle and needs none: castlemist's
+  decoder and the appended layout agree on every buffer the game ships. So does the question whether
+  bit 27 *replaces* Position's 12 bytes (`decodeVertices`, §4.7) or *adds* 16 to them (the viewer's
+  `grFvfDdiStride`, `tools/viewer/gw2bgfx/gr_fvf.h`): bit 27 never occurs.
+- `native/gw2model.hpp` is not re-strided. `decodeVertices` now declines a buffer that sets bit 24, 25
+  or 29-31 (`kFvfBitsWithoutDecoder`) with one stderr line, `MODL vertex buffer dropped (mesh ...,
+  FVF 0x...): FVF bits 24, 25 or 29-31 have no decoder`, as it already declined 26 and 28. Before,
+  such a buffer would have been read at the short stride whenever its length happened to divide.
+  Test: `native_vertex.fvf_bits_without_decoder_are_declined`.
+- Rerun the census after a client patch (about four minutes in ten slices); a non-zero
+  `buffersWithBits24to31` lists each buffer with its fileId and implied stride, which is the data
+  that would settle the layout.
+- Not covered: particle clouds' `fvf` (stored metadata, no vertex buffer is decoded with it) and any
+  vertex buffer outside `MODL`.
