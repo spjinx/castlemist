@@ -91,6 +91,7 @@ const std::string& last_status() { return kUnavailable; }
 #include "bgfx_draw.h"
 #include "gr_fvf.h"
 #include "gr_token.h"
+#include "reversed_twins.h"
 
 using namespace gw2bgfx;
 namespace mdl = castlemist::model;
@@ -244,6 +245,16 @@ struct Draw {
     /// the cull OR skipped. See State::forceTwoSided.
     uint64_t stateTwoSided = 0;
     uint32_t indexCount = 0;
+    /// How many indices belong to triangles with a reversed twin -- GW2's own
+    /// double-sided geometry (reversed_twins.h). Under forceTwoSided they still draw
+    /// with `state`, so the material's cull picks the copy facing the camera as the
+    /// client does; only the rest take `stateTwoSided`. 0 when `state` culls nothing.
+    uint32_t pairedIndexCount = 0;
+    /// The same triangles as `ib` with the paired ones first, so each half of the
+    /// forced-two-sided draw is one slice. Only made when the draw mixes paired and
+    /// lone triangles; `ib` keeps the mesh's own order for the normal draw and the
+    /// UV bake, where triangle order can decide which fragment wins.
+    bgfx::IndexBufferHandle ibSplit = BGFX_INVALID_HANDLE;
 
     /// @brief Skeleton bone index per BONE-BINDING SLOT; -1 where unresolved.
     ///
@@ -359,6 +370,11 @@ struct State {
     /// culling a genuinely two-sided one deletes geometry outright, and a
     /// reference view you cannot orbit under is not much of a reference. Toggle
     /// it off (middle-click the surface) for true 1:1 culling.
+    ///
+    /// It never applies to triangles GW2 already made double-sided with a
+    /// reversed copy (Draw::pairedIndexCount): those keep the material's cull,
+    /// or the copy facing away can win the depth tie and shade the surface
+    /// inside-out.
     bool forceTwoSided = true;
 
     /// @name Animation
@@ -422,6 +438,7 @@ void destroyDraws() {
     for (Draw& d : g.draws) {
         if (bgfx::isValid(d.vb)) bgfx::destroy(d.vb);
         if (bgfx::isValid(d.ib)) bgfx::destroy(d.ib);
+        if (bgfx::isValid(d.ibSplit)) bgfx::destroy(d.ibSplit);
         if (bgfx::isValid(d.program)) bgfx::destroy(d.program);
     }
     g.draws.clear();
@@ -1160,9 +1177,52 @@ bool set_model(Gw2Dat& dat, uint32_t mft_index, std::string& error) {
 
             const bgfx::Memory* vmem = bgfx::copy(gs.vertexBytes.data(), (uint32_t)gs.vertexBytes.size());
             d.vb = bgfx::createVertexBuffer(vmem, layout);
-            const bgfx::Memory* imem = bgfx::copy(gs.indices.data(), (uint32_t)(gs.indices.size() * 2));
-            d.ib = bgfx::createIndexBuffer(imem);
+            d.ib = bgfx::createIndexBuffer(bgfx::copy(gs.indices.data(), (uint32_t)(gs.indices.size() * 2)));
             d.indexCount = (uint32_t)gs.indices.size();
+            // Reversed pairs first, so each half of the forced-two-sided draw is one
+            // contiguous slice (see Draw::pairedIndexCount). Only worth sorting when
+            // the material culls: without a cull bit both states are the same.
+            if (d.state & BGFX_STATE_CULL_MASK) {
+                const uint32_t stride = layout.getStride();
+                const uint32_t vertexCount = stride ? (uint32_t)(gs.vertexBytes.size() / stride) : 0;
+                const bool hasSkin = skinned && layout.has(bgfx::Attrib::Indices) && layout.has(bgfx::Attrib::Weight);
+                std::vector<uint16_t> indices = gs.indices;
+                d.pairedIndexCount = (uint32_t)castlemist::render::partitionReversedTwins(
+                    indices,
+                    [&](uint16_t i) {
+                        std::array<float, 3> p{0, 0, 0};
+                        if (i < vertexCount) {
+                            float v[4] = {0, 0, 0, 0};
+                            bgfx::vertexUnpack(v, bgfx::Attrib::Position, layout, gs.vertexBytes.data(), i);
+                            p = {v[0], v[1], v[2]};
+                        }
+                        return p;
+                    },
+                    [&](uint16_t i) {
+                        // The bones this corner follows, by skeleton bone (two slots
+                        // can name one bone) and 8-bit weight, zero weights dropped
+                        // and sorted, so equal skinning compares equal.
+                        castlemist::render::CornerInfluence w{0, 0, 0, 0};
+                        if (!hasSkin || i >= vertexCount) return w;
+                        float slot[4] = {0, 0, 0, 0}, wt[4] = {0, 0, 0, 0};
+                        bgfx::vertexUnpack(slot, bgfx::Attrib::Indices, layout, gs.vertexBytes.data(), i);
+                        bgfx::vertexUnpack(wt, bgfx::Attrib::Weight, layout, gs.vertexBytes.data(), i);
+                        size_t n = 0;
+                        for (int k = 0; k < 4; ++k) {
+                            const uint32_t w8 = (uint32_t)std::lround(std::clamp(wt[k], 0.0f, 1.0f) * 255.0f);
+                            if (w8 == 0) continue;
+                            const int s = (int)slot[k];
+                            const int bone = s >= 0 && (size_t)s < boneSlots.size() ? boneSlots[(size_t)s] : -1;
+                            w[n++] = ((uint32_t)(bone + 1) << 8) | w8;
+                        }
+                        std::sort(w.begin(), w.begin() + (std::ptrdiff_t)n);
+                        return w;
+                    });
+                // Mixed paired and lone: the split order gets its own buffer. All
+                // paired, or none, draws straight from `ib`.
+                if (d.pairedIndexCount > 0 && d.pairedIndexCount + 3 <= d.indexCount)
+                    d.ibSplit = bgfx::createIndexBuffer(bgfx::copy(indices.data(), (uint32_t)(indices.size() * 2)));
+            }
             g.draws.push_back(std::move(d));
             drew = true;
         }
@@ -1439,8 +1499,25 @@ void render() {
         }
 
         bgfx::setVertexBuffer(0, d.vb);
-        bgfx::setIndexBuffer(d.ib, 0, d.indexCount);
-        bgfx::setState(g.forceTwoSided ? d.stateTwoSided : d.state);
+        if (!g.forceTwoSided || d.pairedIndexCount == 0 || !bgfx::isValid(d.ibSplit)) {
+            // Not split: no pairs (forced two-sided as usual), or every triangle is
+            // paired (the material's own cull for all of them).
+            const bool allPaired = g.forceTwoSided && d.pairedIndexCount > 0;
+            bgfx::setIndexBuffer(d.ib, 0, d.indexCount);
+            bgfx::setState(g.forceTwoSided && !allPaired ? d.stateTwoSided : d.state);
+            bgfx::submit(0, d.program, 0, BGFX_DISCARD_ALL);
+            continue;
+        }
+        // Forced two-sided, but GW2 already made these triangles double-sided with
+        // a reversed copy: cull them as the client does, or both copies tie on
+        // depth and the later one -- possibly the inward one -- wins. Keep the
+        // vertex buffer, textures, uniforms and transform for the lone-triangle
+        // half; only the index range and the state change.
+        bgfx::setIndexBuffer(d.ibSplit, 0, d.pairedIndexCount);
+        bgfx::setState(d.state);
+        bgfx::submit(0, d.program, 0, BGFX_DISCARD_INDEX_BUFFER);
+        bgfx::setIndexBuffer(d.ibSplit, d.pairedIndexCount, d.indexCount - d.pairedIndexCount);
+        bgfx::setState(d.stateTwoSided);
         bgfx::submit(0, d.program, 0, BGFX_DISCARD_ALL);
     }
 

@@ -179,7 +179,7 @@ bool WorldGamePass::build_mat(ID3D11Device* dev, const GameMaterial& c, const Mo
         g.blend = blend_of((c.renderState & 0x0000000FFFFFF000ull) | (static_cast<uint64_t>(mask) << 40), bd);
     if (!g.opaqueBlend) return false;
     g.depthWrite = (c.shaderPassFlags & 0x0040u) == 0;
-    g.cutout = c.prepassCutout;
+    g.cutout = c.prepassTextureCutout;   // not the stipple fade: see game_material.cpp
 
     for (const GameSamplerCPU& s : c.samplers) {
         if (s.slot < 0 || s.slot >= 16) continue;

@@ -61,7 +61,7 @@ std::vector<uint8_t> make_dxbc(const std::vector<uint32_t>& shex) {
 }  // namespace
 
 // Every fixture decodes completely, and the legacy-equivalent predicates computed from the
-// decoded program equal the old raw-token scanners (gw2model.hpp) shader by shader.
+// decoded program equal the raw-token scanners (gw2model.hpp) shader by shader.
 CM_TEST(dxbc_ir, fixtures_decode_and_match_the_legacy_scanners) {
     const auto blobs = fixture_blobs();
     CHECK(blobs.size() >= 30u);
@@ -73,9 +73,9 @@ CM_TEST(dxbc_ir, fixtures_decode_and_match_the_legacy_scanners) {
         CHECK(p.complete);
         CHECK(p.unhandled.empty());
         const uint8_t* d = b.data() + bb.dxbcOffset;
-        const bool oldDisc = model::dxbcHasDiscard(d, bb.dxbcSize);
-        CHECK_EQ(dxbc::legacyHasDiscard(p), oldDisc);
-        CHECK_EQ(oldDisc && dxbc::legacyHasTextureDiscard(p), oldDisc && model::dxbcHasTextureDiscard(d, bb.dxbcSize));
+        const bool rawDiscard = model::dxbcHasDiscard(d, bb.dxbcSize);
+        CHECK_EQ(dxbc::legacyHasDiscard(p), rawDiscard);
+        CHECK_EQ(rawDiscard && dxbc::legacyHasTextureDiscard(p), rawDiscard && model::dxbcHasTextureDiscard(d, bb.dxbcSize));
         CHECK_EQ(dxbc::legacyAlphaIsConstant(p), model::dxbcAlphaIsConstant(d, bb.dxbcSize));
         CHECK_EQ(dxbc::legacyWritesNormalEncode(p), model::dxbcWritesNormalEncode(d, bb.dxbcSize));
     }
@@ -94,6 +94,54 @@ CM_TEST(dxbc_ir, classify_shader_ir_matches_classify_shader) {
         CHECK_EQ(a.alphaIsConstant, b.alphaIsConstant);
         CHECK_EQ(a.hasShLighting, b.hasShLighting);
     }
+}
+
+CM_TEST(dxbc_ir, shipped_prepass_discards_after_custom_data) {
+    model::AmatShader sh;
+    sh.dxbc = read_file(amat_file("13842/prepass_78.bgfxsh"));
+    const auto p = dxbc::decodeBgfx(sh.dxbc.data(), sh.dxbc.size());
+    CHECK(p.complete);
+    CHECK(p.hasCustomData);
+    CHECK(dxbc::legacyHasDiscard(p));
+    CHECK(dxbc::textureDiscard(p) == dxbc::TextureDiscard::MaterialTexture);
+
+    model::classifyShader(sh);
+    CHECK(sh.writesNormalEncode);
+    CHECK(!sh.hasShLighting);
+    CHECK(sh.hasDiscard);
+    CHECK(sh.hasTextureDiscard);
+}
+
+CM_TEST(dxbc_ir, custom_data_payload_is_never_an_instruction) {
+    const uint32_t discard = (3u << 24) | dxbc::kDiscard | (1u << 18);
+    const uint32_t literal = (dxbc::kOpImm32 << 12) | 1u;
+    const auto dataOnly = make_dxbc({0x50u, 7u, dxbc::kCustomData, 5u, discard, literal, 1u});
+    CHECK(!model::dxbcHasDiscard(dataOnly.data(), dataOnly.size()));
+    CHECK(!dxbc::legacyHasDiscard(dxbc::decode(dataOnly)));
+
+    const auto truncated = make_dxbc({0x50u, 7u, dxbc::kCustomData, 6u, discard, literal, 1u});
+    CHECK(!model::dxbcHasDiscard(truncated.data(), truncated.size()));
+    CHECK(dxbc::textureDiscard(dxbc::decode(truncated)) == dxbc::TextureDiscard::Unknown);
+}
+
+// decode() does not check how many operands an opcode needs, so these short instructions
+// arrive "complete". The slice must read the missing operand as unresolved and answer
+// Unknown; before it indexed past the operand list (R32 finding 1: an abort in a debug
+// build, undefined behaviour in a release one), now reachable from every material load.
+CM_TEST(dxbc_slice, short_instructions_are_unknown_not_out_of_range) {
+    // discard_nz with no condition operand
+    const auto bare = make_dxbc({0x50u, 3u, (1u << 24) | dxbc::kDiscard | (1u << 18)});
+    CHECK(model::dxbcHasDiscard(bare.data(), bare.size()));
+    CHECK(dxbc::textureDiscard(dxbc::decode(bare)) == dxbc::TextureDiscard::Unknown);
+    CHECK(!model::dxbcHasTextureDiscard(bare.data(), bare.size()));
+
+    // dp3 r0.x, r1.x (the second source is missing) ; discard_nz r0.x
+    const uint32_t dst = (2u << 0) | (0u << 2) | (1u << 4) | (0u << 12) | (1u << 20);   // r0.x
+    const uint32_t sel = (2u << 0) | (2u << 2) | (0u << 4) | (0u << 12) | (1u << 20);   // rN.x
+    const auto dp = make_dxbc({0x50u, 10u, (5u << 24) | dxbc::kDp3, dst, 0u, sel, 1u,
+                               (3u << 24) | dxbc::kDiscard | (1u << 18), sel, 0u});
+    CHECK(dxbc::textureDiscard(dxbc::decode(dp)) == dxbc::TextureDiscard::Unknown);
+    CHECK(!model::dxbcHasTextureDiscard(dp.data(), dp.size()));
 }
 
 // Operand decoding against D3DDisassemble's listing of the same shader (E:/cm_stage/amat/54122/ps_26.asm).

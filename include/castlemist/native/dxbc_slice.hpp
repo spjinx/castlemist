@@ -48,6 +48,7 @@ struct Node {
     uint32_t a = 0, b = 0;    ///< Lit: bits / -; Tex: slot / channel; CB: cb / byte offset; In: reg / comp; Other: operand type
     int instr = -1;           ///< index into Program::code that created it
     bool relative = false;    ///< CB / Icb / IdxTemp read through a register index
+    bool approximate = false; ///< Op: component dependencies could not be resolved
 
     float litf() const { float f; std::memcpy(&f, &a, 4); return f; }
 };
@@ -380,6 +381,16 @@ private:
             auto note = [&](std::vector<std::string>& v, const std::string& s) {
                 if (std::find(v.begin(), v.end(), s) == v.end()) v.push_back(s);
             };
+            // Source operand k, component c. decode() takes operands up to the instruction's length
+            // but never checks how many the opcode needs, so malformed bytecode can arrive "complete"
+            // with too few (a discard with no condition). A missing operand reads as an unresolved
+            // input and is noted as unhandled, which makes textureDiscard answer Unknown -- never an
+            // out-of-range index.
+            auto src = [&](size_t k, int c) {
+                if (k < ins.ops.size()) return read(ins.ops[k], c, st, I);
+                note(unhandled, std::string("missing operand of ") + (nm ? nm : "?"));
+                return leaf(NodeKind::Other, 0x300 + o, uint32_t(k), I);
+            };
             switch (o) {
             case kNop: case kRet: case kRetc: case kBreak: case kBreakc: case kContinue: case kContinuec:
             case kLabel: case kSync:
@@ -388,7 +399,7 @@ private:
                 note(unhandled, std::string("subroutine ") + nm);
                 continue;
             case kIf: {
-                const int c = read(ins.ops[0], 0, st, I);
+                const int c = src(0, 0);
                 Frame f; f.kind = 0; f.cond = c; f.before = st;
                 frames.push_back(std::move(f));
                 guards.push_back(c);
@@ -425,7 +436,7 @@ private:
                 continue;
             case kSwitch: {
                 hasSwitch = true;
-                const int c = read(ins.ops[0], 0, st, I);
+                const int c = src(0, 0);
                 Frame f; f.kind = 2; f.cond = c; f.before = st;
                 frames.push_back(std::move(f));
                 continue;
@@ -448,7 +459,7 @@ private:
             case kDiscard: {
                 DiscardSink d;
                 d.instr = I;
-                d.cond = read(ins.ops[0], 0, st, I);
+                d.cond = src(0, 0);
                 d.testNonZero = ins.testNonZero;
                 d.guards = guards;
                 discards.push_back(std::move(d));
@@ -480,8 +491,13 @@ private:
                     const int n4 = x.numComponents == 4 ? 4 : 1;
                     for (int c = 0; c < n4; ++c) coords.push_back(read(x, c, st, I));
                 }
-                if (res.rel[0] >= 0) note(unhandled, "relative resource index");
                 const Operand& d = ins.ops[0];
+                if (res.type != kOpResource || res.dims != 1 || res.isRelative()) {
+                    note(unhandled, "unresolved resource index");
+                    for (int c : dstComps(d))
+                        write(d, c, leaf(NodeKind::Other, kOpResource, uint32_t(c), I), st);
+                    continue;
+                }
                 for (int c : dstComps(d)) {
                     Node t; t.kind = NodeKind::Tex; t.a = slot; t.b = srcComp(res, c); t.coords = coords; t.instr = I;
                     t.coordCount = uint8_t(nc);
@@ -500,7 +516,7 @@ private:
                 const int n = o == kDp2 ? 2 : o == kDp3 ? 3 : 4;
                 std::vector<int> kids;
                 for (int k = 1; k <= 2; ++k)
-                    for (int c = 0; c < n; ++c) kids.push_back(read(ins.ops[size_t(k)], c, st, I));
+                    for (int c = 0; c < n; ++c) kids.push_back(src(size_t(k), c));
                 const int node = op(o, kids, ins.saturate, I);
                 for (int c : dstComps(ins.ops[0])) write(ins.ops[0], c, node, st);
                 continue;
@@ -539,7 +555,10 @@ private:
                 }
                 int node;
                 if (o == kMov && !ins.saturate && kids.size() == 1) node = kids[0];  // copy propagation
-                else node = op(o, kids, ins.saturate, I);
+                else {
+                    node = op(o, kids, ins.saturate, I);
+                    nodes[size_t(node)].approximate = !componentWise;
+                }
                 write(d, c, node, st);
             }
         }
@@ -756,7 +775,8 @@ inline std::string normalizedListing(const Program& p, const std::vector<BgfxUni
     for (const Instruction& ins : p.code) {
         if (ins.decl) {
             std::string d = opcodeName(ins.opcode) ? opcodeName(ins.opcode) : "?";
-            switch (ins.opcode) {
+            // The cases below read ops[0]; a malformed declaration may carry none.
+            switch (ins.ops.empty() ? 0u : ins.opcode) {
             case kDclResource: d += " " + std::to_string((ins.token >> 11) & 0x1f) + " " + role(ins.ops[0].reg()); break;
             case kDclSampler: d += " " + role(ins.ops[0].reg()) + " " + std::to_string((ins.token >> 11) & 0xf); break;
             case kDclInputPs: case kDclInputPsSiv: case kDclInputPsSgv: case kDclInput: case kDclInputSiv: case kDclInputSgv:

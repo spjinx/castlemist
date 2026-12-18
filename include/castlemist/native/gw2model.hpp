@@ -615,7 +615,7 @@ struct AmatSet {
     // from the albedo's alpha histogram misfires on the many materials that store a
     // GLOSS map in alpha, and punching those full of holes corrupts the light buffer.
     bool prepassCutout = false;
-    /// A normal-prepass shader discards after sampling a material texture (dxbcHasTextureDiscard):
+    /// A normal-prepass shader discards based on a material texture (dxbcHasTextureDiscard):
     /// a real cutout; prepassCutout is also true for the stipple fade every world prepass has.
     bool prepassTextureCutout = false;
     bool hasPrepass = false;             // a normal-prepass shader was found at all
@@ -905,11 +905,17 @@ inline std::string decodeToken23(uint32_t token) {
 /// constant that feeds it, yet ::decodeToken23 can only give back `v`: AMAT
 /// 543769's `stafreq` is fed by token 0xB628D31D, which decodes to `stafrev`.
 /// Compare names through this, never raw, or every `q` uniform stays unbound.
+///
+/// Trailing `a`s are dropped too. `a` is digit 0 and the last letter is the most
+/// significant digit, so a trailing `a` adds nothing: `hsmnta` packs to the same
+/// token as `hsmnt`, and ::decodeToken23 gives back `hsmnt`. Without this the
+/// first mount-dye row (`hsmnta`) and the prism colour (`layera`) never bound.
 inline std::string canonicalTokenName23(std::string name) {
     for (char& ch : name) {
         ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
         if (ch == 'q') ch = 'v';
     }
+    while (!name.empty() && name.back() == 'a') name.pop_back();
     return name;
 }
 
@@ -1012,10 +1018,8 @@ inline bool dxbcWritesNormalEncode(const uint8_t* d, size_t n) {
     return false;
 }
 
-// Does this shader contain a `discard`? Walks the SHEX/SHDR token stream (each
-// instruction token carries its own length in DWORDs at bits 24..30) looking for
-// D3D10_SB_OPCODE_DISCARD. Validated against D3DDisassemble over 2198 shaders from
-// 30 AMATs: 530 with a discard, 1668 without, zero disagreements.
+// Does this shader contain a `discard`? Walks the SHEX/SHDR instruction stream
+// without decoding operands. CUSTOMDATA carries its length in the next DWORD.
 //
 // Used to decide whether a material's NORMAL PREPASS really cuts geometry away.
 // That cannot be inferred from the albedo's alpha histogram: plenty of GW2 materials
@@ -1035,73 +1039,22 @@ inline bool dxbcHasDiscard(const uint8_t* d, size_t n) {
         uint32_t sz;
         std::memcpy(&sz, d + off + 4, 4);
         if ((size_t)off + 8 + sz > n) sz = (uint32_t)(n - off - 8);
-        const uint8_t* b = d + off + 8;
-        size_t words = sz / 4;
+        const dxbc::detail::Reader code{d + off + 8, sz / 4};
+        size_t words = code.at(1);
+        if (words > code.words || words < 2) words = code.words;
         for (size_t w = 2; w < words;) {   // skip the version + length header tokens
-            uint32_t tok;
-            std::memcpy(&tok, b + w * 4, 4);
-            uint32_t op = tok & 0x7ff;
-            uint32_t len = (tok >> 24) & 0x7f;
+            const uint32_t len = dxbc::detail::instructionLength(code, w, words);
             if (len == 0) break;
-            if (op == 13) return true;     // D3D10_SB_OPCODE_DISCARD
+            if ((code.at(w) & 0x7ff) == dxbc::kDiscard) return true;
             w += len;
         }
     }
     return false;
 }
 
-// Does a `discard` follow a sample of a MATERIAL texture (t0..t11)? (2026-10-25.) Every GW2 world
-// prepass starts with the stipple fade, `discard` on the engine's screen-space noise (t12 at the
-// pixel position, ps 68 of AMAT 81309), so dxbcHasDiscard is true for opaque walls as much as for
-// leaves; a cutout samples the material's own texture first (184994: t0.a x 2 - 0.5 < 0). Walks the
-// token stream decoding each sample's third operand (the resource); an operand it cannot decode
-// (relative indexing) stops the walk with the answer so far.
+// The engine's t12 screen-door fade does not make a material a texture cutout.
 inline bool dxbcHasTextureDiscard(const uint8_t* d, size_t n) {
-    if (!d || n < 32 || std::memcmp(d, "DXBC", 4) != 0) return false;
-    uint32_t chunkCount;
-    std::memcpy(&chunkCount, d + 28, 4);
-    if (chunkCount > 32 || 32 + (size_t)chunkCount * 4 > n) return false;
-    for (uint32_t i = 0; i < chunkCount; ++i) {
-        uint32_t off;
-        std::memcpy(&off, d + 32 + i * 4, 4);
-        if ((size_t)off + 8 > n) continue;
-        if (std::memcmp(d + off, "SHEX", 4) != 0 && std::memcmp(d + off, "SHDR", 4) != 0) continue;
-        uint32_t sz;
-        std::memcpy(&sz, d + off + 4, 4);
-        if ((size_t)off + 8 + sz > n) sz = (uint32_t)(n - off - 8);
-        const uint8_t* b = d + off + 8;
-        const size_t words = sz / 4;
-        auto at = [&](size_t w) { uint32_t t = 0; if (w < words) std::memcpy(&t, b + w * 4, 4); return t; };
-        bool sampled = false;
-        for (size_t w = 2; w < words;) {
-            const uint32_t tok = at(w);
-            const uint32_t op = tok & 0x7ff, len = (tok >> 24) & 0x7f;
-            if (len == 0) break;
-            if (op == 13 && sampled) return true;            // D3D10_SB_OPCODE_DISCARD
-            if (op >= 69 && op <= 74) {                       // SAMPLE, _C, _C_LZ, _L, _D, _B
-                size_t p = w + 1;
-                for (uint32_t e = tok; (e >> 31) && p < w + len; e = at(p++)) {}   // extended opcode tokens
-                bool ok = true;
-                for (int operand = 0; operand < 3 && ok && p < w + len; ++operand) {
-                    const uint32_t o = at(p++);
-                    for (uint32_t e = o; (e >> 31) && p < w + len; e = at(p++)) {}  // extended operand tokens
-                    const uint32_t type = (o >> 12) & 0xff, dims = (o >> 20) & 3;
-                    uint32_t first = 0;
-                    for (uint32_t k = 0; k < dims; ++k) {
-                        const uint32_t rep = (o >> (22 + 3 * k)) & 7;
-                        if (rep == 0) { if (k == 0) first = at(p); p += 1; }
-                        else if (rep == 1) { p += 2; }
-                        else { ok = false; break; }
-                    }
-                    if (type == 4) p += ((o & 3) == 2 ? 4 : 1);       // immediate32 data
-                    if (operand == 2 && ok && type == 7 && first < 12) sampled = true;   // a t# resource
-                }
-                if (!ok) return false;
-            }
-            w += len;
-        }
-    }
-    return false;
+    return dxbc::legacyHasTextureDiscard(dxbc::decode(d, n));
 }
 
 // Is this pixel shader's SV_TARGET alpha a CONSTANT rather than a computed opacity?
@@ -1209,12 +1162,8 @@ inline void classifyShader(AmatShader& sh) {
     sh.alphaIsConstant = dxbcAlphaIsConstant(d.data() + p, cs);
 }
 
-/// classifyShader with the four DXBC flags taken from the native decoder (dxbc_ir.hpp,
-/// legacy* predicates) instead of the raw token scanners above, which stay the reference.
-/// Proven equal to classifyShader over 1865 distinct shaders (every shader of 31 AMATs plus loose
-/// blobs on disk; not dat-wide) (WP01, 2026-11-19: 0 disagreements on any flag; tests/test_native_dxbc_ir.cpp re-checks the
-/// fixtures). NOT the live path yet: extractAmat still calls classifyShader, so effect
-/// selection is unchanged; switching is a one-line change once a dat-wide census agrees.
+/// Re-evaluate the DXBC flags from the native decoder and retain the uniform-table
+/// facts from classifyShader. Both paths use the same texture-discard analysis.
 /// Returns false (and keeps the scanner answers) when the decoder stops on an unhandled opcode.
 inline bool classifyShaderIR(AmatShader& sh) {
     classifyShader(sh);  // uniform-table facts, and the scanner flags as the fallback

@@ -67,7 +67,8 @@ struct GameMatWorld {
     /// (game_uv_scrolls): written from GameFrame::seconds on every cbuffer write.
     std::vector<GameUvScroll> vsScroll, psScroll;
     bool lightStandIn = false;   ///< some slot is a global 1 (light buffer / other)
-    /// The light pre-pass alpha-tests slot 0 (GameMaterial::prepassCutout).
+    /// The light pre-pass alpha-tests slot 0 (GameMaterial::prepassTextureCutout:
+    /// a texture-sampling discard, not the stipple fade).
     bool cutout = false;
     bool ok = false;
     GameMatWorld() { for (auto& g : global) g = -1; }

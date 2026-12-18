@@ -369,7 +369,7 @@ struct GameMaterial {
     /// from the albedo's alpha histogram, which misfires whenever alpha holds a gloss
     /// map instead of coverage.
     bool prepassCutout = false;
-    /// @brief A normal prepass discards after a material texture sample (AmatSet::prepassTextureCutout).
+    /// @brief A normal prepass discards based on a material texture (AmatSet::prepassTextureCutout).
     bool prepassTextureCutout = false;
     /// @brief The picked colour pixel shader discards after a material texture sample (2026-10-25).
     bool colourDiscard = false;

@@ -3,9 +3,8 @@
 // Turns the DXBC inside a GW2 bgfx shader blob into an instruction list with full
 // operands, the ISGN/OSGN signature elements and the dcl_* declarations, with no
 // d3dcompiler dependency (exportgltf / extract / gw2dat_cli stay CPU-only and link
-// nothing new). It generalises the three raw token walkers in gw2model.hpp
-// (dxbcHasDiscard, dxbcHasTextureDiscard, dxbcAlphaIsConstant), which are kept
-// unchanged as the reference the decoder is checked against (legacy* below).
+// nothing new). The raw walkers in gw2model.hpp share the instruction-length
+// rules and use the decoded predicate for texture-dependent discards.
 //
 // Token layout: d3d10tokenizedprogramformat.hpp / d3d11tokenizedprogramformat.hpp
 // (Windows SDK). Rules this decoder keeps:
@@ -312,6 +311,18 @@ struct Reader {
     uint32_t at(size_t w) const { uint32_t t = 0; if (w < words) std::memcpy(&t, b + w * 4, 4); return t; }
 };
 
+// CUSTOMDATA has no inline length. Its second DWORD counts the entire block.
+inline uint32_t instructionLength(const Reader& r, size_t w, size_t end) {
+    const uint32_t tok = r.at(w);
+    if ((tok & 0x7ff) == kCustomData) {
+        if (end - w < 2) return 0;
+        const uint32_t len = r.at(w + 1);
+        return len >= 2 && len <= end - w ? len : 0;
+    }
+    const uint32_t len = (tok >> 24) & 0x7f;
+    return len <= end - w ? len : 0;
+}
+
 // Decodes one operand at `p` (advanced past it). False on anything it cannot decode.
 inline bool readOperand(const Reader& r, size_t& p, size_t end, Operand& o, int depth = 0) {
     if (p >= end || depth > 3) return false;
@@ -467,9 +478,12 @@ inline Program decode(const uint8_t* d, size_t n) {
         ins.token = tok;
         ins.wordOffset = uint32_t(w);
         for (size_t k = 0; k < 4; ++k) ins.head[k] = (w + k < words) ? r.at(w + k) : 0;
+        const uint32_t len = detail::instructionLength(r, w, words);
+        if (len == 0) {
+            stop(op == kCustomData ? "bad custom-data length at" : "bad length for", w, op);
+            return prog;
+        }
         if (op == kCustomData) {
-            const uint32_t len = r.at(w + 1);
-            if (len < 2 || w + len > words) { stop("bad custom-data length at", w, op); return prog; }
             ins.length = len;
             ins.decl = true;
             prog.hasCustomData = true;
@@ -481,8 +495,6 @@ inline Program decode(const uint8_t* d, size_t n) {
             w += len;
             continue;
         }
-        const uint32_t len = (tok >> 24) & 0x7f;
-        if (len == 0 || w + len > words) { stop("bad length for", w, op); return prog; }
         if (!opcodeName(op)) { stop("unknown", w, op); return prog; }
         ins.length = len;
         ins.decl = isDeclaration(op);
@@ -711,45 +723,20 @@ inline std::string instructionString(const Instruction& ins) {
 
 // ---- legacy-equivalent predicates (parity with gw2model.hpp's raw scanners) ---
 //
-// These reproduce the OLD scanners' answers from the decoded program, quirks
-// included, so the decoder can be proven against them shader by shader. The old
-// walkers stop at the first token whose length bits are 0 -- a custom-data block --
-// so `legacyTruncated` reports when that cut-off applied and the predicates honour it.
-
-/// Index of the first instruction the legacy walkers never reached (custom data), or code.size().
-inline size_t legacyEnd(const Program& p) {
-    for (size_t i = 0; i < p.code.size(); ++i)
-        if (p.code[i].opcode == kCustomData) return i;
-    return p.code.size();
-}
-inline bool legacyTruncated(const Program& p) { return legacyEnd(p) < p.code.size(); }
-
-/// dxbcHasDiscard: any `discard`.
+/// dxbcHasDiscard: any decoded `discard`, including after custom data.
 inline bool legacyHasDiscard(const Program& p) {
-    const size_t e = legacyEnd(p);
-    for (size_t i = 0; i < e; ++i) if (p.code[i].opcode == kDiscard) return true;
+    for (const auto& ins : p.code) if (ins.opcode == kDiscard) return true;
     return false;
 }
 
-/// dxbcHasTextureDiscard: a discard after any sample (opcodes 69..74) of a t<12
-/// resource; a register-relative index in the first three operands of a sample
-/// returns false outright.
+enum class TextureDiscard { None, MaterialTexture, Unknown };
+
+/// Whether a discard condition or its enclosing guards depend on a material
+/// texture (t0..t11). Incomplete or unresolved predicates stay unknown.
+TextureDiscard textureDiscard(const Program& p);
+
 inline bool legacyHasTextureDiscard(const Program& p) {
-    const size_t e = legacyEnd(p);
-    bool sampled = false;
-    for (size_t i = 0; i < e; ++i) {
-        const Instruction& ins = p.code[i];
-        if (ins.opcode == kDiscard && sampled) return true;
-        if (ins.opcode >= kSample && ins.opcode <= kSampleB) {
-            for (size_t k = 0; k < 3 && k < ins.ops.size(); ++k) {
-                const Operand& o = ins.ops[k];
-                for (int j = 0; j < o.dims; ++j)
-                    if (o.rep[size_t(j)] >= 2) return false;
-                if (k == 2 && o.type == kOpResource && o.dims >= 1 && o.idx[0] < 12) sampled = true;
-            }
-        }
-    }
-    return false;
+    return textureDiscard(p) == TextureDiscard::MaterialTexture;
 }
 
 /// dxbcAlphaIsConstant: every write to an o#.w is `mov` from cb/immediate. Decided
@@ -758,9 +745,10 @@ inline bool legacyHasTextureDiscard(const Program& p) {
 /// extended opcode token, a declaration payload or, for a one-DWORD instruction,
 /// the next opcode token) its reading of that raw DWORD is reproduced.
 inline bool legacyAlphaIsConstant(const Program& p) {
-    const size_t e = legacyEnd(p);
-    for (size_t i = 0; i < e; ++i) {
+    for (size_t i = 0; i < p.code.size(); ++i) {
         const Instruction& ins = p.code[i];
+        // Preserve the raw output-alpha heuristic here.
+        if (ins.opcode == kCustomData) break;
         if (ins.opcode == kDclOutput || ins.opcode == kDclOutputSgv || ins.opcode == kDclOutputSiv) continue;
         if (ins.length == 1 && i + 1 == p.code.size()) continue;  // `w + 1 < words` ends the old loop
         const bool operandFirst = ins.extended.empty() && !ins.ops.empty();

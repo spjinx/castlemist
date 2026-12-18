@@ -168,9 +168,45 @@ float4 main(PI i) : SV_TARGET {
     CHECK(r->legacyTextureDiscard);
 }
 
-// A material texture sampled BEFORE the engine's stipple discard: the old byte scanner
-// calls that a texture discard, the slice must not. (Compiled unoptimised so the sample
-// stays ahead of the discard, as in GW2's colour shaders.)
+CM_TEST(dxbc_texture_discard, compiled_texture_reads_feed_clip) {
+    namespace dxbc = castlemist::dxbc;
+    const std::pair<const char*, uint32_t> reads[] = {
+        {"t0.Sample(s0, i.uv.xy).a", dxbc::kSample},
+        {"t0.Load(int3(int2(i.pos.xy), 0)).a", dxbc::kLd},
+        {"t0.GatherAlpha(s0, i.uv.xy).x", dxbc::kGather4},
+    };
+    for (const auto& [expression, opcode] : reads) {
+        const std::string src = std::string(kPsHead) +
+            "float4 main(PI i) : SV_TARGET { clip(" + expression + " - 0.25); return i.col; }";
+        const auto code = compile(src.c_str(), "ps_5_0");
+        CHECK(!code.empty());
+        const auto p = dxbc::decode(code);
+        CHECK(p.complete);
+        CHECK(std::any_of(p.code.begin(), p.code.end(), [&](const auto& ins) {
+            return ins.opcode == opcode;
+        }));
+        CHECK(castlemist::model::dxbcHasDiscard(code.data(), code.size()));
+        CHECK(castlemist::model::dxbcHasTextureDiscard(code.data(), code.size()));
+        CHECK(dxbc::legacyHasTextureDiscard(p));
+    }
+}
+
+CM_TEST(dxbc_texture_discard, stipple_only) {
+    namespace dxbc = castlemist::dxbc;
+    const std::string src = std::string(kPsHead) + R"(
+float4 main(PI i) : SV_TARGET {
+    clip(i.col.a - t12.Sample(s12, i.pos.xy).r);
+    return i.col;
+})";
+    const auto code = compile(src.c_str(), "ps_5_0");
+    CHECK(!code.empty());
+    CHECK(castlemist::model::dxbcHasDiscard(code.data(), code.size()));
+    CHECK(!castlemist::model::dxbcHasTextureDiscard(code.data(), code.size()));
+    CHECK(dxbc::textureDiscard(dxbc::decode(code)) == dxbc::TextureDiscard::None);
+}
+
+// Compile unoptimised so the colour sample stays before the engine's stipple
+// discard, as in GW2's colour shaders.
 CM_TEST(shader_recipe, stipple_after_sample_is_not_a_texture_discard) {
     const AmatSet set = make_set(R"(
 cbuffer C : register(b0) { float4 ScreenDims; float4 fxclr; float4 StippleDensity; };
@@ -195,7 +231,8 @@ float4 main(PI i) : SV_TARGET {
         }
     }
     CHECK(sampledFirst);
-    CHECK(r->legacyTextureDiscard);
+    CHECK(!set.shaders[1].hasTextureDiscard);
+    CHECK(!r->legacyTextureDiscard);
     const auto* t0 = sampler(*r, 0);
     CHECK(t0 && !has(t0->channels[3].uses, "discard"));
 }

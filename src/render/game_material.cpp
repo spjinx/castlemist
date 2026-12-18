@@ -547,16 +547,22 @@ bool build_one_game_mat(const GameMaterial& c, const ModelPreview& model, GameMa
             const auto& t = model.textures[s.gameTex];
             g.srv[s.slot] = make_srv(t.rgba, t.width, t.height);
             // Whether the prepass alpha-tests ss0 is decided by the GAME'S OWN prepass
-            // shader (c.prepassCutout), not by looking at the texture. The alpha
+            // shader (c.prepassTextureCutout), not by looking at the texture. The alpha
             // histogram cannot tell a coverage mask from a gloss map -- both are
             // mostly-low and near-binary -- and treating a gloss map as coverage makes
             // the prepass discard most of the surface, so the light buffer ends up
             // full of holes and the material renders with torn, see-through patches
             // (fileId 3772446: 81% of its albedo alpha sits below the threshold and is
             // fed to `pow` as a specular exponent, not tested).
+            // Only a prepass that discards based on a material texture is a cutout:
+            // c.prepassCutout is also true for the screen-door stipple fade most
+            // world prepasses carry, which discards nothing at full fade. Using it
+            // alpha-tested the gloss in the guild tavern's walls (MODL 2602147,
+            // ps 38), so they dropped out of the light buffer and lit black or
+            // picked up the lighting of the beams behind them.
             // t.hasCutout still gates the RECONSTRUCTION shader, which has no game
             // shader to consult.
-            if (s.slot == 0) g.cutout = c.prepassCutout;
+            if (s.slot == 0) g.cutout = c.prepassTextureCutout;
             // Sample the diffuse (slot 0) albedo for auto-exposure (subsampled,
             // alpha-weighted). Only slot 0 = the base colour drives brightness.
             if (albLumSum && albWSum && s.slot == 0 && t.width > 0 && t.height > 0 &&

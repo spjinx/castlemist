@@ -99,3 +99,21 @@ CM_TEST(amat, a_q_in_a_uniform_name_matches_the_v_its_token_decodes_to) {
     CHECK(canonicalTokenName23("envcp") == "envcp");
     CHECK(canonicalTokenName23("GloOver") == "gloover");
 }
+
+// `a` is digit 0, and the last letter is the most significant digit, so a
+// trailing `a` adds nothing to the token: `hsmnta` and `hsmnt` pack to the same
+// number, and a decode can only give back `hsmnt`. Real tokens, from MODL 3376226
+// (Aurene's Prismatic Warclaw, material 8): `hsmnta` (dye channel 1, red row) is
+// 0x304F2EEF, exactly 23^5 below `hsmntb` (0x30B164E6), and `layera` is
+// 0x30453DAC. Matching on raw names left both unbound, so the shader read zero
+// for the first dye row and for the prism layer's colour.
+CM_TEST(amat, a_trailing_a_in_a_uniform_name_matches_its_token) {
+    using castlemist::model::canonicalTokenName23;
+    CHECK(decodeToken23(0x304F2EEFu) == "hsmnt");
+    CHECK(0x30B164E6u - 0x304F2EEFu == 6436343u);   // 23^5: one letter, a -> b
+    CHECK(canonicalTokenName23("hsmnta") == decodeToken23(0x304F2EEFu));
+    CHECK(canonicalTokenName23("layera") == decodeToken23(0x30453DACu));
+    // Only the TRAILING run drops: an inner `a` is a real digit.
+    CHECK(canonicalTokenName23("ascale") == "ascale");
+    CHECK(canonicalTokenName23("hsmntb") == decodeToken23(0x30B164E6u));
+}
