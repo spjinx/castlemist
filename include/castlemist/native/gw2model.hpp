@@ -897,14 +897,33 @@ inline std::string decodeToken23(uint32_t token) {
     return out;
 }
 
-/// @brief A name as its token would decode: lowercase, with `q` read as `v`.
+/// @brief A name as its token would decode: lowercase, with `q` read as `v`,
+///        `j` as `k` and `z` as `x`.
 ///
-/// The engine's alphabet carries `v` in the slot alphabetical order gives `q`
-/// ("...p v r s t u w x y"), and its encoder sends both letters to that digit.
-/// A shader uniform spelled with `q` therefore shares its token with the MODL
-/// constant that feeds it, yet ::decodeToken23 can only give back `v`: AMAT
-/// 543769's `stafreq` is fed by token 0xB628D31D, which decodes to `stafrev`.
-/// Compare names through this, never raw, or every `q` uniform stays unbound.
+/// The decode alphabet has 23 letters and lacks exactly `j`, `q` and `z`, so no
+/// token can give those back; the encoder sends each to another letter's digit.
+/// Which one is not in the alphabet itself: it is read off the AMATs, whose
+/// per-shader `constants[]` tokens sit in the same order as the DXBC uniforms
+/// they name.
+///
+/// - `q` -> `v` (digit 15). The alphabet carries `v` in the slot alphabetical
+///   order gives `q` ("...p v r s t u w x y"). AMAT 543769's `stafreq` is fed
+///   by token 0xB628D31D, which decodes to `stafrev`.
+/// - `j` -> `k` (digit 9). AMAT 69856 ps 64 lists token 2350094666 (`prkfall`)
+///   where its uniform is `prjfall`.
+/// - `z` -> `x` (digit 21). AMAT 728777 ps 12 lists token 833957328 (`xotile`)
+///   where its uniform is `zotile`.
+///
+/// A shader uniform spelled with one of the three therefore shares its token
+/// with the MODL constant that feeds it, yet ::decodeToken23 can only give back
+/// the other letter. Compare names through this, never raw, or every such
+/// uniform stays unbound. Over the whole dat (census of 2026-12-15) every AMAT
+/// uniform of at most seven letters pairs this way: 1,715 `j`, 718 `z`. The
+/// client's encoder is not annotated, so its alias rule is inferred from those
+/// serialized pairs, not read off code. Castlemist's own inverse,
+/// `gw2bgfx::tokenEncode32` (tools/viewer/gw2bgfx/gr_token.h), takes only a
+/// spelling the alphabet can hold and returns 0 for any `j`, `q` or `z`
+/// (`prjfall`): to get a uniform's token, encode this function's result.
 ///
 /// Trailing `a`s are dropped too. `a` is digit 0 and the last letter is the most
 /// significant digit, so a trailing `a` adds nothing: `hsmnta` packs to the same
@@ -914,6 +933,8 @@ inline std::string canonicalTokenName23(std::string name) {
     for (char& ch : name) {
         ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
         if (ch == 'q') ch = 'v';
+        else if (ch == 'j') ch = 'k';
+        else if (ch == 'z') ch = 'x';
     }
     while (!name.empty() && name.back() == 'a') name.pop_back();
     return name;

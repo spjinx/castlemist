@@ -691,12 +691,21 @@ int main(int argc, char **argv)
 
         // MODL material constants bind by NAME: the token32 decodes straight to
         // the uniform's name (base-23, not a hash). No positional pairing and
-        // no alignment gate needed.
+        // no alignment gate needed. Keyed by the shader's own spelling, matched
+        // through canonicalTokenName23 -- a token cannot spell j, q or z, so
+        // `prjfall` is fed by the MODL `prkfall`, `zotile` by `xotile`, `stafreq`
+        // by `stafrev` (the app's Game 1:1 view does the same).
         for (const auto &c : mat->constants)
         {
-            std::string name = tokenDecode32(c.name);
-            if (!name.empty())
-                d.matConsts[name] = Vec4{{c.value[0], c.value[1], c.value[2], c.value[3]}};
+            const std::string name = tokenDecode32(c.name);
+            if (name.empty())
+                continue;
+            const Vec4 v{{c.value[0], c.value[1], c.value[2], c.value[3]}};
+            d.matConsts[name] = v;
+            for (const auto *us : {&d.vsU, &d.psU})
+                for (const auto &u : *us)
+                    if (mdl::canonicalTokenName23(u.name) == name)
+                        d.matConsts[u.name] = v;
         }
 
         GrSurfaceState surf;

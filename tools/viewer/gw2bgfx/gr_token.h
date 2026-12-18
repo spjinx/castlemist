@@ -59,6 +59,11 @@ inline std::string tokenDecode32(uint32_t token) {
 /// search. Useful for asking "which token is `grblcol`" without keeping a
 /// hand-written table in sync.
 ///
+/// It does not apply the client encoder's aliases (`j` -> `k`, `q` -> `v`,
+/// `z` -> `x`, inferred from AMAT constants[]; see
+/// castlemist::model::canonicalTokenName23): a shader uniform such as `prjfall`
+/// gives 0 here. Fold the name through canonicalTokenName23 first.
+///
 /// @return The token32, or 0 if @p name contains a character outside the
 ///         alphabet or is longer than 7 characters.
 inline uint32_t tokenEncode32(const std::string& name) {

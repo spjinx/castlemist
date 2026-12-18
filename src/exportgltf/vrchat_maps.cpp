@@ -1079,6 +1079,9 @@ private:
         else
             out_.projector = raw_slot(*p, role);
         // The note spells it `prjfall`; the MODL constant decodes as `prkfall` (2141433 mat 7).
+        // Both stay: vec() compares the stored (decoded) names exactly, not through
+        // castlemist::model::canonicalTokenName23, so real data only ever has `prkfall`;
+        // `prjfall` is read for a material built by hand (the tests).
         auto fall = vec("prjfall");
         if (!fall) fall = vec("prkfall");
         if (fall) out_.projectorFalloff = std::array<float, 2>{(*fall)[0], (*fall)[1]};

@@ -117,3 +117,58 @@ CM_TEST(amat, a_trailing_a_in_a_uniform_name_matches_its_token) {
     CHECK(canonicalTokenName23("ascale") == "ascale");
     CHECK(canonicalTokenName23("hsmntb") == decodeToken23(0x30B164E6u));
 }
+
+// The decode alphabet lacks exactly j, q and z, so a name with one of them can
+// never come back out of a token: whatever the encoder sends them to, the decode
+// gives back another letter. Check that first, from the alphabet itself.
+CM_TEST(amat, the_decode_alphabet_lacks_exactly_j_q_and_z) {
+    // Every token32 decodes to at most 8 letters (23^7 < 2^32 < 23^8). Decoding
+    // each single digit d, i.e. token 0x30000000 + d, spells the alphabet.
+    std::string alphabet;
+    for (uint32_t d = 1; d < 23; ++d) alphabet += decodeToken23(0x30000000u + d);
+    CHECK(alphabet == "bcdefghiklmnopvrstuwxy");  // `a` is digit 0: it never decodes alone
+    for (char ch = 'a'; ch <= 'z'; ++ch) {
+        const bool missing = ch != 'a' && alphabet.find(ch) == std::string::npos;
+        CHECK_EQ(missing, ch == 'j' || ch == 'q' || ch == 'z');
+    }
+}
+
+// Which letter j and z land on is read off the AMATs: each shader's own
+// `constants[]` tokens sit in the order of its DXBC uniforms. AMAT 69856 ps 64
+// lists token 2350094666 where its uniform is `prjfall`, and AMAT 728777 ps 12
+// token 833957328 where its uniform is `zotile`. The MODL constants that feed
+// them carry the same tokens (MODL 196088 slot 0, MODL 3560854 slot 0). So j
+// takes k's digit and z takes x's, as q takes v's; matching on the raw name left
+// these unbound (5,012 constants on 2,818 models, census of 2026-12-15).
+CM_TEST(amat, a_j_or_z_in_a_uniform_name_matches_the_k_or_x_its_token_decodes_to) {
+    using castlemist::model::canonicalTokenName23;
+    CHECK(decodeToken23(2350094666u) == "prkfall");
+    CHECK(decodeToken23(833957328u) == "xotile");
+    CHECK(canonicalTokenName23("prjfall") == decodeToken23(2350094666u));
+    CHECK(canonicalTokenName23("zotile") == decodeToken23(833957328u));
+    // Both letters at once, and with upper case.
+    CHECK(canonicalTokenName23("ProJZ") == "prokx");
+}
+
+// One table of the fold, so a change to any letter shows up here: q/v, j/k, z/x
+// meet; the trailing `a` run drops; every other letter is only lower-cased.
+CM_TEST(amat, canonical_token_name_folds_only_j_q_z_and_trailing_a) {
+    using castlemist::model::canonicalTokenName23;
+    CHECK(canonicalTokenName23("q") == "v");
+    CHECK(canonicalTokenName23("j") == "k");
+    CHECK(canonicalTokenName23("z") == "x");
+    CHECK(canonicalTokenName23("v") == "v");
+    CHECK(canonicalTokenName23("k") == "k");
+    CHECK(canonicalTokenName23("x") == "x");
+    // No fold applies: the name comes back as it was.
+    CHECK(canonicalTokenName23("gloover") == "gloover");
+    CHECK(canonicalTokenName23("speccp") == "speccp");
+    // An inner `a` stays, a trailing run goes, and a fold inside does not stop it.
+    CHECK(canonicalTokenName23("zaa") == "x");
+    CHECK(canonicalTokenName23("aja") == "ak");
+    // Every other letter maps to itself.
+    for (char ch = 'b'; ch <= 'z'; ++ch) {
+        if (ch == 'j' || ch == 'q' || ch == 'z') continue;
+        CHECK(canonicalTokenName23(std::string(1, ch)) == std::string(1, ch));
+    }
+}

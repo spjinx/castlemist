@@ -6,6 +6,8 @@
 
 #include "castlemist/extract/material_edit.h"
 
+#include "internal.h"
+
 #include <string>
 #include <vector>
 
@@ -139,4 +141,49 @@ CM_TEST(material_edit, json_reader_skips_what_it_cannot_read) {
     bool threw = false;
     try { material_edits_from_json(nlohmann::json::array()); } catch (const std::invalid_argument&) { threw = true; }
     CHECK(threw);
+}
+
+// The MODL constants reach the game shader through bind_material_constants, the
+// binding extract_game_material runs for both stages. AMAT 69856 ps 64's live
+// uniforms, in its order; its MODL constant (MODL 196088 slot 0) is token
+// 2350094666, which decodes as `prkfall`, while the uniform is spelled `prjfall`.
+// The token cannot spell `j` (see test_native_amat.cpp), so the two must meet.
+CM_TEST(material_edit, a_prjfall_uniform_takes_the_constant_decoded_as_prkfall) {
+    const std::vector<GameShaderUniform> ps = {
+        {"LightBuffer", 2, 1, 0, 1}, {"StencilId", 2, 1, 16, 1}, {"ScreenDims", 2, 1, 32, 1},
+        {"shSunColor", 2, 1, 48, 1}, {"TexelOffset", 2, 1, 64, 1}, {"prjfall", 2, 1, 80, 1},
+        {"speccp", 2, 1, 96, 1}, {"ss0", 0, 2, 0, 1}};
+    castlemist::model::MatConstant fall;
+    fall.name = 2350094666u;  // `prkfall`
+    fall.value[0] = 0.33f; fall.value[1] = 0.66f;
+    castlemist::model::MatConstant spec;
+    spec.name = 896001641u;   // `speccp`, spelled the same on both sides
+    spec.value[0] = 2.0f;
+    std::vector<GameConstOverride> out;
+    castlemist::extract::bind_material_constants({fall, spec}, ps, 0, out);
+    CHECK_EQ(out.size(), size_t{2});
+    if (out.size() != 2) return;
+    CHECK_EQ(out[0].byteOff, 80);   // prjfall
+    CHECK_NEAR(out[0].value[0], 0.33f, 1e-6f);
+    CHECK_NEAR(out[0].value[1], 0.66f, 1e-6f);
+    CHECK_EQ(out[1].byteOff, 96);   // speccp
+}
+
+// The same through `zotile` (AMAT 728777 ps 12) fed by `xotile` (token 833957328),
+// and a constant that names no live uniform binds nothing.
+CM_TEST(material_edit, a_zotile_uniform_takes_the_constant_decoded_as_xotile) {
+    const std::vector<GameShaderUniform> ps = {
+        {"ScreenDims", 2, 1, 0, 1}, {"Time", 2, 1, 16, 1}, {"AlphaRef", 2, 1, 32, 1},
+        {"zotile", 2, 1, 48, 1}, {"uvss", 2, 1, 64, 1}};
+    castlemist::model::MatConstant tile;
+    tile.name = 833957328u;  // `xotile`
+    tile.value[0] = 4.0f;
+    castlemist::model::MatConstant stray;
+    stray.name = 2350094666u;  // `prkfall`: this shader has no projector
+    std::vector<GameConstOverride> out;
+    castlemist::extract::bind_material_constants({tile, stray}, ps, 0, out);
+    CHECK_EQ(out.size(), size_t{1});
+    if (out.empty()) return;
+    CHECK_EQ(out[0].byteOff, 48);
+    CHECK_NEAR(out[0].value[0], 4.0f, 1e-6f);
 }

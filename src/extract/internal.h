@@ -135,6 +135,18 @@ bool decode_texture_full_res(Gw2Dat& dat, uint32_t fileId, ModelTextureCPU& out,
 void parse_bgfx(const std::vector<uint8_t>& blob, std::vector<uint8_t>& dxbc,
                 std::vector<GameShaderUniform>& uniforms, uint32_t& constBuf);
 
+/// @brief Append to @p out a cbuffer write for each of @p constants that names
+///        one of @p uniforms.
+///
+/// By name: a constant's token32 decodes to its uniform's name, compared
+/// through castlemist::model::canonicalTokenName23 (so `prjfall` takes the
+/// constant that decodes as `prkfall`). Samplers and engine-filled uniforms are
+/// skipped; a constant binds to the first uniform that matches. @p matIndex only
+/// labels the `GW2_CONSTDBG` trace.
+void bind_material_constants(const std::vector<castlemist::model::MatConstant>& constants,
+                             const std::vector<GameShaderUniform>& uniforms, uint32_t matIndex,
+                             std::vector<GameConstOverride>& out);
+
 /// @brief Trace a material to its AMAT package and extract the game's own VS+PS.
 ///
 /// The AMAT sits at `baseId - 1` of the material's `materialFile` texture. This

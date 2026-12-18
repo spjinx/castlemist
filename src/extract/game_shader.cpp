@@ -123,6 +123,38 @@ static std::string decode_token(uint32_t token) {
     return out;
 }
 
+// Bind MODL MatConstants -> shader cbuffer offsets BY NAME. Each MatConstant's
+// name (token32) is a base-23 GW2 Token that decodes to the bgfx uniform name;
+// match it to the shader's live uniform of that name and write the float4 at
+// that uniform's byte offset. This is exact -- no positional pairing and no
+// dependency on the AMAT constants[] tokens -- and it survives the DXBC
+// compiler stripping unused uniforms (a MatConstant with no live uniform is
+// simply skipped). Verified against the client Token::Decode (sub_140E3B360)
+// and the dat: MODL 143917 gloover/gloptrb/glofade/envcp/blint (and the sci-fi
+// material's slscale/holoclr/opacity/...) all resolve to real shader uniforms.
+// Compared through canonicalTokenName23: a `q`, `j` or `z` in a uniform name is
+// the `v`, `k` or `x` its token decodes to (AMAT 543769's `stafreq` <- MODL
+// `stafrev`, AMAT 69856's `prjfall` <- MODL `prkfall`).
+void bind_material_constants(const std::vector<castlemist::model::MatConstant>& constants,
+                             const std::vector<GameShaderUniform>& uniforms, uint32_t matIndex,
+                             std::vector<GameConstOverride>& out) {
+    for (const auto& c : constants) {
+        std::string nm = decode_token(c.name);
+        if (nm.empty()) continue;
+        for (const auto& u : uniforms) {
+            if (u.type == 0 || kEngineGlobalUniforms.count(u.name)) continue; // engine-filled
+            if (castlemist::model::canonicalTokenName23(u.name) != nm) continue;
+            GameConstOverride ov; ov.byteOff = u.byteOff;
+            for (int k = 0; k < 4; ++k) ov.value[k] = c.value[k];
+            out.push_back(ov);
+            if (std::getenv("GW2_CONSTDBG"))
+                std::fprintf(stderr, "[mat %u] const '%s'@%d = [%.3f %.3f %.3f %.3f]\n",
+                             matIndex, u.name.c_str(), u.byteOff, c.value[0], c.value[1], c.value[2], c.value[3]);
+            break;
+        }
+    }
+}
+
 GameMaterial extract_game_material(Gw2Dat& dat, const nlohmann::json& tpl, const castlemist::model::Material& m,
                                    const std::function<int(uint32_t)>& get_tex, bool effectHint, bool blended) {
     GameMaterial out;
@@ -191,37 +223,8 @@ GameMaterial extract_game_material(Gw2Dat& dat, const nlohmann::json& tpl, const
     parse_bgfx(set.shaders[psIdx].dxbc, out.psDXBC, out.psUniforms, out.psConstBuf);
     if (out.vsDXBC.empty() || out.psDXBC.empty()) return out;
 
-    // Bind MODL MatConstants -> shader cbuffer offsets BY NAME. Each MatConstant's
-    // name (token32) is a base-23 GW2 Token that decodes to the bgfx uniform name;
-    // match it to the shader's live uniform of that name and write the float4 at
-    // that uniform's byte offset. This is exact -- no positional pairing and no
-    // dependency on the AMAT constants[] tokens -- and it survives the DXBC
-    // compiler stripping unused uniforms (a MatConstant with no live uniform is
-    // simply skipped). Verified against the client Token::Decode (sub_140E3B360)
-    // and the dat: MODL 143917 gloover/gloptrb/glofade/envcp/blint (and the sci-fi
-    // material's slscale/holoclr/opacity/...) all resolve to real shader uniforms.
-    // Compared through canonicalTokenName23: a `q` in a uniform name is the `v`
-    // its token decodes to (AMAT 543769's `stafreq` <- MODL `stafrev`).
-    auto bind_consts = [&](const std::vector<GameShaderUniform>& unis,
-                           std::vector<GameConstOverride>& outc) {
-        for (const auto& c : m.constants) {
-            std::string nm = decode_token(c.name);
-            if (nm.empty()) continue;
-            for (const auto& u : unis) {
-                if (u.type == 0 || kEngineGlobalUniforms.count(u.name)) continue; // engine-filled
-                if (castlemist::model::canonicalTokenName23(u.name) != nm) continue;
-                GameConstOverride ov; ov.byteOff = u.byteOff;
-                for (int k = 0; k < 4; ++k) ov.value[k] = c.value[k];
-                outc.push_back(ov);
-                if (std::getenv("GW2_CONSTDBG"))
-                    std::fprintf(stderr, "[mat %u] const '%s'@%d = [%.3f %.3f %.3f %.3f]\n",
-                                 m.index, u.name.c_str(), u.byteOff, c.value[0], c.value[1], c.value[2], c.value[3]);
-                break;
-            }
-        }
-    };
-    bind_consts(out.vsUniforms, out.vsConsts);
-    bind_consts(out.psUniforms, out.psConsts);
+    bind_material_constants(m.constants, out.vsUniforms, m.index, out.vsConsts);
+    bind_material_constants(m.constants, out.psUniforms, m.index, out.psConsts);
 
     for (const auto& b : set.shaders[psIdx].samplers) {
         if (std::getenv("GW2_MATDBG"))

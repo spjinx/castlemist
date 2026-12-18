@@ -27,6 +27,7 @@
 #include "castlemist/extract/entry_extractor.h"
 #include "castlemist/extract/material_edit.h"
 #include "castlemist/extract/model_lod_view.h"
+#include "castlemist/extract/shader_recipe.h"
 #include "castlemist/format/struct_template.h"
 #include "castlemist/native/cmp_compress_method0.hpp"
 #include "castlemist/native/cmp_decompress_method0.hpp"
@@ -34,6 +35,7 @@
 #include "castlemist/fxsim/sim.h"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -670,6 +672,62 @@ CM_TEST(dat, hologram_blade_draws_its_glow_pass_with_every_constant_bound) {
         for (const auto& c : blade->psConsts) bound |= (c.byteOff == off);
         if (off < 0 || !bound) std::fprintf(stderr, "  uniform %s: off=%d bound=%d\n", want, off, (int)bound);
         CHECK(off >= 0 && bound);
+    }
+}
+
+// A token cannot spell j or z: the encoder gives them k's and x's digits. So the
+// projector falloff uniform `prjfall` (AMAT 69856 ps 64) is fed by a MODL
+// constant that decodes as `prkfall`, and the screen tile `zotile` (AMAT 728777
+// ps 12) by one that decodes as `xotile`. Matching on the raw name left both
+// unbound and the shader read zero for them. The register write has to carry the
+// MODL constant's own value, and the shader recipe has to report it bound.
+CM_TEST(dat, j_and_z_uniforms_take_their_k_and_x_constants) {
+    if (!ensure_template()) SKIP_NO_DATA("no gw2_packfile.json struct template");
+    const struct { uint32_t model; uint32_t amat; const char* uniform; const char* decoded; } cases[] = {
+        {196088, 69856, "prjfall", "prkfall"}, {3560854, 728777, "zotile", "xotile"}};
+    for (const auto& c : cases) {
+        auto pv = fixture_model(c.model);
+        if (!pv) SKIP("a j/z fixture model did not build on this dat");
+        const GameMaterial* g = nullptr;
+        for (const auto& gm : pv->gameMaterials) if (gm.index == 0) g = &gm;
+        const ModelMaterialCPU* m = nullptr;
+        for (const auto& mm : pv->materials) if (mm.index == 0) m = &mm;
+        CHECK(g != nullptr);
+        CHECK(m != nullptr);
+        if (!g || !m) continue;
+        CHECK(g->ok);
+        CHECK_EQ(g->amatFile, c.amat);
+
+        // The MODL constant, under the name its token decodes to.
+        const std::array<float, 4>* want = nullptr;
+        for (const auto& kv : m->namedConstantVectors) if (kv.first == c.decoded) want = &kv.second;
+        CHECK(want != nullptr);
+
+        // The recipe names the uniform in the shader's spelling and calls it bound;
+        // its first consumed component picks the float to compare.
+        const castlemist::extract::RecipeUniform* ru = nullptr;
+        if (g->recipe)
+            for (const auto& u : g->recipe->uniforms) if (u.stage == 1 && u.name == c.uniform) ru = &u;
+        CHECK(ru != nullptr);
+        CHECK(ru && ru->bound);
+        CHECK(ru && !ru->components.empty());
+        const int comp = (ru && !ru->components.empty()) ? int(ru->components[0] - 'x') : 0;
+        CHECK(comp >= 0 && comp < 4);
+
+        int off = -1;
+        for (const auto& u : g->psUniforms) if (u.name == c.uniform) off = u.byteOff;
+        const GameConstOverride* w = nullptr;
+        for (const auto& k : g->psConsts) if (k.byteOff == off) w = &k;
+        if (off < 0 || !w)
+            std::fprintf(stderr, "  model %u uniform %s: off=%d bound=%d\n", c.model, c.uniform, off, (int)(w != nullptr));
+        CHECK(off >= 0 && w != nullptr);
+        if (!w || !want || comp < 0 || comp > 3) continue;
+        const float got = w->value[comp], exp = (*want)[size_t(comp)];
+        if (got != exp || exp == 0.0f)
+            std::fprintf(stderr, "  model %u uniform %s.%c: wrote %g, MODL %s holds %g\n", c.model, c.uniform,
+                         "xyzw"[comp], got, c.decoded, exp);
+        CHECK(exp != 0.0f);
+        CHECK(got == exp);
     }
 }
 

@@ -64,6 +64,18 @@ static void testToken() {
     const uint32_t kRoundTrip[] = {0x8D43A284, 0xC04DF0F8, 805394902u, 0xBEF8FD7F, 0x894BBFD5};
     for (uint32_t t : kRoundTrip)
         CHECK(tokenEncode32(tokenDecode32(t)) == t, "round trip failed for 0x%08X", t);
+
+    // ...but only for a spelling the alphabet can hold. The AMAT constants[]
+    // tokens for the uniforms `prjfall` (AMAT 69856 ps 64) and `zotile` (AMAT
+    // 728777 ps 12) decode with k and x; the client's encoder (inferred from those pairs) sends j and z to
+    // those digits. tokenEncode32 does not apply that alias: fold the name first
+    // (castlemist::model::canonicalTokenName23), or it gives 0.
+    CHECK(tokenDecode32(2350094666u) == "prkfall", "got '%s'", tokenDecode32(2350094666u).c_str());
+    CHECK(tokenDecode32(833957328u) == "xotile", "got '%s'", tokenDecode32(833957328u).c_str());
+    CHECK(tokenEncode32("prkfall") == 2350094666u, "got 0x%08X", tokenEncode32("prkfall"));
+    CHECK(tokenEncode32("xotile") == 833957328u, "got 0x%08X", tokenEncode32("xotile"));
+    CHECK(tokenEncode32("prjfall") == 0u, "got 0x%08X", tokenEncode32("prjfall"));
+    CHECK(tokenEncode32("zotile") == 0u, "got 0x%08X", tokenEncode32("zotile"));
 }
 
 // ---------------------------------------------------------------------------

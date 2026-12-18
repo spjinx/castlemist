@@ -114,8 +114,13 @@ the selected channel's rows).
    `uva` is the same token as `uv`.
 
    Importer mappings should therefore match a shader uniform by **encoding its name and comparing tokens**,
-   not by comparing decoded strings. The importer already special-cases zotile. This is a matching rule,
-   not a bug in `constant_token_name` itself, which reproduces the client's `Token::Decode`.
+   not by comparing decoded strings. The encoder's j/q/z aliases (j → k, q → v, z → x) are inferred from the
+   AMATs' serialized constant tokens, and Castlemist's inverse `tokenEncode32` (gw2bgfx `gr_token.h`) takes
+   only an already representable spelling, returning 0 for `zotile` or `prjfall`. So fold the uniform name
+   with `canonicalTokenName23` (`gw2model.hpp`) first, then encode it or compare it with the decoded name;
+   that is what the Shader view, Game 1:1 and the shader recipe do. The Unity census's `CN()` tries the same
+   folded spelling in `gw2` and `gw2Vectors`. This is a matching rule, not a bug in `constant_token_name`
+   itself, which reproduces the client's `Token::Decode`.
 6. **Blend states.** The renderState blend sits in bits 12-15 (source) and 16-19 (destination), with bgfx
    factor codes (2 One, 4 InvSrcColor, 5 SrcAlpha, 6 InvSrcAlpha). This gives:
 

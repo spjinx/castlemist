@@ -99,11 +99,26 @@ namespace Castlemist
         static float CX(MaterialsFile.MaterialEntry e, string n, double fb) { return (float)e.Const(CN(e, n), 0, fb); }
 
         /// The exporter name table drops a trailing "a" (colora -> color, uva -> uv, depa -> dep, ismaya -> ismay): either spelling is read.
+        /// Its names are decoded tokens, which cannot spell j, q or z (canonicalTokenName23 in gw2model.hpp): the shader's
+        /// zotile / prjfall / esize are keyed xotile / prkfall / esixe. Either spelling is read; the one asked for wins.
+        /// Each spelling is looked up in gw2 and gw2Vectors alike (Const reads either): a constant may sit in only one,
+        /// and an exact vector key beats a folded scalar one.
         static string CN(MaterialsFile.MaterialEntry e, string n)
         {
-            if (e.Gw2.ContainsKey(n) || !n.EndsWith("a")) return n;
-            string s = n.Substring(0, n.Length - 1);
-            return e.Gw2.ContainsKey(s) ? s : n;
+            if (CHas(e, n)) return n;
+            if (n.EndsWith("a") && CHas(e, n.Substring(0, n.Length - 1))) return n.Substring(0, n.Length - 1);
+            string f = n.Replace('j', 'k').Replace('q', 'v').Replace('z', 'x');
+            if (f == n) return n;
+            if (CHas(e, f)) return f;
+            string fs = f.TrimEnd('a');
+            return fs.Length > 0 && CHas(e, fs) ? fs : n;
+        }
+
+        /// The entry carries constant `k` in gw2 or (non-null) in gw2Vectors.
+        static bool CHas(MaterialsFile.MaterialEntry e, string k)
+        {
+            double[] v;
+            return e.Gw2.ContainsKey(k) || (e.Gw2Vectors.TryGetValue(k, out v) && v != null);
         }
 
         /// A colour constant (rgb) with its multiplier's x in w (3331271's alfaclr / alfamlt ...).
