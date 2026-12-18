@@ -299,6 +299,7 @@ ExtractedEntry decompress_raw_entry(std::vector<uint8_t> raw_bytes, uint16_t com
         }
         cscn_counts(result.decompressed, result.cinp_version, result.cinp_sequences,
                     result.cinp_text_resources);
+        result.cinp_track_summary = cscn_track_summary(result.decompressed);
         // A CINP is ALWAYS previewed as a cinematic now. Most of them are in-engine
         // scenes with no movie and no inline text (their dialogue lives in the
         // localized string packs), and those used to fall through to

@@ -391,6 +391,9 @@ bool parse_cscn_subtitles(const std::vector<uint8_t>& blob, std::vector<Subtitle
 void collect_cscn_filerefs(const std::vector<uint8_t>& blob,
                            std::vector<std::pair<uint32_t, int>>& out);
 
+/// @brief Track counts by group type and totals for curve and flag keys.
+std::wstring cscn_track_summary(const std::vector<uint8_t>& blob);
+
 /// @brief Read a CSCN's version, sequence count and text-resource count.
 void cscn_counts(const std::vector<uint8_t>& blob, int& version, uint32_t& sequences, uint32_t& textRes);
 

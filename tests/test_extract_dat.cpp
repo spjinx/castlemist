@@ -26,6 +26,7 @@
 #include "castlemist/db/index_db.h"
 #include "castlemist/exportgltf/gltf_export.h"
 #include "castlemist/exportgltf/sky_export.h"
+#include "castlemist/extract/cinematic.h"
 #include "castlemist/extract/entry_extractor.h"
 #include "castlemist/extract/material_edit.h"
 #include "castlemist/extract/model_lod_view.h"
@@ -168,6 +169,47 @@ CM_TEST(dat, opens_and_reports_a_plausible_entry_count) {
     // smaller means the MFT was mis-read rather than that the file is small.
     CHECK(dat.mft_data_list.size() > 100000);
     CHECK_FALSE(dat.file_info.file_path.empty());
+}
+
+CM_TEST(dat, cinematic_tracks_by_file_id) {
+    using namespace castlemist::extract;
+    auto check = [](uint32_t id, int version, const std::map<uint8_t, size_t>& groups,
+                    size_t tracks, size_t curves, size_t flags, const wchar_t* summary,
+                    float first_curve_value, float first_flag_time) {
+        const auto entry = extract_fixture(id, "CINP");
+        CHECK(entry.kind == PreviewKind::Cinematic);
+        CHECK(entry.cinp_track_summary.find(summary) != std::wstring::npos);
+        const auto scene = parse_cscn_tracks(entry.decompressed);
+        CHECK(scene);
+        CHECK_EQ(scene->version, version);
+        CHECK_FALSE(scene->trackGroup);
+        CHECK_EQ(scene->sequence.size(), 1u);
+        std::map<uint8_t, size_t> counts;
+        size_t nt = 0, nc = 0, nf = 0;
+        for (const auto& seq : scene->sequence) {
+            for (const auto& g : seq.trackGroup) {
+                ++counts[g.type];
+                nt += g.track.size();
+                for (const auto& t : g.track) {
+                    if (!nc && !t.curveKey.empty())
+                        CHECK_NEAR(t.curveKey.front().value, first_curve_value, 1e-4f);
+                    if (!nf && !t.flagKey.empty())
+                        CHECK_NEAR(t.flagKey.front().time, first_flag_time, 1e-6f);
+                    nc += t.curveKey.size();
+                    nf += t.flagKey.size();
+                }
+            }
+        }
+        CHECK(counts == groups);
+        CHECK_EQ(nt, tracks);
+        CHECK_EQ(nc, curves);
+        CHECK_EQ(nf, flags);
+    };
+    check(52372, 30, {{2, 1}}, 9, 14, 4, L"camera 9", -2142.27f, 0.f);
+    // All 521 groups are in one sequence, beyond the old 512-group loop.
+    check(50116, 33, {{1, 1}, {5, 1}, {6, 25}, {7, 1}, {8, 384}, {9, 94}, {10, 1},
+                      {11, 2}, {12, 10}, {14, 2}}, 8415, 9635, 1469, L"volume 2", 0.f, 0.10875682f);
+    check(3372310, 36, {{1, 1}, {5, 2}, {7, 1}, {12, 1}, {14, 1}}, 25, 21, 1, L"video 1", 0.f, 0.f);
 }
 
 CM_TEST(dat, large_stored_entries_report_decoded_size) {

@@ -248,6 +248,7 @@ std::wstring cinematic_info_text(const ExtractedEntry& e, const std::wstring& er
         swprintf(b, 256, L"  asset  : fileId %u\r\n", fid);
         s += b;
     }
+    s += e.cinp_track_summary; // keeps the indented lists under the counts they expand
     if (e.cinp_video_ids.empty()) {
         s += L"\r\nThis is an IN-ENGINE cinematic: it directs actors, cameras and\r\n"
              L"sound on a timeline rather than playing a pre-rendered movie, so\r\n"

@@ -32,6 +32,7 @@
 //            -- every MODL vertex buffer's FVF: bit counts, bits 24-31, stride fit
 //   terrain-census --dat <path> --index <db> [--template <json>] [--value V, default 10000]
 //            -- every map's highest height and its samples at exactly V, against the cut hole tiles
+//   cinematic-tracks --dat <path> (--index N | --base-id N | --file-id N)
 //   sniff    --dat <path> (--index N | --base-id N | --file-id N)
 //   map      (--dat <path> (--index N | --file-id N) | --data <bin>) --template <json>
 //            -- a map's props, terrain, collision and zones (zon2 placements: count,
@@ -174,6 +175,7 @@
 #include "castlemist/skillfx/pairing.h"
 #include "castlemist/skillfx/skill_set.h"
 #include "castlemist/extract/clip_material_anim.h"
+#include "castlemist/extract/cinematic.h"
 #include "castlemist/extract/entry_extractor.h"
 #include "castlemist/exportgltf/vrchat_export.h"
 #include "castlemist/exportgltf/sound_export.h"
@@ -644,6 +646,54 @@ std::vector<uint8_t> extract_bytes(Gw2Dat& dat, const Args& a, uint32_t& idx_out
     const MftData& e = dat.mft_data_list[idx];
     std::vector<uint8_t> raw = read_entry_bytes(dat.file_info.file_path, e);
     return decompress_entry(raw, e.compression_flag);
+}
+
+void cmd_cinematic_tracks(const Args& a) {
+    Gw2Dat dat;
+    load_cli_dat(dat, need(a, "dat"));
+    uint32_t row = 0;
+    const auto bytes = extract_bytes(dat, a, row);
+    const auto scene = castlemist::extract::parse_cscn_tracks(bytes);
+    if (!scene) {
+        if (!castlemist::core::is_packfile(bytes)) fail("not a packfile");
+        for (const auto& c : castlemist::core::chunks(bytes)) {
+            if (std::strcmp(c.name, "CSCN") != 0) continue;
+            const std::string v = "CSCN v" + std::to_string(c.version);
+            if (c.version < 30 || c.version > 36) fail("unsupported " + v + " (expected v30-v36)");
+            fail("malformed " + v + " timeline");
+        }
+        fail("packfile has no CSCN chunk");
+    }
+
+    // Preserve qwords and token64s exactly even for JSON consumers using doubles.
+    auto group_json = [](const castlemist::extract::CinematicGroup& g) {
+        json group = {{"name", std::to_string(g.name)},
+                      {"nameText", castlemist::npc::decode_token(g.name)},
+                      {"type", g.type}, {"kind", castlemist::extract::cscn_group_label(g.kind)},
+                      {"track", json::array()}};
+        for (const auto& t : g.track) {
+            json track = {{"name", std::to_string(t.name)}, {"type", t.type},
+                          {"curveKey", json::array()}, {"flagKey", json::array()}};
+            for (const auto& k : t.curveKey)
+                track["curveKey"].push_back({{"time", k.time}, {"value", k.value},
+                                             {"inTangent", k.inTangent}, {"outTangent", k.outTangent}});
+            for (const auto& k : t.flagKey)
+                track["flagKey"].push_back({{"time", k.time}, {"value", k.value}});
+            group["track"].push_back(std::move(track));
+        }
+        return group;
+    };
+    json result = {{"ok", true}, {"baseId", row + 1}, {"version", scene->version},
+                   {"sequence", json::array()}, {"trackGroup", nullptr}};
+    for (const auto& s : scene->sequence) {
+        json seq = {{"name", std::to_string(s.name)},
+                    {"nameText", castlemist::npc::decode_token(s.name)},
+                    {"trackGroup", json::array()}};
+        for (const auto& g : s.trackGroup) seq["trackGroup"].push_back(group_json(g));
+        result["sequence"].push_back(std::move(seq));
+    }
+    if (scene->trackGroup) result["trackGroup"] = group_json(*scene->trackGroup);
+    emit(result);
 }
 
 void cmd_extract(const Args& a) {
@@ -6406,6 +6456,8 @@ void cmd_profile_audit(const Args& a) {
           {"content", "gw2dat_cli content --dat <Gw2.dat> --namespaces [--verify-names] "
                       "[--name-source <source>] [--word-list <file>] [--literal-words] "
                       "[--max-name-attempts <N>]"},
+          {"cinematic-tracks", "gw2dat_cli cinematic-tracks --dat <Gw2.dat> "
+                               "(--file-id N | --base-id N | --index N)"},
           {"gen-template", "gw2dat_cli gen-template --exe <Gw2-64.exe> --out <gw2_packfile.json>"},
           {"history", "gw2dat_cli history <record|list|events|backfill> [--history DB] [--index DB] "
                       "[--since REV] [--observed-at YYYY-MM-DDTHH:MM:SSZ]"},
@@ -6439,7 +6491,7 @@ int main(int argc, char** argv) {
             if (std::strcmp(argv[i], "--help") == 0) print_help();
     }
     if (argc < 2) {
-        fail("usage: gw2dat_cli <info|list|lookup|resolve|extract|texture|parse|collision-manifest|gen-template|sniff|"
+        fail("usage: gw2dat_cli <info|list|lookup|resolve|extract|texture|parse|cinematic-tracks|collision-manifest|gen-template|sniff|"
              "compress|decompress|content|encode-texture|scananim|map|skybox|world|world-export|terrain-splats|world-fbx|character|keys|character-export|"
              "character-assemble|evtc-pairs|skillfx-export|history> [--flags] (skillfx-export --help)");
     }
@@ -6478,6 +6530,7 @@ int main(int argc, char** argv) {
         else if (cmd == "history") cmd_history(rest, a);
         else if (cmd == "lookup") cmd_lookup(a);
         else if (cmd == "extract") cmd_extract(a);
+        else if (cmd == "cinematic-tracks") cmd_cinematic_tracks(a);
         else if (cmd == "texture") cmd_texture(a);
         else if (cmd == "texbatch") cmd_texbatch(a);
         else if (cmd == "modelscan") cmd_modelscan(a);

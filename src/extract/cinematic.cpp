@@ -1,13 +1,12 @@
 /// @file
-/// @brief CINP/CSCN cinematics: subtitles, referenced movies and scene summary.
+/// @brief CINP/CSCN cinematics: tracks, subtitles, referenced movies and scene summary.
 
 #include "internal.h"
+#include "castlemist/extract/cinematic.h"
 
 #include <algorithm>
-#include <cstring>
+#include <cmath>
 #include <map>
-#include <span>
-#include <unordered_map>
 
 #include "castlemist/native/cmp_decompress_method0.hpp"
 
@@ -16,14 +15,9 @@
 
 namespace castlemist::extract {
 
-// CSCN cinematic scene (SceneDataV0..V36). The scene struct has 37 versions and is
-// large, so we report the scene version + a structural chunk listing rather than a
-// full field decode.
-// Pulls the timed dialogue out of a CINP's CSCN chunk.
-//
-// Layout (V30..V36 -- every shipped CINP is V36; all strides below were checked
-// against the template AND against a real pack, base 482659):
-//   SceneData        { qword startingSequence; array_ptr sequence; ResourceData resource }
+// CSCN scene layout (V30..V36). PTR is 4 or 8, AP = 4 + PTR.
+//   SceneData        { qword startingSequence; array_ptr sequence; ResourceData resources;
+//                      TrackGroupData* trackGroup }
 //   ResourceData     { array_ptr ambientLightResource, fileNameRef, script,
 //                      textResource, speciesResource }
 //   TextResourceData { qword name; dword index; dword voiceId; array_ptr textEntry }   stride 16+AP
@@ -35,9 +29,7 @@ namespace castlemist::extract {
 //   TrackData        { qword name; array_ptr curveKey, flagKey, triggerKey; byte type } trigger @ 8+2*AP
 //   TriggerKeyData   { float time; byte flags[4]; token64 token1, token2; float v[4] }  stride 40
 // The link is triggerKey.token1 == textResource.name.
-// CSCN ships in many versions (v6..v36 in this dat; v36=919, v33=450, v31=35 of
-// 1446 packs) and the layout is NOT stable, so the offsets have to be derived
-// per version -- assuming v36 everywhere silently mis-parses the 450 v33 packs:
+// Layout changes across versions. Assuming v36 everywhere silently misreads v33 packs:
 //   ResourceData  v30-33: { dword crc; array_ptr ambientLight, fileNameRef, script, textResource }
 //                 v34-36: { array_ptr ambientLight, fileNameRef, script, textResource, speciesResource }
 //                 => textResource sits 4 bytes later in the older ones.
@@ -51,6 +43,7 @@ struct CscnLayout {
     int      version = 0;
     bool     ok = false;
     size_t   seq_arr = 0;   // array_ptr<SequenceData>
+    size_t   scene_group = 0; // ptr<TrackGroupData> after resources
     size_t   text_arr = 0;  // array_ptr<TextResourceData>
     size_t   seq_stride = 0, group_stride = 0, track_stride = 0, prop_stride = 0;
     size_t   text_stride = 0, text_entry_stride = 0;
@@ -62,13 +55,14 @@ struct CscnLayout {
 CscnLayout cscn_layout(const castlemist::core::PackfileReader& r, size_t root) {
     CscnLayout L;
     L.version = static_cast<int>(r.u16(root - 16 + 8)); // chunk version @ chunkStart+8
-    if (L.version < 30) return L;                       // pre-v30 shapes not modelled
+    if (L.version < 30 || L.version > 36) return L;
     const size_t AP = static_cast<size_t>(r.array_ptr_size());
     const size_t PTR = static_cast<size_t>(r.pointer_size());
     L.seq_arr = root + 8;                       // after qword startingSequence
     size_t res = L.seq_arr + AP;                // ResourceData follows
     if (L.version <= 33) res += 4;              // ...preceded by its crc dword
     L.text_arr = res + 3 * AP;                  // ambientLight, fileNameRef, script, -> textResource
+    L.scene_group = res + (L.version <= 33 ? 4 : 5) * AP;
     L.seq_stride = 24 + 3 * PTR + 8 + AP;
     L.group_off_in_seq = 24 + 3 * PTR + 8;
     L.group_stride = 12 + 2 * AP + 1;
@@ -80,6 +74,170 @@ CscnLayout cscn_layout(const castlemist::core::PackfileReader& r, size_t root) {
     L.prop_stride = L.has_prop_fileref ? (8 + PTR + 1) : 20;
     L.ok = true;
     return L;
+}
+
+// TrackGroupData.type is a byte, not a named template enum. All observed v33/v35
+// type 14 groups are volume* with a type 50 track. In v36 those moved to 15.
+// See docs/research/gw2-cinematic-tracks.md for evidence and coverage.
+CinematicGroupKind cscn_group_kind(int version, uint8_t type) {
+    using enum CinematicGroupKind;
+    if (version < 30 || version > 36) return Unknown;
+    switch (type) {
+    case 0:  return AmbientLight;
+    case 1:  return Audio;
+    case 2:  return Camera;
+    case 3:  return CameraCuts;
+    case 5:  return ColourFilter;
+    case 6:  return DirectionalLight;
+    case 7:  return Framing;
+    case 8:  return Image;
+    case 9:  return Model;
+    case 10: return ScreenEffect;
+    case 11: return Script;
+    case 12: return Text;
+    case 14: return version == 36 ? Video : Volume;
+    case 15: return version == 36 ? Volume : Unknown;
+    default: return Unknown;
+    }
+}
+
+const char* cscn_group_label(CinematicGroupKind kind) {
+    using enum CinematicGroupKind;
+    switch (kind) {
+    case AmbientLight:     return "ambient light";
+    case Audio:            return "audio";
+    case Camera:           return "camera";
+    case CameraCuts:       return "camera cuts";
+    case ColourFilter:     return "colour filter";
+    case DirectionalLight: return "directional light";
+    case Framing:          return "framing";
+    case Image:            return "image";
+    case Model:            return "model";
+    case ScreenEffect:     return "screen effect";
+    case Script:           return "script";
+    case Text:             return "text";
+    case Video:            return "video";
+    case Volume:           return "volume";
+    default:               return "unknown";
+    }
+}
+
+std::optional<CinematicTracks> parse_cscn_tracks(const std::vector<uint8_t>& blob) {
+    core::PackfileReader r;
+    size_t root = 0;
+    if (!core::open_chunk(blob, "CSCN", r, root)) return std::nullopt;
+    const auto L = cscn_layout(r, root);
+    const size_t ap = r.array_ptr_size();
+    // open_chunk covers the whole PF. A bad relative pointer must not pull in a
+    // different chunk, and a zero delta on a non-empty array is a null pointer.
+    const size_t size = r.u32(root - 12);
+    if (!L.ok || r.u16(6) < 12 || r.u16(root - 6) != 16 ||
+        size < 8 || !r.bytes().has(root, size - 8)) return std::nullopt;
+    const size_t end = root + size - 8;
+    const size_t data = L.scene_group + r.pointer_size();
+    if (data > end) return std::nullopt;
+
+    // Bound the expanded tree too: many parents can point to the same valid span.
+    // Largest observed scene has 1,101 groups, 17,042 tracks and 23,337 keys
+    // (up to 521 groups in a single sequence).
+    size_t groups = 4096, tracks = 65536, keys = 262144;
+    auto span_ok = [&](size_t at, size_t count, size_t stride) {
+        return at >= data && at <= end && count <= (end - at) / stride;
+    };
+    auto array = [&](size_t field, size_t stride, size_t limit, auto visit) {
+        const size_t count = r.u32(field);
+        if (!count) return true;
+        const size_t at = r.deref(field + 4);
+        if (count > limit || !span_ok(at, count, stride)) return false;
+        for (size_t i = 0; i < count; ++i)
+            if (!visit(at + i * stride)) return false;
+        return true;
+    };
+
+    auto read_group = [&](size_t g, CinematicGroup& group) {
+        group.name = r.bytes().u64(g);
+        group.type = r.u8(g + 12 + 2 * ap);
+        group.kind = cscn_group_kind(L.version, group.type);
+        --groups;
+        return array(g + 12 + ap, L.track_stride, std::min<size_t>(512, tracks), [&](size_t t) {
+            auto& track = group.track.emplace_back();
+            track.name = r.bytes().u64(t);
+            track.type = r.u8(t + 8 + 3 * ap);
+            --tracks;
+            if (!array(t + 8, 16, std::min<size_t>(4096, keys), [&](size_t a) {
+                const auto& k = track.curveKey.emplace_back(
+                    r.f32(a), r.f32(a + 4), r.f32(a + 8), r.f32(a + 12));
+                --keys;
+                return std::isfinite(k.time) && std::isfinite(k.value) &&
+                       std::isfinite(k.inTangent) && std::isfinite(k.outTangent);
+            })) return false;
+            return array(t + 8 + ap, 8, std::min<size_t>(4096, keys), [&](size_t a) {
+                const auto& k = track.flagKey.emplace_back(r.f32(a), r.f32(a + 4));
+                --keys;
+                return std::isfinite(k.time) && std::isfinite(k.value);
+            });
+        });
+    };
+
+    CinematicTracks result{};
+    result.version = L.version;
+    const size_t scene_group = r.deref(L.scene_group);
+    bool alias = false;
+    if (!array(L.seq_arr, L.seq_stride, 256, [&](size_t s) {
+        auto& seq = result.sequence.emplace_back();
+        seq.name = r.bytes().u64(s);
+        return array(s + L.group_off_in_seq, L.group_stride, groups, [&](size_t g) {
+            if (g == scene_group) alias = true;
+            return read_group(g, seq.trackGroup.emplace_back());
+        });
+    })) return std::nullopt;
+    if (r.sptr(L.scene_group) != 0 && !alias) {
+        if (!groups || !span_ok(scene_group, 1, L.group_stride) ||
+            !read_group(scene_group, result.trackGroup.emplace())) return std::nullopt;
+    }
+    return result;
+}
+
+std::wstring cscn_track_summary(const std::vector<uint8_t>& blob) {
+    const auto scene = parse_cscn_tracks(blob);
+    if (!scene) return {};
+    std::map<uint8_t, size_t> counts;
+    size_t curves = 0, flags = 0;
+    auto count_group = [&](const CinematicGroup& group) {
+        counts[group.type] += group.track.size();
+        for (const auto& track : group.track) {
+            curves += track.curveKey.size();
+            flags += track.flagKey.size();
+        }
+    };
+    for (const auto& seq : scene->sequence)
+        for (const auto& group : seq.trackGroup) count_group(group);
+    if (scene->trackGroup) count_group(*scene->trackGroup);
+    if (counts.empty()) return {};
+    // The text surface scrolls instead of wrapping, so wrap the per-kind
+    // counts into indented lines of at most 64 columns, keeping each whole.
+    constexpr size_t kWidth = 64;
+    size_t total = 0;
+    std::wstring list, line = L"  ";
+    for (auto [type, count] : counts) {
+        total += count;
+        const auto kind = cscn_group_kind(scene->version, type);
+        const std::string label = cscn_group_label(kind);
+        std::wstring item(label.begin(), label.end());
+        if (kind == CinematicGroupKind::Unknown) item += L" (" + std::to_wstring(type) + L")";
+        item += L" " + std::to_wstring(count);
+        if (line.size() > 2 && line.size() + 2 + item.size() + 1 > kWidth) { // room for ","
+            list += line + L",\r\n";
+            line = L"  ";
+        } else if (line.size() > 2) {
+            line += L", ";
+        }
+        line += item;
+    }
+    list += line + L"\r\n";
+    return L"Tracks       " + std::to_wstring(total) + L"\r\n" + list +
+           L"Keys         " + std::to_wstring(curves) + L" curve, " +
+           std::to_wstring(flags) + L" flag\r\n";
 }
 
 bool parse_cscn_subtitles(const std::vector<uint8_t>& d, std::vector<SubtitleLine>& out) {
@@ -122,13 +280,6 @@ bool parse_cscn_subtitles(const std::vector<uint8_t>& d, std::vector<SubtitleLin
     // trailer line 1 is loaded at 0.08 s but only shown 5.70-7.10 s. Pairing the
     // two gives a real start/end cue, exactly like an .srt entry. If a group has
     // triggers but no flag track we fall back to "until the next trigger".
-    auto rdf = [&](size_t p) {
-        uint32_t raw = r.u32(p);
-        float f = 0.0f;
-        std::memcpy(&f, &raw, 4);
-        return static_cast<double>(f);
-    };
-
     if (!L.has_trigger_keys) return false; // v30/31 triggers are a different record
     size_t s_off = 0;
     uint32_t s_count = r.array(pSeq, s_off);
@@ -159,7 +310,7 @@ bool parse_cscn_subtitles(const std::vector<uint8_t>& d, std::vector<SubtitleLin
                 for (uint32_t ki = 0; ki < k_count && ki < 4096; ++ki) {
                     size_t key = k_off + ki * kTrigger;
                     if (key + kTrigger > r.size()) break;
-                    double time = rdf(key);
+                    double time = r.f32(key);
                     uint64_t token = static_cast<uint64_t>(r.u32(key + 8)) |
                                      (static_cast<uint64_t>(r.u32(key + 12)) << 32);
                     auto it = by_token.find(token);
@@ -172,7 +323,7 @@ bool parse_cscn_subtitles(const std::vector<uint8_t>& d, std::vector<SubtitleLin
                 for (uint32_t fi = 0; fi < f_count && fi < 4096; ++fi) {
                     size_t key = f_off + fi * kFlag;
                     if (key + kFlag > r.size()) break;
-                    flags.emplace_back(rdf(key), rdf(key + 4));
+                    flags.emplace_back(r.f32(key), r.f32(key + 4));
                 }
             }
             if (loads.empty()) continue;
@@ -302,6 +453,7 @@ std::wstring parse_cscn_summary(const std::vector<uint8_t>& d) {
     uint32_t ver = 0;
     if (castlemist::core::open_chunk(d, "CSCN", r, root)) ver = r.u16(root - 16 + 8); // chunk version @ chunkStart+8
     std::wstring s = L"GW2 cinematic scene (CSCN / SceneDataV" + std::to_wstring(ver) + L")\r\n";
+    s += cscn_track_summary(d);
     s += L"A cutscene/scene packfile: entities, camera/animation tracks, physics and\r\n"
          L"referenced model/skeleton sub-files. Chunk layout:\r\n\r\n";
     s += castlemist::core::chunk_listing(d);

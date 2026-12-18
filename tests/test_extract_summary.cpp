@@ -13,11 +13,11 @@
 
 #include <nlohmann/json.hpp>
 
+#include "castlemist/extract/cinematic.h"
 #include "castlemist/extract/content_names.h"
 
 #include <algorithm>
 #include <cstring>
-
 #include <string>
 #include <vector>
 
@@ -477,6 +477,266 @@ CM_TEST(summaries, describe_their_own_container) {
     CHECK_FALSE(parse_eula_summary(packfile("eula", "eula")).empty());
     CHECK_FALSE(parse_abix_summary(packfile("ABIX", "BIDX")).empty());
     CHECK_FALSE(parse_cscn_summary(packfile("CSCN", "CSCN")).empty());
+}
+
+namespace {
+
+template<typename T>
+void put_field(std::vector<uint8_t>& d, size_t at, T value) {
+    std::memcpy(d.data() + at, &value, sizeof(value));
+}
+
+// Fixed offsets from the packed template, independent of the reader's layout math.
+// Two groups and two tracks, with the keys in the second track of the second group.
+std::vector<uint8_t> timeline(int version, bool wide) {
+    auto d = packfile("CINP", "CSCN", 517 - 28);
+    if (wide) d[2] |= 4;
+    d[20] = uint8_t(version);
+    auto array = [&](size_t field, uint32_t count, size_t first) {
+        put_field(d, field, count);
+        put_field(d, field + 4, uint32_t(first - field - 4));
+    };
+    array(36, 1, 128);
+    put_field(d, 128, 0xf0123456789abcdeULL);
+    array(128 + (wide ? 56 : 44), 2, 220);
+    d[220 + (wide ? 36 : 28)] = 217; // unknown type with no tracks
+    const size_t group = 220 + (wide ? 37 : 29);
+    put_field(d, group, 0x123456789abcdef0ULL);
+    array(group + (wide ? 24 : 20), 2, 320);
+    d[group + (wide ? 36 : 28)] = 2;
+    const size_t track = 320 + (wide ? 45 : 33);
+    put_field(d, track, 0xfedcba9876543210ULL);
+    d[track + (wide ? 44 : 32)] = 24;
+    array(track + 8, 2, 430);
+    array(track + (wide ? 20 : 16), 2, 462);
+    size_t at = 430;
+    for (float f : {-0.5f, 4.f, -1.f, 2.f, 3.f, 8.f, 9.f, -7.f, 1.f, 1.f, 3.f, 0.f}) {
+        put_field(d, at, f);
+        at += 4;
+    }
+    // Distinct scene-level group following the version-specific ResourceData.
+    const size_t field = version <= 33 ? (wide ? 100 : 80) : (wide ? 108 : 84);
+    put_field(d, field, uint32_t(480 - field));
+    d[480 + (wide ? 36 : 28)] = 14;
+    return d;
+}
+
+} // namespace
+
+CM_TEST(cscn, tracks_v30_through_v36_at_both_pointer_widths) {
+    for (int version = 30; version <= 36; ++version) {
+        for (bool wide : {false, true}) {
+            const auto d = timeline(version, wide);
+            const auto scene = parse_cscn_tracks(d);
+            CHECK(scene);
+            CHECK_EQ(scene->version, version);
+            CHECK(scene->trackGroup);
+            CHECK_EQ(scene->trackGroup->type, 14);
+            CHECK_EQ(scene->sequence.size(), 1u);
+            const auto& seq = scene->sequence.front();
+            CHECK_EQ(seq.name, 0xf0123456789abcdeULL);
+            CHECK_EQ(seq.trackGroup.size(), 2u);
+            CHECK_EQ(seq.trackGroup[0].type, 217);
+            CHECK(seq.trackGroup[0].track.empty());
+            const auto& g = seq.trackGroup[1];
+            CHECK_EQ(g.name, 0x123456789abcdef0ULL);
+            CHECK_EQ(g.type, 2);
+            CHECK(g.kind == CinematicGroupKind::Camera);
+            CHECK_EQ(g.track.size(), 2u);
+            CHECK(g.track.front().curveKey.empty());
+            const auto& t = g.track.back();
+            CHECK_EQ(t.name, 0xfedcba9876543210ULL);
+            CHECK_EQ(t.type, 24);
+            CHECK_EQ(t.curveKey.size(), 2u);
+            CHECK_EQ(t.curveKey[0].time, -0.5f);
+            CHECK_EQ(t.curveKey[1].value, 8.f);
+            CHECK_EQ(t.curveKey[1].inTangent, 9.f);
+            CHECK_EQ(t.curveKey[1].outTangent, -7.f);
+            CHECK_EQ(t.flagKey.size(), 2u);
+            CHECK_EQ(t.flagKey[0].value, 1.f);
+            CHECK_EQ(t.flagKey[1].time, 3.f);
+            CHECK_EQ(t.flagKey[1].value, 0.f);
+            CHECK(cscn_track_summary(d).find(L"camera 2") != std::wstring::npos);
+        }
+    }
+}
+
+CM_TEST(cscn, rejects_invalid_timeline_arrays_without_partial_results) {
+    CHECK_FALSE(parse_cscn_tracks({}));
+    CHECK_FALSE(parse_cscn_tracks(timeline(29, false)));
+    CHECK_FALSE(parse_cscn_tracks(timeline(37, true)));
+    auto d = timeline(36, true);
+    d.pop_back();
+    CHECK_FALSE(parse_cscn_tracks(d)); // declared chunk extends beyond PF
+    d = timeline(36, true);
+    put_field(d, 108, 0ULL);
+    put_field(d, 16, 457u); // final flag byte still exists in PF but outside CSCN
+    CHECK_FALSE(parse_cscn_tracks(d));
+    for (size_t field : {36, 184, 281, 373, 385}) {
+        d = timeline(36, true);
+        put_field(d, field, UINT32_MAX);
+        CHECK_FALSE(parse_cscn_tracks(d));
+        put_field(d, field, 1u);
+        put_field(d, field + 4, 0ULL);
+        CHECK_FALSE(parse_cscn_tracks(d));
+        put_field(d, field + 4, -int64_t(field)); // before the root
+        CHECK_FALSE(parse_cscn_tracks(d));
+    }
+    d = timeline(36, true);
+    put_field(d, 108, INT64_MAX);
+    CHECK_FALSE(parse_cscn_tracks(d));
+    put_field(d, 108, -108LL); // non-null pointer to byte zero of the PF
+    CHECK_FALSE(parse_cscn_tracks(d));
+    put_field(d, 108, -80LL); // points into the fixed SceneData record
+    CHECK_FALSE(parse_cscn_tracks(d));
+    d = timeline(33, false);
+    put_field(d, 22, uint16_t(12)); // inconsistent chunk header size
+    CHECK_FALSE(parse_cscn_tracks(d));
+    d = timeline(33, false);
+    put_field(d, 16, 63u); // last byte of SceneData missing
+    CHECK_FALSE(parse_cscn_tracks(d));
+    // Curve time, value, inTangent and outTangent, then flag time and value.
+    for (size_t at : {430, 434, 438, 442, 462, 474}) {
+        d = timeline(36, false);
+        put_field(d, at, 0x7fc00000u);
+        CHECK_FALSE(parse_cscn_tracks(d));
+    }
+}
+
+CM_TEST(cscn, bounds_shared_arrays_and_accepts_backward_pointers) {
+    // Each sequence refers back to the same valid span of 17 empty groups.
+    auto d = packfile("CINP", "CSCN", 600 + 256 * 52 - 28);
+    d[20] = 36;
+    put_field(d, 36, 256u);
+    put_field(d, 40, 600u - 40u);
+    for (int i = 0; i < 256; ++i) {
+        const int field = 600 + i * 52 + 44;
+        put_field(d, field, 17u);
+        put_field(d, field + 4, 100 - (field + 4));
+    }
+    CHECK_FALSE(parse_cscn_tracks(d)); // expansion exceeds the per-scene group budget
+    put_field(d, 36, 2u);
+    auto scene = parse_cscn_tracks(d);
+    CHECK(scene);
+    CHECK_EQ(scene->sequence.size(), 2u);
+    CHECK_EQ(scene->sequence[1].trackGroup.size(), 17u);
+}
+
+namespace {
+
+// A narrow v36 scene of `size` bytes with no arrays yet. Strides: sequence 52
+// (groups at +44), group 29 (tracks at +20), track 33 (curves +8, flags +16).
+std::vector<uint8_t> narrow_scene(size_t size) {
+    auto d = packfile("CINP", "CSCN", size - 28);
+    d[20] = 36;
+    return d;
+}
+
+void link(std::vector<uint8_t>& d, size_t field, uint32_t count, size_t first) {
+    put_field(d, field, count);
+    put_field(d, field + 4, uint32_t(first - field - 4));
+}
+
+} // namespace
+
+// Each limit is accepted exactly at its value and rejected one step over.
+CM_TEST(cscn, caps_sequences_tracks_per_group_and_keys_per_array) {
+    auto d = narrow_scene(100 + 257 * 52);
+    link(d, 36, 256, 100);
+    CHECK(parse_cscn_tracks(d));
+    link(d, 36, 257, 100);
+    CHECK_FALSE(parse_cscn_tracks(d)); // more than 256 sequences
+
+    // One sequence at 100 with one group at 160; its tracks start at 200.
+    d = narrow_scene(200 + 513 * 33);
+    link(d, 36, 1, 100);
+    link(d, 144, 1, 160);
+    link(d, 180, 512, 200);
+    CHECK(parse_cscn_tracks(d));
+    link(d, 180, 513, 200);
+    CHECK_FALSE(parse_cscn_tracks(d)); // more than 512 tracks in one group
+
+    // One track at 200 whose keys start at 300.
+    d = narrow_scene(300 + 4097 * 16);
+    link(d, 36, 1, 100);
+    link(d, 144, 1, 160);
+    link(d, 180, 1, 200);
+    for (size_t field : {208, 216}) { // curve keys, then flag keys
+        link(d, field, 4096, 300);
+        CHECK(parse_cscn_tracks(d));
+        link(d, field, 4097, 300);
+        CHECK_FALSE(parse_cscn_tracks(d)); // more than 4,096 keys in one array
+        put_field(d, field, 0u);
+    }
+}
+
+CM_TEST(cscn, caps_expanded_tracks_and_keys_per_scene) {
+    // 129 groups at 160 each share one span of 512 tracks at 4000:
+    // 128 groups reach exactly 65,536 tracks.
+    auto d = narrow_scene(4000 + 512 * 33);
+    link(d, 36, 1, 100);
+    for (size_t i = 0; i < 129; ++i) link(d, 160 + i * 29 + 20, 512, 4000);
+    link(d, 144, 128, 160);
+    auto scene = parse_cscn_tracks(d);
+    CHECK(scene);
+    CHECK_EQ(scene->sequence[0].trackGroup.size(), 128u);
+    link(d, 144, 129, 160);
+    CHECK_FALSE(parse_cscn_tracks(d)); // expansion exceeds the per-scene track budget
+
+    // 65 tracks at 200 each share one span of 4,096 curve keys at 2400:
+    // 64 tracks reach exactly 262,144 keys.
+    d = narrow_scene(2400 + 4096 * 16);
+    link(d, 36, 1, 100);
+    link(d, 144, 1, 160);
+    for (size_t i = 0; i < 65; ++i) link(d, 200 + i * 33 + 8, 4096, 2400);
+    link(d, 180, 64, 200);
+    scene = parse_cscn_tracks(d);
+    CHECK(scene);
+    CHECK_EQ(scene->sequence[0].trackGroup[0].track.size(), 64u);
+    link(d, 180, 65, 200);
+    CHECK_FALSE(parse_cscn_tracks(d)); // expansion exceeds the per-scene key budget
+}
+
+CM_TEST(cscn, rejects_a_packfile_header_shorter_than_its_fixed_fields) {
+    // Drop the container fourcc and declare an 8-byte header, so the CSCN chunk
+    // starts at byte 8. All pointers are self-relative and still resolve.
+    auto d = timeline(36, false);
+    d.erase(d.begin() + 8, d.begin() + 12);
+    put_field(d, 6, uint16_t(8));
+    CHECK_FALSE(parse_cscn_tracks(d));
+}
+
+CM_TEST(cscn, group_labels_and_scene_alias) {
+    using enum CinematicGroupKind;
+    CHECK(cscn_group_kind(35, 14) == Volume);
+    CHECK(cscn_group_kind(35, 15) == Unknown);
+    CHECK(cscn_group_kind(36, 14) == Video);
+    CHECK(cscn_group_kind(36, 15) == Volume);
+    CHECK(cscn_group_kind(36, 217) == Unknown);
+    CHECK(cscn_group_kind(37, 14) == Unknown);
+    auto d = timeline(36, false);
+    put_field(d, 84, 249u - 84u);
+    const auto scene = parse_cscn_tracks(d);
+    CHECK(scene);
+    CHECK_FALSE(scene->trackGroup);
+    CHECK_EQ(cscn_track_summary(d), L"Tracks       2\r\n"
+                                    L"  camera 2, unknown (217) 0\r\n"
+                                    L"Keys         2 curve, 2 flag\r\n");
+}
+
+CM_TEST(cscn, track_summary_wraps_kinds_into_short_lines) {
+    // One sequence with 13 empty groups of distinct types (type byte at +28).
+    auto d = narrow_scene(200 + 13 * 29);
+    link(d, 36, 1, 100);
+    link(d, 144, 13, 200);
+    const uint8_t types[] = {0, 1, 2, 3, 5, 6, 7, 8, 9, 10, 11, 12, 14};
+    for (size_t i = 0; i < 13; ++i) d[200 + i * 29 + 28] = types[i];
+    CHECK_EQ(cscn_track_summary(d),
+             L"Tracks       0\r\n"
+             L"  ambient light 0, audio 0, camera 0, camera cuts 0,\r\n"
+             L"  colour filter 0, directional light 0, framing 0, image 0,\r\n"
+             L"  model 0, screen effect 0, script 0, text 0, video 0\r\n"
+             L"Keys         0 curve, 0 flag\r\n");
 }
 
 CM_TEST(cscn, subtitle_extraction_declines_non_cinematics) {

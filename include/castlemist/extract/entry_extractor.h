@@ -106,6 +106,7 @@ struct ExtractedEntry {
     int                       cinp_version = 0;    ///< CSCN chunk version.
     uint32_t                  cinp_sequences = 0;  ///< Scenes on the timeline.
     uint32_t                  cinp_text_resources = 0; ///< Dialogue slots (may hold no inline text).
+    std::wstring              cinp_track_summary; ///< Track counts by group type.
     std::vector<SubtitleLine> subtitles;           ///< Timed dialogue from the CSCN timeline.
     /// @}
 
