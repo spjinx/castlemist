@@ -1,4 +1,5 @@
 #include "castlemist/native/gw2dat.h"
+#include "castlemist/native/cmp_decompress_method0.hpp"
 
 #include <algorithm>
 #include <unordered_map>
@@ -56,13 +57,7 @@ void parse_mft_data(Gw2Dat& data_gw2) {
             continue;
         }
 
-        uint32_t uncompressed_size = entry.size;
-        if (entry.size > CHUNK_SIZE) {
-            uncompressed_size -= ((entry.size % CHUNK_SIZE) + 1) * 4;
-        } else {
-            uncompressed_size -= 4;
-        }
-        entry.uncompressed_size = uncompressed_size;
+        entry.uncompressed_size = static_cast<uint32_t>(castlemist::cmp::unframed_size(entry.size));
     }
 }
 

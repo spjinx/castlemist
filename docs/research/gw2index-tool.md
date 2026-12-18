@@ -34,17 +34,16 @@ writer thread commits batched SQLite transactions (WAL). **Resumable**: per-entr
 `offset|size|crc|flag`; re-run loads existing fingerprints, skips unchanged, reprocesses only
 patched/new (verified: Local.dat 322 entries full=1.2s, unchanged re-run=0.2s, 1 patched→1).
 
-**Per entry stored** (no raw data): baseId(=MFT idx+1) PK, all fileIds, MFT header
-(offset/size/comp_flag/crc/mft_usize), **verified compression truth** `actually_compressed`
+**Per entry stored** (no raw data): baseId(=MFT idx+1) PK, all fileIds, MFT metadata
+(offset/size/comp_flag/crc), computed `mft_usize`, **verified compression truth** `actually_compressed`
 0/1 (tries Method0; `error='flagged-compressed-but-not'` for entries flagged comp_flag!=0 but
 decompress fails — Local.dat had 4, e.g. base 23 = 1MB "compressed" but isn't), sizes
 on-disk→`size_stripped`(after strip_crc32)→`size_final`(after decompress), sniffed `type`
 
-**SIZES: use `uncompressed_size`, NOT `mft_usize` (2026-07-25).** The MFT header's own
-uncompressed-size field is **0 for every COMPRESSED entry** — measured on a retail
-Gw2.dat index: `mft_usize` is 0 for all **803112** comp_flag=8 rows and non-zero for all
-**5043** comp_flag=0 rows. So it is useless as "the uncompressed size" and reading it
-gives 0 almost everywhere (this bit the castlemist MFT list's "Uncompressed" column).
+**Sizes.** Castlemist computes `mft_usize` from the MFT's on-disk size for stored
+entries by removing CRC framing. It is 0 for empty entries and entries flagged
+as compressed. See [Generating data](../generating-data.md#schema) for the
+incremental repair and stale-index check.
 The real decompressed byte count has always been in `size_final`; the schema now also
 writes it to a clearly-named **`uncompressed_size`** column (same value, `size_final`
 kept for backward compat), and the MCP `idx_query` returns it. Existing DBs migrate in

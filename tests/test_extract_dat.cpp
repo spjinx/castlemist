@@ -22,11 +22,13 @@
 #include "gw2_fixture.h"
 #include "test_framework.h"
 
+#include "castlemist/core/bytes.h"
 #include "castlemist/exportgltf/sky_export.h"
 #include "castlemist/extract/entry_extractor.h"
 #include "castlemist/extract/material_edit.h"
 #include "castlemist/extract/model_lod_view.h"
 #include "castlemist/format/struct_template.h"
+#include "castlemist/native/cmp_compress_method0.hpp"
 #include "castlemist/native/cmp_decompress_method0.hpp"
 #include "castlemist/native/gw2model.hpp"
 #include "castlemist/fxsim/sim.h"
@@ -144,6 +146,33 @@ CM_TEST(dat, opens_and_reports_a_plausible_entry_count) {
     // smaller means the MFT was mis-read rather than that the file is small.
     CHECK(dat.mft_data_list.size() > 100000);
     CHECK_FALSE(dat.file_info.file_path.empty());
+}
+
+CM_TEST(dat, large_stored_entries_report_decoded_size) {
+    Gw2Dat& dat = shared_dat();
+    constexpr size_t sample_count = 4;
+    size_t checked = 0;
+    for (const auto& ids : dat.mft_base_id_data_list) {
+        uint32_t row = 0;
+        if (!mft_row_of_base_id(dat, ids.base_id, row)) continue;
+        const MftData& e = dat.mft_data_list[row];
+        if (e.compression_flag != 0 || e.size <= CHUNK_SIZE || e.size > 2 * 1024 * 1024) continue;
+        const auto raw = read_entry_bytes(dat.file_info.file_path, e);
+        const castlemist::core::Bytes bytes(raw);
+        size_t payload = 0;
+        for (size_t pos = 0; pos < raw.size(); pos += CHUNK_SIZE) {
+            const size_t block = std::min(raw.size() - pos, size_t{CHUNK_SIZE});
+            CHECK(block >= 4);
+            const size_t content = block - 4;
+            CHECK_EQ(castlemist::cmp::crc32c(raw.data() + pos, content), bytes.u32(pos + content));
+            payload += content;
+        }
+        CHECK_EQ(size_t(e.uncompressed_size), payload);
+        const auto decoded = castlemist::cmp::decode_entry(raw, false);
+        CHECK_EQ(size_t(e.uncompressed_size), decoded.size());
+        if (++checked == sample_count) break;
+    }
+    CHECK_EQ(checked, sample_count);
 }
 
 // A texture's full-size copy is the entry holding fileId F+1 -- never just the

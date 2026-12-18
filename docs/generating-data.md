@@ -134,7 +134,7 @@ rows) is the entry's MFT row as text: `offset|size|crc|flag`, the payload's
 offset and stored size in the archive, its CRC32C and its compression flag. It
 does not hash the payload, so an edit that kept all four would not be seen.
 
-**Published whole, or not at all.** The build writes to `<out>.working` and
+**Published whole, or not at all.** A new build writes to `<out>.working` and
 replaces `<out>` only once the new index is complete, checked against the
 archive, and on disk. Until then the previous index at `<out>` stays as it was,
 through a cancel (Ctrl+C), an error or a crash. The finished index records
@@ -144,10 +144,16 @@ because `<out>` is open somewhere (close it and run again), 4 cancelled, 5
 `<out>` was replaced but could not be read back to verify it (run again: it
 re-checks the index and reads nothing it does not need to).
 
-Cancelling stops the build at any point **up to the rename** that replaces
+Cancelling stops a new build at any point **up to the rename** that replaces
 `<out>`; once the rename has happened the build finishes verifying and reports
 the result. A cancelled build keeps its committed rows in `<out>.working`, so
 the next run resumes.
+
+If the published index already matches, `gw2index` verifies it and removes
+obsolete working files before repairing any stale `mft_usize` values in place.
+If cleanup fails, the published index stays unchanged. Cancellation is checked
+before the repair starts. A single SQLite `UPDATE` commits all corrections
+atomically. The command then reports success and keeps the same generation ID.
 
 **Reading the archive.** Every payload is read with a positional read and its
 CRC32C framing is checked. A read that comes back short (the archive is
@@ -281,6 +287,25 @@ to compare entries. Clue rows are written, reused and removed with their entry's
 
 `uncompressed_size` was added later; `castlemist::db` falls back to
 `size_final` when a database predates it, so old indexes keep working.
+
+`mft_usize` is computed from the MFT's on-disk size for stored entries. An
+older retail index had 394 incorrect values: 382 entries larger than 64 KiB
+(13 wrapped to nearly 4 GiB) and 12 empty entries that showed 4294967292
+instead of 0. Run `gw2index` with your usual arguments to repair these values
+without re-reading the payloads. The repair also applies to a completed
+working index when it is published after an interrupted build. The index file
+must be writable: on a read-only index with stale values, `gw2index` stops with
+"cannot repair" and leaves the file unchanged. A read-only index without stale
+values is still reported up to date.
+
+To check for stale values, count stored entries whose `mft_usize` differs
+from the payload length after removing the CRCs. A corrected index returns 0.
+
+```sql
+SELECT COUNT(*) FROM entries
+WHERE comp_flag = 0
+  AND mft_usize IS NOT (size / 0x10000 * 0xFFFC + max(size % 0x10000 - 4, 0));
+```
 
 ### Loading it
 

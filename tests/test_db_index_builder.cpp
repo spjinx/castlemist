@@ -64,6 +64,7 @@ struct Row {
     std::string payload;  ///< Ignored for row 1.
     uint32_t crc = 0;     ///< The MFT's CRC field: part of every row fingerprint.
     uint16_t compression_flag = 0;
+    bool empty_entry = false;  ///< A size-0 MFT row, with no CRC block on disk.
 };
 
 struct Archive {
@@ -100,13 +101,11 @@ template <typename T> void put(std::string& out, T v) {
     for (size_t i = 0; i < sizeof(T); ++i) out.push_back(static_cast<char>(static_cast<uint64_t>(v) >> (8 * i)));
 }
 
-/// The payload as the archive stores it: content plus the CRC32C framing (one CRC after
-/// the final chunk; these payloads are all below 0xFFFC bytes).
+/// The payload as the archive stores it, with CRC32C framing.
 std::string framed(const std::string& content) {
-    const uint32_t c = castlemist::cmp::crc32c(reinterpret_cast<const uint8_t*>(content.data()), content.size());
-    std::string out = content;
-    put<uint32_t>(out, c);
-    return out;
+    const auto raw = castlemist::cmp::add_crc32_framing(
+        {reinterpret_cast<const uint8_t*>(content.data()), content.size()});
+    return {raw.begin(), raw.end()};
 }
 
 void write_archive(const fs::path& path, const Archive& a) {
@@ -122,7 +121,9 @@ void write_archive(const fs::path& path, const Archive& a) {
     std::vector<std::pair<uint64_t, uint32_t>> at;
     for (size_t r = 0; r < a.rows.size(); ++r) {
         // Ordinary entries carry their CRC32C framing; the file-id table is stored raw.
-        std::string raw = r == 1 ? table : framed(a.rows[r].payload);
+        std::string raw;
+        if (r == 1) raw = table;
+        else if (!a.rows[r].empty_entry) raw = framed(a.rows[r].payload);
         if (static_cast<int>(r) == a.bad_crc_row) raw.back() ^= 0x5A;
         at.emplace_back(blobs_at + blobs.size(), static_cast<uint32_t>(raw.size()));
         blobs += raw;
@@ -323,6 +324,59 @@ CM_TEST(index_generation, archive_identity_tracks_rows_and_mapping_only) {
 }
 
 // ---- building and publishing
+
+CM_TEST(index_generation, stored_sizes_match_decoded_bytes_and_index) {
+    Sandbox s("stored_sizes");
+    struct Sizes { uint32_t framed, payload; };
+    constexpr uint32_t block = CHUNK_SIZE;
+    constexpr Sizes sizes[] = {
+        {0, 0},
+        {4, 0},
+        {block - 1, block - 5},
+        {block, block - 4},
+        {block + 5, block - 3},  // First size with a payload byte in the second block.
+        {100000, 99992},
+        {2 * block, 2 * block - 8},
+        {3 * block, 3 * block - 12},
+    };
+    Archive a;
+    a.rows.resize(2);  // Test entries start after the file-id table at row 1.
+    for (const auto& size : sizes) {
+        a.rows.push_back({std::string(size.payload, 'x'), 0, 0, size.framed == 0});
+    }
+    write_archive(s.dat, a);
+
+    Gw2Dat dat;
+    load_dat_file(dat, s.dat.string());
+    CHECK_EQ(dat.mft_data_list.size(), a.rows.size());
+    for (size_t i = 0; i < std::size(sizes); ++i) {
+        const MftData& e = dat.mft_data_list[i + 2];
+        CHECK_EQ(e.size, sizes[i].framed);
+        CHECK_EQ(e.uncompressed_size, sizes[i].payload);
+        CHECK_EQ(size_t(e.uncompressed_size), castlemist::cmp::unframed_size(e.size));
+        const auto raw = read_entry_bytes(dat.file_info.file_path, e);
+        const auto decoded = castlemist::cmp::decode_entry(raw, e.compression_flag != 0);
+        CHECK_EQ(decoded.size(), size_t(e.uncompressed_size));
+    }
+
+    CHECK(s.build().outcome == BuildOutcome::Completed);
+    sqlite3* handle = nullptr;
+    const int opened = sqlite3_open_v2(utf8(s.db).c_str(), &handle, SQLITE_OPEN_READONLY, nullptr);
+    const std::unique_ptr<sqlite3, decltype(&sqlite3_close)> db(handle, sqlite3_close);
+    CHECK_EQ(opened, SQLITE_OK);
+    sqlite3_stmt* stmt = nullptr;
+    const int prepared = sqlite3_prepare_v2(db.get(),
+        "SELECT mft_usize, uncompressed_size FROM entries WHERE base_id >= 3 ORDER BY base_id",
+        -1, &stmt, nullptr);
+    const std::unique_ptr<sqlite3_stmt, decltype(&sqlite3_finalize)> rows(stmt, sqlite3_finalize);
+    CHECK_EQ(prepared, SQLITE_OK);
+    for (const auto& size : sizes) {
+        CHECK_EQ(sqlite3_step(rows.get()), SQLITE_ROW);
+        CHECK_EQ(sqlite3_column_int64(rows.get(), 0), sqlite3_int64(size.payload));
+        CHECK_EQ(sqlite3_column_int64(rows.get(), 1), sqlite3_int64(size.payload));
+    }
+    CHECK_EQ(sqlite3_step(rows.get()), SQLITE_DONE);
+}
 
 CM_TEST(index_generation, a_build_publishes_one_self_contained_complete_file) {
     Sandbox s("publish");
@@ -862,6 +916,95 @@ struct Child {
 std::wstring q(const fs::path& p) { return L"\"" + p.wstring() + L"\""; }
 
 } // namespace
+
+CM_TEST(index_generation, stored_sizes_wait_for_obsolete_working_file_cleanup) {
+    Sandbox s("stored_sizes_cleanup");
+    write_archive(s.dat, v1());
+    CHECK(s.build().ok());
+    CHECK(fs::copy_file(s.db, s.working()));
+    CHECK(exec_on(s.working(), "UPDATE meta SET value='working' WHERE key='generation_state'"));
+    CHECK(exec_on(s.db, "UPDATE entries SET mft_usize=17 WHERE base_id=4"));
+    const auto before = slurp(s.db);
+    {
+        // SQLite can inspect the obsolete file, but the builder cannot delete it.
+        const std::unique_ptr<void, decltype(&CloseHandle)> held(
+            CreateFileW(s.working().c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                        nullptr, OPEN_EXISTING, 0, nullptr), CloseHandle);
+        CHECK(held.get() != INVALID_HANDLE_VALUE);
+        const auto result = s.build();
+        CHECK(result.outcome == BuildOutcome::Failed);
+        CHECK_MSG(result.message.find("cannot delete") != std::string::npos, result.message);
+        CHECK(slurp(s.db) == before);
+    }
+    CHECK(s.build().ok());
+    CHECK_FALSE(fs::exists(s.working()));
+    CHECK_EQ(entry_text(s.db, 4, "mft_usize"), std::string("32"));
+}
+
+CM_TEST(index_generation, stored_sizes_on_read_only_indexes) {
+    Sandbox s("stored_sizes_read_only");
+    write_archive(s.dat, v1());
+    CHECK(s.build().ok());
+    for (bool stale : {false, true}) {
+        if (stale) CHECK(exec_on(s.db, "UPDATE entries SET mft_usize=17 WHERE base_id=4"));
+        const auto before = slurp(s.db);
+        struct RestoreAttributes {
+            const fs::path& path;
+            DWORD attributes;
+            ~RestoreAttributes() { SetFileAttributesW(path.c_str(), attributes); }
+        } restore{s.db, GetFileAttributesW(s.db.c_str())};
+        CHECK(restore.attributes != INVALID_FILE_ATTRIBUTES);
+        CHECK(SetFileAttributesW(s.db.c_str(), restore.attributes | FILE_ATTRIBUTE_READONLY));
+        const auto result = s.build();
+        if (stale) {
+            CHECK(result.outcome == BuildOutcome::Failed);
+            CHECK_MSG(result.message.find("cannot repair") != std::string::npos, result.message);
+        } else {
+            CHECK_MSG(result.ok(), result.message);
+        }
+        CHECK(slurp(s.db) == before);
+    }
+}
+
+CM_TEST(index_generation, stored_sizes_are_repaired_without_rereading_entries) {
+    Sandbox s("repair_stored_sizes");
+    Archive a = v1();
+    a.rows[2].payload = std::string(99992, 'x');
+    a.rows[3] = {"", 0, 0, true};
+    a.rows[4].compression_flag = 8;
+    write_archive(s.dat, a);
+    CHECK(s.build().ok());
+
+    const char* stale = "UPDATE entries SET mft_usize=4294967292 WHERE base_id IN (3,4);"
+                        "UPDATE entries SET mft_usize=17 WHERE base_id=5;";
+    CHECK(exec_on(s.db, stale));
+    const auto published = peek(s.db).meta;
+    for (int i = 0; i < 2; ++i) {
+        CHECK_EQ(processed_by(s), size_t{0});
+        CHECK(peek(s.db).meta == published);
+        CHECK_EQ(entry_text(s.db, 3, "mft_usize"), std::string("99992"));
+        CHECK_EQ(entry_text(s.db, 4, "mft_usize"), std::string("0"));
+        CHECK_EQ(entry_text(s.db, 5, "mft_usize"), std::string("17"));
+    }
+
+    // A changed archive seeds the working index from the old published rows.
+    CHECK(exec_on(s.db, stale));
+    ++a.rows[5].crc;
+    write_archive(s.dat, a);
+    CHECK_EQ(processed_by(s), size_t{1});
+    CHECK_EQ(entry_text(s.db, 3, "mft_usize"), std::string("99992"));
+    CHECK_EQ(entry_text(s.db, 4, "mft_usize"), std::string("0"));
+
+    BuildTestHooks stop;
+    stop.stop = [](const char* at) { return std::strcmp(at, "before_rename") == 0; };
+    CHECK(s.build(&stop, nullptr, true).outcome == BuildOutcome::Failed);
+    CHECK(exec_on(s.working(), stale));
+    const auto pending = peek(s.working()).meta;
+    CHECK_EQ(processed_by(s, nullptr, true), size_t{0});
+    CHECK(peek(s.db).meta == pending);
+    CHECK_EQ(entry_text(s.db, 3, "mft_usize"), std::string("99992"));
+    CHECK_EQ(entry_text(s.db, 4, "mft_usize"), std::string("0"));
+}
 
 // #1: an archive read failure is a build failure; nothing is stamped complete over it,
 // and a later build re-reads the row once the bytes are back.

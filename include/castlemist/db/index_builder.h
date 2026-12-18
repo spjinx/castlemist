@@ -160,7 +160,7 @@ struct BuildProgress {
 
 /// @brief How a build ended.
 enum class BuildOutcome {
-    Completed,         ///< The complete index is published at db_path.
+    Completed,         ///< The index at db_path is complete, including any in-place size repair.
     Cancelled,         ///< Stopped on request. db_path is untouched; the working index resumes.
     Failed,            ///< Stopped on an error. db_path is untouched.
     /// The complete index is built and durable in the working file, but db_path could
@@ -208,8 +208,12 @@ std::optional<std::string> index_destination_identity(const std::string& db_path
 ///     only reused or deleted if this builder wrote it (PRAGMA application_id 'CMIX').
 ///  1. The archive is held open without delete sharing, so it cannot be replaced under
 ///     the build, and its revision (archive_identity.h) is taken from the MFT it loads.
-///  2. Rows are written in batches to the working index (WAL, synchronous=FULL, both read
-///     back), never to db_path. Every statement, binding and commit is checked; a failed
+///     If the published generation already matches, the builder verifies it and removes
+///     obsolete working files first. Only stale stored-entry mft_usize values are repaired
+///     in place. Cancellation is checked before repair. The single SQLite UPDATE commits
+///     the repair atomically and the build reports Completed without changing generation.
+///  2. A new generation is written in batches to the working index (WAL, synchronous=FULL,
+///     both read back). Every statement, binding and commit is checked. A failed
 ///     batch is rolled back and the build stops. Every payload read is checked against
 ///     the archive's CRC32C framing; an archive read error or a CRC mismatch stops the
 ///     build (no row is ever written for a payload that could not be read). Committed
@@ -249,7 +253,7 @@ std::optional<std::string> index_destination_identity(const std::string& db_path
 ///                    then from the calling thread for each later phase (BuildPhase), never
 ///                    from the workers. May be empty. Marshal to the UI thread.
 /// @param cancel      Polled by the workers, the writer, reconciliation and publication,
-///                    up to the rename. May be null.
+///                    up to the rename or the start of an in-place repair. May be null.
 BuildResult build_index(const BuildOptions& opt,
                         const std::function<void(const BuildProgress&)>& on_progress,
                         const std::atomic<bool>* cancel);

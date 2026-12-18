@@ -66,7 +66,7 @@ struct EntryResult {
     uint32_t size = 0;              // on-disk (stored) size
     uint16_t comp_flag = 0;
     uint32_t crc = 0;
-    uint32_t mft_usize = 0;         // MFT-declared uncompressed size
+    uint32_t mft_usize = 0;         // Unframed MFT size for stored entries
     int      actually_compressed = 0;
     uint32_t size_stripped = 0;     // after CRC32 strip
     uint32_t size_final = 0;        // after decompress (== stripped if not compressed)
@@ -582,6 +582,17 @@ bool set_full_sync(Db& d) {
     if (!d.exec("PRAGMA synchronous=FULL", "synchronous")) return false;
     if (!d.scalar("PRAGMA synchronous", sync, "synchronous")) return false;
     return sync == "2" || d.fail("synchronous", "synchronous is " + sync + ", not FULL (2)");
+}
+
+// SQL equivalent of cmp::unframed_size(): 0xFFFC payload bytes per full
+// 0x10000-byte block, plus any tail bytes after accounting for its CRC.
+constexpr char kStoredSize[] = "size / 0x10000 * 0xFFFC + max(size % 0x10000 - 4, 0)";
+const std::string kStaleStoredSize = std::string("comp_flag = 0 AND mft_usize IS NOT (") + kStoredSize + ")";
+
+bool repair_stored_sizes(Db& d) {
+    const std::string sql = std::string("UPDATE entries SET mft_usize = ") + kStoredSize +
+                            " WHERE " + kStaleStoredSize;
+    return d.exec(sql.c_str(), "repair_stored_sizes");
 }
 
 // ---- what a file on disk is
@@ -1344,6 +1355,21 @@ bool rename_sharing_conflict(const Paths& P, DWORD error) {
 
 enum class PublicationKind { NewBuild, ResumedBuild, Direct, Recovery };
 
+// The caller holds the destination lock and has validated this generation.
+// Keep an already-correct index usable even when it can only be opened read-only.
+Probe repair_complete_stored_sizes(const fs::path& path, std::string& why) {
+    constexpr const char* site = "repair_stored_sizes";
+    const std::string sql = "SELECT EXISTS(SELECT 1 FROM entries WHERE " + kStaleStoredSize + ")";
+    int64_t stale = 0;
+    Db d;
+    if (d.open(path, SQLITE_OPEN_READONLY, site, 0) && d.scalar_int(sql.c_str(), stale, site) && d.close(site) &&
+        (!stale || (d.open(path, SQLITE_OPEN_READWRITE, site, 0) && set_full_sync(d) &&
+                    repair_stored_sizes(d) && d.close(site))))
+        return Probe::Ok;
+    why = d.err;
+    return classify_sqlite_failure(d);
+}
+
 /// The caller holds the destination lock and the archive pin.
 BuildResult publish_working(const Paths& P, const std::string& dat_path, const BuildTestHooks* hooks,
                             const std::atomic<bool>* cancel, PublicationRetry& retry, const std::string& expect_gen,
@@ -1407,6 +1433,12 @@ BuildResult publish_working(const Paths& P, const std::string& dat_path, const B
         if (invalid_candidate) *invalid_candidate = wp.kind == Probe::Damaged || wp.kind == Probe::NotIndex;
         return result(BuildOutcome::Failed, "cannot publish the working index at " + utf8_of(P.working) +
                       " (" + wp.why + ")", gen);
+    }
+    if (kind != PublicationKind::NewBuild) {
+        const Probe repaired = retry.run([&] { return repair_complete_stored_sizes(P.working, why); }, Probe::Busy);
+        if (retry.cancelled()) return cancelled();
+        if (repaired == Probe::Busy) return pending(why, gen);
+        if (repaired != Probe::Ok) return result(BuildOutcome::Failed, "cannot repair the working index: " + why, gen);
     }
 
     if (kind == PublicationKind::ResumedBuild) report_publishing();
@@ -2121,9 +2153,8 @@ struct RowWriter {
         b(sqlite3_bind_int64(e, 9, r.size_stripped));
         b(sqlite3_bind_int64(e, 10, r.size_final));
         // uncompressed_size: the canonical, unambiguously-named decompressed byte
-        // count (same value as size_final, which stays for backward compat). NB
-        // this is NOT mft_usize -- the MFT header's own field is 0 for every
-        // compressed entry (99.4% of a retail dat), so it cannot be used here.
+        // count (same value as size_final, which stays for backward compat).
+        // mft_usize is computed from the MFT size and is 0 for compressed entries.
         b(sqlite3_bind_int64(e, 11, r.size_final));
         b(sqlite3_bind_text(e, 12, r.magic.c_str(), -1, SQLITE_TRANSIENT));
         b(sqlite3_bind_text(e, 13, r.type.c_str(), -1, SQLITE_TRANSIENT));
@@ -2497,7 +2528,16 @@ BuildResult build_index(const BuildOptions& opt,
                               (damaged ? " Move it aside or run gw2index with --replace-damaged to rebuild it." : ""));
             have_dest = false;  // explicit repair: seed from the archive and keep the working file until adoption
         } else {
+            // The in-place UPDATE commits the repair. Finish fallible cleanup first.
             if (owner == Owner::Ours && !remove_db_files(P.working, why)) return failed(why);
+            if (cancelled())
+                return result(BuildOutcome::Cancelled, "Cancelled before repairing the published index.");
+            const Probe repaired = retry.run([&] { return repair_complete_stored_sizes(P.out, why); }, Probe::Busy);
+            if (repaired != Probe::Ok) {
+                if (cancelled())
+                    return result(BuildOutcome::Cancelled, "Cancelled while repairing the published index.");
+                return failed("cannot repair " + P.out_u8 + " (" + why + ")");
+            }
             BuildProgress p; p.total = N; p.skipped = N;
             report(p);
             return result(BuildOutcome::Completed, "", dest.g.gen.generation_id);
@@ -2517,6 +2557,7 @@ BuildResult build_index(const BuildOptions& opt,
     if (owner == Owner::Missing && !opt.full && have_dest) seed_working(w, P.out);
     Adopted adopted;
     if (!adopt_working(w, id, opt.dat_path, want, tpl, gen_id, opt.full, adopted)) return failed(w.err, gen_id);
+    if (!opt.full && !repair_stored_sizes(w)) return failed(w.err, gen_id);
 
     // Resumable: rows whose MFT fingerprint is unchanged are not re-read.
     std::unordered_map<uint32_t, std::string> existing;

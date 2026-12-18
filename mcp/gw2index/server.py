@@ -158,8 +158,8 @@ def idx_query(type: Optional[str] = None, container: Optional[str] = None,
         total = c.execute(f"SELECT COUNT(*) n FROM entries {w}", args).fetchone()["n"]
         rows = c.execute(
             # uncompressed_size = the real decompressed byte count (canonical name for
-            # size_final). mft_usize is the MFT header's own field, which GW2 leaves 0
-            # for every compressed entry -- kept only so that quirk stays visible.
+            # size_final). mft_usize is computed from the MFT size for stored entries
+            # and is 0 for entries flagged as compressed.
             f"SELECT base_id,size,size_stripped,uncompressed_size,size_final,mft_usize,"
             f"comp_flag,actually_compressed,"
             f"type,container,magic,error FROM entries {w} ORDER BY base_id LIMIT ? OFFSET ?",
