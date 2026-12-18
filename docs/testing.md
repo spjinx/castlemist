@@ -111,7 +111,7 @@ repository root, so a normal `ctest --preset debug` picks them up with no setup.
 In the Data-free gate none of the defaults is looked at.
 
 The shader tests (`dxbc_ir.*`, `dxbc_slice.*`, `shader_recipe_fixtures.*`) read the
-colour, vertex and prepass shaders of 13 real materials from `tests/data/amat/<AMAT>/`
+colour, vertex and prepass shaders of 14 real materials from `tests/data/amat/<AMAT>/`
 (`tests/amat_fixtures.h`). Those files are extracted from `Gw2.dat`, so the public
 repository does not include them. Without them these cases skip as missing data;
 `GW2_TEST_AMAT_DIR` points them at a copy of the folder elsewhere (`gw2dat_cli amat
