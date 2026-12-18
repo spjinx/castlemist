@@ -1990,6 +1990,73 @@ CM_TEST(index_clues, an_index_without_the_tables_reads_and_upgrades) {
     CHECK(clue_dump(s.db).textures == kFakeTextures);
 }
 
+// An index of clue revision 3 from before the texture tables (no texture_metadata, no
+// texture_mips, no texture_tables stamp) gains them on the next incremental build, which
+// reads the texture entries and nothing else: the clue rows, their provenance and the
+// clue stamp come through untouched, and no clue is read again.
+CM_TEST(index_clues, an_index_without_texture_tables_gains_them_and_keeps_its_clues) {
+    Sandbox s("clue_textures");
+    write_archive(s.dat, clue_archive());
+    const fs::path tpl = write_template(s, "tpl.json", R"({"chunks": {}})");
+    const FakeClues fake;
+    CHECK_EQ(clue_build(s, fake.reader(), tpl.string(), false, nullptr, "3"), size_t{9});
+    CHECK(stamped_with_clues(s.db));
+    CHECK(peek(s.db).meta["texture_tables"] == kIndexTextureRevision);
+    CHECK(exec_on(s.db, "DROP TABLE texture_mips; DROP TABLE texture_metadata;"
+                        "DELETE FROM meta WHERE key='texture_tables';"));
+    const ClueDump before = clue_dump(s.db);
+    const auto provenance = clue_provenance(s.db);
+    const std::string stamp = peek(s.db).meta["clue_provenance"];
+    CHECK(stamp.starts_with("r3:"));
+    const int calls = fake.calls->load();
+
+    // Base ids 1, 4 and 5 are the textures.
+    CHECK_EQ(clue_build(s, fake.reader(), tpl.string(), false, nullptr, "3"), size_t{3});
+    CHECK_EQ(fake.calls->load(), calls);
+    const ClueDump after = clue_dump(s.db);
+    CHECK(after.status == before.status);
+    CHECK(after.textures == before.textures);
+    CHECK(after.maps == before.maps);
+    CHECK(clue_provenance(s.db) == provenance);
+    CHECK(stamped_with_clues(s.db));
+    Peek k = peek(s.db);
+    CHECK(k.meta["clue_provenance"] == stamp);
+    CHECK(k.meta["texture_tables"] == kIndexTextureRevision);
+    CHECK(published_is(k, identity_of(s.dat)));
+    CHECK(entry_text(s.db, 1, "type") == "texture");
+    {
+        sqlite3* db = nullptr;
+        int64_t rows = -1;
+        if (sqlite3_open_v2(utf8(s.db).c_str(), &db, SQLITE_OPEN_READONLY, nullptr) == SQLITE_OK) {
+            sqlite3_stmt* st = nullptr;
+            if (sqlite3_prepare_v2(db, "SELECT COUNT(*) FROM texture_metadata t JOIN entries e USING (base_id) "
+                                       "WHERE e.type = 'texture' AND t.fingerprint = e.fingerprint "
+                                       "AND t.provenance = ?", -1, &st, nullptr) == SQLITE_OK) {
+                sqlite3_bind_text(st, 1, kIndexTextureRevision, -1, SQLITE_STATIC);
+                if (sqlite3_step(st) == SQLITE_ROW) rows = sqlite3_column_int64(st, 0);
+            }
+            sqlite3_finalize(st);
+        }
+        sqlite3_close(db);
+        CHECK_EQ(rows, int64_t{3});
+    }
+    // The reader sees both kinds of table.
+    std::string err;
+    CHECK(castlemist::db::open(s.db.wstring(), err));
+    castlemist::db::bind_archive(identity_of(s.dat).to_string());
+    CHECK(castlemist::db::status().clue_tables);
+    CHECK(castlemist::db::status().texture_tables);
+    CHECK(castlemist::db::lookup_texture(4).found);
+    CHECK_FALSE(castlemist::db::lookup_texture(3).found);  // a model
+    CHECK_FALSE(castlemist::db::rare_texture_shares(3, 10).empty());
+    castlemist::db::close();
+    castlemist::db::bind_archive("");
+
+    // Nothing left to do.
+    CHECK_EQ(clue_build(s, fake.reader(), tpl.string(), false, nullptr, "3"), size_t{0});
+    CHECK_EQ(fake.calls->load(), calls);
+}
+
 CM_TEST(index_clues, the_reader_still_answers_with_older_clues) {
     Sandbox s("clue_revision");
     write_archive(s.dat, clue_archive());

@@ -187,6 +187,8 @@ void finish_open_index(HWND hwnd, bool silent) {
         return;
     }
     g_app->rejected_index_path.clear();
+    // The entry on show gains its index sections (sizes, chunks, texture mip levels).
+    refresh_entry_info();
     // Review R20 #12: "stamped complete" is what the file says about itself; only
     // "matched" means its revision was compared with the Gw2.dat open here.
     const castlemist::db::IndexStatus ist = castlemist::db::status();

@@ -125,6 +125,18 @@ inline constexpr const char* kMetaClueProvenance = "clue_provenance";
 /// answer differently for the same bytes and template. Builders record it with the
 /// template digest and re-read clues when either changes (review R25 H1).
 inline constexpr const char* kIndexClueRevision = "3";
+/// The texture revision every texture_metadata row of a stamped index carries, written
+/// in a complete stamp when texture_metadata and texture_mips (index_builder.h) cover
+/// every texture entry for that revision. Absent otherwise: an index built before the
+/// tables existed, or whose build did not finish them. Like kMetaClueTables, a separate
+/// key rather than a schema_version or parser_version bump: the entry rows stay valid,
+/// readers that require schema_version 2 keep accepting the index, and an incremental
+/// build adds the tables by reading only the texture entries again.
+inline constexpr const char* kMetaTextureTables = "texture_tables";
+/// Current revision of the indexer's texture inspection (gw2atex::inflate and the
+/// 67,108,864-pixel bound). Bump it whenever the recorded metadata can differ for the
+/// same bytes: builders then decode the texture entries again, and nothing else.
+inline constexpr const char* kIndexTextureRevision = "1";
 /// PRAGMA application_id of every index file this builder writes ('CMIX'): how it
 /// recognises its own working file before deleting anything at that name.
 inline constexpr int32_t kIndexApplicationId = 0x434D4958;
@@ -144,6 +156,7 @@ struct GenerationInfo {
     std::string generation_id;    ///< empty: not stamped
     bool clue_tables = false;     ///< meta clue_tables == "1" with a clue_provenance (complete generations only)
     std::string clue_provenance;  ///< meta clue_provenance when clue_tables, else empty
+    std::string texture_tables;   ///< meta texture_tables (complete generations only), else empty
 };
 
 /// Pure. A "complete" stamp without a parseable revision counts as Working.

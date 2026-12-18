@@ -26,6 +26,7 @@ provenance, samples, implementation paths) and are grouped by topic hubs in
 | [building.md](building.md) | first build, or when a build fails in a way the compiler will not explain |
 | [testing.md](testing.md) | writing a test, or working out why one skipped instead of running |
 | [generating-data.md](generating-data.md) | the index, struct template, string keys and Bink runtime that unlock features |
+| [texture-index.md](texture-index.md) | querying the index's texture surface and mip-level tables, and how a build fills them |
 
 ## The formats
 

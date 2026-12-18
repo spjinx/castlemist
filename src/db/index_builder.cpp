@@ -17,6 +17,7 @@
 #include "sqlite3.h"
 
 #include "castlemist/native/gw2dat.h"
+#include "castlemist/native/gw2_atex_inflate.hpp"
 #include "castlemist/native/cmp_decompress_method0.hpp"
 
 #include <nlohmann/json.hpp>
@@ -61,6 +62,16 @@ namespace {
 
 struct ChunkInfo { std::string fourcc; int version; std::string variant; uint32_t size; };
 
+struct MipInfo { uint32_t width, height, flags; size_t bytes; };
+
+struct TextureInfo {
+    std::string fourcc, error;
+    int format = -1;
+    uint32_t width = 0, height = 0;
+    size_t bytes = 0;
+    std::vector<MipInfo> mips;
+};
+
 struct EntryResult {
     uint32_t base_id = 0;
     uint64_t offset = 0;
@@ -79,6 +90,7 @@ struct EntryResult {
     std::vector<uint32_t> textures;
     std::vector<std::pair<uint32_t, uint32_t>> placements;
     std::vector<ManifestModelClue> manifest_models;
+    TextureInfo texture;  // type "texture": its decoded surface (texture_metadata, texture_mips)
 };
 
 std::string fourcc_str(const uint8_t* b) {
@@ -116,6 +128,37 @@ void parse_chunks(const std::vector<uint8_t>& d, const json& tpl, EntryResult& r
         size_t next = pos + 8 + chunk_size;
         if (next <= pos) break;
         pos = next;
+    }
+}
+
+// Decode once on the worker. Only scalar metadata reaches the SQLite queue.
+// Keep valid levels and the failure reason if a later mip is truncated.
+void inspect_texture(const std::vector<uint8_t>& data, TextureInfo& info) {
+    if (data.size() >= 8) info.fourcc = fourcc_str(data.data() + 4);
+    if (data.size() >= 12) {
+        info.width = data[8] | (data[9] << 8);
+        info.height = data[10] | (data[11] << 8);
+        if (!info.width || !info.height) {
+            info.error = "ATEX: zero dimension";
+            return;
+        }
+        // Bound worker allocations even if a damaged header advertises a huge surface.
+        if (uint64_t(info.width) * info.height > 8192ull * 8192) {
+            info.error = "ATEX: exceeds indexing limit of 64 Mi pixels";
+            return;
+        }
+    }
+    try {
+        const auto texture = gw2atex::inflate(data.data(), data.size(), nullptr, nullptr, 32, true);
+        info.format = texture.format;
+        for (const auto& level : texture.levels) {
+            info.mips.push_back({level.width, level.height, level.flags, level.data.size()});
+            info.bytes += level.data.size();
+        }
+        if (!texture.complete) info.error = texture.error;
+        else if (texture.levels.empty()) info.error = "ATEX: no decodable mip levels";
+    } catch (const std::exception& ex) {
+        info.error = ex.what();
     }
 }
 
@@ -342,6 +385,7 @@ ReadFailure process_entry(ArchiveReader& rd, const MftData& e, bool framed, uint
     r.size_final = (uint32_t)final_bytes.size();
 
     classify(final_bytes, r);
+    if (r.type == "texture") inspect_texture(final_bytes, r.texture);
     if (r.type == "packfile") parse_chunks(final_bytes, tpl, r);
     if (clues && r.type == "packfile" && is_clue_container(r.container)) read_clues(*clues, final_bytes, tpl, r);
     return ReadFailure::None;
@@ -691,6 +735,9 @@ struct Provenance {
     std::string parser, tpl;
     bool clues = false;
     std::string clue;  ///< clue_reads.provenance of the rows this build writes ("" without clues)
+    /// texture_metadata.provenance of the rows this build writes, and the texture_tables
+    /// stamp it needs (kIndexTextureRevision; every build fills the texture tables).
+    std::string texture = kIndexTextureRevision;
 };
 
 /// What every clue_reads row this build writes records (review R25 H1): the clue
@@ -717,6 +764,8 @@ bool complete_for(const FileGeneration& g, const ArchiveIdentity& id, const Prov
         return no("it was built with another parser version or struct template");
     if (want && want->clues && (!g.gen.clue_tables || g.gen.clue_provenance != want->clue))
         return no("it has no clue tables, or ones another clue reader or template wrote");
+    if (want && g.gen.texture_tables != want->texture)
+        return no("it has no texture tables, or ones another texture revision wrote");
     return true;
 }
 
@@ -1198,7 +1247,32 @@ bool count_uncovered_clues(Db& d, const std::string& provenance, int64_t& uncove
     return true;
 }
 
-bool verify_candidate_schema(Db& d, bool clue_tables, bool has_manifest_table) {
+/// Texture rows that do not answer for this generation: a texture entry without a
+/// texture_metadata row read from its current bytes by @p revision with exactly
+/// mip_count texture_mips rows, a texture_metadata row of no texture entry, or a mip
+/// row of no texture_metadata row.
+bool count_uncovered_textures(Db& d, const std::string& revision, int64_t& uncovered) {
+    Stmt st;
+    Binds b;
+    if (!d.prepare("SELECT (SELECT COUNT(*) FROM entries e WHERE e.type = 'texture' AND NOT EXISTS ("
+                   "SELECT 1 FROM texture_metadata t WHERE t.base_id = e.base_id AND t.fingerprint = e.fingerprint"
+                   " AND t.provenance = ?1 AND t.mip_count ="
+                   " (SELECT COUNT(*) FROM texture_mips m WHERE m.base_id = t.base_id)))"
+                   " + (SELECT COUNT(*) FROM texture_metadata t WHERE NOT EXISTS (SELECT 1 FROM entries e"
+                   " WHERE e.base_id = t.base_id AND e.type = 'texture'))"
+                   " + (SELECT COUNT(*) FROM texture_mips m WHERE NOT EXISTS (SELECT 1 FROM texture_metadata t"
+                   " WHERE t.base_id = m.base_id))",
+                   st, "verify_textures"))
+        return false;
+    b(sqlite3_bind_text(st.st, 1, revision.c_str(), -1, SQLITE_TRANSIENT));
+    if (!d.bound(b, "verify_textures")) return false;
+    const int rc = sqlite3_step(st.st);
+    if (rc != SQLITE_ROW) return d.sql_fail("verify_textures", rc);
+    uncovered = sqlite3_column_int64(st.st, 0);
+    return true;
+}
+
+bool verify_candidate_schema(Db& d, bool clue_tables, bool has_manifest_table, bool texture_tables) {
     struct Table {
         const char* name;
         const char* columns;
@@ -1230,7 +1304,13 @@ bool verify_candidate_schema(Db& d, bool clue_tables, bool has_manifest_table) {
         {"manifest_models", "SELECT base_id,ordinal,model_file_id,collision_file_id,asset_path "
                             "FROM manifest_models LIMIT 0"},
     };
-    return verify(core) && (!clue_tables || verify(clues)) && (!has_manifest_table || verify(manifest));
+    static constexpr Table textures[] = {
+        {"texture_metadata", "SELECT base_id,fourcc,format_id,width,height,mip_count,surface_bytes,complete,error,"
+                             "fingerprint,provenance FROM texture_metadata LIMIT 0"},
+        {"texture_mips", "SELECT base_id,level,width,height,flags,surface_bytes FROM texture_mips LIMIT 0"},
+    };
+    return verify(core) && (!clue_tables || verify(clues)) && (!has_manifest_table || verify(manifest)) &&
+           (!texture_tables || verify(textures));
 }
 
 ProbeResult validate_candidate(const fs::path& p, const BuildTestHooks* hooks, const std::atomic<bool>* cancel,
@@ -1285,7 +1365,8 @@ ProbeResult validate_candidate(const fs::path& p, const BuildTestHooks* hooks, c
         out.why = "the index is missing manifest_models for its clue revision";
         return out;
     }
-    if (!verify_candidate_schema(d, g.clue_tables, has_manifest_table != 0) ||
+    const bool texture_tables = !g.texture_tables.empty();
+    if (!verify_candidate_schema(d, g.clue_tables, has_manifest_table != 0, texture_tables) ||
         !d.scalar(verify_rows ? "PRAGMA integrity_check(1)" : "PRAGMA quick_check(1)", integrity,
                   "candidate_integrity"))
         return failure();
@@ -1317,6 +1398,12 @@ ProbeResult validate_candidate(const fs::path& p, const BuildTestHooks* hooks, c
         if (uncovered) {
             out.kind = Probe::Damaged;
             out.why = "the index has incomplete clue provenance";
+            return out;
+        }
+        if (texture_tables && !count_uncovered_textures(d, g.texture_tables, uncovered)) return failure();
+        if (uncovered) {
+            out.kind = Probe::Damaged;
+            out.why = "the index has incomplete texture metadata";
             return out;
         }
     }
@@ -1635,9 +1722,32 @@ bool init_schema(Db& w) {
                 "CREATE INDEX IF NOT EXISTS ix_model_textures_base_tex ON model_textures(base_id, texture_file_id);"
                 "CREATE INDEX IF NOT EXISTS ix_model_textures_tex_base ON model_textures(texture_file_id, base_id);"
                 "CREATE INDEX IF NOT EXISTS ix_map_models_base ON map_models(base_id);"
-                "CREATE INDEX IF NOT EXISTS ix_map_models_model_map ON map_models(model_file_id, base_id, placements);",
+                "CREATE INDEX IF NOT EXISTS ix_map_models_model_map ON map_models(model_file_id, base_id, placements);"
+                // The texture tables (index_builder.h). Rows belong to their entry, like
+                // the clue rows. texture_metadata.fingerprint and .provenance are the
+                // entry's fingerprint and the texture revision (kIndexTextureRevision)
+                // when it was decoded: a builder that predates the tables can re-read an
+                // entry and leave its texture rows, and another revision decodes again.
+                "CREATE TABLE IF NOT EXISTS texture_metadata("
+                " base_id INTEGER PRIMARY KEY, fourcc TEXT, format_id INTEGER, width INTEGER, height INTEGER,"
+                " mip_count INTEGER, surface_bytes INTEGER, complete INTEGER, error TEXT, fingerprint TEXT,"
+                " provenance TEXT);"
+                "CREATE TABLE IF NOT EXISTS texture_mips("
+                " base_id INTEGER, level INTEGER, width INTEGER, height INTEGER, flags INTEGER,"
+                " surface_bytes INTEGER, PRIMARY KEY(base_id,level)) WITHOUT ROWID;"
+                "CREATE INDEX IF NOT EXISTS ix_texture_fourcc ON texture_metadata(fourcc);"
+                "CREATE INDEX IF NOT EXISTS ix_texture_flags ON texture_mips(flags);",
                 "schema"))
         return false;
+    // texture_metadata as the first texture indexer wrote it, without fingerprint and
+    // provenance: the columns are added empty, so every such row is decoded again.
+    for (const char* col : {"fingerprint", "provenance"}) {
+        int64_t has = 0;
+        const std::string q =
+            std::string("SELECT COUNT(*) FROM pragma_table_info('texture_metadata') WHERE name='") + col + "'";
+        const std::string add = std::string("ALTER TABLE texture_metadata ADD COLUMN ") + col + " TEXT;";
+        if (!w.scalar_int(q.c_str(), has, "schema") || (!has && !w.exec(add.c_str(), "schema"))) return false;
+    }
 
     // Migrate a DB written before `uncompressed_size` existed. CREATE TABLE IF NOT
     // EXISTS leaves such a table alone, so without this the writer's INSERT fails to
@@ -1765,6 +1875,25 @@ void seed_working(Db& w, const fs::path& out) {
                             "seed");
         else if (ok)
             ok = probe.exec(kForgetManifestReads, "seed");
+        // The texture tables, when the published index has them with their per-row
+        // provenance (one from before, or from the first texture indexer, has not: its
+        // texture entries are then read again, adopt_working()).
+        int64_t texture_tables = 0, texture_fp = 0;
+        ok = ok && probe.scalar_int("SELECT COUNT(*) FROM src.sqlite_master WHERE type='table' AND name IN "
+                                    "('texture_metadata','texture_mips')",
+                                    texture_tables, "seed");
+        if (ok && texture_tables == 2)
+            ok = probe.scalar_int("SELECT COUNT(*) FROM pragma_table_info('texture_metadata','src') WHERE name IN "
+                                  "('fingerprint','provenance')",
+                                  texture_fp, "seed");
+        if (ok && texture_tables == 2 && texture_fp == 2)
+            ok = probe.exec("INSERT INTO main.texture_metadata(base_id,fourcc,format_id,width,height,mip_count,"
+                            "surface_bytes,complete,error,fingerprint,provenance) "
+                            "SELECT base_id,fourcc,format_id,width,height,mip_count,surface_bytes,complete,error,"
+                            "fingerprint,provenance FROM src.texture_metadata;"
+                            "INSERT INTO main.texture_mips(base_id,level,width,height,flags,surface_bytes) "
+                            "SELECT base_id,level,width,height,flags,surface_bytes FROM src.texture_mips;",
+                            "seed");
         ok = ok && probe.exec("COMMIT", "seed");
         if (!ok) probe.rollback();
         sqlite3_exec(w.db, "DETACH DATABASE src", nullptr, nullptr, nullptr);
@@ -1837,12 +1966,14 @@ struct Adopted {
     size_t suspect = 0;          ///< rows dropped for re-reading by validation
     size_t variants_changed = 0; ///< chunk variants re-resolved for this template
     size_t clue_reread = 0;      ///< Rows dropped for re-reading their clues
+    size_t texture_reread = 0;   ///< Texture rows dropped for decoding again
 };
 
-/// The clue rows of the entries listed in temp.<table>, deleted with them.
+/// The clue and texture rows of the entries listed in temp.<table>, deleted with them.
 std::string delete_rows_in(const char* temp_table) {
     std::string out;
-    for (const char* t : {"entries", "chunks", "clue_reads", "model_textures", "map_models", "manifest_models"})
+    for (const char* t : {"entries", "chunks", "clue_reads", "model_textures", "map_models", "manifest_models",
+                          "texture_metadata", "texture_mips"})
         out += std::string("DELETE FROM ") + t + " WHERE base_id IN (SELECT base_id FROM temp." + temp_table + ");";
     return out;
 }
@@ -1874,7 +2005,8 @@ bool adopt_working(Db& w, const ArchiveIdentity& id, const std::string& dat_path
         const RowReuse reuse = row_reuse(g.parser_version, want.parser);
         if (reuse == RowReuse::None) {
             if (!w.exec("DELETE FROM entries; DELETE FROM chunks; DELETE FROM clue_reads; DELETE FROM model_textures;"
-                        "DELETE FROM map_models; DELETE FROM manifest_models;",
+                        "DELETE FROM map_models; DELETE FROM manifest_models; DELETE FROM texture_metadata;"
+                        "DELETE FROM texture_mips;",
                         "adopt"))
                 return false;
             a.wiped = true;
@@ -1921,6 +2053,33 @@ bool adopt_working(Db& w, const ArchiveIdentity& id, const std::string& dat_path
                 !w.exec("DROP TABLE temp.clue_redo", "adopt"))
                 return false;
             a.clue_reread = static_cast<size_t>(n);
+        }
+        // Texture rows, the same way: a texture entry with no texture_metadata row (an
+        // index from before the tables: its first incremental build backfills them), one
+        // decoded from other bytes, or by another texture revision, is read again. So is
+        // one whose mip rows do not add up. Recorded decode failures are kept like any
+        // other row; a new revision or --full decodes them again.
+        {
+            int64_t n = 0;
+            Stmt find;
+            Binds b;
+            if (!w.exec("CREATE TEMP TABLE IF NOT EXISTS texture_redo(base_id INTEGER PRIMARY KEY);"
+                        "DELETE FROM temp.texture_redo;",
+                        "adopt") ||
+                !w.prepare("INSERT INTO temp.texture_redo SELECT e.base_id FROM entries e "
+                           "LEFT JOIN texture_metadata t ON t.base_id = e.base_id "
+                           "WHERE e.type = 'texture' AND (t.base_id IS NULL OR t.fingerprint IS NOT e.fingerprint "
+                           "OR t.provenance IS NOT ? OR t.mip_count IS NOT "
+                           "(SELECT COUNT(*) FROM texture_mips m WHERE m.base_id = e.base_id))",
+                           find, "adopt"))
+                return false;
+            b(sqlite3_bind_text(find.st, 1, want.texture.c_str(), -1, SQLITE_TRANSIENT));
+            if (!w.bound(b, "adopt") || !w.done(find, "adopt") ||
+                !w.exec(delete_rows_in("texture_redo").c_str(), "adopt") ||
+                !w.scalar_int("SELECT COUNT(*) FROM temp.texture_redo", n, "adopt") ||
+                !w.exec("DROP TABLE temp.texture_redo", "adopt"))
+                return false;
+            a.texture_reread = static_cast<size_t>(n);
         }
         return put_meta(w, {{kMetaSchemaVersion, kIndexSchemaVersion},
                             {kMetaGenerationState, "working"},
@@ -1980,6 +2139,13 @@ bool complete_generation(Db& w, const Gw2Dat& dat, const ArchiveIdentity& id, co
                     " WHERE type = 'packfile' AND container = 'cmaC');",
                     "reconcile_clues"))
             return false;
+        // Texture rows likewise: past the end, orphaned, or of an entry that is no
+        // longer a texture.
+        if (!w.exec("DELETE FROM texture_metadata WHERE base_id NOT IN (SELECT base_id FROM entries"
+                    " WHERE type = 'texture');"
+                    "DELETE FROM texture_mips WHERE base_id NOT IN (SELECT base_id FROM texture_metadata);",
+                    "reconcile_textures"))
+            return false;
         // The mapping, wholesale from this archive's canonical file-id table (gw2dat.h:
         // one pair per fileId). Per-row resume cannot see a
         // fileId move between two unchanged entries; this can.
@@ -2011,8 +2177,11 @@ bool complete_generation(Db& w, const Gw2Dat& dat, const ArchiveIdentity& id, co
         // The clue tables are stamped only when this build read clues and every clue
         // container has its clue_reads row, read from its current bytes by this build's
         // reader and template (review R25 H1); otherwise readers leave them alone.
-        int64_t uncovered = 1;
+        int64_t uncovered = 1, textures_uncovered = 1;
         if (prov.clues && !count_uncovered_clues(w, prov.clue, uncovered)) return false;
+        // The texture tables likewise: stamped only when every texture entry has rows
+        // decoded from its current bytes by this build's texture revision.
+        if (!count_uncovered_textures(w, prov.texture, textures_uncovered)) return false;
         std::vector<std::pair<std::string, std::string>> stamp = {
             {kMetaSchemaVersion, kIndexSchemaVersion},
             {kMetaGenerationState, "complete"},
@@ -2031,6 +2200,7 @@ bool complete_generation(Db& w, const Gw2Dat& dat, const ArchiveIdentity& id, co
             stamp.emplace_back(kMetaClueTables, "1");
             stamp.emplace_back(kMetaClueProvenance, prov.clue);
         }
+        if (textures_uncovered == 0) stamp.emplace_back(kMetaTextureTables, prov.texture);
         return put_meta(w, stamp) && w.exec("COMMIT", "commit_complete");
     };
     if (!body()) {
@@ -2074,6 +2244,7 @@ size_t payload_bytes(const EntryResult& r) {
                r.placements.size() * sizeof(r.placements[0]);
     for (const ChunkInfo& c : r.chunks) n += sizeof(ChunkInfo) + c.fourcc.size() + c.variant.size();
     for (const auto& model : r.manifest_models) n += sizeof(model) + model.asset_path.size();
+    n += r.texture.fourcc.size() + r.texture.error.size() + r.texture.mips.size() * sizeof(MipInfo);
     return n;
 }
 
@@ -2127,11 +2298,14 @@ struct Queue {
 /// The batch statements of the writer.
 struct RowWriter {
     Db& w;
-    const std::string clue_prov;  // Provenance::clue
+    const std::string clue_prov;     // Provenance::clue
+    const std::string texture_prov;  // Provenance::texture
     Stmt ins_entry, del_chunks, ins_chunk;
     Stmt del_clue_read, del_textures, del_placements, del_manifest_models;
     Stmt ins_clue_read, ins_texture, ins_placement, ins_manifest_model;
-    RowWriter(Db& db, std::string prov) : w(db), clue_prov(std::move(prov)) {}
+    Stmt del_texture_meta, del_texture_mips, ins_texture_meta, ins_texture_mip;
+    RowWriter(Db& db, std::string prov, std::string tex_prov)
+        : w(db), clue_prov(std::move(prov)), texture_prov(std::move(tex_prov)) {}
     bool prepare() {
         return w.prepare("INSERT OR REPLACE INTO entries(base_id,offset,size,comp_flag,crc,mft_usize,fingerprint,"
                          "actually_compressed,size_stripped,size_final,uncompressed_size,magic,type,container,"
@@ -2151,7 +2325,59 @@ struct RowWriter {
                w.prepare("INSERT INTO map_models(base_id,model_file_id,placements) VALUES(?,?,?)", ins_placement,
                          "prepare") &&
                w.prepare("INSERT INTO manifest_models(base_id,ordinal,model_file_id,collision_file_id,asset_path) "
-                         "VALUES(?,?,?,?,?)", ins_manifest_model, "prepare");
+                         "VALUES(?,?,?,?,?)", ins_manifest_model, "prepare") &&
+               w.prepare("DELETE FROM texture_metadata WHERE base_id=?", del_texture_meta, "prepare") &&
+               w.prepare("DELETE FROM texture_mips WHERE base_id=?", del_texture_mips, "prepare") &&
+               w.prepare("INSERT INTO texture_metadata(base_id,fourcc,format_id,width,height,mip_count,"
+                         "surface_bytes,complete,error,fingerprint,provenance) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                         ins_texture_meta, "prepare") &&
+               w.prepare("INSERT INTO texture_mips(base_id,level,width,height,flags,surface_bytes) "
+                         "VALUES(?,?,?,?,?,?)", ins_texture_mip, "prepare");
+    }
+    /// The entry's texture rows are replaced with it, whatever its type now (a patch can
+    /// turn a texture into something else). The metadata row carries the entry's
+    /// fingerprint and this build's texture revision; it and its mip rows are written in
+    /// the entry's batch transaction ("insert_texture_meta", "insert_texture_mip").
+    bool write_texture(const EntryResult& r) {
+        for (Stmt* del : {&del_texture_mips, &del_texture_meta}) {
+            sqlite3_reset(del->st);
+            Binds d;
+            d(sqlite3_bind_int64(del->st, 1, r.base_id));
+            if (!w.bound(d, "delete_texture") || !w.done(*del, "delete_texture")) return false;
+        }
+        if (r.type != "texture") return true;
+        const TextureInfo& t = r.texture;
+        {
+            sqlite3_stmt* st = ins_texture_meta.st;
+            sqlite3_reset(st);
+            Binds b;
+            b(sqlite3_bind_int64(st, 1, r.base_id));
+            b(sqlite3_bind_text(st, 2, t.fourcc.c_str(), -1, SQLITE_TRANSIENT));
+            b(t.format < 0 ? sqlite3_bind_null(st, 3) : sqlite3_bind_int(st, 3, t.format));
+            b(sqlite3_bind_int64(st, 4, t.width));
+            b(sqlite3_bind_int64(st, 5, t.height));
+            b(sqlite3_bind_int64(st, 6, static_cast<sqlite3_int64>(t.mips.size())));
+            b(sqlite3_bind_int64(st, 7, static_cast<sqlite3_int64>(t.bytes)));
+            b(sqlite3_bind_int(st, 8, t.error.empty() ? 1 : 0));
+            b(sqlite3_bind_text(st, 9, t.error.c_str(), -1, SQLITE_TRANSIENT));
+            b(sqlite3_bind_text(st, 10, r.fingerprint.c_str(), -1, SQLITE_TRANSIENT));
+            b(sqlite3_bind_text(st, 11, texture_prov.c_str(), -1, SQLITE_TRANSIENT));
+            if (!w.bound(b, "bind_texture") || !w.done(ins_texture_meta, "insert_texture_meta")) return false;
+        }
+        for (size_t level = 0; level < t.mips.size(); ++level) {
+            const MipInfo& m = t.mips[level];
+            sqlite3_stmt* st = ins_texture_mip.st;
+            sqlite3_reset(st);
+            Binds b;
+            b(sqlite3_bind_int64(st, 1, r.base_id));
+            b(sqlite3_bind_int64(st, 2, static_cast<sqlite3_int64>(level)));
+            b(sqlite3_bind_int64(st, 3, m.width));
+            b(sqlite3_bind_int64(st, 4, m.height));
+            b(sqlite3_bind_int64(st, 5, m.flags));
+            b(sqlite3_bind_int64(st, 6, static_cast<sqlite3_int64>(m.bytes)));
+            if (!w.bound(b, "bind_texture") || !w.done(ins_texture_mip, "insert_texture_mip")) return false;
+        }
+        return true;
     }
     /// The entry's clue rows are replaced with it, like its chunks: a row read without a
     /// clue reader leaves none (and is read again by a build that has one). An entry a
@@ -2253,7 +2479,7 @@ struct RowWriter {
             cb(sqlite3_bind_int64(ic, 6, c.size));
             if (!w.bound(cb, "bind_chunk") || !w.done(ins_chunk, "insert_chunk")) return false;
         }
-        return write_clues(r);
+        return write_clues(r) && write_texture(r);
     }
 };
 
@@ -2550,7 +2776,7 @@ BuildResult build_index(const BuildOptions& opt,
             if (g.state == IndexGeneration::Complete && !g.generation_id.empty() && g.revision && *g.revision == id &&
                 g.parser_version == want.parser && g.template_digest == want.tpl &&
                 (!want.clues || (g.clue_tables && g.clue_provenance == want.clue)) &&
-                (!opt.full || was_full)) {
+                g.texture_tables == want.texture && (!opt.full || was_full)) {
                 bool invalid = false;
                 BuildResult r = publish_working(P, opt.dat_path, hooks, cancel, retry, g.generation_id,
                                                 opt.replace_damaged, PublicationKind::ResumedBuild,
@@ -2716,7 +2942,7 @@ BuildResult build_index(const BuildOptions& opt,
     size_t committed = 0;
     bool writer_ok = true;
     std::thread writer([&]() {
-        RowWriter rw(w, want.clue);
+        RowWriter rw(w, want.clue, want.texture);
         bool ok = rw.prepare() && w.exec("BEGIN", "begin_batch");
         bool in_tx = ok;
         size_t in_batch = 0;

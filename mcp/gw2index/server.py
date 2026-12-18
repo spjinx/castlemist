@@ -53,7 +53,7 @@ def _trust(c: sqlite3.Connection) -> dict[str, Any]:
     try:
         meta = {r["key"]: r["value"] for r in c.execute(
             "SELECT key,value FROM meta WHERE key IN ('generation_state','archive_revision',"
-            "'parser_version','template_digest','generation_id','build_kind')")}
+            "'parser_version','template_digest','generation_id','build_kind','texture_tables')")}
     except sqlite3.Error:
         meta = {}
     state = meta.get("generation_state")
@@ -69,6 +69,10 @@ def _trust(c: sqlite3.Connection) -> dict[str, Any]:
     for k in ("parser_version", "template_digest", "generation_id", "build_kind"):
         if k in meta:
             t[k] = meta[k]
+    # The texture revision whose rows cover every texture entry; absent when the
+    # texture tables are missing or unfinished (castlemist then shows none of them).
+    if gen == "complete" and meta.get("texture_tables"):
+        t["texture_tables"] = meta["texture_tables"]
     if gen == "working":
         t["warning"] = "a partial build: rows may be missing or from an older archive"
     elif gen == "legacy":
@@ -85,6 +89,15 @@ def _entry(c: sqlite3.Connection, base_id: int) -> dict[str, Any]:
     e["file_ids"] = [r["file_id"] for r in c.execute("SELECT file_id FROM file_ids WHERE base_id=? ORDER BY file_id", (base_id,))]
     e["chunks"] = [dict(r) for r in c.execute(
         "SELECT seq,fourcc,version,struct_variant,chunk_size FROM chunks WHERE base_id=? ORDER BY seq", (base_id,))]
+    if e["type"] == "texture" and c.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='texture_metadata'"
+    ).fetchone():
+        texture = c.execute("SELECT * FROM texture_metadata WHERE base_id=?", (base_id,)).fetchone()
+        if texture:
+            e["texture"] = dict(texture)
+            e["texture"]["mips"] = [dict(mip) for mip in c.execute(
+                "SELECT level,width,height,flags,surface_bytes FROM texture_mips "
+                "WHERE base_id=? ORDER BY level", (base_id,))]
     return e
 
 
@@ -115,7 +128,9 @@ def idx_lookup(file_id: Optional[int] = None, base_id: Optional[int] = None,
                db: Optional[str] = None) -> dict[str, Any]:
     """Full indexed record for one entry -- by fileId or baseId. Returns the MFT
     header, verified compression truth, sizes (on-disk / stripped / decompressed),
-    type/container, all fileIds sharing the baseId, and its chunk list.
+    type/container, all fileIds sharing the baseId, its chunk list, and available
+    texture metadata and mip levels (trust.texture_tables says whether the index
+    stamped them complete).
     Ids are ints from 0 to 4294967295 (the gw2dat_cli parse_id rule); anything
     else is refused with `ok: false`."""
     for flag, value in (("file_id", file_id), ("base_id", base_id)):

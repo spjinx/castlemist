@@ -9,6 +9,18 @@
 /// type, and records sizes, verified compression truth, sniffed type/container and
 /// the packfile chunk list. On a retail archive that is ~800k entries and takes a
 /// while, so the build is multithreaded, resumable, and cancellable.
+///
+/// The texture tables record each texture entry's decoded surface (gw2atex::inflate,
+/// headers past 67,108,864 pixels refused) without any pixel data:
+///   - texture_metadata(base_id, fourcc, format_id, width, height, mip_count,
+///     surface_bytes, complete, error, fingerprint, provenance): fingerprint is the
+///     entry's when it was decoded, provenance the texture revision
+///     (kIndexTextureRevision) that decoded it;
+///   - texture_mips(base_id, level, width, height, flags, surface_bytes).
+/// Every build fills them. A texture entry without a row of its current fingerprint and
+/// this revision is read again, so the first incremental build over an index from before
+/// the tables reads the texture entries and nothing else. The complete stamp carries
+/// texture_tables only when every texture entry is covered (docs/texture-index.md).
 
 #pragma once
 
@@ -132,7 +144,7 @@ struct BuildOptions {
     /// build's provenance, whatever other builds (with or without clues) ran in between.
     ///
     /// A build that finds the published index already complete for this archive,
-    /// parser version and template returns without rewriting it (BuildOutcome::Completed,
+    /// parser version, template and texture revision returns without rewriting it (BuildOutcome::Completed,
     /// nothing read). Without a reader that is so whatever its clue tables hold: such a
     /// request may return a published generation stamped clue_tables by an earlier
     /// build. With a reader, the index must also carry this reader's clue provenance.

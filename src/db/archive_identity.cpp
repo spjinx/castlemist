@@ -109,6 +109,7 @@ GenerationInfo classify_generation(const std::map<std::string, std::string>& met
     g.clue_tables = g.state == IndexGeneration::Complete && get(kMetaClueTables) == "1" &&
                     !get(kMetaClueProvenance).empty();
     if (g.clue_tables) g.clue_provenance = get(kMetaClueProvenance);
+    if (g.state == IndexGeneration::Complete) g.texture_tables = get(kMetaTextureTables);
     return g;
 }
 

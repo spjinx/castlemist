@@ -696,7 +696,7 @@ endif()
 # so these share the world_fixture lock with the Blender checks.
 find_program(CASTLEMIST_PYTHON NAMES python python3)
 if (NOT CASTLEMIST_PYTHON)
-    castlemist_gate_omit("Python tests (world_manifest_*, perf_*, amat_twins_fresh, kb_*, ida_safe_io, gw2dat_ids, gw2index_path)"
+    castlemist_gate_omit("Python tests (world_manifest_*, perf_*, amat_twins_fresh, kb_*, ida_safe_io, gw2dat_ids, gw2index_path, cli_texture_index)"
         "no python or python3 on PATH")
 endif()
 if (CASTLEMIST_PYTHON)
@@ -784,6 +784,14 @@ if (CASTLEMIST_PYTHON)
                  COMMAND "${CASTLEMIST_PYTHON}" -I -B "${CMAKE_CURRENT_SOURCE_DIR}/tools/test_gw2index_path.py"
                          "$<TARGET_FILE:gw2index>" "${PROJECT_SOURCE_DIR}" "${CMAKE_CURRENT_BINARY_DIR}/fs_sandbox")
         set_tests_properties(gw2index_path PROPERTIES PASS_REGULAR_EXPRESSION "OK gw2index path" TIMEOUT 120)
+        # The texture tables (texture_metadata, texture_mips) on a synthetic .dat: decoded and
+        # failed textures, the incremental backfill of an index without them, a second run that
+        # writes nothing, and a patch that turns a texture into something else.
+        castlemist_add_checked_test(cli_texture_index EXIT 0
+                 COMMAND "${CASTLEMIST_PYTHON}" -I -B "${CMAKE_CURRENT_SOURCE_DIR}/cli/texture_index.py"
+                         "$<TARGET_FILE:gw2index>")
+        set_tests_properties(cli_texture_index PROPERTIES PASS_REGULAR_EXPRESSION "Texture indexing tests passed"
+                             TIMEOUT 120)
         # gw2dat_cli's voice commands on a synthetic .dat with txtv maps, a bank index and voice banks (review R46b).
         castlemist_add_checked_test(gw2dat_audio EXIT 0
                  COMMAND "${CASTLEMIST_PYTHON}" -I -B "${CMAKE_CURRENT_SOURCE_DIR}/tools/test_gw2dat_audio.py"

@@ -331,6 +331,78 @@ CM_TEST(real_index, finds_the_cntc_packfiles) {
     castlemist::db::close();
 }
 
+// The texture tables answer only from a complete generation stamped texture_tables, and
+// through the same generation guard as every other data query: rows an unfinished or
+// unstamped build left are never shown.
+CM_TEST(index_db, texture_metadata_needs_the_texture_stamp) {
+    TempDb db("texture");
+    db.exec(kSchema);
+    db.exec(R"(
+CREATE TABLE texture_metadata (base_id INTEGER PRIMARY KEY, fourcc TEXT, format_id INTEGER, width INTEGER,
+    height INTEGER, mip_count INTEGER, surface_bytes INTEGER, complete INTEGER, error TEXT, fingerprint TEXT,
+    provenance TEXT);
+CREATE TABLE texture_mips (base_id INTEGER, level INTEGER, width INTEGER, height INTEGER, flags INTEGER,
+    surface_bytes INTEGER, PRIMARY KEY(base_id, level)) WITHOUT ROWID;
+INSERT INTO texture_metadata VALUES (101,'DXT5',24,64,32,2,2560,1,'','f','1');
+INSERT INTO texture_mips VALUES (101,1,32,16,0,512);
+INSERT INTO texture_mips VALUES (101,0,64,32,16,2048);
+INSERT INTO texture_metadata VALUES (103,'DXT1',NULL,8,8,0,0,0,'ATEX: truncated stream','f','1');
+)");
+    std::string err;
+    // Legacy (no stamp at all): the rows exist but do not count.
+    CHECK(castlemist::db::open(db.wpath(), err));
+    CHECK_FALSE(castlemist::db::status().texture_tables);
+    CHECK_FALSE(castlemist::db::lookup_texture(101).found);
+    castlemist::db::close();
+
+    const std::string rev = "cmrev1:4:1:" + std::string(64, 'a');
+    const std::string stamp = "INSERT OR REPLACE INTO meta VALUES ('schema_version','2');"
+                              "INSERT OR REPLACE INTO meta VALUES ('generation_state','complete');"
+                              "INSERT OR REPLACE INTO meta VALUES ('generation_id','g1');"
+                              "INSERT OR REPLACE INTO meta VALUES ('archive_revision','" + rev + "');";
+    // Complete, without the texture stamp (an index from before the tables).
+    db.exec(stamp.c_str());
+    CHECK(castlemist::db::open(db.wpath(), err));
+    CHECK_FALSE(castlemist::db::status().texture_tables);
+    CHECK_FALSE(castlemist::db::lookup_texture(101).found);
+    castlemist::db::close();
+
+    db.exec("INSERT OR REPLACE INTO meta VALUES ('texture_tables','1');");
+    castlemist::db::bind_archive(rev);
+    CHECK(castlemist::db::open(db.wpath(), err));
+    CHECK(castlemist::db::status().texture_tables);
+    const castlemist::db::TextureMetadata t = castlemist::db::lookup_texture(101);
+    CHECK(t.found);
+    CHECK(t.complete);
+    CHECK_EQ(t.fourcc, std::string("DXT5"));
+    CHECK_EQ(t.format_id, 24);
+    CHECK_EQ(t.mip_count, 2);
+    CHECK_EQ(t.surface_bytes, 2560LL);
+    CHECK_EQ(t.mips.size(), size_t{2});
+    if (t.mips.size() == 2) {
+        CHECK_EQ(t.mips[0].level, 0);  // level order, whatever the insert order
+        CHECK_EQ(t.mips[0].flags, 16u);
+        CHECK_EQ(t.mips[1].width, 32);
+    }
+    const castlemist::db::TextureMetadata failed = castlemist::db::lookup_texture(103);
+    CHECK(failed.found);
+    CHECK_FALSE(failed.complete);
+    CHECK_EQ(failed.format_id, -1);
+    CHECK(failed.mips.empty());
+    CHECK_EQ(failed.error, std::string("ATEX: truncated stream"));
+    CHECK_FALSE(castlemist::db::lookup_texture(100).found);  // not a texture
+
+    // Another generation in the same file (a working index rebuilt in place): nothing.
+    db.exec("UPDATE meta SET value='g2' WHERE key='generation_id';");
+    CHECK_FALSE(castlemist::db::lookup_texture(101).found);
+    castlemist::db::close();
+    // Bound to another archive revision: nothing either.
+    castlemist::db::bind_archive("cmrev1:4:1:" + std::string(64, 'b'));
+    CHECK(castlemist::db::open(db.wpath(), err));
+    CHECK_FALSE(castlemist::db::lookup_texture(101).found);
+    castlemist::db::bind_archive("");
+}
+
 CM_TEST(index_db, close_is_idempotent) {
     TempDb db("close");
     db.exec(kSchema);

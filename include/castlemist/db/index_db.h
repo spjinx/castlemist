@@ -60,6 +60,9 @@ struct IndexStatus {
     /// can answer. False for an index built before them -- rebuilding adds them.
     bool clue_tables = false;
     std::string clue_provenance;  ///< meta.clue_provenance; empty when no clue stamp is present.
+    /// Complete and stamped with texture tables (kMetaTextureTables): lookup_texture()
+    /// can answer. False for an index built before them -- an incremental build adds them.
+    bool texture_tables = false;
 };
 IndexStatus status();
 
@@ -268,6 +271,29 @@ struct ModelClues {
 /// statements run.
 ModelClues model_clues(uint32_t base_id, const ModelClueLimits& limits = {},
                        const std::atomic<bool>* cancel = nullptr);
+// ---- the texture tables (index_builder.h): decoded surface and mip metadata of the
+// ArenaNet texture entries, nothing decoded at lookup time.
+
+/// @brief One decoded mip level of a texture entry (texture_mips).
+struct TextureMip {
+    int level, width, height;
+    uint32_t flags;
+    long long surface_bytes;
+};
+
+/// @brief A texture entry's surface (texture_metadata) and its mip levels, level order.
+struct TextureMetadata {
+    bool found = false, complete = false;
+    std::string fourcc, error;
+    int format_id = -1, width = 0, height = 0, mip_count = 0;
+    long long surface_bytes = 0;
+    std::vector<TextureMip> mips;
+};
+
+/// Through the same gate as the data queries, and found == false unless
+/// status().texture_tables: an older index has no texture tables, and one whose build did
+/// not finish them is not stamped.
+TextureMetadata lookup_texture(uint32_t base_id);
 
 } // namespace castlemist::db
 
