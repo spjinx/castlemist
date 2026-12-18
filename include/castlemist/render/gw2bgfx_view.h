@@ -228,9 +228,11 @@ bool bake_model_textures(ModelPreview& model);
 /// vertex attribute so the shader still samples the source trim sheet
 /// correctly; only the OUTPUT position (and therefore where a texel lands in
 /// the new atlas) changes. Replaces each affected ModelMeshCPU's vertices
-/// (position/normal/tangent preserved, seams duplicated as xatlas requires)
-/// and indices with the new atlas-mapped geometry, and each affected
-/// material's diffuseTex with the newly baked texture -- unlike
+/// (position/normal preserved, seams duplicated as xatlas requires; the
+/// tangent frame rebuilt from the new UVs) and indices with the new
+/// atlas-mapped geometry, each affected material's diffuseTex with the newly
+/// baked texture, and its normalTex with the normal map re-expressed in that
+/// new frame (render/detail/atlas_resample.h, bake_normal_map) -- unlike
 /// bake_model_textures(), this changes exported topology, not just pixels.
 /// Materials with no real shader available (see bake_model_textures's own
 /// per-material fallback) are left completely untouched: original mesh,

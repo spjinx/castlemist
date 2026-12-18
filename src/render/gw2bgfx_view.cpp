@@ -2339,8 +2339,11 @@ bool bake_model_atlas(ModelPreview& model, uint32_t resolution, const std::set<u
                 std::vector<std::array<float, 2>> dstUv(newMeshes[k].vertices.size());
                 for (size_t i = 0; i < dstUv.size(); ++i)
                     dstUv[i] = {newMeshes[k].vertices[i].u, newMeshes[k].vertices[i].v};
-                atlas_bake::raster_uv_transfer(srcDiffuse, dstUv, origUvByMesh[k], newMeshes[k].indices.data(),
-                                 static_cast<uint32_t>(newMeshes[k].indices.size()), alphaDst, alphaCovered, w, h);
+                // Through the UV set the original diffuse is bound to (still mat->diffuseUv here).
+                atlas_bake::raster_uv_transfer(srcDiffuse, dstUv,
+                                 atlas_bake::source_uv(newMeshes[k], origUvByMesh[k], mat->diffuseUv),
+                                 newMeshes[k].indices.data(), static_cast<uint32_t>(newMeshes[k].indices.size()),
+                                 alphaDst, alphaCovered, w, h);
             }
             // Fills the chart-padding border xatlas reserved -- left uncovered,
             // those texels default to alpha 0 (fully transparent) regardless of
@@ -2395,6 +2398,7 @@ bool bake_model_atlas(ModelPreview& model, uint32_t resolution, const std::set<u
         // the exporter would tell Blender to sample these brand new,
         // TEXCOORD_0-only textures through a UV set that no longer means
         // anything for them.
+        const uint8_t srcNormalUv = mat->normalUv; // the original map's set, for bake_normal_map below
         mat->diffuseUv = 0;
         mat->normalUv = 0;
         // Whatever these contributed (decal/detail/mask layers -- see
@@ -2423,29 +2427,22 @@ bool bake_model_atlas(ModelPreview& model, uint32_t resolution, const std::set<u
         // relight in real time, not lighting baked in under GW2's own fixed
         // daylight rig. See atlas_bake::raster_uv_transfer's doc comment for why this is a
         // CPU resample rather than a second GPU bake pass.
-        if (mat->normalTex >= 0 && mat->normalTex < static_cast<int>(model.textures.size())) {
-            const ModelTextureCPU srcNormal = model.textures[static_cast<size_t>(mat->normalTex)];
-            std::vector<uint8_t> normDst(static_cast<size_t>(w) * h * 4, 0);
-            std::vector<uint8_t> normCovered(static_cast<size_t>(w) * h, 0);
-            for (size_t k = 0; k < meshIdxs.size(); ++k) {
-                if (newMeshes[k].vertices.empty()) continue;
-                std::vector<std::array<float, 2>> dstUv(newMeshes[k].vertices.size());
-                for (size_t i = 0; i < dstUv.size(); ++i)
-                    dstUv[i] = {newMeshes[k].vertices[i].u, newMeshes[k].vertices[i].v};
-                atlas_bake::raster_uv_transfer(srcNormal, dstUv, origUvByMesh[k], newMeshes[k].indices.data(),
-                                 static_cast<uint32_t>(newMeshes[k].indices.size()), normDst, normCovered, w, h);
-            }
-            atlas_bake::dilate(normDst, normCovered, w, h, 4);
-            // GW2's tangent-space Y (green channel) runs the opposite way from
-            // glTF's (which follows the OpenGL convention): a straight copy of
-            // the source bytes -- exactly what this resample otherwise does --
-            // renders inside-out bump detail in Blender. 255-G flips the
-            // encoded [-1,1] Y component's sign (encoded = Y*127.5+127.5, so
-            // 255-encoded = -Y*127.5+127.5) without touching R (X) or B (Z).
-            // The exported meshes keep the source frame, so their bitangent
-            // flips with it: an importer that honours TANGENT then rebuilds
-            // the plain export's normal (see flip_normal_green_with_bitangent).
-            atlas_bake::flip_normal_green_with_bitangent(normDst, newMeshes);
+        //
+        // The map's texels are re-expressed in the atlas UVs' own tangent
+        // frame, MikkTSpace's, and the baked meshes' tangents are replaced by
+        // that frame (both with or without a map; vertices are split where
+        // MikkTSpace gives one vertex's corners different tangents), so a
+        // reader honouring TANGENT and one regenerating it from the atlas UVs
+        // (Blender's MikkTSpace) rebuild the plain export's normal on rotated
+        // and mirrored charts alike. The source map is read through its own
+        // UV set. The GPU pass and the alpha transfer above already ran on the
+        // unsplit meshes; origUvByMesh no longer lines up with them after
+        // this. See atlas_bake::bake_normal_map.
+        const bool hasNormal = mat->normalTex >= 0 && mat->normalTex < static_cast<int>(model.textures.size());
+        const ModelTextureCPU* srcNormal =
+            hasNormal ? &model.textures[static_cast<size_t>(mat->normalTex)] : nullptr;
+        std::vector<uint8_t> normDst = atlas_bake::bake_normal_map(srcNormal, newMeshes, origUvByMesh, srcNormalUv, w, h);
+        if (!normDst.empty()) { // a map without decoded pixels is dropped, as no map
             ModelTextureCPU newNormal;
             newNormal.fileId = 0x40000000u | matIdx; // distinct bit from the diffuse's own synthetic id (0x80000000)
             newNormal.width = w;

@@ -174,7 +174,10 @@ Shared facts, all families:
 - **Normal maps:** only `.xy` are sampled; Z is rebuilt (`sqrt(1-x^2-y^2)`). The B
   channel and alpha are ignored (except legacy-untagged, where normal.A is spec).
   Whether G needs flipping for Unity cannot be read off the PS (it depends on the
-  VS tangent frame); keep `bake_model_atlas`'s existing flip.
+  VS tangent frame); keep the Unity maps' existing flip. `bake_model_atlas` no
+  longer flips green on its own: it re-expresses each texel in the frame
+  MikkTSpace builds from the atlas UVs (glTF's +Y) and exports that frame as
+  TANGENT, which absorbs the +v green (render/detail/atlas_resample.h).
   Since R38 (2026-12-16), 3DCX decodes green-first, so G is the coefficient
   along the stored BITANGENT, which follows +v (image down) on 97% of corners.
   Unity's Y+ convention therefore still needs the flip. The Blender check of

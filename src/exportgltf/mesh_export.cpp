@@ -114,15 +114,12 @@ std::vector<MeshExportInfo> write_meshes(GltfWriter& w, const ModelPreview& mode
             }
 
             if (mesh.hasTangents) {
-                using namespace castlemist::tangent_frame;
-                const Direction n{v.nx, v.ny, v.nz};
-                Direction t{v.tx, v.ty, v.tz};
-                // glTF requires a unit tangent, including for packed GW2 frames.
-                if (!normalize(t)) t = perpendicular(unit_normal(n));
-                // glTF TANGENT is a vec4: xyz plus a handedness sign for the
-                // bitangent. The explicit GW2 B supplies the sign on each chart.
-                const float handedness = dot(cross(n, t), {v.bx, v.by, v.bz});
-                tangents.insert(tangents.end(), {t.x, t.y, t.z, handedness < 0 ? -1.0f : 1.0f});
+                // glTF TANGENT is a vec4: a unit xyz (including for packed GW2
+                // frames) plus a handedness sign for the bitangent. The explicit
+                // GW2 B supplies the sign on each chart.
+                const auto g = castlemist::tangent_frame::gltf_tangent(
+                    {v.nx, v.ny, v.nz}, {v.tx, v.ty, v.tz}, {v.bx, v.by, v.bz});
+                tangents.insert(tangents.end(), {g.t.x, g.t.y, g.t.z, g.w});
             }
             if (vertexColors && mesh.hasColor)
                 for (int k = 0; k < 4; ++k) colors.push_back(v.col[k] / 255.0f);

@@ -48,4 +48,18 @@ inline Direction perpendicular(Direction unitNormal) {
     return t;
 }
 
+/// glTF's TANGENT for a vertex with normal @p n and stored frame (@p t, @p b):
+/// xyz is @p t made unit, or a perpendicular of @p n when it has no length,
+/// and w is the sign of (N x T) . B, +1 when that is zero. A reader rebuilds
+/// the bitangent as w * (N x T).
+struct GltfTangent {
+    Direction t;
+    float w;
+};
+
+inline GltfTangent gltf_tangent(Direction n, Direction t, Direction b) {
+    if (!normalize(t)) t = perpendicular(unit_normal(n));
+    return {t, dot(cross(n, t), b) < 0 ? -1.0f : 1.0f};
+}
+
 } // namespace castlemist::tangent_frame
