@@ -9,6 +9,7 @@
 
 #include "castlemist/db/index_builder.h"
 #include "castlemist/extract/name_guess.h"
+#include "castlemist/native/gw2model.hpp"
 
 #include <cstdint>
 #include <cstring>
@@ -123,6 +124,214 @@ CM_TEST(name_guess_reader, external_rig_and_its_trait) {
     r.bones = {"Tail01", "Tail02"};
     CHECK(rig(ModlBuilder::build(r), trait) == ex::GuessRead::Ok);
     CHECK_EQ(trait, std::string("tail"));
+}
+
+// The model's own attach points: the weapon trait, and the shape guess it gives.
+CM_TEST(name_guess_reader, own_attach_points_give_the_weapon_trait) {
+    ModelSpec w;
+    w.meshes = {mesh("polysurface", "AmatShader1", -4, 40)};
+    w.skel = true;
+    w.bones = {"actionpoint:FXTip", "actionpoint:RGripHand", "actionpoint:RStowBack"};
+    ex::NameClues c;
+    CHECK(read(ModlBuilder::build(w), c) == ex::GuessRead::Ok);
+    CHECK_EQ(c.shape.inline_bones, uint32_t(3));
+    CHECK_EQ(c.shape.weapon_trait, std::string("two-handed weapon"));
+    const ex::NameGuess g = ex::guess_model_name(c);
+    CHECK(g.source == ex::GuessSource::Shape);
+    CHECK_EQ(g.text, std::string("two-handed weapon"));
+
+    w.bones = {"actionpoint:CStowBack", "actionpoint:ShieldGrip"};
+    CHECK(read(ModlBuilder::build(w), c) == ex::GuessRead::Ok);
+    CHECK_EQ(c.shape.weapon_trait, std::string("shield"));
+    // A body's skeleton, and one without attach points: none.
+    w.bones = {"bone:Pelvis", "actionpoint:RHolsterBack", "actionpoint:LHolsterHip"};
+    CHECK(read(ModlBuilder::build(w), c) == ex::GuessRead::Ok);
+    CHECK_EQ(c.shape.weapon_trait, std::string());
+    CHECK(read(ModlBuilder::build(tombstone()), c) == ex::GuessRead::Ok);
+    CHECK_EQ(c.shape.weapon_trait, std::string());
+    // A worn piece: its skeleton is its rig's, and nothing of its own is read.
+    w.bones.clear();
+    w.external_rig = 15212;
+    CHECK(read(ModlBuilder::build(w), c) == ex::GuessRead::Ok);
+    CHECK_EQ(c.shape.weapon_trait, std::string());
+    // A bone count past the data: no skeleton, so no trait.
+    w = ModelSpec{};
+    w.meshes = {mesh("polysurface", "", 0, 1)};
+    w.skel = true;
+    w.bones = {"actionpoint:RStowHip"};
+    w.declared_bones = 4000;
+    CHECK(read(ModlBuilder::build(w), c) == ex::GuessRead::Ok);
+    CHECK_EQ(c.shape.inline_bones, uint32_t(0));
+    CHECK_EQ(c.shape.weapon_trait, std::string());
+}
+
+// A trait comes from the whole list of names only (review W1 M2): bones past the cap
+// or a last name cut off by the end of the data could hold the Holster point that
+// vetoes it. The count and the other clues stay as before.
+CM_TEST(name_guess_reader, a_partly_read_skeleton_gives_no_weapon_trait) {
+    ModelSpec w;
+    w.meshes = {mesh("polysurface", "", 0, 1)};
+    w.skel = true;
+    w.bones = {"actionpoint:RStowHip", "actionpoint:CHolsterBack"};
+    ex::NameClues c;
+    CHECK(read(ModlBuilder::build(w), c) == ex::GuessRead::Ok);
+    CHECK_EQ(c.shape.inline_bones, uint32_t(2));
+    CHECK_EQ(c.shape.weapon_trait, std::string());  // the control: the holster vetoes it
+    // The cap stops before the veto: the stow point alone must not give the trait.
+    ex::GuessReadLimits one;
+    one.max_bones = 1;
+    CHECK(read(ModlBuilder::build(w), c, one) == ex::GuessRead::Ok);
+    CHECK_EQ(c.shape.inline_bones, uint32_t(1));
+    CHECK_EQ(c.shape.weapon_trait, std::string());
+    // At the default cap: the veto in slot 4,097.
+    w.bones.assign(4096, "bone:Chain");
+    w.bones[0] = "actionpoint:RStowHip";
+    w.bones.push_back("actionpoint:CHolsterBack");
+    CHECK(read(ModlBuilder::build(w), c) == ex::GuessRead::Ok);
+    CHECK_EQ(c.shape.inline_bones, uint32_t(4096));
+    CHECK_EQ(c.shape.weapon_trait, std::string());
+    // A count far past the 4,096 slots the data holds, as the extractor reads it.
+    w.bones.pop_back();
+    w.declared_bones = 4000000000u;
+    CHECK(read(ModlBuilder::build(w), c) == ex::GuessRead::Ok);
+    CHECK_EQ(c.shape.inline_bones, uint32_t(4096));
+    CHECK_EQ(c.shape.weapon_trait, std::string());
+    // The same 4,096 names with their own count: complete, so the trait.
+    w.declared_bones = 0;
+    CHECK(read(ModlBuilder::build(w), c) == ex::GuessRead::Ok);
+    CHECK_EQ(c.shape.weapon_trait, std::string("one-handed weapon"));
+
+    // The last name runs into the end of the data without its NUL: no trait. The
+    // control, the same name terminated where it lies, gives one.
+    w = ModelSpec{};
+    w.meshes = {mesh("polysurface", "", 0, 1)};
+    w.skel = true;
+    w.bones = {"bone:Root", "actionpoint:RStowHip"};
+    w.last_bone_at_end = true;
+    CHECK(read(ModlBuilder::build(w), c) == ex::GuessRead::Ok);
+    CHECK_EQ(c.shape.inline_bones, uint32_t(2));
+    CHECK(c.mesh_names == std::vector<std::string>({"polysurface"}));
+    CHECK_EQ(c.shape.weapon_trait, std::string());
+    w.bones.back().push_back('\0');  // the same place, with its NUL as the last byte
+    CHECK(read(ModlBuilder::build(w), c) == ex::GuessRead::Ok);
+    CHECK_EQ(c.shape.weapon_trait, std::string("one-handed weapon"));
+    // A name longer than 64 bytes is read whole up to its NUL, as the extractor reads
+    // up to 256 bytes of it, and counts as read.
+    w.bones = {"actionpoint:RStowHip", "bone:" + std::string(80, 'x')};
+    w.last_bone_at_end = false;
+    CHECK(read(ModlBuilder::build(w), c) == ex::GuessRead::Ok);
+    CHECK_EQ(c.shape.weapon_trait, std::string("one-handed weapon"));
+}
+
+// The weapon pass reads each name through its NUL, within the 256 bytes the extractor
+// reads (gw2model.hpp readCStr), and gives no trait when it cannot see the whole name
+// (review W1b M2 residual): a name the end of the data cuts off, at any length, or one
+// with no NUL in 256 bytes. A complete name gives what the extractor's names give,
+// past the 64 bytes the reader once stopped at.
+CM_TEST(name_guess_reader, weapon_trait_reads_each_name_through_its_nul) {
+    // The extractor's names -> the trait, on the same bytes.
+    auto extractor_trait = [](const std::vector<uint8_t>& bytes) {
+        const castlemist::model::Model m = castlemist::model::Extractor(bytes, mini_template()).extract();
+        std::vector<std::string> names;
+        for (const castlemist::model::Bone& b : m.skeleton.bones) names.push_back(b.name);
+        return ex::weapon_trait_from_points(names);
+    };
+    ModelSpec w;
+    w.meshes = {mesh("replace", "", 0, 1)};
+    w.skel = true;
+    for (const size_t n : {size_t(20), size_t(63), size_t(64), size_t(65), size_t(80), size_t(255), size_t(256),
+                           size_t(300)}) {
+        // Unterminated at the end of the data: never the trait, whatever the length.
+        w.bones = {"actionpoint:RStowHip", std::string(n, 'x')};
+        w.last_bone_at_end = true;
+        ex::NameClues c;
+        CHECK_MSG(read(ModlBuilder::build(w), c) == ex::GuessRead::Ok, "eof n=" + std::to_string(n));
+        CHECK_EQ(c.shape.inline_bones, uint32_t(2));
+        CHECK(c.mesh_names == std::vector<std::string>({"replace"}));
+        CHECK_MSG(c.shape.weapon_trait.empty(), "eof n=" + std::to_string(n) + " gave " + c.shape.weapon_trait);
+        // The same name with its NUL as the last byte: complete below 256 bytes, and then
+        // the extractor's trait. At 256 or more the NUL lies past what either reads.
+        w.bones.back().push_back('\0');
+        const std::vector<uint8_t> bytes = ModlBuilder::build(w);
+        CHECK(read(bytes, c) == ex::GuessRead::Ok);
+        CHECK_EQ(c.shape.inline_bones, uint32_t(2));
+        if (n < 256) {
+            CHECK_MSG(c.shape.weapon_trait == "one-handed weapon", "nul n=" + std::to_string(n));
+            CHECK_EQ(c.shape.weapon_trait, extractor_trait(bytes));
+        } else {
+            CHECK_MSG(c.shape.weapon_trait.empty(), "nul n=" + std::to_string(n) + " gave " + c.shape.weapon_trait);
+        }
+    }
+    // A holster point past byte 64 behind a long numeric prefix, which the matcher
+    // accepts ("actionpoint1:" on one retail greatsword): it still vetoes the trait, as
+    // the extractor's names do, terminated or not, at the end of the data or not.
+    for (const size_t digits : {size_t(44), size_t(45), size_t(52), size_t(200)}) {
+        for (const bool at_end : {false, true}) {
+            for (const bool nul : {false, true}) {
+                w.bones = {"actionpoint:RStowHip", "actionpoint" + std::string(digits, '1') + ":CHolsterBack"};
+                if (nul) w.bones.back().push_back('\0');
+                w.last_bone_at_end = at_end;
+                const std::vector<uint8_t> bytes = ModlBuilder::build(w);
+                ex::NameClues c;
+                const std::string what = "digits=" + std::to_string(digits) + " end=" + std::to_string(at_end) +
+                                         " nul=" + std::to_string(nul);
+                CHECK_MSG(read(bytes, c) == ex::GuessRead::Ok, what);
+                CHECK_EQ(c.shape.inline_bones, uint32_t(2));
+                CHECK(c.mesh_names == std::vector<std::string>({"replace"}));
+                CHECK_MSG(c.shape.weapon_trait.empty(), what + " gave " + c.shape.weapon_trait);
+                if (!at_end || nul) CHECK_EQ(extractor_trait(bytes), std::string());
+            }
+        }
+    }
+    // A name with no NUL in 256 bytes while the data goes on: the extractor keeps its
+    // first 256 bytes and cannot tell; the reader declines the trait and keeps the rest.
+    w.bones = {"actionpoint:RStowHip", "actionpoint" + std::string(250, '1') + ":CHolsterBack"};
+    w.last_bone_at_end = false;
+    ex::NameClues c;
+    CHECK(read(ModlBuilder::build(w), c) == ex::GuessRead::Ok);
+    CHECK_EQ(c.shape.inline_bones, uint32_t(2));
+    CHECK(c.mesh_names == std::vector<std::string>({"replace"}));
+    CHECK_EQ(c.shape.weapon_trait, std::string());
+    // A name of exactly 255 bytes and its NUL, then more bones: complete.
+    w.bones = {"actionpoint:RStowHip", "bone:" + std::string(250, 'x'), "bone:Root"};
+    CHECK(read(ModlBuilder::build(w), c) == ex::GuessRead::Ok);
+    CHECK_EQ(c.shape.inline_bones, uint32_t(3));
+    CHECK_EQ(c.shape.weapon_trait, std::string("one-handed weapon"));
+}
+
+// Reading the names never changes what the read without them gave: at every work
+// budget the status and the bone count are those of a read that stops at the
+// count, and a budget that runs out among the names only loses the trait.
+CM_TEST(name_guess_reader, attach_point_names_never_change_the_other_clues) {
+    ModelSpec w;
+    w.meshes = {mesh("dagger", "", 0, 20)};
+    w.skel = true;
+    for (int i = 0; i < 40; ++i) w.bones.push_back("bone:Chain" + std::to_string(i));
+    w.bones.push_back("actionpoint:LStowHip");
+    const std::vector<uint8_t> bytes = ModlBuilder::build(w);
+    ex::NameClues full;
+    CHECK(read(bytes, full) == ex::GuessRead::Ok);
+    CHECK_EQ(full.shape.weapon_trait, std::string("one-handed weapon"));
+    bool lost_only_the_trait = false;
+    uint64_t first_ok = 0;
+    for (uint64_t work = 1; work < 2000; ++work) {
+        ex::GuessReadLimits lim;
+        lim.max_work = work;
+        ex::NameClues c;
+        const ex::GuessRead r = read(bytes, c, lim);
+        CHECK(r == ex::GuessRead::Ok || r == ex::GuessRead::OverBudget);
+        if (r != ex::GuessRead::Ok) {
+            CHECK(first_ok == 0);  // once a budget suffices, every larger one does
+            continue;
+        }
+        if (!first_ok) first_ok = work;
+        CHECK(c.mesh_names == full.mesh_names);
+        CHECK_EQ(c.shape.inline_bones, full.shape.inline_bones);
+        if (c.shape.weapon_trait.empty()) lost_only_the_trait = true;
+        else CHECK_EQ(c.shape.weapon_trait, full.shape.weapon_trait);
+    }
+    CHECK(first_ok > 0);
+    CHECK(lost_only_the_trait);  // the 41 names cost more than the count: some budgets fall between
 }
 
 // Review R23 M5: every mesh keeps its own material label, whatever slot it uses.

@@ -38,14 +38,19 @@
 ///      count once; when not every map file was looked at the count is of map
 ///      entries, and says so.
 ///   4. Shape: what the geometry and rig say ("worn piece (female body rig)",
-///      "rigged model (146 bones)", "large prop"). Only the bone count separates a
+///      "two-handed weapon", "rigged model (146 bones)", "large prop"). A weapon is
+///      told by the attach points of its own skeleton. Only the bone count separates a
 ///      rigged model from a prop: whether a mesh counts as skinned differs between
 ///      the parse and the preview (the preview binds rigid meshes to bone 0).
+/// A weapon trait also stands beside a label, sibling or map guess, which outrank
+/// the shape: "greatsword blade (two-handed weapon)", "prop from Lion's Arch (bow)",
+/// unless the text already holds the trait's key word ("Verdant Bow", "longbow").
+/// The rig trait never does.
 /// No clue that survives filtering means no guess: an empty text, never filler.
 ///
 /// The file's own clues come from one producer, read_guess_clues(): a bounded reader
 /// of the MODL metadata (mesh and material names, stored mesh bounds, the skeleton's
-/// bone count or rig reference), never the full model extractor. The list's
+/// bone count and attach points, or its rig reference), never the full model extractor. The list's
 /// background worker and the selected model both use it, so selecting a row never
 /// changes its guess except to add the rig trait the preview has already loaded.
 /// The sibling and map clues come from the index (the same reader fills its tables
@@ -146,6 +151,10 @@ struct ModelShape {
     /// What the external rig's bones show, when it was read: "female body",
     /// "male body", "tail"; empty when unknown.
     std::string rig_trait;
+    /// What the model's own skeleton's attach points show (weapon_trait_from_points):
+    /// "shield", "bow", "two-handed weapon", "one-handed weapon", "back item"; empty
+    /// when none. Only read with inline_bones.
+    std::string weapon_trait;
 };
 
 /// Everything guess_model_name() looks at. Strings are as the file or API gave
@@ -165,6 +174,14 @@ struct NameGuess {
     GuessSource source = GuessSource::None;
     std::string text;    ///< Empty = no guess.
     std::string reason;  ///< e.g. "material name 'KiteCityBoat_02:PlankGreen'".
+    /// The model's weapon trait (ModelShape::weapon_trait), on every guess of a model
+    /// that has one, so guess_with_index_clues() can stand it beside a sibling or map
+    /// guess as guess_model_name() does.
+    std::string weapon_trait;
+    /// The rules added the trait to the end of the text (" (two-handed weapon)") and of
+    /// the reason; guess_with_index_clues() takes those off before ranking around it.
+    bool trait_in_text = false;
+    bool trait_in_reason = false;
     bool empty() const { return text.empty(); }
 };
 
@@ -174,8 +191,9 @@ NameGuess guess_model_name(const NameClues& clues);
 /// The guess once the index's clues are known: @p file_guess is guess_model_name() of
 /// the file's own clues (labels, shape), and the siblings and maps rank around it as
 /// in guess_model_name(): a label (with a sibling beside it when one passes AnyRare),
-/// else a sibling that passes kSiblingRule, else a map, else the shape. Equal to
-/// guess_model_name() of all the clues together.
+/// else a sibling that passes kSiblingRule, else a map, else the shape; the file
+/// guess's weapon_trait stands beside any but the shape. Equal to guess_model_name()
+/// of all the clues together.
 NameGuess guess_with_index_clues(const NameGuess& file_guess, const std::vector<GuessSibling>& siblings,
                                  const std::vector<GuessMap>& maps, uint32_t map_total = 0,
                                  bool map_total_capped = false);
@@ -238,6 +256,25 @@ MeshLabel mesh_label_info(std::string_view raw);
 /// Beard bone), "tail", or empty. Names may carry the "bone:" prefix.
 std::string rig_trait_from_bones(const std::vector<std::string>& bone_names);
 
+/// What a model's own attach points show: "shield", "bow", "two-handed weapon",
+/// "one-handed weapon", "back item", or empty. Names are matched in any letter case,
+/// after an optional "actionpoint:" ("actionpoint1:" also occurs) or "bone:" prefix
+/// and one optional L, R or C side letter; the stows below need the side letter they
+/// name (a StowBack, StowHip or CStowHip counts as no stow, and so cannot make a shield
+/// a bundle). Measured on the retail weapons the collision
+/// manifest names (docs/research/gw2-armor-skins-and-dyes.md, 2026-12-17), the first
+/// rule that applies:
+///   - any Holster point (CHolsterBack, RHolsterHip, ...): the wearer's skeleton, where
+///     weapons go: empty, whatever else it carries;
+///   - ShieldGrip: a shield, unless an L/R stow point sits beside it (bundles, the
+///     environment weapons, carry every point and fit no one slot: empty);
+///   - BowStringTop/Mid/Bot: a bow (bows also carry RStowBack);
+///   - LStowBack or RStowBack: a two-handed weapon. CStowBack is not one: back items
+///     carry it alone, shields beside ShieldGrip;
+///   - LStowHip or RStowHip: a one-handed weapon;
+///   - CStowBack, with none of the points above: a back item.
+std::string weapon_trait_from_points(const std::vector<std::string>& point_names);
+
 // ---- the bounded MODL reader (the only clue producer)
 
 /// Limits of the guess reader. The size caps hold before anything is allocated.
@@ -283,7 +320,11 @@ const char* guess_read_name(GuessRead r);
 
 /// The clues of one decompressed MODL: mesh and material names per mesh, the
 /// union of the meshes' stored bounds (meshes with vertices only), and the
-/// skeleton's bone count or external rig. No vertex, index, cloth, animation,
+/// skeleton's bone count and weapon trait (weapon_trait_from_points of its bone
+/// names; names that run past the data or the work budget give no trait and change
+/// nothing else, and so do names not all read whole: a count over max_bones, or a name
+/// with no NUL before the end of the data or within the 256 bytes the extractor reads)
+/// or external rig. No vertex, index, cloth, animation,
 /// effect or material data is read; every read is bounds-checked; the walk stops at
 /// @p limits. @p tpl is the struct template (castlemist::tpl). Pure: no I/O.
 GuessRead read_guess_clues(std::span<const uint8_t> modl, const nlohmann::json& tpl, NameClues& out,

@@ -170,6 +170,11 @@ _cm_gate_selftest(datafree_report_rename_failure "datafree" 4
     --group=pass)
 set_tests_properties(gate_selftest_datafree_report_rename_failure PROPERTIES
     ENVIRONMENT "${_cm_gate_clear};CM_TEST_GATE=datafree;CM_TEST_NAME=blocked;CM_TEST_REPORT_DIR=${CMAKE_CURRENT_BINARY_DIR}/gate_selftest/blocked")
+# The gate runner clears every opt-in switch a test reads (review W1 L3): sources only.
+castlemist_add_checked_test(gate_opt_in_vars_cleared EXIT 0
+    COMMAND "${CMAKE_COMMAND}" "-DSRC=${PROJECT_SOURCE_DIR}" -P "${CMAKE_CURRENT_SOURCE_DIR}/gate_opt_in_vars.cmake")
+set_tests_properties(gate_opt_in_vars_cleared PROPERTIES TIMEOUT 60
+    PASS_REGULAR_EXPRESSION "OPT-IN OK" FAIL_REGULAR_EXPRESSION "OPT-IN FAIL")
 
 castlemist_add_test(native
     SOURCES test_native_method0.cpp test_native_atex.cpp test_native_amat.cpp test_native_pose.cpp

@@ -187,10 +187,13 @@ $dataVars = @('GW2_TEST_DAT', 'GW2_TEST_INDEX_DB', 'GW2_TEST_TEMPLATE', 'GW2_TES
 # Ghidra oracle, a frozen pair (review R26 M1). Not opt-in variables, which every gate clears.
 $optionalDataVars = @('GW2_TEST_ORACLE_EXE', 'GW2_TEST_ORACLE_TEMPLATE')
 # The opt-in runs' switches and outputs (review R25 L3: an inherited GW2_CLUE_ANALYSIS would
-# run the slow sibling analysis, and GW2_CLUE_SAMPLE_OUT write a file, in an ordinary gate run).
+# run the slow sibling analysis, and GW2_CLUE_SAMPLE_OUT write a file, in an ordinary gate run;
+# review W1 L3: GW2_WEAPON_ANALYSIS an archive-wide read, as are the GW2_LABEL64_* runs).
+# tests/gate_opt_in_vars.cmake checks that every switch a SKIP_OPT_IN reads is here.
 $optInVars = @('CM_WORLD_EXPORT_SMOKE_DIR', 'CM_WORLD_EXPORT_MEASURE', 'CM_ZONE_SAMPLES',
                'GW2_CLUE_ANALYSIS', 'GW2_CLUE_ANALYSIS_STRIDE', 'GW2_CLUE_SAMPLE_OUT',
-               'GW2_LABEL64_ANALYSIS', 'GW2_LABEL64_STRIDE', 'GW2_LABEL64_OUT')
+               'GW2_LABEL64_ANALYSIS', 'GW2_LABEL64_STRIDE', 'GW2_LABEL64_OUT',
+               'GW2_WEAPON_ANALYSIS')
 $gateVars = @('CM_TEST_GATE', 'CM_TEST_REPORT_DIR', 'CM_TEST_NAME', 'CM_TEST_ALLOW_SKIPS', 'CM_TEST_RUN_ID')
 $allowedExtra = @()
 if ($AllowDeviceSkips) { $allowedExtra += 'device' }

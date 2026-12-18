@@ -20,6 +20,10 @@
 /// GW2_CLUE_ANALYSIS=1 also measures the sibling tier over every model: the two
 /// candidate rules (SiblingRule), with and without a label (review R25 M3).
 ///
+/// Weapons, shields, bows and back items are checked by the trait of their own attach
+/// points (weapon_trait_from_points); GW2_WEAPON_ANALYSIS=1 measures that trait over
+/// every model, and against the collision manifest's asset paths.
+///
 /// Skips without a Gw2.dat; each fixture is a fileId (gw2_fixture.h).
 
 #include "gw2_fixture.h"
@@ -110,6 +114,18 @@ ex::NameClues clues_from_extractor(const castlemist::model::Model& model) {
     c.shape.meshes = static_cast<uint32_t>(model.meshes.size());
     c.shape.external_rig = model.skeleton.externalRef;
     c.shape.inline_bones = c.shape.external_rig ? 0 : static_cast<uint32_t>(model.skeleton.bones.size());
+    if (c.shape.inline_bones) {
+        // The names unshortened: the extractor reads up to 256 bytes of each, as the
+        // reader's weapon pass does. A name of 256 bytes may have been cut there, and
+        // the reader gives no trait for it (review W1b).
+        std::vector<std::string> names;
+        bool whole = true;
+        for (const castlemist::model::Bone& b : model.skeleton.bones) {
+            names.push_back(b.name);
+            whole = whole && b.name.size() < 256;
+        }
+        if (whole) c.shape.weapon_trait = ex::weapon_trait_from_points(names);
+    }
     if (any)
         for (int k = 0; k < 3; ++k) c.shape.size[k] = hi[k] - lo[k];
     return c;
@@ -123,6 +139,8 @@ std::string clue_diff(const ex::NameClues& a, const ex::NameClues& b) {
     if (a.shape.external_rig != b.shape.external_rig) return "external rig";
     if (a.shape.inline_bones != b.shape.inline_bones)
         return "bones " + std::to_string(a.shape.inline_bones) + " vs " + std::to_string(b.shape.inline_bones);
+    if (a.shape.weapon_trait != b.shape.weapon_trait)
+        return "weapon trait '" + a.shape.weapon_trait + "' vs '" + b.shape.weapon_trait + "'";
     for (int k = 0; k < 3; ++k)
         if (!(a.shape.size[k] == b.shape.size[k]) && !(a.shape.size[k] != a.shape.size[k] && b.shape.size[k] != b.shape.size[k]))
             return "size";
@@ -150,14 +168,23 @@ bool leaks_generic_token(const std::string& text) {
     return false;
 }
 
-bool valid_tier(const ex::NameGuess& g) {
+bool valid_tier(ex::NameGuess g) {
+    // A weapon trait beside a label, sibling or map guess comes last: " (bow)".
+    if (g.trait_in_text) {
+        const std::string end = " (" + g.weapon_trait + ")";
+        if (g.source == ex::GuessSource::Shape || g.text.size() <= end.size() ||
+            g.text.compare(g.text.size() - end.size(), end.size(), end) != 0)
+            return false;
+        g.text.resize(g.text.size() - end.size());
+    }
     switch (g.source) {
     case ex::GuessSource::None: return g.text.empty();
     case ex::GuessSource::Sibling: return g.text.rfind("like: ", 0) == 0;
     case ex::GuessSource::MapUsage: return g.text.rfind("prop from ", 0) == 0 || g.text.rfind("prop in ", 0) == 0;
     case ex::GuessSource::Shape:
         return g.text.find("prop") != std::string::npos || g.text.rfind("worn piece", 0) == 0 ||
-               g.text.rfind("rigged model (", 0) == 0;
+               g.text.rfind("rigged model (", 0) == 0 || g.text == "shield" || g.text == "bow" ||
+               g.text == "two-handed weapon" || g.text == "one-handed weapon" || g.text == "back item";
     case ex::GuessSource::ArtistLabel: return !g.text.empty() && g.text.size() <= 48;
     case ex::GuessSource::LabelAndSibling: {
         // "<label> (like: <name>)": a label of at most 48 bytes, a name of at most 32.
@@ -266,6 +293,76 @@ CM_TEST(name_guess_dat, rig_traits) {
         CHECK(st == ex::GuessRead::Ok);
         CHECK_EQ(got, std::string(r.trait));
     }
+}
+
+// Weapons, shields, bows and back items by their own attach points
+// (weapon_trait_from_points), and models that carry other points: checked exactly, as
+// a skeleton's points are its identity. The asset paths are the collision manifest's
+// (2026-12-17); the reader must agree with the extractor's bones. The guess shows the
+// trait as its text, beside a label, or named by the label already: the visible text
+// is checked exactly (review W1 L4), so a guess that loses its " (trait)" fails.
+CM_TEST(name_guess_dat, weapon_traits) {
+    Gw2Dat& dat = shared_dat();
+    if (!castlemist::test::gw2::ensure_template()) SKIP_NO_DATA("no struct template (set GW2_TEST_TEMPLATE)");
+    const std::shared_ptr<const nlohmann::json> tpl = castlemist::tpl::get();
+    const struct {
+        uint32_t file_id;
+        const char* trait;
+        const char* shown;  // the file's own guess, exactly
+        const char* note;
+    } models[] = {
+        {64544, "shield", "shieldvigil (shield)", "a shield: CStowBack, ShieldGrip"},
+        {3744953, "shield", "shield", "Item/Mtx/Weapon/Artisticbrilliance/Shield"},
+        {2596247, "shield", "shieldweapon", "Item/Reward/Jadetech/Shield: a listed shield compound"},
+        {1203592, "shield", "Shield Seat", "Item/Mtx/Weapon/Improvised/Shield: the whole word"},
+        {296607, "shield", "shieldebonva (shield)", "a shield outside the manifest: an owner's name after 'shield'"},
+        {61974, "bow", "bow", "a bow: BowStringTop/Mid/Bot beside RStowBack"},
+        {3709267, "bow", "wildink (bow)", "a shortbow"},
+        {3255429, "bow", "longbow", "a longbow"},
+        {60213, "two-handed weapon", "greatsword (two-handed weapon)", "a greatsword: RStowBack"},
+        {3584469, "two-handed weapon", "actionpoint (two-handed weapon)", "a greatsword whose points are actionpoint1:"},
+        {3846192, "two-handed weapon", "basecorepsph (two-handed weapon)", "a staff: LStowBack"},
+        {64549, "one-handed weapon", "swordvigil (one-handed weapon)", "a sword: LStowHip, RStowHip"},
+        {64463, "one-handed weapon", "replace (one-handed weapon)", "a dagger"},
+        {866527, "back item", "Hammer (back item)", "a back item: CStowBack alone"},
+        {340862, "", "small prop", "a bundle (Dolyak horn): ShieldGrip beside every stow point"},
+        {20824, "", "icenorn", "Creature Sonofsvanirb: holster points, 112 bones"},
+        {19999, "", "oakheart", "Creature Oakheart: holster points"},
+        {52150, "", "Big Ice Layer", "Prop Icewurm: holster points, 344 bones"},
+    };
+    int beside = 0, named = 0;
+    for (const auto& m : models) {
+        const uint32_t row = FIXTURE_ROW(dat, m.file_id, "MODL");
+        std::vector<uint8_t> bytes;
+        ex::GuessRead r = ex::read_entry_for_guess(dat.file_info.file_path, dat.mft_data_list[row], bytes);
+        ex::NameClues c;
+        if (r == ex::GuessRead::Ok) r = ex::read_guess_clues(bytes, *tpl, c);
+        const ex::NameGuess g = ex::guess_model_name(c);
+        std::printf("  %-8u %-3s bones %-4u -> '%s'  guess '%s'   [%s]\n", m.file_id, ex::guess_read_name(r),
+                    c.shape.inline_bones, c.shape.weapon_trait.c_str(), g.text.c_str(), m.note);
+        CHECK(r == ex::GuessRead::Ok);
+        CHECK(c.shape.inline_bones > 0);
+        CHECK_EQ(c.shape.weapon_trait, std::string(m.trait));
+        CHECK_EQ(g.weapon_trait, std::string(m.trait));
+        CHECK_EQ(g.text, std::string(m.shown));
+        if (*m.trait) {
+            CHECK(g.source == ex::GuessSource::Shape ? g.text == m.trait : g.trait_in_reason);
+            // Beside the label exactly when the text ends with it.
+            const std::string end = std::string(" (") + m.trait + ")";
+            const bool ends =
+                g.text.size() > end.size() && g.text.compare(g.text.size() - end.size(), end.size(), end) == 0;
+            CHECK_EQ(g.trait_in_text, ends);
+            if (g.source != ex::GuessSource::Shape) ++(ends ? beside : named);
+        }
+        CHECK(valid_tier(g));
+        if (r == ex::GuessRead::Ok) {
+            const castlemist::model::Model x = castlemist::model::Extractor(bytes, *tpl).extract();
+            CHECK_EQ(clues_from_extractor(x).shape.weapon_trait, c.shape.weapon_trait);
+        }
+    }
+    // Both kinds of label stay pinned: one the trait stands beside, one that names it.
+    CHECK(beside >= 1);
+    CHECK(named >= 1);
 }
 
 // The size caps on large models, timed: a read in flight bounds how long closing the
@@ -1246,6 +1343,138 @@ CM_TEST(index_clues_dat, label64_change_count) {
     // The same rules run on both sides, so a label changes only where the decode does (true
     // by construction; it says nothing of a rule change, which the scratch comparison counts).
     CHECK(label_changed <= decoded_differs);
+    castlemist::db::bind_archive("");
+    castlemist::db::close();
+}
+
+// The weapon trait over every model of the archive (GW2_WEAPON_ANALYSIS=1; the
+// figures in docs/research/gw2-armor-skins-and-dyes.md): how many models get each
+// trait and how the file's own guess shows it (as the shape text, beside a label, or
+// in a label that already names it), and against the collision manifest's asset
+// paths, which trait each weapon kind gets ("Item/.../Greatsword/..."; the folder
+// names the kind). Manifest models with a skeleton of their own are also read with
+// the extractor, to count the skeletons whose holster points hold back a trait their
+// stow points would give. Back items are listed by bone count, the large skeletons
+// one by one from the largest, to see that no creature or body gets the trait.
+// A diagnostic: it prints and asserts only that models were read. "In a label that
+// names it" counts a guess whose reason names the trait and whose text does not end
+// with it; weapon_traits checks the visible text (review W1 L4).
+CM_TEST(index_clues_dat, weapon_trait_analysis) {
+    const char* on = std::getenv("GW2_WEAPON_ANALYSIS");
+    if (!on || std::strcmp(on, "1") != 0) SKIP_OPT_IN("set GW2_WEAPON_ANALYSIS=1 to measure the weapon trait");
+    Gw2Dat& dat = shared_dat();
+    if (!castlemist::test::gw2::ensure_template()) SKIP_NO_DATA("no struct template (set GW2_TEST_TEMPLATE)");
+    const std::shared_ptr<const nlohmann::json> tpl = castlemist::tpl::get();
+    if (!open_clue_index(dat)) SKIP_NO_DATA("GW2_TEST_INDEX_DB has no clue tables (built before them: rebuild it)");
+    std::map<uint32_t, std::string> paths;
+    castlemist::db::load_model_asset_paths([&](uint32_t b, const char* p) { paths.emplace(b, p); });
+    // The weapon kind a manifest path names: the last folder that is one, for "Item" paths.
+    auto kind_of = [](const std::string& p) -> std::string {
+        const char sep = char(92);  // the manifest's path separator
+        std::vector<std::string> dirs;
+        for (size_t a = 0, e; (e = p.find(sep, a)) != std::string::npos; a = e + 1) dirs.push_back(p.substr(a, e - a));
+        if (dirs.empty() || dirs[0] != "Item") return dirs.empty() ? "(none)" : "other: " + dirs[0];
+        static const char* kinds[] = {"Axe", "Dagger", "Mace", "Pistol", "Scepter", "Sword", "Focus", "Shield",
+                                      "Torch", "Warhorn", "Greatsword", "Hammer", "Longbow", "Shortbow", "Bow",
+                                      "Rifle", "Staff", "Spear", "Speargun", "Harpoon", "Trident", "Back"};
+        for (auto it = dirs.rbegin(); it != dirs.rend(); ++it)
+            for (const char* k : kinds)
+                if (*it == k) return k;
+        if (std::find(dirs.begin(), dirs.end(), "Bundle") != dirs.end()) return "item: bundle";
+        return "item: other";
+    };
+    const std::vector<uint32_t> models = castlemist::db::query_base_ids("", "MODL", 0, false, false, 1000000);
+    std::map<std::string, int> traits, as_shape, beside, named, statuses;
+    std::map<std::string, int> back_bones;  // back items by bone count
+    std::vector<std::pair<uint32_t, std::string>> back_large;  // back items with 20 or more bones
+    std::map<std::string, std::map<std::string, int>> by_kind;
+    int own_skeleton = 0, held_back = 0, manifest_read = 0;
+    const auto t0 = Clock::now();
+    for (uint32_t b : models) {
+        if (b == 0 || b > dat.mft_data_list.size()) continue;
+        std::vector<uint8_t> bytes;
+        ex::GuessRead r = ex::read_entry_for_guess(dat.file_info.file_path, dat.mft_data_list[b - 1], bytes);
+        ex::NameClues c;
+        if (r == ex::GuessRead::Ok) r = ex::read_guess_clues(bytes, *tpl, c);
+        ++statuses[ex::guess_read_name(r)];
+        if (r != ex::GuessRead::Ok) continue;
+        if (c.shape.inline_bones) ++own_skeleton;
+        ++traits[c.shape.weapon_trait.empty() ? "(none)" : c.shape.weapon_trait];
+        // How the file's own guess shows it (the index's siblings and maps, not read
+        // here, can outrank a shape guess; the trait then stands beside them).
+        const auto p = paths.find(b);
+        if (!c.shape.weapon_trait.empty()) {
+            const ex::NameGuess g = ex::guess_model_name(c);
+            if (g.source == ex::GuessSource::Shape && g.text == c.shape.weapon_trait) ++as_shape[c.shape.weapon_trait];
+            else if (g.trait_in_text) ++beside[c.shape.weapon_trait];
+            else if (g.trait_in_reason) ++named[c.shape.weapon_trait];
+            if (c.shape.weapon_trait == "back item") {
+                const uint32_t n = c.shape.inline_bones;
+                ++back_bones[n == 1 ? "1" : n < 5 ? "2-4" : n < 20 ? "5-19" : n < 100 ? "20-99" : "100+"];
+                if (n >= 20)
+                    back_large.emplace_back(n, std::to_string(b) + " (" + std::to_string(n) + " bones) '" + g.text +
+                                                   "' " + (p == paths.end() ? std::string() : p->second));
+            }
+        }
+        if (p == paths.end()) continue;
+        ++by_kind[kind_of(p->second)][c.shape.weapon_trait.empty() ? "-" : c.shape.weapon_trait];
+        if (!c.shape.inline_bones || !c.shape.weapon_trait.empty()) continue;
+        ++manifest_read;
+        const castlemist::model::Model x = castlemist::model::Extractor(bytes, *tpl).extract();
+        std::vector<std::string> names;
+        bool holster = false;
+        for (const castlemist::model::Bone& bone : x.skeleton.bones) {
+            std::string l = bone.name;
+            for (char& ch : l) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+            if (l.find("holster") != std::string::npos) holster = true;
+            else names.push_back(bone.name);
+        }
+        if (holster && !ex::weapon_trait_from_points(names).empty()) {
+            ++held_back;
+            std::printf("  held back by holster points: baseId %u %s -> '%s'\n", b, p->second.c_str(),
+                        ex::weapon_trait_from_points(names).c_str());
+        }
+    }
+    std::printf("\n  %zu MODL entries in %.0f s; reads:", models.size(), ms_since(t0) / 1000.0);
+    for (const auto& [k, n] : statuses) std::printf(" %s %d,", k.c_str(), n);
+    std::printf("\n  %d read models have a skeleton of their own; weapon traits:\n", own_skeleton);
+    int shown_before = 0, shown_after = 0, with_trait = 0;
+    for (const auto& [k, n] : traits) {
+        std::printf("    %7d %s", n, k.c_str());
+        if (k != "(none)") {
+            std::printf(" (the guess without index clues shows it: as the shape %d, beside a label %d, "
+                        "in a label that names it %d)",
+                        as_shape[k], beside[k], named[k]);
+            with_trait += n;
+            shown_before += as_shape[k];
+            shown_after += as_shape[k] + beside[k] + named[k];
+        }
+        std::printf("\n");
+    }
+    std::printf("  %d models with a trait; the guess shows it for %d as the shape text, for %d in all\n", with_trait,
+                shown_before, shown_after);
+    std::printf("  back items by bone count:");
+    for (const auto& [k, n] : back_bones) std::printf(" %s: %d,", k.c_str(), n);
+    std::printf("\n");
+    // Largest first (then by baseId), so the 40 shown always hold the maximum.
+    std::sort(back_large.begin(), back_large.end(),
+              [](const auto& a, const auto& b) { return a.first != b.first ? a.first > b.first : a.second < b.second; });
+    size_t over_340 = 0;
+    for (const auto& e : back_large) over_340 += e.first > 340;
+    std::printf("  %zu back items with 20 or more bones, %zu with more than 340; the largest: %s\n", back_large.size(),
+                over_340, back_large.empty() ? "-" : back_large.front().second.c_str());
+    for (size_t i = 0; i < back_large.size() && i < 40; ++i)
+        std::printf("    back item with a large skeleton: baseId %s\n", back_large[i].second.c_str());
+    if (back_large.size() > 40) std::printf("    ... and %zu more\n", back_large.size() - 40);
+    std::printf("  by the collision manifest's weapon kind (%zu paths):\n", paths.size());
+    for (const auto& [k, row] : by_kind) {
+        std::printf("    %-16s", k.c_str());
+        for (const auto& [t, n] : row) std::printf("  %s %d", t.c_str(), n);
+        std::printf("\n");
+    }
+    std::printf("  %d manifest models with a skeleton and no trait re-read; %d held back by holster points\n",
+                manifest_read, held_back);
+    CHECK(statuses["ok"] > 0);
     castlemist::db::bind_archive("");
     castlemist::db::close();
 }

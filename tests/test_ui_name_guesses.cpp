@@ -496,6 +496,19 @@ CM_TEST(name_guess_worker, worker_and_selection_agree_on_shared_and_absent_slots
     rig.skel = true;
     rig.bones = {"bone:Pelvis", "bone:Beard01"};
     const std::vector<uint8_t> rig_bytes = tg::ModlBuilder::build(rig);
+    // A weapon: the trait comes from the model's own attach points, in the same read.
+    tg::ModelSpec w;
+    w.meshes = {mesh("polysurface", "AmatShader1", 0)};
+    w.skel = true;
+    w.bones = {"actionpoint:FXTip", "actionpoint:RGripHand", "actionpoint:LStowHip", "actionpoint:RStowHip"};
+    std::vector<uint8_t> weapon = tg::ModlBuilder::build(w);
+    // A weapon with a poor label, which outranks the shape: the trait stands beside it.
+    w.meshes = {mesh("replace", "AmatShader1", 0)};
+    std::vector<uint8_t> labelled_weapon = tg::ModlBuilder::build(w);
+    // A back item: CStowBack alone.
+    w.meshes = {mesh("polysurface", "AmatShader1", 0)};
+    w.bones = {"actionpoint:FXTip", "actionpoint:CStowBack"};
+    std::vector<uint8_t> back_item = tg::ModlBuilder::build(w);
 
     auto tpl = std::make_shared<const nlohmann::json>(tg::mini_template());
     std::string trait;
@@ -503,7 +516,7 @@ CM_TEST(name_guess_worker, worker_and_selection_agree_on_shared_and_absent_slots
     CHECK_EQ(trait, std::string("male body"));
 
     // The worker's job reader and the selection, on the same bytes.
-    for (const auto* bytes : {&shared, &absent, &worn}) {
+    for (const auto* bytes : {&shared, &absent, &worn, &weapon, &labelled_weapon, &back_item}) {
         const GuessResult worker = guess_from_bytes(7, *bytes, *tpl);
         CHECK(worker.status == ex::GuessRead::Ok);
         GuessStore list;  // the worker's result reaches the list
@@ -526,6 +539,19 @@ CM_TEST(name_guess_worker, worker_and_selection_agree_on_shared_and_absent_slots
     }
     CHECK_EQ(guess_from_bytes(1, shared, *tpl).guess.text, std::string("Kite City Boat"));
     CHECK_EQ(guess_from_bytes(1, absent, *tpl).guess.text, std::string("ballooncrate"));
+    const GuessResult wr = guess_from_bytes(1, weapon, *tpl);
+    CHECK_EQ(wr.guess.text, std::string("one-handed weapon"));
+    CHECK(wr.guess.source == ex::GuessSource::Shape);
+    // The index's clues rank around it as around any shape guess: none keeps it, and
+    // the trait stands beside a map guess that outranks it.
+    CHECK_EQ(ex::guess_with_index_clues(wr.guess, {}, {}).text, std::string("one-handed weapon"));
+    CHECK_EQ(ex::guess_with_index_clues(wr.guess, {}, {ex::GuessMap{"Lion's Arch", true, 1}}).text,
+             std::string("prop from Lion's Arch (one-handed weapon)"));
+    const GuessResult lw = guess_from_bytes(1, labelled_weapon, *tpl);
+    CHECK_EQ(lw.guess.text, std::string("replace (one-handed weapon)"));
+    CHECK(lw.guess.source == ex::GuessSource::ArtistLabel);
+    CHECK(lw.guess.reason.find("show a one-handed weapon") != std::string::npos);
+    CHECK_EQ(guess_from_bytes(1, back_item, *tpl).guess.text, std::string("back item"));
 }
 
 // ---- M6: a job carries its epoch's template
@@ -784,6 +810,51 @@ CM_TEST(name_guess_clues, the_store_keeps_pending_clues_and_resolves_them_later)
     s.mark_queued(22);
     CHECK(s.finish(labelled(22, "lamp", asked({share(900, 2, {21})})), {}));
     CHECK_EQ(s.find(22)->text, std::string("lamp"));
+}
+
+// A weapon's trait stands beside the index's clues too, in the list and the selection,
+// also once a pending sibling name resolves.
+CM_TEST(name_guess_clues, a_weapon_trait_stands_beside_index_clues) {
+    tg::ModelSpec w;
+    tg::MeshSpec m;
+    m.mesh_name = "replace";
+    m.material_name = "AmatShader1";
+    w.meshes = {m};
+    w.skel = true;
+    w.bones = {"actionpoint:RGripHand", "actionpoint:RStowBack"};
+    const std::vector<uint8_t> labelled = tg::ModlBuilder::build(w);
+    w.meshes[0].mesh_name = "polysurface";
+    const std::vector<uint8_t> bare = tg::ModlBuilder::build(w);
+    const auto tpl = std::make_shared<const nlohmann::json>(tg::mini_template());
+
+    GuessStore s;
+    FakeNames f = scene();
+    f.names.erase({66, 8});
+    f.names.erase({35, 9});
+    auto resolve = [&](const IndexClues& c) { return resolve_index_clues(c, f.seam()); };
+    GuessResult lr = guess_from_bytes(20, labelled, *tpl);
+    lr.clues = asked({share(900, 2, {21})});
+    s.mark_queued(20);
+    CHECK(s.finish(lr, {}, resolve));
+    CHECK_EQ(s.find(20)->text, std::string("replace (two-handed weapon)"));
+    CHECK_EQ(s.pending(), size_t(1));
+    f.names[{66, 8}] = "Warden Coat";
+    f.names[{35, 9}] = "Warden Coat";
+    CHECK(s.retry_pending(20, resolve));
+    CHECK_EQ(s.find(20)->text, std::string("replace (like: Warden Coat) (two-handed weapon)"));
+    CHECK(s.find(20)->source == ex::GuessSource::LabelAndSibling);
+
+    // No label: the shape names it, then a map outranks the shape with the trait beside it.
+    GuessResult br = guess_from_bytes(21, bare, *tpl);
+    CHECK_EQ(br.guess.text, std::string("two-handed weapon"));
+    br.clues = asked({}, {{30, 3}});
+    s.mark_queued(21);
+    CHECK(s.finish(br, {}, resolve));
+    CHECK_EQ(s.find(21)->text, std::string("prop from Lion's Arch (two-handed weapon)"));
+    // The selection agrees.
+    GuessStore sel;
+    CHECK(sel.select(br, {}, resolve));
+    CHECK_EQ(sel.find(21)->text, s.find(21)->text);
 }
 
 // The selected model's result arrives with its clues: a row showing a sibling keeps it;

@@ -1,6 +1,7 @@
 /// @file
 /// @brief The bounded MODL reader behind name guesses (name_guess.h): mesh and
-///        material names, stored mesh bounds and skeleton traits, and nothing else.
+///        material names, stored mesh bounds and skeleton traits (a rig's body, a
+///        model's weapon attach points), and nothing else.
 ///
 /// The list asks for a guess whenever a model row scrolls into view, so this reads
 /// archive entries nobody chose to open. It therefore does not run the model
@@ -127,12 +128,28 @@ public:
         }
         out.shape.external_rig = s.external_ref;
         out.shape.inline_bones = s.external_ref ? 0 : s.bone_count;
+        // The skeleton's own attach points -> the weapon trait. Read after the bone
+        // count, so a model whose names run past the data or the work budget keeps
+        // the clues above, as before names were read, and only loses the trait. So
+        // does one whose names were not all read whole (more bones than the cap, a
+        // name with no NUL before the end of the data or within the 256 bytes the
+        // extractor reads): the unread bytes could hold the Holster point that vetoes
+        // the trait (review W1 M2, W1b).
+        if (out.shape.inline_bones) {
+            Skeleton named;
+            try {
+                read_skeleton(named, true, kWholeNameCap);
+                if (named.all_names) out.shape.weapon_trait = weapon_trait_from_points(named.bone_names);
+            } catch (const Stop& stop) {
+                if (stop.why != GuessRead::Malformed && stop.why != GuessRead::OverBudget) throw;
+            }
+        }
     }
 
     // SKEL bone names -> the rig trait.
     void read_rig(std::string& trait) {
         Skeleton s;
-        read_skeleton(s, true);
+        read_skeleton(s, true, 64);
         trait = rig_trait_from_bones(s.bone_names);
     }
 
@@ -260,7 +277,13 @@ private:
         uint32_t external_ref = 0;
         uint32_t bone_count = 0;
         std::vector<std::string> bone_names;
+        // Every name was read whole: the count was under the cap and every name ended
+        // in its NUL within the bytes read (read with names only).
+        bool all_names = true;
     };
+    // The bytes of a bone name the weapon pass reads, as the extractor's readCStr()
+    // (gw2model.hpp): a name without its NUL in them is not known whole.
+    static constexpr size_t kWholeNameCap = 256;
 
     // ---- checked reads
 
@@ -305,13 +328,15 @@ private:
             throw Stop{GuessRead::Malformed};
         return static_cast<size_t>(static_cast<int64_t>(p) + off);
     }
-    // A C string at p: up to the first NUL, `cap` bytes or the end of the data.
-    std::string cstring(size_t p, size_t cap) {
+    // A C string at p: up to the first NUL, `cap` bytes or the end of the data. With
+    // @p whole, whether its NUL came first (else the string may go on).
+    std::string cstring(size_t p, size_t cap, bool* whole = nullptr) {
         need(p, 1);
         const size_t limit = std::min(n_ - p, cap);
         const void* nul = std::memchr(d_ + p, 0, limit);
         const size_t len = nul ? static_cast<size_t>(static_cast<const uint8_t*>(nul) - (d_ + p)) : limit;
         spend(1 + len / 64);
+        if (whole) *whole = nul != nullptr;
         return std::string(reinterpret_cast<const char*>(d_ + p), len);
     }
 
@@ -515,7 +540,9 @@ private:
 
     // ---- SKEL
 
-    void read_skeleton(Skeleton& s, bool names) {
+    // With @p names, each bone name too, up to @p name_cap bytes; all_names says
+    // whether every one was read whole.
+    void read_skeleton(Skeleton& s, bool names, size_t name_cap = 0) {
         const Chunk* c = find("SKEL");
         if (!c) return;
         const std::string root = chunk_type(*c);
@@ -541,19 +568,23 @@ private:
         const std::string bone_type = element_struct(*bf->def);
         const uint64_t stride = bone_type.empty() ? 0 : type_size(bone_type);
         if (!stride) return;
-        uint32_t count = u32(gs + bf->offset);
+        const uint32_t declared = u32(gs + bf->offset);
         const size_t base = follow(gs + bf->offset + 4);
-        if (!base || !count) return;
-        count = std::min(count, lim_.max_bones);  // the extractor reads at most 4096 too
+        if (!base || !declared) return;
+        const uint32_t count = std::min(declared, lim_.max_bones);  // the extractor reads at most 4096 too
         need(base, static_cast<uint64_t>(count) * stride);
         s.bone_count = count;
         if (!names) return;
+        s.all_names = declared <= lim_.max_bones;
         const Field* nf = field(bone_type, "Name");
         if (!nf) return;
         s.bone_names.reserve(count);
         for (uint32_t i = 0; i < count; ++i)
-            if (const size_t at = follow(base + static_cast<size_t>(i) * stride + nf->offset))
-                s.bone_names.push_back(cstring(at, 64));
+            if (const size_t at = follow(base + static_cast<size_t>(i) * stride + nf->offset)) {
+                bool whole = false;
+                s.bone_names.push_back(cstring(at, name_cap, &whole));
+                if (!whole) s.all_names = false;
+            }
     }
 
     // The extractor's decodeFilenameAt(): a "filename" field -> fileId (0 = none).

@@ -205,6 +205,85 @@ Self-rigged back items (Mawdrey) hang from the shared root with their own
 bones and an `actionpoint:CStowBack`, which goes on the race skeleton's
 `actionpoint:CHolsterBack`.
 
+**Which points which models carry (measured 2026-12-17).** The points are
+bones of the model's own inline skeleton (SKEL `skeletonData` -> granny
+`Skeleton.Bones[].Name`, the same names the extractor reads); no other MODL
+field holds them. Over the 9,252 models the collision manifests give an asset
+path to, the weapon kind taken from the path's folder (`Item\...\Greatsword\...`)
+against the points the model carries:
+
+| Kind (models) | Points |
+|---|---|
+| Axe, Dagger, Mace, Pistol, Sword, Scepter, Focus, Torch, Warhorn (183) | `RGripHand`, `LStowHip` and/or `RStowHip` |
+| Greatsword, Hammer, Staff, Spear, Rifle, Speargun, Harpoon (113) | `RGripHand`, `LStowBack` and/or `RStowBack` |
+| Bow, Shortbow, Longbow (37) | `BowStringTop`, `BowStringMid`, `BowStringBot` and `RStowBack` |
+| Shield (20) | `ShieldGrip` and `CStowBack` only |
+| Back (12) | `CStowBack` only |
+| Creature (29 of the 137 readable; 140 paths, 2 without meshes, 1 over the size cap), Cinema, some Effect and Prop models | `L/R/CHolsterBack`, `L/RHolsterHip`: the wearer's points |
+
+Most also carry `FXTip`. The names are always `actionpoint:` plus one side
+letter, except one greatsword (fileId 3584469) whose points are
+`actionpoint1:...`. No weapon carries a `Holster` point, and no manifest model
+with a Holster point carries a point that would give it a weapon trait. Two rifles and one warhorn carry every
+L/R grip and stow point; bundles (environment weapons) carry every point,
+`ShieldGrip` included.
+
+So `weapon_trait_from_points()` (`name_guess.h`) reads, first rule first: any
+Holster point -> none (a wearer); `ShieldGrip` -> shield, unless an L/R stow point
+sits beside it (a bundle: none); `BowString*` -> bow; `L/RStowBack` -> two-handed
+weapon (`CStowBack` is a back item's or a shield's, not a weapon's);
+`L/RStowHip` -> one-handed weapon; `CStowBack` with none of those -> back item.
+A stow without its L or R (`StowBack`, `StowHip`, `CStowHip`; no retail weapon
+carries one) is no stow. The reader classifies only a skeleton whose names it read
+in full: one with more bones than its 4,096 cap, or whose last name the end of the
+data cuts off, gets no trait, as an unread name could be the Holster point that
+vetoes it. Neither rule changed any count below. On the manifest's 353 weapons, shields and bows it is right for 352; the warhorn
+with every point reads as two-handed. All 12 back items read as back items; the
+137 creatures, 4 player and 4 mount models get none.
+
+Over the whole archive (201,165 MODL entries; 177,954 read, 135,936 of them with
+a skeleton of their own): 4,228 one-handed weapons, 2,698 two-handed, 830 bows,
+437 shields and 624 back items. Elsewhere in the manifest the back item trait falls
+on 4 Effect, 3 Prop, 1 bundle and 1 other Item model, and on none of the
+Creature, Player or Mount models. 381 back items have 20 or more bones and 9 more
+than 340. The largest are baseId 565556 (1,075 bones, label "rtalltail"; fileIds
+2314142 and 2871835) and 592304 (1,073, "bird"), then wings of 405 to 480 bones.
+Both of the largest have inline skeletons with `actionpoint:CStowBack`, re-read
+with the full extractor. The rest of the large ones read as wings, gliders, stowed
+dragons and plushies, not creatures.
+
+The reader caps a model's entry at 8 MiB. Of the 84 entries over that cap, only
+572199 (fileIds 2472111 and 2871784; 761 bones, `CStowBack`) gets a trait from its
+own bytes. Its list row shows the index-only guess, and its selection shows
+"foxh (back item)" from the bytes the preview holds. This cap predates the trait.
+
+A label outranks the shape guess for most of them, so at first the file's own
+clues showed the trait for only 1,106, 827, 402 and 225 of the four weapon
+traits (2,560 of 8,193; the bow and shield counts include labels that are just
+"bow" or "shield"). The trait now stands beside a label, sibling or map guess
+("greatsword (two-handed weapon)"), unless the text already holds its key word
+("longbow", "Shield Rim"). Short key words count only as whole words or listed
+compounds: bow, bows, longbow(s) and shortbow(s); back, backpack(s) and
+backpiece(s); shield, shields, shieldmesh and shieldweapon. So "rainbow",
+"background", "shieldless" and "shieldebonva" keep the trait beside them. Every one
+of the 8,817 models with a trait shows it in the file's own guess (measured
+2026-12-17, after the whole-word rule):
+
+| Trait | As the shape text | Beside a label | In a label that names it | Total |
+|---|---:|---:|---:|---:|
+| One-handed weapon | 1,106 | 3,122 | 0 | 4,228 |
+| Two-handed weapon | 827 | 1,871 | 0 | 2,698 |
+| Bow | 284 | 352 | 194 | 830 |
+| Shield | 138 | 192 | 107 | 437 |
+| Back item | 134 | 442 | 48 | 624 |
+| **Total** | **2,489** | **5,979** | **349** | **8,817** |
+
+The "In a label that names it" column counts guesses whose reason names the trait
+and whose text does not end with it. The index's siblings and maps keep the trait beside them too.
+`index_clues_dat.weapon_trait_analysis` (`GW2_WEAPON_ANALYSIS=1`) repeats the
+measurement. It is a diagnostic. `name_guess_dat.weapon_traits` checks the exact
+visible text of 18 pinned models.
+
 ## 6. Character looks: faces, hair, skin and hair colours (measured 2026-10-05)
 
 The GW2 API exposes no appearance (no face, hair, colours); neither does

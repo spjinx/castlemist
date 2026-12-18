@@ -710,6 +710,15 @@ NameGuess from_shape(const ModelShape& s) {
         g.reason += dims;
         return g;
     }
+    // Weapon attach points name what the model is, whatever its bone count (a weapon
+    // with animated parts has more than 20).
+    if (s.inline_bones && !s.weapon_trait.empty()) {
+        g.text = s.weapon_trait;
+        g.reason = "the attach points of its own skeleton (" + std::to_string(s.inline_bones) +
+                   (s.inline_bones == 1 ? " bone" : " bones") + ") show a " + s.weapon_trait;
+        g.reason += dims;
+        return g;
+    }
     // In the 602-model sample, 440 had meshes and a skeleton of their own: half had
     // 1 bone, 90% fewer than 18. The 41 with 20 or more mix creatures (207, 146, 61
     // bones) with capes, cloth and effects, so the text says "rigged", not "creature".
@@ -726,6 +735,88 @@ NameGuess from_shape(const ModelShape& s) {
                                          " of its own, too few for a character";
     g.reason += dims;
     return g;
+}
+
+// The trait a guess may stand beside: one read from the model's own skeleton, as
+// from_shape() reads it (a worn piece's skeleton is its rig's).
+const std::string& own_weapon_trait(const ModelShape& s) {
+    static const std::string none;
+    return s.known && s.inline_bones ? s.weapon_trait : none;
+}
+
+// The text already says what the trait would. The two-handed / one-handed spellings
+// match anywhere in any letter case; the short key words match a whole word (a run of
+// letters) or a listed compound only, so "rainbow", "elbow", "background" and
+// "shieldless" do not hide the trait while "Verdant Bow", "longbow" and "Shield Rim" do.
+// The shield compounds are those retail mesh labels hold with a generic word after
+// "shield" (2026-12-17); one with an owner's name ("shieldebonva") keeps the trait.
+bool names_trait(const std::string& text, const std::string& trait) {
+    const std::string l = lower(text);
+    std::vector<std::string> words;
+    for (size_t i = 0; i < l.size();) {
+        if (l[i] < 'a' || l[i] > 'z') { ++i; continue; }
+        size_t j = i;
+        while (j < l.size() && l[j] >= 'a' && l[j] <= 'z') ++j;
+        words.push_back(l.substr(i, j - i));
+        i = j;
+    }
+    const auto any_word = [&](std::initializer_list<std::string_view> forms) {
+        for (const std::string& w : words)
+            for (std::string_view f : forms)
+                if (w == f) return true;
+        return false;
+    };
+    if (trait == "shield") return any_word({"shield", "shields", "shieldmesh", "shieldweapon"});
+    if (trait == "bow")
+        return any_word({"bow", "bows", "longbow", "longbows", "shortbow", "shortbows"});
+    if (trait == "back item")
+        return any_word({"back", "backpack", "backpacks", "backpiece", "backpieces"});
+    if (trait == "two-handed weapon")
+        return l.find("two-handed") != std::string::npos || l.find("twohanded") != std::string::npos ||
+               l.find("two handed") != std::string::npos;  // material labels split words
+    if (trait == "one-handed weapon")
+        return l.find("one-handed") != std::string::npos || l.find("onehanded") != std::string::npos ||
+               l.find("one handed") != std::string::npos;
+    return l.find(lower(trait)) != std::string::npos;
+}
+
+std::string trait_reason(const std::string& trait) {
+    return "; the attach points of its own skeleton show a " + trait;
+}
+
+// A label, sibling or map guess with the weapon trait beside it: "greatsword blade
+// (two-handed weapon)". The shape guess already is the trait; no guess stays none.
+NameGuess with_weapon_trait(NameGuess g, const std::string& trait) {
+    g.weapon_trait = trait;
+    if (trait.empty() || g.empty() || g.source == GuessSource::Shape || g.source == GuessSource::None) return g;
+    if (!names_trait(g.text, trait)) {
+        g.text += " (" + trait + ")";
+        g.trait_in_text = true;
+    }
+    g.reason += trait_reason(trait);
+    g.trait_in_reason = true;
+    return g;
+}
+
+// with_weapon_trait() undone; the trait itself is kept. A reason a caller cleared
+// (a pending guess's) stays empty.
+NameGuess without_weapon_trait(NameGuess g) {
+    auto cut = [](std::string& s, const std::string& end) {
+        if (s.size() >= end.size() && s.compare(s.size() - end.size(), end.size(), end) == 0)
+            s.resize(s.size() - end.size());
+    };
+    if (g.trait_in_text) cut(g.text, " (" + g.weapon_trait + ")");
+    if (g.trait_in_reason) cut(g.reason, trait_reason(g.weapon_trait));
+    g.trait_in_text = g.trait_in_reason = false;
+    return g;
+}
+
+NameGuess guess_without_trait(const NameClues& clues) {
+    if (NameGuess g = from_labels(clues.material_names, clues.mesh_names); !g.empty())
+        return label_with_sibling(g, clues.siblings);
+    if (NameGuess g = from_siblings(clues.siblings, kSiblingRule); !g.empty()) return g;
+    if (NameGuess g = from_maps(clues.maps, clues.map_total, clues.map_total_capped); !g.empty()) return g;
+    return from_shape(clues.shape);
 }
 
 } // namespace
@@ -768,21 +859,21 @@ MeshLabel mesh_label_info(std::string_view raw) {
 }
 
 NameGuess guess_model_name(const NameClues& clues) {
-    if (NameGuess g = from_labels(clues.material_names, clues.mesh_names); !g.empty())
-        return label_with_sibling(g, clues.siblings);
-    if (NameGuess g = from_siblings(clues.siblings, kSiblingRule); !g.empty()) return g;
-    if (NameGuess g = from_maps(clues.maps, clues.map_total, clues.map_total_capped); !g.empty()) return g;
-    return from_shape(clues.shape);
+    return with_weapon_trait(guess_without_trait(clues), own_weapon_trait(clues.shape));
 }
 
 NameGuess guess_with_index_clues(const NameGuess& file_guess, const std::vector<GuessSibling>& siblings,
                                  const std::vector<GuessMap>& maps, uint32_t map_total, bool map_total_capped) {
-    if (file_guess.source == GuessSource::ArtistLabel) return label_with_sibling(file_guess, siblings);
-    if (file_guess.source == GuessSource::Sibling || file_guess.source == GuessSource::LabelAndSibling)
-        return file_guess;
-    if (NameGuess g = from_siblings(siblings, kSiblingRule); !g.empty()) return g;
-    if (NameGuess g = from_maps(maps, map_total, map_total_capped); !g.empty()) return g;
-    return file_guess;
+    // Ranked as guess_without_trait() ranks, then the trait beside it as guess_model_name().
+    const NameGuess file = without_weapon_trait(file_guess);
+    auto ranked = [&]() -> NameGuess {
+        if (file.source == GuessSource::ArtistLabel) return label_with_sibling(file, siblings);
+        if (file.source == GuessSource::Sibling || file.source == GuessSource::LabelAndSibling) return file;
+        if (NameGuess g = from_siblings(siblings, kSiblingRule); !g.empty()) return g;
+        if (NameGuess g = from_maps(maps, map_total, map_total_capped); !g.empty()) return g;
+        return file;
+    };
+    return with_weapon_trait(ranked(), file_guess.weapon_trait);
 }
 
 bool sibling_passes(const GuessSibling& s, SiblingRule rule) {
@@ -828,6 +919,47 @@ std::string rig_trait_from_bones(const std::vector<std::string>& bone_names) {
     }
     if (female != male) return female ? "female body" : "male body";
     if (tail) return "tail";
+    return {};
+}
+
+std::string weapon_trait_from_points(const std::vector<std::string>& point_names) {
+    bool shield = false, bow = false, back = false, hip = false, holster = false, centre_back = false;
+    for (const std::string& p : point_names) {
+        const std::string low = lower(p);
+        std::string_view l = low;
+        // "actionpoint:", "actionpoint1:" (one retail greatsword, 3584469) or "bone:".
+        if (l.rfind("actionpoint", 0) == 0) {
+            size_t at = 11;
+            while (at < l.size() && l[at] >= '0' && l[at] <= '9') ++at;
+            if (at < l.size() && l[at] == ':') l.remove_prefix(at + 1);
+        } else if (l.rfind("bone:", 0) == 0) {
+            l.remove_prefix(5);
+        }
+        // One optional side letter: l, r or c (centre).
+        const char side = l.empty() ? '\0' : l[0];
+        const std::string_view rest = side == 'l' || side == 'r' || side == 'c' ? l.substr(1) : l;
+        const bool lr = side == 'l' || side == 'r';
+        bow |= l.rfind("bowstring", 0) == 0;  // BowStringTop, BowStringMid, BowStringBot
+        shield |= l == "shieldgrip";
+        // The weapon stows are L or R only, as on every retail weapon. CStowBack is not
+        // a two-handed weapon's: back items carry it alone, shields beside ShieldGrip.
+        // A stow without an L or R (StowBack, StowHip, CStowHip) gives nothing.
+        back |= lr && rest == "stowback";
+        centre_back |= side == 'c' && rest == "stowback";
+        hip |= lr && rest == "stowhip";
+        holster |= rest.rfind("holster", 0) == 0;
+    }
+    // A skeleton with holster points is the wearer's (race and creature skeletons carry
+    // L/R/CHolsterBack and L/RHolsterHip, where weapons go), never a weapon.
+    if (holster) return {};
+    // Shields carry ShieldGrip and CStowBack only; bundles (environment weapons) carry
+    // ShieldGrip beside every L/R stow point, and fit no one slot.
+    if (shield) return back || hip ? std::string() : "shield";
+    if (bow) return "bow";  // bows also carry RStowBack
+    if (back) return "two-handed weapon";
+    if (hip) return "one-handed weapon";
+    // Back items carry CStowBack and no other weapon point (all 12 the manifest names).
+    if (centre_back) return "back item";
     return {};
 }
 

@@ -93,6 +93,7 @@ struct ModelSpec {
     std::vector<std::string> bones;     // inline skeleton bone names
     uint32_t declared_meshes = 0;       // 0 = meshes.size(); else written as the mesh count
     uint32_t declared_bones = 0;        // 0 = bones.size()
+    bool last_bone_at_end = false;      // the last bone name ends the file, without its NUL
 };
 
 /// Builds a whole PF/MODL file: header, GEOM chunk, optional SKEL and ROOT chunks.
@@ -163,6 +164,7 @@ public:
         }
         w.end_chunk(c);
 
+        size_t last_name_slot = 0;
         if (m.skel) {
             c = w.begin_chunk("SKEL", 1);
             const size_t root2 = w.zeros(16);  // TSkel: skeletonData ptr, fileReference ptr
@@ -186,11 +188,17 @@ public:
                 w.put32(gs + 8, m.declared_bones ? m.declared_bones : bn);
                 const size_t bones = w.zeros(76 * std::max<uint32_t>(bn, 1));  // Name 8, Parent 4, 4x float4 64
                 w.ptr(gs + 12, bones);
-                for (uint32_t i = 0; i < bn; ++i) w.ptr(bones + 76 * i, w.cstr(m.bones[i]));
+                const uint32_t in_chunk = m.last_bone_at_end && bn ? bn - 1 : bn;
+                for (uint32_t i = 0; i < in_chunk; ++i) w.ptr(bones + 76 * i, w.cstr(m.bones[i]));
+                if (in_chunk < bn) last_name_slot = bones + 76 * in_chunk;
             }
             w.end_chunk(c);
             c = w.begin_chunk("ROOT", 1);
             w.u32(0);
+            if (last_name_slot) {  // the last chunk, and so the file, ends inside the name
+                w.ptr(last_name_slot, w.b.size());
+                for (char ch : m.bones.back()) w.u8(static_cast<uint8_t>(ch));
+            }
             w.end_chunk(c);
         }
         return w.b;

@@ -11,6 +11,7 @@
 #include <algorithm>
 #include <limits>
 #include <string>
+#include <tuple>
 #include <vector>
 
 using castlemist::extract::GuessSource;
@@ -19,6 +20,7 @@ using castlemist::extract::material_label;
 using castlemist::extract::mesh_label;
 using castlemist::extract::NameClues;
 using castlemist::extract::NameGuess;
+using castlemist::extract::weapon_trait_from_points;
 
 namespace {
 
@@ -501,6 +503,147 @@ CM_TEST(name_guess, shape_fallbacks) {
     CHECK_EQ(guess_model_name(shaped(0, nan, nan, nan)).text, std::string("prop"));
 }
 
+// ---- weapon attach points
+
+namespace {
+std::string wt(std::vector<std::string> names) { return weapon_trait_from_points(names); }
+} // namespace
+
+// Each result, from the point sets retail weapons carry (2026-12-17).
+CM_TEST(name_guess, weapon_trait_each_result) {
+    CHECK_EQ(wt({"actionpoint:CStowBack", "actionpoint:FXTip", "actionpoint:ShieldGrip"}), std::string("shield"));
+    CHECK_EQ(wt({"actionpoint:BowStringBot", "actionpoint:BowStringMid", "actionpoint:BowStringTop",
+                 "actionpoint:FXTip", "actionpoint:RGripHand", "actionpoint:RStowBack"}),
+             std::string("bow"));
+    CHECK_EQ(wt({"actionpoint:FXTip", "actionpoint:RGripHand", "actionpoint:RStowBack"}),
+             std::string("two-handed weapon"));
+    CHECK_EQ(wt({"actionpoint:FXTip", "actionpoint:LStowBack", "actionpoint:RGripHand"}),
+             std::string("two-handed weapon"));
+    CHECK_EQ(wt({"actionpoint:FXTip", "actionpoint:LStowHip", "actionpoint:RGripHand", "actionpoint:RStowHip"}),
+             std::string("one-handed weapon"));
+    CHECK_EQ(wt({"actionpoint:RStowHip"}), std::string("one-handed weapon"));
+    CHECK_EQ(wt({"actionpoint:CStowBack"}), std::string("back item"));
+}
+
+CM_TEST(name_guess, weapon_trait_prefixes_side_letters_and_case) {
+    // No prefix, "bone:", and "actionpoint<digits>:" (retail greatsword 3584469).
+    CHECK_EQ(wt({"RStowBack"}), std::string("two-handed weapon"));
+    CHECK_EQ(wt({"bone:LStowHip"}), std::string("one-handed weapon"));
+    CHECK_EQ(wt({"actionpoint1:RStowBack"}), std::string("two-handed weapon"));
+    CHECK_EQ(wt({"actionpoint12:ShieldGrip"}), std::string("shield"));
+    // The weapon stows need their L or R side letter (no retail weapon lacks it).
+    CHECK_EQ(wt({"actionpoint:StowBack"}), std::string());
+    CHECK_EQ(wt({"StowHip"}), std::string());
+    CHECK_EQ(wt({"actionpoint:CStowHip"}), std::string());
+    // Any letter case.
+    CHECK_EQ(wt({"ACTIONPOINT:RSTOWBACK"}), std::string("two-handed weapon"));
+    CHECK_EQ(wt({"ActionPoint:shieldgrip"}), std::string("shield"));
+    CHECK_EQ(wt({"actionpoint:bowstringtop"}), std::string("bow"));
+    CHECK_EQ(wt({"Bone:lStowHip"}), std::string("one-handed weapon"));
+    // Only one side letter, and only l, r or c.
+    CHECK_EQ(wt({"actionpoint:LRStowBack"}), std::string());
+    CHECK_EQ(wt({"actionpoint:XStowHip"}), std::string());
+    // A prefix is stripped once, from the start only.
+    CHECK_EQ(wt({"actionpoint:actionpoint:RStowBack"}), std::string());
+    CHECK_EQ(wt({"actionpoint:RStowBack02"}), std::string());
+    CHECK_EQ(wt({"actionpointRStowBack"}), std::string());
+}
+
+// The brief's order: shield, bow, two-handed, one-handed, back item.
+CM_TEST(name_guess, weapon_trait_priority) {
+    CHECK_EQ(wt({"actionpoint:CStowBack", "actionpoint:ShieldGrip", "actionpoint:BowStringMid"}),
+             std::string("shield"));
+    CHECK_EQ(wt({"actionpoint:RStowBack", "actionpoint:BowStringMid", "actionpoint:RStowHip"}), std::string("bow"));
+    // Two retail rifles and a warhorn carry both stows: two-handed wins.
+    CHECK_EQ(wt({"actionpoint:RStowHip", "actionpoint:RStowBack", "actionpoint:LStowHip"}),
+             std::string("two-handed weapon"));
+    // Input order does not matter.
+    CHECK_EQ(wt({"actionpoint:RStowHip", "actionpoint:ShieldGrip"}), std::string());
+    CHECK_EQ(wt({"actionpoint:BowStringTop", "actionpoint:RStowHip"}), std::string("bow"));
+    // CStowBack beside any other weapon point is that point's: back item comes last.
+    CHECK_EQ(wt({"actionpoint:RStowBack", "actionpoint:CStowBack"}), std::string("two-handed weapon"));
+    CHECK_EQ(wt({"actionpoint:CStowBack", "actionpoint:LStowHip"}), std::string("one-handed weapon"));
+    CHECK_EQ(wt({"actionpoint:CStowBack", "actionpoint:BowStringMid"}), std::string("bow"));
+}
+
+// Back items carry CStowBack and no other weapon point (all 12 the manifest names).
+CM_TEST(name_guess, weapon_trait_back_item) {
+    CHECK_EQ(wt({"actionpoint:CStowBack"}), std::string("back item"));
+    CHECK_EQ(wt({"actionpoint:CStowBack", "actionpoint:FXTip"}), std::string("back item"));
+    CHECK_EQ(wt({"bone:Root", "bone:Cape01", "actionpoint:CStowBack"}), std::string("back item"));
+    CHECK_EQ(wt({"CSTOWBACK"}), std::string("back item"));
+    CHECK_EQ(wt({"bone:cStowBack"}), std::string("back item"));
+    // Not beside a holster point, nor as a shield's or a bundle's.
+    CHECK_EQ(wt({"actionpoint:CStowBack", "actionpoint:CHolsterBack"}), std::string());
+    CHECK_EQ(wt({"actionpoint:CStowBack", "actionpoint:ShieldGrip"}), std::string("shield"));
+    CHECK_EQ(wt({"actionpoint:CStowBack", "actionpoint:ShieldGrip", "actionpoint:RStowHip"}), std::string());
+    // The centre hip is not the centre back, nor a weapon stow.
+    CHECK_EQ(wt({"actionpoint:CStowHip"}), std::string());
+    CHECK_EQ(wt({"actionpoint:CStowBack", "actionpoint:CStowHip"}), std::string("back item"));
+    // A shield stays a shield beside a stow without an L or R side letter: only an
+    // L/R stow makes a bundle.
+    CHECK_EQ(wt({"actionpoint:CStowBack", "actionpoint:ShieldGrip", "actionpoint:StowBack"}), std::string("shield"));
+    CHECK_EQ(wt({"actionpoint:ShieldGrip", "actionpoint:StowHip"}), std::string("shield"));
+    CHECK_EQ(wt({"actionpoint:ShieldGrip", "actionpoint:CStowHip"}), std::string("shield"));
+}
+
+// What the data showed is not a weapon or back item.
+CM_TEST(name_guess, weapon_trait_not_from_bodies_or_bundles) {
+    // A race or creature skeleton: holster points, where weapons go.
+    CHECK_EQ(wt({"bone:Pelvis", "actionpoint:CHolsterBack", "actionpoint:LHolsterBack", "actionpoint:LHolsterHip",
+                 "actionpoint:RHolsterBack", "actionpoint:RHolsterHip", "actionpoint:RightHand"}),
+             std::string());
+    CHECK_EQ(wt({"actionpoint:RHolsterBack"}), std::string());
+    CHECK_EQ(wt({"actionpoint:LHolsterHip"}), std::string());
+    // ... whatever else it carries.
+    CHECK_EQ(wt({"actionpoint:RHolsterHip", "actionpoint:RStowBack", "actionpoint:ShieldGrip"}), std::string());
+    // A bundle: ShieldGrip beside every L/R stow point.
+    CHECK_EQ(wt({"actionpoint:CStowBack", "actionpoint:LGripHand", "actionpoint:LStowBack", "actionpoint:LStowHip",
+                 "actionpoint:RGripHand", "actionpoint:RStowBack", "actionpoint:RStowHip", "actionpoint:ShieldGrip"}),
+             std::string());
+    CHECK_EQ(wt({"actionpoint:ShieldGrip", "actionpoint:LStowBack"}), std::string());
+}
+
+CM_TEST(name_guess, weapon_trait_unrelated_lists) {
+    CHECK_EQ(wt({}), std::string());
+    CHECK_EQ(wt({""}), std::string());
+    CHECK_EQ(wt({"bone:root", "bone:COG", "bone:Spine01", "bone:Breasts"}), std::string());
+    CHECK_EQ(wt({"actionpoint:FXTip", "actionpoint:RGripHand", "actionpoint:Socket01"}), std::string());
+    // Names that only look alike.
+    CHECK_EQ(wt({"StowedA", "GloOrbStowed", "pastedStowed", "SongStowA", "HarpStrings01", "String05"}),
+             std::string());
+    CHECK_EQ(wt({"actionpoint:", "bone:", "actionpoint1:", "c", "r"}), std::string());
+}
+
+CM_TEST(name_guess, shape_names_a_weapon_from_its_attach_points) {
+    NameClues c = shaped(4, 8, 40, 9);
+    c.shape.weapon_trait = "one-handed weapon";
+    NameGuess g = guess_model_name(c);
+    CHECK(g.source == GuessSource::Shape);
+    CHECK_EQ(g.text, std::string("one-handed weapon"));
+    CHECK(g.reason.find("attach points of its own skeleton (4 bones) show a one-handed weapon") != std::string::npos);
+    CHECK(g.reason.find("about 8 x 40 x 9 units") != std::string::npos);
+    // Above the rigged-model bone count too: a weapon with animated parts.
+    c = shaped(26, 30, 90, 20);
+    c.shape.weapon_trait = "two-handed weapon";
+    CHECK_EQ(guess_model_name(c).text, std::string("two-handed weapon"));
+    // A label still comes first, with the trait beside it.
+    c.material_names = {"BalloonCrate"};
+    CHECK_EQ(guess_model_name(c).text, std::string("Balloon Crate (two-handed weapon)"));
+    // A back item.
+    c = shaped(3, 40, 10, 60);
+    c.shape.weapon_trait = "back item";
+    g = guess_model_name(c);
+    CHECK(g.source == GuessSource::Shape);
+    CHECK_EQ(g.text, std::string("back item"));
+    CHECK(g.reason.find("show a back item") != std::string::npos);
+    // A worn piece's skeleton is its rig's: the trait is only read from a skeleton of its own.
+    c = shaped(0, 30, 39, 30);
+    c.shape.external_rig = 15212;
+    c.shape.weapon_trait = "shield";
+    CHECK_EQ(guess_model_name(c).text, std::string("worn piece"));
+}
+
 // ---- tool defaults and the input contract (review R23 L9)
 
 CM_TEST(name_guess, material_tool_defaults_in_any_case_and_suffix) {
@@ -732,6 +875,144 @@ CM_TEST(name_guess, index_clues_rank_like_the_whole_guess) {
             all.siblings.clear();
             CHECK_EQ(guess_with_index_clues(base, {}, maps, 0).text, guess_model_name(all).text);
         }
+}
+
+// The weapon trait beside a label, sibling or map guess, which outrank the shape.
+CM_TEST(name_guess, weapon_trait_beside_labels_siblings_and_maps) {
+    using castlemist::extract::guess_with_index_clues;
+    NameClues c = shaped(4, 8, 90, 9);
+    c.shape.weapon_trait = "two-handed weapon";
+    c.mesh_names = {"actionpoint"};  // a poor label still outranks the shape
+    NameGuess g = guess_model_name(c);
+    CHECK(g.source == GuessSource::ArtistLabel);
+    CHECK_EQ(g.text, std::string("actionpoint (two-handed weapon)"));
+    CHECK_EQ(g.reason, std::string("mesh name 'actionpoint'; the attach points of its own skeleton show a "
+                                   "two-handed weapon"));
+    CHECK_EQ(g.weapon_trait, std::string("two-handed weapon"));
+    c.mesh_names = {"greatswordblade"};
+    CHECK_EQ(guess_model_name(c).text, std::string("greatswordblade (two-handed weapon)"));
+    // Beside a sibling and a map.
+    NameClues s = shaped(4, 8, 90, 9);
+    s.shape.weapon_trait = "bow";
+    s.siblings = {sib("Astralaria", "Skin", 10, {2})};
+    CHECK_EQ(guess_model_name(s).text, std::string("like: Astralaria (bow)"));
+    CHECK(guess_model_name(s).reason.find("; the attach points of its own skeleton show a bow") != std::string::npos);
+    s.siblings.clear();
+    s.maps = {map_of("Lion's Arch", true, 1, 50, 900)};
+    CHECK_EQ(guess_model_name(s).text, std::string("prop from Lion's Arch (bow)"));
+    // Beside a label with a sibling: last.
+    s.mesh_names = {"string"};
+    s.siblings = {sib("Astralaria", "Skin", 10, {9})};
+    g = guess_model_name(s);
+    CHECK(g.source == GuessSource::LabelAndSibling);
+    CHECK_EQ(g.text, std::string("string (like: Astralaria) (bow)"));
+    // Not when the text holds the trait's key word, in any case (see the table for which forms);
+    // the reason still names the trait.
+    s = shaped(4, 8, 90, 9);
+    s.shape.weapon_trait = "bow";
+    s.mesh_names = {"longbow"};
+    g = guess_model_name(s);
+    CHECK_EQ(g.text, std::string("longbow"));
+    CHECK(g.reason.find("show a bow") != std::string::npos);
+    s.mesh_names.clear();
+    s.siblings = {sib("Verdant Bow", "Skin", 10, {2})};
+    CHECK_EQ(guess_model_name(s).text, std::string("like: Verdant Bow"));
+    for (const auto& [trait, label, shown] : std::vector<std::tuple<std::string, std::string, std::string>>{
+             {"shield", "ShieldRim", "Shield Rim"},
+             {"shield", "Rim", "Rim (shield)"},
+             {"two-handed weapon", "TwoHanded", "Two Handed"},
+             {"two-handed weapon", "twohandedsword", "twohandedsword"},
+             {"one-handed weapon", "onehandedaxe", "onehandedaxe"},
+             {"one-handed weapon", "axehead", "axehead (one-handed weapon)"},
+             {"back item", "BackpackStrap", "Backpack Strap"},
+             {"back item", "Wings", "Wings (back item)"},
+             // Short key words only as whole words or listed compounds.
+             {"bow", "rainbow", "rainbow (bow)"},
+             {"bow", "shortbows", "shortbows"},
+             {"back item", "background", "background (back item)"},
+             {"back item", "Back Plate", "Back Plate"},
+             // Shield: the word, its plural, and the compounds retail mesh labels hold
+             // with a generic word after it; "shieldebonva" (398081) names an owner.
+             {"shield", "Shields", "Shields"},
+             {"shield", "shieldmesh", "shieldmesh"},
+             {"shield", "shieldweapon", "shieldweapon"},
+             {"shield", "shieldless", "shieldless (shield)"},
+             {"shield", "shielding", "shielding (shield)"},
+             {"shield", "shielded", "shielded (shield)"},
+             {"shield", "shieldebonva", "shieldebonva (shield)"},
+             {"shield", "Shieldless Wanderer", "Shieldless Wanderer (shield)"}}) {
+        NameClues k = shaped(4, 8, 90, 9);
+        k.shape.weapon_trait = trait;
+        (label.front() >= 'a' ? k.mesh_names : k.material_names) = {label};
+        CHECK_EQ(guess_model_name(k).text, shown);
+    }
+    // A sibling ranked in later (a pending guess) follows the same words.
+    for (const auto& [name, shown] : std::vector<std::pair<std::string, std::string>>{
+             {"Shieldless", "like: Shieldless (shield)"},
+             {"Shielding Ward", "like: Shielding Ward (shield)"},
+             {"Shielded", "like: Shielded (shield)"},
+             {"Moon Shield", "like: Moon Shield"},
+             {"Shields of Ash", "like: Shields of Ash"}}) {
+        NameClues k = shaped(4, 8, 90, 9);
+        k.shape.weapon_trait = "shield";
+        const NameGuess file = guess_model_name(k);
+        CHECK_EQ(file.text, std::string("shield"));
+        const std::vector<castlemist::extract::GuessSibling> later = {sib(name.c_str(), "Skin", 10, {2})};
+        CHECK_EQ(castlemist::extract::guess_with_index_clues(file, later, {}).text, shown);
+        k.siblings = later;
+        CHECK_EQ(guess_model_name(k).text, shown);
+    }
+    // Only a trait of the model's own skeleton: a worn piece's would be its rig's.
+    c = shaped(0, 30, 39, 30);
+    c.shape.external_rig = 15212;
+    c.shape.weapon_trait = "shield";
+    c.mesh_names = {"greatswordblade"};
+    CHECK_EQ(guess_model_name(c).text, std::string("greatswordblade"));
+    // The rig trait never stands beside a label.
+    c.shape.weapon_trait.clear();
+    c.shape.rig_trait = "female body";
+    CHECK_EQ(guess_model_name(c).text, std::string("greatswordblade"));
+    // No guess stays none.
+    NameClues none;
+    none.shape.weapon_trait = "bow";
+    none.shape.inline_bones = 3;
+    CHECK(guess_model_name(none).empty());
+
+    // The index's clues rank around the file's guess and put the trait beside the
+    // result, as guessing with every clue at once does.
+    NameClues label = shaped(4, 8, 90, 9);
+    label.shape.weapon_trait = "two-handed weapon";
+    label.mesh_names = {"replace"};
+    NameClues shape = shaped(4, 8, 90, 9);
+    shape.shape.weapon_trait = "two-handed weapon";
+    const std::vector<castlemist::extract::GuessSibling> sibs = {sib("Boat Skin", "Skin", 77, {2}, 5)};
+    const std::vector<castlemist::extract::GuessSibling> weak = {sib("Boat Skin", "Skin", 77, {9}, 5)};
+    const std::vector<castlemist::extract::GuessSibling> bow = {sib("Sunrise Greatbow", "Skin", 78, {2}, 6)};
+    const std::vector<castlemist::extract::GuessMap> maps = {map_of("Lion's Arch", true, 1, 50, 900)};
+    CHECK_EQ(guess_with_index_clues(guess_model_name(label), sibs, maps).text,
+             std::string("replace (like: Boat Skin) (two-handed weapon)"));
+    CHECK_EQ(guess_with_index_clues(guess_model_name(shape), sibs, maps).text,
+             std::string("like: Boat Skin (two-handed weapon)"));
+    CHECK_EQ(guess_with_index_clues(guess_model_name(shape), {}, maps).text,
+             std::string("prop from Lion's Arch (two-handed weapon)"));
+    CHECK_EQ(guess_with_index_clues(guess_model_name(shape), {}, {}).text, std::string("two-handed weapon"));
+    for (const NameClues* base : {&label, &shape})
+        for (const auto* sv : {&sibs, &weak, &bow})
+            for (bool with_maps : {false, true}) {
+                NameClues all = *base;
+                all.siblings = *sv;
+                if (with_maps) all.maps = maps;
+                const NameGuess file = guess_model_name(*base);
+                const NameGuess got = guess_with_index_clues(file, all.siblings, all.maps);
+                CHECK_EQ(got.text, guess_model_name(all).text);
+                CHECK_EQ(got.reason, guess_model_name(all).reason);
+                CHECK(got.source == guess_model_name(all).source);
+                // Twice over (a pending guess is ranked again) and with its reason cleared.
+                CHECK_EQ(guess_with_index_clues(got, all.siblings, all.maps).text, got.text);
+                NameGuess cleared = file;
+                cleared.reason.clear();
+                CHECK_EQ(guess_with_index_clues(cleared, all.siblings, all.maps).text, got.text);
+            }
 }
 
 CM_TEST(name_guess, siblings_only_from_skins_and_mount_skins) {
