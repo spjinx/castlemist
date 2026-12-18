@@ -793,7 +793,9 @@ void render_frame() {
     g_host->ctx->OMSetRenderTargets(1, &rtv, nullptr);
     g_host->ctx->ClearRenderTargetView(rtv, clear);
     ImGui_ImplDX11_RenderDrawData(ImGui::GetDrawData());
-    g_host->swap->Present(1, 0);
+    // Sync interval 0: the frame timer paces this window, and waiting for the vertical
+    // blank held the UI thread a whole refresh per frame (UI2 audit F2).
+    g_host->swap->Present(0, 0);
     g_host->inFrame = false;
     run_file_action();
 }

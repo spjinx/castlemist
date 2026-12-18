@@ -45,7 +45,9 @@ bool initialize(HWND target_window);
 void shutdown();
 
 /// @brief Call from the surface window's WM_SIZE handler.
-void on_resize(int width, int height);
+/// @return true when the size changed (the next render() resets the back buffer);
+///         false for a same-size call or a zero size, which change nothing.
+bool on_resize(int width, int height);
 
 /// @brief Loads and frames one model.
 /// @param mft_index Index into @p dat 's MFT list -- i.e. `baseId - 1`.

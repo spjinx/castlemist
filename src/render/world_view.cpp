@@ -1797,7 +1797,10 @@ void WorldView::render(const WorldCamera& cam) {
     d->draw(cam);
     d->lastCam = cam;
     d->hasFrame = true;
-    const HRESULT hr = d->swap->Present(1, 0);   // DXGI_STATUS_OCCLUDED is not an error
+    // Sync interval 0: the map window paints on the UI thread from a 16 ms timer, and
+    // waiting for the vertical blank held that thread a whole refresh per frame (UI2
+    // audit F2). Windowed, so DWM composes it without tearing.
+    const HRESULT hr = d->swap->Present(0, 0);   // DXGI_STATUS_OCCLUDED is not an error
     if (hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET) d->lost = true;
 }
 

@@ -439,14 +439,18 @@ void shutdown() {
     g_hwnd = nullptr;
 }
 
-void on_resize(int width, int height) {
-    if (!g_swap || width <= 0 || height <= 0) return;
+bool on_resize(int width, int height) {
+    if (!g_swap || width <= 0 || height <= 0) return false;
+    // relayout() calls this on every selection and splitter move; a same-size
+    // ResizeBuffers re-creates every target for nothing (UI2 audit F3).
+    if (width == g_w && height == g_h && g_rtv) return false;
     g_w = width;
     g_h = height;
     g_rtv.Reset();
     g_dsv.Reset();
     g_swap->ResizeBuffers(0, static_cast<UINT>(width), static_cast<UINT>(height), DXGI_FORMAT_UNKNOWN, 0);
     create_targets();
+    return true;
 }
 
 // particle system (defined below, near render())

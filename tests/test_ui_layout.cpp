@@ -434,3 +434,39 @@ CM_TEST(ui, audio_row_fits_the_pane) {
     CHECK_EQ(wide.time.x + wide.time.w, 994);
     CHECK_EQ(audio_row_layout(1000, false, false).combo.w, 0);
 }
+
+// layout_children places every child through move_child_if_changed: a relayout that changes
+// nothing (a selection of the same entry type, a splitter step that rounds to the same pixel)
+// moves, and so repaints, nothing (UI2 audit F6). A combo box's height is its open list's, so
+// only its position and width are compared.
+CM_TEST(layout, children_already_in_place_are_not_moved) {
+    WNDCLASSW wc{};
+    wc.lpfnWndProc = DefWindowProcW;
+    wc.hInstance = GetModuleHandleW(nullptr);
+    wc.lpszClassName = L"cm_test_layout_place";
+    RegisterClassW(&wc);   // fails harmlessly when already registered
+    HWND parent = CreateWindowExW(0, wc.lpszClassName, L"", WS_POPUP | WS_CLIPCHILDREN, 100, 100, 600, 400, nullptr,
+                                  nullptr, wc.hInstance, nullptr);
+    if (parent == nullptr) SKIP_NO_DEVICE("no window");
+    HWND label = CreateWindowExW(0, L"STATIC", L"", WS_CHILD, 0, 0, 0, 0, parent, nullptr, wc.hInstance, nullptr);
+    HWND combo = CreateWindowExW(0, WC_COMBOBOXW, L"", WS_CHILD | CBS_DROPDOWNLIST, 0, 0, 0, 0, parent, nullptr,
+                                 wc.hInstance, nullptr);
+    CHECK(label != nullptr);
+    CHECK(combo != nullptr);
+    CHECK(move_child_if_changed(label, 10, 20, 120, 22));
+    CHECK_FALSE(move_child_if_changed(label, 10, 20, 120, 22));
+    CHECK(move_child_if_changed(label, 11, 20, 120, 22));
+    CHECK(move_child_if_changed(label, 11, 20, 120, 23));
+    RECT r;
+    GetWindowRect(label, &r);
+    MapWindowPoints(HWND_DESKTOP, parent, reinterpret_cast<POINT*>(&r), 2);
+    CHECK_EQ(r.left, 11L);
+    CHECK_EQ(r.top, 20L);
+    CHECK_EQ(r.right - r.left, 120L);
+    CHECK_EQ(r.bottom - r.top, 23L);
+    CHECK(move_child_if_changed(combo, 6, 60, 150, 200));
+    CHECK_FALSE(move_child_if_changed(combo, 6, 60, 150, 200));   // its window is not 200 high
+    CHECK(move_child_if_changed(combo, 6, 60, 151, 200));
+    CHECK_FALSE(move_child_if_changed(nullptr, 0, 0, 1, 1));
+    DestroyWindow(parent);
+}

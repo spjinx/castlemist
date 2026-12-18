@@ -89,6 +89,7 @@ bool load_dat_path(HWND hwnd, const wchar_t* path) {
 void install_loaded_dat(HWND hwnd, Gw2Dat&& fresh, const wchar_t* path) {
     // Invalidate any extraction still in flight from the previous archive.
     g_app->preview_request.invalidate();
+    cancel_preview_extract();
     show_loading(false, 0);
 
     stop_video();
@@ -100,6 +101,7 @@ void install_loaded_dat(HWND hwnd, Gw2Dat&& fresh, const wchar_t* path) {
 
     castlemist::mft::set_source(g_app->hwnd_list, g_app->data_gw2);
     castlemist::mft::set_name_provider(g_app->hwnd_list, name_for_files);
+    warm_name_caches();  // here, under the open's wait, rather than inside the list's first paint
     castlemist::mft::set_guess_provider(g_app->hwnd_list, guess_for_row, guess_shown_peek);
     castlemist::hex::set_data(g_app->hwnd_hex_before, nullptr, 0);
     castlemist::hex::set_data(g_app->hwnd_hex_after, nullptr, 0);

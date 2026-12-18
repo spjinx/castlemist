@@ -459,7 +459,7 @@ void on_names_bulk_done(bool ok, size_t total) {
         swprintf(s, 512, L"Game names stopped early (%ls); %zu named so far. Run it again to resume.",
                  utf8_to_wide(g_bulk_error).c_str(), named);
     SetWindowTextW(g_app->hwnd_status_label, s);
-    InvalidateRect(g_app->hwnd_list, nullptr, FALSE);
+    castlemist::mft::redraw_visible_rows(g_app->hwnd_list);
 }
 
 std::vector<uint32_t> base_ids_matching_name(const std::wstring& key, size_t* named_total) {
@@ -617,6 +617,34 @@ std::wstring content_links_text(uint32_t mft_index) {
     }
     request_content_names(g_app->hwnd_main, want);
     return format_content_links(users, total, cached_content_name);
+}
+
+namespace {
+
+constexpr UINT_PTR kInfoRefreshTimer = 0x4952;  // 'IR'
+bool g_info_refresh_pending = false;
+
+void CALLBACK info_refresh_tick(HWND hwnd, UINT, UINT_PTR id, DWORD) {
+    KillTimer(hwnd, id);
+    g_info_refresh_pending = false;
+    refresh_entry_info();
+}
+
+} // namespace
+
+void request_entry_info_refresh() {
+    if (!g_app || !g_app->hwnd_main) return;
+    if (g_info_refresh_pending) return;  // the refresh already set reads the newest names
+    if (SetTimer(g_app->hwnd_main, kInfoRefreshTimer, 200, info_refresh_tick)) g_info_refresh_pending = true;
+    else refresh_entry_info();
+}
+
+void warm_name_caches() {
+    // What the list's first Name cell would load (UI2 audit F7): the content map from its
+    // disk cache, tried once per bound archive, and the cached names.
+    std::wstring ignored;
+    name_for_files({}, false, ignored);
+    content_names_cached({});
 }
 
 void refresh_entry_info() {

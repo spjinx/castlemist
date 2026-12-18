@@ -2,6 +2,8 @@
 /// @brief Applying an extracted entry to the preview surfaces.
 
 #include "detail/app_state.h"
+#include "detail/latest_job.h"
+#include "detail/name_guess_worker.h"
 
 #include "castlemist/world/load_world.h"
 
@@ -10,7 +12,6 @@
 #include <algorithm>
 #include <cwchar>
 #include <cstdio>
-#include <thread>
 
 #include "castlemist/format/strs_keys.h"
 #include "castlemist/format/strs_view.h"
@@ -537,9 +538,32 @@ void apply_extracted_entry(uint32_t mft_index, ExtractedEntry&& entry) {
                                       name_guess_text(mft_index) + submesh_names_text() +
                                           asset_age_text(mft_index));
     set_export_enabled(true);
-    relayout(); // swap in the surface that matches this entry's type
+    // Swap in the surface that matches this entry's type. relayout() draws a frame
+    // only when a surface changed size, so the invalidations below are what paint
+    // the new entry: one frame on whichever surface is shown (a hidden one gets no
+    // WM_PAINT). The Game 1:1 view loads the model on that paint (sync_bgfx_view).
+    relayout();
     InvalidateRect(g_app->hwnd_preview, nullptr, FALSE);
     InvalidateRect(g_app->hwnd_model, nullptr, FALSE);
+    if (g_app->hwnd_model_bgfx) InvalidateRect(g_app->hwnd_model_bgfx, nullptr, FALSE);
+}
+
+namespace {
+
+// The one preview extract worker. It runs only the newest selection's job: one not yet
+// started is dropped when another row is picked, and the running one stops at its next
+// check (after the read, after the parse), so holding Down through the list no longer
+// stacks up a full extract per row passed (UI2 audit F4). A job's id is the request's
+// generation, the same number settle_extract_result matches results against.
+LatestJobRunner& extract_runner() {
+    static LatestJobRunner runner;
+    return runner;
+}
+
+} // namespace
+
+void cancel_preview_extract() {
+    if (g_app != nullptr) extract_runner().cancel(g_app->preview_request.generation);
 }
 
 void on_entry_selected(uint32_t mft_index) {
@@ -582,6 +606,9 @@ void on_entry_selected(uint32_t mft_index) {
     std::string file_path = g_app->data_gw2.file_info.file_path;
     MftData entry_copy = g_app->data_gw2.mft_data_list[mft_index];
     HWND hwnd_main = g_app->hwnd_main;
+    // A model's name guess is worked out on the worker too (name_guess_text takes it),
+    // unless the row is named by its asset path, which needs no guess.
+    const bool want_guess = g_app->dat_loaded && !g_app->index_asset_paths.contains(mft_index + 1);
     // A map entry's summary needs its file id (load_world); cheap to look up here.
     uint32_t file_id = 0;
     {
@@ -590,10 +617,11 @@ void on_entry_selected(uint32_t mft_index) {
     }
 
     // Fully self-contained: touches no shared state (own file handle inside
-    // extract_entry, copies of everything else), so it's safe to just detach
-    // and let stale results be discarded by generation number when they
-    // arrive -- no thread ever needs to be waited on or interrupted.
-    std::thread([hwnd_main, generation, mft_index, file_path = std::move(file_path), entry_copy, file_id]() {
+    // extract_entry, copies of everything else). A job a newer selection has
+    // replaced stops at its next check and posts nothing: its generation is no
+    // longer the request's, so its result would only be discarded on arrival.
+    extract_runner().submit(generation, [hwnd_main, generation, mft_index, file_path = std::move(file_path),
+                                         entry_copy, file_id, want_guess](const LatestJobRunner::Token& token) {
         auto result = std::make_unique<ExtractResult>();
         result->generation = generation;
         result->mft_index = mft_index;
@@ -601,17 +629,36 @@ void on_entry_selected(uint32_t mft_index) {
             // Indexed overload: lets decompress_raw_entry() consult the
             // gw2index DB (base_id = mft_index + 1) for this entry's real
             // type/container/chunks before falling back to byte-sniffing.
-            result->entry = extract_entry_indexed(file_path, entry_copy, mft_index);
+            std::optional<ExtractedEntry> entry =
+                extract_entry_indexed(file_path, entry_copy, mft_index, [&token] { return token.superseded(); });
+            if (!entry || token.superseded()) return;
+            result->entry = std::move(*entry);
             if (result->entry.kind == PreviewKind::Map)
                 result->entry.text_preview = map_preview_text(file_path, file_id);
             result->success = true;
+            // The model's name guess, from the bytes just extracted (the guess worker's
+            // own producer), with the template the extract used -- read now, as the
+            // extract may have loaded it.
+            if (want_guess && result->entry.kind == PreviewKind::Model && result->entry.model &&
+                !token.superseded()) {
+                if (auto tpl = castlemist::tpl::get()) {
+                    try {
+                        result->name_guess = std::make_shared<const guess::GuessResult>(
+                            guess::guess_from_bytes(mft_index + 1, result->entry.decompressed, *tpl));
+                        result->name_guess_tpl = std::move(tpl);
+                    } catch (...) {
+                        // name_guess_text guesses on the UI thread as before.
+                    }
+                }
+            }
         } catch (const std::exception& e) {
             result->success = false;
             result->error_message = e.what();
         }
+        if (token.superseded()) return;
         PostMessageW(hwnd_main, WM_APP_EXTRACT_DONE, static_cast<WPARAM>(generation),
                      reinterpret_cast<LPARAM>(result.release()));
-    }).detach();
+    });
 }
 
 // Loads a .dat by path and rebinds the whole UI to it. Reusable by File->Open

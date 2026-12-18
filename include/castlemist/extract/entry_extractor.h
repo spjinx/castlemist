@@ -5,7 +5,9 @@
 #pragma once
 
 #include <cstdint>
+#include <functional>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -184,6 +186,14 @@ ExtractedEntry extract_entry(const std::string& file_path, const MftData& entry)
 /// @param entry     A copy of the MFT record to extract.
 /// @param mft_index Zero-based MFT index (the UI's row number).
 ExtractedEntry extract_entry_indexed(const std::string& file_path, const MftData& entry, uint32_t mft_index);
+
+/// @brief extract_entry_indexed() that a newer request can stop.
+///
+/// Asks @p cancelled after reading the entry's bytes and returns nullopt, before the
+/// decompress and the parse, when it says the result is no longer wanted (the user
+/// has moved to another row). Otherwise the same result, and the same exceptions.
+std::optional<ExtractedEntry> extract_entry_indexed(const std::string& file_path, const MftData& entry,
+                                                    uint32_t mft_index, const std::function<bool()>& cancelled);
 
 /// @brief Identify and preview a file that is not inside a .dat.
 ///

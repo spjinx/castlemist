@@ -9,6 +9,7 @@
 #include <cwchar>
 #include <string>
 #include <unordered_map>
+#include <utility>
 
 namespace castlemist::mft {
 
@@ -17,6 +18,14 @@ namespace {
 constexpr int kColumnCount = 12;
 constexpr int kColEra = 10;        // release era estimate (AgeProvider)
 constexpr int kColFirstSeen = 11;  // first observed revision (AgeProvider)
+
+// A row selected from the keyboard opens once the selection has rested this long
+// (UI2 audit F4). Each opening clears the panes and starts an extract; holding Down
+// moves the selection about 30 times a second, so without the wait every row passed
+// started one, and the bar fell behind the key. A click, or a caller's select_row /
+// select_base_id, opens at once.
+constexpr UINT_PTR kSelectTimer = 0x534C;  // 'SL'
+constexpr UINT kSelectDelayMs = 70;
 
 struct MftListState {
     Gw2Dat* data_gw2 = nullptr;
@@ -34,6 +43,8 @@ struct MftListState {
     AgeProvider age_provider;          // Era / First seen columns (immutable AssetAges)
     COLORREF item_text = CLR_DEFAULT;  // the row's own text colour, restored after a guess cell
     bool item_plain = false;           // the row is selected or hot: no grey on it
+    int pending_row = -1;              // selected, waiting out kSelectDelayMs before it opens
+    bool selecting = false;            // select_row is setting the selection: open it at once
 };
 
 MftListState* get_state(HWND listview) {
@@ -44,6 +55,20 @@ size_t row_count(const MftListState& state) { return state.display_order.size();
 
 size_t row_to_base_index(const MftListState& state, int row) {
     return state.display_order[static_cast<size_t>(row)];
+}
+
+// The shown rows' base indices in archive order, for working out sort keys: the
+// providers look rows up in tables keyed by base id, and asking in display order --
+// already sorted by another column -- jumps all over them (a Container sort after a
+// Type sort took several times as long). The keys, and so the order, are the same.
+std::vector<size_t> shown_in_archive_order(const MftListState& state) {
+    std::vector<uint8_t> shown(state.data_gw2->mft_base_id_data_list.size(), 0);
+    for (size_t i : state.display_order) shown[i] = 1;
+    std::vector<size_t> out;
+    out.reserve(state.display_order.size());
+    for (size_t i = 0; i < shown.size(); ++i)
+        if (shown[i]) out.push_back(i);
+    return out;
 }
 
 // Numeric value backing column `column`'s sort order, for base_index into mft_base_id_data_list.
@@ -77,18 +102,42 @@ uint64_t sort_key(const MftListState& state, size_t base_index, int column) {
 // text the column displays instead. A row the metadata provider has nothing for
 // (no index loaded, or this base_id isn't in it) sorts after every known value,
 // in either direction, so "unsorted" rows do not scatter through the middle.
+//
+// The provider is asked once per shown row, never from the comparator: it builds
+// two strings per call, and the comparator runs n log n times (about 30 million
+// calls, 4.6-6 s, for the whole archive). The few distinct texts are ranked once,
+// texts equal but for case sharing a rank, so comparing two ranks gives what
+// _wcsicmp gave on the texts and the order is the one the string comparator made.
 void apply_string_sort(MftListState& state, int column, bool ascending) {
+    const auto& list = state.data_gw2->mft_base_id_data_list;
+    constexpr uint32_t kUnknown = UINT32_MAX;
+    std::vector<uint32_t> rank(list.size(), kUnknown);  // by base index; shown rows only
+    std::unordered_map<std::wstring, uint32_t> text_id;  // distinct text -> id in `texts`
+    std::vector<const std::wstring*> texts;
+    std::wstring type, container;
+    for (size_t i : shown_in_archive_order(state)) {
+        type.clear();
+        container.clear();
+        if (!state.meta_provider(list[i].base_id, type, container)) continue;
+        const auto [it, added] = text_id.try_emplace(column == 7 ? type : container, static_cast<uint32_t>(texts.size()));
+        if (added) texts.push_back(&it->first);
+        rank[i] = it->second;
+    }
+    std::vector<uint32_t> by_text(texts.size());
+    for (uint32_t id = 0; id < by_text.size(); ++id) by_text[id] = id;
+    std::sort(by_text.begin(), by_text.end(),
+              [&](uint32_t a, uint32_t b) { return _wcsicmp(texts[a]->c_str(), texts[b]->c_str()) < 0; });
+    std::vector<uint32_t> rank_of(texts.size());
+    for (size_t k = 0; k < by_text.size(); ++k) {
+        const bool same = k > 0 && _wcsicmp(texts[by_text[k]]->c_str(), texts[by_text[k - 1]]->c_str()) == 0;
+        rank_of[by_text[k]] = same ? rank_of[by_text[k - 1]] : static_cast<uint32_t>(k);
+    }
+    for (size_t i : state.display_order)
+        if (rank[i] != kUnknown) rank[i] = rank_of[rank[i]];
     std::sort(state.display_order.begin(), state.display_order.end(), [&](size_t a, size_t b) {
-        const MftBaseIdData& ea = state.data_gw2->mft_base_id_data_list[a];
-        const MftBaseIdData& eb = state.data_gw2->mft_base_id_data_list[b];
-        std::wstring ta, ca, tb, cb;
-        bool ha = state.meta_provider(ea.base_id, ta, ca);
-        bool hb = state.meta_provider(eb.base_id, tb, cb);
-        const std::wstring& va = (column == 7) ? ta : ca;
-        const std::wstring& vb = (column == 7) ? tb : cb;
+        const bool ha = rank[a] != kUnknown, hb = rank[b] != kUnknown;
         if (!ha || !hb) return hb && !ha ? false : (ha && !hb);
-        int c = _wcsicmp(va.c_str(), vb.c_str());
-        return ascending ? (c < 0) : (c > 0);
+        return ascending ? (rank[a] < rank[b]) : (rank[a] > rank[b]);
     });
 }
 
@@ -127,22 +176,29 @@ NameTier row_name(const MftListState& state, const MftBaseIdData& e, bool fetch,
     return NameTier::Blank;
 }
 
-// Name (9): each row's name worked out once, then sorted by tier (API name,
+// Name (9): each shown row's name worked out once, then sorted by tier (API name,
 // asset path, guess, blank), then A-Z or Z-A within each tier. Blanks retain
 // archive order in either direction. Only what is already known
 // counts: nothing is fetched or guessed for the sort. The order is a snapshot: a
 // name or guess that arrives later is drawn where its row already is, and the rows
-// move only when the sort is applied again (mft_listview.h, GuessProvider).
+// move only when the sort is applied again (mft_listview.h, GuessProvider). Rows the
+// filter hides are not asked: a filter of ten rows names ten, not the whole archive.
 void apply_name_sort(MftListState& state, bool ascending) {
     const auto& list = state.data_gw2->mft_base_id_data_list;
-    std::vector<std::wstring> names(list.size());
-    std::vector<NameTier> rank(list.size());
-    for (size_t i = 0; i < list.size(); ++i)
-        rank[i] = row_name(state, list[i], false, names[i]);
+    const std::vector<size_t> shown = shown_in_archive_order(state);
+    std::vector<uint32_t> slot(list.size());  // base index -> its name below
+    std::vector<std::wstring> names(shown.size());
+    std::vector<NameTier> rank(shown.size());
+    for (size_t k = 0; k < shown.size(); ++k) {
+        const size_t i = shown[k];
+        slot[i] = static_cast<uint32_t>(k);
+        rank[k] = row_name(state, list[i], false, names[k]);
+    }
     std::stable_sort(state.display_order.begin(), state.display_order.end(), [&](size_t a, size_t b) {
-        if (rank[a] != rank[b]) return rank[a] < rank[b];
-        if (rank[a] == NameTier::Blank) return false;
-        int c = _wcsicmp(names[a].c_str(), names[b].c_str());
+        const uint32_t sa = slot[a], sb = slot[b];
+        if (rank[sa] != rank[sb]) return rank[sa] < rank[sb];
+        if (rank[sa] == NameTier::Blank) return false;
+        int c = _wcsicmp(names[sa].c_str(), names[sb].c_str());
         return ascending ? (c < 0) : (c > 0);
     });
 }
@@ -175,10 +231,13 @@ void apply_sort(MftListState& state) {
         apply_string_sort(state, column, ascending);
         return;
     }
+    // Each shown row's key once (Uncompressed asks the size provider), then a sort
+    // on the keys: the same comparisons, so the same order, without a provider call
+    // and a std::function hop per comparison.
+    std::vector<uint64_t> key(state.data_gw2->mft_base_id_data_list.size());
+    for (size_t i : shown_in_archive_order(state)) key[i] = sort_key(state, i, column);
     std::sort(state.display_order.begin(), state.display_order.end(), [&](size_t a, size_t b) {
-        uint64_t ka = sort_key(state, a, column);
-        uint64_t kb = sort_key(state, b, column);
-        return ascending ? (ka < kb) : (ka > kb);
+        return ascending ? (key[a] < key[b]) : (key[a] > key[b]);
     });
 }
 
@@ -366,7 +425,14 @@ HWND create(HWND parent, HINSTANCE instance, int control_id) {
         return nullptr;
     }
 
-    ListView_SetExtendedListViewStyle(listview, LVS_EX_FULLROWSELECT | LVS_EX_GRIDLINES | LVS_EX_INFOTIP);
+    // LVS_EX_DOUBLEBUFFER: the control draws each update off screen and copies it in
+    // once. Without it a report view paints backgrounds, text and grid lines straight
+    // to the screen and scrolls by blitting the old pixels, which with grid lines
+    // smears or doubles lines and half-draws rows on a fast wheel or thumb drag, and
+    // flickers the Name column as guesses arrive (UI2 audit F5). The app's other lists
+    // already set it (data_status_ui.cpp).
+    ListView_SetExtendedListViewStyle(listview,
+                                      LVS_EX_FULLROWSELECT | LVS_EX_GRIDLINES | LVS_EX_INFOTIP | LVS_EX_DOUBLEBUFFER);
 
     add_column(listview, 0, L"#", 50);
     add_column(listview, 1, L"Base ID", 80);
@@ -385,11 +451,23 @@ HWND create(HWND parent, HINSTANCE instance, int control_id) {
     return listview;
 }
 
+namespace {
+
+// Drops a keyboard selection still waiting to open (kSelectDelayMs).
+void cancel_pending_select(HWND listview, MftListState& state) {
+    if (state.pending_row < 0) return;
+    KillTimer(listview, kSelectTimer);
+    state.pending_row = -1;
+}
+
+} // namespace
+
 void set_source(HWND listview, Gw2Dat& data_gw2) {
     MftListState* state = get_state(listview);
     if (state == nullptr) {
         return;
     }
+    cancel_pending_select(listview, *state);
 
     state->data_gw2 = &data_gw2;
     state->sort_column = -1;
@@ -415,7 +493,14 @@ void select_row(HWND listview, int row) {
     if (listview == nullptr || row < 0 || row >= ListView_GetItemCount(listview)) {
         return;
     }
+    // A caller's selection opens at once, as a click does: not after the keyboard's wait.
+    MftListState* state = get_state(listview);
+    if (state != nullptr) {
+        cancel_pending_select(listview, *state);
+        state->selecting = true;
+    }
     ListView_SetItemState(listview, row, LVIS_SELECTED | LVIS_FOCUSED, LVIS_SELECTED | LVIS_FOCUSED);
+    if (state != nullptr) state->selecting = false;
     ListView_EnsureVisible(listview, row, FALSE);
 }
 
@@ -443,6 +528,8 @@ void set_filter(HWND listview, std::vector<uint32_t> base_ids) {
     if (state == nullptr || state->data_gw2 == nullptr) {
         return;
     }
+    // The rows are about to change under a row still waiting to open.
+    cancel_pending_select(listview, *state);
 
     if (base_ids.empty()) {
         state->display_order.resize(state->data_gw2->mft_base_id_data_list.size());
@@ -462,7 +549,8 @@ void set_filter(HWND listview, std::vector<uint32_t> base_ids) {
 
     apply_sort(*state);
     ListView_SetItemCountEx(listview, static_cast<int>(row_count(*state)), LVSICF_NOSCROLL);
-    InvalidateRect(listview, nullptr, TRUE);
+    // No erase: the double-buffered control paints its own background with the rows.
+    InvalidateRect(listview, nullptr, FALSE);
     // The rows underneath just changed, so whatever was selected now points at a
     // different entry (or at nothing, when the filter shrank the list): clear it. A search
     // never opens an entry by itself (owner's call: only a click loads one), so no row is
@@ -481,7 +569,7 @@ void set_metadata_provider(HWND listview, MetadataProvider provider) {
     MftListState* state = get_state(listview);
     if (state != nullptr) {
         state->meta_provider = std::move(provider);
-        InvalidateRect(listview, nullptr, TRUE);
+        InvalidateRect(listview, nullptr, FALSE);
     }
 }
 
@@ -489,7 +577,7 @@ void set_name_provider(HWND listview, NameProvider provider) {
     MftListState* state = get_state(listview);
     if (state != nullptr) {
         state->name_provider = std::move(provider);
-        InvalidateRect(listview, nullptr, TRUE);
+        InvalidateRect(listview, nullptr, FALSE);
     }
 }
 
@@ -497,7 +585,7 @@ void set_asset_path_provider(HWND listview, AssetPathProvider provider) {
     MftListState* state = get_state(listview);
     if (state != nullptr) {
         state->asset_path_provider = std::move(provider);
-        InvalidateRect(listview, nullptr, TRUE);
+        InvalidateRect(listview, nullptr, FALSE);
     }
 }
 
@@ -506,7 +594,7 @@ void set_guess_provider(HWND listview, GuessProvider provider, GuessShownPeek sh
     if (state != nullptr) {
         state->guess_provider = std::move(provider);
         state->guess_shown = std::move(shown);
-        InvalidateRect(listview, nullptr, TRUE);
+        InvalidateRect(listview, nullptr, FALSE);
     }
 }
 
@@ -514,7 +602,7 @@ void set_age_provider(HWND listview, AgeProvider provider) {
     MftListState* state = get_state(listview);
     if (state != nullptr) {
         state->age_provider = std::move(provider);
-        InvalidateRect(listview, nullptr, TRUE);
+        InvalidateRect(listview, nullptr, FALSE);
     }
 }
 
@@ -522,8 +610,45 @@ void set_size_provider(HWND listview, SizeProvider provider) {
     MftListState* state = get_state(listview);
     if (state != nullptr) {
         state->size_provider = std::move(provider);
-        InvalidateRect(listview, nullptr, TRUE);
+        InvalidateRect(listview, nullptr, FALSE);
     }
+}
+
+namespace {
+
+// The rows on screen: [first, last], or first > last when there are none.
+std::pair<int, int> visible_rows(HWND listview) {
+    const int count = ListView_GetItemCount(listview);
+    const int top = ListView_GetTopIndex(listview);
+    // A partly shown row at the bottom is not counted by GetCountPerPage: one more.
+    const int last = std::min(count - 1, top + ListView_GetCountPerPage(listview));
+    return {top, last};
+}
+
+} // namespace
+
+void redraw_visible_rows(HWND listview) {
+    if (listview == nullptr) return;
+    const auto [first, last] = visible_rows(listview);
+    if (first <= last) ListView_RedrawItems(listview, first, last);
+}
+
+size_t redraw_rows_showing(HWND listview, const std::vector<uint32_t>& base_ids) {
+    MftListState* state = get_state(listview);
+    if (state == nullptr || state->data_gw2 == nullptr || base_ids.empty()) return 0;
+    std::vector<uint32_t> ids = base_ids;
+    std::sort(ids.begin(), ids.end());
+    const auto& list = state->data_gw2->mft_base_id_data_list;
+    const auto [first, last] = visible_rows(listview);
+    size_t redrawn = 0;
+    for (int row = first; row <= last && static_cast<size_t>(row) < row_count(*state); ++row) {
+        const size_t base_index = row_to_base_index(*state, row);
+        if (base_index >= list.size() || !std::binary_search(ids.begin(), ids.end(), list[base_index].base_id))
+            continue;
+        ListView_RedrawItems(listview, row, row);
+        ++redrawn;
+    }
+    return redrawn;
 }
 
 // Resolves a display row to its base_id and invokes the selection callback.
@@ -542,6 +667,20 @@ void fire_select_for_row(MftListState& state, int row) {
         state.on_select(base_id - 1);
     }
 }
+
+namespace {
+
+// kSelectTimer: the keyboard selection has rested; open it if it is still the one selected.
+void CALLBACK on_select_timer(HWND listview, UINT, UINT_PTR id, DWORD) {
+    KillTimer(listview, id);
+    MftListState* state = get_state(listview);
+    if (state == nullptr || state->data_gw2 == nullptr) return;
+    const int row = state->pending_row;
+    state->pending_row = -1;
+    if (row >= 0 && ListView_GetNextItem(listview, -1, LVNI_SELECTED) == row) fire_select_for_row(*state, row);
+}
+
+} // namespace
 
 LRESULT handle_notify(HWND listview, NMHDR* notify) {
     MftListState* state = get_state(listview);
@@ -580,7 +719,15 @@ LRESULT handle_notify(HWND listview, NMHDR* notify) {
         auto* change = reinterpret_cast<NMLISTVIEW*>(notify);
         bool became_selected = (change->uNewState & LVIS_SELECTED) && !(change->uOldState & LVIS_SELECTED);
         if (became_selected) {
-            fire_select_for_row(*state, change->iItem);
+            if (state->selecting) {
+                fire_select_for_row(*state, change->iItem);
+            } else {
+                // Arrow keys, Page Up/Down, Home/End, type-ahead, or the press of a click
+                // (whose NM_CLICK below opens it at once): wait for the selection to rest.
+                // Setting the timer again restarts it.
+                state->pending_row = change->iItem;
+                SetTimer(listview, kSelectTimer, kSelectDelayMs, on_select_timer);
+            }
         }
         return 0;
     }
@@ -591,6 +738,7 @@ LRESULT handle_notify(HWND listview, NMHDR* notify) {
     // the same row's extraction is still in flight.
     if (notify->code == NM_CLICK || notify->code == NM_DBLCLK) {
         auto* activate = reinterpret_cast<NMITEMACTIVATE*>(notify);
+        cancel_pending_select(listview, *state);
         fire_select_for_row(*state, activate->iItem);
         return 0;
     }
@@ -603,13 +751,15 @@ LRESULT handle_notify(HWND listview, NMHDR* notify) {
             state->sort_column = click->iSubItem;
             state->sort_ascending = true;
         }
+        // The selected row is about to show another entry: a pending one no longer opens.
+        cancel_pending_select(listview, *state);
 
         HCURSOR old_cursor = SetCursor(LoadCursorW(nullptr, IDC_WAIT));
         apply_sort(*state);
         SetCursor(old_cursor);
 
         update_sort_arrow(listview, *state);
-        InvalidateRect(listview, nullptr, TRUE);
+        InvalidateRect(listview, nullptr, FALSE);
         return 0;
     }
 

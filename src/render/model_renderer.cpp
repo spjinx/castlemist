@@ -12,6 +12,16 @@
 
 namespace castlemist::render {
 
+namespace {
+// Every Present here uses sync interval 0: no wait for the vertical blank. This
+// surface paints from WM_PAINT on the UI thread, every 16 ms while anything moves,
+// and Present(1, 0) held that thread for a whole refresh each time (16.6 ms, 32 ms
+// off-screen; UI2 audit F2), so the list and the keyboard only ran between frames.
+// The swap chain is windowed, so DWM composes it (no tearing) and the timer paces
+// the frames.
+constexpr UINT kPresentSync = 0;
+} // namespace
+
 void orbit(float dyaw, float dpitch) {
     // Free trackball: compose the drag as world-space rotations (yaw about Y,
     // pitch about X) applied *after* the current orientation. No clamped axis
@@ -310,7 +320,7 @@ void render() {
         else
             render_scene();
         render_focus_inset(); // small preview of the picked prop (no-op if none)
-        g_swap->Present(1, 0);
+        g_swap->Present(kPresentSync, 0);
         return;
     }
 
@@ -318,7 +328,7 @@ void render() {
     // mesh -- g_vb/g_ib stay null, so there's nothing for the mesh-draw block
     // below to touch, but the skeleton overlay further down doesn't need them.
     if (!g_has_model) {
-        g_swap->Present(1, 0);
+        g_swap->Present(kPresentSync, 0);
         return;
     }
     bool hasMesh = g_vb && g_ib;
@@ -626,7 +636,7 @@ void render() {
         draw_gizmo(gizMVP);
     }
 
-    g_swap->Present(1, 0);
+    g_swap->Present(kPresentSync, 0);
 }
 
 void save_screenshot(const char* path) {

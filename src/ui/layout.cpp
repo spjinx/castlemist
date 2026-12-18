@@ -11,6 +11,43 @@
 
 namespace castlemist::ui {
 
+namespace {
+
+/// Whether @p h is a combo box: its MoveWindow height is the open list's, not the
+/// window's, so only its position and width can be compared.
+bool is_combo(HWND h) {
+    wchar_t cls[16];
+    return GetClassNameW(h, cls, 16) > 0 && _wcsicmp(cls, WC_COMBOBOXW) == 0;
+}
+
+/// MoveWindow for layout_children, skipped for a window already there.
+void place(HWND h, int x, int y, int w, int height, BOOL repaint) {
+    move_child_if_changed(h, x, y, w, height, repaint);
+}
+
+constexpr UINT_PTR kRelayoutTimer = 0x524C;  // 'RL'
+bool g_relayout_pending = false;
+
+void CALLBACK relayout_tick(HWND hwnd, UINT, UINT_PTR id, DWORD) {
+    KillTimer(hwnd, id);
+    g_relayout_pending = false;
+    relayout();
+}
+
+} // namespace
+
+bool move_child_if_changed(HWND h, int x, int y, int w, int height, BOOL repaint) {
+    if (h == nullptr) return false;
+    RECT r;
+    if (GetWindowRect(h, &r)) {
+        MapWindowPoints(HWND_DESKTOP, GetParent(h), reinterpret_cast<POINT*>(&r), 2);
+        if (r.left == x && r.top == y && r.right - r.left == w && (r.bottom - r.top == height || is_combo(h)))
+            return false;
+    }
+    MoveWindow(h, x, y, w, height, repaint);
+    return true;
+}
+
 void layout_children(int client_w, int client_h) {
     if (g_app == nullptr) {
         return;
@@ -27,33 +64,33 @@ void layout_children(int client_w, int client_h) {
     int middle_w = std::max(kMinPaneSize, client_w - list_w - info_w - 2 * kSplitterThickness);
 
     // Left column: search bar + list.
-    MoveWindow(g_app->hwnd_search_edit, 6, 6, std::max(0, list_w - 12), 22, TRUE);
-    MoveWindow(g_app->hwnd_search_fileid_check, 6, 32, std::max(0, list_w - 12 - 130), 22, TRUE);
-    MoveWindow(g_app->hwnd_search_button, std::max(6, list_w - 122), 32, 55, 22, TRUE);
-    MoveWindow(g_app->hwnd_clear_button, std::max(6, list_w - 63), 32, 55, 22, TRUE);
+    place(g_app->hwnd_search_edit, 6, 6, std::max(0, list_w - 12), 22, TRUE);
+    place(g_app->hwnd_search_fileid_check, 6, 32, std::max(0, list_w - 12 - 130), 22, TRUE);
+    place(g_app->hwnd_search_button, std::max(6, list_w - 122), 32, 55, 22, TRUE);
+    place(g_app->hwnd_clear_button, std::max(6, list_w - 63), 32, 55, 22, TRUE);
     // Filter combos (index mode): Type | Container share a row; Content gets its
     // own below, because its entries are sentences rather than fourccs.
     {
         int cw = std::max(40, (list_w - 12 - 6) / 2);
-        MoveWindow(g_app->hwnd_filter_type, 6, 60, cw, 200, TRUE);
-        MoveWindow(g_app->hwnd_filter_container, 6 + cw + 6, 60, cw, 200, TRUE);
-        MoveWindow(g_app->hwnd_filter_content, 6, 86, std::max(40, list_w - 12), 260, TRUE);
+        place(g_app->hwnd_filter_type, 6, 60, cw, 200, TRUE);
+        place(g_app->hwnd_filter_container, 6 + cw + 6, 60, cw, 200, TRUE);
+        place(g_app->hwnd_filter_content, 6, 86, std::max(40, list_w - 12), 260, TRUE);
         // Release dating: Era | Seen share the fourth row, like Type | Container.
-        MoveWindow(g_app->hwnd_filter_era, 6, 112, cw, 260, TRUE);
-        MoveWindow(g_app->hwnd_filter_seen, 6 + cw + 6, 112, cw, 200, TRUE);
+        place(g_app->hwnd_filter_era, 6, 112, cw, 260, TRUE);
+        place(g_app->hwnd_filter_seen, 6 + cw + 6, 112, cw, 200, TRUE);
         // Their open lists may be wider than the closed combos: era names and the Seen
         // choices stay whole at the narrowest list width.
         for (HWND combo : {g_app->hwnd_filter_era, g_app->hwnd_filter_seen})
             if (combo) SendMessageW(combo, CB_SETDROPPEDWIDTH, static_cast<WPARAM>(std::max(cw, 240)), 0);
     }
-    MoveWindow(g_app->hwnd_list, 0, kSearchBarHeight, list_w, std::max(0, usable_h - kSearchBarHeight), TRUE);
+    place(g_app->hwnd_list, 0, kSearchBarHeight, list_w, std::max(0, usable_h - kSearchBarHeight), TRUE);
 
     int x = list_w;
-    MoveWindow(g_app->hwnd_split_list_middle, x, 0, kSplitterThickness, usable_h, TRUE);
+    place(g_app->hwnd_split_list_middle, x, 0, kSplitterThickness, usable_h, TRUE);
     x += kSplitterThickness;
 
     const int middle_x = x;
-    MoveWindow(g_app->hwnd_tab, middle_x, 0, middle_w, kTabHeight, TRUE);
+    place(g_app->hwnd_tab, middle_x, 0, middle_w, kTabHeight, TRUE);
 
     const int content_y = kTabHeight;
     const int content_h = std::max(0, usable_h - content_y);
@@ -214,9 +251,9 @@ void layout_children(int client_w, int client_h) {
     ShowWindow(g_app->hwnd_map_preview, show_map ? SW_SHOW : SW_HIDE);
 
     if (tab == MiddleTab::Compressed) {
-        MoveWindow(g_app->hwnd_hex_before, middle_x, content_y, middle_w, content_h, TRUE);
+        place(g_app->hwnd_hex_before, middle_x, content_y, middle_w, content_h, TRUE);
     } else if (tab == MiddleTab::Decompressed) {
-        MoveWindow(g_app->hwnd_hex_after, middle_x, content_y, middle_w, content_h, TRUE);
+        place(g_app->hwnd_hex_after, middle_x, content_y, middle_w, content_h, TRUE);
     } else if (tab == MiddleTab::Structure) {
         // A thin toolbar row above the tree: "Chunk:" combo lists every chunk
         // actually present in the current entry's own parsed packfile (id +
@@ -224,10 +261,10 @@ void layout_children(int client_w, int client_h) {
         // populate_struct_container_combo / on_struct_container_changed).
         constexpr int kComboRowH = 26;
         constexpr int kLabelW = 64;
-        MoveWindow(g_app->hwnd_struct_container_label, middle_x + 6, content_y + 5, kLabelW, 18, TRUE);
-        MoveWindow(g_app->hwnd_struct_container_combo, middle_x + 6 + kLabelW + 4, content_y + 2,
+        place(g_app->hwnd_struct_container_label, middle_x + 6, content_y + 5, kLabelW, 18, TRUE);
+        place(g_app->hwnd_struct_container_combo, middle_x + 6 + kLabelW + 4, content_y + 2,
                    std::max(80, middle_w - kLabelW - 16), 260, TRUE);
-        MoveWindow(g_app->hwnd_struct_tree, middle_x, content_y + kComboRowH, middle_w,
+        place(g_app->hwnd_struct_tree, middle_x, content_y + kComboRowH, middle_w,
                    std::max(0, content_h - kComboRowH), TRUE);
     } else {
         constexpr int kButtonW = kToolbarButtonW;
@@ -253,20 +290,20 @@ void layout_children(int client_w, int client_h) {
             int assets_h = std::clamp(static_cast<int>(avail * g_app->content_assets_ratio),
                                       std::min(avail, 60), std::min(avail, std::max(60, avail - 60)));
             int top_h = std::max(0, avail - assets_h);
-            MoveWindow(g_app->hwnd_content_list, middle_x, content_y, master_w, top_h, TRUE);
-            MoveWindow(g_app->hwnd_content_child, middle_x + master_w + kGap, content_y, child_w, top_h, TRUE);
+            place(g_app->hwnd_content_list, middle_x, content_y, master_w, top_h, TRUE);
+            place(g_app->hwnd_content_child, middle_x + master_w + kGap, content_y, child_w, top_h, TRUE);
             // Horizontal splitter between the top tables and the assets table.
-            MoveWindow(g_app->hwnd_split_content_h, middle_x, content_y + top_h, clist_col_w, kSplitterThickness, TRUE);
-            MoveWindow(g_app->hwnd_content_asset_list, middle_x,
+            place(g_app->hwnd_split_content_h, middle_x, content_y + top_h, clist_col_w, kSplitterThickness, TRUE);
+            place(g_app->hwnd_content_asset_list, middle_x,
                        content_y + top_h + kSplitterThickness, clist_col_w, assets_h, TRUE);
             // Vertical splitter between the browser block and the preview surface.
-            MoveWindow(g_app->hwnd_split_content, middle_x + clist_col_w, content_y, kSplitterThickness, content_h, TRUE);
+            place(g_app->hwnd_split_content, middle_x + clist_col_w, content_y, kSplitterThickness, content_h, TRUE);
         }
         int clist_w = content_mode ? (clist_col_w + kSplitterThickness) : 0;
         int pane_x = middle_x + (content_mode ? clist_w + kGap : 0);
         int pane_w = middle_w - (content_mode ? clist_w + kGap : 0);
         auto place_button = [&](HWND h, int slot) {
-            MoveWindow(h, pane_x + kGap + (kButtonW + kGap) * slot, content_y + 3, kButtonW, kButtonH, TRUE);
+            place(h, pane_x + kGap + (kButtonW + kGap) * slot, content_y + 3, kButtonW, kButtonH, TRUE);
         };
         int surface_y = content_y + kToolbarHeight;
         int surface_h = std::max(0, content_h - kToolbarHeight);
@@ -277,28 +314,28 @@ void layout_children(int client_w, int client_h) {
                 place_button(g_app->hwnd_video_play, 0);
                 place_button(g_app->hwnd_video_stop, 1);
                 int vx = pane_x + kGap + (kButtonW + kGap) * 2;
-                MoveWindow(g_app->hwnd_video_loop, vx, content_y + 3, 52, kButtonH, TRUE);
+                place(g_app->hwnd_video_loop, vx, content_y + 3, 52, kButtonH, TRUE);
                 vx += 52 + kGap;
                 if (castlemist::vid::has_audio()) {
-                    MoveWindow(g_app->hwnd_video_mute, vx, content_y + 3, 52, kButtonH, TRUE);
+                    place(g_app->hwnd_video_mute, vx, content_y + 3, 52, kButtonH, TRUE);
                     vx += 52 + kGap;
-                    MoveWindow(g_app->hwnd_video_volume, vx, content_y + 3, 80, kButtonH, TRUE);
+                    place(g_app->hwnd_video_volume, vx, content_y + 3, 80, kButtonH, TRUE);
                     vx += 80 + kGap;
                     if (castlemist::vid::track_count() > 1) {
-                        MoveWindow(g_app->hwnd_video_track, vx, content_y + 3, 190, 300, TRUE);
+                        place(g_app->hwnd_video_track, vx, content_y + 3, 190, 300, TRUE);
                         vx += 190 + kGap;
                     }
                 }
-                MoveWindow(g_app->hwnd_video_subs, vx, content_y + 3, 52, kButtonH, TRUE);
+                place(g_app->hwnd_video_subs, vx, content_y + 3, 52, kButtonH, TRUE);
                 vx += 52 + kGap;
                 if (g_app->current_entry.cinp_video_ids.size() > 1) {
-                    MoveWindow(g_app->hwnd_video_clip, vx, content_y + 3, 150, 300, TRUE);
+                    place(g_app->hwnd_video_clip, vx, content_y + 3, 150, 300, TRUE);
                     vx += 150 + kGap;
                 }
                 const int vtime_w = 150; // "m:ss / m:ss  (1234/5678)"
                 int vseek_w = std::max(80, (pane_x + pane_w - kGap) - vx - vtime_w - kGap);
-                MoveWindow(g_app->hwnd_video_seek, vx, content_y + 3, vseek_w, kButtonH, TRUE);
-                MoveWindow(g_app->hwnd_video_time, vx + vseek_w + kGap, content_y + 3, vtime_w, kButtonH, TRUE);
+                place(g_app->hwnd_video_seek, vx, content_y + 3, vseek_w, kButtonH, TRUE);
+                place(g_app->hwnd_video_time, vx + vseek_w + kGap, content_y + 3, vtime_w, kButtonH, TRUE);
             } else {
                 // Groups that do not fit the pane wrap to further rows (image_toolbar_layout).
                 const ImageToolbarLayout tl = image_toolbar_layout(pane_w, show_pimg_full);
@@ -306,27 +343,29 @@ void layout_children(int client_w, int client_h) {
                 const HWND buttons[5] = {g_app->hwnd_zoom_in, g_app->hwnd_zoom_out, g_app->hwnd_rotate,
                                          g_app->hwnd_fit, g_app->hwnd_alpha};
                 for (int b = 0; b < 5; ++b)
-                    MoveWindow(buttons[b], pane_x + tl.buttons[b].x, row_y(tl.buttons[b]), kButtonW, kButtonH, TRUE);
+                    place(buttons[b], pane_x + tl.buttons[b].x, row_y(tl.buttons[b]), kButtonW, kButtonH, TRUE);
                 int cx = pane_x + tl.channels.x;
                 for (int c = 0; c < 5; ++c) {
                     const int w = c == 0 ? kChannelButtonW + 8 : kChannelButtonW;
-                    MoveWindow(g_app->hwnd_channel[c], cx, row_y(tl.channels), w, kButtonH, TRUE);
+                    place(g_app->hwnd_channel[c], cx, row_y(tl.channels), w, kButtonH, TRUE);
                     cx += w;
                 }
                 if (show_pimg_full)
-                    MoveWindow(g_app->hwnd_pimg_full, pane_x + tl.full_atlas.x, row_y(tl.full_atlas),
-                               kFullAtlasButtonW, kButtonH, TRUE);
+                    place(g_app->hwnd_pimg_full, pane_x + tl.full_atlas.x, row_y(tl.full_atlas),
+                          kFullAtlasButtonW, kButtonH, TRUE);
                 image_toolbar_h = tl.rows * kToolbarHeight;
             }
             surface_y = content_y + image_toolbar_h;
             surface_h = std::max(0, content_h - image_toolbar_h);
-            MoveWindow(g_app->hwnd_preview, pane_x, surface_y, pane_w, surface_h, TRUE);
+            place(g_app->hwnd_preview, pane_x, surface_y, pane_w, surface_h, TRUE);
             layout_video_subtitle();
-            castlemist::gfx::on_resize(pane_w, surface_h);
             // A DXGI_SWAP_EFFECT_DISCARD swapchain otherwise keeps showing its
             // last-Presented frame stretched into the new size until the next
             // real Present() -- force one immediately so resizes never look stale.
-            castlemist::gfx::render();
+            // Only after a real resize: relayout() runs on every selection and
+            // splitter move, and a same-size call has nothing stale to fix (UI2
+            // audit F3); the surface's own WM_PAINT draws new content.
+            if (castlemist::gfx::on_resize(pane_w, surface_h)) castlemist::gfx::render();
         } else if (show_model) {
             // Wrapping toolbar: lay every visible control out left-to-right and wrap
             // to a new row when it would overflow the pane, so on a narrow window
@@ -388,20 +427,19 @@ void layout_children(int client_w, int client_h) {
             int fx = rowLeft, fy = content_y + 3, rows = 1;
             for (const auto& it : tb) {
                 if (toolbar_wraps(fx, it.w, rowLeft, right)) { fx = rowLeft; fy += kToolbarHeight; rows++; }
-                MoveWindow(it.h, fx, fy + it.yPad, it.w, it.ch, TRUE);
+                place(it.h, fx, fy + it.yPad, it.w, it.ch, TRUE);
                 fx += it.w + kGap;
             }
             int toolbar_h = rows * kToolbarHeight;
             int surf_y = content_y + toolbar_h;
             int surf_h = std::max(0, content_h - toolbar_h);
             if (use_bgfx) {
-                MoveWindow(g_app->hwnd_model_bgfx, pane_x, surf_y, pane_w, surf_h, TRUE);
-                castlemist::gw2bgfxview::on_resize(pane_w, surf_h);
-                castlemist::gw2bgfxview::render();
+                place(g_app->hwnd_model_bgfx, pane_x, surf_y, pane_w, surf_h, TRUE);
+                // As the image surface above: a frame only after a real resize.
+                if (castlemist::gw2bgfxview::on_resize(pane_w, surf_h)) castlemist::gw2bgfxview::render();
             } else {
-                MoveWindow(g_app->hwnd_model, pane_x, surf_y, pane_w, surf_h, TRUE);
-                castlemist::render::on_resize(pane_w, surf_h);
-                castlemist::render::render();
+                place(g_app->hwnd_model, pane_x, surf_y, pane_w, surf_h, TRUE);
+                if (castlemist::render::on_resize(pane_w, surf_h)) castlemist::render::render();
             }
         } else if (show_audio) {
             // Audio: Play, Stop, a sound selector (banks with more than one sound), a seek bar
@@ -414,33 +452,33 @@ void layout_children(int client_w, int client_h) {
             const bool voices = std::any_of(se.audio_clips.begin(), se.audio_clips.end(),
                                             [](const AudioClipCPU& c) { return c.voice_id != 0; });
             const AudioRowLayout row = audio_row_layout(pane_w, multi, voices);
-            auto place = [&](HWND h, const AudioRowSlot& s, int height) {
+            auto place_slot = [&](HWND h, const AudioRowSlot& s, int height) {
                 ShowWindow(h, s.shown() ? SW_SHOW : SW_HIDE);
-                if (s.shown()) MoveWindow(h, pane_x + s.x, content_y + 3, s.w, height, TRUE);
+                if (s.shown()) place(h, pane_x + s.x, content_y + 3, s.w, height, TRUE);
             };
-            place(g_app->hwnd_audio_play, row.play, kButtonH);
-            place(g_app->hwnd_audio_stop, row.stop, kButtonH);
-            place(g_app->hwnd_audio_combo, row.combo, 300);
+            place_slot(g_app->hwnd_audio_play, row.play, kButtonH);
+            place_slot(g_app->hwnd_audio_stop, row.stop, kButtonH);
+            place_slot(g_app->hwnd_audio_combo, row.combo, 300);
             if (row.combo.shown())
                 SendMessageW(g_app->hwnd_audio_combo, CB_SETDROPPEDWIDTH, static_cast<WPARAM>(voices ? 300 : 160), 0);
-            place(g_app->hwnd_audio_seek, row.seek, kButtonH);
-            place(g_app->hwnd_audio_time, row.time, kButtonH);
-            MoveWindow(g_app->hwnd_text_preview, pane_x, surface_y, pane_w, surface_h, TRUE);
+            place_slot(g_app->hwnd_audio_seek, row.seek, kButtonH);
+            place_slot(g_app->hwnd_audio_time, row.time, kButtonH);
+            place(g_app->hwnd_text_preview, pane_x, surface_y, pane_w, surface_h, TRUE);
         } else if (show_strs) {
             // strs: the record table fills the whole pane (no toolbar of its own).
-            MoveWindow(g_app->hwnd_strs_list, pane_x, content_y, pane_w, content_h, TRUE);
+            place(g_app->hwnd_strs_list, pane_x, content_y, pane_w, content_h, TRUE);
         } else if (show_stars) {
             // The star view carries its own toolbar row above the map.
-            MoveWindow(g_app->hwnd_star_view, pane_x, content_y, pane_w, content_h, TRUE);
+            place(g_app->hwnd_star_view, pane_x, content_y, pane_w, content_h, TRUE);
         } else {
             // text / unrecognized / content summary: full-height text control.
             // Nothing floats over the toolbar band anymore, so it can fill the pane.
-            MoveWindow(g_app->hwnd_text_preview, pane_x, content_y, pane_w, content_h, TRUE);
+            place(g_app->hwnd_text_preview, pane_x, content_y, pane_w, content_h, TRUE);
         }
     }
 
     x = middle_x + middle_w;
-    MoveWindow(g_app->hwnd_split_middle_info, x, 0, kSplitterThickness, usable_h, TRUE);
+    place(g_app->hwnd_split_middle_info, x, 0, kSplitterThickness, usable_h, TRUE);
     x += kSplitterThickness;
     int right_w = std::max(0, client_w - x);
 
@@ -457,11 +495,11 @@ void layout_children(int client_w, int client_h) {
         int tex_h = std::clamp(static_cast<int>(avail * g_app->tex_panel_ratio), std::min(avail, 80),
                                std::max(0, avail - 60));
         int info_h = std::max(0, avail - tex_h);
-        MoveWindow(g_app->hwnd_info, x, 0, right_w, info_h, TRUE);
-        MoveWindow(g_app->hwnd_split_info_tex, x, info_h, right_w, kSplitterThickness, TRUE);
-        MoveWindow(g_app->hwnd_tex_info, x, info_h + kSplitterThickness, right_w, tex_h, TRUE);
+        place(g_app->hwnd_info, x, 0, right_w, info_h, TRUE);
+        place(g_app->hwnd_split_info_tex, x, info_h, right_w, kSplitterThickness, TRUE);
+        place(g_app->hwnd_tex_info, x, info_h + kSplitterThickness, right_w, tex_h, TRUE);
     } else {
-        MoveWindow(g_app->hwnd_info, x, 0, right_w, usable_h, TRUE);
+        place(g_app->hwnd_info, x, 0, right_w, usable_h, TRUE);
     }
 
     // Bottom status strip: label on the left, progress bar on the right.
@@ -472,9 +510,9 @@ void layout_children(int client_w, int client_h) {
     // busy) to its left.
     const int badge_w = 230;
     const int badge_x = std::max(0, client_w - badge_w - 8);
-    MoveWindow(g_app->hwnd_data_badge, badge_x, status_y + 3, badge_w, inner_h, TRUE);
-    MoveWindow(g_app->hwnd_progress, std::max(0, badge_x - progress_w - 8), status_y + 3, progress_w, inner_h, TRUE);
-    MoveWindow(g_app->hwnd_status_label, 8, status_y + 3, std::max(0, badge_x - progress_w - 24), inner_h, TRUE);
+    place(g_app->hwnd_data_badge, badge_x, status_y + 3, badge_w, inner_h, TRUE);
+    place(g_app->hwnd_progress, std::max(0, badge_x - progress_w - 8), status_y + 3, progress_w, inner_h, TRUE);
+    place(g_app->hwnd_status_label, 8, status_y + 3, std::max(0, badge_x - progress_w - 24), inner_h, TRUE);
 }
 
 void relayout() {
@@ -484,6 +522,15 @@ void relayout() {
     RECT rc;
     GetClientRect(g_app->hwnd_main, &rc);
     layout_children(rc.right - rc.left, rc.bottom - rc.top);
+}
+
+void request_relayout() {
+    if (g_app == nullptr || g_app->hwnd_main == nullptr || g_relayout_pending) return;
+    // A timer, not a posted message: WM_TIMER comes only once the input queue is empty,
+    // so every mouse move already queued adds to the drag before the one relayout runs.
+    // Not re-armed while pending, so a steady drag still relays out every few ms.
+    if (SetTimer(g_app->hwnd_main, kRelayoutTimer, USER_TIMER_MINIMUM, relayout_tick)) g_relayout_pending = true;
+    else relayout();
 }
 
 

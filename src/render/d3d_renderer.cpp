@@ -39,6 +39,13 @@ int g_rotation_quarters = 0; // 0-3, stored separately from the radians below fo
 bool g_alpha_aware = true;    // true: checkerboard composite; false: raw RGB (ignore alpha)
 int g_channel = 0;            // 0 = RGB, 1-4 = R/G/B/A alone as greyscale
 
+// Present's sync interval: 0, no wait for the vertical blank. render() runs from the
+// preview's WM_PAINT on the UI thread (and per video frame), and Present(1, 0) held
+// that thread for a whole refresh each time (16.6 ms, 32 ms off-screen; UI2 audit
+// F2). The swap chain is windowed, so DWM composes it (no tearing); the video timer
+// and the paints pace the frames.
+constexpr UINT kPresentSync = 0;
+
 struct ViewParams {
     float zoom;
     float pan_x;
@@ -279,9 +286,14 @@ void shutdown() {
     g_hwnd = nullptr;
 }
 
-void on_resize(int width, int height) {
+bool on_resize(int width, int height) {
     if (!g_swapchain || width <= 0 || height <= 0) {
-        return;
+        return false;
+    }
+    // relayout() calls this on every selection and splitter move; a same-size
+    // ResizeBuffers re-creates the targets for nothing (UI2 audit F3).
+    if (width == g_client_width && height == g_client_height && g_rtv) {
+        return false;
     }
 
     g_client_width = width;
@@ -290,6 +302,7 @@ void on_resize(int width, int height) {
     g_rtv.Reset();
     g_swapchain->ResizeBuffers(0, static_cast<UINT>(width), static_cast<UINT>(height), DXGI_FORMAT_UNKNOWN, 0);
     create_render_target();
+    return true;
 }
 
 void set_texture(uint32_t dxgi_format, uint32_t width, uint32_t height, uint32_t sys_mem_pitch, const uint8_t* data) {
@@ -477,7 +490,7 @@ void render() {
         g_context->Draw(4, 0);
     }
 
-    g_swapchain->Present(1, 0);
+    g_swapchain->Present(kPresentSync, 0);
 }
 
 } // namespace castlemist::gfx

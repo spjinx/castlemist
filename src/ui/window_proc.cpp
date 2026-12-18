@@ -479,7 +479,7 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) 
             }
             g_app->list_width_ratio =
                 std::clamp(g_app->list_width_ratio + static_cast<double>(delta) / client_w, 0.08, 0.6);
-            relayout();
+            request_relayout();  // one per input lull, not per mouse move
         });
 
         // cntc content-browser splitters (only visible in content mode): a vertical
@@ -489,7 +489,7 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) 
             castlemist::ui::create_splitter(hwnd, g_hinstance, ID_SPLIT_CONTENT, castlemist::ui::SplitOrientation::Vertical);
         castlemist::ui::set_drag_callback(g_app->hwnd_split_content, [](int delta) {
             g_app->content_browser_w = std::clamp(g_app->content_browser_w + delta, 240, 1200);
-            relayout();
+            request_relayout();  // one per input lull, not per mouse move
         });
         g_app->hwnd_split_content_h =
             castlemist::ui::create_splitter(hwnd, g_hinstance, ID_SPLIT_CONTENT_H, castlemist::ui::SplitOrientation::Horizontal);
@@ -499,7 +499,7 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) 
             // Drag down (delta > 0) grows the top tables, shrinks the Assets table.
             g_app->content_assets_ratio =
                 std::clamp(g_app->content_assets_ratio - static_cast<double>(delta) / h, 0.12, 0.80);
-            relayout();
+            request_relayout();  // one per input lull, not per mouse move
         });
 
         g_app->hwnd_tab = CreateWindowExW(0, WC_TABCONTROLW, L"", WS_CHILD | WS_VISIBLE, 0, 0, 0, 0, hwnd,
@@ -944,7 +944,7 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) 
             }
             g_app->info_width_ratio =
                 std::clamp(g_app->info_width_ratio - static_cast<double>(delta) / client_w, 0.08, 0.6);
-            relayout();
+            request_relayout();  // one per input lull, not per mouse move
         });
 
         g_app->hwnd_info = castlemist::info::create(hwnd, g_hinstance, ID_INFO_PANEL);
@@ -961,7 +961,7 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) 
             // Drag down (delta > 0) grows the info panel and shrinks the textures.
             g_app->tex_panel_ratio =
                 std::clamp(g_app->tex_panel_ratio - static_cast<double>(delta) / h, 0.15, 0.85);
-            relayout();
+            request_relayout();  // one per input lull, not per mouse move
         });
         g_app->hwnd_tex_info = castlemist::texpanel::create(hwnd, g_hinstance, ID_TEX_INFO);
         // Double-clicking a texture row reveals that entry in the MFT list, so the
@@ -1250,9 +1250,9 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) 
         return 0;
     case WM_APP_CONTENT_NAMES_DONE:
         on_content_names_for_guesses();
-        InvalidateRect(g_app->hwnd_list, nullptr, FALSE);  // the main list's Name column
+        castlemist::mft::redraw_visible_rows(g_app->hwnd_list);  // the main list's Name column
         refresh_content_names();
-        refresh_entry_info();
+        request_entry_info_refresh();  // once per burst of batches, not per batch
         return 0;
     case WM_APP_EXTRACT_DONE: {
         std::unique_ptr<ExtractResult> result(reinterpret_cast<ExtractResult*>(lparam));
@@ -1277,6 +1277,8 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) 
         // Before the entry is applied, which may put something more specific there.
         navigate_preview_done(result->generation, result->success, result->error_message);
         if (result->success) {
+            set_precomputed_name_guess(result->mft_index, std::move(result->name_guess),
+                                       std::move(result->name_guess_tpl));
             apply_extracted_entry(result->mft_index, std::move(result->entry));
         } else {
             // No longer in flight (finish above), so opening this row again retries it.

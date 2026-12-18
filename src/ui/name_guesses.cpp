@@ -85,6 +85,14 @@ struct Selected {
     guess::IndexClues clues;  // the index's, once Done
 } g_selected;
 
+// The extract worker's guess for the row it extracted (set_precomputed_name_guess),
+// taken once by name_guess_text in place of guessing again on this thread.
+struct Precomputed {
+    uint32_t base_id = 0;
+    std::shared_ptr<const guess::GuessResult> result;
+    std::shared_ptr<const nlohmann::json> tpl;
+} g_precomputed;
+
 // The open index can answer clue queries (status only: no query runs here).
 bool index_has_clues() {
     return g_app && g_app->index_loaded && castlemist::db::status().clue_tables &&
@@ -157,8 +165,10 @@ void pump_clue_names() {
             for (const auto& [type, id] : due) refs.push_back({type, id});
             request_content_names(g_app->hwnd_main, refs);
         }
-        if (g_store.resolve_ready(resolver(), kResolveBatch) && g_app->hwnd_list)
-            InvalidateRect(g_app->hwnd_list, nullptr, FALSE);
+        // Every 30 ms while rows are ready: redraw just the resolved rows on screen.
+        std::vector<uint32_t> resolved;
+        if (g_store.resolve_ready(resolver(), kResolveBatch, &resolved) && g_app->hwnd_list)
+            castlemist::mft::redraw_rows_showing(g_app->hwnd_list, resolved);
         // Again: soon while rows are ready, at the next retry while names are out, and
         // every second while rows wait for the content map.
         UINT ms = 0;
@@ -193,6 +203,7 @@ void new_generation(std::shared_ptr<const nlohmann::json> tpl) {
     g_tpl = std::move(tpl);
     g_store.clear();
     g_selected = {};
+    g_precomputed = {};
     worker().invalidate(g_generation);
 }
 
@@ -242,7 +253,8 @@ bool enqueue(guess::GuessJob job) {
     if (selection_dropped) {
         // The selected model's clues will not come: its own guess goes to its row now.
         g_selected.clues_state = Selected::Clues::None;
-        if (g_store.select(g_selected.result, want_rig)) InvalidateRect(g_app->hwnd_list, nullptr, FALSE);
+        if (g_store.select(g_selected.result, want_rig))
+            castlemist::mft::redraw_rows_showing(g_app->hwnd_list, {g_selected.base_id});
         if (g_app->current_mft_index + 1 == g_selected.base_id) refresh_entry_info();
     }
     return ok;
@@ -312,7 +324,8 @@ bool guess_shown_peek(uint32_t base_id, const std::vector<uint32_t>& file_ids) {
 void on_name_guesses_done() {
     if (!g_app) return;
     std::vector<guess::GuessResult> results = worker().take();
-    bool changed = false;
+    // The rows whose Name cell may read differently now: only those on screen redraw.
+    std::vector<uint32_t> changed;
     for (const guess::GuessResult& r : results) {
         if (r.generation != g_generation) continue;  // of another archive or template
         if (r.clues_only) {
@@ -324,14 +337,13 @@ void on_name_guesses_done() {
             g_selected.clues = r.clues;
             guess::GuessResult full = g_selected.result;
             full.clues = r.clues;
-            changed |= g_store.select(full, want_rig, resolver());
+            if (g_store.select(full, want_rig, resolver())) changed.push_back(r.base_id);
             if (g_app->current_mft_index + 1 == g_selected.base_id) refresh_entry_info();
             continue;
         }
         if (r.rig) {
             const std::string trait = r.status == ex::GuessRead::Ok ? r.rig_trait : std::string();
-            g_store.rig_done(r.rig_file_id, trait);
-            changed = true;
+            g_store.rig_done(r.rig_file_id, trait, &changed);
             if (g_selected.rig && g_selected.rig == r.rig_file_id && g_selected.generation == g_generation) {
                 g_selected.guess = guess::with_rig_trait(g_selected.shape, trait);
                 g_selected.rig = 0;
@@ -339,9 +351,9 @@ void on_name_guesses_done() {
             }
             continue;
         }
-        changed |= g_store.finish(r, want_rig, resolver());
+        if (g_store.finish(r, want_rig, resolver())) changed.push_back(r.base_id);
     }
-    if (changed) InvalidateRect(g_app->hwnd_list, nullptr, FALSE);
+    if (!changed.empty()) castlemist::mft::redraw_rows_showing(g_app->hwnd_list, changed);
     if (g_store.clue_waiters().bases()) schedule_pump(10);  // new names to request, perhaps
 }
 
@@ -363,12 +375,12 @@ void reset_name_guesses() {
 void on_index_changed_for_guesses() {
     // Another index may have clue tables, or lack them: every guess is redone.
     new_generation(castlemist::tpl::get());
-    if (g_app && g_app->hwnd_list) InvalidateRect(g_app->hwnd_list, nullptr, FALSE);
+    if (g_app && g_app->hwnd_list) castlemist::mft::redraw_visible_rows(g_app->hwnd_list);
 }
 
 void on_struct_template_installed() {
     new_generation(castlemist::tpl::get());
-    if (g_app) InvalidateRect(g_app->hwnd_list, nullptr, FALSE);  // the Name cells ask again
+    if (g_app) castlemist::mft::redraw_visible_rows(g_app->hwnd_list);  // the Name cells ask again
 }
 
 void stop_name_guesses() {
@@ -378,7 +390,17 @@ void stop_name_guesses() {
     worker().shutdown();
     g_store.clear();
     g_selected = {};
+    g_precomputed = {};
     g_notify_set = false;
+}
+
+void set_precomputed_name_guess(uint32_t mft_index, std::shared_ptr<const guess::GuessResult> result,
+                                std::shared_ptr<const nlohmann::json> tpl) {
+    g_precomputed = {};
+    if (!result || !tpl) return;
+    g_precomputed.base_id = mft_index + 1;
+    g_precomputed.result = std::move(result);
+    g_precomputed.tpl = std::move(tpl);
 }
 
 std::wstring name_guess_text(uint32_t mft_index) {
@@ -394,8 +416,12 @@ std::wstring name_guess_text(uint32_t mft_index) {
         const std::shared_ptr<const nlohmann::json>& tpl = current_template();
         if (!tpl) return {};
         if (g_selected.base_id != base_id || g_selected.generation != g_generation || g_selected.model != &m) {
-            // The worker's producer, on the bytes on show.
-            guess::GuessResult r = guess::guess_from_bytes(base_id, g_app->current_entry.decompressed, *tpl);
+            // The worker's producer, on the bytes on show: already run by the extract
+            // worker when it read this entry with this template, else here.
+            guess::GuessResult r = g_precomputed.result && g_precomputed.base_id == base_id && g_precomputed.tpl == tpl
+                                       ? *g_precomputed.result
+                                       : guess::guess_from_bytes(base_id, g_app->current_entry.decompressed, *tpl);
+            g_precomputed = {};
             r.generation = g_generation;
             g_selected = {};
             g_selected.base_id = base_id;
@@ -421,7 +447,7 @@ std::wstring name_guess_text(uint32_t mft_index) {
             if (index_has_clues() && enqueue(std::move(j)))
                 g_selected.clues_state = Selected::Clues::Waiting;
             else if (g_store.select(r, want_rig))
-                InvalidateRect(g_app->hwnd_list, nullptr, FALSE);
+                castlemist::mft::redraw_rows_showing(g_app->hwnd_list, {base_id});
         }
     } catch (...) {
         return {};

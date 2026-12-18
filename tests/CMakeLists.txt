@@ -834,7 +834,7 @@ castlemist_add_test(render
     SOURCES test_render_math.cpp test_render_preview_rig.cpp test_render_world_view.cpp
             test_render_world_materials.cpp test_render_world_game.cpp
             test_render_world_sky.cpp test_render_effects.cpp test_render_dxbc_recipe.cpp
-            test_render_lod_view.cpp test_render_reversed_twins.cpp
+            test_render_lod_view.cpp test_render_reversed_twins.cpp test_render_surface_resize.cpp
             test_render_gw2bgfx_order.cpp test_render_gw2bgfx_uniforms.cpp test_render_atlas_normal.cpp
             ${_cm_render_bgfx_tests}
     DEPS    castlemist::render
@@ -849,7 +849,7 @@ castlemist_add_test(ui
             test_ui_content_links.cpp test_ui_data_status.cpp
             test_ui_map_window.cpp test_ui_texture_gallery.cpp test_ui_particle_browser.cpp
             test_ui_name_guesses.cpp test_ui_mft_listview.cpp test_ui_setup_wizard.cpp test_ui_index_build.cpp
-            test_ui_asset_age.cpp test_ui_submesh_names.cpp test_ui_star_view.cpp
+            test_ui_asset_age.cpp test_ui_submesh_names.cpp test_ui_star_view.cpp test_ui_list_sort.cpp test_ui_select_debounce.cpp
     DEPS    castlemist::ui ext::sqlite
     PRIVATE_HEADERS "${PROJECT_SOURCE_DIR}/src/ui")
 

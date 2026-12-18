@@ -567,7 +567,7 @@ bool GuessStore::retry_pending(uint32_t base_id, const Resolve& resolve) {
     return changed;
 }
 
-size_t GuessStore::resolve_ready(const Resolve& resolve, size_t max) {
+size_t GuessStore::resolve_ready(const Resolve& resolve, size_t max, std::vector<uint32_t>* changed_ids) {
     size_t changed = 0;
     for (uint32_t b : clue_waiters_.take_ready(max)) {
         auto it = entries_.find(b);
@@ -575,7 +575,10 @@ size_t GuessStore::resolve_ready(const Resolve& resolve, size_t max) {
             clue_waiters_.forget(b);
             continue;
         }
-        changed += retry_pending(b, resolve);
+        if (retry_pending(b, resolve)) {
+            ++changed;
+            if (changed_ids) changed_ids->push_back(b);
+        }
     }
     return changed;
 }
@@ -586,7 +589,7 @@ size_t GuessStore::pending() const {
     return n;
 }
 
-size_t GuessStore::rig_done(uint32_t rig, const std::string& trait) {
+size_t GuessStore::rig_done(uint32_t rig, const std::string& trait, std::vector<uint32_t>* changed_ids) {
     rigs_pending_.erase(rig);
     if (rig_traits_.size() >= max_rigs_) rig_traits_.clear();
     rig_traits_[rig] = trait;
@@ -603,7 +606,10 @@ size_t GuessStore::rig_done(uint32_t rig, const std::string& trait) {
             e.pending = std::make_shared<const PendingClues>(PendingClues{e.pending->clues, g});
         }
         if (clue_tier(it->second.source)) continue;  // a sibling or map guess outranks the shape
-        if (g.text != it->second.text) ++changed;
+        if (g.text != it->second.text) {
+            ++changed;
+            if (changed_ids) changed_ids->push_back(x.base_id);
+        }
         it->second.source = g.source;
         it->second.text = std::move(g.text);
     }

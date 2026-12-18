@@ -171,7 +171,9 @@ int run(HINSTANCE hInstance, int cmd_show) {
 
     WNDCLASSEXW main_class{};
     main_class.cbSize = sizeof(main_class);
-    main_class.style = CS_HREDRAW | CS_VREDRAW;
+    // No CS_HREDRAW / CS_VREDRAW: they repainted the whole client on every resize, and
+    // layout_children already moves (and so repaints) whatever changed.
+    main_class.style = 0;
     main_class.lpfnWndProc = MainWndProc;
     main_class.hInstance = hInstance;
     main_class.hCursor = LoadCursorW(nullptr, IDC_ARROW);
@@ -181,8 +183,12 @@ int run(HINSTANCE hInstance, int cmd_show) {
     main_class.lpszClassName = kMainClassName;
     RegisterClassExW(&main_class);
 
-    HWND hwnd = CreateWindowExW(0, kMainClassName, L"castlemist", WS_OVERLAPPEDWINDOW, CW_USEDEFAULT, CW_USEDEFAULT,
-                                 1500, 950, nullptr, build_menu(), hInstance, nullptr);
+    // WS_CLIPCHILDREN: erasing the main window's background no longer fills over its
+    // children. Without it every relayout, show/hide and resize filled the area under
+    // the panes with the background brush, and the D3D previews showed that colour, or
+    // a stretched old frame, until their next Present (UI2 audit F6).
+    HWND hwnd = CreateWindowExW(0, kMainClassName, L"castlemist", WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN, CW_USEDEFAULT,
+                                 CW_USEDEFAULT, 1500, 950, nullptr, build_menu(), hInstance, nullptr);
     if (hwnd == nullptr) {
         return 0;
     }

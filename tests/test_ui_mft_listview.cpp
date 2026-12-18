@@ -516,3 +516,44 @@ CM_TEST(mft_list, navigate_status_says_what_happened) {
     CHECK(past.find(L"past the end") != std::wstring::npos);
     CHECK(past.find(L"Opened") == std::wstring::npos);
 }
+
+// The list draws off screen and copies each update in once (UI2 audit F5): without
+// LVS_EX_DOUBLEBUFFER a fast scroll smeared its grid lines and half-drew rows, and arriving
+// names flickered the Name column. The rest of its look stays as it was.
+CM_TEST(mft_list, list_is_double_buffered) {
+    List list(3);
+    const DWORD ex = ListView_GetExtendedListViewStyle(g_list);
+    CHECK((ex & LVS_EX_DOUBLEBUFFER) != 0);
+    CHECK((ex & LVS_EX_FULLROWSELECT) != 0);
+    CHECK((ex & LVS_EX_GRIDLINES) != 0);
+    CHECK((ex & LVS_EX_INFOTIP) != 0);
+    const LONG_PTR style = GetWindowLongPtrW(g_list, GWL_STYLE);
+    CHECK((style & LVS_OWNERDATA) != 0);
+    CHECK((style & LVS_SHOWSELALWAYS) != 0);
+}
+
+// Names and guesses arrive in batches; only the rows on screen that show one of them are
+// redrawn, and a batch with none on screen redraws nothing.
+CM_TEST(mft_list, arriving_names_redraw_only_their_rows_on_screen) {
+    List list(500);
+    MoveWindow(g_list, 0, 0, 400, 300, FALSE);
+    ListView_EnsureVisible(g_list, 0, FALSE);   // it scrolled while it had no height
+    CHECK_EQ(ListView_GetTopIndex(g_list), 0);
+    const int per_page = ListView_GetCountPerPage(g_list);
+    CHECK(per_page > 2);
+    CHECK(per_page < 100);
+    CHECK_EQ(mft::redraw_rows_showing(g_list, {}), size_t{0});
+    CHECK_EQ(mft::redraw_rows_showing(g_list, {1, 3}), size_t{2});      // rows 0 and 2
+    CHECK_EQ(mft::redraw_rows_showing(g_list, {450, 9999}), size_t{0}); // off screen, unknown
+    ListView_EnsureVisible(g_list, 449, FALSE);
+    CHECK_EQ(mft::redraw_rows_showing(g_list, {450, 1}), size_t{1});
+    // A sort or filter moves the rows: the ids are found where they are shown now.
+    std::vector<uint32_t> ids = {500, 7, 3};
+    mft::set_filter(g_list, ids);
+    CHECK_EQ(mft::redraw_rows_showing(g_list, {7, 3, 450}), size_t{2});
+    mft::redraw_visible_rows(g_list);   // no crash on a short list
+    mft::set_filter(g_list, {999999});  // matches nothing: an empty list
+    CHECK_EQ(ListView_GetItemCount(g_list), 0);
+    CHECK_EQ(mft::redraw_rows_showing(g_list, {7}), size_t{0});
+    mft::redraw_visible_rows(g_list);
+}

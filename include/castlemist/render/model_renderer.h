@@ -22,7 +22,10 @@ enum class RenderMode {
 
 bool initialize(HWND target_window);
 void shutdown();
-void on_resize(int width, int height);
+/// Resizes the swap chain and its targets only when the size changed: true when it
+/// did (the caller then renders), false for a same-size call, a zero size or no
+/// swap chain, which leave the buffers and the frame alone.
+bool on_resize(int width, int height);
 
 /// Uploads a model (vertex/index buffers + per-material textures) and frames it.
 void set_model(const ModelPreview& model);

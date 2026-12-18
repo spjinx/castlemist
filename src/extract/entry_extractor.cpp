@@ -570,6 +570,14 @@ ExtractedEntry extract_entry_indexed(const std::string& file_path, const MftData
                                 mft_index + 1);
 }
 
+std::optional<ExtractedEntry> extract_entry_indexed(const std::string& file_path, const MftData& entry,
+                                                    uint32_t mft_index, const std::function<bool()>& cancelled) {
+    std::vector<uint8_t> raw = read_entry_bytes(file_path, entry);
+    if (cancelled && cancelled()) return std::nullopt;
+    return decompress_raw_entry(std::move(raw), entry.compression_flag, file_path, /*already_plain=*/false,
+                                mft_index + 1);
+}
+
 ExtractedEntry extract_loose_file(std::vector<uint8_t> bytes, const std::string& source_path) {
     // Two kinds of file land here and they cannot be told apart by extension:
     // a finished asset (a .dds/.bik, or this app's own "Export Decompressed"),

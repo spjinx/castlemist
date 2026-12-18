@@ -12,8 +12,11 @@ bool initialize(HWND target_window);
 
 void shutdown();
 
-/// Call from the host window's WM_SIZE (or equivalent) handler.
-void on_resize(int width, int height);
+/// Call from the host window's WM_SIZE (or equivalent) handler. Resizes the swap
+/// chain's buffers only when the size changed: true when it did (the caller then
+/// renders, or the old frame shows stretched), false for a same-size call, a
+/// zero size or no swap chain, which leave the buffers and the frame alone.
+bool on_resize(int width, int height);
 
 /// Uploads a single-mip BCn (BC1-BC7) compressed texture; it will be drawn
 /// letterboxed (aspect-ratio preserved) on the next render(). width/height are

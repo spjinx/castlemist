@@ -368,11 +368,13 @@ public:
     }
     void content_map_ready() { clue_waiters_.content_map_ready(); }
     /// Resolves up to @p max entries made ready by names or the content map. Returns
-    /// how many changed their text.
-    size_t resolve_ready(const Resolve& resolve, size_t max);
+    /// how many changed their text; @p changed, when given, gets their base ids (the
+    /// list redraws just those rows).
+    size_t resolve_ready(const Resolve& resolve, size_t max, std::vector<uint32_t>* changed = nullptr);
     const ClueWaiters& clue_waiters() const { return clue_waiters_; }
-    /// A rig's trait arrived: redo just the guesses waiting for it. Returns how many changed.
-    size_t rig_done(uint32_t rig, const std::string& trait);
+    /// A rig's trait arrived: redo just the guesses waiting for it. Returns how many changed;
+    /// @p changed, when given, gets their base ids.
+    size_t rig_done(uint32_t rig, const std::string& trait, std::vector<uint32_t>* changed = nullptr);
     /// The trait of a rig, if read.
     const std::string* rig_trait(uint32_t rig) const;
     bool rig_pending(uint32_t rig) const { return rigs_pending_.count(rig) != 0; }

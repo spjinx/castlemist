@@ -47,6 +47,11 @@ int display_row_of(const std::vector<size_t>& display_order, size_t base_index);
 /// show @p base_id.
 bool select_base_id(HWND listview, uint32_t base_id);
 
+/// The callback runs when a row opens: at once for a click (NM_CLICK / NM_DBLCLK, also on
+/// a row already selected) and for select_row / select_base_id; for a selection the keyboard
+/// moves (arrows, Page Up/Down, Home/End, type-ahead) once it has rested about 70 ms, so
+/// holding a key opens only the row it stops on. A filter, a sort or a new source drops a
+/// row still waiting.
 void set_selection_callback(HWND listview, SelectionCallback callback);
 
 /// Optional provider for the Type/Container columns (filled from a loaded index
@@ -106,6 +111,16 @@ void set_guess_provider(HWND listview, GuessProvider provider, GuessShownPeek sh
 /// blank).
 using AgeProvider = std::function<bool(uint32_t base_id, castlemist::db::AssetAge& age)>;
 void set_age_provider(HWND listview, AgeProvider provider);
+
+/// Redraws the rows on screen, without erasing, for data that changed under the
+/// visible cells (names, guesses) when there is no telling which rows. Cheaper than
+/// invalidating the whole control, and rows off screen are drawn when they scroll in.
+void redraw_visible_rows(HWND listview);
+
+/// Redraws only the rows on screen that show one of @p base_ids (a batch of names or
+/// guesses that arrived): nothing at all when none of them is on screen. Returns how
+/// many rows it redrew.
+size_t redraw_rows_showing(HWND listview, const std::vector<uint32_t>& base_ids);
 
 /// Forward WM_NOTIFY messages here from the parent window when
 /// notify->hwndFrom is this listview's HWND.

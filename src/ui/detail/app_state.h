@@ -486,6 +486,10 @@ constexpr UINT WM_APP_ASSET_AGES_DONE = WM_APP + 32;
 
 enum class MiddleTab { Compressed = 0, Decompressed = 1, Structure = 2, Preview = 3 };
 
+namespace guess {
+struct GuessResult;  // detail/name_guess_worker.h
+}
+
 // Result of a background extract_entry() call, handed back to the UI thread
 // via PostMessageW (WPARAM = generation, LPARAM = heap pointer to this,
 // ownership transferred to whoever handles WM_APP_EXTRACT_DONE).
@@ -495,6 +499,11 @@ struct ExtractResult {
     bool success = false;
     std::string error_message;
     ExtractedEntry entry;
+    /// A model's name guess (guess::guess_from_bytes on the bytes extracted), worked out
+    /// on the worker with the struct template @p name_guess_tpl, so the UI thread does not
+    /// parse the model a second time to show it (UI2 audit F4). Null when not worked out.
+    std::shared_ptr<const guess::GuessResult> name_guess;
+    std::shared_ptr<const nlohmann::json> name_guess_tpl;
 };
 
 inline HINSTANCE g_hinstance = nullptr;
@@ -833,6 +842,14 @@ LPARAM lv_selected_param(HWND lv);
 // ---- layout.cpp -- where every child window goes
 void layout_children(int client_w, int client_h);
 void relayout();
+/// relayout() once the input queue is empty (a splitter drag's mouse moves): every
+/// move already queued adds to the drag, then one relayout runs.
+void request_relayout();
+/// MoveWindow, skipped when @p h is already at that place and size (a combo box's
+/// height is its open list's, so only its position and width count). True when it
+/// moved. layout_children places every child through this, so a relayout repaints
+/// only what changed.
+bool move_child_if_changed(HWND h, int x, int y, int w, int height, BOOL repaint = TRUE);
 
 // ---- view_controls.cpp -- toolbar commands and the model-view controls
 void set_export_enabled(bool enabled);
@@ -1034,6 +1051,9 @@ void populate_struct_tree();
 void populate_struct_tree_if_visible();
 void apply_extracted_entry(uint32_t mft_index, ExtractedEntry&& entry);
 void on_entry_selected(uint32_t mft_index);
+/// Stops the preview extract in flight, if any (a newly opened archive): its worker drops
+/// it at its next check and posts nothing.
+void cancel_preview_extract();
 
 // ---- file_ops.cpp -- open, export, load template/keys, search and filters
 bool load_dat_path(HWND hwnd, const wchar_t* path);
@@ -1222,6 +1242,12 @@ void on_names_bulk_done(bool ok, size_t total);
 std::vector<uint32_t> base_ids_matching_name(const std::wstring& key, size_t* named_total);
 /// Re-show the current entry's info panel (e.g. once names or the map arrive).
 void refresh_entry_info();
+/// refresh_entry_info() within about 200 ms, once for a burst of callers (game-name
+/// batches): rebuilding the panel per batch cost the UI thread for every one.
+void request_entry_info_refresh();
+/// Loads the content map's disk cache and content_names.tsv for the archive just bound,
+/// so the list's first paint does not (name_for_files would, inside LVN_GETDISPINFO).
+void warm_name_caches();
 
 // ---- name_guesses.cpp -- guessed names for models the API cannot name (session only)
 /// The main list's mft::GuessProvider: the guess for a row the index says is a model.
@@ -1251,6 +1277,11 @@ void stop_name_guesses();
 /// The info panel's "Name guess" section for the selected model entry, or "" when it
 /// is not a model or has a real (or pending) game name.
 std::wstring name_guess_text(uint32_t mft_index);
+/// The extract worker's guess for archive row @p mft_index (ExtractResult::name_guess),
+/// made with @p tpl. name_guess_text() takes it instead of guessing again on this
+/// thread when it is for the row on show and @p tpl is still the current template.
+void set_precomputed_name_guess(uint32_t mft_index, std::shared_ptr<const guess::GuessResult> result,
+                                std::shared_ptr<const nlohmann::json> tpl);
 std::wstring asset_path_text(uint32_t mft_index);
 // ---- submesh_names.cpp
 /// The info panel's "Submesh names" section for the model on show (each submesh's label

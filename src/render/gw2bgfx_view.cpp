@@ -23,7 +23,7 @@ static const std::string kUnavailable = "built without bgfx (external/bgfx missi
 bool available() { return false; }
 bool initialize(HWND) { return false; }
 void shutdown() {}
-void on_resize(int, int) {}
+bool on_resize(int, int) { return false; }
 bool set_model(Gw2Dat&, uint32_t, std::string& error) { error = kUnavailable; return false; }
 void set_atlas_textures(const ModelTextureCPU*, const ModelTextureCPU*) {}
 void set_uniform_overrides(const std::map<std::string, std::array<float, 4>>&) {}
@@ -758,12 +758,13 @@ bool save_screenshot(const char* path) {
     return g_callback.shotDone && g_callback.shotOk;
 }
 
-void on_resize(int width, int height) {
-    if (width <= 0 || height <= 0) return; // minimised: resetting to 0x0 kills the swap chain
-    if (width == g.width && height == g.height) return;
+bool on_resize(int width, int height) {
+    if (width <= 0 || height <= 0) return false; // minimised: resetting to 0x0 kills the swap chain
+    if (width == g.width && height == g.height) return false;
     g.width = width;
     g.height = height;
     g.sizeDirty = true;
+    return true;
 }
 
 void clear_model() {
