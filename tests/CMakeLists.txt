@@ -804,7 +804,7 @@ castlemist_add_test(render
             test_render_world_materials.cpp test_render_world_game.cpp
             test_render_world_sky.cpp test_render_effects.cpp test_render_dxbc_recipe.cpp
             test_render_lod_view.cpp test_render_reversed_twins.cpp
-            test_render_gw2bgfx_order.cpp ${_cm_render_bgfx_tests}
+            test_render_gw2bgfx_order.cpp test_render_atlas_normal.cpp ${_cm_render_bgfx_tests}
     DEPS    castlemist::render
     PRIVATE_HEADERS "${PROJECT_SOURCE_DIR}/src/render")
 # test_render_dxbc_recipe: synthetic D3DCompile snippets (this target already links d3dcompiler)

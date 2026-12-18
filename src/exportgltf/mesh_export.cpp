@@ -4,9 +4,11 @@
 
 #include "internal.h"
 
+#include "castlemist/core/tangent_frame.h"
 #include "castlemist/exportgltf/world_lods.h"
 
 #include <algorithm>
+#include <cmath>
 #include <limits>
 
 namespace castlemist::exportgltf {
@@ -112,15 +114,15 @@ std::vector<MeshExportInfo> write_meshes(GltfWriter& w, const ModelPreview& mode
             }
 
             if (mesh.hasTangents) {
+                using namespace castlemist::tangent_frame;
+                const Direction n{v.nx, v.ny, v.nz};
+                Direction t{v.tx, v.ty, v.tz};
+                // glTF requires a unit tangent, including for packed GW2 frames.
+                if (!normalize(t)) t = perpendicular(unit_normal(n));
                 // glTF TANGENT is a vec4: xyz plus a handedness sign for the
-                // bitangent, derived from GW2's own explicit bitangent rather
-                // than assumed, since a UV-mirrored region flips it.
-                float cx = v.ny * v.tz - v.nz * v.ty;
-                float cy = v.nz * v.tx - v.nx * v.tz;
-                float cz = v.nx * v.ty - v.ny * v.tx;
-                float dot = cx * v.bx + cy * v.by + cz * v.bz;
-                tangents.push_back(v.tx); tangents.push_back(v.ty); tangents.push_back(v.tz);
-                tangents.push_back(dot < 0.0f ? -1.0f : 1.0f);
+                // bitangent. The explicit GW2 B supplies the sign on each chart.
+                const float handedness = dot(cross(n, t), {v.bx, v.by, v.bz});
+                tangents.insert(tangents.end(), {t.x, t.y, t.z, handedness < 0 ? -1.0f : 1.0f});
             }
             if (vertexColors && mesh.hasColor)
                 for (int k = 0; k < 4; ++k) colors.push_back(v.col[k] / 255.0f);

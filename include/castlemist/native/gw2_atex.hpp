@@ -652,11 +652,14 @@ namespace castlemist::atex
         case 31: // DXTN/3DCX/BC5
         {
             const uint8_t *z = normal_z_table().data();
-            for_each_block(im, surf, 16, [z](const uint8_t *s, uint32_t *px)
+            // Legacy 3Dc stores green first. BC5 stores red first. Give shaders
+            // and exporters the same R=T, G=B convention for either format.
+            const int red = fmt_enum == 30 ? 8 : 0;
+            for_each_block(im, surf, 16, [z, red](const uint8_t *s, uint32_t *px)
                            {
                 uint8_t x[16], y[16];
-                bc3_alpha(s, 0, x);
-                bc3_alpha(s, 8, y);
+                bc3_alpha(s, red, x);
+                bc3_alpha(s, 8 - red, y);
                 for (int k = 0; k < 16; ++k)
                     px[k] = rgba32(x[k], y[k], z[size_t(x[k]) << 8 | y[k]], 255); });
             break;

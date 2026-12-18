@@ -466,6 +466,30 @@ CM_TEST(exportgltf, glb_header_and_json_are_well_formed) {
     CHECK(!g.bin.empty());
 }
 
+CM_TEST(exportgltf, tangents_are_unit_length_with_stored_handedness) {
+    auto model = make_static_quad();
+    auto& mesh = model.meshes.front();
+    mesh.vertices[0].tx = 2.0f;
+    mesh.vertices[0].by = -3.0f;
+    mesh.vertices[1].tx = 0.0f; // defensive fallback for an incomplete producer
+    model.meshes.push_back(mesh);
+    model.meshes.back().hasTangents = false;
+    model.meshes.back().vertices[0].tx = 0.0f;
+
+    std::vector<uint8_t> glb;
+    GltfExportOptions options;
+    options.glbBytes = &glb;
+    CHECK(export_model_gltf(model, "tangents.glb", options).ok);
+    const auto parsed = parse_glb(glb);
+    const auto& meshes = parsed.doc.at("meshes");
+    CHECK_EQ(meshes.size(), size_t{2});
+    const auto& first = meshes.at(0).at("primitives").at(0).at("attributes");
+    const auto& second = meshes.at(1).at("primitives").at(0).at("attributes");
+    const auto tangents = accessor_values(parsed, first.at("TANGENT").get<int>());
+    CHECK(tangents == (std::vector<double>{1, 0, 0, -1, 1, 0, 0, 1, 1, 0, 0, 1, 1, 0, 0, 1}));
+    CHECK_FALSE(second.contains("TANGENT"));
+}
+
 CM_TEST(exportgltf, model_export_structure) {
     ModelPreview model = make_static_quad();
     fs::path dir = make_temp_dir("model");

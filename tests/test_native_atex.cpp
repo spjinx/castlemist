@@ -3,6 +3,7 @@
 #include "castlemist/native/gw2_atex.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -96,6 +97,42 @@ CM_TEST(atex, rejects_truncated_rle_and_block_planes) {
     check_bad_texture(texture("DXT1", 4, 4, 0x1, {0, 0, 0}), "ATEX: truncated stream");
     check_bad_texture(texture("DXT1", 4, 4, 0, Bytes(7)), "ATEX: truncated stream");
     check_bad_texture(texture("DXT5", 4096, 4096, 0x8, Bytes(4)), "ATEX: truncated stream");
+}
+
+CM_TEST(atex, legacy_3dc_and_bc5_decode_to_tangent_then_bitangent) {
+    const Bytes surface{96, 96, 0, 0, 0, 0, 0, 0, 176, 176, 0, 0, 0, 0, 0, 0};
+    for (const std::string_view format : {"3DCX", "BC5X"}) {
+        const auto bytes = texture(format, 4, 4, 0, surface);
+        const auto image = castlemist::atex::decode(castlemist::atex::parse(bytes.data(), bytes.size()));
+        CHECK_EQ(image.rgba.size(), size_t{64});
+        for (size_t i = 0; i < image.rgba.size(); i += 4) {
+            CHECK_EQ(image.rgba[i], format == "3DCX" ? 176 : 96);
+            CHECK_EQ(image.rgba[i + 1], format == "3DCX" ? 96 : 176);
+        }
+    }
+}
+
+CM_TEST(atex, legacy_3dc_swaps_varying_halves_and_rebuilds_z) {
+    // Each half selects per texel: the first gives texel 1 its second endpoint
+    // (index bits 3..5 = 1), the second gives texel 2 its second endpoint.
+    const Bytes surface{200, 40, 0x08, 0, 0, 0, 0, 0, 150, 20, 0x40, 0, 0, 0, 0, 0};
+    const auto first = [](size_t texel) -> uint8_t { return texel == 1 ? 40 : 200; };
+    const auto second = [](size_t texel) -> uint8_t { return texel == 2 ? 20 : 150; };
+    for (const std::string_view format : {"3DCX", "BC5X", "DXTN"}) {
+        const auto bytes = texture(format, 4, 4, 0, surface);
+        const auto image = castlemist::atex::decode(castlemist::atex::parse(bytes.data(), bytes.size()));
+        CHECK_EQ(image.rgba.size(), size_t{64});
+        for (size_t texel = 0; texel < 16; ++texel) {
+            const uint8_t* p = &image.rgba[texel * 4];
+            const uint8_t x = format == "3DCX" ? second(texel) : first(texel);
+            const uint8_t y = format == "3DCX" ? first(texel) : second(texel);
+            CHECK_EQ(p[0], x);
+            CHECK_EQ(p[1], y);
+            const double fx = x / 127.5 - 1.0, fy = y / 127.5 - 1.0, fz = 1.0 - fx * fx - fy * fy;
+            CHECK_EQ(int(p[2]), fz > 0 ? int((std::sqrt(fz) * 0.5 + 0.5) * 255) : 128);
+            CHECK_EQ(p[3], 255);
+        }
+    }
 }
 
 CM_TEST(atex, missing_mips_report_whether_the_texture_is_damaged) {

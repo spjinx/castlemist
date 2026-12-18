@@ -175,6 +175,10 @@ Shared facts, all families:
   channel and alpha are ignored (except legacy-untagged, where normal.A is spec).
   Whether G needs flipping for Unity cannot be read off the PS (it depends on the
   VS tangent frame); keep `bake_model_atlas`'s existing flip.
+  Since R38 (2026-12-16), 3DCX decodes green-first, so G is the coefficient
+  along the stored BITANGENT, which follows +v (image down) on 97% of corners.
+  Unity's Y+ convention therefore still needs the flip. The Blender check of
+  the flip was made with the old, channel-swapped decode; repeat it once.
 - **glowperturb / perturb / distort / flow** textures are 2-channel offset maps
   (RG, `*2-1`), with blue = 1 just because they are authored as normal maps. They
   are UV offsets, never lighting normals.

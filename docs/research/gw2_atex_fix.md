@@ -35,6 +35,41 @@ bytes it consumes. Block formats stop when width or height drops below 4.
 A block is one or two 8-byte halves. BC1/DXTA: 8 bytes. DXT2-5, DXTN, 3DCX, BC5,
 BC7, DXTL: 16 bytes (first half, second half).
 
+3DCX uses the legacy 3Dc order (green, then red). BC5 stores red, then green.
+The RGBA decoder returns red for the tangent coefficient and green for the
+bitangent coefficient. On the mirrored worm (MODL fileId 24471, AMAT 18023), the
+vertex shader passes T and B independently and the pixel shader applies the red
+and green coefficients to them. Reading 3DCX as BC5 sends the wrong component
+across the mirror line and produces a hard lighting seam. Shader and Game 1:1
+share this texture decode. Live Game 1:1 submits the original vertex bytes and
+the atlas bake repacks vertices from the decoded mesh.
+
+Evidence for the order (R38, 2026-12-16):
+- A second, unrelated material agrees with the worm's. On MODL 2388319 (packed
+  frame, mirrored UVs), AMAT 511755 VS 0 normalises TANGENT and BITANGENT
+  separately. PS 67 samples the 3DCX normal map 2388315 as `.xy * 2 - 1` and
+  computes `x * T + y * B + z * N`. No cross product rebuilds B, so the
+  channel order cannot be absorbed by a handedness sign.
+- Integrability. A map baked from a surface stores x = -dh/du and y = -dh/dv,
+  so dx/dv - dy/du is close to zero only for the true pairing. The residual is
+  the squared curl over the summed squared gradients. 399 random
+  model-referenced 3DCX maps were measured. Two (1675782, 1792062) have no
+  gradient energy and give NaN, so they are excluded. Of the other 397, the
+  decoded order (R along +u, G along +v) gives a strictly smaller residual
+  than all three alternatives on 357. The mean residuals are 0.162 decoded,
+  0.490 with G negated, 0.510 for the old order (channels swapped) and 0.838
+  for the old order with G negated. The old order beats the decoded one on 13
+  maps, and wins clearly, with less than half the decoded residual, on 1
+  (619800). `dat.legacy_3dcx_normal_maps_are_curl_free_in_decoded_order` pins
+  four of them.
+- Scale. The dat holds 76,552 3DCX fileIds (66,925 entries) and no BC5X
+  texture at all. 18,536 of these maps are referenced by 74,110 models, so
+  this order applies to every 3DCX/BC5X normal map in the game. Not every
+  normal map is one: models also reference 1,191 DDS textures whose inner
+  formats were not classified, and some materials use V8U8 normal maps
+  (1601536, see `src/extract/model_preview.cpp`). Neither goes through this
+  decode.
+
 ## Normal mips (flag 0x200 clear)
 If flags == 0, only step 3 runs.
 

@@ -1624,6 +1624,7 @@ void cmd_model(const Args& a) {
                           {"meshName", m.meshName},
                           {"materialName", m.materialName},
                           {"hasSkin", m.hasSkin},
+                          {"hasTangents", m.hasTangents},
                           {"boneBindingCount", m.boneBindings.size()},
                           {"resolvedBindings", [&]{ int n=0; for(int x:m.boneBindingSkelIndex) if(x>=0)++n; return n; }()},
                           {"boneBindings", bindings},

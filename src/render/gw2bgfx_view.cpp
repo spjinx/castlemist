@@ -91,6 +91,7 @@ const std::string& last_status() { return kUnavailable; }
 #include "castlemist/native/gw2model.hpp"
 
 #include "amat_load.h"
+#include "detail/atlas_resample.h"
 #include "bgfx_draw.h"
 #include "gr_fvf.h"
 #include "gr_token.h"
@@ -99,6 +100,7 @@ const std::string& last_status() { return kUnavailable; }
 
 using namespace gw2bgfx;
 namespace mdl = castlemist::model;
+namespace atlas_bake = castlemist::render::atlas_bake;
 
 namespace castlemist::gw2bgfxview {
 namespace {
@@ -2089,106 +2091,6 @@ void packAttr(void* data, uint32_t index, bgfx::Attrib::Enum attr, const bgfx::V
     bgfx::vertexPack(v, normalized, attr, layout, data, index);
 }
 
-// Bilinear-samples `tex` at normalized (u,v), WRAPPING both axes -- GW2 trim
-// sheets tile far outside [0,1] by design (see bake_model_atlas's own doc
-// comment), and a normal map shares whatever addressing its diffuse uses.
-void sampleWrap(const ModelTextureCPU& tex, float u, float v, uint8_t out[4]) {
-    float fu = u - std::floor(u), fv = v - std::floor(v);
-    float fx = fu * static_cast<float>(tex.width) - 0.5f, fy = fv * static_cast<float>(tex.height) - 0.5f;
-    int x0 = static_cast<int>(std::floor(fx)), y0 = static_cast<int>(std::floor(fy));
-    float tx = fx - static_cast<float>(x0), ty = fy - static_cast<float>(y0);
-    auto wrapIdx = [](int v2, int n) { int m = v2 % n; return m < 0 ? m + n : m; };
-    auto texel = [&](int xi, int yi) -> const uint8_t* {
-        xi = wrapIdx(xi, tex.width);
-        yi = wrapIdx(yi, tex.height);
-        return &tex.rgba[(static_cast<size_t>(yi) * static_cast<size_t>(tex.width) + xi) * 4];
-    };
-    const uint8_t* p00 = texel(x0, y0);
-    const uint8_t* p10 = texel(x0 + 1, y0);
-    const uint8_t* p01 = texel(x0, y0 + 1);
-    const uint8_t* p11 = texel(x0 + 1, y0 + 1);
-    for (int c = 0; c < 4; ++c) {
-        float top = p00[c] * (1 - tx) + p10[c] * tx;
-        float bot = p01[c] * (1 - tx) + p11[c] * tx;
-        out[c] = static_cast<uint8_t>(std::clamp(top * (1 - ty) + bot * ty, 0.0f, 255.0f));
-    }
-}
-
-// Resamples `src` (indexed by each vertex's ORIGINAL uv0, `srcUv`) into `dst`
-// (dstW x dstH RGBA8, caller-zeroed) by rasterizing every triangle in the NEW
-// atlas UV space (`dstUv`, 0..1 mapped to the dst texel grid) and, for each
-// covered texel, barycentric-interpolating srcUv there and bilinear-sampling
-// `src`. This is how the original normal map survives the atlas rebake: there
-// is no bgfx shader in this app that just passes a texture through unlit
-// (every DXBC blob here is a real, fully-lit GW2 material), so remapping it
-// into the new UV layout has to happen on the CPU instead of through a GPU
-// pass like the diffuse bake. `covered` (same size as dst, one byte/texel) is
-// set for every texel this touches, so the caller can dilate the chart
-// padding afterward.
-void rasterUvTransfer(const ModelTextureCPU& src, const std::vector<std::array<float, 2>>& dstUv,
-                      const std::vector<std::array<float, 2>>& srcUv, const uint32_t* indices,
-                      uint32_t indexCount, std::vector<uint8_t>& dst, std::vector<uint8_t>& covered, int dstW,
-                      int dstH) {
-    for (uint32_t t = 0; t + 2 < indexCount; t += 3) {
-        uint32_t ia = indices[t], ib = indices[t + 1], ic = indices[t + 2];
-        if (ia >= dstUv.size() || ib >= dstUv.size() || ic >= dstUv.size()) continue;
-        float ax = dstUv[ia][0] * dstW, ay = dstUv[ia][1] * dstH;
-        float bx = dstUv[ib][0] * dstW, by = dstUv[ib][1] * dstH;
-        float cx = dstUv[ic][0] * dstW, cy = dstUv[ic][1] * dstH;
-        int x0 = std::max(0, static_cast<int>(std::floor(std::min({ax, bx, cx}))));
-        int x1 = std::min(dstW - 1, static_cast<int>(std::ceil(std::max({ax, bx, cx}))));
-        int y0 = std::max(0, static_cast<int>(std::floor(std::min({ay, by, cy}))));
-        int y1 = std::min(dstH - 1, static_cast<int>(std::ceil(std::max({ay, by, cy}))));
-        float denom = (by - cy) * (ax - cx) + (cx - bx) * (ay - cy);
-        if (std::fabs(denom) < 1e-8f) continue; // degenerate triangle in UV space
-        for (int y = y0; y <= y1; ++y) {
-            for (int x = x0; x <= x1; ++x) {
-                float px = x + 0.5f, py = y + 0.5f;
-                float w0 = ((by - cy) * (px - cx) + (cx - bx) * (py - cy)) / denom;
-                float w1 = ((cy - ay) * (px - cx) + (ax - cx) * (py - cy)) / denom;
-                float w2 = 1.0f - w0 - w1;
-                constexpr float kEps = -0.01f; // small tolerance so edge texels aren't missed
-                if (w0 < kEps || w1 < kEps || w2 < kEps) continue;
-                float su = w0 * srcUv[ia][0] + w1 * srcUv[ib][0] + w2 * srcUv[ic][0];
-                float sv = w0 * srcUv[ia][1] + w1 * srcUv[ib][1] + w2 * srcUv[ic][1];
-                uint8_t rgba[4];
-                sampleWrap(src, su, sv, rgba);
-                size_t o = (static_cast<size_t>(y) * dstW + x) * 4;
-                for (int c = 0; c < 4; ++c) dst[o + c] = rgba[c];
-                covered[static_cast<size_t>(y) * dstW + x] = 1;
-            }
-        }
-    }
-}
-
-// Dilates `dst`'s covered texels into their uncovered neighbours, a few
-// passes -- fills the chart-padding border xatlas reserved
-// (PackOptions::padding) so bilinear filtering at a chart edge doesn't blend
-// in the atlas's black clear colour. A cheap nearest-neighbour push, not a
-// real distance transform; good enough for a couple of padding pixels.
-void dilate(std::vector<uint8_t>& dst, std::vector<uint8_t>& covered, int w, int h, int iterations) {
-    for (int it = 0; it < iterations; ++it) {
-        std::vector<uint8_t> next = covered;
-        for (int y = 0; y < h; ++y) {
-            for (int x = 0; x < w; ++x) {
-                size_t idx = static_cast<size_t>(y) * w + x;
-                if (covered[idx]) continue;
-                static const int dxs[4] = {1, -1, 0, 0}, dys[4] = {0, 0, 1, -1};
-                for (int d = 0; d < 4; ++d) {
-                    int nx = x + dxs[d], ny = y + dys[d];
-                    if (nx < 0 || ny < 0 || nx >= w || ny >= h) continue;
-                    size_t nIdx = static_cast<size_t>(ny) * w + nx;
-                    if (!covered[nIdx]) continue;
-                    for (int c = 0; c < 4; ++c) dst[idx * 4 + c] = dst[nIdx * 4 + c];
-                    next[idx] = 1;
-                    break;
-                }
-            }
-        }
-        covered = std::move(next);
-    }
-}
-
 } // namespace
 
 bool bake_model_atlas(ModelPreview& model, uint32_t resolution, const std::set<uint32_t>* onlyMaterials) {
@@ -2478,14 +2380,14 @@ bool bake_model_atlas(ModelPreview& model, uint32_t resolution, const std::set<u
                 std::vector<std::array<float, 2>> dstUv(newMeshes[k].vertices.size());
                 for (size_t i = 0; i < dstUv.size(); ++i)
                     dstUv[i] = {newMeshes[k].vertices[i].u, newMeshes[k].vertices[i].v};
-                rasterUvTransfer(srcDiffuse, dstUv, origUvByMesh[k], newMeshes[k].indices.data(),
+                atlas_bake::raster_uv_transfer(srcDiffuse, dstUv, origUvByMesh[k], newMeshes[k].indices.data(),
                                  static_cast<uint32_t>(newMeshes[k].indices.size()), alphaDst, alphaCovered, w, h);
             }
             // Fills the chart-padding border xatlas reserved -- left uncovered,
             // those texels default to alpha 0 (fully transparent) regardless of
             // the source, which would draw a transparent crack around every
             // chart edge with alphaMode MASK/BLEND below.
-            dilate(alphaDst, alphaCovered, w, h, 4);
+            atlas_bake::dilate(alphaDst, alphaCovered, w, h, 4);
             for (size_t p = 3; p < cpuBuf.size() && p < alphaDst.size(); p += 4) cpuBuf[p] = alphaDst[p];
 
             // Re-derive "does this have a real cutout" from the RESAMPLED
@@ -2518,8 +2420,9 @@ bool bake_model_atlas(ModelPreview& model, uint32_t resolution, const std::set<u
         // the FIRST material's atlas image instead of getting its own. The
         // high bit marks this as synthetic (no real archive fileId sets it).
         newTex.fileId = 0x80000000u | matIdx;
-        newTex.width = atlas->width;
-        newTex.height = atlas->height;
+        // w/h, not atlas->width/height: xatlas::Destroy(atlas) ran above.
+        newTex.width = w;
+        newTex.height = h;
         newTex.channels = "RGBA";
         newTex.hasCutout = bakedHasCutout; // else material_export.cpp defaults to alphaMode OPAQUE and ignores this alpha entirely
         newTex.rgba = std::move(cpuBuf);
@@ -2559,7 +2462,7 @@ bool bake_model_atlas(ModelPreview& model, uint32_t resolution, const std::set<u
         // baked diffuse above, but a destination engine (Unity/VRChat,
         // Poiyomi/Filamented) wants the raw tangent-space map itself, to
         // relight in real time, not lighting baked in under GW2's own fixed
-        // daylight rig. See rasterUvTransfer's doc comment for why this is a
+        // daylight rig. See atlas_bake::raster_uv_transfer's doc comment for why this is a
         // CPU resample rather than a second GPU bake pass.
         if (mat->normalTex >= 0 && mat->normalTex < static_cast<int>(model.textures.size())) {
             const ModelTextureCPU srcNormal = model.textures[static_cast<size_t>(mat->normalTex)];
@@ -2570,17 +2473,20 @@ bool bake_model_atlas(ModelPreview& model, uint32_t resolution, const std::set<u
                 std::vector<std::array<float, 2>> dstUv(newMeshes[k].vertices.size());
                 for (size_t i = 0; i < dstUv.size(); ++i)
                     dstUv[i] = {newMeshes[k].vertices[i].u, newMeshes[k].vertices[i].v};
-                rasterUvTransfer(srcNormal, dstUv, origUvByMesh[k], newMeshes[k].indices.data(),
+                atlas_bake::raster_uv_transfer(srcNormal, dstUv, origUvByMesh[k], newMeshes[k].indices.data(),
                                  static_cast<uint32_t>(newMeshes[k].indices.size()), normDst, normCovered, w, h);
             }
-            dilate(normDst, normCovered, w, h, 4);
+            atlas_bake::dilate(normDst, normCovered, w, h, 4);
             // GW2's tangent-space Y (green channel) runs the opposite way from
             // glTF's (which follows the OpenGL convention): a straight copy of
             // the source bytes -- exactly what this resample otherwise does --
-            // renders inside-out bump detail in Blender/Unity. 255-G flips the
+            // renders inside-out bump detail in Blender. 255-G flips the
             // encoded [-1,1] Y component's sign (encoded = Y*127.5+127.5, so
             // 255-encoded = -Y*127.5+127.5) without touching R (X) or B (Z).
-            for (size_t p = 1; p < normDst.size(); p += 4) normDst[p] = 255 - normDst[p];
+            // The exported meshes keep the source frame, so their bitangent
+            // flips with it: an importer that honours TANGENT then rebuilds
+            // the plain export's normal (see flip_normal_green_with_bitangent).
+            atlas_bake::flip_normal_green_with_bitangent(normDst, newMeshes);
             ModelTextureCPU newNormal;
             newNormal.fileId = 0x40000000u | matIdx; // distinct bit from the diffuse's own synthetic id (0x80000000)
             newNormal.width = w;

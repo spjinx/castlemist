@@ -12,7 +12,10 @@
 
 #include "castlemist/native/gw2model.hpp"
 
+#include <array>
+#include <cmath>
 #include <cstring>
+#include <limits>
 #include <string>
 #include <utility>
 #include <vector>
@@ -589,4 +592,285 @@ CM_TEST(native_materials, anim_uv_read_failure_stays_in_its_clip) {
         CHECK_EQ(ok.anim.clips[0].uvAnims.size(), size_t(2));
         CHECK_EQ(ok.anim.clips[1].uvAnims.size(), size_t(2));
     }
+}
+
+namespace {
+
+// Minimal GEOM -> mesh pointer -> geometry pointer -> PackVertexType.
+castlemist::model::Mesh decode_mesh(uint32_t fvf, const std::vector<uint8_t>& vertices,
+                                   uint32_t vertexCount, uint32_t declaredBytes,
+                                   bool badPointer = false,
+                                   const std::vector<uint16_t>& indices = {}) {
+    static const json tpl = {
+        {"chunks", {{"GEOM", {{"1", "Root"}}}}},
+        {"types", {
+            {"Root", {{"fields", {arrayOf("meshes", "ptr_array_ptr", "Mesh")}}}},
+            {"Mesh", {{"fields", {ptrTo("geometry", "Geo")}}}},
+            {"Geo", {{"fields", {{{"name", "verts"}, {"kind", "struct"}, {"type", "Verts"}},
+                                  {{"name", "indices"}, {"kind", "struct"}, {"type", "Indices"}}}}}},
+            {"Indices", {{"fields", {{{"name", "indices"}, {"kind", "array_ptr"},
+                                       {"element", "word"}}}}}},
+            {"Verts", {{"fields", {field("vertexCount", "dword"),
+                {{"name", "mesh"}, {"kind", "struct"}, {"type", "PackVertexType"}}}}}},
+            {"PackVertexType", {{"fields", {field("fvf", "dword"),
+                {{"name", "vertices"}, {"kind", "array_ptr"}, {"element", "byte"}}}}}}
+        }}
+    };
+    Payload p;
+    const size_t root = p.alloc(8), table = p.alloc(4), mesh = p.alloc(4), geo = p.alloc(24);
+    p.arr(root, 1, table);
+    p.ptr(table, mesh);
+    p.ptr(mesh, geo);
+    p.u32(geo, vertexCount);
+    p.u32(geo + 4, fvf);
+    p.arr(geo + 8, declaredBytes, p.b.size());
+    if (badPointer) p.u32(geo + 12, 0x80000000u); // before the start of the file
+    p.b.insert(p.b.end(), vertices.begin(), vertices.end());
+    if (!indices.empty()) {
+        const auto start = p.alloc(2 * indices.size());
+        p.arr(geo + 16, uint32_t(indices.size()), start);
+        for (size_t i = 0; i < indices.size(); ++i) p.u16(start + 2 * i, indices[i]);
+    }
+
+    const auto bytes = make_packfile("MODL", "GEOM", 1, p.b);
+    auto model = Extractor(bytes, tpl).extract();
+    CHECK_EQ(model.meshes.size(), size_t{1});
+    return std::move(model.meshes[0]);
+}
+
+// Position, optional packed N/T/B or float N with optional float T and B,
+// then UV0. Distinct signs/components expose channel and byte order errors.
+Payload vertex_payload(uint32_t fvf, float px) {
+    Payload p;
+    auto floats = [&](std::initializer_list<float> values) {
+        for (float value : values) p.f32(p.alloc(4), value);
+    };
+    floats({px, 2.0f, 3.0f});
+    if (fvf & 0x80) {
+        p.b.insert(p.b.end(), {255, 128, 128, 0, 128, 128, 255, 0, 128, 0, 128, 0});
+    } else {
+        floats({0.0f, 0.0f, 1.0f});
+        if (fvf & 0x20) floats({0.6f, 0.8f, 0.0f});
+        if (fvf & 0x40) floats({0.8f, -0.6f, 0.0f});
+    }
+    floats({0.25f, 0.75f});
+    return p;
+}
+
+constexpr uint32_t kVertexFormats[] = {0x109, 0x129, 0x149, 0x169, 0x181};
+
+} // namespace
+
+CM_TEST(native_vertex, separate_float_fields_and_packed_frame) {
+    for (uint32_t fvf : kVertexFormats) {
+        auto p = vertex_payload(fvf, 1.0f);
+        const auto second = vertex_payload(fvf, -4.0f);
+        p.b.insert(p.b.end(), second.b.begin(), second.b.end());
+        const auto mesh = decode_mesh(fvf, p.b, 2, uint32_t(p.b.size()));
+        CHECK_EQ(mesh.vertices.size(), size_t{2});
+        CHECK_EQ(mesh.hasTangents, fvf == 0x169 || fvf == 0x181);
+        CHECK_EQ(mesh.vertices[1].px, -4.0f);
+        for (const auto& v : mesh.vertices) {
+            CHECK_EQ(v.u, 0.25f);
+            CHECK_EQ(v.v, 0.75f);
+            CHECK_EQ(v.nz, 1.0f);
+            if (fvf & 0x80) {
+                CHECK_EQ(v.tx, 1.0f);
+                CHECK_EQ(v.by, -1.0f);
+                CHECK_NEAR(v.ty, 1.0f / 255.0f, 1e-6f);
+            } else {
+                CHECK_EQ(v.tx, (fvf & 0x20) ? 0.6f : 0.0f);
+                CHECK_EQ(v.ty, (fvf & 0x20) ? 0.8f : 0.0f);
+                CHECK_EQ(v.bx, (fvf & 0x40) ? 0.8f : 0.0f);
+                CHECK_EQ(v.by, (fvf & 0x40) ? -0.6f : 0.0f);
+            }
+        }
+    }
+}
+
+CM_TEST(native_vertex, invalid_float_directions_rebuild_a_mirrored_frame) {
+    constexpr uint32_t fvf = 0x169;
+    for (float bad : {0.0f, 1e-7f, std::numeric_limits<float>::infinity(),
+                      std::numeric_limits<float>::quiet_NaN()}) {
+        for (size_t offset : {size_t{24}, size_t{36}}) {
+            auto a = vertex_payload(fvf, 0.0f);
+            auto b = vertex_payload(fvf, 1.0f);
+            auto c = vertex_payload(fvf, 0.0f);
+            // +u points along +X and +v along -Y. The bad corner should be
+            // Gram-Schmidt repaired in this chart's left-handed frame.
+            b.f32(48, 1.25f);
+            c.f32(4, 3.0f);
+            c.f32(52, -0.25f);
+            a.f32(offset, bad);
+            a.f32(offset + 4, 0.0f);
+            a.b.insert(a.b.end(), b.b.begin(), b.b.end());
+            a.b.insert(a.b.end(), c.b.begin(), c.b.end());
+            const auto mesh = decode_mesh(fvf, a.b, 3, uint32_t(a.b.size()), false, {0, 1, 2});
+            CHECK_EQ(mesh.vertices.size(), size_t{3});
+            CHECK(mesh.hasTangents);
+            CHECK_EQ(mesh.vertices[0].tx, 1.0f);
+            CHECK_EQ(mesh.vertices[0].by, -1.0f);
+            CHECK_EQ(mesh.vertices[0].ty, 0.0f);
+            CHECK_EQ(mesh.vertices[0].bx, 0.0f);
+            CHECK_EQ(mesh.vertices[1].tx, 0.6f);
+            CHECK_EQ(mesh.vertices[1].bx, 0.8f);
+        }
+    }
+}
+
+CM_TEST(native_vertex, small_triangles_rebuild_the_same_frame_as_large_ones) {
+    // The same mirrored triangle (+u along +X, +v along -Y) at two scales, with
+    // every corner's frame zero. Only the UV derivatives can orient it, and a
+    // small triangle's small numerators must not read as a degenerate chart.
+    constexpr uint32_t fvf = 0x169;
+    for (float scale : {1.0f, 0.0005f}) {
+        std::vector<uint8_t> bytes;
+        const float corners[3][2] = {{0, 0}, {1, 0}, {0, 1}};
+        for (const auto& corner : corners) {
+            auto p = vertex_payload(fvf, corner[0] * scale);
+            p.f32(4, corner[1] * scale);
+            p.f32(8, 0.0f);
+            for (size_t offset = 24; offset < 48; offset += 4) p.f32(offset, 0.0f);
+            p.f32(48, 0.25f + 2.0f * scale * corner[0]);
+            p.f32(52, 0.75f - 2.0f * scale * corner[1]);
+            bytes.insert(bytes.end(), p.b.begin(), p.b.end());
+        }
+        const auto mesh = decode_mesh(fvf, bytes, 3, uint32_t(bytes.size()), false, {0, 1, 2});
+        CHECK_EQ(mesh.vertices.size(), size_t{3});
+        CHECK(mesh.hasTangents);
+        for (const auto& v : mesh.vertices) {
+            CHECK_NEAR(v.tx, 1.0f, 1e-5f);
+            CHECK_NEAR(v.ty, 0.0f, 1e-5f);
+            CHECK_NEAR(v.bx, 0.0f, 1e-5f);
+            CHECK_NEAR(v.by, -1.0f, 1e-5f);
+        }
+    }
+}
+
+CM_TEST(native_vertex, collinear_uvs_fall_back_to_a_valid_corner) {
+    // UV edges along one line to float precision carry no frame: the last v
+    // is two ulps off the line, so the determinant is nonzero but noise. The
+    // one valid corner's chart orients the other two.
+    constexpr uint32_t fvf = 0x169;
+    std::vector<uint8_t> bytes;
+    const float corners[3][2] = {{0, 0}, {1, 0}, {0, 1}};
+    for (int i = 0; i < 3; ++i) {
+        auto p = vertex_payload(fvf, corners[i][0]);
+        p.f32(4, corners[i][1]);
+        if (i != 2) for (size_t offset = 24; offset < 48; offset += 4) p.f32(offset, 0.0f);
+        p.f32(48, 0.25f + 0.5f * float(i));
+        p.f32(52, i == 2 ? std::nextafter(std::nextafter(1.75f, 2.0f), 2.0f) : 0.75f + 0.5f * float(i));
+        bytes.insert(bytes.end(), p.b.begin(), p.b.end());
+    }
+    const auto mesh = decode_mesh(fvf, bytes, 3, uint32_t(bytes.size()), false, {0, 1, 2});
+    CHECK_EQ(mesh.vertices.size(), size_t{3});
+    for (const auto& v : mesh.vertices) {
+        // The valid corner's stored T (0.6, 0.8) and B (0.8, -0.6).
+        CHECK_NEAR(v.tx, 0.6f, 1e-5f);
+        CHECK_NEAR(v.ty, 0.8f, 1e-5f);
+        CHECK_NEAR(v.bx, 0.8f, 1e-5f);
+        CHECK_NEAR(v.by, -0.6f, 1e-5f);
+    }
+}
+
+namespace {
+
+// One 0x169 vertex: position, normal, T, B and UV0, each written explicitly.
+std::vector<uint8_t> frame_vertex(std::array<float, 3> pos, std::array<float, 3> n, std::array<float, 3> t,
+                                  std::array<float, 3> b, std::array<float, 2> uv) {
+    Payload p;
+    for (const auto& field : {pos, n, t, b})
+        for (float value : field) p.f32(p.alloc(4), value);
+    for (float value : uv) p.f32(p.alloc(4), value);
+    return p.b;
+}
+
+} // namespace
+
+CM_TEST(native_vertex, the_larger_incident_face_orients_a_bad_corner) {
+    // Corner 0 joins an upright chart (+u along +X, +v along +Y, area 1) and a
+    // larger mirrored one (+u along -X, +v along +Y, area 16). The larger face
+    // wins whichever comes first, so the opposing charts cannot cancel out.
+    constexpr uint32_t fvf = 0x169;
+    const std::array<float, 3> z{0, 0, 1}, okT{0.6f, 0.8f, 0}, okB{0.8f, -0.6f, 0}, zero{0, 0, 0};
+    std::vector<uint8_t> bytes;
+    for (const auto& v : {frame_vertex({0, 0, 0}, z, zero, zero, {0, 0}),
+                          frame_vertex({1, 0, 0}, z, okT, okB, {1, 0}),
+                          frame_vertex({0, 1, 0}, z, okT, okB, {0, 1}),
+                          frame_vertex({-2, 0, 0}, z, okT, okB, {2, 0}),
+                          frame_vertex({0, 2, 0}, z, okT, okB, {0, 2})})
+        bytes.insert(bytes.end(), v.begin(), v.end());
+    for (const auto& indices : {std::vector<uint16_t>{0, 1, 2, 0, 4, 3}, std::vector<uint16_t>{0, 4, 3, 0, 1, 2}}) {
+        const auto mesh = decode_mesh(fvf, bytes, 5, uint32_t(bytes.size()), false, indices);
+        CHECK_EQ(mesh.vertices.size(), size_t{5});
+        CHECK(mesh.hasTangents);
+        CHECK_NEAR(mesh.vertices[0].tx, -1.0f, 1e-5f);
+        CHECK_NEAR(mesh.vertices[0].ty, 0.0f, 1e-5f);
+        CHECK_NEAR(mesh.vertices[0].bx, 0.0f, 1e-5f);
+        CHECK_NEAR(mesh.vertices[0].by, 1.0f, 1e-5f);
+        // Valid corners are untouched.
+        CHECK_EQ(mesh.vertices[3].tx, 0.6f);
+        CHECK_EQ(mesh.vertices[3].by, -0.6f);
+    }
+}
+
+CM_TEST(native_vertex, an_isolated_bad_corner_gets_a_frame_about_its_tilted_normal) {
+    // Vertex 3 is in no triangle, so no UV face can orient it. With only B
+    // left, T comes from B x N and B keeps its stored side; with neither, a
+    // stable perpendicular. Either way the frame is orthonormal about the
+    // (non-axis-aligned) normal.
+    constexpr uint32_t fvf = 0x169;
+    const std::array<float, 3> z{0, 0, 1}, okT{0.6f, 0.8f, 0}, okB{0.8f, -0.6f, 0}, zero{0, 0, 0};
+    const std::array<float, 3> n{0.48f, 0.64f, 0.6f};
+    for (const bool keepB : {true, false}) {
+        std::vector<uint8_t> bytes;
+        for (const auto& v : {frame_vertex({0, 0, 0}, z, okT, okB, {0, 0}),
+                              frame_vertex({1, 0, 0}, z, okT, okB, {1, 0}),
+                              frame_vertex({0, 1, 0}, z, okT, okB, {0, 1}),
+                              frame_vertex({5, 5, 5}, n, zero, keepB ? okB : zero, {0.5f, 0.5f})})
+            bytes.insert(bytes.end(), v.begin(), v.end());
+        const auto mesh = decode_mesh(fvf, bytes, 4, uint32_t(bytes.size()), false, {0, 1, 2});
+        CHECK_EQ(mesh.vertices.size(), size_t{4});
+        CHECK(mesh.hasTangents);
+        const auto& v = mesh.vertices[3];
+        const float tn = v.tx * n[0] + v.ty * n[1] + v.tz * n[2];
+        const float bn = v.bx * n[0] + v.by * n[1] + v.bz * n[2];
+        const float tb = v.tx * v.bx + v.ty * v.by + v.tz * v.bz;
+        CHECK_NEAR(v.tx * v.tx + v.ty * v.ty + v.tz * v.tz, 1.0f, 1e-5f);
+        CHECK_NEAR(v.bx * v.bx + v.by * v.by + v.bz * v.bz, 1.0f, 1e-5f);
+        CHECK_NEAR(tn, 0.0f, 1e-5f);
+        CHECK_NEAR(bn, 0.0f, 1e-5f);
+        CHECK_NEAR(tb, 0.0f, 1e-5f);
+        if (keepB) {
+            // The stored B (0.8, -0.6, 0) is already perpendicular to this
+            // normal, so the repair keeps it.
+            CHECK_NEAR(v.bx, 0.8f, 1e-5f);
+            CHECK_NEAR(v.by, -0.6f, 1e-5f);
+            CHECK_NEAR(v.bz, 0.0f, 1e-5f);
+        }
+    }
+}
+
+CM_TEST(native_vertex, incomplete_vertex_buffers_are_rejected) {
+    for (uint32_t fvf : kVertexFormats) {
+        auto p = vertex_payload(fvf, 1.0f);
+        const uint32_t size = uint32_t(p.b.size());
+        const auto shortArray = decode_mesh(fvf, p.b, 1, size - 1);
+        const auto shortCount = decode_mesh(fvf, p.b, 2, size);
+        const auto badPointer = decode_mesh(fvf, p.b, 1, size, true);
+        p.b.pop_back();
+        const auto shortFile = decode_mesh(fvf, p.b, 1, size);
+        for (const auto* mesh : {&shortArray, &shortCount, &badPointer, &shortFile}) {
+            CHECK(mesh->vertices.empty());
+            CHECK_FALSE(mesh->hasTangents);
+        }
+    }
+}
+
+CM_TEST(native_vertex, compressed_position_and_normal_need_separate_decoders) {
+    // A float3 read from either short slot would cross the vertex boundary.
+    const auto position = decode_mesh(0x10000001, std::vector<uint8_t>(6), 1, 6);
+    const auto normal = decode_mesh(0x04000009, std::vector<uint8_t>(16), 1, 16);
+    CHECK(position.vertices.empty());
+    CHECK(normal.vertices.empty());
 }

@@ -24,6 +24,7 @@
 
 #include "castlemist/core/bytes.h"
 #include "castlemist/db/index_db.h"
+#include "castlemist/exportgltf/gltf_export.h"
 #include "castlemist/exportgltf/sky_export.h"
 #include "castlemist/extract/entry_extractor.h"
 #include "castlemist/extract/material_edit.h"
@@ -45,6 +46,7 @@
 #include <filesystem>
 #include <fstream>
 #include <limits>
+#include <map>
 #include <memory>
 #include <string>
 
@@ -182,6 +184,282 @@ CM_TEST(dat, large_stored_entries_report_decoded_size) {
         if (++checked == sample_count) break;
     }
     CHECK_EQ(checked, sample_count);
+}
+
+CM_TEST(dat, float_tangents_survive_model_load_and_glb_export) {
+    if (!ensure_template()) SKIP_NO_DATA("no gw2_packfile.json struct template");
+    Gw2Dat& dat = shared_dat();
+    struct Fixture {
+        uint32_t fileId;
+        size_t tangentCount;
+        float maxNormalDot;
+    };
+    // 24471 stores slightly non-orthogonal directions in its float frame.
+    constexpr Fixture fixtures[] = {{15956, 92, 1e-5f}, {23718, 1774, 1e-5f}, {24471, 2120, 0.061f}};
+    for (const auto& fixture : fixtures) {
+        const auto row = FIXTURE_ROW(dat, fixture.fileId, "MODL");
+        std::shared_ptr<ModelPreview> model;
+        if (fixture.fileId == 15956) {
+            // This tangent mesh is an editor helper with no material slot. Give
+            // its original vertices and indices a test material for the export.
+            const auto bytes = castlemist::test::gw2::row_bytes(dat, row);
+            const auto native = castlemist::model::Extractor(bytes, *castlemist::tpl::get()).extract();
+            model = std::make_shared<ModelPreview>();
+            model->materials.emplace_back();
+            for (const auto& source : native.meshes) {
+                if ((source.fvf & 0xE0) != 0x60) continue;
+                CHECK_EQ(source.materialIndex, UINT32_MAX);
+                auto& mesh = model->meshes.emplace_back();
+                mesh.fvf = source.fvf;
+                mesh.hasTangents = source.hasTangents;
+                mesh.vertexCount = source.vertexCount;
+                mesh.indices = source.indices;
+                for (const auto& v : source.vertices) {
+                    mesh.vertices.push_back({v.px, v.py, v.pz, v.nx, v.ny, v.nz,
+                                             v.tx, v.ty, v.tz, v.bx, v.by, v.bz, v.u, v.v});
+                }
+            }
+        } else {
+            model = load_model_by_fileid(dat, fixture.fileId, ModelLoadOptions{false, false});
+        }
+        CHECK(model);
+        model->animClips.clear();
+        const size_t floatMeshes = std::count_if(model->meshes.begin(), model->meshes.end(),
+            [](const ModelMeshCPU& mesh) { return (mesh.fvf & 0xE0) == 0x60; });
+        CHECK_EQ(floatMeshes, size_t{1});
+
+        std::vector<uint8_t> glb;
+        castlemist::exportgltf::GltfExportOptions options;
+        options.glbBytes = &glb;
+        const auto result = castlemist::exportgltf::export_model_gltf(*model, "tangents.glb", options);
+        CHECK(result.ok);
+        const castlemist::core::Bytes bytes(glb);
+        CHECK(bytes.magic("glTF"));
+        const uint32_t jsonSize = bytes.u32(12);
+        CHECK(bytes.match(16, "JSON", 4));
+        CHECK(bytes.has(20, jsonSize));
+        const auto doc = nlohmann::json::parse(glb.begin() + 20, glb.begin() + 20 + jsonSize);
+        const size_t bin = size_t{28} + jsonSize;
+        CHECK(bytes.match(bin - 4, "BIN\0", 4));
+
+        size_t positive = 0, negative = 0;
+        for (const auto& emitted : result.meshNodes) {
+            const auto& mesh = model->meshes.at(emitted.sourceIndex);
+            const auto& node = doc.at("nodes").at(emitted.node);
+            const auto& attributes = doc.at("meshes").at(node.at("mesh").get<size_t>())
+                                         .at("primitives").at(0).at("attributes");
+            CHECK_EQ(attributes.contains("TANGENT"), mesh.hasTangents);
+            if ((mesh.fvf & 0xE0) != 0x60) continue;
+
+            CHECK(mesh.hasTangents);
+            const auto& acc = doc.at("accessors").at(attributes.at("TANGENT").get<size_t>());
+            CHECK_EQ(acc.at("componentType").get<int>(), 5126);
+            CHECK_EQ(acc.at("type").get<std::string>(), std::string("VEC4"));
+            CHECK_EQ(acc.at("count").get<size_t>(), fixture.tangentCount);
+            CHECK_EQ(mesh.vertices.size(), fixture.tangentCount);
+            const auto& view = doc.at("bufferViews").at(acc.at("bufferView").get<size_t>());
+            const size_t start = bin + view.value("byteOffset", size_t{0})
+                                     + acc.value("byteOffset", size_t{0});
+            CHECK(bytes.has(start, mesh.vertices.size() * 16));
+            for (size_t i = 0; i < mesh.vertices.size(); ++i) {
+                const auto& v = mesh.vertices[i];
+                const float tLen = std::hypot(v.tx, v.ty, v.tz);
+                const float bLen = std::hypot(v.bx, v.by, v.bz);
+                const float nLen = std::hypot(v.nx, v.ny, v.nz);
+                CHECK(tLen > 0.99f && bLen > 0.99f && nLen > 0.99f);
+                CHECK_NEAR((v.nx*v.tx + v.ny*v.ty + v.nz*v.tz) / (nLen * tLen),
+                           0.0f, fixture.maxNormalDot);
+                CHECK_NEAR((v.nx*v.bx + v.ny*v.by + v.nz*v.bz) / (nLen * bLen),
+                           0.0f, fixture.maxNormalDot);
+                const size_t at = start + 16 * i;
+                CHECK_NEAR(bytes.f32(at), v.tx / tLen, 1e-6f);
+                CHECK_NEAR(bytes.f32(at + 4), v.ty / tLen, 1e-6f);
+                CHECK_NEAR(bytes.f32(at + 8), v.tz / tLen, 1e-6f);
+                const float sign = bytes.f32(at + 12);
+                CHECK(sign == -1.0f || sign == 1.0f);
+                if (sign < 0.0f) ++negative;
+                else ++positive;
+            }
+            if (fixture.fileId == 15956) continue;  // editor helper, not a shaded fixture
+
+            using namespace castlemist::tangent_frame;
+            struct Count { size_t total = 0, tangent = 0, bitangent = 0, handedness = 0; };
+            Count corners[2];
+            const auto pos = [](const GVertex& v) -> Direction { return {v.px, v.py, v.pz}; };
+            for (size_t i = 0; i + 2 < mesh.indices.size(); i += 3) {
+                const auto& a = mesh.vertices.at(mesh.indices[i]);
+                const auto& b = mesh.vertices.at(mesh.indices[i + 1]);
+                const auto& c = mesh.vertices.at(mesh.indices[i + 2]);
+                const Direction ab = pos(b) - pos(a), ac = pos(c) - pos(a);
+                const float det = (b.u - a.u)*(c.v - a.v) - (c.u - a.u)*(b.v - a.v);
+                if (std::abs(det) < 1e-10f) continue;
+                const Direction du = (ab * (c.v - a.v) - ac * (b.v - a.v)) * (1 / det);
+                const Direction dv = (ac * (b.u - a.u) - ab * (c.u - a.u)) * (1 / det);
+                for (size_t j = i; j < i + 3; ++j) {
+                    const auto index = mesh.indices[j];
+                    const auto& v = mesh.vertices.at(index);
+                    const float triple = dot({v.nx, v.ny, v.nz}, cross(du, dv));
+                    if (std::abs(triple) < 1e-10f) continue;
+                    const bool mirrored = triple < 0;
+                    auto& count = corners[mirrored];
+                    ++count.total;
+                    count.tangent += dot({v.tx, v.ty, v.tz}, du) > 0;
+                    count.bitangent += dot({v.bx, v.by, v.bz}, dv) > 0;
+                    count.handedness += bytes.f32(start + 16 * index + 12) == (mirrored ? -1 : 1);
+                }
+            }
+            for (const bool mirrored : {false, true}) {
+                const auto& count = corners[mirrored];
+                CHECK(count.total >= 1000);
+                CHECK(count.tangent * 100 >= count.total * 95);
+                CHECK(count.bitangent * 100 >= count.total * 95);
+                CHECK(count.handedness * 100 >= count.total * 95);
+                std::printf("    fileId %u %s: UV-aligned T/B/w %zu/%zu/%zu of %zu corners\n",
+                            fixture.fileId, mirrored ? "mirrored" : "unmirrored", count.tangent,
+                            count.bitangent, count.handedness, count.total);
+            }
+        }
+        CHECK_EQ(positive + negative, fixture.tangentCount);
+        CHECK(positive > 0 && negative > 0);
+        std::printf("    fileId %u: %zu tangents (+%zu / -%zu)\n",
+                    fixture.fileId, fixture.tangentCount, positive, negative);
+    }
+}
+
+CM_TEST(dat, float_tangents_keep_normal_map_continuous_at_worm_mirror) {
+    if (!ensure_template()) SKIP_NO_DATA("no gw2_packfile.json struct template");
+    Gw2Dat& dat = shared_dat();
+    (void)FIXTURE_ROW(dat, 24471, "MODL");
+    const auto model = load_model_by_fileid(dat, 24471, ModelLoadOptions{false, false});
+    CHECK(model && model->meshes.size() == 1);
+    const auto& mesh = model->meshes.front();
+    const auto& mat = model->materials.at(mesh.materialIndex);
+    CHECK_EQ(mat.normalUv, 0);
+    const auto& source = model->textures.at(mat.normalTex);
+    CHECK_EQ(source.fileId, 24393u);
+    ModelTextureCPU normalMap;
+    CHECK(decode_texture_full(dat, source.fileId, normalMap));
+    CHECK_EQ(normalMap.fmt, std::string("3DCX"));
+
+    // The Shader PS samples RG as signed tangent and bitangent coefficients.
+    // Evaluate both frames at the same seam texel using D3D's bilinear footprint.
+    const auto sample = [&](float u, float v, size_t channel) {
+        const float x = u * normalMap.width - 0.5f, y = v * normalMap.height - 0.5f;
+        const int ix = static_cast<int>(std::floor(x)), iy = static_cast<int>(std::floor(y));
+        const auto texel = [&](int px, int py) {
+            px = std::clamp(px, 0, normalMap.width - 1);
+            py = std::clamp(py, 0, normalMap.height - 1);
+            return normalMap.rgba.at(4 * (size_t(py) * normalMap.width + px) + channel);
+        };
+        const float top = std::lerp(float(texel(ix, iy)), float(texel(ix + 1, iy)), x - ix);
+        const float bot = std::lerp(float(texel(ix, iy + 1)), float(texel(ix + 1, iy + 1)), x - ix);
+        return std::lerp(top, bot, y - iy) / 127.5f - 1.0f;
+    };
+    using namespace castlemist::tangent_frame;
+    // swapped: the old read, which took 3DCX's halves in BC5's order.
+    const auto bumped_normal = [&](const GVertex& v, bool swapped) -> Direction {
+        const float x = sample(v.u, v.v, swapped ? 1 : 0), y = sample(v.u, v.v, swapped ? 0 : 1);
+        const float z = std::sqrt(std::max(0.0f, 1.0f - x*x - y*y));
+        Direction t{v.tx, v.ty, v.tz}, b{v.bx, v.by, v.bz};
+        CHECK(normalize(t) && normalize(b));
+        const Direction n = unit_normal({v.nx, v.ny, v.nz});
+        return unit_normal({t.x*x + b.x*y + n.x*z, t.y*x + b.y*y + n.y*z,
+                            t.z*x + b.z*y + n.z*z});
+    };
+    std::map<std::array<float, 8>, std::array<const GVertex*, 2>> twins;
+    for (const auto& v : mesh.vertices) {
+        const float triple = dot({v.nx, v.ny, v.nz}, cross({v.tx, v.ty, v.tz}, {v.bx, v.by, v.bz}));
+        twins[{v.px, v.py, v.pz, v.nx, v.ny, v.nz, v.u, v.v}][triple < 0] = &v;
+    }
+    size_t pairs = 0;
+    double squaredJump = 0, squaredSwappedJump = 0;
+    for (const auto& [key, pair] : twins) {
+        if (!pair[0] || !pair[1]) continue;
+        const Direction jump = bumped_normal(*pair[0], false) - bumped_normal(*pair[1], false);
+        const Direction swappedJump = bumped_normal(*pair[0], true) - bumped_normal(*pair[1], true);
+        squaredJump += dot(jump, jump);
+        squaredSwappedJump += dot(swappedJump, swappedJump);
+        ++pairs;
+    }
+    CHECK(pairs >= 50);
+    const double rms = std::sqrt(squaredJump / pairs);
+    const double swappedRms = std::sqrt(squaredSwappedJump / pairs);
+    // Measured (2026-12-16): 79 pairs, 0.094 decoded, about 0.43 swapped. The
+    // swapped control keeps a flattened map from passing the bound alone.
+    std::printf("    worm mirror: %zu pairs, perturbed-normal RMS jump %.3f (swapped %.3f)\n", pairs,
+                rms, swappedRms);
+    CHECK(rms < 0.18);
+    CHECK(swappedRms > 2 * rms);
+}
+
+CM_TEST(dat, float_tangents_repair_the_bad_corner_of_70499_mesh_22) {
+    if (!ensure_template()) SKIP_NO_DATA("no gw2_packfile.json struct template");
+    Gw2Dat& dat = shared_dat();
+    (void)FIXTURE_ROW(dat, 70499, "MODL");
+    const auto model = load_model_by_fileid(dat, 70499, ModelLoadOptions{false, false});
+    CHECK(model && model->meshes.size() > 22);
+    const auto& mesh = model->meshes.at(22);
+    CHECK_EQ(mesh.vertices.size(), size_t{2084});
+    CHECK(mesh.hasTangents);
+    const auto& v = mesh.vertices.at(528); // zero T and B; its only incident triangle has degenerate UVs
+    using namespace castlemist::tangent_frame;
+    const Direction t{v.tx, v.ty, v.tz}, b{v.bx, v.by, v.bz}, n{v.nx, v.ny, v.nz};
+    CHECK_NEAR(dot(t,t), 1.0f, 1e-6f);
+    CHECK_NEAR(dot(b,b), 1.0f, 1e-6f);
+    CHECK_NEAR(dot(t,n), 0.0f, 1e-6f);
+    CHECK_NEAR(dot(b,n), 0.0f, 1e-6f);
+    CHECK_NEAR(dot(t,b), 0.0f, 1e-6f);
+    const auto& neighbor = mesh.vertices.at(526);
+    CHECK(dot(t, {neighbor.tx, neighbor.ty, neighbor.tz}) > 0.99f);
+    CHECK(dot(b, {neighbor.bx, neighbor.by, neighbor.bz}) > 0.99f);
+}
+
+// A normal map baked from a surface stores x = -dh/du and y = -dh/dv, so
+// d(x)/dv - d(y)/du is close to zero. Only the true channel pairing has that
+// property, which checks the 3DCX order without relying on one shader or mesh.
+// Fixtures: the worm's map (AMAT 18023 PS 79), the map of 2388319 (AMAT 511755
+// PS 67; both PS apply R along TANGENT and G along BITANGENT), and two map props.
+// No BC5X texture exists in the dat; every BC5-style ATEX normal map is 3DCX.
+CM_TEST(dat, legacy_3dcx_normal_maps_are_curl_free_in_decoded_order) {
+    Gw2Dat& dat = shared_dat();
+    for (const uint32_t fileId : {24393u, 2388315u, 70311u, 57822u}) {
+        (void)FIXTURE_ROW(dat, fileId, "ATEX");
+        ModelTextureCPU map;
+        CHECK(decode_texture_full(dat, fileId, map));
+        CHECK_EQ(map.fmt, std::string("3DCX"));
+        const int w = map.width, h = map.height;
+        const auto at = [&](int x, int y, int channel) {
+            x = (x + w) % w;
+            y = (y + h) % h;
+            return map.rgba.at(4 * (size_t(y) * w + x) + channel) / 127.5 - 1.0;
+        };
+        // [0]: R along +u, G along +v (decoded). [1]: G negated.
+        // [2], [3]: the channels swapped, as the old BC5-style read produced.
+        double curl[4] = {}, gradient = 0;
+        for (int y = 0; y < h; ++y) {
+            for (int x = 0; x < w; ++x) {
+                const double ru = (at(x + 1, y, 0) - at(x - 1, y, 0)) / 2;
+                const double rv = (at(x, y + 1, 0) - at(x, y - 1, 0)) / 2;
+                const double gu = (at(x + 1, y, 1) - at(x - 1, y, 1)) / 2;
+                const double gv = (at(x, y + 1, 1) - at(x, y - 1, 1)) / 2;
+                curl[0] += (rv - gu) * (rv - gu);
+                curl[1] += (rv + gu) * (rv + gu);
+                curl[2] += (gv - ru) * (gv - ru);
+                curl[3] += (gv + ru) * (gv + ru);
+                gradient += ru*ru + rv*rv + gu*gu + gv*gv;
+            }
+        }
+        // A flat map has no gradient and so no curl to compare (two of the
+        // census's 399 maps); these fixtures must not be.
+        CHECK(std::isfinite(gradient) && gradient > 0);
+        for (double& c : curl) c /= gradient;
+        for (double c : curl) CHECK(std::isfinite(c));
+        std::printf("    3DCX %u (%dx%d): curl %.3f, G negated %.3f, swapped %.3f / %.3f\n",
+                    fileId, w, h, curl[0], curl[1], curl[2], curl[3]);
+        // Worst fixture (24393) measures 0.22 against 0.37 and 0.63.
+        CHECK(curl[0] < curl[1]);
+        CHECK(2 * curl[0] < std::min(curl[2], curl[3]));
+    }
 }
 
 // A texture's full-size copy is the entry holding fileId F+1 -- never just the

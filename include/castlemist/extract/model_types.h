@@ -417,7 +417,7 @@ struct ModelMeshCPU {
     uint32_t fvf = 0;                              ///< Source flexible-vertex-format word.
     uint32_t vertexCount = 0;                      ///< Vertex count as declared by the file.
     int stride = 0;                                ///< Decoded per-vertex byte stride (from the FVF).
-    bool hasTangents = false;                      ///< Tangent/bitangent channels were present.
+    bool hasTangents = false;                      ///< Every vertex has a usable tangent/bitangent pair.
     bool hasSkin = false;                          ///< Vertices carry resolved bone indices and weights.
     bool hasColor = false;                         ///< Vertices carry a real colour (GVertex::col).
     /// @brief ModelMeshDataV66.meshName, decoded from its token64 (see

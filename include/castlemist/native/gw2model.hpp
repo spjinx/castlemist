@@ -29,6 +29,7 @@
 
 #include <nlohmann/json.hpp>
 
+#include "castlemist/core/tangent_frame.h"
 #include "castlemist/native/dxbc_ir.hpp"
 
 namespace castlemist::model {
@@ -38,8 +39,8 @@ using nlohmann::json;
 struct Vertex {
     float px, py, pz;         // offset 0
     float nx, ny, nz;         // 12
-    float tx, ty, tz; // tangent   (from FVF tangent-frame, else 0)  // 24
-    float bx, by, bz; // bitangent (from FVF tangent-frame, else 0)  // 36
+    float tx, ty, tz; // tangent from float3 or packed frame          // 24
+    float bx, by, bz; // bitangent from float3 or packed frame        // 36
     float u, v;               // 48  UV0 (TEXCOORD0) — kept named for gw2viewer
     float uv[7][2];           // 56  UV1..UV7 (TEXCOORD1..7); channel c>=1 -> uv[c-1]
     // GrFvf supports 8 UV channels (bits 8-15); absent channels copy UV0.
@@ -5528,7 +5529,7 @@ private:
             }
         }
 
-        if (vbase && mesh.vertexCount) decodeVertices(vbase, vbytes, mesh);
+        if (mesh.vertexCount) decodeVertices(vbase, vbytes, mesh);
     }
 
     // ModelFileData.lodOverride (float[2], V16+) -> Model.lodOverride, as stored.
@@ -5570,24 +5571,27 @@ private:
             if (fieldOffset(ct, "rigidness", o, ff))       cp.rigidness = (float)d_[e + o]; // byte
             if (fieldOffset(ct, "lockCount", o, ff))       cp.lockCount = rd16(e + o);
 
+            Mesh tmp;
+            tmp.materialIndex = cp.materialIndex;
+            // The UV repair and cloth simulation use the same proxy topology.
+            if (fieldOffset(ct, "indices", o, ff)) {
+                uint32_t ic = 0; size_t ib = arrayAt(e + o, ic);
+                for (uint32_t k = 0; ib && k < ic; ++k)
+                    tmp.indices.push_back(rd16(ib + 2u * k));
+            }
             // mesh: inline PackVertexType (fvf + vertices byte-array) -> decode.
             if (fieldOffset(ct, "mesh", o, ff)) {
                 std::string pvt = ff.value("type", std::string());
                 size_t ps = e + o, po; json pf;
-                Mesh tmp;
                 if (fieldOffset(pvt, "fvf", po, pf)) tmp.fvf = rd32(ps + po);
                 if (fieldOffset(pvt, "vertices", po, pf)) {
                     uint32_t vb = 0; size_t vbase = arrayAt(ps + po, vb);
-                    tmp.vertexCount = 0;                 // let decodeVertices derive vc = vbytes/stride
-                    if (vbase && vb) decodeVertices(vbase, vb, tmp);
+                    // Cloth has no declared vertex count. Derive it from the span.
+                    if (vb) decodeVertices(vbase, vb, tmp);
                 }
-                cp.verts = std::move(tmp.vertices);
             }
-            // indices: array_ptr<word>
-            if (fieldOffset(ct, "indices", o, ff)) {
-                uint32_t ic = 0; size_t ib = arrayAt(e + o, ic);
-                for (uint32_t k = 0; ib && k < ic; ++k) cp.indices.push_back(rd16(ib + 2u * k));
-            }
+            cp.verts = std::move(tmp.vertices);
+            cp.indices = std::move(tmp.indices);
             // lod0Constraints: array_ptr<ModelClothConstraintV*> {distance(half),relationship,vertIndexA,vertIndexB}
             if (fieldOffset(ct, "lod0Constraints", o, ff)) {
                 std::string kt = ff.contains("element") && ff["element"].is_object()
@@ -5610,21 +5614,110 @@ private:
         }
     }
 
+    // Rebuild only damaged float frames. Use the largest usable incident face
+    // per vertex so opposing charts cannot cancel one another at a UV mirror.
+    static void repairTangentFrames(Mesh& mesh, const std::vector<bool>& bad) {
+        using namespace castlemist::tangent_frame;
+        struct Frame { Direction t{}, b{}; float area = 0; bool fromUV = false; };
+        std::vector<Frame> frames(mesh.vertices.size());
+        const auto position = [](const Vertex& v) -> Direction { return {v.px, v.py, v.pz}; };
+        const auto& indices = mesh.indices;
+        for (size_t i = 0; i + 2 < indices.size(); i += 3) {
+            const uint32_t ia = indices[i], ib = indices[i + 1], ic = indices[i + 2];
+            if (std::max({ia, ib, ic}) >= frames.size() || !(bad[ia] || bad[ib] || bad[ic]))
+                continue;
+            const auto& a = mesh.vertices[ia];
+            const auto& b = mesh.vertices[ib];
+            const auto& c = mesh.vertices[ic];
+            const Direction ab = position(b) - position(a), ac = position(c) - position(a);
+            const Direction face = cross(ab, ac);
+            const float area = dot(face, face);
+            const float du1 = b.u - a.u, dv1 = b.v - a.v, du2 = c.u - a.u, dv2 = c.v - a.v;
+            const float det = du1 * dv2 - du2 * dv1;
+            if (!std::isfinite(area) || area <= 0) continue;
+            // The sign restores +u/+v on a mirrored UV triangle. Length cancels
+            // during normalization, so avoid dividing by a small determinant.
+            // Both tests are relative to the triangle's own scale: a small but
+            // well-shaped triangle has small numerators, not a degenerate chart.
+            // The UV edges must not be collinear to float precision.
+            const float sign = det < 0 ? -1.0f : 1.0f;
+            Direction du = (ab * dv2 - ac * dv1) * sign;
+            Direction dv = (ac * du1 - ab * du2) * sign;
+            const float uvEdges = std::hypot(du1, dv1) * std::hypot(du2, dv2);
+            const bool fromUV = std::isfinite(det) && std::isfinite(uvEdges) &&
+                                std::abs(det) > 1e-6f * uvEdges && normalize_direction(du) &&
+                                normalize_direction(dv);
+            const std::array corners{ia, ib, ic};
+            if (!fromUV) {
+                // Collapsed UVs have no pair of derivatives. A valid corner of
+                // this face still supplies its chart's orientation.
+                const auto good = std::find_if(corners.begin(), corners.end(),
+                                               [&](uint32_t index) { return !bad[index]; });
+                if (good == corners.end()) continue;
+                const Vertex& neighbor = mesh.vertices[*good];
+                du = {neighbor.tx, neighbor.ty, neighbor.tz};
+                dv = {neighbor.bx, neighbor.by, neighbor.bz};
+            }
+            for (uint32_t index : corners) {
+                auto& prior = frames[index];
+                if (!bad[index] || (prior.fromUV == fromUV ? prior.area >= area : prior.fromUV))
+                    continue;
+                const auto& v = mesh.vertices[index];
+                const Direction n = unit_normal({v.nx, v.ny, v.nz});
+                Direction t = du - n * dot(n, du);
+                if (!normalize(t)) continue;
+                Direction b = cross(n, t);
+                const float alignment = dot(b, dv);
+                if (std::abs(alignment) <= 1e-6f) continue;
+                prior = {t, b * (alignment < 0 ? -1.0f : 1.0f), area, fromUV};
+            }
+        }
+        for (size_t i = 0; i < frames.size(); ++i) {
+            if (!bad[i]) continue;
+            auto& v = mesh.vertices[i];
+            auto [t, b, area, fromUV] = frames[i];
+            if (area == 0) {
+                // No usable incident UV triangle (e.g. an unused vertex).
+                // Use a surviving direction if possible, then a stable axis.
+                const Direction n = unit_normal({v.nx, v.ny, v.nz});
+                const Direction storedT{v.tx, v.ty, v.tz}, storedB{v.bx, v.by, v.bz};
+                t = storedT - n * dot(n, storedT);
+                if (!normalize(t)) {
+                    t = cross(storedB, n);
+                    if (!normalize(t)) t = perpendicular(n);
+                }
+                b = cross(n, t);
+                if (dot(b, storedB) < 0) b = b * -1.0f;
+            }
+            v.tx = t.x; v.ty = t.y; v.tz = t.z;
+            v.bx = b.x; v.by = b.y; v.bz = b.z;
+        }
+    }
+
     // ---- FVF decode (GrFvf, GW2_Vertex_FVF_Notes.md) ----
     void decodeVertices(size_t base, uint32_t vbytes, Mesh& mesh) {
         uint32_t fvf = mesh.fvf;
+        const auto drop = [&](const char* why) {
+            std::fprintf(stderr, "MODL vertex buffer dropped (mesh '%s', material %u, FVF 0x%08x): %s\n",
+                         mesh.meshName.c_str(), mesh.materialIndex, fvf, why);
+        };
+        // The compressed-normal and six-byte position layouts need their own
+        // decoders. Reading float3 there would consume bytes from the next field.
+        if (fvf & (0x04000000 | 0x10000000)) return drop("unsupported position or normal layout");
+        if (!base || base > n_ || vbytes > n_ - base) return drop("invalid vertex byte span");
         int stride = 0;
-        int posOff = -1, nrmOff = -1, tfOff = -1, uvOff = -1, wtOff = -1, idxOff = -1, colOff = -1;
-        bool uvHalf = false;
+        int posOff = -1, nrmOff = -1, tanOff = -1, bitanOff = -1, tfOff = -1;
+        int wtOff = -1, idxOff = -1, colOff = -1;
         int uvOffN[8]; bool uvHalfN[8]; for(int c=0;c<8;++c){uvOffN[c]=-1;uvHalfN[c]=false;} // 8 UV channels (GrFvf TEXCOORD0..7)
         auto add = [&](int sz) { int o = stride; stride += sz; return o; };
-        if (fvf & 0x1)  posOff = add((fvf & 0x08000000) ? 16 : (fvf & 0x10000000) ? 6 : 12);
+        if (fvf & 0x1)  posOff = add((fvf & 0x08000000) ? 16 : 12);
         if (fvf & 0x2)  wtOff  = add(4);                      // blend weights (4 x u8 norm)
         if (fvf & 0x4)  idxOff = add(4);                      // blend indices (4 x u8 -> boneBindings)
-        if (fvf & 0x8)  nrmOff = add((fvf & 0x04000000) ? 4 : 12); // normal
+        if (fvf & 0x8)  nrmOff = add(12);                      // normal
         if (fvf & 0x10) colOff = add(4);                      // color BGRA
-        if (fvf & 0x20) add(12);                              // tangent
-        if (fvf & 0x40) add(12);                              // bitangent
+        // GrFvf_BuildVertexLayout: tangent, then bitangent, both xyz float32 LE.
+        if (fvf & 0x20) tanOff = add(12);
+        if (fvf & 0x40) bitanOff = add(12);
         if (fvf & 0x80) tfOff = add(12);                      // tangent frame (N,T,B as u8x4)
         for (int i = 0; i < 8; ++i) {
             // A UV channel is present if EITHER its F32 presence bit (0x100<<i)
@@ -5635,18 +5728,29 @@ private:
             if (f32 || f16) {
                 bool h = f16;
                 int o = add(h ? 4 : 8);
-                if (i == 0) { uvOff = o; uvHalf = h; }
                 uvOffN[i] = o; uvHalfN[i] = h;   // all 8 channels
             }
         }
-        if (stride <= 0) return;
-        mesh.hasTangents = (tfOff >= 0);
+        if (!stride || vbytes % stride != 0) return drop("byte span does not match FVF stride");
+        uint32_t vc = vbytes / (uint32_t)stride;
+        if (!vc || vc < mesh.vertexCount) return drop("vertex count exceeds available data");
+        if (mesh.vertexCount) vc = mesh.vertexCount;
+
         mesh.hasSkin = (wtOff >= 0 && idxOff >= 0);
         mesh.hasColor = (colOff >= 0);
-        uint32_t vc = vbytes / (uint32_t)stride;
-        if (mesh.vertexCount && vc > mesh.vertexCount) vc = mesh.vertexCount;
+        const bool hasFloatFrame = tfOff < 0 && tanOff >= 0 && bitanOff >= 0;
+        std::vector<bool> badFrames;
         mesh.vertices.reserve(vc);
         auto u8n = [&](size_t p) { return d_[p] / 127.5f - 1.0f; }; // u8 [0,255] -> [-1,1]
+        auto readDirection = [&](size_t v, int offset, float& x, float& y, float& z) {
+            if (offset < 0) return false;
+            x = rdf(v + offset); y = rdf(v + offset + 4); z = rdf(v + offset + 8);
+            // Reject non-finite vectors and lengths <= 1e-6 before use as directions.
+            float length2 = x*x + y*y + z*z;
+            if (std::isfinite(length2) && length2 > 1e-12f) return true;
+            x = y = z = 0;
+            return false;
+        };
         for (uint32_t i = 0; i < vc; ++i) {
             size_t v = base + (size_t)i * stride;
             Vertex out{};
@@ -5658,9 +5762,21 @@ private:
                 out.nx = u8n(v + tfOff + 2);  out.ny = u8n(v + tfOff + 1); out.nz = u8n(v + tfOff);
                 out.tx = u8n(v + tfOff + 6);  out.ty = u8n(v + tfOff + 5); out.tz = u8n(v + tfOff + 4);
                 out.bx = u8n(v + tfOff + 10); out.by = u8n(v + tfOff + 9); out.bz = u8n(v + tfOff + 8);
-            } else if (nrmOff >= 0) {
-                out.nx = rdf(v + nrmOff); out.ny = rdf(v + nrmOff + 4); out.nz = rdf(v + nrmOff + 8);
-            } else out.nz = 1.0f;
+            } else {
+                if (nrmOff >= 0) {
+                    out.nx = rdf(v + nrmOff);
+                    out.ny = rdf(v + nrmOff + 4);
+                    out.nz = rdf(v + nrmOff + 8);
+                } else out.nz = 1.0f;
+                if (tanOff >= 0 || bitanOff >= 0) {
+                    bool tangent = readDirection(v, tanOff, out.tx, out.ty, out.tz);
+                    bool bitangent = readDirection(v, bitanOff, out.bx, out.by, out.bz);
+                    if (hasFloatFrame && !(tangent && bitangent)) {
+                        if (badFrames.empty()) badFrames.resize(vc);
+                        badFrames[i] = true;
+                    }
+                }
+            }
             // read all present UV channels (0..7); missing channels fall back to
             // UV0 so a shader that samples UV1..7 still gets sane coords.
             float uvs[8][2];
@@ -5689,6 +5805,8 @@ private:
             }
             mesh.vertices.push_back(out);
         }
+        if (!badFrames.empty()) repairTangentFrames(mesh, badFrames);
+        mesh.hasTangents = tfOff >= 0 || hasFloatFrame;
     }
 
     // ---- materials / textures ----
@@ -6834,7 +6952,9 @@ private:
 
 // Human-readable breakdown of a GrFvf bitmask: one label per present vertex
 // component (with its byte size + offset) and the total per-vertex stride.
-// Mirrors Extractor::decodeVertices exactly -- keep the two in sync.
+// Mirrors Extractor::decodeVertices' layout -- keep the two in sync. It still
+// describes the half3-position and packed-normal layouts, which decodeVertices
+// declines (no vertices) until those have decoders.
 inline std::vector<std::string> describeFvf(uint32_t fvf, int* strideOut = nullptr) {
     std::vector<std::string> comps;
     int stride = 0;
