@@ -164,7 +164,7 @@ bool decode_dds(const std::vector<uint8_t>& b, Rgba& out) {
 
 Kind kind_of(std::string_view magic, std::string_view type) {
     if (type == "dds") return Kind::Dds;
-    if (type == "riff" || type == "png") return Kind::Web;
+    if (type == "riff" || type == "webp" || type == "png") return Kind::Web;
     if (magic.size() == 4 && magic.substr(1) == "TEU") return Kind::Ui;
     return Kind::World;
 }

@@ -229,7 +229,7 @@ ExtractedEntry decompress_raw_entry(std::vector<uint8_t> raw_bytes, uint16_t com
                 // how to decode each of those -- DB only tells us "it's a
                 // packfile", the sniffers still supply the format-specific logic.
             } else if (ie.type == "texture" || ie.type == "dds" || ie.type == "png" || ie.type == "jpeg" ||
-                       ie.type == "riff") {
+                       ie.type == "riff" || ie.type == "webp") {  // "riff": a WebP in an older index
                 // Image family: still runs through fill_preview_from_atex / dds /
                 // the reference image codecs below, since those are what actually
                 // decode pixels -- the DB only confirms *that* this is an image,
@@ -244,8 +244,9 @@ ExtractedEntry decompress_raw_entry(std::vector<uint8_t> raw_bytes, uint16_t com
                 // AMSP sound-pool banks (external samples) from embedded clips --
                 // logic worth keeping in one place rather than duplicating here.
             }
-            // ie.type == "binary" / "exe" / "empty" / anything else: no faster
-            // route than the fallback below, so just let it run.
+            // ie.type == "binary" / "exe" / "dll" / "bink" / "mp3" / "ogg" / "text" /
+            // the fonts / "empty" / anything else: no faster route than the
+            // fallback below, so just let it run.
         }
     }
     // ---- End DB-first routing; sniffers below are the fallback -----------
@@ -346,8 +347,14 @@ ExtractedEntry decompress_raw_entry(std::vector<uint8_t> raw_bytes, uint16_t com
                       std::memcmp(result.decompressed.data() + 8, "AMSP", 4) == 0;
         if (isAmsp) {
             // AMSP sound bank: the audio lives in external ASND entries it references.
-            if (build_amsp_audio(result.decompressed, dat_path, result)) {
+            std::string why;
+            if (build_amsp_audio(result.decompressed, dat_path, result, &why)) {
                 result.kind = PreviewKind::Audio;
+                return result;
+            }
+            if (!why.empty()) {  // an older AMSP version and no template to read it with
+                result.kind = PreviewKind::Text;
+                result.text_preview.assign(why.begin(), why.end());  // ASCII
                 return result;
             }
         } else {
@@ -373,7 +380,7 @@ ExtractedEntry decompress_raw_entry(std::vector<uint8_t> raw_bytes, uint16_t com
         if (parse_pimg(result.decompressed, atlas) && !dat_path.empty()) {
             Gw2Dat dat;
             try { load_dat_file(dat, dat_path); } catch (const std::exception&) {}
-            composite_pimg(atlas, dat, result);
+            composite_pimg(atlas, dat, result, pimg_full_atlas());
             result.kind = PreviewKind::Image;
             result.is_image = true;
             return result;

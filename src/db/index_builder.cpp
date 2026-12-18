@@ -12,6 +12,7 @@
 #include "castlemist/core/text.h"
 #include "castlemist/db/archive_identity.h"
 #include "castlemist/db/data_status.h"
+#include "castlemist/db/sniff.h"
 
 #include "sqlite3.h"
 
@@ -86,32 +87,13 @@ std::string fourcc_str(const uint8_t* b) {
     return s;
 }
 
-// Sniff the decompressed bytes into a coarse type + (for packfiles) container fourcc.
+// Sniff the decompressed bytes into a coarse type + container (sniff.h): a packfile's
+// fourcc, a raw asnd's codec.
 void classify(const std::vector<uint8_t>& d, EntryResult& r) {
     if (d.size() >= 4) r.magic = fourcc_str(d.data());
-    if (d.size() < 4) { r.type = "empty"; return; }
-    auto eq = [&](size_t off, const char* m, size_t n) {
-        return d.size() >= off + n && std::memcmp(d.data() + off, m, n) == 0;
-    };
-    if (d[0] == 'P' && d[1] == 'F') {
-        r.type = "packfile";
-        if (d.size() >= 12) r.container = fourcc_str(d.data() + 8);
-        return;
-    }
-    // The ArenaNet texture family. The C-prefixed variants are listed alongside the
-    // A-prefixed ones because the archive really does carry them -- there is a CTEU
-    // entry in a retail dat that would otherwise be filed as "binary".
-    static const char* atex[] = {"ATEX", "ATTX", "ATEC", "ATEP", "ATEU", "ATET",
-                                 "CTEX", "CTTX", "CTEC", "CTEP", "CTEU", "CTET"};
-    for (const char* m : atex) if (eq(0, m, 4)) { r.type = "texture"; return; }
-    if (eq(0, "DDS ", 4)) { r.type = "dds"; return; }
-    if (eq(0, "strs", 4)) { r.type = "strs"; return; }
-    if (eq(0, "RIFF", 4)) { r.type = "riff"; return; }
-    if (eq(0, "\x89PNG", 4)) { r.type = "png"; return; }
-    if (d[0] == 0xFF && d[1] == 0xD8) { r.type = "jpeg"; return; }
-    if (eq(0, "MZ", 2)) { r.type = "exe"; return; }
-    if (eq(0, "asnd", 4)) { r.type = "asnd"; return; }
-    r.type = "binary";
+    Sniff s = sniff_payload(d);
+    r.type = std::move(s.type);
+    r.container = std::move(s.container);
 }
 
 // resolve_variant() lives in data_status.cpp: the template-staleness check
@@ -1865,11 +1847,21 @@ std::string delete_rows_in(const char* temp_table) {
     return out;
 }
 
+/// The rows of an older index the current sniffer may type differently: sniff_payload()
+/// runs the older checks first, so only these could change. Run on a
+/// kSniffOnlyParserVersion index, and on an unstamped one, whose sniffer is unknown
+/// (review R45 M1: validation alone kept its riff, binary, exe and asnd rows).
+constexpr const char* kSniffChangedRows =
+    "INSERT OR IGNORE INTO temp.suspect SELECT base_id FROM entries "
+    "WHERE error LIKE 'read:%' OR type IN ('binary','riff','exe','asnd')";
+
 /// Makes the working file's rows trustworthy for this build, then stamps it working --
 /// one transaction (review R20 #6, #12). Rows are reused only under a provenance that
-/// matches: another parser version drops them all; unstamped rows (a legacy index, or a
-/// build before provenance was stamped) are validated and the suspect ones dropped, so
-/// they are re-read; a different template re-resolves variants in place. Whatever this
+/// matches (row_reuse()): another parser version drops them all (kSniffOnlyParserVersion
+/// to kSniffOnlyTargetVersion only the rows its sniffer may have typed differently);
+/// unstamped rows (a legacy index, or a build before provenance was stamped) are
+/// validated, and the suspect ones and those the sniffer may type differently dropped,
+/// so they are re-read; a different template re-resolves variants in place. Whatever this
 /// file was before, it is not complete now; the legacy keys go too, so an older reader
 /// that opens it sees no stamp at all.
 bool adopt_working(Db& w, const ArchiveIdentity& id, const std::string& dat_path, const Provenance& want,
@@ -1879,7 +1871,8 @@ bool adopt_working(Db& w, const ArchiveIdentity& id, const std::string& dat_path
         std::map<std::string, std::string> meta;
         if (!read_meta(w, meta, "adopt")) return false;
         const GenerationInfo g = classify_generation(meta);
-        if (!g.parser_version.empty() && g.parser_version != want.parser) {
+        const RowReuse reuse = row_reuse(g.parser_version, want.parser);
+        if (reuse == RowReuse::None) {
             if (!w.exec("DELETE FROM entries; DELETE FROM chunks; DELETE FROM clue_reads; DELETE FROM model_textures;"
                         "DELETE FROM map_models; DELETE FROM manifest_models;",
                         "adopt"))
@@ -1890,11 +1883,12 @@ bool adopt_working(Db& w, const ArchiveIdentity& id, const std::string& dat_path
             if (!w.exec("CREATE TEMP TABLE IF NOT EXISTS suspect(base_id INTEGER PRIMARY KEY); DELETE FROM temp.suspect;",
                         "adopt"))
                 return false;
-            const char* find = g.parser_version.empty()
-                                   ? kSuspectRows
-                                   : "INSERT OR IGNORE INTO temp.suspect SELECT base_id FROM entries "
-                                     "WHERE error LIKE 'read:%'";
-            if (!w.exec(find, "adopt") || !w.exec(delete_rows_in("suspect").c_str(), "adopt") ||
+            const std::string find =
+                reuse == RowReuse::Validated ? std::string(kSuspectRows) + kSniffChangedRows
+                : reuse == RowReuse::SniffOnly
+                    ? std::string(kSniffChangedRows)
+                    : std::string("INSERT OR IGNORE INTO temp.suspect SELECT base_id FROM entries WHERE error LIKE 'read:%'");
+            if (!w.exec(find.c_str(), "adopt") || !w.exec(delete_rows_in("suspect").c_str(), "adopt") ||
                 !w.scalar_int("SELECT COUNT(*) FROM temp.suspect", n, "adopt") ||
                 !w.exec("DROP TABLE temp.suspect", "adopt"))
                 return false;
@@ -2475,7 +2469,11 @@ PendingIndex pending_index(const std::string& db_path) {
     }
     const auto dat = wp.g.meta.find("dat_path");
     if (dat != wp.g.meta.end()) out.dat_path = dat->second;
+    // A complete generation of another parser version (a build by an older castlemist)
+    // cannot be published -- publish_index() requires this one's -- but a build adopts it,
+    // re-reading what that version recorded differently (review R45 L4).
     out.kind = wp.g.gen.revision && !wp.g.gen.generation_id.empty() &&
+                       wp.g.gen.parser_version == kParserVersion &&
                        complete_for(wp.g, *wp.g.gen.revision, nullptr, nullptr)
                    ? PendingIndex::Kind::Complete
                    : PendingIndex::Kind::Unfinished;

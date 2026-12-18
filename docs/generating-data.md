@@ -208,7 +208,16 @@ build stops rather than separating it from its database.
 the indexer's reading of an entry changes), `template_digest` (SHA-256 of the
 template file, or `none` without one), `generation_id` and `build_kind` (`full`
 or `incremental`). A row is reused only from a generation with the same parser
-version. If only the template changed, every chunk's struct variant is
+version, with one exception: parser version 3 changed only how a payload's type is
+sniffed (WebP, DLL, Bink, Ogg, MP3, fonts, Flash, Chromium pak, ICU and V8 data, UTF-8
+text; a raw `asnd` keeps its codec, `mp3` or `ogg`, in `container`), so the first
+build of a parser 2 index re-reads only the rows parser 2 typed `binary`, `riff`,
+`exe` or `asnd`: 3,362 entries in the 2026-12-16 archive, which took about 70 s with
+a debug build and 8 threads (a build with nothing to read took 27 s). The exception
+is 2 to 3 only: a later parser version re-reads every row of a parser 2 index, as
+every other parser version change does. An index with no parser stamp at all (written
+before stamps existed) keeps the rows that pass validation, except the ones typed
+`binary`, `riff`, `exe` or `asnd`, which are re-read too: its sniffer is unknown. If only the template changed, every chunk's struct variant is
 re-resolved from the new template without reading the archive. A finished
 `<out>.working` waiting to be published is published, not rebuilt, when its
 revision and provenance match the request.

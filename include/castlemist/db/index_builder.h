@@ -289,9 +289,12 @@ BuildResult publish_index(const std::string& db_path, const std::string& dat_pat
 struct PendingIndex {
     enum class Kind {
         None,        ///< No working file (or no folder): nothing was left.
-        Unfinished,  ///< A build of ours stopped before completing: build again to resume it.
-        /// A complete generation that was never published (the app closed, or db_path was in
-        /// use): publish_index() checks the archive's file table without reading payloads.
+        /// A build of ours stopped before completing, or completed under another parser
+        /// version (kParserVersion), which cannot be published: build again to resume it.
+        Unfinished,
+        /// A complete generation of this parser version that was never published (the app
+        /// closed, or db_path was in use): publish_index() checks the archive's file table
+        /// without reading payloads.
         Complete,
         Foreign,     ///< A file castlemist did not write sits at the working path.
         Unreadable,  ///< It could not be checked (in use, or an I/O error): see why.

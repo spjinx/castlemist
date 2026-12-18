@@ -13,8 +13,9 @@ CM_TEST(type_names, names_every_coarse_type_index_builder_can_produce) {
     // Mirrors index_builder.cpp's classify(): these are the only values
     // entries.type ever holds, so every one of them must resolve to a label.
     static const char* kCoarseTypes[] = {
-        "packfile", "texture", "dds", "strs", "riff",
-        "png", "jpeg", "exe", "asnd", "binary", "empty",
+        "packfile", "texture", "dds", "strs", "riff", "webp", "png", "jpeg",
+        "exe", "dll", "asnd", "bink", "ogg", "mp3", "woff", "ttf", "eot", "swf",
+        "pak", "icu", "v8", "text", "binary", "empty",
     };
     for (const char* t : kCoarseTypes) {
         const char* name = castlemist::db::coarse_type_name(t);
@@ -52,6 +53,9 @@ CM_TEST(type_names, names_confirmed_containers) {
     // still worth a test so a future edit can't silently drop them.
     CHECK_EQ(std::string(castlemist::db::container_type_name("cmaC")), std::string("Collision Model Manifest"));
     CHECK_EQ(std::string(castlemist::db::container_type_name("mMet")), std::string("Map Metadata"));
+    // A raw asnd's codec (sniff.h), stored where a packfile keeps its container.
+    CHECK_EQ(std::string(castlemist::db::container_type_name("mp3")), std::string("MP3 Audio"));
+    CHECK_EQ(std::string(castlemist::db::container_type_name("ogg")), std::string("Ogg Audio"));
 }
 
 CM_TEST(type_names, an_unconfirmed_container_returns_null_rather_than_a_guess) {

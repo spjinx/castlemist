@@ -17,13 +17,16 @@
 #include <algorithm>
 #include <cstdint>
 #include <iterator>
+#include <optional>
 #include <string>
 #include <vector>
 
 namespace mft = castlemist::mft;
 using castlemist::ui::navigate_status;
 using castlemist::ui::NavigateResult;
+using castlemist::ui::ExtractDone;
 using castlemist::ui::PreviewRequest;
+using castlemist::ui::settle_extract_result;
 
 namespace {
 
@@ -302,6 +305,193 @@ CM_TEST(mft_list, failed_preview_can_be_opened_again) {
     CHECK(r.start(39));                                // a loaded row reloads on a click
     r.invalidate();                                    // a new archive while it was in flight
     CHECK(r.start(39));
+}
+
+namespace {
+
+/// The main window's PIMG preview as WM_APP_EXTRACT_DONE leaves it: the "Full atlas" checkbox
+/// (which is the setting: the button sets it from its own check), the canvas and the info note.
+/// The worker is a stand-in for extract_entry_indexed on the Super Adventure Box overworld
+/// (563107): it reads the setting when it composites, as composite_pimg does, and draws the
+/// 2048x1401 crop or the 2048x2048 whole atlas with the matching note.
+struct AtlasPreview {
+    PreviewRequest request;
+    bool full_atlas = false;   // the setting, and the checkbox
+    bool loading = false;
+    uint32_t width = 0, height = 0;
+    std::wstring note;
+    uint32_t shown_row = 0;
+    int extractions = 0;
+
+    static constexpr uint32_t kAtlasRow = 563106, kOtherAtlasRow = 3010938, kTextRow = 12;
+
+    struct Worker {
+        uint64_t generation = 0;
+        uint32_t row = 0;
+        ExtractedEntry entry;
+        bool success = true;
+    };
+
+    /// on_entry_selected: a worker for @p row, or none while that row is in flight.
+    std::optional<Worker> open(uint32_t row) {
+        if (!request.start(row)) return std::nullopt;
+        loading = true;
+        width = height = 0;
+        note.clear();
+        ++extractions;
+        return Worker{request.generation, row, {}, true};
+    }
+    /// The worker reads the setting and composites (or fails).
+    void composite(Worker& w, bool fail = false) const {
+        w.success = !fail;
+        if (fail) return;
+        if (w.row == kTextRow) return;   // not an atlas: the setting does not apply
+        w.entry.is_pimg_atlas = true;
+        w.entry.pimg_full_extent = full_atlas;
+        w.entry.preview_width = 2048;
+        w.entry.preview_height = full_atlas ? 2048 : 1401;
+        w.entry.preview_note = full_atlas ? L"2057 outer solid pages shown (opaque black \u00D72057)"
+                                          : L"2057 outer solid pages not shown (opaque black \u00D72057)";
+    }
+    /// The "Full atlas" button: re-composite a loaded atlas; during a load there is nothing to.
+    std::optional<Worker> toggle() {
+        full_atlas = !full_atlas;
+        if (!loading && width != 0) return open(shown_row);
+        return std::nullopt;
+    }
+    /// WM_APP_EXTRACT_DONE: settle the result, then show it or extract again.
+    std::optional<Worker> deliver(const Worker& w) {
+        switch (settle_extract_result(request, w.generation, w.success, w.entry, full_atlas)) {
+        case ExtractDone::Discard: return std::nullopt;
+        case ExtractDone::Requeue: return open(w.row);
+        case ExtractDone::Show: break;
+        }
+        loading = false;
+        shown_row = w.row;
+        width = w.success ? w.entry.preview_width : 0;
+        height = w.success ? w.entry.preview_height : 0;
+        note = w.success ? w.entry.preview_note : std::wstring{};
+        return std::nullopt;
+    }
+    /// The checkbox, the canvas and the note say the same thing about the atlas on screen.
+    bool agrees() const {
+        if (loading || width == 0) return false;
+        const bool shows_all = height == 2048;
+        const bool note_says_shown = note.find(L" shown") != std::wstring::npos && note.find(L"not shown") == std::wstring::npos;
+        return shows_all == full_atlas && note_says_shown == full_atlas;
+    }
+};
+
+/// Loads @p row to completion (worker reads the setting at once).
+void load(AtlasPreview& p, uint32_t row) {
+    auto w = p.open(row);
+    CHECK(w.has_value());
+    if (!w) return;
+    p.composite(*w);
+    CHECK_FALSE(p.deliver(*w).has_value());
+}
+
+} // namespace
+
+// R45b M1: "Full atlas" toggled on, then off again while that reload is still compositing. The
+// worker read "on"; the second click starts nothing (no entry is loaded to re-composite, and the
+// row is in flight). Its whole-atlas result is not shown under an unticked box: the row is
+// extracted again, at the crop.
+CM_TEST(mft_list, full_atlas_toggled_twice_during_a_reload_shows_the_current_extent) {
+    AtlasPreview p;
+    load(p, AtlasPreview::kAtlasRow);
+    CHECK(p.agrees());
+    CHECK_EQ(p.height, 1401u);
+
+    auto first = p.toggle();                    // on: re-composite
+    CHECK(first.has_value());
+    if (!first) return;
+    p.composite(*first);                        // the worker reads "on" ...
+    CHECK_FALSE(p.toggle().has_value());        // ... then off, while it is still running
+    CHECK_FALSE(p.open(AtlasPreview::kAtlasRow).has_value());   // a repeat click is still dropped
+    CHECK_FALSE(p.full_atlas);
+    auto again = p.deliver(*first);             // the whole atlas, drawn for "on"
+    CHECK(again.has_value());                   // extracted again, not shown
+    CHECK(p.loading);
+    CHECK_EQ(p.width, 0u);
+    if (!again) return;
+    p.composite(*again);
+    CHECK_FALSE(p.deliver(*again).has_value());
+    CHECK(p.agrees());
+    CHECK_EQ(p.height, 1401u);
+    CHECK_EQ(p.extractions, 3);
+
+    // Toggled off before the worker read it: the result already matches, one extraction.
+    auto on = p.toggle();
+    CHECK(on.has_value());
+    if (!on) return;
+    p.toggle();
+    p.composite(*on);
+    CHECK_FALSE(p.deliver(*on).has_value());
+    CHECK(p.agrees());
+    CHECK_EQ(p.height, 1401u);
+    CHECK_EQ(p.extractions, 4);
+
+    // On, off, and on again during the repeat: each result is checked, so the last one wins.
+    auto a = p.toggle();
+    if (!a) { CHECK(false); return; }
+    p.composite(*a);                            // reads "on"
+    p.toggle();                                 // off
+    auto b = p.deliver(*a);
+    if (!b) { CHECK(false); return; }
+    p.composite(*b);                            // reads "off"
+    p.toggle();                                 // on again
+    auto c = p.deliver(*b);
+    if (!c) { CHECK(false); return; }
+    p.composite(*c);
+    CHECK_FALSE(p.deliver(*c).has_value());
+    CHECK(p.full_atlas);
+    CHECK(p.agrees());
+    CHECK_EQ(p.height, 2048u);
+}
+
+// Another row opened while the atlas reloads: the old worker's result is dropped, whatever extent
+// it drew, and the new row's is checked against the setting as it is when that one finishes. Only
+// an atlas is extracted again; a failure or another kind of entry is shown as it is.
+CM_TEST(mft_list, full_atlas_reload_superseded_by_another_entry) {
+    AtlasPreview p;
+    load(p, AtlasPreview::kAtlasRow);
+    auto old = p.toggle();                      // on
+    if (!old) { CHECK(false); return; }
+    p.composite(*old);
+    auto other = p.open(AtlasPreview::kOtherAtlasRow);
+    if (!other) { CHECK(false); return; }
+    p.composite(*other);                        // reads "on"
+    p.toggle();                                 // off while it loads
+    CHECK_FALSE(p.deliver(*old).has_value());   // superseded
+    CHECK(p.loading);
+    auto redo = p.deliver(*other);
+    if (!redo) { CHECK(false); return; }
+    CHECK_EQ(redo->row, AtlasPreview::kOtherAtlasRow);
+    p.composite(*redo);
+    CHECK_FALSE(p.deliver(*redo).has_value());
+    CHECK_EQ(p.shown_row, AtlasPreview::kOtherAtlasRow);
+    CHECK(p.agrees());
+    CHECK_EQ(p.height, 1401u);
+
+    // Not an atlas: the setting changing under it does not matter.
+    auto text = p.open(AtlasPreview::kTextRow);
+    if (!text) { CHECK(false); return; }
+    p.composite(*text);
+    p.toggle();
+    CHECK_FALSE(p.deliver(*text).has_value());
+    CHECK_FALSE(p.loading);
+    CHECK_EQ(p.shown_row, AtlasPreview::kTextRow);
+
+    // A failed extraction is reported, not retried, and the row can be opened again.
+    auto failed = p.open(AtlasPreview::kAtlasRow);
+    if (!failed) { CHECK(false); return; }
+    p.composite(*failed, true);
+    p.toggle();
+    CHECK_FALSE(p.deliver(*failed).has_value());
+    CHECK_FALSE(p.loading);
+    CHECK_EQ(p.width, 0u);
+    CHECK(p.open(AtlasPreview::kAtlasRow).has_value());
 }
 
 // What navigate_to_file_id writes to the status bar for each outcome.

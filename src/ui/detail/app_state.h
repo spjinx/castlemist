@@ -71,6 +71,34 @@ constexpr int kMinPaneSize = 80;
 constexpr int kTabHeight = 26;
 constexpr int kToolbarHeight = 28;
 constexpr int kStatusBarHeight = 26;
+// Preview toolbar controls (layout_children): the common button width, the gap between
+// controls, the image view's channel buttons ("RGB" is 8 px wider) and "Full atlas".
+constexpr int kToolbarButtonW = 70;
+constexpr int kToolbarGap = 6;
+constexpr int kChannelButtonW = 36;
+constexpr int kFullAtlasButtonW = 80;
+
+/// Whether a toolbar control @p w wide, due at @p x on a row starting at @p row_left, goes
+/// to the start of the next row instead: it would pass @p right. A row's first control
+/// stays (clipped on a pane narrower than itself) rather than wrap again.
+inline bool toolbar_wraps(int x, int w, int row_left, int right) { return x > row_left && x + w > right; }
+
+/// Where "Full atlas" goes on the image toolbar of a preview pane @p pane_w wide: @p x from
+/// the pane's left edge, on toolbar row @p row. It follows Zoom in .. Alpha and the channel
+/// buttons on the first row, or starts a second row when it would pass the pane's edge (a
+/// 1000 px window's default 590 px pane), instead of running over the splitter and the info
+/// panel.
+struct ToolbarPlace {
+    int x = 0;
+    int row = 0;
+};
+inline ToolbarPlace full_atlas_button_place(int pane_w) {
+    const int channels_end = kToolbarGap + (kToolbarButtonW + kToolbarGap) * 5 + kToolbarGap + (kChannelButtonW + 8) +
+                             4 * kChannelButtonW;
+    const int x = channels_end + 2 * kToolbarGap;
+    if (toolbar_wraps(x, kFullAtlasButtonW, kToolbarGap, pane_w - kToolbarGap)) return {kToolbarGap, 1};
+    return {x, 0};
+}
 
 constexpr UINT_PTR ID_FILE_OPEN = 1001;
 constexpr UINT_PTR ID_FILE_EXPORT_COMPRESSED = 1002;
@@ -275,6 +303,7 @@ constexpr UINT_PTR ID_LOD_COMBO = 2063;
 constexpr UINT_PTR ID_TEX_REDUCED = 2064;
 constexpr UINT_PTR ID_LOD_SIDE_BY_SIDE = 2242;  // single model: every LOD level in a row
 constexpr UINT_PTR ID_ANIM_SEEK = 2243;         // model view: animation scrub trackbar (permille of the clip)
+constexpr UINT_PTR ID_PIMG_FULL_ATLAS = 2244;   // image view: "Full atlas" for a PIMG atlas preview
 constexpr UINT_PTR ID_EFFECTS_TOGGLE = 2065;
 constexpr UINT_PTR ID_LIGHT_SLIDER = 2081;   // model light intensity trackbar
 constexpr UINT_PTR ID_LIGHT_ANGLE = 2090;    // model headlight angle trackbar
@@ -471,6 +500,27 @@ struct PreviewRequest {
     }
 };
 
+/// What the main window does with a preview worker's result (WM_APP_EXTRACT_DONE).
+enum class ExtractDone {
+    Discard,   ///< superseded by a newer request (another row, or a newly opened archive)
+    Requeue,   ///< the current request, but a PIMG atlas drawn at the other extent: extract again
+    Show,      ///< the current request: show it, or its failure
+};
+
+/// Settles worker @p generation's result with @p request (PreviewRequest::finish), then says
+/// what to do with it. "Full atlas" can be toggled while the worker runs: the worker reads
+/// the setting once, and a toggle during the load starts no request of its own (there is no
+/// loaded entry to re-composite, and PreviewRequest::start drops a repeat of the row in
+/// flight). An atlas drawn at an extent the setting no longer asks for is therefore extracted
+/// again rather than shown, or the checkbox would say one thing and the canvas and the info
+/// note another. Each requeue reads the setting afresh, so it ends once the toggling stops.
+inline ExtractDone settle_extract_result(PreviewRequest& request, uint64_t generation, bool success,
+                                         const ExtractedEntry& entry, bool full_atlas_now) {
+    if (!request.finish(generation)) return ExtractDone::Discard;
+    if (success && entry.is_pimg_atlas && entry.pimg_full_extent != full_atlas_now) return ExtractDone::Requeue;
+    return ExtractDone::Show;
+}
+
 struct AppState {
     Gw2Dat data_gw2;
     ExtractedEntry current_entry;
@@ -549,6 +599,7 @@ struct AppState {
     bool content_sort_asc[3] = {true, true, true};
     ExtractedEntry content_sub;       // the asset currently selected in the content list
     bool content_sub_loaded = false;  // content_sub holds a valid loaded asset
+    uint32_t content_sub_fid = 0;     // the fileId content_sub was loaded from (to reload it)
     HWND hwnd_info = nullptr;
     // Bottom of the right-hand column: the per-submesh texture panel, with its own
     // horizontal splitter against the info panel above it. Only claims space while
@@ -593,6 +644,7 @@ struct AppState {
     HWND hwnd_fit = nullptr;
     HWND hwnd_alpha = nullptr;
     HWND hwnd_channel[5] = {};  // RGB, R, G, B, A
+    HWND hwnd_pimg_full = nullptr;  // "Full atlas": shown for a PIMG atlas preview only
     /// The "Game 1:1" bgfx surface and its toolbar toggle. Both stay null when
     /// the build has no bgfx (castlemist::gw2bgfxview::available() == false).
     HWND hwnd_model_bgfx = nullptr;
@@ -1115,6 +1167,9 @@ void navigate_to_file_id(uint32_t fid);
 /// The preview extraction of @p generation finished (@p ok, else @p error): when it is the
 /// one navigate_to_file_id started, the status bar says whether the entry opened.
 void navigate_preview_done(uint64_t generation, bool ok, const std::string& error);
+/// The preview started as @p from is being extracted again as @p to (settle_extract_result's
+/// Requeue): a navigate_to_file_id waiting on @p from waits for @p to instead.
+void navigate_preview_requeued(uint64_t from, uint64_t to);
 
 /// What navigate_to_file_id could do with a fileId.
 enum class NavigateResult {

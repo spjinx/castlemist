@@ -11,14 +11,16 @@
 
 namespace castlemist::db {
 
-/// Label for one of index_builder's coarse `entries.type` buckets (see
-/// index_builder.cpp's classify()): "packfile", "texture", "dds", "strs", "riff",
-/// "png", "jpeg", "exe", "asnd", "binary", "empty". Returns nullptr for anything
+/// Label for one of index_builder's coarse `entries.type` buckets (sniff.h's
+/// sniff_payload(): "packfile", "texture", "dds", "strs", "riff", "webp", "png",
+/// "jpeg", "exe", "dll", "asnd", "bink", "ogg", "mp3", "woff", "ttf", "eot", "swf",
+/// "pak", "icu", "v8", "text", "binary", "empty"). Returns nullptr for anything
 /// else, so the caller falls back to showing the raw value rather than guessing.
 const char* coarse_type_name(const std::string& type);
 
 /// Label for a packfile container fourcc (the raw bytes at PF header offset 8,
-/// stored as `entries.container`). Returns nullptr when this codebase has no
+/// stored as `entries.container`), or for the codec ("mp3", "ogg") the sniffer
+/// stores there for a raw asnd. Returns nullptr when this codebase has no
 /// confirmed identity for the container, so the caller falls back to the raw
 /// fourcc instead of guessing.
 ///

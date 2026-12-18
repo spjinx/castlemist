@@ -4,8 +4,11 @@
 #include "internal.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cstdio>
 #include <cstring>
+#include <cwchar>
+#include <map>
 
 #include <dxgiformat.h>
 
@@ -15,8 +18,8 @@ namespace castlemist::extract {
 
 // ---- PIMG (paged image atlas) --------------------------------------------
 // A PIMG packfile (chunk PGTB) is not pixels: it's a grid of tiles, each an
-// EXTERNAL texture referenced by fileId at a (cx,cy) coordinate. We composite the
-// referenced tiles into a single downscaled preview image.
+// EXTERNAL texture referenced by fileId at a (cx,cy) coordinate, or one solid colour.
+// We composite the tiles into a single downscaled preview image.
 // Decode a GW2 "filename" field at position p -> fileId. The field is a self-relative
 // pointer to a {uint16 lo, uint16 hi, ...} record; fileId = 0xFF00*hi + lo - 0xFF00FF
 // (mirrors castlemist::model::decodeFilenameAt).
@@ -60,6 +63,11 @@ bool parse_pimg(const std::vector<uint8_t>& d, PimgAtlas& out) {
         out.format = rd32(layer0 + 20);
     }
     // strippedPages: array of PagedImagePageDataV3 (24 bytes: layer, coord(cx,cy), fileId, flags, solidColor).
+    // A page with no texture (fileId 0; flags 1 on every such page in the 2026-12
+    // archive) is one solid colour: solidColor, stored B, G, R, A. The order is
+    // measured, not assumed: next to a textured page, the colour read as BGRA matches
+    // that texture's facing edge in all 109 such pairs with B != R, and as RGBA in none
+    // (docs/research/gw2-world-frame.md section 4.2).
     uint32_t pageCount = rd32(fb + 16);
     size_t pages0 = (fb + 20) + rd32(fb + 20);
     if (pageCount == 0 || pageCount > 500000) return false;
@@ -67,68 +75,155 @@ bool parse_pimg(const std::vector<uint8_t>& d, PimgAtlas& out) {
     for (uint32_t i = 0; i < pageCount; ++i) {
         size_t pp = pages0 + (size_t)i * 24;
         if (pp + 24 > d.size()) break;
-        PimgAtlas::Page pg{ (int)rd32(pp + 4), (int)rd32(pp + 8), decode_pimg_fileref(d, pp + 12) };
-        if (pg.fileId == 0) continue;
+        PimgAtlas::Page pg{ (int)rd32(pp + 4), (int)rd32(pp + 8), decode_pimg_fileref(d, pp + 12),
+                            { d[pp + 22], d[pp + 21], d[pp + 20], d[pp + 23] } };
+        if (pg.fileId != 0) std::memset(pg.rgba, 0, sizeof pg.rgba);
         out.pages.push_back(pg);
+    }
+    // Two extents. The grid's is every page's, solid ones included: the full atlas. The
+    // crop is the textured pages' rectangle, which the preview shows by default: in 183
+    // of the 428 atlases with solid pages, 7,490 solid pages lie outside it (2026-12-16)
+    // -- a uniform border in five colours (128,128,128,128; opaque black; clear;
+    // 129,128,129 at alpha 255 or 128) that would otherwise shrink the textured part,
+    // the Super Adventure Box overworld's map to 40% of its preview's width. An atlas
+    // of solid pages only crops to all of them.
+    const bool anyTextured = std::any_of(out.pages.begin(), out.pages.end(),
+                                         [](const PimgAtlas::Page& pg) { return pg.fileId != 0; });
+    out.cropMinX = out.cropMinY = 1 << 30; out.cropMaxX = out.cropMaxY = -(1 << 30);
+    for (const auto& pg : out.pages) {
         out.minX = std::min(out.minX, pg.cx); out.maxX = std::max(out.maxX, pg.cx);
         out.minY = std::min(out.minY, pg.cy); out.maxY = std::max(out.maxY, pg.cy);
+        if (anyTextured && pg.fileId == 0) continue;
+        out.cropMinX = std::min(out.cropMinX, pg.cx); out.cropMaxX = std::max(out.cropMaxX, pg.cx);
+        out.cropMinY = std::min(out.cropMinY, pg.cy); out.cropMaxY = std::max(out.cropMaxY, pg.cy);
     }
     return !out.pages.empty() && out.tileW > 0 && out.tileH > 0;
+}
+
+namespace {
+// Whether extract_entry previews every page of an atlas (set_pimg_full_atlas).
+std::atomic<bool> g_pimg_full_atlas{false};
+
+bool outside_crop(const PimgAtlas& a, const PimgAtlas::Page& pg) {
+    return pg.cx < a.cropMinX || pg.cx > a.cropMaxX || pg.cy < a.cropMinY || pg.cy > a.cropMaxY;
+}
+} // namespace
+
+std::vector<PimgOuterSolid> pimg_outer_solid_pages(const PimgAtlas& a) {
+    std::map<uint32_t, size_t> byColour;  // key: R, G, B, A from the high byte down
+    for (const auto& pg : a.pages) {
+        if (!outside_crop(a, pg)) continue;
+        ++byColour[(uint32_t(pg.rgba[0]) << 24) | (uint32_t(pg.rgba[1]) << 16) | (uint32_t(pg.rgba[2]) << 8) |
+                   pg.rgba[3]];
+    }
+    std::vector<PimgOuterSolid> out;
+    for (const auto& [key, n] : byColour)
+        out.push_back({{uint8_t(key >> 24), uint8_t(key >> 16), uint8_t(key >> 8), uint8_t(key)}, n});
+    std::stable_sort(out.begin(), out.end(),
+                     [](const PimgOuterSolid& l, const PimgOuterSolid& r) { return l.count > r.count; });
+    return out;
+}
+
+std::wstring describe_outer_solid_pages(const std::vector<PimgOuterSolid>& outer, bool shown) {
+    size_t total = 0;
+    for (const auto& o : outer) total += o.count;
+    if (total == 0) return {};
+    std::wstring s = std::to_wstring(total) + (total == 1 ? L" outer solid page " : L" outer solid pages ") +
+                     (shown ? L"shown (" : L"not shown (");
+    for (size_t i = 0; i < outer.size(); ++i) {
+        const uint8_t* c = outer[i].rgba;
+        wchar_t name[48];
+        if (c[0] == 0 && c[1] == 0 && c[2] == 0 && c[3] == 0) std::swprintf(name, 48, L"clear");
+        else if (c[0] == 0 && c[1] == 0 && c[2] == 0 && c[3] == 255) std::swprintf(name, 48, L"opaque black");
+        else std::swprintf(name, 48, L"RGBA %u,%u,%u,%u", c[0], c[1], c[2], c[3]);
+        s += (i ? L", " : L"");
+        s += name;
+        s += L" \u00D7" + std::to_wstring(outer[i].count);
+    }
+    return s + L")";
 }
 
 // Composite an atlas into a single RGBA preview (downscaled to fit kMaxDim, tiles
 // capped so huge map atlases still preview quickly). Fills result.preview_* + returns
 // a summary line. `dat` must be loaded.
-std::string composite_pimg(const PimgAtlas& a, Gw2Dat& dat, ExtractedEntry& result) {
+std::string composite_pimg(const PimgAtlas& a, Gw2Dat& dat, ExtractedEntry& result, bool full_atlas) {
     const int kMaxDim = 2048;   // max preview dimension
     const int kMaxTiles = 300;  // cap on tiles actually decoded (subsample beyond) -- keeps
                                 // giant map atlases (1000+ tiles) previewing in reasonable time
 
-    long long gridW = (long long)a.maxX - a.minX + 1, gridH = (long long)a.maxY - a.minY + 1;
+    // The canvas: the textured pages' rectangle, or with full_atlas every page's.
+    const int x0 = full_atlas ? a.minX : a.cropMinX, x1 = full_atlas ? a.maxX : a.cropMaxX;
+    const int y0 = full_atlas ? a.minY : a.cropMinY, y1 = full_atlas ? a.maxY : a.cropMaxY;
+    long long gridW = (long long)x1 - x0 + 1, gridH = (long long)y1 - y0 + 1;
     long long fullW = gridW * a.tileW, fullH = gridH * a.tileH;
     double scale = std::min(1.0, (double)kMaxDim / std::max(fullW, fullH));
     int outW = std::max(1, (int)(fullW * scale)), outH = std::max(1, (int)(fullH * scale));
     result.preview_pixels.assign((size_t)outW * outH * 4, 0);
     uint8_t* dst = result.preview_pixels.data();
 
-    int stride = 1 + (int)(a.pages.size() / (size_t)kMaxTiles); // subsample if too many
+    // Alpha-aware src-over compositing of one source pixel. A plain RGBA overwrite
+    // would stamp a transparent tile's don't-care colour (often flat red) over
+    // whatever is beneath and destroy the alpha; blending keeps transparent regions
+    // transparent so the checkerboard shows and overlapping tiles combine correctly.
+    auto blend = [](uint8_t* o, const uint8_t* s) {
+        uint32_t sa = s[3];
+        if (sa == 0) return;                      // fully transparent: keep background
+        if (sa == 255) {                          // opaque: straight copy
+            o[0] = s[0]; o[1] = s[1]; o[2] = s[2]; o[3] = 255;
+            return;
+        }
+        uint32_t da = o[3], ia = 255 - sa;        // partial: non-premultiplied src-over
+        uint32_t outA = sa + da * ia / 255;
+        if (outA == 0) { o[0] = o[1] = o[2] = o[3] = 0; return; }
+        for (int k = 0; k < 3; ++k)
+            o[k] = (uint8_t)(((uint32_t)s[k] * sa + (uint32_t)o[k] * da * ia / 255) / outA);
+        o[3] = (uint8_t)outA;
+    };
+    // Destination rectangle of a page in the downscaled canvas, from its own edge to
+    // the next page's, so neighbours meet without the one-pixel seams a rounded-down
+    // common tile size leaves between them.
+    int dw = 0, dh = 0;
+    auto origin = [&](const PimgAtlas::Page& pg, int& dx0, int& dy0) {
+        dx0 = (int)(((long long)(pg.cx - x0) * a.tileW) * scale);
+        dy0 = (int)(((long long)(pg.cy - y0) * a.tileH) * scale);
+        dw = std::max(1, (int)(((long long)(pg.cx - x0 + 1) * a.tileW) * scale) - dx0);
+        dh = std::max(1, (int)(((long long)(pg.cy - y0 + 1) * a.tileH) * scale) - dy0);
+    };
+
+    // Solid-colour pages first, every one on the canvas: they cost no decode, and a
+    // later textured page at the same coordinate (another layer's) then still shows.
+    size_t solid = 0, textured = 0;
+    for (const auto& pg : a.pages) {
+        if (pg.fileId != 0) { ++textured; continue; }
+        ++solid;
+        if (pg.cx < x0 || pg.cx > x1 || pg.cy < y0 || pg.cy > y1) continue;  // outside the crop
+        int dx0, dy0; origin(pg, dx0, dy0);
+        for (int y = 0; y < dh; ++y) {
+            int oy = dy0 + y; if (oy < 0 || oy >= outH) continue;
+            for (int x = 0; x < dw; ++x) {
+                int ox = dx0 + x; if (ox < 0 || ox >= outW) continue;
+                blend(&dst[((size_t)oy * outW + ox) * 4], pg.rgba);
+            }
+        }
+    }
+
+    // Textured pages, subsampled when there are too many: every stride-th one, in order.
+    size_t stride = 1 + textured / (size_t)kMaxTiles;
+    size_t nth = 0;
     int loaded = 0;
-    for (size_t pi = 0; pi < a.pages.size(); pi += stride) {
-        const auto& pg = a.pages[pi];
+    for (const auto& pg : a.pages) {
+        if (pg.fileId == 0 || nth++ % stride != 0) continue;
         ModelTextureCPU tex;
         if (!decode_texture_by_fileid(dat, pg.fileId, tex) || tex.rgba.empty()) continue;
         ++loaded;
-        // Destination rectangle for this tile in the downscaled canvas.
-        int dx0 = (int)(((long long)(pg.cx - a.minX) * a.tileW) * scale);
-        int dy0 = (int)(((long long)(pg.cy - a.minY) * a.tileH) * scale);
-        int dw = std::max(1, (int)(a.tileW * scale)), dh = std::max(1, (int)(a.tileH * scale));
+        int dx0, dy0; origin(pg, dx0, dy0);
         for (int y = 0; y < dh; ++y) {
             int oy = dy0 + y; if (oy < 0 || oy >= outH) continue;
             int sy = (int)((long long)y * tex.height / dh); if (sy >= tex.height) sy = tex.height - 1;
             for (int x = 0; x < dw; ++x) {
                 int ox = dx0 + x; if (ox < 0 || ox >= outW) continue;
                 int sx = (int)((long long)x * tex.width / dw); if (sx >= tex.width) sx = tex.width - 1;
-                const uint8_t* s = &tex.rgba[((size_t)sy * tex.width + sx) * 4];
-                // Alpha-aware src-over compositing. A plain RGBA overwrite would
-                // stamp a transparent tile's don't-care colour (often flat red)
-                // over whatever is beneath and destroy the alpha; blending keeps
-                // transparent regions transparent so the checkerboard shows and
-                // overlapping tiles combine correctly.
-                uint32_t sa = s[3];
-                if (sa == 0) continue;                    // fully transparent: keep background
-                uint8_t* o = &dst[((size_t)oy * outW + ox) * 4];
-                if (sa == 255) {                          // opaque: straight copy
-                    o[0] = s[0]; o[1] = s[1]; o[2] = s[2]; o[3] = 255;
-                } else {                                  // partial: non-premultiplied src-over
-                    uint32_t da = o[3], ia = 255 - sa;
-                    uint32_t outA = sa + da * ia / 255;
-                    if (outA == 0) { o[0] = o[1] = o[2] = o[3] = 0; }
-                    else {
-                        for (int k = 0; k < 3; ++k)
-                            o[k] = (uint8_t)(((uint32_t)s[k] * sa + (uint32_t)o[k] * da * ia / 255) / outA);
-                        o[3] = (uint8_t)outA;
-                    }
-                }
+                blend(&dst[((size_t)oy * outW + ox) * 4], &tex.rgba[((size_t)sy * tex.width + sx) * 4]);
             }
         }
     }
@@ -139,10 +234,20 @@ std::string composite_pimg(const PimgAtlas& a, Gw2Dat& dat, ExtractedEntry& resu
     char fourcc[5] = {0}; std::memcpy(fourcc, &a.format, 4);
     for (int i = 0; i < 4; ++i) if (fourcc[i] < 32) fourcc[i] = '?';
     result.preview_format_label = std::string("PIMG atlas ") + fourcc;
+    result.is_pimg_atlas = true;
+    result.pimg_full_extent = full_atlas;
+    result.preview_note = describe_outer_solid_pages(pimg_outer_solid_pages(a), full_atlas);
     char buf[256];
-    std::snprintf(buf, sizeof buf, "PIMG paged-image atlas: %zu tiles (%lldx%lld grid, %dx%d px each, %s), %d tiles loaded into a %dx%d preview.",
-                  a.pages.size(), gridW, gridH, a.tileW, a.tileH, fourcc, loaded, outW, outH);
+    std::snprintf(buf, sizeof buf,
+                  "PIMG paged-image atlas: %zu tiles (%zu solid-colour; %lldx%lld grid, %dx%d px each, %s), "
+                  "%d textured tiles loaded into a %dx%d preview.",
+                  a.pages.size(), solid, gridW, gridH, a.tileW, a.tileH, fourcc, loaded, outW, outH);
     return buf;
 }
 
 } // namespace castlemist::extract
+
+// ---- public API (declared in castlemist/extract/entry_extractor.h) ----
+
+void set_pimg_full_atlas(bool full) { castlemist::extract::g_pimg_full_atlas.store(full); }
+bool pimg_full_atlas() { return castlemist::extract::g_pimg_full_atlas.load(); }

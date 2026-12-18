@@ -274,18 +274,22 @@ void assign_texture_slots(ModelMaterialCPU& mat, const std::vector<MaterialTextu
 /// @brief A paged-image atlas: a grid of tiles, each an external texture.
 ///
 /// A PIMG packfile (chunk `PGTB`) holds no pixels of its own. Each page names a
-/// texture by fileId and a `(cx, cy)` grid coordinate; the preview is the
-/// composite.
+/// texture by fileId, or (fileId 0) carries one solid colour, at a `(cx, cy)` grid
+/// coordinate; the preview is the composite.
 struct PimgAtlas {
     int tileW = 0;        ///< Tile width in pixels.
     int tileH = 0;        ///< Tile height in pixels.
     uint32_t format = 0;  ///< Tile fourcc, e.g. `'DXT5'`.
-    int minX = 0, minY = 0, maxX = 0, maxY = 0; ///< Grid extent.
+    int minX = 0, minY = 0, maxX = 0, maxY = 0; ///< Grid extent: every page's, solid ones included (the full atlas).
+    /// @brief The textured pages' rectangle, the default preview's extent; every page's
+    ///        when none is textured. Only solid pages lie outside it.
+    int cropMinX = 0, cropMinY = 0, cropMaxX = 0, cropMaxY = 0;
     /// @brief One tile.
     struct Page {
         int cx;            ///< Grid column.
         int cy;            ///< Grid row.
-        uint32_t fileId;   ///< The tile texture.
+        uint32_t fileId;   ///< The tile texture; 0 for a solid-colour page.
+        uint8_t rgba[4];   ///< A solid-colour page's colour (stored BGRA, kept as RGBA); 0 otherwise.
     };
     std::vector<Page> pages; ///< Every tile in the atlas.
 };
@@ -294,26 +298,53 @@ struct PimgAtlas {
 /// @return false when @p blob is not a PIMG.
 bool parse_pimg(const std::vector<uint8_t>& blob, PimgAtlas& out);
 
+/// @brief How many solid pages of one colour lie outside the atlas's crop.
+struct PimgOuterSolid {
+    uint8_t rgba[4];  ///< The colour, as PimgAtlas::Page::rgba.
+    size_t count;     ///< Pages of that colour outside the crop.
+};
+
+/// @brief The solid pages outside the textured pages' rectangle (PimgAtlas::cropMinX..),
+///        counted by colour, the most common first (ties in colour order).
+std::vector<PimgOuterSolid> pimg_outer_solid_pages(const PimgAtlas& atlas);
+
+/// @brief "312 outer solid pages not shown (opaque black ×300, clear ×12)": what the
+///        default preview leaves out, or with @p shown that the full atlas draws them.
+///        Empty when no page lies outside the crop.
+std::wstring describe_outer_solid_pages(const std::vector<PimgOuterSolid>& outer, bool shown);
+
 /// @brief Decode the atlas's tiles and blit them into one preview image.
 ///
-/// Downscales to fit a 2048-pixel bound and decodes at most a few hundred tiles
-/// (subsampling beyond), so a 67x104-tile world map still previews in seconds.
+/// The canvas is the textured pages' rectangle (PimgAtlas::cropMinX..) by default, so
+/// the solid border some atlases carry does not shrink the picture; with
+/// @p full_atlas it is every page's (PimgAtlas::minX..). Either way the solid pages
+/// outside the crop are reported in ExtractedEntry::preview_note.
+///
+/// Downscales to fit a 2048-pixel bound and decodes at most a few hundred textured
+/// tiles (subsampling beyond), so a 67x104-tile world map still previews in seconds.
+/// Solid-colour pages inside the canvas are all painted, first, under the textured ones.
 ///
 /// @return A human-readable format label, or an empty string on failure.
-std::string composite_pimg(const PimgAtlas& atlas, Gw2Dat& dat, ExtractedEntry& result);
+std::string composite_pimg(const PimgAtlas& atlas, Gw2Dat& dat, ExtractedEntry& result, bool full_atlas = false);
 
 // -------------------------------------------------------------- audio banks --
 // audio_bank.cpp
 
 /// @brief Collect the ASND fileIds an AMSP sound script references.
 ///
-/// AMSP holds no samples: its `metaSound` array names external ASND entries.
-std::vector<uint32_t> parse_amsp_sound_ids(const std::vector<uint8_t>& blob);
+/// AMSP holds no samples: its `metaSound` array names external ASND entries. Chunk
+/// v33 with 64-bit pointers is read without a template; any other version only
+/// through @p tpl (Extractor::parseSoundScript). With no template for such a file, or
+/// one that cannot read it, the result is empty and @p why says so.
+std::vector<uint32_t> parse_amsp_sound_ids(const std::vector<uint8_t>& blob, const nlohmann::json* tpl = nullptr,
+                                           std::string* why = nullptr);
 
-/// @brief Load every sound an AMSP script references into `result.audio_clips`.
-/// @return false when the script references nothing loadable.
+/// @brief Load every sound an AMSP script references into `result.audio_clips`, with
+///        the struct template if one is loaded (tpl::get_or_auto_load()).
+/// @return false when the script references nothing loadable; @p why then says why
+///         when that is not the script's own content (parse_amsp_sound_ids()).
 bool build_amsp_audio(const std::vector<uint8_t>& amsp, const std::string& dat_path,
-                      ExtractedEntry& result);
+                      ExtractedEntry& result, std::string* why = nullptr);
 
 // ------------------------------------------------------------ content store --
 // content_store.cpp

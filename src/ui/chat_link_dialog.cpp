@@ -248,6 +248,10 @@ void navigate_to_file_id(uint32_t fid) {
     SetFocus(g_app->hwnd_list);
 }
 
+void navigate_preview_requeued(uint64_t from, uint64_t to) {
+    if (g_nav_pending.active && g_nav_pending.generation == from) g_nav_pending.generation = to;
+}
+
 void navigate_preview_done(uint64_t generation, bool ok, const std::string& error) {
     if (!g_nav_pending.active || g_nav_pending.generation != generation || g_app == nullptr) return;
     const PendingNavigation nav = g_nav_pending;

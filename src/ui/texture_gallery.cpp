@@ -69,7 +69,8 @@ constexpr size_t kHeaderPrefix = 512;    // decompressed bytes a header read inf
 constexpr size_t kCacheBytes = size_t{256} << 20;
 constexpr int kTopBarH = 66, kStatusH = 22, kPad = 8;
 constexpr int kLabelMinW = 100;          // cells stay wide enough for "1024x1024" at 64 px
-constexpr const char* kTypes[] = {"texture", "dds", "riff", "png"};
+// "webp" since parser version 3; an older index files the same WebPs as "riff".
+constexpr const char* kTypes[] = {"texture", "dds", "riff", "webp", "png"};
 
 /// What the workers share with the window. Held by shared_ptr so a worker that
 /// is still finishing an entry when the window closes reads valid memory.

@@ -667,7 +667,9 @@ CM_TEST(index_generation, a_hot_wal_beside_an_old_index_is_folded_in_before_repl
     CHECK(listing(s.dir) == std::vector<std::string>({"gw2_index.db", "synth.dat"}));
 }
 
-CM_TEST(index_generation, a_legacy_index_is_upgraded_without_re_reading_rows) {
+// Its sound rows are reused; only those an unknown sniffer may have typed differently
+// are read again (review R45 M1): here the RIFF (baseId 4) and the binary file-id table (2).
+CM_TEST(index_generation, a_legacy_index_is_upgraded_re_reading_only_what_the_sniffer_may_change) {
     Sandbox s("legacy");
     write_archive(s.dat, v1());
     CHECK(s.build().ok());
@@ -688,7 +690,7 @@ CM_TEST(index_generation, a_legacy_index_is_upgraded_without_re_reading_rows) {
     size_t processed = 99;
     BuildOptions o = s.options();
     CHECK(build_index(o, [&](const BuildProgress& p) { if (!p.loading_mft) processed = p.processed; }, nullptr).ok());
-    CHECK_EQ(processed, size_t{0});
+    CHECK_EQ(processed, size_t{2});
     CHECK(published_is(peek(s.db), identity_of(s.dat)));
 }
 
@@ -1081,8 +1083,97 @@ CM_TEST(index_generation, a_normal_rebuild_re_reads_rows_from_parser_version_one
 
     CHECK_EQ(processed_by(s), v1().rows.size());
     const Peek rebuilt = peek(s.db);
-    CHECK_EQ(rebuilt.meta.at("parser_version"), std::string("2"));
+    CHECK_EQ(rebuilt.meta.at("parser_version"), std::string(kParserVersion));
     CHECK_EQ(entry_text(s.db, 3, "size_stripped"), std::to_string(packfile().size()));
+}
+
+// Parser 2 differed only in the sniffer (archive_identity.h, kSniffOnlyParserVersion):
+// rebuilding its index re-reads the rows it typed binary, riff, exe or asnd -- here
+// both RIFFs and the two binary rows -- and reuses the others as stored.
+CM_TEST(index_generation, a_rebuild_from_parser_version_two_re_reads_only_what_the_sniffer_changed) {
+    Sandbox s("sniff_parser");
+    Archive a = v1();
+    a.rows.push_back({std::string("RIFF\x10\0\0\0WEBPVP8 ", 16)});            // baseId 7
+    a.rows.push_back({"<!DOCTYPE html>\n<p>hello</p>\n"});                // baseId 8
+    write_archive(s.dat, a);
+    CHECK(s.build().ok());
+    CHECK_EQ(entry_text(s.db, 7, "type"), std::string("webp"));
+    CHECK_EQ(entry_text(s.db, 8, "type"), std::string("text"));
+    // What parser 2 wrote for these: RIFF for both RIFFs, binary for the page. The
+    // texture row is marked so its reuse shows.
+    CHECK(exec_on(s.db, "UPDATE meta SET value='2' WHERE key='parser_version'; "
+                        "UPDATE entries SET type='riff' WHERE base_id=7; "
+                        "UPDATE entries SET type='binary' WHERE base_id=8; "
+                        "UPDATE entries SET size_stripped=123 WHERE base_id=1;"));
+
+    // baseIds 4, 7 and 8, and the archive's own file-id table (baseId 2), a binary row --
+    // while this build is parser 3. Any later version re-reads every row of a parser 2
+    // index (row_reuse()).
+    CHECK_EQ(entry_text(s.db, 2, "type"), std::string("binary"));
+    const bool selective = row_reuse(kSniffOnlyParserVersion, kParserVersion) == RowReuse::SniffOnly;
+    CHECK_EQ(processed_by(s), selective ? size_t{4} : a.rows.size());
+    const Peek rebuilt = peek(s.db);
+    CHECK(published_is(rebuilt, identity_of(s.dat)));
+    CHECK_EQ(rebuilt.meta.at("parser_version"), std::string(kParserVersion));
+    CHECK_EQ(entry_text(s.db, 4, "type"), std::string("riff"));
+    CHECK_EQ(entry_text(s.db, 7, "type"), std::string("webp"));
+    CHECK_EQ(entry_text(s.db, 8, "type"), std::string("text"));
+    if (selective) CHECK_EQ(entry_text(s.db, 1, "size_stripped"), std::string("123"));  // reused, not re-read
+}
+
+// The one transition that keeps rows across parser versions is 2 to 3 itself, not 2 to
+// whatever kParserVersion is (review R45 L7); unstamped rows are validated.
+CM_TEST(index_generation, only_parser_two_to_three_reuses_rows_across_versions) {
+    CHECK(row_reuse("2", "3") == RowReuse::SniffOnly);
+    CHECK(row_reuse("2", "4") == RowReuse::None);
+    CHECK(row_reuse("3", "4") == RowReuse::None);
+    CHECK(row_reuse("1", "3") == RowReuse::None);
+    CHECK(row_reuse("3", "2") == RowReuse::None);
+    CHECK(row_reuse("3", "3") == RowReuse::Kept);
+    CHECK(row_reuse("4", "4") == RowReuse::Kept);
+    CHECK(row_reuse("", "3") == RowReuse::Validated);
+    CHECK(row_reuse("", "4") == RowReuse::Validated);
+}
+
+// An unstamped (legacy) index's sniffer is unknown: its rows typed binary, riff, exe or
+// asnd are re-read whatever validation says, so none keeps an old type under the new
+// stamp (review R45 M1), and the next build reads nothing.
+CM_TEST(index_generation, a_legacy_index_re_reads_what_the_sniffer_may_type_differently) {
+    Sandbox s("legacy_sniff");
+    Archive a = v1();
+    a.rows.push_back({std::string("RIFF\x10\0\0\0WEBPVP8 ", 16)});        // baseId 7
+    a.rows.push_back({"<!DOCTYPE html>\n<p>hello</p>\n"});            // baseId 8
+    std::string dll(0x40 + 24, '\0');                                    // baseId 9
+    dll[0] = 'M'; dll[1] = 'Z'; dll[0x3C] = 0x40; dll[0x40] = 'P'; dll[0x41] = 'E';
+    dll[0x40 + 23] = 0x20;                                               // IMAGE_FILE_DLL
+    a.rows.push_back({dll});
+    a.rows.push_back({std::string("asnd\x24\0\0\0\x02", 9) + std::string(40, '\0')});  // baseId 10: Ogg
+    write_archive(s.dat, a);
+    CHECK(s.build().ok());
+    CHECK_EQ(entry_text(s.db, 7, "type"), std::string("webp"));
+    CHECK_EQ(entry_text(s.db, 8, "type"), std::string("text"));
+    CHECK_EQ(entry_text(s.db, 9, "type"), std::string("dll"));
+    CHECK_EQ(entry_text(s.db, 10, "container"), std::string("ogg"));
+    // What an older sniffer wrote; every row is structurally sound, so validation alone
+    // would keep them. The texture row is marked so its reuse shows.
+    CHECK(exec_on(s.db, "UPDATE entries SET type='riff' WHERE base_id=7; "
+                        "UPDATE entries SET type='binary' WHERE base_id=8; "
+                        "UPDATE entries SET type='exe' WHERE base_id=9; "
+                        "UPDATE entries SET container='' WHERE base_id=10; "
+                        "UPDATE entries SET size_stripped=123 WHERE base_id=1;"));
+    make_legacy(s.db);
+
+    // baseIds 7 to 10, the RIFF at 4 and the binary file-id table at 2.
+    CHECK_EQ(processed_by(s), size_t{6});
+    const Peek rebuilt = peek(s.db);
+    CHECK(published_is(rebuilt, identity_of(s.dat)));
+    CHECK_EQ(rebuilt.meta.at("parser_version"), std::string(kParserVersion));
+    CHECK_EQ(entry_text(s.db, 7, "type"), std::string("webp"));
+    CHECK_EQ(entry_text(s.db, 8, "type"), std::string("text"));
+    CHECK_EQ(entry_text(s.db, 9, "type"), std::string("dll"));
+    CHECK_EQ(entry_text(s.db, 10, "container"), std::string("ogg"));
+    CHECK_EQ(entry_text(s.db, 1, "size_stripped"), std::string("123"));  // reused, not re-read
+    CHECK_EQ(processed_by(s), size_t{0});
 }
 
 // #1/#12: a legacy row that recorded a read error is re-read, never certified.
@@ -1093,7 +1184,8 @@ CM_TEST(index_generation, a_legacy_row_with_a_read_error_is_re_read) {
     CHECK(exec_on(s.db, "UPDATE entries SET error='read: Failed to read full entry', type='', magic='' "
                         "WHERE base_id=4"));
     make_legacy(s.db);
-    CHECK_EQ(processed_by(s), size_t{1});
+    // baseId 4, and the binary file-id table (baseId 2), which every legacy rebuild re-reads.
+    CHECK_EQ(processed_by(s), size_t{2});
     CHECK(published_is(peek(s.db), identity_of(s.dat)));
     CHECK_EQ(entry_text(s.db, 4, "error"), std::string(""));
     CHECK_EQ(entry_text(s.db, 4, "type"), std::string("riff"));
@@ -1106,7 +1198,8 @@ CM_TEST(index_generation, legacy_rows_that_fail_validation_are_re_read) {
     CHECK(s.build().ok());
     CHECK(exec_on(s.db, "DELETE FROM chunks WHERE base_id=6"));  // a packfile with no chunk rows
     make_legacy(s.db);
-    CHECK_EQ(processed_by(s), size_t{1});
+    // baseId 6, and the binary (2) and RIFF (4) rows every legacy rebuild re-reads.
+    CHECK_EQ(processed_by(s), size_t{3});
     const Peek k = peek(s.db);
     CHECK(published_is(k, identity_of(s.dat)));
     CHECK(k.chunk_bases == std::set<long long>({3, 6}));
@@ -2868,6 +2961,21 @@ CM_TEST(index_generation, pending_index_names_what_a_build_left) {
     const BuildResult pub = publish_index(utf8(s.db), p.dat_path, p.generation_id, nullptr, nullptr, {}, true);
     CHECK(pub.outcome == BuildOutcome::Completed);
     CHECK(published_is(peek(s.db), identity_of(s.dat)));
+    CHECK(pending_index(utf8(s.db)).kind == PendingIndex::Kind::None);
+
+    // A complete candidate an older parser version left (review R45 L4): publication would
+    // refuse it, so it is reported as unfinished -- a build resumes it -- not offered for
+    // publication.
+    fs::remove(s.db);
+    CHECK(s.build(&stop).outcome == BuildOutcome::Failed);
+    CHECK(exec_on(s.working(), "UPDATE meta SET value='2' WHERE key='parser_version'"));
+    p = pending_index(utf8(s.db));
+    CHECK(p.kind == PendingIndex::Kind::Unfinished);
+    CHECK(p.generation_id.empty());
+    CHECK_EQ(p.dat_path, s.dat.string());
+    CHECK(s.build().ok());
+    CHECK(published_is(peek(s.db), identity_of(s.dat)));
+    CHECK_EQ(peek(s.db).meta.at("parser_version"), std::string(kParserVersion));
     CHECK(pending_index(utf8(s.db)).kind == PendingIndex::Kind::None);
 
     // A file castlemist did not write.

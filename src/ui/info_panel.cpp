@@ -88,6 +88,10 @@ void append_image_info(std::wstring& text, const ExtractedEntry& entry) {
                                                             : L"uncompressed RGBA8888",
              bytes);
     text += buf;
+    if (!entry.preview_note.empty()) {  // e.g. a PIMG atlas's pages outside the preview
+        text += entry.preview_note;
+        text += L"\r\n";
+    }
 }
 
 void append_model_info(std::wstring& text, const ExtractedEntry& entry) {

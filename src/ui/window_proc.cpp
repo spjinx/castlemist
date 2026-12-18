@@ -546,6 +546,13 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) 
                 0, L"BUTTON", kChannelLabels[c], WS_CHILD | BS_AUTORADIOBUTTON | BS_PUSHLIKE | (c == 0 ? WS_GROUP : 0),
                 0, 0, 0, 0, hwnd, reinterpret_cast<HMENU>(ID_CHANNEL_RGB + c), g_hinstance, nullptr);
         SendMessageW(g_app->hwnd_channel[castlemist::gfx::channel()], BM_SETCHECK, BST_CHECKED, 0);
+        // PIMG atlas extent: off (default) = the textured pages' rectangle; on = every
+        // page, the solid filler border included. Kept for the session; toggling
+        // re-composites the atlas on screen.
+        g_app->hwnd_pimg_full =
+            CreateWindowExW(0, L"BUTTON", L"Full atlas", WS_CHILD | BS_AUTOCHECKBOX | BS_PUSHLIKE, 0, 0, 0, 0,
+                            hwnd, reinterpret_cast<HMENU>(ID_PIMG_FULL_ATLAS), g_hinstance, nullptr);
+        SendMessageW(g_app->hwnd_pimg_full, BM_SETCHECK, pimg_full_atlas() ? BST_CHECKED : BST_UNCHECKED, 0);
 
         // Model preview surface (its own D3D device/swapchain) + mode buttons.
         g_app->hwnd_model = CreateWindowExW(WS_EX_CLIENTEDGE, kModelClassName, L"",
@@ -700,6 +707,11 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) 
                     L"what each level drops. The status bar names the copies left to right.\n"
                     L"Off for a model with one level, or whose levels all draw the same triangles; "
                     L"off again when you open another model.");
+        add_tooltip(g_app->hwnd_pimg_full,
+                    L"Full atlas: draws every page of this paged-image atlas, including the solid-colour "
+                    L"pages around its textured part (a filler border in some atlases), so the picture gets "
+                    L"smaller. Off: the preview is cropped to the textured pages, and the info panel counts the "
+                    L"pages left out. Stays as set until you close castlemist.");
         add_tooltip(g_app->hwnd_filter_era,
                     L"Release era: ESTIMATED from the lowest fileId routed to each asset (marked \"~\"), "
                     L"not a release date. Lists the assets of one era, or those with no estimate.");
@@ -1238,8 +1250,22 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) 
         return 0;
     case WM_APP_EXTRACT_DONE: {
         std::unique_ptr<ExtractResult> result(reinterpret_cast<ExtractResult*>(lparam));
-        if (g_app == nullptr || !g_app->preview_request.finish(result->generation)) {
+        if (g_app == nullptr) return 0;
+        const ExtractDone done = settle_extract_result(g_app->preview_request, result->generation,
+                                                       result->success, result->entry, pimg_full_atlas());
+        if (done == ExtractDone::Discard) {
             return 0; // superseded by a newer selection (or a newly opened archive) -- discard
+        }
+        if (done == ExtractDone::Requeue) {
+            // "Full atlas" was toggled after the worker read it: extract the atlas again
+            // at the extent now asked for. The loading indicator stays up meanwhile, and an
+            // "Open" waiting on this load waits on the new one.
+            on_entry_selected(result->mft_index);
+            if (g_app->preview_request.in_flight) {
+                navigate_preview_requeued(result->generation, g_app->preview_request.generation);
+                return 0;
+            }
+            // It could not start (no such row any more): show what there is.
         }
         show_loading(false, 0);
         // Before the entry is applied, which may put something more specific there.
@@ -1366,6 +1392,18 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) 
         case ID_ALPHA_TOGGLE:
             castlemist::gfx::set_alpha_aware(SendMessageW(g_app->hwnd_alpha, BM_GETCHECK, 0, 0) == BST_CHECKED);
             castlemist::gfx::render();
+            return 0;
+        case ID_PIMG_FULL_ATLAS:
+            set_pimg_full_atlas(SendMessageW(g_app->hwnd_pimg_full, BM_GETCHECK, 0, 0) == BST_CHECKED);
+            // Re-composite the atlas on screen: a cntc browser's selected asset, or the entry.
+            if (g_app->dat_loaded && g_app->has_loaded_entry) {
+                if (g_app->current_entry.kind == PreviewKind::Content) {
+                    if (g_app->content_sub_loaded && g_app->content_sub.is_pimg_atlas)
+                        load_content_asset_fid(g_app->content_sub_fid);
+                } else if (g_app->current_entry.is_pimg_atlas) {
+                    on_entry_selected(g_app->current_mft_index);
+                }
+            }
             return 0;
         case ID_CHANNEL_RGB:
         case ID_CHANNEL_RGB + 1:

@@ -213,7 +213,7 @@ target_compile_definitions(cm_test_character PRIVATE
     CM_TEST_SCRATCH_DIR="${CMAKE_CURRENT_BINARY_DIR}/fs_sandbox")   # key_vault: synthetic keys under the build tree
 
 castlemist_add_test(db
-    SOURCES test_db_index.cpp test_db_type_names.cpp test_db_data_status.cpp test_db_index_builder.cpp
+    SOURCES test_db_index.cpp test_db_type_names.cpp test_db_data_status.cpp test_db_index_builder.cpp test_db_sniff.cpp
             test_db_asset_age.cpp
     DEPS    castlemist::db ext::sqlite)
 # The abrupt-exit tests start this and kill it (review R20 #14).
@@ -257,7 +257,7 @@ castlemist_add_test(extract
 # unregistered.
 castlemist_add_test(dat NO_CTEST
     SOURCES test_extract_dat.cpp test_exportgltf_world_dat.cpp test_media_bink_dat.cpp
-            test_extract_name_guess_dat.cpp test_collision_manifest_dat.cpp
+            test_extract_name_guess_dat.cpp test_collision_manifest_dat.cpp test_small_formats_dat.cpp
     DEPS    castlemist::extract castlemist::exportgltf castlemist::world castlemist::fxsim ext::json ext::stb)
 castlemist_add_harness_ctest(dat_extract cm_test_dat TIMEOUT 1200
     ARGS --exclude-group=world_export_dat --exclude-group=bink_dat --exclude-group=index_clues_dat)
@@ -270,8 +270,11 @@ castlemist_add_harness_ctest(dat_index_clues cm_test_dat TIMEOUT 900
 # world_export_dat.spirit_vale runs tools/world/validate_manifest.py from the source tree.
 target_compile_definitions(cm_test_dat PRIVATE CM_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
 # long_path.h's remove_tree: the Spirit Vale export now holds paths past MAX_PATH;
-# bink_search.h: the data-free gate's guard on the Bink runtime search.
-target_include_directories(cm_test_dat PRIVATE "${PROJECT_SOURCE_DIR}/src/exportgltf" "${PROJECT_SOURCE_DIR}/src/media")
+# bink_search.h: the data-free gate's guard on the Bink runtime search; src/ for
+# "extract/internal.h", the PIMG and AMSP readers test_small_formats_dat.cpp runs
+# (named by its folder: exportgltf has an internal.h too).
+target_include_directories(cm_test_dat PRIVATE "${PROJECT_SOURCE_DIR}/src/exportgltf" "${PROJECT_SOURCE_DIR}/src/media"
+                                               "${PROJECT_SOURCE_DIR}/src")
 
 castlemist_add_test(world
     SOURCES test_world.cpp test_world_walk.cpp test_world_stream.cpp test_world_materials.cpp test_world_cells.cpp test_world_bake.cpp

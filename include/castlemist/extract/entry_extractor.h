@@ -65,6 +65,15 @@ struct ExtractedEntry {
     uint32_t preview_pitch = 0;        ///< Row pitch in bytes (block pitch for BCn).
     std::vector<uint8_t> preview_pixels;    ///< The pixel data itself.
     std::string preview_format_label;  ///< Source format and decoder, e.g. "WebP (lossy)  [libwebp 1.6.0]".
+    /// @brief A line the info panel adds to the image details, e.g. the solid pages a
+    ///        PIMG atlas preview leaves out. Empty for most images.
+    std::wstring preview_note;
+    /// @brief The image is a composited PIMG atlas, so set_pimg_full_atlas() applies to it.
+    bool is_pimg_atlas = false;
+    /// @brief The extent such an atlas was drawn at: true = every page (pimg_full_atlas()
+    ///        as the extraction read it). The setting can change while the extraction
+    ///        runs, so whoever shows the result compares the two.
+    bool pimg_full_extent = false;
     /// @}
 
     /// @brief Filled for PreviewKind::Text and PreviewKind::Strs.
@@ -176,6 +185,19 @@ ExtractedEntry extract_entry_indexed(const std::string& file_path, const MftData
 /// @param bytes       The whole file.
 /// @param source_path Where it came from; used to resolve model textures and shown in the UI.
 ExtractedEntry extract_loose_file(std::vector<uint8_t> bytes, const std::string& source_path);
+
+/// @name PIMG atlas preview extent
+/// @brief How much of a PIMG paged-image atlas its preview shows.
+///
+/// false (default): the textured pages' rectangle; solid-colour pages outside it (a
+/// filler border in 183 retail atlases) are left out and named in
+/// ExtractedEntry::preview_note. true: every page, the border included, so the
+/// textured part is drawn smaller. Kept for the session, not saved; takes effect on
+/// the next extraction.
+/// @{
+void set_pimg_full_atlas(bool full);
+bool pimg_full_atlas();
+/// @}
 
 /// @name Texture resolution preference
 /// @brief Which member of a full/reduced texture pair model materials should load.

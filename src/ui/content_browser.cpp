@@ -104,6 +104,7 @@ void load_content_asset_fid(uint32_t fid) {
     g_app->audio_sel_info = castlemist::snd::ClipInfo{};
     g_app->content_sub = ExtractedEntry{};
     g_app->content_sub_loaded = false;
+    g_app->content_sub_fid = fid;
     uint32_t base = get_by_base_id(g_app->data_gw2, fid);
     if (base == 0 || base - 1 >= g_app->data_gw2.mft_data_list.size()) {
         SetWindowTextW(g_app->hwnd_text_preview, L"(referenced asset is not present in this dat build)");

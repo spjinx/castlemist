@@ -112,4 +112,11 @@ GenerationInfo classify_generation(const std::map<std::string, std::string>& met
     return g;
 }
 
+RowReuse row_reuse(const std::string& from, const std::string& to) {
+    if (from.empty()) return RowReuse::Validated;
+    if (from == to) return RowReuse::Kept;
+    if (from == kSniffOnlyParserVersion && to == kSniffOnlyTargetVersion) return RowReuse::SniffOnly;
+    return RowReuse::None;
+}
+
 } // namespace castlemist::db

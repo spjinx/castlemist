@@ -81,8 +81,31 @@ inline constexpr const char* kMetaGenerationId = "generation_id";
 inline constexpr const char* kMetaBuildKind = "build_kind";  ///< "full" | "incremental"
 inline constexpr const char* kIndexSchemaVersion = "2";
 /// What process_entry() records for a payload. Bump when classification, chunk parsing
-/// or the row columns change meaning: rows from another parser version are re-read.
-inline constexpr const char* kParserVersion = "2";
+/// or the row columns change meaning: rows from another parser version are re-read --
+/// all of them, except across the one transition row_reuse() names.
+/// 3 (2026-12-16): sniff.h's newer types; a raw asnd's container is its codec.
+inline constexpr const char* kParserVersion = "3";
+/// The one upgrade that keeps rows across a parser version: kSniffOnlyParserVersion's
+/// rows differ from kSniffOnlyTargetVersion's only in what the sniffer (sniff.h) said
+/// about a payload it then called binary, riff, exe or asnd. Upgrading 2 to 3 re-reads
+/// just those rows (3,362 of 823,655 in the 2026-12-16 archive) and keeps the rest.
+/// Both ends are fixed: a later kParserVersion upgrades from 2 by re-reading everything.
+inline constexpr const char* kSniffOnlyParserVersion = "2";
+inline constexpr const char* kSniffOnlyTargetVersion = "3";
+
+/// @brief Which of an index's rows a build keeps (index_builder.cpp, adopt_working).
+enum class RowReuse {
+    Kept,       ///< The same parser version: all but rows that recorded a read error.
+    Validated,  ///< Unstamped (a legacy index, or a build before provenance): all but rows
+                ///< that fail validation, and rows the sniffer may now type differently.
+    SniffOnly,  ///< kSniffOnlyParserVersion to kSniffOnlyTargetVersion: all but the rows
+                ///< the sniffer may now type differently.
+    None,       ///< Any other parser version: none.
+};
+
+/// Pure. @p from is the index's stamped parser version (empty: unstamped), @p to the
+/// version the build stamps.
+RowReuse row_reuse(const std::string& from, const std::string& to);
 /// template_digest when the build had no struct template.
 inline constexpr const char* kNoTemplate = "none";
 /// "1" in a complete stamp when the clue tables (clue_reads, model_textures, map_models,

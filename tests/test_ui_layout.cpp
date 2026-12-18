@@ -231,6 +231,36 @@ CM_TEST(layout_metrics, are_positive_and_self_consistent) {
     CHECK(kVideoSeekMax > 0);
 }
 
+// R45b L1: "Full atlas" stays inside the preview pane. A 1000 px window's default panes leave
+// the preview 590 px wide (22% list, 18% info, two splitters), where the button used to start at
+// x = 592, past the pane's edge, over the splitter and the info panel: it starts a second row.
+CM_TEST(layout, full_atlas_button_wraps_on_a_narrow_preview) {
+    const int client_w = 1000;
+    const int list_w = static_cast<int>(client_w * 0.22), info_w = static_cast<int>(client_w * 0.18);
+    const int pane_w = client_w - list_w - info_w - 2 * kSplitterThickness;
+    CHECK_EQ(pane_w, 590);
+    const ToolbarPlace narrow = full_atlas_button_place(pane_w);
+    CHECK_EQ(narrow.row, 1);
+    CHECK_EQ(narrow.x, kToolbarGap);
+    CHECK(narrow.x + kFullAtlasButtonW <= pane_w);
+    // Wide enough, it follows the channel buttons on the first row, inside the pane.
+    const ToolbarPlace wide = full_atlas_button_place(900);
+    CHECK_EQ(wide.row, 0);
+    CHECK_EQ(wide.x, 592);
+    // The edge: the button and its right-hand gap just fit, or wrap one pixel narrower.
+    const int fits = 592 + kFullAtlasButtonW + kToolbarGap;
+    CHECK_EQ(full_atlas_button_place(fits).row, 0);
+    CHECK_EQ(full_atlas_button_place(fits - 1).row, 1);
+    for (int w = 100; w <= 2000; ++w) {
+        const ToolbarPlace at = full_atlas_button_place(w);
+        CHECK(at.x + kFullAtlasButtonW <= w);
+    }
+    // A row's first control never wraps (it would wrap forever); anything after it does.
+    CHECK_FALSE(toolbar_wraps(6, 500, 6, 100));
+    CHECK(toolbar_wraps(7, 94, 6, 100));
+    CHECK_FALSE(toolbar_wraps(7, 93, 6, 100));
+}
+
 CM_TEST(theme, brushes_are_cached_per_colour) {
     HBRUSH a = theme_brush(kColBg);
     HBRUSH b = theme_brush(kColBg);

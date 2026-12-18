@@ -10,11 +10,26 @@ const char* coarse_type_name(const std::string& type) {
     if (type == "texture") return "Texture";
     if (type == "dds") return "Texture (DDS)";
     if (type == "strs") return "String Table";
-    if (type == "riff") return "Audio (RIFF/WAV)";
+    // Every RIFF in the 2026-12-16 archive (111) is a WebP, now "webp"; this one was
+    // labelled audio, but extract_entry() has always routed it as an image.
+    if (type == "riff") return "RIFF";
+    if (type == "webp") return "Image (WebP)";
     if (type == "png") return "Image (PNG)";
     if (type == "jpeg") return "Image (JPEG)";
     if (type == "exe") return "Executable";
+    if (type == "dll") return "Library (DLL)";
     if (type == "asnd") return "Sound (raw)";
+    if (type == "bink") return "Video (Bink)";
+    if (type == "ogg") return "Audio (Ogg)";
+    if (type == "mp3") return "Audio (MP3)";
+    if (type == "woff") return "Font (WOFF)";
+    if (type == "ttf") return "Font (TrueType)";
+    if (type == "eot") return "Font (EOT)";
+    if (type == "swf") return "Flash (SWF)";
+    if (type == "pak") return "Chromium Pak";
+    if (type == "icu") return "ICU Data";
+    if (type == "v8") return "V8 Snapshot";
+    if (type == "text") return "Text";
     if (type == "binary") return "Binary";
     if (type == "empty") return "Empty";
     return nullptr;
@@ -80,6 +95,9 @@ const char* container_type_name(const std::string& container) {
     // "mMet" has a single "Main" v0 chunk, with no struct variant in the
     // template. Its small (~4 KB), per-entry size is consistent with map metadata.
     if (container == "mMet") return "Map Metadata";
+    // Not packfiles: a raw asnd's codec, which the sniffer stores here (sniff.h).
+    if (container == "mp3") return "MP3 Audio";
+    if (container == "ogg") return "Ogg Audio";
     return nullptr;
 }
 

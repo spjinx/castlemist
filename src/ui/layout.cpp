@@ -130,6 +130,8 @@ void layout_children(int client_w, int client_h) {
     ShowWindow(g_app->hwnd_fit, show_still ? SW_SHOW : SW_HIDE);
     ShowWindow(g_app->hwnd_alpha, show_still ? SW_SHOW : SW_HIDE);
     for (HWND h : g_app->hwnd_channel) ShowWindow(h, show_still ? SW_SHOW : SW_HIDE);
+    const bool show_pimg_full = show_still && se.is_pimg_atlas;
+    ShowWindow(g_app->hwnd_pimg_full, show_pimg_full ? SW_SHOW : SW_HIDE);
     ShowWindow(g_app->hwnd_video_play, show_video ? SW_SHOW : SW_HIDE);
     ShowWindow(g_app->hwnd_video_stop, show_video ? SW_SHOW : SW_HIDE);
     ShowWindow(g_app->hwnd_video_loop, show_video ? SW_SHOW : SW_HIDE);
@@ -219,9 +221,9 @@ void layout_children(int client_w, int client_h) {
         MoveWindow(g_app->hwnd_struct_tree, middle_x, content_y + kComboRowH, middle_w,
                    std::max(0, content_h - kComboRowH), TRUE);
     } else {
-        constexpr int kButtonW = 70;
+        constexpr int kButtonW = kToolbarButtonW;
         constexpr int kButtonH = 22;
-        constexpr int kGap = 6;
+        constexpr int kGap = kToolbarGap;
         // In cntc content-browser mode the left portion is a 3-table browser:
         //   Types | Entries   (side by side, top band)
         //   Assets            (full-width table, stacked below them)
@@ -260,6 +262,7 @@ void layout_children(int client_w, int client_h) {
         int surface_y = content_y + kToolbarHeight;
         int surface_h = std::max(0, content_h - kToolbarHeight);
         if (show_image) {
+            int image_toolbar_h = kToolbarHeight;
             if (show_video) {
                 // Transport row: Play/Pause  Stop  Loop  Mute | volume | seek | m:ss
                 place_button(g_app->hwnd_video_play, 0);
@@ -293,14 +296,22 @@ void layout_children(int client_w, int client_h) {
                 place_button(g_app->hwnd_rotate, 2);
                 place_button(g_app->hwnd_fit, 3);
                 place_button(g_app->hwnd_alpha, 4);
-                constexpr int kChannelW = 36;
                 int cx = pane_x + kGap + (kButtonW + kGap) * 5 + kGap;
                 for (int c = 0; c < 5; ++c) {
-                    const int w = c == 0 ? kChannelW + 8 : kChannelW;
+                    const int w = c == 0 ? kChannelButtonW + 8 : kChannelButtonW;
                     MoveWindow(g_app->hwnd_channel[c], cx, content_y + 3, w, kButtonH, TRUE);
                     cx += w;
                 }
+                if (show_pimg_full) {
+                    // After the channel buttons, or on a second row when the pane is too narrow.
+                    const ToolbarPlace at = full_atlas_button_place(pane_w);
+                    MoveWindow(g_app->hwnd_pimg_full, pane_x + at.x, content_y + 3 + at.row * kToolbarHeight,
+                               kFullAtlasButtonW, kButtonH, TRUE);
+                    image_toolbar_h = (at.row + 1) * kToolbarHeight;
+                }
             }
+            surface_y = content_y + image_toolbar_h;
+            surface_h = std::max(0, content_h - image_toolbar_h);
             MoveWindow(g_app->hwnd_preview, pane_x, surface_y, pane_w, surface_h, TRUE);
             layout_video_subtitle();
             castlemist::gfx::on_resize(pane_w, surface_h);
@@ -368,7 +379,7 @@ void layout_children(int client_w, int client_h) {
             int right = pane_x + pane_w - kGap;
             int fx = rowLeft, fy = content_y + 3, rows = 1;
             for (const auto& it : tb) {
-                if (fx > rowLeft && fx + it.w > right) { fx = rowLeft; fy += kToolbarHeight; rows++; }
+                if (toolbar_wraps(fx, it.w, rowLeft, right)) { fx = rowLeft; fy += kToolbarHeight; rows++; }
                 MoveWindow(it.h, fx, fy + it.yPad, it.w, it.ch, TRUE);
                 fx += it.w + kGap;
             }

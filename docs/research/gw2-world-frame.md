@@ -611,9 +611,21 @@ Measured on every chunk of the three maps:
   that fits the page grid and warns (no pages) when none or several fit.
   `pickerScale = 1/n`. A page with no filename is a solid-colour page (T3D
   makes a 1 × 1 texture from `solidColor`, `TerrainRenderer.ts:283-290`):
-  `pickerFileId` is 0 and `pickerSolid` holds the stored 4 bytes (channel
-  order UNPROVEN; proof: the AMAT shader that samples the page, or a page
-  with a known `solidColor` compared with its in-game colour). On Spirit Vale 128 chunk-layer pairs use such pages.
+  `pickerFileId` is 0 and `pickerSolid` holds the stored 4 bytes, which are
+  B, G, R, A (next item: measured against the neighbouring textures, two-layer
+  terrain files included). On Spirit Vale 128 chunk-layer pairs use such pages.
+- **`solidColor` is stored B, G, R, A** (measured 2026-12-16, every PIMG in the
+  archive). Of 82,910 pages in 3,313 PIMG files, 8,841 have no filename, in 428
+  files, and every one of them has `flags` 1 (every textured page has 0). Most
+  colours cannot tell the order apart: 8,805 have byte 0 = byte 2 (grey, black,
+  white). For the other 36, each textured page beside one was decoded and the mean
+  colour of its 4-pixel strip facing the solid page compared with the 4 bytes read
+  as BGRA and as RGBA: BGRA is closer in all 109 such pairs (mean L1 distance 0.8
+  against 173.9 for RGBA), and the alpha byte equals the strip's alpha (0, 1 or
+  255). Seven of those pairs are on two-layer (terrain blend) files, 204948,
+  232984 and 776949, so this holds for `pickerSolid` too, which consumers such as
+  `terrain_bake.cpp` still read as R, G, B, A (open). The PIMG preview
+  (`pimg_atlas.cpp`) paints these pages as BGRA.
 - Layers above 1 (none on the test maps) and `rawPages` (empty) are not read.
 
 ### 4.3 The chunk's sub-rect in its page: orientation

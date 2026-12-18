@@ -55,6 +55,34 @@ is the *research narrative* + the unfinished threads.
   `composite_pimg` downscales the whole atlas to ≤2048, decodes ≤300 tiles, blits →
   `PreviewKind::Image`. Verified small atlas 3010939 (80 tiles = a zone map) & giant
   map 100169 (67×104 tiles).
+- **The preview crops to the textured pages; "Full atlas" draws every page**
+  (decided 2026-12-17, superseding that day's whole-atlas default from review R45 M3).
+  `parse_pimg` keeps two extents: every page's (`minX..maxY`) and the textured pages'
+  rectangle (`cropMinX..cropMaxY`; every page's when an atlas has no texture).
+  Solid-colour pages (fileId 0, `solidColor` stored BGRA) inside the canvas are
+  painted under the textured ones. In 183 atlases, 7,490 solid pages lie outside the
+  textured rectangle, a uniform filler border in five colours (128,128,128,128 ×4,342;
+  opaque black ×2,694; clear ×428; 129,128,129 at alpha 255 or 128, 13 each). Drawing
+  them shrinks the picture: the Super Adventure Box overworld (563107) is a 48×48 page
+  grid whose map fills the top-left 19×13, so the whole atlas (2048×2048, mostly black)
+  draws the map at 40% of the width the crop (2048×1401) gives it.
+  - **Default:** the canvas is the crop. The info panel names the pages left out by
+    colour, most first: "2057 outer solid pages not shown (opaque black ×2057)"
+    (`pimg_outer_solid_pages`, `describe_outer_solid_pages`, `ExtractedEntry::preview_note`).
+  - **"Full atlas"** (the image toolbar, PIMG previews only; off by default, kept for
+    the session, not saved): the canvas is every page's and the same line says "shown".
+    `set_pimg_full_atlas` / `pimg_full_atlas`; `composite_pimg(..., full_atlas)`. The
+    worker reads the setting once, so the result records the extent it drew
+    (`ExtractedEntry::pimg_full_extent`); toggled again while the atlas loads, the result
+    is extracted again at the current extent rather than shown (`settle_extract_result`).
+    On a pane too narrow for it beside the channel buttons, the button starts a second
+    toolbar row (`full_atlas_button_place`).
+  - **Export:** there is no PIMG image export. "Export Compressed/Decompressed" write the
+    entry's bytes, which hold no pixels; the `GW2_PIMGTEST` debug BMP is the preview, made at
+    startup before the toggle can be set, so it is the crop.
+  - The real-data census (`pimg_dat.solid_colour_pages_across_every_atlas`) checks both
+    modes on every atlas: no page outside the full extent; the crop equals the textured
+    rectangle, leaves out exactly the outer solid pages and reports them all.
 
 ### cntc (content datastore) — summary text preview
 - Container `cntc`, PF v5, single chunk `Main` = **`PackContent`**. `parse_cntc_summary`

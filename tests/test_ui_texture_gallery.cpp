@@ -39,7 +39,8 @@ CM_TEST(texture_gallery, kinds_from_magic_and_type) {
     CHECK(kind_of("ATEP", "texture") == Kind::World);
     CHECK(kind_of("CTEX", "texture") == Kind::World);
     CHECK(kind_of("DDS ", "dds") == Kind::Dds);
-    CHECK(kind_of("RIFF", "riff") == Kind::Web);
+    CHECK(kind_of("RIFF", "riff") == Kind::Web);   // an index from before parser version 3
+    CHECK(kind_of("RIFF", "webp") == Kind::Web);
     CHECK(kind_of(".PNG", "png") == Kind::Web);
 }
 
