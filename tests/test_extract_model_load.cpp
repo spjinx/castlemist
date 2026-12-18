@@ -305,3 +305,25 @@ CM_TEST(capped, plain_dds_rejects_bcn_and_non_dds) {
     CHECK(!castlemist::extract::decode_dds_bytes(shortF, 0, t));
     CHECK(!castlemist::extract::decode_dds_bytes({}, 0, t));
 }
+
+// The panel shows the whole name (meshLabel) while meshName is still its cut-off form; a mesh
+// Castlemist made (only meshName) or renamed (the ripper's "Body") shows meshName (GV3 item 3).
+CM_TEST(model_load, shown_mesh_name_is_the_label_only_while_it_is_the_files_name) {
+    ModelMeshCPU m;
+    CHECK(shown_mesh_name(m).empty());
+    m.meshName = "rig";
+    m.meshLabel = "rig  shield01";
+    CHECK_EQ(shown_mesh_name(m), std::string("rig  shield01"));
+    m.meshName = "wing";
+    m.meshLabel = "wing01";
+    CHECK_EQ(shown_mesh_name(m), std::string("wing01"));
+    m.meshName.clear();
+    m.meshLabel = " brandedchar";
+    CHECK_EQ(shown_mesh_name(m), std::string(" brandedchar"));
+    m.meshName = "Body";  // renamed by the ripper; the file's label no longer applies
+    m.meshLabel = "cat body   p";
+    CHECK_EQ(shown_mesh_name(m), std::string("Body"));
+    m.meshName = "cloth";  // made by Castlemist
+    m.meshLabel.clear();
+    CHECK_EQ(shown_mesh_name(m), std::string("cloth"));
+}

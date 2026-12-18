@@ -78,6 +78,7 @@ inline const nlohmann::json& mini_template() {
 
 struct MeshSpec {
     std::string mesh_name;      // tokenized (lowercase letters, up to 12)
+    uint64_t mesh_token = 0;    // nonzero: written as the meshName token instead of mesh_name's
     std::string material_name;  // "" = null pointer
     uint32_t material_index = 0;
     uint32_t vertex_count = 3;
@@ -145,7 +146,7 @@ public:
                 // maxBound 12, materialIndex 4, materialName 8, boneBindings 12, geometry 8
                 const size_t mesh = w.zeros(88);
                 w.ptr(arr + 8 * i, mesh);
-                w.put64(mesh + 24, castlemist::model::tokenizeBoneName(s.mesh_name));
+                w.put64(mesh + 24, s.mesh_token ? s.mesh_token : castlemist::model::tokenizeBoneName(s.mesh_name));
                 for (int k = 0; k < 3; ++k) {
                     uint32_t u;
                     std::memcpy(&u, &s.min[k], 4); w.put32(mesh + 32 + 4 * k, u);

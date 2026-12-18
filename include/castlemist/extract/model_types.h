@@ -425,8 +425,16 @@ struct ModelMeshCPU {
     ///        per-submesh label (e.g. "airship"), lowercase only and missing
     ///        any numeric suffix (both lossy properties of the encoding
     ///        itself, not of the decoder). Empty when the file didn't name
-    ///        this mesh, which is common.
+    ///        this mesh, which is common. Also the exported glTF node name
+    ///        (mesh_node_name), so it stays the cut-off form.
     std::string meshName;
+    /// @brief The same token as the engine prints it (castlemist::model::labelName64):
+    ///        the whole name, a space for each lost character, and the digit
+    ///        suffix ("rig  shield01" where meshName is "rig"). For display
+    ///        only: show it through shown_mesh_name(). Empty when the file
+    ///        didn't name this mesh, and on meshes Castlemist makes itself
+    ///        (cloth, lightning, merged ripper pieces), which set only meshName.
+    std::string meshLabel;
     /// @brief ModelMeshDataV34+.visBone (token64, tokenizeBoneName packing): the bone whose clip
     ///        visibility keys (animClipVis) show and hide this mesh; 0 when absent.
     uint64_t visBone = 0;
@@ -437,6 +445,18 @@ struct ModelMeshCPU {
     /// (the character ripper's VRChat export puts UV-tile-discard tiles there).
     bool exportUv1 = false;
 };
+
+/// @brief The mesh name to show a person: ModelMeshCPU::meshLabel while it is
+///        still the file's name for this mesh (meshName is its cut-off form:
+///        the label up to its first space, without the digit suffix), else
+///        meshName. The character ripper renames meshName ("Body", "Coat")
+///        and keeps the file's label, which then no longer applies.
+inline const std::string& shown_mesh_name(const ModelMeshCPU& m) {
+    if (m.meshLabel.empty()) return m.meshName;
+    std::string cut = m.meshLabel.substr(0, m.meshLabel.find(' '));
+    while (!cut.empty() && cut.back() >= '0' && cut.back() <= '9') cut.pop_back();
+    return cut == m.meshName ? m.meshLabel : m.meshName;
+}
 
 /// @brief One rig joint in bind pose.
 ///

@@ -158,6 +158,7 @@ void set_model(const ModelPreview& model) {
         std::snprintf(lbl, sizeof lbl, "mesh %d (mat%u, %u tris, %zu LOD%s)", meshOrdinal, m.materialIndex,
                       s.lodRanges[0].second / 3, s.lodRanges.size(), s.lodRanges.size() == 1 ? "" : "s");
         s.label = lbl;
+        s.meshName = shown_mesh_name(m);
         g_subs.push_back(std::move(s));
         ++meshOrdinal;
     }
@@ -461,6 +462,9 @@ void set_mode(RenderMode mode) { g_mode = mode; }
 int submesh_count() { return static_cast<int>(g_subs.size()); }
 const char* submesh_label(int i) {
     return (i >= 0 && i < static_cast<int>(g_subs.size())) ? g_subs[i].label.c_str() : "";
+}
+const char* submesh_mesh_name(int i) {
+    return (i >= 0 && i < static_cast<int>(g_subs.size())) ? g_subs[i].meshName.c_str() : "";
 }
 int submesh_lod_count(int i) {
     return (i >= 0 && i < static_cast<int>(g_subs.size())) ? static_cast<int>(g_subs[i].lodRanges.size()) : 0;

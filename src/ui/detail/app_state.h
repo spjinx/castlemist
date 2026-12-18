@@ -888,11 +888,17 @@ void refresh_lod_controls();
 /// Enables the LOD combo and "Side by side" per lod_control_state for the surface and
 /// toggle as they are now (layout_children, the toggle, refresh_lod_controls).
 void update_lod_control_state();
+/// Fills the Submesh combo for a freshly loaded model: each submesh by its label
+/// (detail/submesh_names.h, decoded here once per load) and the renderer's label.
 void populate_lod_controls();
+/// Points the Submesh combo's tooltip at the selected item (CBN_SELCHANGE, populate).
+void update_submesh_tooltip();
 /// The loaded model's levels for lod_row_status.
 std::vector<LodRowLevel> lod_row_levels();
 /// Hover help for @p control (a child of the main window), from g_app->hwnd_tooltip.
 void add_tooltip(HWND control, const wchar_t* text);
+/// Replaces the hover help add_tooltip gave @p control (the tooltip copies @p text).
+void set_tooltip_text(HWND control, const wchar_t* text);
 
 // ---- audio_ui.cpp -- the audio transport and the strs table
 ExtractedEntry& active_audio_entry();
@@ -1156,6 +1162,11 @@ void stop_name_guesses();
 /// is not a model or has a real (or pending) game name.
 std::wstring name_guess_text(uint32_t mft_index);
 std::wstring asset_path_text(uint32_t mft_index);
+// ---- submesh_names.cpp
+/// The info panel's "Submesh names" section for the model on show (each submesh's label
+/// and file name, submesh_names_section), or "" when it is not a model or names no mesh.
+/// Decoded once per model.
+std::wstring submesh_names_text();
 
 /// Opens a dat fileId in the main window as a click on its row would: brings the window
 /// forward, clears the Type / Container / Content / Era / Seen filters (they could hide

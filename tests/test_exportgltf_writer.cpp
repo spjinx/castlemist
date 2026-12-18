@@ -14,8 +14,10 @@
 
 #include "castlemist/exportgltf/sound_export.h"
 #include "castlemist/exportgltf/world_export.h"
+#include "castlemist/exportgltf/world_lods.h"
 
 #include "castlemist/native/granny_anim.hpp"
+#include "castlemist/native/gw2model.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -406,6 +408,37 @@ CM_TEST(exportgltf, particle_sidecar_mesh_visibility) {
     CHECK_EQ(doc["clips"].size(), size_t(1));
     CHECK(doc["clips"][0]["boneVis"]["child"] == json::array({0.0}));
     CHECK(doc["clips"][0]["vis"].empty());   // not an effect bone
+}
+
+// GV3 item 3: the exported node names stay the cut-off meshName (detokenizeName64), never the
+// whole label (labelName64) that the viewer and the name guesses show. Unity prefabs and Blender
+// files reference these names, so a re-export must not rename them. 0x1011854A26001D32 is a
+// mesh name of fileId 44165 (GV2 census): "rig" cut off, "rig  shield01" whole.
+CM_TEST(exportgltf, node_names_keep_the_cut_off_mesh_name) {
+    constexpr uint64_t kTok = 0x1011854A26001D32ull;
+    ModelPreview model = make_skinned_quad();
+    model.meshes[0].meshName = castlemist::model::detokenizeName64(kTok);
+    model.meshes[0].meshLabel = castlemist::model::labelName64(kTok);
+    CHECK_EQ(model.meshes[0].meshName, std::string("rig"));
+    CHECK_EQ(model.meshes[0].meshLabel, std::string("rig  shield01"));
+    CHECK_EQ(mesh_node_name(model, 0, "44165"), std::string("rig_0"));
+    fs::path dir = make_temp_dir("node_names");
+    fs::path glbPath = dir / "rig.glb";
+
+    GltfExportResult result = export_model_gltf(model, glbPath.string());
+    CHECK(result.ok);
+    CHECK_EQ(result.meshNodes.size(), size_t(1));
+    if (result.meshNodes.size() != 1) return;
+    CHECK_EQ(result.meshNodes[0].name, std::string("rig_0"));
+    ParsedGlb g = parse_glb(read_bytes(glbPath));
+    int named = 0;
+    for (const json& n : g.doc["nodes"]) {
+        const std::string name = n.value("name", "");
+        CHECK(name.find("shield") == std::string::npos);
+        CHECK(name.find(' ') == std::string::npos);
+        named += name == "rig_0";
+    }
+    CHECK_EQ(named, 1);
 }
 
 // The sounds sidecar (2026-10-25): sounds with their files and envelope, a trigger resolved to the

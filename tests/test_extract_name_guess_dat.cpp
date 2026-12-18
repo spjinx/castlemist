@@ -27,7 +27,10 @@
 
 #include "castlemist/db/archive_identity.h"
 #include "castlemist/db/index_db.h"
+#include "castlemist/exportgltf/world_lods.h"
+#include "castlemist/extract/entry_extractor.h"
 #include "castlemist/extract/name_guess.h"
+#include "castlemist/extract/shader_recipe.h"
 #include "castlemist/format/content_map.h"
 #include "castlemist/format/struct_template.h"
 #include "castlemist/native/cmp_decompress_method0.hpp"
@@ -93,7 +96,7 @@ ex::NameClues clues_from_extractor(const castlemist::model::Model& model) {
     float lo[3] = {0, 0, 0}, hi[3] = {0, 0, 0};
     bool any = false;
     for (const castlemist::model::Mesh& m : model.meshes) {
-        c.mesh_names.push_back(m.meshName);
+        c.mesh_names.push_back(m.meshLabel);  // the reader reads labelName64, as Mesh::meshLabel
         c.material_names.push_back(m.materialName.substr(0, 256));  // the reader reads 256 bytes
         if (m.vertexCount == 0 && m.vertices.empty()) continue;
         for (int k = 0; k < 3; ++k) {
@@ -876,6 +879,339 @@ CM_TEST(index_clues_dat, sibling_tier_analysis) {
     for (const auto& [t, n] : shown) std::printf(" %s %d", t.c_str(), n);
     std::printf("\n");
     if (out) std::printf("  %d changed guesses written\n", written);
+    castlemist::db::bind_archive("");
+    castlemist::db::close();
+}
+
+// ---- token64 mesh names decoded whole (GV3 item 3)
+
+namespace {
+
+// detokenizeName64's result from labelName64's: up to the first space, without the suffix
+// (test_native_token64.cpp pins that this holds for every token).
+std::string cut_form(const std::string& label) {
+    std::string s = label.substr(0, label.find(' '));
+    while (!s.empty() && s.back() >= '0' && s.back() <= '9') s.pop_back();
+    return s;
+}
+
+// Whether every word of `shorter` (any letter case) is a word of `longer`: the guess from the
+// whole mesh names keeps the guess from the cut-off ones, or names more of the same thing.
+bool words_kept(const std::string& shorter, const std::string& longer) {
+    auto words = [](const std::string& t) {
+        std::set<std::string> w;
+        std::string cur;
+        for (char c : t + " ") {
+            if (c == ' ') {
+                if (!cur.empty()) w.insert(cur);
+                cur.clear();
+            } else {
+                cur += static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+            }
+        }
+        return w;
+    };
+    const std::set<std::string> a = words(shorter), b = words(longer);
+    return std::includes(b.begin(), b.end(), a.begin(), a.end());
+}
+
+} // namespace
+
+// The mesh name census examples, found again in their models: the
+// extractor keeps the cut-off meshName and the whole meshLabel, and the guess reader reads
+// the whole name. The census read every permutation; the extractor reads permutation zero,
+// and every example is in it.
+CM_TEST(name_guess_dat, census_mesh_names_decode_whole) {
+    Gw2Dat& dat = shared_dat();
+    if (!castlemist::test::gw2::ensure_template()) SKIP_NO_DATA("no struct template (set GW2_TEST_TEMPLATE)");
+    const std::shared_ptr<const nlohmann::json> tpl = castlemist::tpl::get();
+    const struct {
+        uint32_t file_id;
+        uint64_t token;
+        const char* cut;
+        const char* whole;
+    } examples[] = {
+        {14182, 0x0905032148E0C840ull, "", " brandedchar"},  {14224, 0x02B8000658F85DECull, "lowpoly", "lowpoly   ne"},
+        {14434, 0x09567963E0044CADull, "mesh", "mesh polysur"}, {15985, 0x0300AC498015502Bull, "katja", "katja file f"},
+        {16056, 0x001589302459BD83ull, "closer", "closer file"}, {22821, 0x080000C91E205023ull, "cat", "cat body   p"},
+        {44165, 0x1011854A26001D32ull, "rig", "rig  shield01"}, {44420, 0x03B92793CC044CADull, "mesh", "mesh forging"},
+        {49727, 0x044CAD00008A14B4ull, "teeth", "teeth   mesh"}, {56463, 0x0049EF2008C2A513ull, "shield", "shield door"},
+        {104635, 0x0002490A01248500ull, "", " hair hair"},     {1725318, 0x100008995A092428ull, "hair", "hair mesh01"},
+    };
+    std::printf("\n  %-8s %-16s %-10s %-16s %s\n", "fileId", "token", "meshName", "meshLabel", "mesh_label");
+    for (const auto& e : examples) {
+        CHECK_EQ(castlemist::model::labelName64(e.token), std::string(e.whole));
+        CHECK_EQ(castlemist::model::detokenizeName64(e.token), std::string(e.cut));
+        const uint32_t row = FIXTURE_ROW(dat, e.file_id, "MODL");
+        std::vector<uint8_t> bytes;
+        CHECK(ex::read_entry_for_guess(dat.file_info.file_path, dat.mft_data_list[row], bytes) == ex::GuessRead::Ok);
+        const castlemist::model::Model m = castlemist::model::Extractor(bytes, *tpl).extract();
+        int found = 0;
+        for (const castlemist::model::Mesh& mesh : m.meshes)
+            if (mesh.meshLabel == e.whole) {
+                ++found;
+                CHECK_EQ(mesh.meshName, std::string(e.cut));
+            }
+        ex::NameClues clues;
+        CHECK(ex::read_guess_clues(bytes, *tpl, clues) == ex::GuessRead::Ok);
+        const bool read = std::find(clues.mesh_names.begin(), clues.mesh_names.end(), e.whole) != clues.mesh_names.end();
+        std::printf("  %-8u %016llX %-10s %-16s '%s'  (%d of %zu meshes)\n", e.file_id,
+                    static_cast<unsigned long long>(e.token), ("'" + std::string(e.cut) + "'").c_str(),
+                    ("'" + std::string(e.whole) + "'").c_str(), ex::mesh_label(e.whole).c_str(), found, m.meshes.size());
+        CHECK(found > 0);
+        CHECK(read);
+    }
+}
+
+// The census's texture token examples, found in their models' materials: labelName64 names
+// them whole, and detokenizeName64 still gives the role the texture lookups compare.
+CM_TEST(name_guess_dat, census_texture_tokens_keep_their_role) {
+    Gw2Dat& dat = shared_dat();
+    if (!castlemist::test::gw2::ensure_template()) SKIP_NO_DATA("no struct template (set GW2_TEST_TEMPLATE)");
+    const std::shared_ptr<const nlohmann::json> tpl = castlemist::tpl::get();
+    const struct {
+        uint32_t file_id;
+        uint64_t token;
+        const char* role;
+        const char* whole;
+    } examples[] = {
+        {13377, 0x000305A01816C9EEull, "normal", "normal tex"},     {13377, 0x0060B40167531924ull, "diffuse", "diffuse tex"},
+        {14163, 0x000000C16805CC2Dull, "mask", "mask tex"},         {14163, 0x0060B400A55A48B0ull, "perturb", "perturb tex"},
+        {16096, 0x0000182D018011EDull, "mod", "mod x tex"},         {18032, 0x0000182D00C08CA4ull, "decal", "decal tex"},
+        {515752, 0x000305A01890D0A4ull, "detail", "detail tex"},    {1601542, 0x02D0100B5816C9EEull, "normalmap", "normalmap te"},
+        {2313840, 0x005025401816C9EEull, "normal", "normal heat"},  {2503034, 0x0041810167531924ull, "diffuse", "diffuse alp"},
+    };
+    for (const auto& e : examples) {
+        const uint32_t row = FIXTURE_ROW(dat, e.file_id, "MODL");
+        std::vector<uint8_t> bytes;
+        CHECK(ex::read_entry_for_guess(dat.file_info.file_path, dat.mft_data_list[row], bytes) == ex::GuessRead::Ok);
+        const castlemist::model::Model m = castlemist::model::Extractor(bytes, *tpl).extract();
+        int found = 0;
+        for (const castlemist::model::Material& mat : m.materials)
+            for (const castlemist::model::MatTexture& t : mat.textures) found += t.token == e.token;
+        std::printf("  %-8u %016llX role '%s', label '%s': %d slots\n", e.file_id, static_cast<unsigned long long>(e.token),
+                    castlemist::model::detokenizeName64(e.token).c_str(), castlemist::model::labelName64(e.token).c_str(),
+                    found);
+        CHECK(found > 0);
+        CHECK_EQ(castlemist::model::detokenizeName64(e.token), std::string(e.role));
+        CHECK_EQ(castlemist::model::labelName64(e.token), std::string(e.whole));
+    }
+}
+
+// The roles the viewer's material path gives those tokens (review R47 L5): the texture slots
+// (model_preview.cpp: extraTextures), the game shader's samplers and the shader recipe
+// (game_shader.cpp) all take the cut-off role, "mask" and "diffuse", never "mask tex" --
+// a switch of any of them to labelName64 would lose the role matches GV2 measured.
+CM_TEST(name_guess_dat, loaded_materials_keep_the_cut_off_role) {
+    Gw2Dat& dat = shared_dat();
+    if (!castlemist::test::gw2::ensure_template()) SKIP_NO_DATA("no struct template (set GW2_TEST_TEMPLATE)");
+    ModelLoadOptions opts;
+    opts.wantGame = true;
+    opts.decodeTextures = false;
+    const struct {
+        uint32_t file_id;
+        const char* extra_role;    // a layer role the slots must list ("" = none required)
+        const char* sampler_role;  // a role the game samplers and the recipe must list
+    } models[] = {{13377, "", "diffuse"}, {14163, "mask", "mask"}};
+    for (const auto& e : models) {
+        const std::shared_ptr<ModelPreview> m = load_model_by_fileid(dat, e.file_id, opts);
+        CHECK(m != nullptr);
+        if (!m) continue;
+        std::set<std::string> extra, sampler, recipe;
+        for (const ModelMaterialCPU& mat : m->materials) {
+            for (const auto& t : mat.extraTextures) extra.insert(t.role);
+            if (mat.recipe)
+                for (const auto& r : mat.recipe->samplers) recipe.insert(r.role);
+        }
+        for (const GameMaterial& g : m->gameMaterials)
+            for (const GameSamplerCPU& smp : g.samplers) sampler.insert(smp.role);
+        auto list = [](const std::set<std::string>& roles) {
+            std::string out;
+            for (const std::string& r : roles) out += " '" + r + "'";
+            return out;
+        };
+        std::printf("\n  %u: slots%s\n    samplers%s\n    recipe%s\n", e.file_id, list(extra).c_str(),
+                    list(sampler).c_str(), list(recipe).c_str());
+        for (const auto* roles : {&extra, &sampler, &recipe})
+            for (const std::string& r : *roles) CHECK(r.find(' ') == std::string::npos);
+        if (*e.extra_role) CHECK(extra.count(e.extra_role) == 1);
+        CHECK(sampler.count(e.sampler_role) == 1);
+        CHECK(recipe.count(e.sampler_role) == 1);
+    }
+}
+
+// The models where splitting the whole names into words used to hand the guess to another
+// label (review R47 M1, M3): 3720497 ("bike  sets m" beside "bike"; "actionpoint" won),
+// 44165 ("rig  shield01" beside "Rig" materials; "Charr Skin Gray" won), 56463 ("shield
+// door" beside "shield"; "Shield" won) and 3695759 ("new pandafur", dropped whole). What
+// must hold whatever the art says: the guess from the file's whole names keeps every word
+// of the guess from its cut-off names, the same rules on both.
+CM_TEST(name_guess_dat, whole_names_keep_the_cut_off_guess) {
+    Gw2Dat& dat = shared_dat();
+    if (!castlemist::test::gw2::ensure_template()) SKIP_NO_DATA("no struct template (set GW2_TEST_TEMPLATE)");
+    const std::shared_ptr<const nlohmann::json> tpl = castlemist::tpl::get();
+    std::printf("\n");
+    for (const uint32_t file_id : {3720497u, 44165u, 56463u, 3695759u, 1451562u, 2080186u, 25370u}) {
+        const uint32_t row = FIXTURE_ROW(dat, file_id, "MODL");
+        std::vector<uint8_t> bytes;
+        CHECK(ex::read_entry_for_guess(dat.file_info.file_path, dat.mft_data_list[row], bytes) == ex::GuessRead::Ok);
+        ex::NameClues whole;
+        CHECK(ex::read_guess_clues(bytes, *tpl, whole) == ex::GuessRead::Ok);
+        ex::NameClues cut = whole;
+        for (std::string& n : cut.mesh_names) n = cut_form(n);
+        const ex::NameGuess gc = ex::guess_model_name(cut), gw = ex::guess_model_name(whole);
+        std::printf("  %-8u cut-off names '%s' -> whole names '%s' (%s)\n", file_id, gc.text.c_str(), gw.text.c_str(),
+                    gw.reason.c_str());
+        CHECK(gc.source == ex::GuessSource::ArtistLabel);
+        CHECK(gw.source == ex::GuessSource::ArtistLabel);
+        CHECK(words_kept(gc.text, gw.text));
+    }
+}
+
+// A loaded model (the viewer's path) carries both names, and the glTF node name stays the
+// cut-off one: fileId 44165's "rig  shield01" mesh exports as "rig_<i>".
+CM_TEST(name_guess_dat, loaded_model_shows_the_label_and_exports_the_cut_off_name) {
+    Gw2Dat& dat = shared_dat();
+    if (!castlemist::test::gw2::ensure_template()) SKIP_NO_DATA("no struct template (set GW2_TEST_TEMPLATE)");
+    ModelLoadOptions opts;
+    opts.wantGame = false;
+    opts.decodeTextures = false;
+    const std::shared_ptr<ModelPreview> m = load_model_by_fileid(dat, 44165, opts);
+    CHECK(m != nullptr);
+    if (!m) return;
+    int found = 0;
+    for (size_t i = 0; i < m->meshes.size(); ++i) {
+        const ModelMeshCPU& mesh = m->meshes[i];
+        if (mesh.meshLabel != "rig  shield01") continue;
+        ++found;
+        CHECK_EQ(mesh.meshName, std::string("rig"));
+        CHECK_EQ(shown_mesh_name(mesh), std::string("rig  shield01"));
+        CHECK_EQ(castlemist::exportgltf::mesh_node_name(*m, i, "44165"), "rig_" + std::to_string(i));
+    }
+    std::printf("\n  44165: %d of %zu meshes are 'rig  shield01'\n", found, m->meshes.size());
+    CHECK(found > 0);
+}
+
+// What decoding mesh names whole changes, over every model of the index
+// (GW2_LABEL64_ANALYSIS=1; GW2_LABEL64_STRIDE=<k> looks at every k-th model only).
+// Both sides run this build's rules: per mesh, mesh_label() of the cut-off name
+// (detokenizeName64's) against that of the whole one; per model, the guess from the file's
+// own clues (labels and shape; no siblings or maps) from each. So the numbers are the
+// effect of the decoder substitution with the rules held fixed, not this build against an
+// earlier one (review R47 M2): a rule that changed for a name the cut-off decode gives as
+// well shows on neither side. The rules' single-word path is the one they had before the
+// split, so since the R47 fixes the two differ only on input the decoder never produced (a
+// digit suffix); a comparison against the earlier build's name_guess.cpp itself is a
+// scratch-build job (the R47 fix report). The guess changes are counted three ways: the
+// text, the source (label, shape, ...), and the changes whose new text drops a word of the
+// old one (words_kept). Prints the counts and 10 examples of each, spread over the archive;
+// GW2_LABEL64_OUT=<path> also writes every changed mesh label as TSV.
+CM_TEST(index_clues_dat, label64_change_count) {
+    const char* on = std::getenv("GW2_LABEL64_ANALYSIS");
+    if (!on || std::strcmp(on, "1") != 0) SKIP_OPT_IN("set GW2_LABEL64_ANALYSIS=1 to run");
+    Gw2Dat& dat = shared_dat();
+    if (!castlemist::test::gw2::ensure_template()) SKIP_NO_DATA("no struct template (set GW2_TEST_TEMPLATE)");
+    const std::shared_ptr<const nlohmann::json> tpl = castlemist::tpl::get();
+    open_clue_index(dat);  // only the model list is needed, not the clue tables
+    const std::vector<uint32_t> all_models = castlemist::db::query_base_ids("", "MODL", 0, false, false, 1000000);
+    size_t stride = 1;
+    if (const char* e = std::getenv("GW2_LABEL64_STRIDE"); e && std::strtoul(e, nullptr, 10) > 0)
+        stride = std::strtoul(e, nullptr, 10);
+    std::FILE* out = nullptr;
+    if (const char* p = std::getenv("GW2_LABEL64_OUT"); p && *p) out = std::fopen(p, "wb");
+    if (out) std::fprintf(out, "baseId\tfileId\tmesh\tlabelName64\tdetokenizeName64\tmesh_label before\tmesh_label after\n");
+    struct MeshChange {
+        uint32_t base;
+        size_t mesh;
+        std::string whole, before, after;
+    };
+    struct GuessChange {
+        uint32_t base;
+        std::string before, after;
+    };
+    std::vector<MeshChange> mesh_changes;
+    std::vector<GuessChange> guess_changes;
+    std::map<std::string, size_t> new_words;  // words a changed label gained
+    size_t looked = 0, read_ok = 0, meshes = 0, named = 0, decoded_differs = 0, label_changed = 0, gained = 0, lost = 0,
+           reworded = 0, guess_changed = 0, guess_label_before = 0, guess_label_after = 0, source_changed = 0,
+           words_dropped = 0;
+    const auto t0 = Clock::now();
+    for (size_t i = 0; i < all_models.size(); i += stride) {
+        ++looked;
+        const uint32_t b = all_models[i];
+        if (b == 0 || b > dat.mft_data_list.size()) continue;
+        std::vector<uint8_t> bytes;
+        ex::NameClues after;
+        ex::GuessRead r = ex::read_entry_for_guess(dat.file_info.file_path, dat.mft_data_list[b - 1], bytes);
+        if (r == ex::GuessRead::Ok) r = ex::read_guess_clues(bytes, *tpl, after);
+        if (r != ex::GuessRead::Ok) continue;
+        ++read_ok;
+        ex::NameClues before = after;
+        for (size_t k = 0; k < after.mesh_names.size(); ++k) {
+            const std::string& whole = after.mesh_names[k];
+            before.mesh_names[k] = cut_form(whole);
+            ++meshes;
+            named += !whole.empty();
+            decoded_differs += whole != before.mesh_names[k];
+            const std::string lb = ex::mesh_label(before.mesh_names[k]), la = ex::mesh_label(whole);
+            if (lb == la) continue;
+            ++label_changed;
+            gained += lb.empty();
+            lost += la.empty();
+            reworded += !lb.empty() && !la.empty();
+            mesh_changes.push_back({b, k, whole, lb, la});
+            for (size_t at = 0; at < la.size();) {
+                size_t end = la.find(' ', at);
+                if (end == std::string::npos) end = la.size();
+                const std::string w = la.substr(at, end - at);
+                if ((" " + lb + " ").find(" " + w + " ") == std::string::npos) ++new_words[w];
+                at = end + 1;
+            }
+            if (out)
+                std::fprintf(out, "%u\t%u\t%zu\t'%s'\t'%s'\t%s\t%s\n", b, min_file_id(dat, b), k, whole.c_str(),
+                             before.mesh_names[k].c_str(), lb.c_str(), la.c_str());
+        }
+        const ex::NameGuess gb = ex::guess_model_name(before), ga = ex::guess_model_name(after);
+        guess_label_before += gb.source == ex::GuessSource::ArtistLabel;
+        guess_label_after += ga.source == ex::GuessSource::ArtistLabel;
+        source_changed += gb.source != ga.source;
+        if (gb.text != ga.text) {
+            ++guess_changed;
+            words_dropped += !words_kept(gb.text, ga.text);
+            guess_changes.push_back({b, gb.text, ga.text});
+        }
+    }
+    if (out) std::fclose(out);
+    std::printf("\n  %zu of %zu models in %.0f s; %zu read; %zu meshes, %zu named\n", looked, all_models.size(),
+                ms_since(t0) / 1000.0, read_ok, meshes, named);
+    std::printf("  whole name differs from the cut-off one: %zu meshes\n", decoded_differs);
+    std::printf("  mesh_label changes: %zu meshes (gained %zu, lost %zu, reworded %zu)\n", label_changed, gained, lost,
+                reworded);
+    std::printf("  file-only guess changes: %zu of %zu models (a label guess: %zu before, %zu after)\n", guess_changed,
+                read_ok, guess_label_before, guess_label_after);
+    std::printf("  of which the source changed: %zu; the new text drops a word of the old: %zu\n", source_changed,
+                words_dropped);
+    std::vector<std::pair<size_t, std::string>> top;
+    for (const auto& [w, n] : new_words) top.push_back({n, w});
+    std::sort(top.rbegin(), top.rend());
+    std::printf("  words the changed labels gained, most frequent:");
+    for (size_t k = 0; k < 25 && k < top.size(); ++k) std::printf(" %s %zu", top[k].second.c_str(), top[k].first);
+    std::printf("\n");
+    std::printf("  10 mesh label changes:\n    %-8s %-8s %-4s %-16s %-14s %s\n", "baseId", "fileId", "mesh", "whole",
+                "before", "after");
+    for (size_t k = 0; k < 10 && k < mesh_changes.size(); ++k) {
+        const MeshChange& c = mesh_changes[k * mesh_changes.size() / 10];
+        std::printf("    %-8u %-8u %-4zu %-16s %-14s %s\n", c.base, min_file_id(dat, c.base), c.mesh,
+                    ("'" + c.whole + "'").c_str(), ("'" + c.before + "'").c_str(), ("'" + c.after + "'").c_str());
+    }
+    std::printf("  10 guess changes:\n");
+    for (size_t k = 0; k < 10 && k < guess_changes.size(); ++k) {
+        const GuessChange& c = guess_changes[k * guess_changes.size() / 10];
+        std::printf("    %-8u %-8u '%s' -> '%s'\n", c.base, min_file_id(dat, c.base), c.before.c_str(), c.after.c_str());
+    }
+    // The same rules run on both sides, so a label changes only where the decode does (true
+    // by construction; it says nothing of a rule change, which the scratch comparison counts).
+    CHECK(label_changed <= decoded_differs);
     castlemist::db::bind_archive("");
     castlemist::db::close();
 }

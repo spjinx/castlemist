@@ -1,0 +1,131 @@
+/// @file
+/// @brief Token64 names: labelName64 (the engine's whole name, for labels) beside
+///        detokenizeName64 (the cut-off key that texture roles, the sound and effect
+///        exports and the glTF node names keep; GV3 item 3).
+///
+/// The raw tokens are the mesh name census examples (read from the retail archive
+/// on 2026-12-15; the dat suite finds the mesh names
+/// in their models again) and rustbrowser's own decoder tests (EXT1 §4.2). Data-free.
+
+#include "test_framework.h"
+
+#include "castlemist/native/gw2model.hpp"
+
+#include <cstdint>
+#include <string>
+
+using castlemist::model::detokenizeName64;
+using castlemist::model::labelName64;
+using castlemist::model::tokenizeBoneName;
+
+namespace {
+
+struct Example {
+    uint64_t token;
+    const char* cut;    // detokenizeName64, as the census found it ("Current")
+    const char* whole;  // labelName64 (the census's "Engine-style", · as a space)
+};
+
+// GV2 census §A "Examples": fileId, field.
+constexpr Example kCensus[] = {
+    {0x0905032148E0C840ull, "", " brandedchar"},       // 14182 meshName
+    {0x02B8000658F85DECull, "lowpoly", "lowpoly   ne"},  // 14224 meshName
+    {0x09567963E0044CADull, "mesh", "mesh polysur"},     // 14434 meshName
+    {0x0300AC498015502Bull, "katja", "katja file f"},    // 15985 meshName
+    {0x001589302459BD83ull, "closer", "closer file"},    // 16056 meshName
+    {0x080000C91E205023ull, "cat", "cat body   p"},      // 22821 meshName
+    {0x1011854A26001D32ull, "rig", "rig  shield01"},     // 44165 meshName
+    {0x03B92793CC044CADull, "mesh", "mesh forging"},     // 44420 meshName
+    {0x044CAD00008A14B4ull, "teeth", "teeth   mesh"},    // 49727 meshName
+    {0x0049EF2008C2A513ull, "shield", "shield door"},    // 56463 meshName
+    {0x0002490A01248500ull, "", " hair hair"},           // 104635 meshName
+    {0x100008995A092428ull, "hair", "hair mesh01"},      // 1725318 meshName
+    {0x000305A01816C9EEull, "normal", "normal tex"},     // 13377 texture.token
+    {0x0060B40167531924ull, "diffuse", "diffuse tex"},   // 13377 texture.token
+    {0x000000C16805CC2Dull, "mask", "mask tex"},         // 14163 texture.token
+    {0x0060B400A55A48B0ull, "perturb", "perturb tex"},   // 14163 texture.token
+    {0x0000182D018011EDull, "mod", "mod x tex"},         // 16096 texture.token
+    {0x0000182D00C08CA4ull, "decal", "decal tex"},       // 18032 texture.token
+    {0x000305A01890D0A4ull, "detail", "detail tex"},     // 515752 texture.token
+    {0x02D0100B5816C9EEull, "normalmap", "normalmap te"},  // 1601542 texture.token
+    {0x005025401816C9EEull, "normal", "normal heat"},    // 2313840 texture.token
+    {0x0041810167531924ull, "diffuse", "diffuse alp"},   // 2503034 texture.token
+    {0x00000000018011EDull, "mod", "mod x"},             // 16091 GRMT.texTokens
+    {0x00000B985A029C85ull, "edge", "edge mask"},        // 157370 GRMT.texTokens
+    {0x000001048AC23828ull, "handler", "handler a"},     // 81735 AMSP.HandlerData.name
+    {0x00000005281C581Aull, "z", "z vxatt"},             // 88240 AMSP.MetaSoundData.name
+    {0x000000302904C873ull, "script", "script f"},       // 13524 AMSP.ScriptRefData.name
+    {0x00080002275820F1ull, "qghpush", "qghpush   b"},   // 13359 AMSP.TriggerKeyData.name
+};
+
+// detokenizeName64's result from labelName64's: up to the first space, no digit suffix.
+std::string cut_form(std::string label) {
+    label = label.substr(0, label.find(' '));
+    while (!label.empty() && label.back() >= '0' && label.back() <= '9') label.pop_back();
+    return label;
+}
+
+} // namespace
+
+CM_TEST(token64, label_decodes_the_census_examples_whole) {
+    for (const Example& e : kCensus) {
+        CHECK_EQ(labelName64(e.token), std::string(e.whole));
+        CHECK_EQ(detokenizeName64(e.token), std::string(e.cut));  // unchanged: the cut-off key
+    }
+}
+
+// rustbrowser's decoder tests (formats/material.rs:448-456), which print a 0 group as
+// '_' where the engine prints a space: mod2x, spine02 and bump.
+CM_TEST(token64, label_matches_rustbrowsers_independent_examples) {
+    CHECK_EQ(labelName64(0x18011EDull), std::string("mod x"));
+    CHECK_EQ(labelName64(0x2000000000572613ull), std::string("spine02"));
+    CHECK_EQ(labelName64(0x836A2ull), std::string("bump"));
+    CHECK_EQ(detokenizeName64(0x18011EDull), std::string("mod"));
+    CHECK_EQ(detokenizeName64(0x2000000000572613ull), std::string("spine"));
+}
+
+CM_TEST(token64, label_of_padding_and_suffix_alone) {
+    CHECK_EQ(labelName64(0), std::string());
+    CHECK_EQ(labelName64(1ull << 60), std::string("01"));
+    CHECK_EQ(labelName64(15ull << 60), std::string("15"));
+    CHECK_EQ(labelName64((10ull << 60) | 1), std::string("a10"));
+    // Groups 27..31 never occur in the archive; they are skipped, as detokenizeName64 skips them.
+    CHECK_EQ(labelName64(1ull | (27ull << 5) | (2ull << 10)), std::string("ab"));
+    CHECK_EQ(detokenizeName64(1ull | (27ull << 5) | (2ull << 10)), std::string("ab"));
+}
+
+// What the encoder makes of a name, decoded whole: a non-letter is a space, two trailing
+// digits come back (01..15 exactly, EXT1 §4.2), a single trailing digit is lost.
+CM_TEST(token64, label_of_encoded_names) {
+    CHECK_EQ(labelName64(tokenizeBoneName("mod2x")), std::string("mod x"));
+    CHECK_EQ(labelName64(tokenizeBoneName("ugmrun____f")), std::string("ugmrun    f"));
+    CHECK_EQ(labelName64(tokenizeBoneName("Wing01")), std::string("wing01"));
+    CHECK_EQ(labelName64(tokenizeBoneName("Wing15")), std::string("wing15"));
+    CHECK_EQ(labelName64(tokenizeBoneName("Spine2")), std::string("spine"));
+    CHECK_EQ(labelName64(tokenizeBoneName("hull_plank")), std::string("hull plank"));
+    CHECK_EQ(detokenizeName64(tokenizeBoneName("hull_plank")), std::string("hull"));
+}
+
+// detokenizeName64 is labelName64 cut at its first space, without the suffix, for any
+// token: the callers that keep the old key and those that take the label read one name.
+CM_TEST(token64, cut_off_key_is_the_label_up_to_its_first_space) {
+    uint64_t x = 0x9E3779B97F4A7C15ull;
+    for (int i = 0; i < 20000; ++i) {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        // Every other token draws its groups from 0..3 and 25..28, so zeros, groups past 26
+        // and runs of padding are common.
+        uint64_t t = x;
+        if (i & 1) {
+            t &= 0xF000000000000000ull;
+            for (int g = 0; g < 12; ++g) {
+                const uint64_t v = (x >> (g * 3)) & 7;
+                t |= (v < 4 ? v : v + 21) << (g * 5);
+            }
+        }
+        const std::string label = labelName64(t);
+        CHECK_EQ(detokenizeName64(t), cut_form(label));
+        CHECK(label.empty() || label.back() != ' ');
+    }
+}

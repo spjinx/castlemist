@@ -2,6 +2,7 @@
 /// @brief Toolbar commands: zoom, fit, render mode, gizmo mode, LOD selectors.
 
 #include "detail/app_state.h"
+#include "detail/submesh_names.h"
 
 #include "castlemist/core/text.h"
 #include "castlemist/render/gw2bgfx_view.h"
@@ -253,6 +254,30 @@ void add_tooltip(HWND control, const wchar_t* text) {
     SendMessageW(g_app->hwnd_tooltip, TTM_ADDTOOLW, 0, reinterpret_cast<LPARAM>(&ti));
 }
 
+void set_tooltip_text(HWND control, const wchar_t* text) {
+    if (g_app == nullptr || g_app->hwnd_tooltip == nullptr || control == nullptr) return;
+    TOOLINFOW ti{};
+    ti.cbSize = TTTOOLINFOW_V2_SIZE;
+    ti.hwnd = GetParent(control);
+    ti.uId = reinterpret_cast<UINT_PTR>(control);
+    ti.lpszText = const_cast<wchar_t*>(text);
+    SendMessageW(g_app->hwnd_tooltip, TTM_UPDATETIPTEXTW, 0, reinterpret_cast<LPARAM>(&ti));
+}
+
+namespace {
+// The Submesh combo's tooltip per item (item 0 = "All submeshes"), made once per model
+// load by populate_lod_controls.
+std::vector<std::wstring> g_submesh_tips;
+} // namespace
+
+void update_submesh_tooltip() {
+    if (g_app == nullptr || g_app->hwnd_submesh_combo == nullptr) return;
+    const LRESULT c = SendMessageW(g_app->hwnd_submesh_combo, CB_GETCURSEL, 0, 0);
+    const size_t i = c > 0 ? static_cast<size_t>(c) : 0;
+    const std::wstring text = i < g_submesh_tips.size() ? g_submesh_tips[i] : submesh_combo_hint();
+    set_tooltip_text(g_app->hwnd_submesh_combo, text.c_str());
+}
+
 void update_lod_control_state() {
     if (g_app == nullptr) return;
     const bool rowUseful = castlemist::render::lod_level_count() >= 2 && !castlemist::render::lod_levels_identical();
@@ -267,13 +292,34 @@ void populate_lod_controls() {
     if (g_app == nullptr) return;
     SendMessageW(g_app->hwnd_submesh_combo, CB_RESETCONTENT, 0, 0);
     SendMessageW(g_app->hwnd_submesh_combo, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"All submeshes"));
+    g_submesh_tips.assign(1, submesh_combo_hint());
+    // Each submesh by its label, decoded here once (the combo keeps the text), then the
+    // renderer's own label; the list drops wide enough for the longest item.
+    HDC dc = GetDC(g_app->hwnd_submesh_combo);
+    HGDIOBJ old_font = dc ? SelectObject(dc, reinterpret_cast<HFONT>(SendMessageW(g_app->hwnd_submesh_combo,
+                                                                                   WM_GETFONT, 0, 0)))
+                          : nullptr;
+    LONG widest = 0;
     int n = castlemist::render::submesh_count();
     for (int i = 0; i < n; ++i) {
-        wchar_t w[160];
-        MultiByteToWideChar(CP_UTF8, 0, castlemist::render::submesh_label(i), -1, w, 160);
-        SendMessageW(g_app->hwnd_submesh_combo, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(w));
+        const SubmeshName name = submesh_name(castlemist::render::submesh_mesh_name(i));
+        const char* base = castlemist::render::submesh_label(i);
+        const std::wstring item = submesh_combo_item(name, base);
+        SendMessageW(g_app->hwnd_submesh_combo, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(item.c_str()));
+        g_submesh_tips.push_back(submesh_tooltip(name, base));
+        SIZE sz{};
+        if (dc && GetTextExtentPoint32W(dc, item.c_str(), static_cast<int>(item.size()), &sz))
+            widest = std::max(widest, sz.cx);
     }
+    if (dc) {
+        if (old_font) SelectObject(dc, old_font);
+        ReleaseDC(g_app->hwnd_submesh_combo, dc);
+    }
+    // Never narrower than the combo (CB_SETDROPPEDWIDTH takes the larger of the two).
+    const int margin = GetSystemMetrics(SM_CXVSCROLL) + 12;
+    SendMessageW(g_app->hwnd_submesh_combo, CB_SETDROPPEDWIDTH, static_cast<WPARAM>(std::min<LONG>(widest + margin, 640)), 0);
     SendMessageW(g_app->hwnd_submesh_combo, CB_SETCURSEL, 0, 0);
+    update_submesh_tooltip();
     // render::set_model turned side by side off for the new model; the button follows.
     if (g_app->hwnd_lod_side)
         SendMessageW(g_app->hwnd_lod_side, BM_SETCHECK,

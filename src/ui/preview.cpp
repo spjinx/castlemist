@@ -534,7 +534,7 @@ void apply_extracted_entry(uint32_t mft_index, ExtractedEntry&& entry) {
 
     castlemist::info::show_entry_info(g_app->hwnd_info, g_app->data_gw2, mft_index, g_app->current_entry,
                                       content_links_text(mft_index) + asset_path_text(mft_index) +
-                                      name_guess_text(mft_index) +
+                                      name_guess_text(mft_index) + submesh_names_text() +
                                           asset_age_text(mft_index));
     set_export_enabled(true);
     relayout(); // swap in the surface that matches this entry's type

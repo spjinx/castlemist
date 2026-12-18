@@ -85,6 +85,20 @@ CM_TEST(name_guess_reader, meshes_without_vertices_add_no_bounds_and_null_geomet
     CHECK_NEAR(c.shape.size[0], 5.0f, 1e-4);
 }
 
+// The reader decodes a mesh name whole (labelName64), not cut at its first 0 group:
+// fileId 44165's "rig  shield01" and 14182's " brandedchar" (GV2 census), which the
+// extractor's meshName keeps as "rig" and "".
+CM_TEST(name_guess_reader, mesh_names_are_read_whole) {
+    ModelSpec m;
+    m.meshes = {mesh("", "", 0, 5), mesh("", "", 0, 5)};
+    m.meshes[0].mesh_token = 0x1011854A26001D32ull;
+    m.meshes[1].mesh_token = 0x0905032148E0C840ull;
+    ex::NameClues c;
+    CHECK(read(ModlBuilder::build(m), c) == ex::GuessRead::Ok);
+    CHECK(c.mesh_names == std::vector<std::string>({"rig  shield01", " brandedchar"}));
+    CHECK_EQ(ex::guess_model_name(c).text, std::string("rig shield"));
+}
+
 CM_TEST(name_guess_reader, external_rig_and_its_trait) {
     ModelSpec piece;
     piece.meshes = {mesh("polysurface", "AmatShader1", 0, 30)};

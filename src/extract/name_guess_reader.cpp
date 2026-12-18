@@ -20,7 +20,7 @@
 #include "castlemist/db/index_builder.h"
 #include "castlemist/format/collision_manifest.h"
 #include "castlemist/native/cmp_decompress_method0.hpp"
-#include "castlemist/native/gw2model.hpp"  // detokenizeName64
+#include "castlemist/native/gw2model.hpp"  // labelName64
 
 #include <algorithm>
 #include <cstring>
@@ -492,7 +492,8 @@ private:
         const size_t s = follow(slot);
         if (!s) return false;
         need(s, type_size(type));
-        if (const Field* f = field(type, "meshName")) m.mesh_name = castlemist::model::detokenizeName64(u64(s + f->offset));
+        // The whole name (labelName64), not the cut-off key: mesh_label() splits it into words.
+        if (const Field* f = field(type, "meshName")) m.mesh_name = castlemist::model::labelName64(u64(s + f->offset));
         if (const Field* f = field(type, "materialName"))
             if (const size_t at = follow(s + f->offset)) m.material_name = cstring(at, 256);
         if (const Field* f = field(type, "minBound"))

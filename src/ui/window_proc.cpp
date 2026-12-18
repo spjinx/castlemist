@@ -4,6 +4,7 @@
 #include "detail/app_state.h"
 #include "detail/index_build.h"
 #include "detail/map_window.h"
+#include "detail/submesh_names.h"
 
 #include "castlemist/core/text.h"
 
@@ -701,6 +702,9 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) 
         add_tooltip(g_app->hwnd_anim_seek,
                     L"Scrub the selected clip: drag to any time (this pauses playback); it follows the clip "
                     L"while it plays. Off while no clip is selected.");
+        // The Submesh combo's help follows its selection (update_submesh_tooltip): the
+        // selected submesh's label and its mesh name in full.
+        add_tooltip(g_app->hwnd_submesh_combo, submesh_combo_hint().c_str());
         add_tooltip(g_app->hwnd_lod_side,
                     L"Side by side: shows every LOD level of this model at once, in a row - the most detailed "
                     L"(LOD 0) on the left, then each lower level, then any far stand-in. Compare them to see "
@@ -1415,6 +1419,7 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) 
             return 0;
         case ID_SUBMESH_COMBO:
             if (HIWORD(wparam) == CBN_SELCHANGE) {
+                update_submesh_tooltip();
                 refresh_lod_controls();
                 castlemist::render::set_highlight_submesh(lod_target_submesh());
                 InvalidateRect(g_app->hwnd_preview, nullptr, FALSE);

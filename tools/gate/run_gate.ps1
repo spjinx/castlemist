@@ -189,7 +189,8 @@ $optionalDataVars = @('GW2_TEST_ORACLE_EXE', 'GW2_TEST_ORACLE_TEMPLATE')
 # The opt-in runs' switches and outputs (review R25 L3: an inherited GW2_CLUE_ANALYSIS would
 # run the slow sibling analysis, and GW2_CLUE_SAMPLE_OUT write a file, in an ordinary gate run).
 $optInVars = @('CM_WORLD_EXPORT_SMOKE_DIR', 'CM_WORLD_EXPORT_MEASURE', 'CM_ZONE_SAMPLES',
-               'GW2_CLUE_ANALYSIS', 'GW2_CLUE_ANALYSIS_STRIDE', 'GW2_CLUE_SAMPLE_OUT')
+               'GW2_CLUE_ANALYSIS', 'GW2_CLUE_ANALYSIS_STRIDE', 'GW2_CLUE_SAMPLE_OUT',
+               'GW2_LABEL64_ANALYSIS', 'GW2_LABEL64_STRIDE', 'GW2_LABEL64_OUT')
 $gateVars = @('CM_TEST_GATE', 'CM_TEST_REPORT_DIR', 'CM_TEST_NAME', 'CM_TEST_ALLOW_SKIPS', 'CM_TEST_RUN_ID')
 $allowedExtra = @()
 if ($AllowDeviceSkips) { $allowedExtra += 'device' }

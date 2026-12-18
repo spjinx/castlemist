@@ -254,8 +254,11 @@ void build_rows(State& st, const ModelPreview& model) {
         // submesh/material index, not instead of it -- the index is what the
         // Submesh combo, the UV Map viewer and the bake-selection dialog all
         // key on, so it has to stay visible here too for cross-referencing.
+        // The whole name (meshLabel, "rig  shield01") where the file named the
+        // mesh; meshName where Castlemist made or renamed it (shown_mesh_name).
+        const std::string& shownName = shown_mesh_name(mesh);
         std::wstring meshTag =
-            mesh.meshName.empty() ? std::wstring() : L" (" + castlemist::core::from_ascii(mesh.meshName) + L")";
+            shownName.empty() ? std::wstring() : L" (" + castlemist::core::from_ascii(shownName) + L")";
         std::wstring matTag = (mat && !mat->materialName.empty())
                                   ? L" (" + castlemist::core::from_ascii(mat->materialName) + L")"
                                   : std::wstring();

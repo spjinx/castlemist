@@ -85,6 +85,7 @@ struct SubMesh {
     bool hasSkin = false;
     float center[3] = {0, 0, 0}; // submesh centroid (model space), for game-shader transparent sort
     std::string label;           // "mesh k (matN, T tris)" for the UI submesh list
+    std::string meshName;        // the file's name for it (shown_mesh_name), "" when unnamed
 };
 
 // ---- game-shader (real bgfx DXBC) GPU material ----------------------------

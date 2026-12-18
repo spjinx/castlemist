@@ -18,7 +18,14 @@
 ///   1. Artist labels: material and mesh names, minus generic tool tokens
 ///      (AmatShader12, polysurface, lod, pasted__, ...). A sibling (2) never replaces
 ///      a label: when one passes the N = kSiblingMaxModels cutoff the text shows both,
-///      "bow (like: Verdant Bow)" (owner decision on review R25 M3).
+///      "bow (like: Verdant Bow)" (owner decision on review R25 M3). Each mesh and
+///      material votes for its label (a surface such as "wood" counts half); a mesh
+///      phrase ("bike sets") also counts the votes of the labels that are its first
+///      words ("bike", "Bike"), and they count its votes unless they name a surface
+///      ("ice" of "ice tail"); phrases that share first words
+///      no label has ("ear fur", "ear tuffs") count together under them ("ear"). So
+///      splitting a name into words never hands the guess to another label (review
+///      R47 M1).
 ///   2. Sibling: another model, named by a skin or mount skin, that shares rarely
 ///      shared textures with this one ("like: Astralaria"). From the index's
 ///      model_textures table, one candidate per other model, ranked by how many of
@@ -145,7 +152,7 @@ struct ModelShape {
 struct NameClues {
     std::vector<GuessSibling> siblings;
     std::vector<std::string> material_names;  ///< ModelMeshDataV66.materialName per mesh.
-    std::vector<std::string> mesh_names;      ///< ModelMeshDataV66.meshName per mesh (detokenized).
+    std::vector<std::string> mesh_names;      ///< ModelMeshDataV66.meshName per mesh (labelName64).
     std::vector<GuessMap> maps;               ///< Map files that place the model (some of them).
     uint32_t map_total = 0;                   ///< Map files that place it in all (0 = maps.size()).
     bool map_total_capped = false;            ///< map_total is a lower bound.
@@ -190,10 +197,41 @@ bool sibling_kind_allowed(uint32_t content_type);
 /// initialShadingGroup, ...) yield nothing in any letter case or digit suffix.
 std::string material_label(std::string_view raw);
 
-/// One detokenized mesh name as a label ("ballooncrate"), or empty when generic
-/// ("polysurface", "lod", "clothstaticw", ...) or not lowercase letters. Same input
-/// contract as material_label().
+/// One mesh name, as castlemist::model::labelName64 prints it, as a label
+/// ("ballooncrate"; "shield door"), or empty when every word is generic
+/// ("polysurface", "lod", "clothstaticw", ...) or the name is not lowercase
+/// letters and spaces. The name is split into words at its spaces (each a
+/// character the token could not hold) and its two-digit suffix is dropped;
+/// each word is judged alone, and the words kept are joined with one space,
+/// each once ("rig  shield01" -> "rig shield", "mesh polysur" -> ""). A name
+/// of one word keeps the rules it had before the split ("file", "low").
+/// Beside other words:
+///   - tool and slot words go ("hair mesh01" -> "hair"); a qualifier ("old",
+///     "new", "high", "low", "double", ...) stays only before a word that is
+///     kept ("old gate"; "choya    low10" -> "choya");
+///   - an exporter or Maya mark after the first word goes ("wings file h",
+///     "saddle  dupe", "bow dup" -> "wings", "saddle", "bow");
+///   - a last word that ends at the token's twelfth letter may be cut short:
+///     beside a kept word it goes ("astral manti" -> "astral"); when nothing
+///     else is kept it stays ("mesh lantern" -> "lantern"), unless it could be
+///     the start of a tool word ("mesh polysur") or has under six letters.
+///     guess_model_name() counts such a label as a half vote, and only when no
+///     label of whole words is left.
+/// Same input contract as material_label().
 std::string mesh_label(std::string_view raw);
+
+/// mesh_label()'s label, and whether it rests on a last word that may be cut short.
+struct MeshLabel {
+    std::string text;        ///< mesh_label(raw); empty = no label.
+    /// The label is the cut-word fallback: a last word that fills the token's twelve
+    /// letters, kept because nothing else names the mesh ("mesh lantern" -> "lantern").
+    /// Never set when text is empty.
+    bool tentative = false;
+};
+
+/// mesh_label() with its fallback flag, for a display that marks such labels (the
+/// model viewer's submesh list). One decode: mesh_label() is its text.
+MeshLabel mesh_label_info(std::string_view raw);
 
 /// What a rig's bone names show: "female body" (a Breasts bone), "male body" (a
 /// Beard bone), "tail", or empty. Names may carry the "bone:" prefix.

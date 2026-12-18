@@ -435,6 +435,7 @@ std::shared_ptr<ModelPreview> build_model_preview(const std::vector<uint8_t>& mo
         ModelMeshCPU mesh;
         mesh.materialIndex = materialPos(src.materialIndex);
         mesh.meshName = src.meshName;
+        mesh.meshLabel = src.meshLabel;
         mesh.visBone = src.visBone;
         mesh.meshFlags = src.flags;
         mesh.fvf = src.fvf;

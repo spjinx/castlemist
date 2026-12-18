@@ -100,11 +100,271 @@ CM_TEST(name_guess, mesh_names_kept_and_prefixes_stripped) {
 }
 
 CM_TEST(name_guess, mesh_garbage_is_no_label) {
-    CHECK_EQ(mesh_label("Body"), std::string());           // detokenized names are lowercase only
-    CHECK_EQ(mesh_label("lod01"), std::string());
+    CHECK_EQ(mesh_label("Body"), std::string());           // labelName64 names are lowercase only
+    CHECK_EQ(mesh_label("lod01"), std::string());          // the suffix goes, and "lod" is generic
+    CHECK_EQ(mesh_label("rig_shield"), std::string());     // spaces are the only separator it prints
+    CHECK_EQ(mesh_label("rig1shield"), std::string());     // digits only as the two-digit suffix
+    CHECK_EQ(mesh_label("rig shield1"), std::string());
     CHECK_EQ(mesh_label("r\xC3\xBCstung"), std::string());
     CHECK_EQ(mesh_label(std::string("crate\0x", 7)), std::string("crate"));
     CHECK_EQ(mesh_label(std::string(5000, 'a')).size(), size_t(48));
+}
+
+// labelName64's whole names (GV3 item 3): a space for each character the token could not
+// hold, a two-digit suffix, and the last word cut short when all twelve letters are used.
+// These are the GV2 census's mesh name examples, decoded whole.
+CM_TEST(name_guess, mesh_labels_are_split_into_words) {
+    CHECK_EQ(mesh_label(" brandedchar"), std::string("brandedchar"));  // was "" (a leading 0 group)
+    CHECK_EQ(mesh_label("lowpoly   ne"), std::string("lowpoly"));
+    CHECK_EQ(mesh_label("mesh polysur"), std::string());               // "polysur" is cut from "polysurface"
+    CHECK_EQ(mesh_label("katja file f"), std::string("katja"));  // "file": the export's "_file_"
+    CHECK_EQ(mesh_label("closer file"), std::string("closer"));
+    CHECK_EQ(mesh_label("cat body   p"), std::string("cat"));
+    CHECK_EQ(mesh_label("rig  shield01"), std::string("rig shield"));
+    CHECK_EQ(mesh_label("mesh forging"), std::string("forging"));      // may be cut short, but alone
+    CHECK_EQ(mesh_label("teeth   mesh"), std::string("teeth"));
+    CHECK_EQ(mesh_label("shield door"), std::string("shield door"));
+    CHECK_EQ(mesh_label(" hair hair"), std::string("hair"));           // each word once
+    CHECK_EQ(mesh_label("hair mesh01"), std::string("hair"));
+    CHECK_EQ(mesh_label("crate01"), std::string("crate"));
+    CHECK_EQ(mesh_label("importbucket a"), std::string("bucket"));     // the old rules, word by word
+    CHECK_EQ(mesh_label("polysurface a"), std::string());
+    // Beside other words, tool and slot words go too (kGenericWords; a single word keeps the
+    // old rules), and Maya's duplicate marks after the first word (measured on 2026-12-16).
+    CHECK_EQ(mesh_label("choya    low10"), std::string("choya"));
+    CHECK_EQ(mesh_label("low"), std::string("low"));
+    CHECK_EQ(mesh_label("saddle  dupe"), std::string("saddle"));
+    CHECK_EQ(mesh_label("furr dupextr"), std::string("furr"));
+    CHECK_EQ(mesh_label("bow dup"), std::string("bow"));
+}
+
+// The exporter's and Maya's marks go only after another word (review R47 L4): a name of one
+// word keeps the rules it had before the split, which kept these words.
+CM_TEST(name_guess, marks_go_only_after_another_word) {
+    CHECK_EQ(mesh_label("file"), std::string("file"));
+    CHECK_EQ(mesh_label("dup"), std::string("dup"));
+    CHECK_EQ(mesh_label("dupe"), std::string("dupe"));
+    CHECK_EQ(mesh_label("  dupe"), std::string("dupe"));      // one word, after a lost character
+    CHECK_EQ(mesh_label("dupeguard"), std::string("dupeguard"));
+    CHECK_EQ(mesh_label("dupextract"), std::string("dupextract"));
+    CHECK_EQ(mesh_label("file cabinet"), std::string("file"));  // twelve letters: "cabinet" may be cut
+    CHECK_EQ(mesh_label("file  lid"), std::string("file lid"));
+    CHECK_EQ(mesh_label("reptile file"), std::string("reptile"));
+    CHECK_EQ(mesh_label("gate dupeguard"), std::string("gate dupeguard"));  // only the marks themselves
+    CHECK_EQ(mesh_label("gate dupexx"), std::string("gate"));
+}
+
+// A qualifier (old, new, high, low, double, ...) stays before a word that is kept, where it
+// tells two meshes apart, and goes elsewhere (review R47 L4). Tool words always go.
+CM_TEST(name_guess, qualifiers_stay_before_a_kept_word) {
+    CHECK_EQ(mesh_label("old gate"), std::string("old gate"));
+    CHECK_EQ(mesh_label("new gate"), std::string("new gate"));
+    CHECK_EQ(mesh_label("high wall"), std::string("high wall"));
+    CHECK_EQ(mesh_label("double door"), std::string("double door"));
+    CHECK_EQ(mesh_label("old mesh gate"), std::string("old gate"));
+    CHECK_EQ(mesh_label("gate old"), std::string("gate"));          // after the word: a mark
+    CHECK_EQ(mesh_label("choya    low10"), std::string("choya"));
+    CHECK_EQ(mesh_label("main group09"), std::string());            // nothing left to qualify
+    CHECK_EQ(mesh_label("old new"), std::string());
+    CHECK_EQ(mesh_label("new"), std::string("new"));                 // one word: the old rules
+    CHECK_EQ(mesh_label("mesh gate"), std::string("gate"));
+    CHECK_EQ(mesh_label("gate tex"), std::string("gate"));
+}
+
+// Only a word that ends at the twelfth letter can be cut short. Beside a kept word it is a
+// fragment of unknown length and is dropped ("astral manti"); as the whole name it is kept,
+// as before the split; anywhere else the same letters are kept.
+CM_TEST(name_guess, only_a_word_at_the_twelfth_letter_is_treated_as_cut) {
+    CHECK_EQ(mesh_label("lantern pcyl"), std::string("lantern"));
+    CHECK_EQ(mesh_label("lantern pcyl01"), std::string("lantern"));
+    CHECK_EQ(mesh_label("lanter pcyl"), std::string("lanter pcyl"));
+    CHECK_EQ(mesh_label("pcyl lantern"), std::string("pcyl"));
+    CHECK_EQ(mesh_label("astral manti"), std::string("astral"));
+    CHECK_EQ(mesh_label("armor heavy"), std::string("armor heavy"));    // eleven letters: not cut
+    CHECK_EQ(mesh_label("ballooncrate"), std::string("ballooncrate"));  // the whole name
+    CHECK_EQ(mesh_label("wanticeh fil"), std::string("wanticeh"));     // "fil", cut from "file"
+    CHECK_EQ(mesh_label("wings file h"), std::string("wings"));
+}
+
+// mesh_label_info() is mesh_label() with the fallback's flag, which the submesh list marks:
+// set only when the label rests on a last word that may be cut short.
+CM_TEST(name_guess, mesh_label_info_flags_only_the_cut_word_fallback) {
+    using castlemist::extract::mesh_label_info;
+    for (const char* raw : {"mesh lantern", "new pandafur", "cloth lanter", "bike  sets m", "astral manti",
+                            "ballooncrate", "rig  shield01", "mesh polysur", "polysurface12", ""}) {
+        CHECK_EQ(mesh_label_info(raw).text, mesh_label(raw));
+    }
+    CHECK(mesh_label_info("mesh lantern").tentative);
+    CHECK(mesh_label_info("mesh lantern07").tentative);
+    CHECK(mesh_label_info("new pandafur").tentative);
+    CHECK_FALSE(mesh_label_info("bike  sets m").tentative);  // the cut "m" goes beside "bike sets"
+    CHECK_FALSE(mesh_label_info("astral manti").tentative);
+    CHECK_FALSE(mesh_label_info("ballooncrate").tentative);  // one word: the whole name
+    CHECK_FALSE(mesh_label_info("lanter pcyl").tentative);   // eleven letters: nothing cut
+    CHECK_FALSE(mesh_label_info("mesh polysur").tentative);  // no label, no flag
+}
+
+// When nothing else names the mesh, the last word stays although it may be cut short
+// (review R47 M3): "mesh lantern" fits the token exactly, and "lantern" is a whole word. It
+// still goes when it could be the start of a tool word or is too short to tell.
+CM_TEST(name_guess, a_last_word_stays_when_nothing_else_names_the_mesh) {
+    CHECK_EQ(mesh_label("mesh lantern"), std::string("lantern"));
+    CHECK_EQ(mesh_label("mesh lantern07"), std::string("lantern"));
+    CHECK_EQ(mesh_label("new pandafur"), std::string("new pandafur"));  // 3695759's ten meshes
+    CHECK_EQ(mesh_label("mesh forging"), std::string("forging"));
+    CHECK_EQ(mesh_label("cloth lanter"), std::string("lanter"));
+    CHECK_EQ(mesh_label("mesh polysur"), std::string());   // the start of "polysurface"
+    CHECK_EQ(mesh_label("geo     pcyl"), std::string());   // of "pcylinder"
+    CHECK_EQ(mesh_label("main  dupext"), std::string());   // of "dupextract"
+    CHECK_EQ(mesh_label("old file ear"), std::string());   // under six letters: Maya's leftovers
+    CHECK_EQ(mesh_label("pasted  wiza"), std::string());
+    CHECK_EQ(mesh_label(" merged bill"), std::string());
+    CHECK_EQ(mesh_label("b pastedarro"), std::string());  // six letters after Maya's prefix
+    CHECK_EQ(mesh_label("mesh  flame"), std::string("flame"));  // eleven letters: not cut
+    CHECK_EQ(mesh_label("mesh mesh lo"), std::string());
+    CHECK_EQ(mesh_label("lod   double"), std::string());   // a qualifier with nothing after it
+}
+
+// Such a word is a half vote, and only a fallback: a label of whole words, however few its
+// votes, wins over any number of them (196066's "IMP Hair" material against meshes cut to
+// "humanma"). The reason says the word may be cut short.
+CM_TEST(name_guess, a_kept_cut_word_is_only_a_fallback) {
+    NameClues c;
+    c.mesh_names = {"mesh lantern", "mesh lantern", "mesh lantern", "barrel"};
+    NameGuess g = guess_model_name(c);
+    CHECK_EQ(g.text, std::string("barrel"));
+    c.mesh_names = {"mesh humanma", "mesh humanma", "mesh humanma", ""};
+    c.material_names = {"", "", "", "IMPHair"};
+    CHECK_EQ(guess_model_name(c).text, std::string("IMP Hair"));
+    c.material_names = {};
+    c.mesh_names = {"mesh lantern", "mesh lantern", "mesh forging"};  // fallbacks among themselves
+    CHECK_EQ(guess_model_name(c).text, std::string("lantern"));
+    c.mesh_names = {"mesh lantern"};
+    g = guess_model_name(c);
+    CHECK_EQ(g.text, std::string("lantern"));
+    CHECK(g.source == GuessSource::ArtistLabel);
+    CHECK(g.reason.find("mesh name 'mesh lantern' (its last word may be cut short)") != std::string::npos);
+    c.mesh_names = {"mesh lantern", "lantern"};  // a whole "lantern" elsewhere: firm, no caveat
+    g = guess_model_name(c);
+    CHECK_EQ(g.text, std::string("lantern"));
+    CHECK(g.reason.find("cut short") == std::string::npos);
+    c.mesh_names = {"new pandafur", "new pandafur", "pandafur", "panda"};  // 3695759: the whole word wins
+    CHECK_EQ(guess_model_name(c).text, std::string("pandafur"));
+}
+
+// ---- votes of a phrase and its shorter forms (review R47 M1)
+
+// fileId 3720497's votes: six "bike" meshes, two of which the whole name makes "bike sets",
+// and four "actionpoint" meshes seen first. The phrase keeps the votes of "bike" and wins.
+CM_TEST(name_guess, a_phrase_keeps_the_votes_of_its_shorter_form) {
+    NameClues c;
+    c.mesh_names = {"actionpoint", "actionpoint", "actionpoint", "actionpoint", "bike", "bike",
+                    "bike", "bike", "bike  sets m", "bike  sets m"};
+    NameGuess g = guess_model_name(c);
+    CHECK_EQ(g.text, std::string("bike sets"));
+    CHECK(g.reason.find("mesh name 'bike  sets m'; agreeing labels: bike; other labels: actionpoint") !=
+          std::string::npos);
+    // Before the split all six said "bike": the same model then, the same winner now.
+    c.mesh_names = {"actionpoint", "actionpoint", "actionpoint", "actionpoint", "bike", "bike", "bike", "bike", "bike", "bike"};
+    CHECK_EQ(guess_model_name(c).text, std::string("bike"));
+}
+
+// fileId 44165: a "rig  shield01" mesh and two "Rig" materials against three "Charr Skin
+// Gray" materials, which come later. Before the split "rig" won on order; the materials'
+// short form now lends its votes to the mesh's phrase.
+CM_TEST(name_guess, materials_lend_their_votes_to_a_mesh_phrase) {
+    NameClues c;
+    c.mesh_names = {"rig  shield01", "", "", "", ""};
+    c.material_names = {"Rig", "Rig", "CharrSkinGray", "CharrSkinGray", "CharrSkinGray"};
+    NameGuess g = guess_model_name(c);
+    CHECK_EQ(g.text, std::string("rig shield"));
+    CHECK(g.reason.find("agreeing labels: Rig") != std::string::npos);
+    // fileId 56463: "shield door" beside two "shield" meshes and two "Shield" materials.
+    c.mesh_names = {"shield door", "shield", "shield", "", ""};
+    c.material_names = {"", "", "", "ShieldMat", "ShieldMat"};
+    CHECK_EQ(guess_model_name(c).text, std::string("shield door"));
+}
+
+// Only a phrase's first words agree with it, as the cut-off decode gave them: "door" is no
+// short form of "shield door", nor "fur" of "neck fur" (3376289), and "Shield Metal" no form
+// of "shield door". A root that two phrases share wins over either, so the guess is the
+// shorter, common label, as before the split.
+CM_TEST(name_guess, only_a_phrases_first_words_agree_with_it) {
+    NameClues c;
+    c.mesh_names = {"door", "door", "shield door", "shield"};
+    c.material_names = {"", "", "", "ShieldMetal"};
+    // door 4 first; shield door 2 + shield 2 = 4, seen later; Shield Metal 2 lends nothing.
+    CHECK_EQ(guess_model_name(c).text, std::string("door"));
+    c.mesh_names = {"shield", "door", "door", "shield door"};
+    CHECK_EQ(guess_model_name(c).text, std::string("shield door"));  // now seen first
+    c.mesh_names = {"body fur she", "neck fur", "tail fur", "ear fur", "ear tuffs", "whiskers"};
+    c.material_names = {};
+    // Not the shared surface "fur": "ear fur" and "ear tuffs" share "ear" (as before the split).
+    CHECK_EQ(guess_model_name(c).text, std::string("ear"));
+    // A surface label lends its votes to its phrases but gathers none of theirs (3376248): the
+    // phrases' "ice" counts half, as it did as the cut-off name.
+    c.mesh_names = {"ramwarclaw", "ramwarclaw", "ice tail", "ice legs", "ice bottomho"};
+    CHECK_EQ(guess_model_name(c).text, std::string("ramwarclaw"));  // 4; ice 1, each phrase 2 + 1
+    c.mesh_names = {"ice tail", "ice bottomho", "ice bottomho", "ramwarclaw"};
+    NameGuess g = guess_model_name(c);
+    CHECK_EQ(g.text, std::string("ice tail"));                       // 2 + 2 against 2
+    CHECK(g.reason.find("agreeing labels: ice; other labels: ramwarclaw") != std::string::npos);
+    c.mesh_names = {"tower", "tower", "rig shield", "rig door", "rig"};
+    c.material_names = {};
+    g = guess_model_name(c);
+    CHECK_EQ(g.text, std::string("rig"));  // rig 2 + 2 + 2 against tower 4 and each phrase 4
+    CHECK(g.reason.find("agreeing labels: rig door, rig shield; other labels: tower") != std::string::npos);
+    c.mesh_names = {"tower", "tower", "tower", "tower", "rig shield", "rig door", "rig"};
+    CHECK_EQ(guess_model_name(c).text, std::string("tower"));
+}
+
+// Two phrases that share their first words, with no label of those words (3376289's "ear
+// fur" and "ear tuffs", which were two "ear" votes before the split): the shared start
+// gathers both, as the cut-off name did. One phrase alone keeps its own text, and a start of
+// qualifiers or surfaces only ("old", "hair") is no label.
+CM_TEST(name_guess, phrases_that_share_a_start_keep_its_votes) {
+    NameClues c;
+    c.mesh_names = {"whiskers", "janthirwilds", "ear fur", "ear tuffs"};
+    NameGuess g = guess_model_name(c);
+    CHECK_EQ(g.text, std::string("ear"));
+    CHECK(g.reason.find("the start of mesh name 'ear fur'; agreeing labels: ear fur, ear tuffs; other labels: "
+                        "janthirwilds, whiskers") != std::string::npos);
+    c.mesh_names = {"whiskers", "ear fur", "ear fur"};  // one phrase: its own text
+    CHECK_EQ(guess_model_name(c).text, std::string("ear fur"));
+    c.mesh_names = {"whiskers", "old gate", "old door"};
+    CHECK_EQ(guess_model_name(c).text, std::string("whiskers"));
+    c.mesh_names = {"hair teeth", "hair door"};  // nor a surface ("hair"): 1 + 2 would beat 2
+    CHECK_EQ(guess_model_name(c).text, std::string("hair door"));
+    c.mesh_names = {"tower", "big ear fur", "big ear tuffs"};
+    CHECK_EQ(guess_model_name(c).text, std::string("big ear"));  // the longest shared start
+    c.mesh_names = {};
+    c.material_names = {"ShieldMetal", "ShieldWood"};             // materials make no start
+    CHECK_EQ(guess_model_name(c).text, std::string("Shield Metal"));
+}
+
+// Only a phrase a mesh voted for gathers votes: material labels of several words group with
+// nothing, as before the split ("Kite City Boat" and a "kite" mesh stay two labels).
+CM_TEST(name_guess, a_material_phrase_gathers_no_votes) {
+    NameClues c;
+    c.mesh_names = {"", "", "", "kite"};
+    c.material_names = {"BarrelWood", "BarrelWood", "KiteCityBoat", "KiteCityBoat"};
+    // "Barrel Wood" 4 (seen first) against "Kite City Boat" 4 and "kite" 2, which stay apart.
+    CHECK_EQ(guess_model_name(c).text, std::string("Barrel Wood"));
+}
+
+// A label of words names a surface only when every word does: "teeth" ranks below "shield
+// door", as a single surface word ranked below any other label before the split.
+CM_TEST(name_guess, a_mesh_label_of_surface_words_only_ranks_below_a_thing) {
+    NameClues c;
+    c.mesh_names = {"teeth   mesh", "shield door"};
+    NameGuess g = guess_model_name(c);
+    CHECK_EQ(g.text, std::string("shield door"));
+    CHECK(g.source == GuessSource::ArtistLabel);
+    CHECK(g.reason.find("mesh name 'shield door'") != std::string::npos);
+    c.mesh_names = {"hair teeth", "wood plank"};  // all surface words: first comes first
+    CHECK_EQ(guess_model_name(c).text, std::string("hair teeth"));
+    c.mesh_names = {"hair teeth", "hair door"};   // "door" is no surface
+    CHECK_EQ(guess_model_name(c).text, std::string("hair door"));
 }
 
 // ---- the rules

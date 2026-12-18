@@ -107,6 +107,9 @@ void set_mode(RenderMode mode);
 /// every submesh (the global/overall control); a specific index overrides one.
 int submesh_count();
 const char* submesh_label(int i);   // e.g. "mesh 0 (mat1, 2080 tris, 3 LODs)"
+/// The file's name for submesh i, whole (shown_mesh_name, model_types.h: "bike  sets m",
+/// "rig  shield01"); "" when the file names no mesh there. The UI decodes it into a label.
+const char* submesh_mesh_name(int i);
 int submesh_lod_count(int i);       // number of LODs available for submesh i (>=1)
 int max_lod_count();                // max LOD count across all submeshes
 void set_submesh_lod(int sub, int lod);

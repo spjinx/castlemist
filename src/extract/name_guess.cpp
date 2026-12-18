@@ -84,6 +84,61 @@ constexpr std::string_view kWeakMeshLabels[] = {
     "combined", "merged", "polys",
 };
 
+// Tool output a mesh word starts with ("polysurface12" decodes as "polysurface").
+constexpr std::string_view kToolMeshPrefixes[] = {
+    "polysurface", "clothstatic", "extrudedsurf", "temppoly", "polygon", "nurbs",
+};
+
+// Marks an exporter or Maya adds after the name, measured over every model on 2026-12-16
+// (name_guess_dat's label64_change_count): the export's "<name>_file_<n>" (33254 "wings
+// file h", 37985 "reptile file") and Maya's duplicates ("bow dup", "saddle  dupe", "furr
+// dupextr", cut from "dupextract"). Only after another word: "file cabinet" and a whole
+// name "file" or "dupeguard" keep their word (review R47 L4).
+bool mesh_marker(std::string_view w) {
+    return w == "file" || w == "dup" || w == "dupe" || w.rfind("dupex", 0) == 0;
+}
+
+// kGenericWords that qualify the word after them ("old gate", "new gate", "double door",
+// "high wall"): beside other words such a word stays before a word that is kept and goes
+// anywhere else ("choya    low10": a trailing level-of-detail mark; "main group09":
+// nothing left to qualify). The other kGenericWords name the tool or slot and always go
+// beside other words (review R47 L4). Over every model's whole mesh names (2026-12-17)
+// these words lead a name as a qualifier ("new eyes", "low fabric", "main gems") and end
+// one as a mark ("bodytop low" 126 times, "armor final", "orb new", "wing single").
+constexpr std::string_view kMeshQualifiers[] = {
+    "old", "new", "high", "low", "double", "single", "final", "main",
+};
+
+// One word of a mesh label (lowercase letters) as a label word, or "" when generic.
+// `among`: the name has other words, so a word that only names the tool or slot
+// (kGenericWords but kMeshQualifiers, which mesh_words() places) goes, as in a material
+// name, and so does a marker after the first word (mesh_marker). A name of one word
+// keeps the rules it had before the split.
+std::string mesh_word(std::string_view word, bool among, bool after_first) {
+    if (word.size() < 3) return {};
+    std::string w(word.substr(0, kMaxLabel));
+    for (const char* p : {"pasted", "import"})
+        if (w.rfind(p, 0) == 0 && w.size() >= std::char_traits<char>::length(p) + 4)
+            w = w.substr(std::char_traits<char>::length(p));
+    for (std::string_view p : kToolMeshPrefixes)
+        if (w.rfind(p, 0) == 0) return {};
+    if (in(w, kWeakMeshLabels)) return {};
+    if (among && after_first && mesh_marker(w)) return {};
+    if (among && generic_word(w) && !in(w, kMeshQualifiers)) return {};
+    return w;
+}
+
+// A mesh label every word of which names a surface ("teeth", "hair eyes").
+bool surface_mesh_label(const std::string& label_lower) {
+    for (size_t at = 0; at < label_lower.size();) {
+        size_t end = label_lower.find(' ', at);
+        if (end == std::string::npos) end = label_lower.size();
+        if (!surface_label(label_lower.substr(at, end - at))) return false;
+        at = end + 1;
+    }
+    return !label_lower.empty();
+}
+
 // Up to the first NUL (the file stores C strings) and kMaxRaw bytes.
 std::string_view c_string(std::string_view s) {
     const size_t nul = s.find('\0');
@@ -173,6 +228,90 @@ bool tool_default(std::string_view part) {
         }
     }
     return in(w, kToolDefaults);
+}
+
+// Whether a last word that may be cut short could be the start of a tool word ("polysur"
+// of "polysurface", "pcyl" of "pcylinder", "fil" of "file"): then mesh_words() never
+// keeps it.
+bool tool_word_start(std::string_view w) {
+    constexpr std::string_view kMarkerWords[] = {"file", "dupextract"};  // mesh_marker's
+    auto starts = [&](std::span<const std::string_view> list) {
+        for (std::string_view v : list)
+            if (v.size() > w.size() && v.compare(0, w.size(), w) == 0) return true;
+        return false;
+    };
+    return starts(kToolMeshPrefixes) || starts(kWeakMeshLabels) || starts(kGenericWords) ||
+           starts(kToolDefaults) || starts(kMarkerWords);
+}
+
+// mesh_label()'s label, and whether it rests on a last word that may be cut short.
+struct MeshWords {
+    std::string label;
+    bool tentative = false;
+};
+
+MeshWords mesh_words(std::string_view raw) {
+    raw = c_string(raw);
+    // labelName64's suffix (the token's top nibble) belongs to no word.
+    if (raw.size() >= 2 && std::isdigit(static_cast<unsigned char>(raw[raw.size() - 1])) &&
+        std::isdigit(static_cast<unsigned char>(raw[raw.size() - 2])))
+        raw.remove_suffix(2);
+    for (char c : raw)
+        if ((c < 'a' || c > 'z') && c != ' ') return {};  // labelName64 yields lowercase letters and spaces
+    std::vector<std::string_view> words;
+    for (size_t at = 0; at < raw.size();) {
+        if (raw[at] == ' ') {
+            ++at;
+            continue;
+        }
+        size_t end = raw.find(' ', at);
+        if (end == std::string_view::npos) end = raw.size();
+        words.push_back(raw.substr(at, end - at));
+        at = end;
+    }
+    if (words.empty()) return {};
+    if (words.size() == 1) return {mesh_word(words[0], false, false).substr(0, kMaxLabel), false};
+    // A token holds twelve letters: when all twelve are used, the last word may be cut
+    // short. Beside a word that names the mesh it is a fragment of unknown length and goes
+    // ("astral manti", "lantern pcyl"). When nothing else names it ("mesh lantern", "new
+    // pandafur") it stays, as a weaker vote (review R47 M3), unless it could be the start
+    // of a tool word ("mesh polysur") or has under six letters: the archive's four- and
+    // five-letter last words are mostly what Maya's "pasted__" or "merged_" left of a name
+    // ("pasted  wiza", "pasted  sacr", " merged bill"; 2026-12-17).
+    const bool cut_last = raw.size() == 12;
+    std::vector<std::string> kept(words.size());  // each word as a label word, "" when it goes
+    bool named = false;                            // a word other than a qualifier is kept
+    auto qualifier = [](const std::string& w) { return in(w, kMeshQualifiers); };
+    for (size_t k = 0; k + (cut_last ? 1 : 0) < words.size(); ++k) {
+        kept[k] = mesh_word(words[k], true, k > 0);
+        named |= !kept[k].empty() && !qualifier(kept[k]);
+    }
+    bool tentative = false;
+    if (cut_last && !named && !tool_word_start(words.back())) {
+        std::string w = mesh_word(words.back(), true, true);  // "b pastedarro" -> "arro": too short
+        if (w.size() >= 6 && !qualifier(w)) {
+            kept.back() = std::move(w);
+            tentative = true;
+        }
+    }
+    // A qualifier stays only before a word that names the mesh.
+    std::vector<std::string> label_words;
+    for (size_t k = 0; k < words.size(); ++k) {
+        if (kept[k].empty()) continue;
+        if (qualifier(kept[k])) {
+            bool before = false;
+            for (size_t j = k + 1; j < words.size() && !before; ++j)
+                before = !kept[j].empty() && !qualifier(kept[j]);
+            if (!before) continue;
+        }
+        if (std::find(label_words.begin(), label_words.end(), kept[k]) == label_words.end())
+            label_words.push_back(kept[k]);
+    }
+    MeshWords m;
+    for (const std::string& w : label_words) m.label += (m.label.empty() ? "" : " ") + w;
+    m.label = m.label.substr(0, kMaxLabel);
+    m.tentative = tentative && !m.label.empty();
+    return m;
 }
 
 // One ':'-separated part of a material name as a label, or "".
@@ -350,12 +489,16 @@ NameGuess from_labels(const std::vector<std::string>& materials, const std::vect
     struct Cand {
         std::string label, raw;
         bool from_material = false;
+        bool mesh_vote = false;   // a mesh name voted for it
+        bool tentative = true;    // every vote was a last word that may be cut short
+        bool implicit = false;    // no label: the first words two mesh phrases share
         int score = 0;
         size_t order = 0;
+        std::vector<std::string> words;  // the key's words, in order
     };
     std::map<std::string, Cand> cands;
     size_t order = 0;
-    auto add = [&](const std::string& label, const std::string& raw, bool material) {
+    auto add = [&](const std::string& label, const std::string& raw, bool material, bool tentative) {
         if (label.empty()) return;
         const std::string key = lower(label);
         Cand& c = cands[key];
@@ -364,33 +507,123 @@ NameGuess from_labels(const std::vector<std::string>& materials, const std::vect
             c.raw = raw;
             c.from_material = material;
             c.order = order;
+            for (size_t at = 0; at < key.size();) {
+                size_t end = key.find(' ', at);
+                if (end == std::string::npos) end = key.size();
+                if (end > at) c.words.push_back(key.substr(at, end - at));
+                at = end + 1;
+            }
         }
-        c.score += surface_label(key) ? 1 : 2;
+        c.mesh_vote |= !material;
+        c.tentative &= tentative;
+        // A mesh label is words (mesh_label); it names a surface when all its words do. A last
+        // word kept although it may be cut short (MeshWords::tentative) counts as a surface.
+        c.score += (tentative || (material ? surface_label(key) : surface_mesh_label(key))) ? 1 : 2;
         ++order;
     };
     const size_t n = std::max(materials.size(), meshes.size());
     for (size_t i = 0; i < n; ++i) {
-        if (i < meshes.size()) add(mesh_label(meshes[i]), meshes[i], false);
-        if (i < materials.size()) add(material_label(materials[i]), materials[i], true);
+        if (i < meshes.size()) {
+            const MeshWords m = mesh_words(meshes[i]);
+            add(m.label, meshes[i], false, m.tentative);
+        }
+        if (i < materials.size()) add(material_label(materials[i]), materials[i], true, false);
     }
-    const Cand* best = nullptr;
-    for (const auto& [k, c] : cands)
-        if (!best || c.score > best->score || (c.score == best->score && c.order < best->order)) best = &c;
+    // The whole mesh name splits a phrase off a shorter label: "bike  sets m" is "bike sets"
+    // beside the "bike" of the model's other meshes and materials, which used to share its
+    // votes (review R47 M1: 3720497's six "bike" votes became four, and "actionpoint" won).
+    // So a candidate counts the votes of those that agree with it: a label that is a mesh
+    // phrase's first words agrees with that phrase, both ways (but a surface gathers no
+    // phrase's votes: lends) -- the cut-off decode gave the first word, so these are the
+    // votes the phrase had before the split. A later word is no
+    // such evidence: "fur" does not gather "neck fur" and "tail fur" (3376289). A
+    // candidate's group is itself and those that agree with it; the group with the most
+    // votes wins, then the one seen first, then the longer phrase. A root shared by two
+    // phrases ("rig shield", "rig door") outvotes either of them, so the guess falls back to
+    // the shorter "rig", as before the split. When no label is that root ("ear fur" and
+    // "ear tuffs", 3376289), the first words the phrases share stand in for it, with no
+    // vote of their own (Cand::implicit); a root of qualifiers or surfaces only ("old gate"
+    // and "old door", "hair teeth" and "hair door") is none. With one phrase the phrase wins: same votes, seen as early, longer. A
+    // phrase of materials only ("Kite City Boat") groups with nothing, as before the split.
+    auto agrees = [](const Cand& shorter, const Cand& longer) {  // shorter: longer's first words
+        return longer.mesh_vote && shorter.words.size() < longer.words.size() &&
+               std::equal(shorter.words.begin(), shorter.words.end(), longer.words.begin());
+    };
+    std::map<std::string, Cand> roots;
+    for (const auto& [k, c] : cands) {
+        if (!c.mesh_vote) continue;
+        std::string key;
+        bool qualifiers_only = true;
+        for (size_t w = 0; w + 1 < c.words.size(); ++w) {
+            key += (w ? " " : "") + c.words[w];
+            qualifiers_only &= in(c.words[w], kMeshQualifiers);
+            if (qualifiers_only || surface_mesh_label(key) || cands.count(key)) continue;
+            Cand& r = roots[key];
+            if (!r.implicit || c.order < r.order) {
+                r.label = key;
+                r.raw = c.raw;
+                r.order = c.order;
+                r.words.assign(c.words.begin(), c.words.begin() + static_cast<std::ptrdiff_t>(w + 1));
+            }
+            r.implicit = true;
+            r.tentative = false;
+        }
+    }
+    cands.merge(roots);
+    // `d` lends its votes to `c`: d is c's first words, or c is d's and names a thing, not a
+    // surface ("ice" gathers no "ice tail" and "ice legs", 3376248), as a surface counts half.
+    auto lends = [&](const std::string& c_key, const Cand& c, const Cand& d) {
+        return agrees(d, c) || (agrees(c, d) && !surface_mesh_label(c_key));
+    };
+    // A group whose votes all rest on a last word that may be cut short ranks below any
+    // other: it is the fallback for a file with no whole label, never a rival to one (half
+    // votes of "humanma" outvoted the material "IMP Hair", 196066).
+    struct Group {
+        const Cand* c;
+        bool firm;  // a member has a vote of whole words
+        int score;
+        size_t order;
+    };
+    std::vector<Group> groups;
+    for (const auto& [k, c] : cands) {
+        Group g{&c, false, 0, c.order};
+        for (const auto& [k2, d] : cands)
+            if (&d == &c || lends(k, c, d)) {
+                g.firm |= !d.implicit && !d.tentative;
+                g.score += d.score;
+                g.order = std::min(g.order, d.order);
+            }
+        groups.push_back(g);
+    }
+    const Group* best = nullptr;
+    for (const Group& g : groups)
+        if (!best || (g.firm && !best->firm) ||
+            (g.firm == best->firm && g.score > best->score) ||
+            (g.firm == best->firm && g.score == best->score &&
+             (g.order < best->order ||
+              (g.order == best->order &&
+               (g.c->words.size() > best->c->words.size() ||
+                (g.c->words.size() == best->c->words.size() && g.c->order < best->c->order))))))
+            best = &g;
     if (!best) return {};
+    const Cand& won = *best->c;
+    const std::string won_key = lower(won.label);
     NameGuess g;
     g.source = GuessSource::ArtistLabel;
-    g.text = best->label;
-    g.reason = std::string(best->from_material ? "material name " : "mesh name ") + quote_raw(best->raw);
-    if (cands.size() > 1) {
-        g.reason += "; other labels:";
+    g.text = won.label;
+    g.reason = std::string(won.implicit ? "the start of mesh name " : won.from_material ? "material name " : "mesh name ") +
+               quote_raw(won.raw);
+    if (won.tentative) g.reason += " (its last word may be cut short)";
+    // The labels that lent it their votes, then the rest.
+    for (const bool agreeing : {true, false}) {
         size_t shown = 0;
         for (const auto& [k, c] : cands) {
-            if (&c == best) continue;
+            if (&c == &won || c.implicit || lends(won_key, won, c) != agreeing) continue;
             if (shown++ == 3) {
                 g.reason += " ...";
                 break;
             }
-            g.reason += (shown == 1 ? " " : ", ") + c.label;
+            g.reason += (shown == 1 ? (agreeing ? "; agreeing labels: " : "; other labels: ") : ", ") + c.label;
         }
     }
     return g;
@@ -526,19 +759,12 @@ std::string material_label(std::string_view raw) {
 }
 
 std::string mesh_label(std::string_view raw) {
-    raw = c_string(raw);
-    if (raw.size() < 3) return {};
-    for (char c : raw)
-        if (c < 'a' || c > 'z') return {};  // detokenizeName64 yields lowercase letters only
-    std::string w(raw.substr(0, kMaxLabel));
-    for (const char* p : {"pasted", "import"})
-        if (w.rfind(p, 0) == 0 && w.size() >= std::char_traits<char>::length(p) + 4)
-            w = w.substr(std::char_traits<char>::length(p));
-    for (const char* p : {"polysurface", "clothstatic", "extrudedsurf", "temppoly", "polygon", "nurbs"})
-        if (w.rfind(p, 0) == 0) return {};
-    if (in(w, kWeakMeshLabels))
-        return {};
-    return w;
+    return mesh_words(raw).label;
+}
+
+MeshLabel mesh_label_info(std::string_view raw) {
+    MeshWords m = mesh_words(raw);
+    return {std::move(m.label), m.tentative};
 }
 
 NameGuess guess_model_name(const NameClues& clues) {

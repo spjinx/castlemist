@@ -80,6 +80,9 @@ struct Mesh {
     // Both are frequently empty/zero on real models (not every mesh is named),
     // in which case the caller falls back to a numeric identifier.
     std::string meshName;      // decoded from the token64, letters only (see detokenizeName64)
+    // The same token as the engine prints it (labelName64): "rig  shield01" where meshName is
+    // "rig". For display and the name guesses only; meshName stays the glTF node name.
+    std::string meshLabel;
     std::string materialName;  // read directly, whatever the file stores
     // ModelMeshDataV34+.visBone (token64, the tokenizeBoneName packing): the bone whose clip
     // visibility keys (AnimClip::visTracks) show and hide this mesh, e.g. 84108's "good" /
@@ -141,12 +144,53 @@ inline uint64_t tokenizeBoneName(const std::string& name) {
 /// has no unique inverse -- so it is not reconstructed here at all; a name
 /// like "Wing01" decodes back as "wing" with the suffix silently dropped.
 /// Empty for a zero token (GW2's own "unnamed" convention).
+///
+/// It also stops at the first 0 group, which the encoder writes for any
+/// non-letter, so "mod2x" comes back as "mod". Texture roles, the sound and
+/// effect exports and the glTF node names rely on that result; labels people
+/// read use ::labelName64, which keeps the rest.
 inline std::string detokenizeName64(uint64_t tok) {
     std::string out;
     for (int i = 0; i < 60; i += 5) {
         uint64_t val = (tok >> i) & 0x1Full;
         if (val == 0) break; // encoder never writes 0 for a real character; 0 = end of name
         if (val <= 26) out.push_back(static_cast<char>('a' + val - 1));
+    }
+    return out;
+}
+
+/// @brief A token64 as the engine prints it, for labels people read: the
+///        whole name, where ::detokenizeName64 stops at the first 0 group.
+///
+/// Token_Decode64 (tools/gw2_ida_symbols.json, 0x140e46e50) maps 1..26 to
+/// 'a'..'z' and 0 to a space, and prints the top nibble as two decimal digits.
+/// The encoder writes 0 for any non-letter (::tokenizeBoneName), so a 0 group
+/// marks a lost character ("mod2x" is stored as "mod", 0, "x") and the name
+/// goes on after it. Here each 0 group is one space, trailing spaces (the
+/// padding of a short name) are stripped, and a nonzero top nibble is
+/// appended as "01".."15". Groups 27..31 never occur in the archive (GV2
+/// census) and are skipped, as ::detokenizeName64 skips them. So
+/// ::detokenizeName64's result is always this one's up to its first space,
+/// without the digits.
+///
+///   0x1011854A26001D32 -> "rig  shield01"  (detokenizeName64: "rig")
+///   0x0905032148E0C840 -> " brandedchar"   (detokenizeName64: "")
+///
+/// Display and the name guesses only. detokenizeName64 stays the key that
+/// texture roles, the sound and effect exports and the exported glTF node
+/// names compare and write (GV3 item 3): about 532k texture-slot comparisons
+/// depend on its cut-off result ("diffuse", not "diffuse tex").
+inline std::string labelName64(uint64_t tok) {
+    std::string out;
+    for (int i = 0; i < 60; i += 5) {
+        const uint64_t val = (tok >> i) & 0x1Full;
+        if (val == 0) out.push_back(' ');
+        else if (val <= 26) out.push_back(static_cast<char>('a' + val - 1));
+    }
+    while (!out.empty() && out.back() == ' ') out.pop_back();
+    if (const unsigned top = static_cast<unsigned>(tok >> 60)) {
+        out.push_back(static_cast<char>('0' + top / 10));
+        out.push_back(static_cast<char>('0' + top % 10));
     }
     return out;
 }
@@ -5451,7 +5495,11 @@ private:
         size_t off; json fj;
         if (fieldOffset(meshType, "materialIndex", off, fj)) mesh.materialIndex = rd32(s + off);
         if (fieldOffset(meshType, "flags", off, fj)) mesh.flags = rd32(s + off);
-        if (fieldOffset(meshType, "meshName", off, fj)) mesh.meshName = detokenizeName64(rd64(s + off));
+        if (fieldOffset(meshType, "meshName", off, fj)) {
+            const uint64_t tok = rd64(s + off);
+            mesh.meshName = detokenizeName64(tok);
+            mesh.meshLabel = labelName64(tok);
+        }
         if (fieldOffset(meshType, "visBone", off, fj)) mesh.visBone = rd64(s + off);
         if (fieldOffset(meshType, "materialName", off, fj)) {
             size_t strAt = follow(s + off);

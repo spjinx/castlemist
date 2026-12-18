@@ -627,7 +627,7 @@ void refresh_entry_info() {
                                       g_app->current_entry,
                                       content_links_text(g_app->current_mft_index) +
                                           asset_path_text(g_app->current_mft_index) +
-                                          name_guess_text(g_app->current_mft_index) +
+                                          name_guess_text(g_app->current_mft_index) + submesh_names_text() +
                                           asset_age_text(g_app->current_mft_index));
     SendMessageW(g_app->hwnd_info, EM_LINESCROLL, 0, first);
 }

@@ -174,7 +174,7 @@ set_tests_properties(gate_selftest_datafree_report_rename_failure PROPERTIES
 castlemist_add_test(native
     SOURCES test_native_method0.cpp test_native_atex.cpp test_native_amat.cpp test_native_pose.cpp
             test_native_dat_lookup.cpp test_native_materials.cpp test_native_dxbc_ir.cpp
-            test_native_granny_anim.cpp test_native_granny_animhash.cpp
+            test_native_granny_anim.cpp test_native_granny_animhash.cpp test_native_token64.cpp
     DEPS    castlemist::native)
 # test_native_dxbc_ir reads the shader fixtures under tests/data/amat (no Gw2.dat).
 target_compile_definitions(cm_test_native PRIVATE
@@ -822,7 +822,7 @@ castlemist_add_test(ui
             test_ui_content_links.cpp test_ui_data_status.cpp
             test_ui_map_window.cpp test_ui_texture_gallery.cpp test_ui_particle_browser.cpp
             test_ui_name_guesses.cpp test_ui_mft_listview.cpp test_ui_setup_wizard.cpp test_ui_index_build.cpp
-            test_ui_asset_age.cpp
+            test_ui_asset_age.cpp test_ui_submesh_names.cpp
     DEPS    castlemist::ui ext::sqlite
     PRIVATE_HEADERS "${PROJECT_SOURCE_DIR}/src/ui")
 
