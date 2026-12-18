@@ -14,6 +14,7 @@
 #include "castlemist/native/cmp_decompress_method0.hpp"
 #include "castlemist/native/gw2dat.h"
 
+#include <bit>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -45,6 +46,7 @@ struct CompositeBuilder {
     void u16(size_t at, uint32_t v) { b[at] = v & 0xFF; b[at + 1] = (v >> 8) & 0xFF; }
     void u32(size_t at, uint32_t v) { for (int i = 0; i < 4; ++i) b[at + i] = (v >> (8 * i)) & 0xFF; }
     void u64(size_t at, uint64_t v) { for (int i = 0; i < 8; ++i) b[at + i] = (v >> (8 * i)) & 0xFF; }
+    void f32(size_t at, float v) { u32(at, std::bit_cast<uint32_t>(v)); }
     void ptr(size_t at, size_t target) { u64(at, static_cast<uint64_t>(static_cast<int64_t>(target) - static_cast<int64_t>(at))); }
     size_t alloc(size_t n) { size_t at = heap; heap += n; return at; }
     void arr(size_t at, uint32_t count, size_t target) { u32(at, count); ptr(at + 4, target); }
@@ -158,6 +160,127 @@ CM_TEST(composite, wrong_container_is_nullopt) {
     CHECK(!parse_composite(c.b).has_value());
 }
 
+CM_TEST(composite, rejects_other_layout_versions) {
+    CompositeBuilder c = one_race();
+    c.u16(20, 20);
+    std::string error;
+    CHECK(!parse_composite(c.b, &error).has_value());
+    CHECK_EQ(error, std::string("comp chunk v20, parser knows v19"));
+    c.u16(20, 0x113);
+    CHECK(!parse_composite(c.b, &error).has_value());
+    CHECK_EQ(error, std::string("comp chunk v275, parser knows v19"));
+    c.u16(20, 19);
+    c.u16(2, 1);
+    CHECK(!parse_composite(c.b).has_value());
+}
+
+CM_TEST(composite, reads_v20_race_and_file_data_fields) {
+    CompositeBuilder c = one_race();
+    const size_t race = 2048;
+    c.u64(race + 8, 0x12345678ABCDEFull);
+    c.u64(race + 16, 0x9876543210ull);
+    c.u32(race + 116, 0x13579BDF);
+    c.u32(race + 188, 0x2468ACE0);
+    const size_t beards = c.alloc(16);
+    c.arr(race + 24, 2, beards);
+    c.u64(beards, 0x435432032012Full);
+    c.u64(beards + 8, 0x86754ull);
+    const size_t files = c.alloc(16);
+    c.arr(race + 48, 2, files);
+    c.wstr(files, "Average");
+    c.wstr(files + 8, "Thin");
+    c.wstr(race + 72, "Eye palette");
+    c.wstr(race + 132, "Hair palette");
+    c.wstr(race + 160, "Skin palette");
+    c.wstr(race + 168, "Pattern palette");
+    const size_t overrides = c.alloc(32);
+    c.arr(race + 212, 2, overrides);
+    c.u64(overrides, 0x823234ull);
+    c.fileref(overrides + 8, 2000001);
+    c.u64(overrides + 16, 0x823235ull);
+    c.b[c.fd + 9] = 0xA3;
+    c.u64(c.fd + 10, 0x12345678AA45ull);
+
+    auto comp = parse_composite(c.b);
+    CHECK(comp.has_value());
+    const auto& r = comp->races.at(0);
+    CHECK_EQ(r.name_token, 0x12345678ABCDEFull);
+    CHECK_EQ(r.base_head_token, 0x9876543210ull);
+    CHECK_EQ(r.flags, 0x13579BDFu);
+    CHECK_EQ(r.type, 0x2468ACE0u);
+    CHECK(r.beards == (std::vector<uint64_t>{0x435432032012Full, 0x86754ull}));
+    CHECK(r.body_bone_scale_files == (std::vector<std::string>{"Average", "Thin"}));
+    CHECK_EQ(r.eye_color_palette, std::string("Eye palette"));
+    CHECK_EQ(r.hair_color_palette, std::string("Hair palette"));
+    CHECK_EQ(r.skin_color_palette, std::string("Skin palette"));
+    CHECK_EQ(r.skin_pattern_palette, std::string("Pattern palette"));
+    CHECK_EQ(r.anim_overrides.size(), size_t{2});
+    CHECK_EQ(r.anim_overrides[0].anim_role, 0x823234ull);
+    CHECK_EQ(r.anim_overrides[0].file_id, 2000001u);
+    CHECK_EQ(r.anim_overrides[1].anim_role, 0x823235ull);
+    CHECK_EQ(r.anim_overrides[1].file_id, 0u);
+    const auto& fd = r.file_data.at(kWardenToken);
+    CHECK_EQ(int(fd.flags), 0xA3);
+    CHECK_EQ(fd.anim_role_override, 0x12345678AA45ull);
+}
+
+CM_TEST(composite, reads_body_and_face_bone_params_and_morph_weights) {
+    CompositeBuilder c = one_race();
+    const size_t morphs = c.alloc(24);
+    c.u64(morphs, 0x0123456789ABCDEFull);
+    c.f32(morphs + 8, -0.75f);
+    c.u64(morphs + 12, 0x44082213ull);
+    c.f32(morphs + 20, 0.25f);
+    const size_t presets = c.alloc(48);
+    c.arr(2048 + 36, 1, presets);
+    c.arr(2048 + 80, 1, presets + 24);
+    c.arr(presets + 12, 2, morphs);  // negative self-relative pointer
+    c.arr(presets + 36, 1, morphs + 12);
+    const size_t group = c.alloc(24);
+    c.arr(presets, 1, group);
+    c.u64(group, 0x1412ull);
+    c.f32(group + 8, 0.5f);
+    const size_t sub = c.alloc(53);
+    c.arr(group + 12, 1, sub);
+    c.u64(sub, 0x35476288512ull);
+    c.b[sub + 8] = 2;
+    c.f32(sub + 9, 1.0f);
+    c.f32(sub + 13, -1.0f);
+    for (int i = 0; i < 9; ++i) c.f32(sub + 17 + 4 * i, 0.25f * i);
+
+    auto comp = parse_composite(c.b);
+    CHECK(comp.has_value());
+    const auto& r = comp->races.at(0);
+    const auto& body = r.body_bone_scales.at(0);
+    CHECK_EQ(body.groups.at(0).token, 0x1412ull);
+    CHECK_EQ(body.groups.at(0).weight, 0.5f);
+    const auto& param = body.groups.at(0).subs.at(0);
+    CHECK_EQ(param.bone, 0x35476288512ull);
+    CHECK_EQ(int(param.flag), 2);
+    CHECK_EQ(param.max, 1.0f);
+    CHECK_EQ(param.min, -1.0f);
+    CHECK(param.values == (std::array<float, 9>{0, .25f, .5f, .75f, 1, 1.25f, 1.5f, 1.75f, 2}));
+    CHECK_EQ(body.morph_weights.size(), size_t{2});
+    CHECK_EQ(body.morph_weights[0].name, 0x0123456789ABCDEFull);
+    CHECK_EQ(body.morph_weights[0].value, -0.75f);
+    CHECK_EQ(body.morph_weights[1].name, 0x44082213ull);
+    CHECK_EQ(r.face_bone_scales.at(0).morph_weights.at(0).value, 0.25f);
+
+    c.arr(presets + 12, 2, c.b.size() - 12);  // only the first weight fits
+    comp = parse_composite(c.b);
+    CHECK(comp.has_value());
+    CHECK(comp->races[0].body_bone_scales[0].morph_weights.empty());
+    CHECK_EQ(comp->races[0].body_bone_scales[0].groups.size(), size_t{1});
+    CHECK_EQ(comp->races[0].face_bone_scales[0].morph_weights.size(), size_t{1});
+    c.u64(presets + 16, 0);  // non-empty array with a null pointer
+    comp = parse_composite(c.b);
+    CHECK(comp.has_value());
+    CHECK(comp->races[0].body_bone_scales[0].morph_weights.empty());
+
+    c.u64(group + 16, 0);  // the required bone-scale groups still reject bad pointers
+    CHECK(!parse_composite(c.b).has_value());
+}
+
 CM_TEST(composite, live_sylvari_female_warden_coat) {
     const char* env = std::getenv("GW2_TEST_DAT");
     if (!env || !*env) SKIP_NO_DATA("set GW2_TEST_DAT to run against a real Gw2.dat");
@@ -175,6 +298,48 @@ CM_TEST(composite, live_sylvari_female_warden_coat) {
     CHECK_EQ(comp->race("HumanMale")->file_data.at(0x0125089844F38644ull).mesh_base, 2693820u);
     CHECK(comp->blit_sets.size() >= 4);
     CHECK_EQ(comp->blit_sets[2].name, std::string("ArmorHeavy"));
+}
+
+CM_TEST(composite, live_race_beards_animation_roles_and_morphs) {
+    const char* env = std::getenv("GW2_TEST_DAT");
+    if (!env || !*env) SKIP_NO_DATA("set GW2_TEST_DAT to run against a real Gw2.dat");
+    Gw2Dat dat;
+    load_dat_file(dat, env);
+    auto comp = parse_composite(castlemist::test::gw2::row_bytes(dat, FIXTURE_ROW(dat, kCompositeFile, "cmpc")));
+    CHECK(comp.has_value());
+    const auto* human = comp->race("HumanMale");
+    const auto* norn = comp->race("NornMale");
+    const auto* charr = comp->race("CharrFemale");
+    CHECK(human != nullptr && norn != nullptr && charr != nullptr);
+    CHECK_EQ(human->beards.size(), size_t{24});
+    CHECK_EQ(norn->beards.size(), size_t{15});
+    CHECK(charr->beards.empty());
+    CHECK_EQ(human->beards.at(0), 0x8CE09DE8ull);  // hoganfb
+    CHECK_EQ(norn->beards.at(14), 0x46A3DCBull);    // knotfb
+    CHECK_EQ(human->file_data.at(human->beards.at(0)).mesh_base, 36674u);
+    CHECK_EQ(norn->file_data.at(norn->beards.at(14)).mesh_base, 3118945u);
+    CHECK_EQ(human->eye_color_palette, std::string("Gw2.Common.Color.Eye Color Human"));
+    CHECK_EQ(norn->eye_color_palette, std::string("Gw2.Common.Color.Eye Color Norn"));
+    CHECK_EQ(norn->hair_color_palette, std::string("Gw2.Common.Color.Hair Human"));
+    CHECK_EQ(norn->skin_color_palette, std::string("Gw2.Common.Color.Skin Norn"));
+    CHECK_EQ(norn->skin_pattern_palette, std::string("Gw2.Common.Color.Tattoo Norn"));
+    CHECK_EQ(human->body_bone_scale_files.at(0), std::string("Average"));
+    CHECK_EQ(norn->body_bone_scale_files.at(0), std::string("Big"));
+    CHECK_EQ(human->anim_overrides.size(), size_t{71});
+    CHECK_EQ(norn->anim_overrides.size(), size_t{70});
+    CHECK_EQ(human->anim_overrides.at(0).anim_role, 0x822432ull);  // raidh
+    CHECK_EQ(human->anim_overrides.at(0).file_id, 1674569u);
+    CHECK_EQ(norn->anim_overrides.at(0).anim_role, 0x822432ull);
+    CHECK_EQ(norn->anim_overrides.at(0).file_id, 1674924u);
+    const auto& boot = human->file_data.at(0x1250520582ull);  // bladehib
+    CHECK_EQ(int(boot.flags), 4);
+    CHECK_EQ(boot.anim_role_override, human->anim_overrides.at(0).anim_role);
+    const auto& lips = human->face_bone_scales.at(33).morph_weights.at(0);
+    CHECK_EQ(lips.name, 0x8A11379C12Cull);  // lipswidth
+    CHECK_EQ(lips.value, -0.05f);
+    const auto& teeth = charr->body_bone_scales.at(0).morph_weights.at(0);
+    CHECK_EQ(teeth.name, 0x5D2668A14B4ull);  // teethsize
+    CHECK_EQ(teeth.value, 1.0f);
 }
 
 CM_TEST(composite, parses_skin_styles_faces_and_hair) {
@@ -230,6 +395,27 @@ CM_TEST(composite, a_bad_variants_array_leaves_the_rest_of_the_composite_intact)
     CHECK_EQ(r->skeleton_file, 31210u);
     CHECK(r->file_data.find(kWardenToken) != r->file_data.end());
     CHECK(r->variants.empty());
+}
+
+CM_TEST(composite, bad_display_pointers_leave_race_data_usable) {
+    CompositeBuilder c = one_race();
+    const size_t race = 2048;
+    c.ptr(race + 72, 1u << 20);  // eye palette
+    c.wstr(race + 132, "Hair");
+    c.arr(race + 48, 1, 1u << 20);  // body bone scale files
+    const size_t anim = c.alloc(16);
+    c.arr(race + 212, 1, anim);
+    c.ptr(anim + 8, 1u << 20);  // animation override's file reference
+
+    const auto comp = parse_composite(c.b);
+    CHECK(comp.has_value());
+    const auto* parsed = comp->race("SylvariFemale");
+    CHECK(parsed != nullptr);
+    CHECK(parsed->eye_color_palette.empty());
+    CHECK_EQ(parsed->hair_color_palette, std::string("Hair"));
+    CHECK(parsed->body_bone_scale_files.empty());
+    CHECK(parsed->anim_overrides.empty());
+    CHECK(parsed->file_data.count(kWardenToken) == 1);
 }
 
 CM_TEST(composite, a_bad_file_data_table_still_fails_the_composite) {

@@ -10,7 +10,7 @@
 # armature's joints and its body's surface. The result keeps GW2's skeleton (humanoid names, so
 # Unity's Humanoid rig maps it and the GW2 animations retarget onto it) with its rest pose moved onto
 # the avatar's joints, and:
-#   body     GW2's body parts, hair and undergarments joined into ONE object; below the neck moved
+#   body     GW2's body parts, hair, beard and undergarments joined into ONE object; below the neck moved
 #            onto the avatar's body surface, the head as GW2 has it (face keys and visemes intact);
 #            every shape key carried through; a "UVDiscard" UV map (UV1) that puts each vertex in a
 #            Poiyomi UV Tile Discard tile by body region; optionally subdivided (--subdivide)
@@ -91,7 +91,7 @@ for o in new:
         bpy.data.objects.remove(o)
 # GW2's undergarments are left out unless asked for (--keep-undergarments): an avatar textured from
 # a rip has no underwear painted where castlemist's undergarment UVs point (the petals, on Musa's)
-BODY_PARTS = ('Body', 'Hair', 'Undergarments') if A.get('keep-undergarments') else ('Body', 'Hair')
+BODY_PARTS = ('Body', 'Hair', 'Beard') + (('Undergarments',) if A.get('keep-undergarments') else ())
 for o in [o for o in gw_meshes if re.sub(r'_\d+$', '', re.sub(r'\.\d+$', '', o.name)) == 'Undergarments' and 'Undergarments' not in BODY_PARTS]:
     gw_meshes.remove(o); bpy.data.objects.remove(o)
 def kind(o):   # "Coat_5" / "Coat_5.001" -> "Coat"
@@ -322,14 +322,33 @@ if FACE_FROM_AVATAR or A.get('neutral-face'):
     for o in baked_body:
         for kb in (o.data.shape_keys.key_blocks if o.data.shape_keys else []):
             if kb.name.endswith(('+', '-')): kb.value = 0.0
+# The beard rides the head like the hair: the VRChat GLB joins it into Body (UV1 tile (3,3), see
+# BEARD_TILE below), so mark its faces here, before the reshape, or the beard is pulled onto her skin
+# (flattened onto her face with --face-from-avatar) and pushes the coat out to clear it.
+BEARD_TILE = (3, 3)
+def beard_face_mask(o):
+    me = o.data
+    if kind(o) == 'Beard': return [1] * len(me.polygons)
+    uv1 = me.uv_layers[1] if kind(o) == 'Body' and len(me.uv_layers) > 1 else None
+    if uv1 is None: return [0] * len(me.polygons)
+    col, row = BEARD_TILE
+    return [int(all(col <= uv1.data[i].uv.x < col + 1 and row <= uv1.data[i].uv.y < row + 1
+                    for i in p.loop_indices)) for p in me.polygons]
+beard_mask = {o.name: beard_face_mask(o) for o in baked_body}
+def beard_verts_of(o):
+    m = beard_mask[o.name]
+    return {i for p in o.data.polygons if m[p.index] for i in p.vertices}
+
 moved = 0
 for o in baked_body:
     if kind(o) == 'Hair':
         continue
+    skip = beard_verts_of(o)
     bm = bmesh.new(); bm.from_mesh(o.data); bm.verts.ensure_lookup_table(); bm.normal_update()
     D = field_to(bm, real_bvh, real_bm, her_h * 0.15)
     keys = o.data.shape_keys.key_blocks if o.data.shape_keys else None
     for v in o.data.vertices:
+        if v.index in skip: continue
         w = 1.0 - keep_weight(o, v)
         if w <= 0: continue
         d = D[v.index] * w
@@ -343,7 +362,13 @@ log("body reshaped onto the avatar:", moved, "verts (the head kept)")
 # the reshaped body, for the armor's clearance and the bake's cage
 new_body_bm = bmesh.new()
 for o in baked_body:
-    if kind(o) != 'Hair': new_body_bm.from_mesh(o.data)
+    if kind(o) == 'Hair': continue
+    bm_o = bmesh.new(); bm_o.from_mesh(o.data); bm_o.faces.ensure_lookup_table()
+    m = beard_mask[o.name]
+    if any(m):   # the beard is no surface the armor must clear
+        bmesh.ops.delete(bm_o, geom=[f for f in bm_o.faces if m[f.index]], context='FACES')
+    tmp = bpy.data.meshes.new('cm_clear_tmp'); bm_o.to_mesh(tmp); bm_o.free()
+    new_body_bm.from_mesh(tmp); bpy.data.meshes.remove(tmp)
 bmesh.ops.triangulate(new_body_bm, faces=new_body_bm.faces[:]); new_body_bm.verts.ensure_lookup_table(); new_body_bm.faces.ensure_lookup_table(); new_body_bm.normal_update()
 new_body_bvh = BVHTree.FromBMesh(new_body_bm)
 
@@ -486,9 +511,14 @@ for o in baked_pieces + baked_body:
 log("rest pose applied")
 
 # --- one body object ------------------------------------------------------------------------------
-for b in baked_body:   # which faces are hair, kept through the join
-    at = b.data.attributes.new('cm_hair', 'INT', 'FACE')
-    at.data.foreach_set('value', [1 if kind(b) == 'Hair' else 0] * len(b.data.polygons))
+# The VRChat GLB joins the beard into Body, with UV1 tile (3,3) marking its faces.
+# Also accept older GLBs that have a separate Beard object.
+for b in baked_body:
+    me = b.data
+    beard = beard_mask[b.name]
+    me.attributes.new('cm_beard', 'INT', 'FACE').data.foreach_set('value', beard)
+    hair = [1] * len(me.polygons) if kind(b) == 'Hair' else beard
+    me.attributes.new('cm_hair', 'INT', 'FACE').data.foreach_set('value', hair)
 body = next(b for b in baked_body if kind(b) == 'Body')
 others = [b for b in baked_body if b is not body]
 if others:
@@ -501,7 +531,7 @@ log("body joined:", len(body.data.vertices), "verts,", len(body.data.shape_keys.
 # --- --mirror-face: the face's texture mirrored left to right (Musa's rip carries her head mirrored, so
 # the split of her face markings sits on her left). The geometry stays (mirroring it would tear the head
 # from the neck): each face triangle takes its UVs from its mirror twin across the head's centre, which
-# GW2's symmetric face mesh has. The hair is left as it is (GW2's hair is not symmetric).
+# GW2's symmetric face mesh has. The hair and beard keep their own UVs.
 if A.get('mirror-face'):
     me = body.data
     hair = [0] * len(me.polygons)
@@ -569,6 +599,11 @@ REGIONS = [('head', 0, 0, None), ('chest', 1, 0, ('Chest', 'Shoulder', 'Breasts'
            ('hands', 3, 0, ('Hand', 'Thumb', 'Index', 'Middle', 'Ring', 'Little')), ('feet', 0, 1, ('Foot', 'Toes')),
            ('upperarms', 2, 1, ('UpperArm',)), ('forearms', 3, 1, ('LowerArm',)), ('shins', 0, 2, ('LowerLeg',)),
            ('belly', 1, 2, ('Spine',)), ('hips', 2, 2, ('Hips', 'Butt')), ('neck', 3, 2, ('Neck',))]
+beard_faces = body.data.attributes['cm_beard'].data
+beard_verts = {i for p in body.data.polygons if beard_faces[p.index].value for i in p.vertices}
+beard_region = len(REGIONS)
+if beard_verts:
+    REGIONS.append(('beard', *BEARD_TILE, None))
 def region_of(name):
     if name in HEAD_BONES and name != 'Neck': return 0
     for ri, (rn, c, r, pats) in enumerate(REGIONS):
@@ -581,13 +616,16 @@ for v in body.data.vertices:
     for g in v.groups:
         r = gr.get(g.group, 0); acc[r] = acc.get(r, 0.0) + g.weight
     vreg.append(max(acc, key=acc.get) if acc else 0)
-counts = [vreg.count(i) for i in range(len(REGIONS))]
+coverage_regions = [beard_region if i in beard_verts else r for i, r in enumerate(vreg)]
+counts = [coverage_regions.count(i) for i in range(len(REGIONS))]
 uvl = body.data.uv_layers
 disc = uvl.get('UVDiscard') or (uvl[1] if len(uvl) > 1 else uvl.new(name='UVDiscard'))
 disc.name = 'UVDiscard'
-for loop in body.data.loops:
-    _, c, r, _ = REGIONS[vreg[loop.vertex_index]]
-    disc.data[loop.index].uv = (c + 0.5, r + 0.5)
+for p in body.data.polygons:
+    for i in p.loop_indices:
+        region = beard_region if beard_faces[p.index].value else vreg[body.data.loops[i].vertex_index]
+        _, c, r, _ = REGIONS[region]
+        disc.data[i].uv = (c + 0.5, r + 0.5)
 uv_index = [l.name for l in uvl].index('UVDiscard')
 log("regions", {REGIONS[i][0]: counts[i] for i in range(len(REGIONS))}, "UVDiscard = UV", uv_index)
 
@@ -690,7 +728,7 @@ HIDE_AT = 0.85
 names = sorted(p for p in pieces_by if p not in NEVER_HIDE)
 rules = []
 for ri in range(1, len(REGIONS)):
-    rv = [i for i, r in enumerate(vreg) if r == ri]
+    rv = [i for i, r in enumerate(coverage_regions) if r == ri]
     if not rv: continue
     frac = lambda ps: sum(1 for i in rv if any(i in covered_by[p] for p in ps)) / len(rv)
     singles = [p for p in names if frac([p]) >= HIDE_AT]

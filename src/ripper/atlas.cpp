@@ -173,11 +173,11 @@ std::vector<size_t> armor_slots(uint8_t type) {
 size_t flag_slot(int bit) {
     if (bit >= 0 && bit <= 10) return static_cast<size_t>(bit);
     if (bit >= 11 && bit <= 14) return static_cast<size_t>(bit + 1);
-    if (bit == 16) return 11;
+    if (bit == 16) return kBeardSlot;
     return kNoSlot;
 }
 
-bool is_skin_slot(size_t slot) { return slot == kFaceSlot || slot == 11 || (slot >= 12 && slot <= 15); }
+bool is_skin_slot(size_t slot) { return slot == kFaceSlot || slot == kBeardSlot || (slot >= 12 && slot <= 15); }
 
 PieceRegions piece_regions(const composite::BlitRectSet& set, uint8_t type, uint32_t hide_flags, uint32_t skin_flags,
                            const std::vector<size_t>& lost, int tw, int th, float scale) {

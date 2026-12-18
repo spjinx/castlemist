@@ -174,7 +174,7 @@ region its meshes' UVs fall in, clipped to those rects.
 | legs body | (768,512)-(1024,768) + (896,768)-(1024,896), anchored at (768,512) |
 | face (+ eyes) | (384,512)-(768,768) |
 | hair (atlas styles) | (0,0)-(384,256) -- the helm's rect: a helm replaces hair |
-| ears | (384,0)-(512,256) |
+| ears / beard (slot 11) | (384,0)-(512,256) |
 
 Some hair styles (e.g. mesh 930141) don't use the atlas: UVs span the whole
 0..1 square with their own 512x512 texture.
@@ -293,6 +293,53 @@ the deltas at full weight in the bone's own frame -- rotation in degrees
 clamp(weight, min, max); flag bit 2 applies a left bone's deltas to its right
 twin too. Sylvari female physique 4 (index 3) = broad shoulders and arms,
 fuller hips (`ripper/physique.cpp` bakes it into the meshes and bind pose).
+
+**Additional V20 appearance fields.** Both kinds of bone-scale preset have a
+second array of packed `MorphWeight {u64 name, f32 value}` records. HumanMale
+face preset 33 includes `lipswidth = -0.05`; CharrFemale body preset 0 includes
+`teethsize = 1`. The conversion from these signed game weights to Castlemist's
+generated face sliders, and the target for `teethsize`, still need to be
+established. The `bodyBoneScaleFiles` array contains UTF-16 file names such as
+`Average` (HumanMale) and `Big` (NornMale). Its records contain no file IDs.
+Assembly uses the decoded body bone scale groups for a chosen physique.
+
+The race's `beard` array lists type-4 FileData tokens in look order. Players
+pick an index in Edit look or via `--beard N` (zero-based, `-1` for none), since
+the API data used by the Ripper has no beard selection. An NPC's variant
+component carries the token and its own dye colours. The beard defaults to the
+hair dyes where it has masks and retains its model's skin weights. Cloth-only
+beards are exported in their rest shape on `bone:Head`. Norn FileData flag 1
+matched the four cloth-only styles in the sample. The rigid binding retains
+the authored shape when cloth simulation is absent, so jaw and chin shape
+keys may leave the long beard behind. Check `santafb` with open-jaw visemes in
+VRChat before considering transfer of jaw weights from the face.
+
+A visible armor piece with `hideFlags` bit 17 hides the beard in ordinary
+combined assembly. VRChat and Blender body profiles keep the body and beard
+under armor. Beard geometry in the VRChat `Body` renderer shares the skin
+and face shape keys and has its own BodyAtlas UV Discard tile (3,3). Painted
+facial hair is part of the face texture and follows the head tile.
+
+Slot 11 holds Sylvari ears and Human/Norn beard UVs. Bit 16 maps to this
+slot, though Human ear meshes sample the face slot. Beard textures start at
+slot 11 and extend into the face slot, where the cut mask blends the facial
+hair into the face texture. Styles with only a placeholder triangle or
+quad contribute the face layer alone. Their FileData `skinFlags` vary:
+Human indices 2-5 set the face bit (0x200), while `stubbledfb` sets no bits.
+
+The `gogofb` cut mask allows some padding texels around atlas x 480-511,
+y 674-744 that the jaw-side face island samples. Check the result close up
+in the viewer on dark skin. The blend follows the authored mask pending
+an in-game comparison.
+
+The Composite preview lists the named eye, hair, skin and pattern palettes,
+bone scale file names, and each `animOverrides` role and file ID. The
+`composite-types` CLI inspector also lists the raw morph weights, FileData
+`flags` and `animRoleOverride` tokens. For example, the HumanMale `bladehib`
+entry has flags 4 and role `raidh`, which maps to animation-only MODL 1674569
+for HumanMale and 1674924 for NornMale. The flags and the role's selection and
+precedence rules are still unverified. Assembly loads clips from the existing
+race skeleton selection.
 
 **Undergarments.** What a character wears where no armor covers it is armor
 FileData by name: "underwearic" (coat slot, type 9 -- female races only) and

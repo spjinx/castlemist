@@ -2,7 +2,7 @@
 #define CASTLEMIST_RIPPER_ASSEMBLE_H
 
 // A whole character as one rigged .glb: the race skeleton with its bare body,
-// a head (face + hair + ears), every visible armor piece and the back item
+// a head (face, hair, ears and beard), every visible armor piece and the back item
 // bound to that skeleton, weapons on their holster/hand joints, and one
 // texture atlas rebuilt the way the game composites it (dyes baked in).
 // docs/superpowers/specs/2026-10-04-character-assembly-design.md
@@ -30,6 +30,7 @@ struct AssemblyOptions {
     WeaponPlacement weapons = WeaponPlacement::Stowed;
     int face = 0;        // index into the race's faces
     int hair = 0;        // index into the race's hair styles
+    int beard = -1;      // index into the race's beards; -1 = none
     int skin_style = 0;  // index into the race's bare-body styles
     /// The character creator's physique (body type): index into the race's
     /// bodyBoneScales presets (ripper/physique.h), baked into the meshes and
@@ -48,6 +49,8 @@ struct AssemblyOptions {
     /// hair colour); hair texels outside the masks keep their authored colours.
     /// None = as the texture is authored.
     std::optional<character::DyeShift> skin_tint, hair_tint, hair_tint2;
+    /// NPC beard component colours. Unset channels use the corresponding hair tint.
+    std::array<std::optional<character::DyeShift>, 2> beard_tints{};
     int ears = 0;                                // index into the race's ears
     std::optional<character::DyeShift> eye_tint;  // the iris (sylvari: the face's cut mask)
     int pattern = -1;                            // index into the race's skin patterns; -1 = none
@@ -204,15 +207,15 @@ struct CombinedPolicy {
 };
 CombinedPolicy combined_policy(const AssemblyOptions& options);
 
-enum class LookPart { Face, Hair, Ears };
+enum class LookPart { Face, Hair, Ears, Beard };
 
 /// How many physiques (character-creator body types) the manifest's race has;
 /// 0 + `*error` when the dat or its race can't be read. Opens the dat: run it
 /// off the UI thread.
 int physique_count(const character::CharacterManifest& manifest, const std::string& dat_path, std::string* error = nullptr);
 
-/// Front-view thumbnails of every face / hair style / ear option of the
-/// manifest's race: the head (face, ears, hair) in `options`' look with that
+/// Thumbnails of every face / hair style / ear / beard option of the
+/// manifest's race: the head in `options`' look with that
 /// one choice swapped, `size` px square, in option order. Empty + `*error` on
 /// failure. Slow-ish (one head build per option): run it off the UI thread.
 std::vector<ImageRgba> look_thumbnails(const character::CharacterManifest& manifest, const std::string& dat_path,

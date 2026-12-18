@@ -136,6 +136,12 @@ std::optional<NpcAssembly> npc_assembly(const NpcRecord& npc, size_t look_index,
             opt.hair = i;
         } else if (int i = index_of(race->ears, token); i >= 0) {
             opt.ears = i;
+        } else if (int i = index_of(race->beards, token); i >= 0) {
+            opt.beard = i;
+            opt.beard_tints = {};
+            if (const auto* fd = file_data(token))
+                for (size_t d = 0; d < opt.beard_tints.size(); ++d)
+                    if (fd->mask_dye[d]) opt.beard_tints[d] = tint(comp_ref.colors[d]);
         } else if (const composite::CompositeFileData* fd = file_data(token)) {
             const char* slot = slot_name(fd->type);
             if (!slot) {  // a bare-body part: the skin style covers it

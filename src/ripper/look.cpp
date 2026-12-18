@@ -67,6 +67,8 @@ void apply_look(AssemblyOptions& options, const character::CharacterLook& look, 
     const RacePalettes pal = race_palettes(race, gender);
     options.face = look.face;
     options.hair = look.hair;
+    options.beard = look.beard;
+    options.beard_tints = {};
     options.skin_tint = palette_shift(pal.skin, look.skin_color);
     options.hair_tint = palette_shift(pal.hair, look.hair_color);
     options.hair_tint2 = palette_shift(pal.hair, look.hair_color2 ? look.hair_color2 : look.hair_color);

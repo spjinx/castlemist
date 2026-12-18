@@ -789,10 +789,31 @@ CM_TEST(npc_look, maps_a_variant_to_pieces_face_hair_and_physique) {
     CHECK(a->manifest.pieces[0].status == castlemist::character::PieceStatus::Ok);
     CHECK_EQ(a->options.hair, 2);
     CHECK_EQ(a->options.face, 1);
+    CHECK_EQ(a->options.beard, -1);
     CHECK_EQ(a->options.physique, -1);  // boneScaleIndex is never applied as a physique
     bool noted = false;
     for (const std::string& n : a->notes) noted = noted || n == "physique 3: not in composite";
     CHECK(noted);
+}
+
+CM_TEST(npc_look, a_variant_component_selects_the_beard) {
+    auto c = look_composite();
+    auto& race = c.races.at(0);
+    const uint64_t beard = pack_name("beardfb");
+    race.beards = {pack_name("otherfb"), beard};
+    race.file_data[beard] = piece(beard, 4);
+    race.file_data[beard].mask_dye[0] = 123;
+    castlemist::composite::VariantComponent component;
+    component.token = beard;
+    component.colors[0] = {90, 87, 18, 34, 175};
+    component.colors[1] = component.colors[0];  // no corresponding mask
+    race.variants.at(0).components.push_back(component);
+    auto a = npc_assembly(look_npc("humanfemale", "banditvar"), 0, c);
+    CHECK(a.has_value());
+    CHECK_EQ(a->options.beard, 1);
+    CHECK(a->options.beard_tints[0].has_value());
+    CHECK_FALSE(a->options.beard_tints[1].has_value());
+    CHECK_EQ(a->manifest.pieces.size(), size_t{1});  // the beard is assembled with the head
 }
 
 // 2026-11-02: the Mad Prince look (NPC 23542) has its only helm, "madprinceih" (horns, mohawk, face paint), as a

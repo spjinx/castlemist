@@ -1,7 +1,7 @@
 #ifndef CASTLEMIST_CHARACTER_LOOK_STORE_H
 #define CASTLEMIST_CHARACTER_LOOK_STORE_H
 
-// Per-character look presets -- the face, hair style and colours the GW2 API
+// Per-character look presets -- the face, hair style, beard and colours the GW2 API
 // does not expose -- kept in a plain-text JSON file beside the castlemist
 // checkout (git-ignored), keyed by character name:
 //   {"looks": {"Musa Blossom": {"face": 3, "hair": 12, "skin_color": 1048, ...}}}
@@ -32,6 +32,7 @@ struct CharacterLook {
     /// Face-detail sliders (ripper/face_morphs.h names, e.g. "Jaw Width") ->
     /// 0..1, 0.5 = the middle tick; missing = 0.5.
     std::map<std::string, float> sliders;
+    int beard = -1;             // index into the race's beards; -1 = none
 
     bool operator==(const CharacterLook&) const = default;
 };

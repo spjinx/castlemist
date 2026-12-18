@@ -89,6 +89,17 @@ Gw2Dat& shared_dat() {
     return dat;
 }
 
+CM_TEST(dat, composite_preview_lists_animation_overrides) {
+    auto& dat = shared_dat();
+    const auto entry = extract_entry(dat, FIXTURE_ROW(dat, 154681, "cmpc"));
+    CHECK(entry.kind == PreviewKind::Text);
+    CHECK(entry.text_preview.find(L"HumanMale  |") != std::wstring::npos);
+    CHECK(entry.text_preview.find(L"NornMale  |") != std::wstring::npos);
+    CHECK(entry.text_preview.find(L"0x822432 -> 1674569") != std::wstring::npos);
+    CHECK(entry.text_preview.find(L"0x822432 -> 1674924") != std::wstring::npos);
+    CHECK(entry.text_preview.find(L"Pattern palette: Gw2.Common.Color.Tattoo Norn") != std::wstring::npos);
+}
+
 /// Model extraction needs `gw2_packfile.json`; see gw2_fixture.h for where it is looked for.
 using castlemist::test::gw2::ensure_template;
 

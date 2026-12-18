@@ -34,10 +34,12 @@ struct BlitRectSet {
     std::vector<uint8_t> rect_index;  // rectIndex: one byte per entry (meaning being decoded, 2026-11-02)
 };
 
-/// One armor appearance for one race/gender. fileIds are 0 when unset.
+/// One appearance component for one race/gender. fileIds are 0 when unset.
 struct CompositeFileData {
     uint64_t token = 0;
     uint8_t type = 0;  // piece kind: 8 boots, 9 coat, 10 gloves, 11 helm, 12 leggings, 13 aquatic helm, 14 shoulders
+    uint8_t flags = 0;
+    uint64_t anim_role_override = 0;
     uint32_t mesh_base = 0, mesh_overlap = 0;
     std::array<uint32_t, 4> mask_dye{};  // dye channel 1..4 masks
     uint32_t mask_cut = 0, texture_base = 0, texture_normal = 0;
@@ -61,10 +63,15 @@ struct BoneScaleGroup {
     float weight = 0;
     std::vector<BoneScaleSub> subs;
 };
+struct MorphWeight {
+    uint64_t name = 0;
+    float value = 0;
+};
+
 /// A physique (bodyBoneScales) or face (faceBoneScales) preset.
 struct BoneScalePreset {
     std::vector<BoneScaleGroup> groups;
-    uint32_t second_count = 0;  // the record's second array (unknown), its length
+    std::vector<MorphWeight> morph_weights;
 };
 
 /// A variant colour (PackCompositeColorV20): five bytes.
@@ -72,7 +79,7 @@ struct VariantColor {
     uint8_t brightness = 0, contrast = 0, hue = 0, saturation = 0, lightness = 0;
 };
 struct VariantComponent {
-    uint64_t token = 0;  // a FileData / face / hair / ears token
+    uint64_t token = 0;  // a FileData / face / hair / ears / beard token
     std::array<VariantColor, 4> colors{};
 };
 /// A race's variant: an NPC look preset (token = the look name, 5-bit packed).
@@ -84,8 +91,15 @@ struct CompositeVariant {
     uint32_t skin_index = 0, skin_style = 0;
 };
 
+struct AnimOverride {
+    uint64_t anim_role = 0;
+    uint32_t file_id = 0;
+};
+
 struct CompositeRace {
     std::string name;  // "SylvariFemale" = API race + gender; also NPC variants ("CreatureCM", ...)
+    uint64_t name_token = 0, base_head_token = 0;
+    uint32_t flags = 0, type = 0;
     uint32_t skeleton_file = 0;
     std::unordered_map<uint64_t, CompositeFileData> file_data;  // keyed by token
     /// Bare-body sets: {chest, feet, hands, legs} tokens into file_data (types 0-3).
@@ -93,15 +107,19 @@ struct CompositeRace {
     std::vector<uint64_t> faces;        // type 5 entries (face + eyes)
     std::vector<uint64_t> hair_styles;  // type 6 entries
     std::vector<uint64_t> ears;         // type 7 entries
+    std::vector<uint64_t> beards;       // type 4 entries
+    std::string eye_color_palette, hair_color_palette, skin_color_palette, skin_pattern_palette;
     /// Skin patterns (sylvari patterns, norn tattoos, ...): per pattern one
     /// greyscale mask fileId per bare part, each in that part's own texture
     /// space -- {chest, face, feet, hands, legs, ears}.
     std::vector<std::array<uint32_t, 6>> skin_patterns;
     /// Physiques (the character creator's body types) and face presets.
     std::vector<BoneScalePreset> body_bone_scales, face_bone_scales;
+    std::vector<std::string> body_bone_scale_files;  // template fileName strings
     /// NPC look presets (raceSexData[].variants) and the race token they refer to.
     uint64_t variant_ref_race = 0;
     std::vector<CompositeVariant> variants;
+    std::vector<AnimOverride> anim_overrides;
 };
 
 /// The undergarments every race wears where it has no armor: FileData named
@@ -120,7 +138,7 @@ struct Composite {
 
 /// Parses the decompressed Composite packfile. nullopt if it isn't one or any
 /// pointer/array falls outside the buffer.
-std::optional<Composite> parse_composite(std::span<const uint8_t> decompressed);
+std::optional<Composite> parse_composite(std::span<const uint8_t> decompressed, std::string* error = nullptr);
 
 } // namespace castlemist::composite
 

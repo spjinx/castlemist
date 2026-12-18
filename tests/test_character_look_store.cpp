@@ -37,6 +37,7 @@ CM_TEST(look_store, round_trips_per_character) {
     fs::path f = scratch("roundtrip") / "character_looks.json";
     LookStore s;
     CharacterLook musa{3, 12, 1048, 2001, 0};
+    musa.beard = 4;
     s.set("Musa Blossom", musa);
     s.set("Other", CharacterLook{1, 2, 3, 4, 5});
     std::string err;
@@ -47,6 +48,17 @@ CM_TEST(look_store, round_trips_per_character) {
     CHECK_EQ(t.get("Other")->hair_color2, 5u);
     CHECK(t.remove("Other"));
     CHECK(!t.get("Other").has_value());
+}
+
+CM_TEST(look_store, a_look_saved_before_beards_defaults_to_none) {
+    fs::path f = scratch("legacy_beard") / "legacy.json";
+    { std::ofstream o(f); o << R"({"looks":{"Synthetic":{"face":3,"hair":12}}})"; }
+    LookStore s;
+    std::string err;
+    CHECK(s.load(f, &err));
+    CHECK(s.get("Synthetic").has_value());
+    CHECK_EQ(s.get("Synthetic")->beard, -1);
+    CHECK_EQ(s.get("Synthetic")->hair, 12);
 }
 
 CM_TEST(look_store, malformed_file_is_rejected_and_keeps_the_store) {

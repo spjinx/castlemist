@@ -18,7 +18,7 @@ namespace castlemist::ripper {
 
 /// The Composite file: the index entry with container "cmpc" when an index DB
 /// is open, else fileId 154681. nullopt if missing or unparsable.
-std::optional<composite::Composite> load_composite(Gw2Dat& dat);
+std::optional<composite::Composite> load_composite(Gw2Dat& dat, std::string* error = nullptr);
 
 struct CharacterExportReport {
     std::vector<std::pair<std::string, PieceExportResult>> pieces;  // (slot, result), manifest order

@@ -34,7 +34,7 @@ namespace rp = castlemist::ripper;
 
 constexpr UINT WM_APP_LOOK_THUMBS = WM_APP + 10;
 constexpr UINT WM_APP_LOOK_PHYSIQUES = WM_APP + 12;  // wparam: the race's physique count
-constexpr UINT_PTR ID_LK_TAB0 = 2300;  // .. +4: Face, Hair, Ears, Pattern, Face details
+constexpr UINT_PTR ID_LK_TAB0 = 2300;  // one per look tab
 constexpr UINT_PTR ID_LK_SLIDER0 = 2340;  // .. one per face slider
 constexpr UINT_PTR ID_LK_GRID = 2310;
 constexpr UINT_PTR ID_LK_SWATCH0 = 2320;  // .. +5: skin, hair, hair 2, eyes, pattern, glow
@@ -44,7 +44,8 @@ constexpr UINT_PTR ID_LK_CLOSE = 2332;
 constexpr UINT_PTR ID_LK_PHYSIQUE = 2333;
 constexpr int kThumb = 112;
 constexpr int kColours = 6;
-const wchar_t* const kTabNames[5] = {L"Face", L"Hair", L"Ears", L"Pattern", L"Face details"};
+constexpr int kPatternTab = 3, kFaceDetailsTab = 4, kBeardTab = 5, kTabCount = 6;
+const wchar_t* const kTabNames[kTabCount] = {L"Face", L"Hair", L"Ears", L"Pattern", L"Face details", L"Beard"};
 const wchar_t* const kColourNames[kColours] = {L"Skin", L"Hair", L"Hair 2", L"Eyes", L"Pattern", L"Glow"};
 
 struct Thumbs {
@@ -57,7 +58,7 @@ struct Thumbs {
 
 struct LookUi {
     HWND wnd = nullptr, grid = nullptr, status = nullptr, glow = nullptr, palette = nullptr, physique = nullptr;
-    HWND tabs[5]{}, swatches[kColours]{}, names[kColours]{};
+    HWND tabs[kTabCount]{}, swatches[kColours]{}, names[kColours]{};
     HWND sliders_panel = nullptr;  // the Face details tab
     std::vector<HWND> sliders;
     ch::CharacterManifest manifest;
@@ -126,9 +127,10 @@ void refresh_colours() {
 std::string thumbs_key(int tab) {
     const ch::CharacterLook& l = g_lk->look;
     char k[256];
-    std::snprintf(k, sizeof k, "%d|%d|%d|%d|%u|%u|%u|%u|%d|%u", tab, tab == 0 ? -1 : l.face, tab == 1 ? -1 : l.hair,
+    std::snprintf(k, sizeof k, "%d|%d|%d|%d|%u|%u|%u|%u|%d|%u|%d", tab, tab == 0 ? -1 : l.face, tab == 1 ? -1 : l.hair,
                   tab == 2 ? -1 : l.ears, l.skin_color, l.hair_color, l.hair_color2, l.eye_color,
-                  tab == 3 ? -1 : l.pattern, l.pattern_color);
+                  tab == kPatternTab ? -1 : l.pattern, l.pattern_color,
+                  (tab == kBeardTab || tab == kPatternTab) ? -1 : l.beard);
     return k;
 }
 
@@ -153,9 +155,19 @@ HBITMAP to_bitmap(const rp::ImageRgba& im) {
     return b;
 }
 
-int selected_index() {
-    const ch::CharacterLook& l = g_lk->look;
-    return g_lk->tab == 0 ? l.face : g_lk->tab == 1 ? l.hair : g_lk->tab == 2 ? l.ears : l.pattern;
+int& selected_index() {
+    ch::CharacterLook& l = g_lk->look;
+    switch (g_lk->tab) {
+    case 0: return l.face;
+    case 1: return l.hair;
+    case 2: return l.ears;
+    case kBeardTab: return l.beard;
+    default: return l.pattern;
+    }
+}
+
+bool grid_has_none() {
+    return g_lk->tab == kPatternTab || g_lk->tab == kBeardTab;
 }
 
 void start_thumbs() {
@@ -177,8 +189,10 @@ void start_thumbs() {
     rp::AssemblyOptions opt;
     if (!content_map_building() && content_map_current())
         rp::apply_look(opt, g_lk->look, g_lk->manifest.race, g_lk->manifest.gender);
-    else
+    else {
         opt.face = g_lk->look.face, opt.hair = g_lk->look.hair, opt.ears = g_lk->look.ears;
+        opt.beard = g_lk->look.beard;
+    }
     opt.glow_rgb.reset();
     const auto skin = swatch_of(0, g_lk->look.skin_color).value_or(std::array<uint8_t, 3>{190, 160, 120});
     const auto pattern = swatch_of(4, g_lk->look.pattern_color).value_or(std::array<uint8_t, 3>{40, 70, 40});
@@ -187,13 +201,13 @@ void start_thumbs() {
     std::thread([req, tab, key, opt, skin, pattern, wnd, manifest = g_lk->manifest, dat = g_lk->dat_path]() {
         auto* r = new Thumbs{req, tab, key, {}, {}};
         try {
-            if (tab == 3)
+            if (tab == kPatternTab)
                 r->images = rp::pattern_thumbnails(manifest, dat, skin, pattern, kThumb * 2, &r->error);
-            else
-                r->images = rp::look_thumbnails(manifest, dat,
-                                                tab == 0 ? rp::LookPart::Face : tab == 1 ? rp::LookPart::Hair
-                                                                                         : rp::LookPart::Ears,
-                                                opt, kThumb, &r->error);
+            else {
+                const rp::LookPart part = tab == 0 ? rp::LookPart::Face : tab == 1 ? rp::LookPart::Hair
+                                                       : tab == 2 ? rp::LookPart::Ears : rp::LookPart::Beard;
+                r->images = rp::look_thumbnails(manifest, dat, part, opt, kThumb, &r->error);
+            }
         } catch (const std::exception& e) {
             r->error = e.what();
         }
@@ -213,7 +227,9 @@ void on_thumbs(std::unique_ptr<Thumbs> r) {
     if (r->tab == g_lk->tab && r->key == thumbs_key(g_lk->tab)) {
         g_lk->shown_key = r->key;
         InvalidateRect(g_lk->grid, nullptr, TRUE);
-        set_status(L"Pick a " + std::wstring(kTabNames[g_lk->tab]) + L". Colours are on the right.");
+        set_status(r->tab == kBeardTab && r->images.empty()
+                       ? L"This race has no beard options."
+                       : L"Pick a " + std::wstring(kTabNames[g_lk->tab]) + L". Colours are on the right.");
     } else {
         start_thumbs();  // the look changed meanwhile
     }
@@ -222,12 +238,12 @@ void on_thumbs(std::unique_ptr<Thumbs> r) {
 // ---- the picture grid -------------------------------------------------------------
 
 struct Cell { int w, h; };
-Cell cell_size() { return g_lk->tab == 3 ? Cell{kThumb * 2 + 8, kThumb + 26} : Cell{kThumb + 8, kThumb + 26}; }
+Cell cell_size() { return g_lk->tab == kPatternTab ? Cell{kThumb * 2 + 8, kThumb + 26} : Cell{kThumb + 8, kThumb + 26}; }
 
 int grid_count() {
     auto it = g_lk->bitmaps.find(g_lk->shown_key);
     const int n = it == g_lk->bitmaps.end() ? 0 : static_cast<int>(it->second.size());
-    return g_lk->tab == 3 ? n + 1 : n;  // patterns: a "None" cell first
+    return grid_has_none() ? n + 1 : n;
 }
 
 int grid_cols() {
@@ -258,7 +274,7 @@ LRESULT CALLBACK GridProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) {
         FillRect(dc, &cr, GetSysColorBrush(COLOR_APPWORKSPACE));
         update_scroll();
         auto it = g_lk->bitmaps.find(g_lk->shown_key);
-        if (it == g_lk->bitmaps.end()) {
+        if (it == g_lk->bitmaps.end() && !grid_has_none()) {
             SetBkMode(dc, TRANSPARENT);
             DrawTextW(dc, L"Rendering...", -1, &cr, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
             EndPaint(hwnd, &ps);
@@ -272,11 +288,12 @@ LRESULT CALLBACK GridProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) {
         for (int i = 0; i < n; ++i) {
             const int x = (i % cols) * c.w + 4, y = (i / cols) * c.h + 4 - g_lk->scroll;
             if (y + c.h < 0 || y > cr.bottom) continue;
-            const int option = g_lk->tab == 3 ? i - 1 : i;  // patterns: -1 = none
+            const int option = grid_has_none() ? i - 1 : i;
             RECT img{x, y, x + c.w - 8, y + c.h - 26};
-            if (g_lk->tab == 3 && i == 0) {
+            if (option < 0) {
                 FillRect(dc, &img, GetSysColorBrush(COLOR_BTNFACE));
-                DrawTextW(dc, L"No pattern", -1, &img, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+                DrawTextW(dc, g_lk->tab == kBeardTab ? L"No beard" : L"No pattern", -1, &img,
+                          DT_CENTER | DT_VCENTER | DT_SINGLELINE);
             } else {
                 HBITMAP b = it->second[static_cast<size_t>(option)];
                 BITMAP bm{};
@@ -331,11 +348,11 @@ LRESULT CALLBACK GridProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) {
         const int col = GET_X_LPARAM(lparam) / c.w, row = (GET_Y_LPARAM(lparam) + g_lk->scroll) / c.h;
         const int i = row * grid_cols() + col;
         if (col >= grid_cols() || i >= grid_count()) return 0;
-        const int option = g_lk->tab == 3 ? i - 1 : i;
-        ch::CharacterLook& l = g_lk->look;
-        (g_lk->tab == 0 ? l.face : g_lk->tab == 1 ? l.hair : g_lk->tab == 2 ? l.ears : l.pattern) = option;
+        const int option = grid_has_none() ? i - 1 : i;
+        selected_index() = option;
         InvalidateRect(hwnd, nullptr, FALSE);
-        set_status(option < 0 ? L"No pattern - Save look to keep it."
+        set_status(option < 0 ? (g_lk->tab == kBeardTab ? L"No beard - Save look to keep it."
+                                                    : L"No pattern - Save look to keep it.")
                               : std::wstring(kTabNames[g_lk->tab]) + L" " + std::to_wstring(option + 1) +
                                     L" - Save look to keep it.");
         return 0;
@@ -507,10 +524,10 @@ void save_look() {
 }
 
 void select_tab(int tab) {
-    for (int i = 0; i < 5; ++i) SendMessageW(g_lk->tabs[i], BM_SETCHECK, i == tab ? BST_CHECKED : BST_UNCHECKED, 0);
-    ShowWindow(g_lk->sliders_panel, tab == 4 ? SW_SHOW : SW_HIDE);
-    ShowWindow(g_lk->grid, tab == 4 ? SW_HIDE : SW_SHOW);
-    if (tab == 4) {
+    for (int i = 0; i < kTabCount; ++i) SendMessageW(g_lk->tabs[i], BM_SETCHECK, i == tab ? BST_CHECKED : BST_UNCHECKED, 0);
+    ShowWindow(g_lk->sliders_panel, tab == kFaceDetailsTab ? SW_SHOW : SW_HIDE);
+    ShowWindow(g_lk->grid, tab == kFaceDetailsTab ? SW_HIDE : SW_SHOW);
+    if (tab == kFaceDetailsTab) {
         set_status(L"Face details become blend shapes (shape keys) on the export; these set their starting values.");
         return;
     }
@@ -526,7 +543,7 @@ LRESULT CALLBACK LookWndProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) 
     switch (msg) {
     case WM_COMMAND: {
         const UINT_PTR id = LOWORD(wparam);
-        if (id >= ID_LK_TAB0 && id < ID_LK_TAB0 + 5) select_tab(static_cast<int>(id - ID_LK_TAB0));
+        if (id >= ID_LK_TAB0 && id < ID_LK_TAB0 + kTabCount) select_tab(static_cast<int>(id - ID_LK_TAB0));
         else if (id >= ID_LK_SWATCH0 && id < ID_LK_SWATCH0 + kColours) open_palette(static_cast<int>(id - ID_LK_SWATCH0));
         else if (id == ID_LK_PHYSIQUE && HIWORD(wparam) == CBN_SELCHANGE) {
             // Item 0 = not set (the models as they come), then Physique 1..N.
@@ -635,7 +652,7 @@ void open_look_dialog(HWND owner, const castlemist::character::CharacterManifest
         SendMessageW(c, WM_SETFONT, reinterpret_cast<WPARAM>(font), TRUE);
         return c;
     };
-    for (int i = 0; i < 5; ++i)
+    for (int i = 0; i < kTabCount; ++i)
         g_lk->tabs[i] = mk(L"BUTTON", kTabNames[i], BS_AUTORADIOBUTTON | BS_PUSHLIKE | (i == 0 ? WS_GROUP : 0),
                            10 + i * 92, 10, 88, 28, ID_LK_TAB0 + static_cast<UINT_PTR>(i));
     g_lk->grid = mk(L"Gw2LookGridWnd", L"", WS_VSCROLL | WS_BORDER | WS_TABSTOP, 10, 46, 690, H - 150, ID_LK_GRID);

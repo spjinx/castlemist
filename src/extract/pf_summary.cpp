@@ -5,13 +5,43 @@
 
 #include <algorithm>
 #include <cstring>
+#include <sstream>
 #include <unordered_map>
 
 #include "castlemist/core/packfile.h"
+#include "castlemist/core/text.h"
+#include "castlemist/format/composite.h"
 #include "castlemist/format/strs_keys.h"
 #include "castlemist/format/strs_view.h"
 
 namespace castlemist::extract {
+
+std::wstring parse_composite_summary(const std::vector<uint8_t>& d) {
+    auto comp = composite::parse_composite(d);
+    if (!comp) return {};
+
+    std::wostringstream out;
+    out << L"GW2 character composite (cmpc / PackCompositeV20)\r\n";
+    for (const auto& race : comp->races) {
+        out << L"\r\n" << core::from_ascii(race.name)
+            << L"  |  Skeleton fileId " << race.skeleton_file << L"  |  "
+            << race.beards.size() << L" beards\r\n"
+            << L"  Eye palette: " << core::from_ascii(race.eye_color_palette) << L"\r\n"
+            << L"  Hair palette: " << core::from_ascii(race.hair_color_palette) << L"\r\n"
+            << L"  Skin palette: " << core::from_ascii(race.skin_color_palette) << L"\r\n"
+            << L"  Pattern palette: " << core::from_ascii(race.skin_pattern_palette) << L"\r\n";
+        if (!race.body_bone_scale_files.empty()) {
+            out << L"  Body bone scale files\r\n";
+            for (const auto& file : race.body_bone_scale_files) out << L"    " << core::from_ascii(file) << L"\r\n";
+        }
+        if (!race.anim_overrides.empty()) {
+            out << L"  Animation overrides (role token -> fileId)\r\n";
+            for (const auto& anim : race.anim_overrides)
+                out << L"    0x" << std::hex << anim.anim_role << std::dec << L" -> " << anim.file_id << L"\r\n";
+        }
+    }
+    return out.str();
+}
 
 // ---- eula / ABIX(BIDX) / CSCN / text-pack summaries -----------------------
 // These PF packfiles aren't renderable assets, but their small structs decode

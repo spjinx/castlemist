@@ -203,7 +203,7 @@ json research_manifest(const character::CharacterManifest& manifest, bool identi
 json research_cli_record(const std::map<std::string, std::string>& args, bool identity) {
     static const std::set<std::string> kBools = {"combined", "metres",   "aquatic",        "no-morphs",
                                                  "no-look",  "animations", "research",     "record-identity"};
-    static const std::set<std::string> kInts = {"face",       "hair",          "ears",        "pattern",
+    static const std::set<std::string> kInts = {"face",       "hair",          "beard",       "ears",        "pattern",
                                                 "physique",   "skin-color",    "hair-color",  "hair-color2",
                                                 "eye-color",  "pattern-color", "glow-color"};
     static const std::set<std::string> kFiles = {"manifest", "dat", "out", "index", "cmap"};
@@ -261,6 +261,7 @@ json research_look_record(const character::CharacterLook& look, bool saved) {
     json j{{"saved", saved},
            {"face", look.face},
            {"hair", look.hair},
+           {"beard", look.beard},
            {"skin_color", look.skin_color},
            {"hair_color", look.hair_color},
            {"hair_color2", look.hair_color2},
@@ -378,7 +379,7 @@ json research_sidecar(const ModelPreview& model, const AssemblyOptions& opt, con
     size_t sliders_withheld = 0;
     const json sliders = known_sliders(opt.face_sliders, sliders_withheld);
     j["options"] = {{"research", opt.research},     {"weapons", to_string(opt.weapons)},
-                    {"face", opt.face},             {"hair", opt.hair},
+                    {"face", opt.face},             {"hair", opt.hair}, {"beard", opt.beard},
                     {"skinStyle", opt.skin_style},  {"ears", opt.ears},
                     {"pattern", opt.pattern},       {"physique", opt.physique},
                     {"metres", opt.metres},         {"aquatic", opt.aquatic},

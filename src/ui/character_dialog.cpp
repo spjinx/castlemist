@@ -463,8 +463,10 @@ void assemble_character_glb() {
         if (store.load(ch::default_look_file(), &err)) look = store.get(manifest.name).value_or(ch::CharacterLook{});
         if (!content_map_building() && content_map_current())
             castlemist::ripper::apply_look(opt, look, manifest.race, manifest.gender);
-        else
+        else {
             opt.face = look.face, opt.hair = look.hair, opt.ears = look.ears, opt.pattern = look.pattern;
+            opt.beard = look.beard;
+        }
     }
     ++g_ch_request;
     set_busy(true);
@@ -521,6 +523,10 @@ void export_vrchat() {
         if (store.load(ch::default_look_file(), &err)) look = store.get(manifest.name).value_or(ch::CharacterLook{});
         if (!content_map_building() && content_map_current())
             castlemist::ripper::apply_look(opt, look, manifest.race, manifest.gender);
+        else {
+            opt.face = look.face, opt.hair = look.hair, opt.ears = look.ears, opt.pattern = look.pattern;
+            opt.beard = look.beard;
+        }
     }
     ++g_ch_request;
     set_busy(true);

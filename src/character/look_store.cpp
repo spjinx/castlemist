@@ -39,6 +39,7 @@ bool LookStore::load(const fs::path& file, std::string* error) {
         CharacterLook look;
         look.face = l.value("face", 0);
         look.hair = l.value("hair", 0);
+        look.beard = l.value("beard", -1);
         look.skin_color = l.value("skin_color", 0u);
         look.hair_color = l.value("hair_color", 0u);
         look.hair_color2 = l.value("hair_color2", 0u);
@@ -63,6 +64,7 @@ bool LookStore::save(const fs::path& file, std::string* error) const {
     for (const auto& [name, l] : looks_)
         looks[name] = {{"face", l.face},
                        {"hair", l.hair},
+                       {"beard", l.beard},
                        {"skin_color", l.skin_color},
                        {"hair_color", l.hair_color},
                        {"hair_color2", l.hair_color2},

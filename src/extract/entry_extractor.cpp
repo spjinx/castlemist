@@ -419,6 +419,7 @@ ExtractedEntry decompress_raw_entry(std::vector<uint8_t> raw_bytes, uint16_t com
         if      (castlemist::core::is_packfile(dec, "eula")) summary = parse_eula_summary(dec);
         else if (castlemist::core::is_packfile(dec, "ABIX")) summary = parse_abix_summary(dec);
         else if (castlemist::core::is_packfile(dec, "CSCN")) summary = parse_cscn_summary(dec);
+        else if (castlemist::core::is_packfile(dec, "cmpc")) summary = parse_composite_summary(dec);
         else if (castlemist::core::is_packfile(dec, "txtm") || castlemist::core::is_packfile(dec, "txtv") || castlemist::core::is_packfile(dec, "txtV"))
             summary = parse_textpack_summary(dec, dat_path);
         if (!summary.empty()) {

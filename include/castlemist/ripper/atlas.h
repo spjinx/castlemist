@@ -96,9 +96,10 @@ void blit(ImageRgba& atlas, const ImageRgba& tex, const AtlasRegion& region, flo
           BlitMode mode = BlitMode::Replace);
 
 /// The blit set's slot that holds the face (rectIndex order: coat, leggings, ?, boots, gloves, ?, helm, aquatic
-/// helm, shoulders, face, hair, ears, then chest / feet / hands / legs skin; matched 2026-11-02 against the rects
-/// measured in section 3 of docs/research/gw2-armor-skins-and-dyes.md).
+/// helm, shoulders, face, hair, ears/beard, then chest / feet / hands / legs skin; see the measured rects in
+/// docs/research/gw2-armor-skins-and-dyes.md). Human ear geometry samples the face slot.
 constexpr size_t kFaceSlot = 9;
+constexpr size_t kBeardSlot = 11;
 /// fileData skinFlags / hideFlags bits (same layout: 9 face, 10 hair, 11 chest, 12 feet, 13 hands, 14 legs).
 constexpr uint32_t kSkinFlagFace = 0x200;
 constexpr uint32_t kHideFlagHair = 0x400;
@@ -114,10 +115,11 @@ constexpr size_t kNoSlot = static_cast<size_t>(-1);
 std::vector<size_t> armor_slots(uint8_t type);
 
 /// The slot a hideFlags / skinFlags bit names: bits 0..10 are slots 0..10, 11..14 the chest / feet / hands /
-/// legs skin (slots 12..15), 16 the ears (slot 11). kNoSlot for any other bit.
+/// legs skin (slots 12..15), 16 the ears/beard slot (11).
+/// Bit 17 hides beard geometry without naming an atlas slot. kNoSlot for any other bit.
 size_t flag_slot(int bit);
 
-/// Face, ears and the bare body: slots a piece paints only through its cut mask.
+/// Face, ears/beard and the bare body: slots a piece can paint as skin.
 bool is_skin_slot(size_t slot);
 
 struct PieceRegions {

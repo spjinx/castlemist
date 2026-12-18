@@ -239,11 +239,8 @@ std::unique_ptr<Context> open_context(const CharacterManifest& manifest, const s
         rep.error = std::string("cannot open the dat: ") + e.what();
         return nullptr;
     }
-    std::optional<composite::Composite> comp = load_composite(ctx->dat);
-    if (!comp) {
-        rep.error = "Composite file not found in this dat (open the index DB, or rebuild it)";
-        return nullptr;
-    }
+    std::optional<composite::Composite> comp = load_composite(ctx->dat, &rep.error);
+    if (!comp) return nullptr;
     ctx->comp = std::move(*comp);
     ctx->race_key = manifest.race + manifest.gender;
     ctx->race = ctx->comp.race(ctx->race_key);
@@ -326,12 +323,13 @@ struct Selection {
 // VRChat: a bare-body part stays (nothing is dropped under armor) and gets a
 // UV1 tile for Poiyomi's UV Tile Discard -- tiles count from the bottom-left,
 // (0,0) (1,0) (2,0) (3,0), then the row above: head and everything else (0,0),
-// chest (1,0), legs (2,0), hands (3,0), feet (0,1), undergarments (1,1). glTF's V runs down (Blender
-// and Unity flip it on import), so a tile row up is a V step down here.
+// chest (1,0), legs (2,0), hands (3,0), feet (0,1), undergarments (1,1), beard (3,3).
+// glTF's V runs down (Blender and Unity flip it on import), so a tile row up is a V step down here.
 void vrchat_body_part(ModelPreview& out, size_t first, const std::string& part, const std::set<std::string>&) {
     struct Info { const char* part; float tu, tv; };
     static const Info kParts[] = {{"body chest", 1, 0},      {"body legs", 2, 0},           {"body hands", 3, 0},
-                                  {"body feet", 0, 1},       {"undergarment top", 1, 1},    {"undergarment bottom", 1, 1}};
+                                  {"body feet", 0, 1},       {"undergarment top", 1, 1},    {"undergarment bottom", 1, 1},
+                                  {"beard", 3, 3}};
     float tu = 0, tv = 0;
     for (const Info& i : kParts)
         if (part == i.part) tu = i.tu, tv = i.tv;
@@ -418,6 +416,16 @@ ModelPreview build(Context& ctx, const CharacterManifest& manifest, const Assemb
         // (hideFlags 0) leaves his mohawk; hoods and helmets carry the hair bit.
         if (sel.hair_under_helm_scalp_only && sel.hair_hidden && !parts.empty() && parts.back().name == "hair")
             parts.back().scalp_only = true;
+        if (opt.beard != -1) {
+            if (opt.beard < 0 || static_cast<size_t>(opt.beard) >= race->beards.size()) {
+                report("beard", "dropped", "index " + std::to_string(opt.beard) + " of " +
+                       std::to_string(race->beards.size()), 0);
+            } else if (const auto* fd = ctx.entry(race->beards[static_cast<size_t>(opt.beard)])) {
+                parts.push_back(Part{"beard", fd, nullptr, true, false, {}});
+            } else {
+                report("beard", "dropped", "no appearance for index " + std::to_string(opt.beard), 0);
+            }
+        }
     }
     // The undergarments (a top for female races, a bottom for all): where no
     // coat / leggings covers them, as in game -- and always when nothing is
@@ -480,6 +488,22 @@ ModelPreview build(Context& ctx, const CharacterManifest& manifest, const Assemb
             p.keep_mesh = false;
             for (const Part& q : parts)
                 if (q.fd == by && q.piece) p.hidden_reason = "under the " + q.piece->slot + " (its hideFlags)";
+        }
+    }
+
+    // A visible piece can hide facial hair independently of the scalp hair.
+    // Scalp trimming uses the worn kit; a piece hidden by the kit cannot hide the beard.
+    constexpr uint32_t kHideFlagBeard = 1u << 17;
+    if (sel.hide_body_under_armor) {
+        const auto beard = std::find_if(parts.begin(), parts.end(), [](const Part& p) { return p.name == "beard"; });
+        if (beard != parts.end()) {
+            const auto cover = std::find_if(parts.begin(), parts.end(), [](const Part& p) {
+                return p.piece && p.keep_mesh && (p.fd->hide_flags & kHideFlagBeard);
+            });
+            if (cover != parts.end()) {
+                report(beard->name, "hidden", "under the " + cover->piece->slot + " (its hideFlags)", beard->fd->mesh_base);
+                parts.erase(beard);
+            }
         }
     }
 
@@ -642,6 +666,28 @@ ModelPreview build(Context& ctx, const CharacterManifest& manifest, const Assemb
             report(part.name, "dropped", "model failed to load", part.fd->mesh_base);
             continue;
         }
+        const bool beard = part.name == "beard";
+        if (beard && model->meshes.empty()) {
+            report(part.name, "dropped", "model has no meshes", part.fd->mesh_base);
+            continue;
+        }
+        if (beard) {
+            // Cloth-only beards (e.g. Norn santafb) have no skinned surface to borrow weights from.
+            // Keep their rest shape on the head joint when the cloth simulation is absent.
+            const auto head = std::find_if(model->joints.begin(), model->joints.end(),
+                                          [](const ModelJoint& j) { return j.name == "bone:Head"; });
+            if (head != model->joints.end())
+                for (ModelMeshCPU& mesh : model->meshes) {
+                    if (mesh.hasSkin || mesh.meshName != "cloth") continue;
+                    mesh.hasSkin = true;
+                    for (GVertex& v : mesh.vertices) {
+                        std::fill_n(v.bidx, 4, 0u);
+                        std::fill_n(v.bwt, 4, 0.0f);
+                        v.bidx[0] = static_cast<uint32_t>(head - model->joints.begin());
+                        v.bwt[0] = 1.0f;
+                    }
+                }
+        }
         // A piece's overlap mesh: the part reaching onto a neighbouring slot
         // (gauntlets up the forearm, greaves up the shin). Same texture.
         if (part.piece && part.fd->mesh_overlap)
@@ -668,23 +714,24 @@ ModelPreview build(Context& ctx, const CharacterManifest& manifest, const Assemb
                 if (tints[ch]) look_dyes[static_cast<size_t>(ch)].shift = tints[ch];
         }
         if (!part.piece && !part.undergarment) {
-            // Hair texels outside its dye masks are authored accents, not skin.
-            if (opt.skin_tint && part.name != "hair") skin = dye_matrix(*opt.skin_tint);
-            if (part.name == "hair") {
+            // Hair and beard texels outside their dye masks keep their authored colour.
+            if (opt.skin_tint && part.name != "hair" && !beard) skin = dye_matrix(*opt.skin_tint);
+            if (part.name == "hair" || beard) {
                 // Sylvari hair: channel 1 (a mask over the whole style) takes the
                 // skin colour and channel 2 the hair colour -- leaves it leaves
                 // out (striped fronds, accents) stay skin-toned, as in game.
                 // Other races: hair colour, then the second hair colour.
-                const bool sylvari_hair = ctx.race_key.rfind("Sylvari", 0) == 0;
+                const bool sylvari_hair = !beard && sylvari;
                 const std::optional<character::DyeShift> tints[2] = {
                     sylvari_hair ? opt.skin_tint : opt.hair_tint, sylvari_hair ? opt.hair_tint : opt.hair_tint2};
-                for (int ch = 0; ch < 2; ++ch)
-                    if (tints[ch]) {
-                        character::ManifestDye d;
-                        d.slot = ch;
-                        d.shift = tints[ch];
-                        look_dyes.push_back(d);
-                    }
+                for (int ch = 0; ch < 2; ++ch) {
+                    const auto& tint = beard && opt.beard_tints[ch] ? opt.beard_tints[ch] : tints[ch];
+                    if (!tint) continue;
+                    character::ManifestDye d;
+                    d.slot = ch;
+                    d.shift = tint;
+                    look_dyes.push_back(d);
+                }
             }
         }
         // A skin pattern rides on dye channel 1 (bare parts have no dye masks of
@@ -722,7 +769,7 @@ ModelPreview build(Context& ctx, const CharacterManifest& manifest, const Assemb
                                                           : look_dyes,
                                       skin);
         }
-        if (!baked && !part.piece && !part.fd->texture_base) {
+        if (!baked && !beard && !part.piece && !part.fd->texture_base) {
             // 2026-11-02: a head part with no texture of its own (HumanMale's ears, defaultea) is drawn by the face
             // in the atlas: its meshes sample that, as they are. It was dropped, and the Mad Prince had no ears.
             if (!part.keep_mesh) continue;
@@ -747,15 +794,59 @@ ModelPreview build(Context& ctx, const CharacterManifest& manifest, const Assemb
         const composite::BlitRectSet* set =
             part.fd->blit_set < ctx.comp.blit_sets.size() ? &ctx.comp.blit_sets[part.fd->blit_set] : nullptr;
 
+        const auto beard_rects = beard && set ? slot_rects(*set, kBeardSlot)
+                                              : std::vector<composite::BlitRect>{};
+        bool painted_beard = false;
+        if (!beard_rects.empty() && part.fd->mask_cut) {
+            ModelTextureCPU cut;
+            if (decode_texture_full(ctx.dat, part.fd->mask_cut, cut)) {
+                painted_beard = true;
+                // The beard texture starts at its own slot and extends down to the face.
+                // This layer also draws styles whose MODL has only placeholder geometry.
+                const AtlasRegion face{slot_rects(*set, kFaceSlot), beard_rects.front().x0, beard_rects.front().y0};
+                const ImageRgba mask = detail::to_image(cut);
+                blit(diffuse, with_mask_alpha(detail::to_image(baked->base), mask), face, baked->scale, BlitMode::Over);
+                if (baked->normal)
+                    blit(normal, with_mask_alpha(detail::to_image(*baked->normal), mask), face,
+                         baked->normal_scale, BlitMode::Over);
+            }
+        }
+
+        if (beard) {
+            // Painted styles can carry a tiny triangle or quad inside the head. Some of
+            // those UVs point at the coat, which must never receive the beard texture.
+            std::erase_if(model->meshes, [&](const ModelMeshCPU& mesh) {
+                if (mesh.vertices.size() <= 4) return true;
+                const auto uvs = detail::wrapped_uvs(mesh);
+                return std::none_of(uvs.begin(), uvs.end(), [&](const auto& uv) {
+                    const float x = uv.first * kAtlas, y = uv.second * kAtlas;
+                    return std::any_of(beard_rects.begin(), beard_rects.end(), [&](const auto& rect) {
+                        return x >= rect.x0 && x <= rect.x1 && y >= rect.y0 && y <= rect.y1;
+                    });
+                });
+            });
+            if (model->meshes.empty()) {
+                report(part.name, painted_beard ? "used" : "dropped",
+                       painted_beard ? "face layer only (placeholder geometry)" : "no beard geometry or face layer",
+                       part.fd->mesh_base);
+                continue;
+            }
+        }
+
         // The part's own meshes decide where its texture goes; a garment's
         // "skin" meshes sample the body's region instead.
-        std::vector<std::pair<float, float>> uvs;
-        for (const ModelMeshCPU& mesh : model->meshes) {
-            if (!part.skin_meshes_are_part && detail::is_skin_mesh(*model, mesh)) continue;
-            auto w = detail::wrapped_uvs(mesh);
-            uvs.insert(uvs.end(), w.begin(), w.end());
+        AtlasRegion region;
+        if (beard) {
+            region = {beard_rects, beard_rects.front().x0, beard_rects.front().y0};
+        } else if (set) {
+            std::vector<std::pair<float, float>> uvs;
+            for (const ModelMeshCPU& mesh : model->meshes) {
+                if (!part.skin_meshes_are_part && detail::is_skin_mesh(*model, mesh)) continue;
+                auto w = detail::wrapped_uvs(mesh);
+                uvs.insert(uvs.end(), w.begin(), w.end());
+            }
+            region = region_for(*set, uvs);
         }
-        AtlasRegion region = set ? region_for(*set, uvs) : AtlasRegion{};
         // 2026-11-02: armour by the blit set's slots (piece_regions): laid out from the corner of every slot it
         // names, it paints its own (less those another piece's hideFlags take: the Mad Prince's long coat paints his
         // gloves, boots, leggings and shoulders) and the skin it names through its cut mask (his helm's face paint).
@@ -775,7 +866,7 @@ ModelPreview build(Context& ctx, const CharacterManifest& manifest, const Assemb
                 by_slots = true;
             }
         }
-        if (!region.rects.empty() && !by_slots)
+        if (!beard && !region.rects.empty() && !by_slots)
             detail::place_texture(region, detail::to_image(baked->base), baked->scale,
                                   detail::uv_coverage(*model, kAtlas, kAtlas, part.skin_meshes_are_part));
         const bool in_atlas = by_slots || !region.rects.empty();
@@ -873,7 +964,7 @@ ModelPreview build(Context& ctx, const CharacterManifest& manifest, const Assemb
                 // alpha mode (FBX) and blended shaders don't show them
                 // see-through; hair in its own rects only (over the face it
                 // keeps the face's).
-                const bool coverage = part.name == "hair" || part.undergarment;
+                const bool coverage = part.name == "hair" || beard || part.undergarment;
                 const AtlasRegion own = part.name == "hair" && set ? split_face(region, *set).second : region;
                 for_region(coverage ? own : region, kAtlas, kAtlas, [&](size_t i) {
                     uint8_t& a = diffuse.px[i + 3];
@@ -928,7 +1019,7 @@ ModelPreview build(Context& ctx, const CharacterManifest& manifest, const Assemb
             }
         } else {
             for (ModelMeshCPU& mesh : model->meshes) {
-                if (own_texture(*model, mesh)) continue;   // its own texture's UVs, not the atlas's
+                if (!beard && own_texture(*model, mesh)) continue;   // its own texture's UVs, not the atlas's
                 for (GVertex& v : mesh.vertices) {
                     v.u = wrap_uv(v.u);
                     v.v = wrap_uv(v.v);
@@ -947,14 +1038,15 @@ ModelPreview build(Context& ctx, const CharacterManifest& manifest, const Assemb
         // keep their material, "Glow" ones take the glowing atlas material, the rest the atlas.
         if (in_atlas)
             for (size_t mi = first; mi < out.meshes.size(); ++mi) {
-                if (own_texture(out, out.meshes[mi])) continue;
-                (glow_material(out, out.meshes[mi]) ? glow_meshes : atlas_meshes).push_back(mi);
+                if (!beard && own_texture(out, out.meshes[mi])) continue;
+                (!beard && glow_material(out, out.meshes[mi]) ? glow_meshes : atlas_meshes).push_back(mi);
             }
         // Which avatar piece these meshes belong to: the bare body and head,
         // the hair, or the armor slot (vrchat merges per piece).
         const std::string group = part.piece          ? part.piece->slot
                                   : part.undergarment ? "Undergarments"
                                   : part.name == "hair" ? "Hair"
+                                  : beard               ? "Beard"
                                                         : "Body";
         for (size_t mi = first; mi < out.meshes.size(); ++mi) out.meshes[mi].meshName = group;
         if (opt.vrchat) vrchat_body_part(out, first, part.name, sel.worn);
@@ -1017,7 +1109,7 @@ ModelPreview build(Context& ctx, const CharacterManifest& manifest, const Assemb
             out.materials.push_back(body);
             for (size_t mi : atlas_meshes)
                 if (out.meshes[mi].meshName == "Body" || out.meshes[mi].meshName == "Hair" ||
-                    out.meshes[mi].meshName == "Undergarments")
+                    out.meshes[mi].meshName == "Beard" || out.meshes[mi].meshName == "Undergarments")
                     out.meshes[mi].materialIndex = body.index;
         }
     }
@@ -1214,20 +1306,35 @@ std::vector<ImageRgba> look_thumbnails(const CharacterManifest& manifest, const 
         if (error) *error = rep.error;
         return {};
     }
-    const std::vector<uint64_t>& list =
-        part == LookPart::Face ? ctx->race->faces : part == LookPart::Hair ? ctx->race->hair_styles : ctx->race->ears;
-    if (part == LookPart::Ears) opt.hair = -1;  // the ears unhidden by hair
+    auto choices = &composite::CompositeRace::faces;
+    auto index = &AssemblyOptions::face;
+    switch (part) {
+    case LookPart::Face: break;
+    case LookPart::Hair:
+        choices = &composite::CompositeRace::hair_styles;
+        index = &AssemblyOptions::hair;
+        break;
+    case LookPart::Ears:
+        choices = &composite::CompositeRace::ears;
+        index = &AssemblyOptions::ears;
+        opt.hair = -1;  // the ears unhidden by hair
+        break;
+    case LookPart::Beard:
+        choices = &composite::CompositeRace::beards;
+        index = &AssemblyOptions::beard;
+        break;
+    }
     Selection sel;
     sel.body_parts = false;
     sel.preview = true;
     sel.hair_under_helm_scalp_only = false;
     std::vector<ImageRgba> out;
-    for (size_t i = 0; i < list.size(); ++i) {
-        (part == LookPart::Face ? opt.face : part == LookPart::Hair ? opt.hair : opt.ears) = static_cast<int>(i);
+    for (size_t i = 0; i < (ctx->race->*choices).size(); ++i) {
+        opt.*index = static_cast<int>(i);
         AssemblyReport r;
         ModelPreview head = build(*ctx, manifest, opt, sel, r);
-        // Faces head-on, ears from the side, hair three-quarter from above.
-        out.push_back(render_thumbnail(head, size, part == LookPart::Face   ? front_view()
+        // Faces and beards head-on, ears from the side, hair three-quarter from above.
+        out.push_back(render_thumbnail(head, size, part == LookPart::Face || part == LookPart::Beard ? front_view()
                                                    : part == LookPart::Ears ? side_view()
                                                                             : three_quarter_top_view()));
     }

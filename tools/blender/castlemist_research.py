@@ -20,7 +20,7 @@ restores the names the .glb holds (Blender suffixes clashes ".001" and cuts name
 bytes; the full GW2 name stays in gw2_name / gw2_clip_name).
 
 What it builds (nothing is folded, pruned or re-posed):
-  * collections: Rig (the armature), Body (bare body, head, hair, undergarments),
+  * collections: Rig (the armature), Body (bare body, head, hair, beard, undergarments),
     Pieces > Pieces/<slot> (each armor piece, the back item), Weapons, Attachment Points
   * the armature; every bone carries its joint's GW2 data: gw2_index, gw2_name,
     gw2_gltf_node, gw2_gltf_name, gw2_parent, gw2_token (token64, hex string: an
@@ -93,7 +93,7 @@ IMPORT_SETTINGS = {
 }
 
 WEAPON_PREFIXES = ("Weapon", "Aquatic")
-BODY_GROUPS = ("Body", "Hair", "Undergarments")
+BODY_GROUPS = ("Body", "Hair", "Beard", "Undergarments")
 
 
 def sidecar_for(glb):

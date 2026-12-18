@@ -5,10 +5,17 @@
 #include "test_framework.h"
 
 #include "ripper_real_data.h"
+#include "castlemist/extract/entry_extractor.h"
 #include "castlemist/ripper/assemble.h"
+#include "castlemist/ripper/atlas.h"
+#include "castlemist/ripper/character_export.h"
+#include "castlemist/ripper/look.h"
+#include "castlemist/ripper/vrchat.h"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
@@ -48,6 +55,294 @@ const AssemblyPart* part(const AssemblyReport& r, const std::string& name) {
 }
 
 } // namespace
+
+CM_TEST(assemble, selected_beards_keep_their_authored_head_and_jaw_weights) {
+    const char* path = castlemist::test_ripper::real_dat();
+    Gw2Dat dat;
+    load_dat_file(dat, path);
+    const auto check_beard = [&](const char* race, int index, uint32_t file_id, size_t vertices) {
+        ch::CharacterManifest m;
+        m.race = race;
+        m.gender = "Male";
+        ch::CharacterLook look;
+        look.beard = index;
+        AssemblyOptions opt;
+        apply_look(opt, look, m.race, m.gender);
+        opt.face_morphs = false;
+        ModelPreview model;
+        const auto rep = assemble_character_model(m, path, model, opt);
+        CHECK(rep.ok);
+        const auto* beard = part(rep, "beard");
+        CHECK(beard != nullptr);
+        CHECK_EQ(beard->status, std::string("used"));
+        CHECK_EQ(beard->mesh, file_id);
+        const auto mesh = std::find_if(model.meshes.begin(), model.meshes.end(),
+                                       [](const ModelMeshCPU& m) { return m.meshName == "Beard"; });
+        CHECK(mesh != model.meshes.end());
+        CHECK(mesh->hasSkin);
+        CHECK_EQ(mesh->vertices.size(), vertices);
+
+        const auto source = load_model_by_fileid(dat, file_id, false);
+        CHECK(source && source->meshes.size() == 1);
+        const auto& original = source->meshes.front();
+        CHECK_EQ(original.vertices.size(), mesh->vertices.size());
+        size_t head = 0, jaw = 0;
+        for (size_t v = 0; v < mesh->vertices.size(); ++v) {
+            const GVertex& dst = mesh->vertices[v];
+            const GVertex& src = original.vertices[v];
+            for (int w = 0; w < 4; ++w) {
+                CHECK_EQ(dst.bwt[w], src.bwt[w]);
+                if (dst.bwt[w] <= 0) continue;
+                const auto& joint = model.joints.at(dst.bidx[w]);
+                CHECK_EQ(joint.name, source->joints.at(src.bidx[w]).name);
+                head += joint.name == "bone:Head";
+                jaw += joint.name == "bone:Jaw";
+            }
+        }
+        CHECK(head > 0 && jaw > 0);
+        std::printf("%s beard index %d: MODL %u, %zu vertices, %zu Head and %zu Jaw influences\n",
+                    race, index, file_id, vertices, head, jaw);
+    };
+    check_beard("Human", 0, 36674u, 328);
+    check_beard("Norn", 14, 3118945u, 422);
+}
+
+CM_TEST(assemble, a_helm_hides_the_selected_beard_in_combined_mode) {
+    const char* dat = castlemist::test_ripper::real_dat();
+    ch::CharacterManifest m;
+    m.race = "Human";
+    m.gender = "Male";
+    m.pieces.push_back(armor("Helm", "Ascalon", 0x109439EC08E61ull));
+    AssemblyOptions opt;
+    opt.beard = 0;
+    opt.face_morphs = false;
+    ModelPreview model;
+    const auto rep = assemble_character_model(m, dat, model, opt);
+    CHECK(rep.ok);
+    CHECK(part(rep, "Helm") != nullptr);
+    CHECK_EQ(part(rep, "Helm")->status, std::string("used"));
+    CHECK(part(rep, "beard") != nullptr);
+    CHECK_EQ(part(rep, "beard")->status, std::string("hidden"));
+    CHECK(std::none_of(model.meshes.begin(), model.meshes.end(),
+                       [](const ModelMeshCPU& m) { return m.meshName == "Beard"; }));
+}
+
+CM_TEST(assemble, a_hair_only_helm_keeps_the_beard_in_combined_mode) {
+    const char* dat = castlemist::test_ripper::real_dat();
+    constexpr uint64_t helm = 9110748380826ull;
+    Gw2Dat archive;
+    load_dat_file(archive, dat);
+    const auto composite = load_composite(archive);
+    CHECK(composite.has_value());
+    CHECK_EQ(composite->race("HumanMale")->file_data.at(helm).hide_flags, kHideFlagHair);
+
+    ch::CharacterManifest m;
+    m.race = "Human";
+    m.gender = "Male";
+    m.pieces.push_back(armor("Helm", "Hair-only Helm", helm));
+    AssemblyOptions opt;
+    opt.beard = 0;
+    opt.face_morphs = false;
+    ModelPreview model;
+    const auto rep = assemble_character_model(m, dat, model, opt);
+    CHECK(rep.ok);
+    CHECK(part(rep, "Helm") && part(rep, "Helm")->status == "used");
+    CHECK(part(rep, "beard") && part(rep, "beard")->status == "used");
+    CHECK(std::any_of(model.meshes.begin(), model.meshes.end(),
+                      [](const ModelMeshCPU& mesh) { return mesh.meshName == "Beard"; }));
+}
+
+CM_TEST(assemble, invalid_beard_indices_are_reported) {
+    const char* dat = castlemist::test_ripper::real_dat();
+    ch::CharacterManifest m;
+    m.race = "Human";
+    AssemblyOptions opt;
+    opt.face_morphs = false;
+    const auto dropped = [&](const char* gender, int index, const char* reason) {
+        m.gender = gender;
+        opt.beard = index;
+        ModelPreview model;
+        const auto rep = assemble_character_model(m, dat, model, opt);
+        CHECK(rep.ok);
+        const auto* beard = part(rep, "beard");
+        CHECK(beard != nullptr);
+        CHECK_EQ(beard->status, std::string("dropped"));
+        CHECK_EQ(beard->reason, std::string(reason));
+        CHECK(std::none_of(model.meshes.begin(), model.meshes.end(),
+                           [](const ModelMeshCPU& mesh) { return mesh.meshName == "Beard"; }));
+    };
+    dropped("Male", 99, "index 99 of 24");
+    dropped("Male", -7, "index -7 of 24");
+    dropped("Female", 0, "index 0 of 0");
+}
+
+CM_TEST(assemble, vrchat_body_drives_the_beard_face_keys_under_a_helm) {
+    const char* dat = castlemist::test_ripper::real_dat();
+    ch::CharacterManifest m;
+    m.name = "Bearded Avatar";
+    m.race = "Human";
+    m.gender = "Male";
+    m.pieces.push_back(armor("Helm", "Ascalon", 0x109439EC08E61ull));  // hides both hair and beard
+    m.pieces.push_back(armor("Coat", "Test Coat", 113399488994ull));
+    AssemblyOptions opt;
+    opt.beard = 0;  // hoganfb, with authored jaw weights
+    opt.face_morphs = true;
+    opt.face_sliders["Jaw Width"] = 0.75f;
+    const fs::path dir = fs::temp_directory_path() / "cm_test_assemble_vrchat_beard";
+    fs::create_directories(dir);
+    // Exercise the GLB, manifest and notes without requiring Blender.
+    const VrchatReport r = export_vrchat(m, dat, dir.string(), opt,
+                                        {"unused", (dir / "no_blender_script.py").string()});
+    CHECK(r.ok);
+    CHECK(part(r.assembly, "beard") && part(r.assembly, "beard")->status == "used");
+    CHECK(part(r.assembly, "hair") && part(r.assembly, "hair")->status == "used");
+    CHECK(part(r.assembly, "body chest") && part(r.assembly, "body chest")->status == "used");
+    CHECK(part(r.assembly, "Helm") && part(r.assembly, "Helm")->status == "used");
+    CHECK(part(r.assembly, "Coat") && part(r.assembly, "Coat")->status == "used");
+
+    std::ifstream manifest_file(r.avatar_manifest);
+    const json face = json::parse(manifest_file).at("face");
+    CHECK_EQ(face.at("mesh").get<std::string>(), std::string("Body"));
+    const auto visemes = face.at("visemes").get<std::vector<std::string>>();
+    CHECK(std::find(visemes.begin(), visemes.end(), "vrc.v_aa") != visemes.end());
+
+    std::ifstream f(r.glb, std::ios::binary);
+    const std::vector<uint8_t> glb((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+    CHECK(glb.size() > 28);
+    uint32_t json_size = 0;
+    std::memcpy(&json_size, glb.data() + 12, sizeof(json_size));
+    CHECK(json_size <= glb.size() - 28);
+    const json j = json::parse(glb.begin() + 20, glb.begin() + 20 + json_size);
+    const auto& nodes = j.at("nodes");
+    const auto& body = nodes.at(face.at("gltfNodeIndex").get<size_t>());
+    for (const auto& node : nodes)
+        CHECK(node.value("name", "").rfind("Beard", 0) != 0);
+
+    const auto& mesh = j["meshes"].at(body.at("mesh").get<size_t>());
+    const auto& prim = mesh.at("primitives").at(0);
+    const auto& material = j["materials"].at(prim.at("material").get<size_t>());
+    CHECK_EQ(material.at("name").get<std::string>(), std::string("BodyAtlas"));
+    auto read_floats = [&](size_t index, size_t components) {
+        const auto& acc = j["accessors"].at(index);
+        const auto& view = j["bufferViews"].at(acc.at("bufferView").get<size_t>());
+        CHECK_EQ(acc.at("componentType").get<int>(), 5126);  // FLOAT
+        std::vector<float> values(acc.at("count").get<size_t>() * components);
+        const size_t offset = 28 + json_size + view.value("byteOffset", size_t{0}) +
+                              acc.value("byteOffset", size_t{0});
+        CHECK(offset + values.size() * sizeof(float) <= glb.size());
+        std::memcpy(values.data(), glb.data() + offset, values.size() * sizeof(float));
+        return values;
+    };
+    const auto uv = read_floats(prim.at("attributes").at("TEXCOORD_1").get<size_t>(), 2);
+    std::vector<size_t> beard_vertices;
+    for (size_t v = 0; v < uv.size() / 2; ++v)
+        if (uv[2 * v] > 3 && uv[2 * v] < 4 && uv[2 * v + 1] > -3 && uv[2 * v + 1] < -2)
+            beard_vertices.push_back(v);
+    CHECK_EQ(beard_vertices.size(), size_t{328});
+
+    const auto keys = mesh.at("extras").at("targetNames").get<std::vector<std::string>>();
+    for (const std::string key : {"Jaw Width+", "vrc.v_aa"}) {
+        const auto it = std::find(keys.begin(), keys.end(), key);
+        CHECK(it != keys.end());
+        const size_t index = static_cast<size_t>(it - keys.begin());
+        const auto delta = read_floats(prim.at("targets").at(index).at("POSITION").get<size_t>(), 3);
+        auto moves = [&](size_t v) {
+            return std::abs(delta[3 * v]) + std::abs(delta[3 * v + 1]) + std::abs(delta[3 * v + 2]) > 1e-7f;
+        };
+        CHECK(std::any_of(beard_vertices.begin(), beard_vertices.end(), moves));
+        bool moves_face = false;
+        for (size_t v = 0; v < uv.size() / 2; ++v)
+            if (uv[2 * v] > 0 && uv[2 * v] < 1 && uv[2 * v + 1] > 0 && uv[2 * v + 1] < 1 && moves(v))
+                moves_face = true;
+        CHECK(moves_face);
+    }
+    std::ifstream notes_file(r.notes);
+    const std::string notes((std::istreambuf_iterator<char>(notes_file)), std::istreambuf_iterator<char>());
+    CHECK(notes.find("beard geometry = (3,3)") != std::string::npos);
+}
+
+CM_TEST(assemble, a_cloth_only_norn_beard_is_bound_to_the_head) {
+    const char* dat = castlemist::test_ripper::real_dat();
+    ch::CharacterManifest m;
+    m.race = "Norn";
+    m.gender = "Male";
+    AssemblyOptions opt;
+    opt.beard = 0;  // santafb
+    opt.face_morphs = false;
+    ModelPreview model;
+    auto rep = assemble_character_model(m, dat, model, opt);
+    CHECK(rep.ok);
+    const auto* beard = part(rep, "beard");
+    CHECK(beard != nullptr);
+    CHECK_EQ(beard->mesh, 39593u);
+    CHECK_EQ(beard->status, std::string("used"));
+    const auto mesh = std::find_if(model.meshes.begin(), model.meshes.end(),
+                                   [](const ModelMeshCPU& m) { return m.meshName == "Beard"; });
+    CHECK(mesh != model.meshes.end());
+    CHECK(mesh->hasSkin);
+    CHECK_EQ(mesh->vertices.size(), size_t{217});
+    for (const GVertex& v : mesh->vertices) {
+        CHECK_EQ(v.bwt[0], 1.0f);
+        CHECK_EQ(model.joints.at(v.bidx[0]).name, std::string("bone:Head"));
+        for (int k = 1; k < 4; ++k) {
+            CHECK_EQ(v.bwt[k], 0.0f);
+            CHECK_EQ(v.bidx[k], 0u);
+        }
+    }
+}
+
+CM_TEST(assemble, painted_human_beards_use_the_face_mask_without_placeholder_meshes) {
+    const char* dat = castlemist::test_ripper::real_dat();
+    ch::CharacterManifest m;
+    m.race = "Human";
+    m.gender = "Male";
+    auto atlas = [&](int beard) {
+        AssemblyOptions opt;
+        opt.beard = beard;
+        opt.face_morphs = false;
+        ModelPreview model;
+        const auto rep = assemble_character_model(m, dat, model, opt);
+        CHECK(rep.ok);
+        if (beard >= 0) {
+            CHECK(part(rep, "beard") != nullptr);
+            CHECK_EQ(part(rep, "beard")->status, std::string("used"));
+            CHECK_EQ(part(rep, "beard")->reason, std::string("face layer only (placeholder geometry)"));
+            CHECK(std::none_of(model.meshes.begin(), model.meshes.end(),
+                               [](const ModelMeshCPU& mesh) { return mesh.meshName == "Beard"; }));
+        }
+        const auto mat = std::find_if(model.materials.begin(), model.materials.end(),
+                                      [](const ModelMaterialCPU& m) { return m.materialName == "CharacterAtlas"; });
+        CHECK(mat != model.materials.end());
+        auto& texture = model.textures.at(mat->diffuseTex);
+        CHECK_EQ(texture.width, 1024);
+        CHECK_EQ(texture.height, 1024);
+        return std::move(texture.rgba);
+    };
+    const auto clean = atlas(-1);
+    auto pixel = [](const std::vector<uint8_t>& rgba, size_t x, size_t y) {
+        const uint8_t* p = rgba.data() + (y * 1024 + x) * 4;
+        return std::array<uint8_t, 4>{p[0], p[1], p[2], p[3]};
+    };
+    // Four triangles in the beard slot, then eight quads with UVs in the coat slot.
+    for (int beard : {2, 3, 4, 5, 6, 7, 8, 9, 10, 13, 22, 23}) {
+        const auto painted = atlas(beard);
+        for (size_t y = 520; y < 1016; ++y) {
+            const size_t start = (y * 1024 + 8) * 4;
+            CHECK(std::equal(clean.data() + start, clean.data() + start + 368 * 4,
+                             painted.data() + start));
+        }
+        if (beard == 2) {  // gogofb: chin in the mask, cheek outside it
+            CHECK(pixel(clean, 607, 715) == (std::array<uint8_t, 4>{140, 98, 74, 255}));
+            CHECK(pixel(painted, 607, 715) == (std::array<uint8_t, 4>{107, 63, 41, 255}));
+            // The beard texture has alpha 137 here, but the cut mask is zero.
+            CHECK(pixel(painted, 477, 545) == pixel(clean, 477, 545));
+        }
+        if (beard == 6) {  // stubbledfb: the quad is skipped, its chin texture stays
+            CHECK(pixel(clean, 564, 684) == (std::array<uint8_t, 4>{150, 109, 82, 255}));
+            CHECK(pixel(painted, 564, 684) == (std::array<uint8_t, 4>{134, 95, 71, 255}));
+        }
+    }
+}
 
 CM_TEST(assemble, sylvari_female_with_vest_leggings_and_greatsword) {
     const char* dat = castlemist::test_ripper::real_dat();

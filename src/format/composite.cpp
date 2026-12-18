@@ -1,5 +1,6 @@
 #include "castlemist/format/composite.h"
 
+#include <bit>
 #include <cstring>
 
 #include "castlemist/format/content_schema.h"
@@ -13,21 +14,34 @@ constexpr size_t kRootBlitRects = 12;
 constexpr size_t kRootRaceSexData = 36;
 constexpr size_t kBlitSetSize = 40;        // name w, size u32x2, rectIndex a, rectArray a
 constexpr size_t kRaceSize = 224;
-constexpr size_t kRaceFileData = 104;
-constexpr size_t kRaceSkeleton = 140;
+constexpr size_t kRaceNameToken = 8;
+constexpr size_t kRaceBaseHeadToken = 16;
+constexpr size_t kRaceBeards = 24;
+constexpr size_t kRaceBodyBoneScales = 36;
+constexpr size_t kRaceBodyBoneScaleFiles = 48;
 constexpr size_t kRaceEars = 60;
+constexpr size_t kRaceEyeColorPalette = 72;
+constexpr size_t kRaceFaceBoneScales = 80;
 constexpr size_t kRaceFaces = 92;
+constexpr size_t kRaceFileData = 104;
+constexpr size_t kRaceFlags = 116;
 constexpr size_t kRaceHairStyles = 120;
+constexpr size_t kRaceHairColorPalette = 132;
+constexpr size_t kRaceSkeleton = 140;
 constexpr size_t kRaceSkinPatterns = 148;  // 48-byte records: 6 filerefs
+constexpr size_t kRaceSkinColorPalette = 160;
+constexpr size_t kRaceSkinPatternPalette = 168;
 constexpr size_t kRaceSkinStyles = 176;  // {chest, feet, hands, legs} u64 each
-constexpr size_t kRaceVariantRefRace = 192;  // u64 (after the u32 type at 188)
+constexpr size_t kRaceType = 188;
+constexpr size_t kRaceVariantRefRace = 192;
 constexpr size_t kRaceVariants = 200;
+constexpr size_t kRaceAnimOverrides = 212;
+constexpr size_t kAnimOverrideSize = 16;     // u64 animRole, fileref filepath
 constexpr size_t kVariantSize = 57;           // packed: u64, u32, array, 5 colours, 2 x u32
 constexpr size_t kVariantComponentSize = 28;  // packed: u64 token, 4 colours
 constexpr size_t kFileDataSize = 103;
-constexpr size_t kRaceBodyBoneScales = 36;
-constexpr size_t kRaceFaceBoneScales = 80;
 constexpr size_t kBoneScaleSubSize = 53;  // packed: u64 bone, u8 flag, f32 max, f32 min, 9 x f32
+constexpr size_t kMorphWeightSize = 12;   // packed: u64 name, f32 value
 
 struct Reader {
     std::span<const uint8_t> d;
@@ -50,23 +64,26 @@ struct Reader {
         return v;
     }
     uint8_t u8(size_t at) { return has(at, 1) ? d[at] : 0; }
+    float f32(size_t at) { return std::bit_cast<float>(u32(at)); }
     // i64 self-relative pointer at `at`; 0 = null.
     size_t ptr(size_t at) {
-        int64_t rel = static_cast<int64_t>(u64(at));
+        const int64_t rel = std::bit_cast<int64_t>(u64(at));
         if (!ok || rel == 0) return 0;
-        int64_t target = static_cast<int64_t>(at) + rel;
-        if (target < 0 || static_cast<uint64_t>(target) >= d.size()) {
+        if (rel <= -static_cast<int64_t>(at) || rel >= static_cast<int64_t>(d.size() - at)) {
             ok = false;
             return 0;
         }
-        return static_cast<size_t>(target);
+        return static_cast<size_t>(static_cast<int64_t>(at) + rel);
     }
     // {u32 count, i64 rel}; the elements must fit in the buffer.
     std::pair<uint32_t, size_t> arr(size_t at, size_t elem_size) {
         uint32_t n = u32(at);
         if (!ok || n == 0) return {0, 0};
         size_t p = ptr(at + 4);
-        if (!ok || !has(p, static_cast<size_t>(n) * elem_size)) return {0, 0};
+        if (!ok || !p || n > (d.size() - p) / elem_size) {
+            ok = false;
+            return {0, 0};
+        }
         return {n, p};
     }
     std::string wstr(size_t at) {
@@ -116,6 +133,8 @@ CompositeFileData read_file_data(Reader& r, size_t p) {
     CompositeFileData f;
     f.token = r.u64(p + 0);
     f.type = r.u8(p + 8);
+    f.flags = r.u8(p + 9);
+    f.anim_role_override = r.u64(p + 10);
     f.mesh_base = r.fileref(p + 18);
     f.mesh_overlap = r.fileref(p + 26);
     for (size_t i = 0; i < 4; ++i) f.mask_dye[i] = r.fileref(p + 34 + 8 * i);
@@ -137,10 +156,22 @@ const CompositeRace* Composite::race(std::string_view name) const {
     return nullptr;
 }
 
-std::optional<Composite> parse_composite(std::span<const uint8_t> d) {
-    if (d.size() < kRoot + 50 || std::memcmp(d.data(), "PF", 2) != 0 || std::memcmp(d.data() + 8, "cmpc", 4) != 0 ||
-        std::memcmp(d.data() + 12, "comp", 4) != 0)
+std::optional<Composite> parse_composite(std::span<const uint8_t> d, std::string* error) {
+    if (error) error->clear();
+    if (d.size() < kRoot || std::memcmp(d.data(), "PF", 2) != 0 || !(d[2] & 4) ||
+        std::memcmp(d.data() + 8, "cmpc", 4) != 0 || std::memcmp(d.data() + 12, "comp", 4) != 0) {
+        if (error) *error = "invalid Composite packfile header";
         return std::nullopt;
+    }
+    const unsigned version = d[20] | (unsigned{d[21]} << 8);
+    if (version != 19) {
+        if (error) *error = "comp chunk v" + std::to_string(version) + ", parser knows v19";
+        return std::nullopt;
+    }
+    if (d.size() < kRoot + 50) {
+        if (error) *error = "truncated Composite root";
+        return std::nullopt;
+    }
     Reader r{d};
     Composite c;
 
@@ -166,7 +197,22 @@ std::optional<Composite> parse_composite(std::span<const uint8_t> d) {
         size_t q = praces + i * kRaceSize;
         CompositeRace race;
         race.name = r.wstr(q);
+        race.name_token = r.u64(q + kRaceNameToken);
+        race.base_head_token = r.u64(q + kRaceBaseHeadToken);
+        race.flags = r.u32(q + kRaceFlags);
+        race.type = r.u32(q + kRaceType);
         race.skeleton_file = r.fileref(q + kRaceSkeleton);
+        // Display-only fields have their own bounds state. A broken field is
+        // omitted independently of the data assembly needs.
+        auto palette = [&](size_t field) {
+            Reader info{d};
+            auto name = info.wstr(q + field);
+            return info.ok ? name : std::string{};
+        };
+        race.eye_color_palette = palette(kRaceEyeColorPalette);
+        race.hair_color_palette = palette(kRaceHairColorPalette);
+        race.skin_color_palette = palette(kRaceSkinColorPalette);
+        race.skin_pattern_palette = palette(kRaceSkinPatternPalette);
         auto tokens = [&](size_t field) {
             std::vector<uint64_t> out;
             auto [n, p] = r.arr(q + field, 8);
@@ -176,6 +222,20 @@ std::optional<Composite> parse_composite(std::span<const uint8_t> d) {
         race.faces = tokens(kRaceFaces);
         race.hair_styles = tokens(kRaceHairStyles);
         race.ears = tokens(kRaceEars);
+        race.beards = tokens(kRaceBeards);
+        Reader files{d};
+        auto [nfiles, pfiles] = files.arr(q + kRaceBodyBoneScaleFiles, 8);
+        for (uint32_t k = 0; k < nfiles && files.ok; ++k)
+            race.body_bone_scale_files.push_back(files.wstr(pfiles + 8 * k));
+        if (!files.ok) race.body_bone_scale_files.clear();
+
+        Reader anims{d};
+        auto [na, pa] = anims.arr(q + kRaceAnimOverrides, kAnimOverrideSize);
+        for (uint32_t k = 0; k < na && anims.ok; ++k) {
+            const size_t e = pa + k * kAnimOverrideSize;
+            race.anim_overrides.push_back({anims.u64(e), anims.fileref(e + 8)});
+        }
+        if (!anims.ok) race.anim_overrides.clear();
         auto [npat, ppat] = r.arr(q + kRaceSkinPatterns, 48);
         for (uint32_t k = 0; k < npat && r.ok; ++k) {
             std::array<uint32_t, 6> files{};
@@ -193,27 +253,27 @@ std::optional<Composite> parse_composite(std::span<const uint8_t> d) {
                 BoneScalePreset pre;
                 const size_t rec = p + 24 * k;
                 auto [ng, pg] = r.arr(rec, 24);
-                pre.second_count = r.u32(rec + 12);
+                Reader morphs{d};
+                auto [nw, pw] = morphs.arr(rec + 12, kMorphWeightSize);
+                for (uint32_t m = 0; m < nw; ++m) {
+                    const size_t e = pw + m * kMorphWeightSize;
+                    pre.morph_weights.push_back({morphs.u64(e), morphs.f32(e + 8)});
+                }
                 for (uint32_t g = 0; g < ng && r.ok; ++g) {
                     BoneScaleGroup grp;
                     const size_t e = pg + 24 * g;
                     grp.token = r.u64(e);
-                    const uint32_t w = r.u32(e + 8);
-                    std::memcpy(&grp.weight, &w, 4);
+                    grp.weight = r.f32(e + 8);
                     auto [ns, psub] = r.arr(e + 12, kBoneScaleSubSize);
                     for (uint32_t s2 = 0; s2 < ns && r.ok; ++s2) {
                         BoneScaleSub sub;
                         const size_t b = psub + kBoneScaleSubSize * s2;
                         sub.bone = r.u64(b);
                         sub.flag = r.u8(b + 8);
-                        uint32_t v = r.u32(b + 9);
-                        std::memcpy(&sub.max, &v, 4);
-                        v = r.u32(b + 13);
-                        std::memcpy(&sub.min, &v, 4);
-                        for (size_t f = 0; f < 9; ++f) {
-                            v = r.u32(b + 17 + 4 * f);
-                            std::memcpy(&sub.values[f], &v, 4);
-                        }
+                        sub.max = r.f32(b + 9);
+                        sub.min = r.f32(b + 13);
+                        for (size_t f = 0; f < sub.values.size(); ++f)
+                            sub.values[f] = r.f32(b + 17 + 4 * f);
                         grp.subs.push_back(sub);
                     }
                     pre.groups.push_back(std::move(grp));
@@ -249,7 +309,10 @@ std::optional<Composite> parse_composite(std::span<const uint8_t> d) {
         }
         c.races.push_back(std::move(race));
     }
-    if (!r.ok) return std::nullopt;
+    if (!r.ok) {
+        if (error) *error = "invalid Composite data (truncated field or out-of-bounds pointer)";
+        return std::nullopt;
+    }
     return c;
 }
 

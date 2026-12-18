@@ -40,20 +40,25 @@ size_t CharacterExportReport::exported() const {
     return n;
 }
 
-std::optional<composite::Composite> load_composite(Gw2Dat& dat) {
+std::optional<composite::Composite> load_composite(Gw2Dat& dat, std::string* error) {
+    if (error) error->clear();
     uint32_t base = 0;
     if (db::is_open()) {
         std::vector<uint32_t> hits = db::query_base_ids("", "cmpc", 0, false, false, 4);
         if (!hits.empty()) base = hits[0];
     }
     if (base == 0) base = get_by_base_id(dat, kCompositeFileId);
-    if (base == 0 || base > dat.mft_data_list.size()) return std::nullopt;
+    if (base == 0 || base > dat.mft_data_list.size()) {
+        if (error) *error = "Composite file not found in this dat (open the index DB, or rebuild it)";
+        return std::nullopt;
+    }
     try {
         const MftData& e = dat.mft_data_list[base - 1];
         std::vector<uint8_t> raw = read_entry_bytes(dat.file_info.file_path, e);
         std::vector<uint8_t> bytes = e.compression_flag ? cmp::decompress_entry(raw) : std::move(raw);
-        return composite::parse_composite(bytes);
-    } catch (const std::exception&) {
+        return composite::parse_composite(bytes, error);
+    } catch (const std::exception& e) {
+        if (error) *error = std::string("cannot read the Composite file: ") + e.what();
         return std::nullopt;
     }
 }
@@ -68,11 +73,8 @@ CharacterExportReport export_character(const character::CharacterManifest& manif
         rep.error = std::string("cannot open the dat: ") + e.what();
         return rep;
     }
-    std::optional<composite::Composite> comp = load_composite(dat);
-    if (!comp) {
-        rep.error = "Composite file not found in this dat (open the index DB, or rebuild it)";
-        return rep;
-    }
+    std::optional<composite::Composite> comp = load_composite(dat, &rep.error);
+    if (!comp) return rep;
     std::error_code ec;
     fs::create_directories(from_utf8(out_dir), ec);
     if (ec) {

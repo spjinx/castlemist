@@ -18,13 +18,11 @@ namespace {
 
 // A race-body NPC's look as Character Ripper inputs; nullopt with a "look N: why" note when unresolvable.
 std::optional<NpcAssembly> resolve_look(Gw2Dat& dat, const NpcRecord& r, size_t look, std::vector<std::string>& notes) {
-    std::optional<composite::Composite> comp = ripper::load_composite(dat);
     std::string why;
+    std::optional<composite::Composite> comp = ripper::load_composite(dat, &why);
     std::optional<NpcAssembly> as;
     if (comp)
         as = npc_assembly(r, look, *comp, &why);
-    else
-        why = "no Composite in the dat";
     if (!as) notes.push_back("look " + std::to_string(look) + ": " + why);
     return as;
 }

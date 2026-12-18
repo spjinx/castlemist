@@ -69,7 +69,7 @@
 //            -- VRChat avatar (.glb + .fbx via Blender + setup notes), with the saved look
 //   palette  [--id N] [--dat <path>]   -- colour palettes (character creator colours)
 //   look-options --race R --gender G --dat <path>   -- faces, hair styles, skin/hair colours
-//   look-set --character NAME [--face N] [--hair N] [--skin-color ID] [--hair-color ID]
+//   look-set --character NAME [--face N] [--hair N] [--beard N] [--skin-color ID] [--hair-color ID]
 //            [--hair-color2 ID] [--ears N] [--eye-color ID] [--pattern N] [--pattern-color ID]
 //            [--glow-color ID] [--glow-intensity 0..1] [--physique N] [--remove]
 //            -- saves the look character-assemble applies
@@ -82,7 +82,7 @@
 //            -- research: every variant's colour byte tuples by role (components c0-c3, eye, hair, hair2,
 //               pattern, skin); what npc/look.h's byte->dye-shift mapping was measured against
 //   character-assemble --manifest <json> --dat <path> --out <dir | file.glb with --combined>
-//            [--combined] [--weapons stowed|hands|none] [--face N] [--hair N] [--metres] [--index <db>]
+//            [--combined] [--weapons stowed|hands|none] [--face N] [--hair N] [--beard N] [--metres] [--index <db>]
 //            [--skin-color ID] [--hair-color ID] [--hair-color2 ID] [--no-look] [--aquatic]
 //            [--animations [--clips all|locomotion|<prefix,...>] [--stance u,w,g]]
 //            [--research [--record-identity]]
@@ -317,6 +317,17 @@ std::string bare_switch_error(const std::vector<char*>& args) {
 }
 
 uint64_t to_u64(const std::string& s) { return std::stoull(s); }
+
+std::optional<int> beard_arg(const Args& a) {
+    if (!has(a, "beard")) return std::nullopt;
+    const std::string& s = a.at("beard");
+    const char* end = s.data() + s.size();
+    int value = 0;
+    const auto parsed = std::from_chars(s.data(), end, value);
+    if (parsed.ec != std::errc{} || parsed.ptr != end)
+        fail("--beard expects an integer index (-1 for none)");
+    return value;
+}
 
 // A fileId / baseId / --index argument through the one checked parser
 // (gw2dat.h parse_id_text, contract K2, review I1): decimal digits only, at
@@ -3482,7 +3493,7 @@ void cmd_npc_show(const Args& a) {
                     pieces.push_back({{"slot", p.slot}, {"token", castlemist::npc::decode_token(p.skin_token)}});
                 j["assembly"] = {{"look", li}, {"race", as->manifest.race}, {"gender", as->manifest.gender},
                                  {"pieces", pieces}, {"face", as->options.face}, {"hair", as->options.hair},
-                                 {"ears", as->options.ears}, {"skin_style", as->options.skin_style},
+                                 {"ears", as->options.ears}, {"beard", as->options.beard}, {"skin_style", as->options.skin_style},
                                  {"skinTint", as->options.skin_tint ? json::array({as->options.skin_tint->brightness, as->options.skin_tint->contrast,
                                                                                    as->options.skin_tint->hue, as->options.skin_tint->saturation,
                                                                                    as->options.skin_tint->lightness}) : json()},
@@ -4877,6 +4888,7 @@ void cmd_character_assemble(const Args& a) {
     if (has(a, "weapons") && a.at("weapons") != "stowed" && a.at("weapons") != "hands" && a.at("weapons") != "none")
         fail("--weapons must be stowed, hands or none");
 
+    const auto beard = beard_arg(a);
     castlemist::character::CharacterManifest m = read_manifest(a);
     rp::AssemblyOptions opt;
     if (has(a, "weapons")) {
@@ -4898,6 +4910,7 @@ void cmd_character_assemble(const Args& a) {
     }
     if (has(a, "face")) look.face = static_cast<int>(to_u64(a.at("face")));
     if (has(a, "hair")) look.hair = static_cast<int>(to_u64(a.at("hair")));
+    if (beard) look.beard = *beard;
     if (has(a, "skin-color")) look.skin_color = id_arg(a, "skin-color");
     if (has(a, "hair-color")) look.hair_color = id_arg(a, "hair-color");
     if (has(a, "hair-color2")) look.hair_color2 = id_arg(a, "hair-color2");
@@ -4968,7 +4981,8 @@ void cmd_character_assemble(const Args& a) {
             if (an.ok) animator = std::move(an.json);
         }
     }
-    const json look_json = {{"saved", saved}, {"face", look.face}, {"hair", look.hair}, {"skin_color", look.skin_color},
+    const json look_json = {{"saved", saved}, {"face", look.face}, {"hair", look.hair}, {"beard", look.beard},
+                 {"skin_color", look.skin_color},
                  {"hair_color", look.hair_color}, {"hair_color2", look.hair_color2}, {"ears", look.ears},
                  {"eye_color", look.eye_color}, {"pattern", look.pattern}, {"pattern_color", look.pattern_color},
                  {"glow_color", look.glow_color}, {"glow_intensity", look.glow_intensity}, {"physique", look.physique}, {"sliders", look.sliders}};
@@ -5073,10 +5087,12 @@ void cmd_character_vrchat(const Args& a) {
 // 6 hair, 7 ears, 8-14 armor, others listed as found): token, meshes, textures.
 void cmd_composite_types(const Args& a) {
     namespace rp = castlemist::ripper;
+    using castlemist::npc::decode_token;
     Gw2Dat dat;
     load_cli_dat(dat, need(a, "dat"));
-    auto comp = rp::load_composite(dat);
-    if (!comp) fail("no Composite in the dat");
+    std::string error;
+    auto comp = rp::load_composite(dat, &error);
+    if (!comp) fail(error);
     const auto* r = comp->race(need(a, "race") + need(a, "gender"));
     if (!r) fail("no such race");
     const int only = has(a, "type") ? static_cast<int>(to_u64(a.at("type"))) : -1;
@@ -5088,6 +5104,7 @@ void cmd_composite_types(const Args& a) {
         if (only < 0 ? t["entries"].size() < 3 : f.type == only)
             t["entries"].push_back({{"token", token}, {"mesh", f.mesh_base}, {"overlap", f.mesh_overlap},
                                     {"texture", f.texture_base}, {"normal", f.texture_normal},
+                                    {"flags", f.flags}, {"anim_role_override", f.anim_role_override},
                                     {"masks", f.mask_dye}, {"cut", f.mask_cut}, {"hide", f.hide_flags},
                                     {"skin_flags", f.skin_flags}, {"blit_set", f.blit_set}});
     }
@@ -5105,7 +5122,10 @@ void cmd_composite_types(const Args& a) {
                     subs.push_back({{"bone", s.bone}, {"flag", s.flag}, {"max", s.max}, {"min", s.min}, {"values", s.values}});
                 groups.push_back({{"token", g.token}, {"weight", g.weight}, {"subs", subs}});
             }
-            out.push_back({{"groups", groups}, {"second", p.second_count}});
+            json morph_weights = json::array();
+            for (const auto& m : p.morph_weights)
+                morph_weights.push_back({{"token", m.name}, {"name", decode_token(m.name)}, {"value", m.value}});
+            out.push_back({{"groups", groups}, {"second", p.morph_weights.size()}, {"morph_weights", morph_weights}});
         }
         return out;
     };
@@ -5118,9 +5138,17 @@ void cmd_composite_types(const Args& a) {
                             {"components", comps}, {"boneScaleIndex", v.bone_scale_index},
                             {"skinStyle", v.skin_style}});
     }
+    json anim_overrides = json::array();
+    for (const auto& anim : r->anim_overrides)
+        anim_overrides.push_back({{"token", anim.anim_role}, {"role", decode_token(anim.anim_role)}, {"file_id", anim.file_id}});
     emit({{"ok", true}, {"types", types}, {"skin_styles", styles}, {"physiques", presets_json(r->body_bone_scales)},
           {"face_presets", presets_json(r->face_bone_scales)}, {"variants", r->variants.size()},
-          {"variant_samples", variants}, {"skeleton_file", r->skeleton_file}});
+          {"variant_samples", variants}, {"skeleton_file", r->skeleton_file},
+          {"name_token", r->name_token}, {"base_head_token", r->base_head_token},
+          {"race_flags", r->flags}, {"race_type", r->type}, {"beards", r->beards},
+          {"palettes", {{"eyes", r->eye_color_palette}, {"hair", r->hair_color_palette},
+                        {"skin", r->skin_color_palette}, {"pattern", r->skin_pattern_palette}}},
+          {"body_bone_scale_files", r->body_bone_scale_files}, {"anim_overrides", anim_overrides}});
 }
 
 // Research: where a Composite token lives, by --name (its decoded spelling): every race whose file data,
@@ -5292,8 +5320,9 @@ void cmd_composite_find(const Args& a) {
     using castlemist::npc::decode_token;
     Gw2Dat dat;
     load_cli_dat(dat, need(a, "dat"));
-    auto comp = rp::load_composite(dat);
-    if (!comp) fail("no Composite in the dat");
+    std::string error;
+    auto comp = rp::load_composite(dat, &error);
+    if (!comp) fail(error);
     const std::string name = need(a, "name");
     // "madprince*": every token starting with "madprince".
     const bool prefix = !name.empty() && name.back() == '*';
@@ -5307,6 +5336,7 @@ void cmd_composite_find(const Args& a) {
                 hits.push_back({{"race", r.name}, {"in", "file_data"}, {"type", static_cast<int>(fd.type)},
                                 {"mesh", fd.mesh_base}, {"token", std::to_string(token)}, {"name", decode_token(token)},
                                 {"texture", fd.texture_base}, {"normal", fd.texture_normal}, {"cut", fd.mask_cut},
+                                {"flags", fd.flags}, {"animRoleOverride", fd.anim_role_override},
                                 {"dyeMasks", {fd.mask_dye[0], fd.mask_dye[1], fd.mask_dye[2], fd.mask_dye[3]}},
                                 {"dyeFlags", fd.dye_flags}, {"hideFlags", fd.hide_flags}, {"skinFlags", fd.skin_flags},
                                 {"blitSet", fd.blit_set}});
@@ -5317,6 +5347,7 @@ void cmd_composite_find(const Args& a) {
         list(r.faces, "faces");
         list(r.hair_styles, "hair_styles");
         list(r.ears, "ears");
+        list(r.beards, "beards");
     }
     json sets = json::array();   // the blit sets the hits use (index: name, size, rects)
     for (size_t i = 0; i < comp->blit_sets.size(); ++i) {
@@ -5335,8 +5366,9 @@ void cmd_composite_colors(const Args& a) {
     namespace rp = castlemist::ripper;
     Gw2Dat dat;
     load_cli_dat(dat, need(a, "dat"));
-    auto comp = rp::load_composite(dat);
-    if (!comp) fail("no Composite in the dat");
+    std::string error;
+    auto comp = rp::load_composite(dat, &error);
+    if (!comp) fail(error);
     const auto* r = comp->race(need(a, "race") + need(a, "gender"));
     if (!r) fail("no such race");
     auto col = [](const castlemist::composite::VariantColor& c) {
@@ -5453,6 +5485,7 @@ void cmd_look_thumbs(const Args& a) {
 void cmd_look_set(const Args& a) {
     namespace ch = castlemist::character;
     const std::string name = need(a, "character");
+    const auto beard = beard_arg(a);
     ch::LookStore store;
     std::string err;
     if (!store.load(ch::default_look_file(), &err)) fail(err);
@@ -5462,6 +5495,7 @@ void cmd_look_set(const Args& a) {
         ch::CharacterLook look = store.get(name).value_or(ch::CharacterLook{});
         if (has(a, "face")) look.face = static_cast<int>(to_u64(a.at("face")));
         if (has(a, "hair")) look.hair = static_cast<int>(to_u64(a.at("hair")));
+        if (beard) look.beard = *beard;
         if (has(a, "skin-color")) look.skin_color = id_arg(a, "skin-color");
         if (has(a, "hair-color")) look.hair_color = id_arg(a, "hair-color");
         if (has(a, "hair-color2")) look.hair_color2 = id_arg(a, "hair-color2");
@@ -5488,7 +5522,7 @@ void cmd_look_set(const Args& a) {
     if (!store.save(ch::default_look_file(), &err)) fail(err);
     json j{{"ok", true}, {"file", ch::default_look_file().string()}};
     if (auto l = store.get(name))
-        j["look"] = {{"face", (*l).face}, {"hair", (*l).hair}, {"skin_color", (*l).skin_color},
+        j["look"] = {{"face", (*l).face}, {"hair", (*l).hair}, {"beard", (*l).beard}, {"skin_color", (*l).skin_color},
                  {"hair_color", (*l).hair_color}, {"hair_color2", (*l).hair_color2}, {"ears", (*l).ears},
                  {"eye_color", (*l).eye_color}, {"pattern", (*l).pattern}, {"pattern_color", (*l).pattern_color},
                  {"glow_color", (*l).glow_color}, {"glow_intensity", (*l).glow_intensity}, {"physique", (*l).physique}, {"sliders", (*l).sliders}};

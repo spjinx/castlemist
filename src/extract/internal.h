@@ -366,6 +366,7 @@ std::string classify_fileid(Gw2Dat& dat, uint32_t fileId);
 // pf_summary.cpp
 
 std::wstring parse_eula_summary(const std::vector<uint8_t>& blob);  ///< `eula` PackEulaV0.
+std::wstring parse_composite_summary(const std::vector<uint8_t>& blob);  ///< `cmpc` PackCompositeV20.
 std::wstring parse_abix_summary(const std::vector<uint8_t>& blob);  ///< `ABIX`/`BIDX` bank index.
 
 /// @brief `txtm` / `txtv` / `txtV` text-pack manifests.

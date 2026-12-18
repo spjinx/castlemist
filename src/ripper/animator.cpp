@@ -396,8 +396,9 @@ nlohmann::json animator_json(const AnimatorPlan& plan, const std::vector<std::st
 CharacterAnimator plan_character_animator(Gw2Dat& dat, const std::string& race_key, const std::string& stances, bool metres,
                                           const std::vector<std::string>& extra_prefixes) {
     CharacterAnimator out;
-    std::optional<composite::Composite> comp = load_composite(dat);
-    const composite::CompositeRace* race = comp ? comp->race(race_key) : nullptr;
+    std::optional<composite::Composite> comp = load_composite(dat, &out.error);
+    if (!comp) return out;
+    const composite::CompositeRace* race = comp->race(race_key);
     if (!race) {
         out.error = "no Composite race " + race_key;
         return out;

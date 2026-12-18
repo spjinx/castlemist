@@ -360,6 +360,10 @@ std::vector<std::string> make_vrchat_ready(ModelPreview& model, VrchatPrep* prep
         }
     }
     add_vrchat_face_keys(model);
+    // VRChat drives one face renderer. The beard shares BodyAtlas and the body skin,
+    // so the existing merge puts its slider and viseme deltas into the Body keys.
+    for (ModelMeshCPU& m : model.meshes)
+        if (m.meshName == "Beard") m.meshName = "Body";
     merge_meshes_by_piece(model);
     // The skeleton the clips were authored for, before folding moves joints under new parents.
     const std::vector<ModelJoint> authored = model.animClips.empty() ? std::vector<ModelJoint>{} : model.joints;
@@ -876,11 +880,12 @@ VrchatReport export_vrchat(const character::CharacterManifest& manifest, const s
     n << "  5. Each armor piece is its own mesh (Coat, Gloves, Boots, Helm, ...) -- toggle them with\n"
       << "     animations. The whole body is kept; hide skin under armor with Poiyomi's UV Tile Discard on\n"
       << "     the BodyAtlas material, UV channel UVDiscard (UV1). Tiles count from the bottom-left,\n"
-      << "     (0,0) (1,0) (2,0) (3,0) then the row above: head = (0,0), chest = (1,0), legs = (2,0),\n"
-      << "     hands = (3,0), feet = (0,1), undergarments = (1,1).\n"
+      << "     head = (0,0), chest = (1,0), legs = (2,0), hands = (3,0), feet = (0,1),\n"
+      << "     undergarments = (1,1), beard geometry = (3,3). Animate (3,3) with a helm that covers\n"
+      << "     the beard. Painted stubble shares the face texture and follows the head tile.\n"
       << "     The Undergarments mesh is the race's underwear (worn wherever no armor covers it in game);\n"
       << "     it stays when the body tiles are discarded -- toggle or discard it with the armor if it pokes through.\n"
-      << "     Body, Hair and Undergarments use BodyAtlas (their textures before any armor is painted over them);\n"
+      << "     Body (including the beard), Hair and Undergarments use the pre-armor BodyAtlas;\n"
       << "     the armor uses CharacterAtlas.\n"
       << "  6. Face details: the Body mesh carries <slider>+ / <slider>- blend shapes (Cheeks+, Jaw Width-, ...)\n"
       << "     already set to the saved look; adjust them in the SkinnedMeshRenderer if you like.\n"
