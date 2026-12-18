@@ -62,7 +62,7 @@ without census words and 0.121 with them. Searching all 36,742 non-root rows wit
 every child code were distinct within its sibling set.
 
 ```powershell
-gw2dat_cli content --dat 'E:\Games\gw2\Guild Wars 2\Gw2.dat' --namespaces --verify-names
+gw2dat_cli content --dat '<Guild Wars 2>\Gw2.dat' --namespaces --verify-names
 ```
 
 The JSON gives each row's `index`, `code`, `domain` and `parent_index`. With `--verify-names`,
@@ -147,7 +147,7 @@ depth. Every run reported zero ambiguous rows. Two default runs produced
 byte-identical JSON.
 
 ```powershell
-gw2dat_cli content --dat 'E:\Games\gw2\Guild Wars 2\Gw2.dat' --namespaces --verify-names `
+gw2dat_cli content --dat '<Guild Wars 2>\Gw2.dat' --namespaces --verify-names `
   --word-list census-words.txt --literal-words --max-name-attempts 32000000
 ```
 

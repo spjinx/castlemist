@@ -1,7 +1,7 @@
 # mcp/
 
 Model Context Protocol servers that put the dat, its index and RenderDoc
-captures in front of an agent. Three of them, each a thin wrapper over
+captures in front of an MCP client. Three of them, each a thin wrapper over
 something that already exists rather than a second implementation:
 
 | server     | wraps                              | needs |
@@ -11,7 +11,7 @@ something that already exists rather than a second implementation:
 | `renderdoc`| `qrenderdoc.exe --python`          | RenderDoc installed, a `.rdc` |
 
 `gw2dat` shelling out to the same binary the application uses is the point: the
-agent and castlemist can never disagree about what an entry contains, because
+client and castlemist can never disagree about what an entry contains, because
 there is one decoder.
 
 ## Setup

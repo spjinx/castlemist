@@ -3,7 +3,7 @@ gw2dat -- MCP server over the Guild Wars 2 archive.
 
 A *thin* layer on purpose: every heavy operation (MFT parsing, method-0
 decompression, ATEX to PNG decoding, packfile template parsing) is done by
-castlemist's own tools/gw2dat_cli, so the agent and the application can never
+castlemist's own tools/gw2dat_cli, so the client and the application can never
 disagree about what an entry contains. This server validates arguments, shells
 out to that binary, and returns its JSON.
 

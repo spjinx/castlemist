@@ -30,7 +30,7 @@ proves; every layer marked **UNPROVEN** is left out of the bake and named in
 
 ## Evidence base
 
-- **Executable:** `E:/Games/gw2/Guild Wars 2/Gw2-64-disable-aslr.exe`
+- **Executable:** `<Guild Wars 2>/Gw2-64-disable-aslr.exe`
   (md5 `6a2b0557ac47da4c23e5c2d790dc491c`, imagebase `0x140000000`). Every
   code address below is in this build. `tools/gw2_annotations.json` was exported
   from a different build (md5 `c8dd1daa…`); its addresses are close but shifted

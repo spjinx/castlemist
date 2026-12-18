@@ -335,7 +335,7 @@ CLI: `gw2dat_cli world --dat <dat> --file-id <map> --template <json> [--out summ
 - [ ] **Step 4: Verify the CLI** on all three maps:
 
 ```bash
-D="E:/Games/gw2/Guild Wars 2/Gw2.dat"; T=dumps/packfile/gw2_packfile.json
+D="<Guild Wars 2>/Gw2.dat"; T=dumps/packfile/gw2_packfile.json
 for m in 192711 191000 1151420; do ./build/debug/bin/gw2dat_cli.exe world --dat "$D" --file-id $m --template $T; done
 ./build/debug/bin/gw2dat_cli.exe world --dat "$D" --file-id <model fileId> --template $T   # expect non-zero exit, "is not a map packfile"
 ```

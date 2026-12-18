@@ -43,7 +43,7 @@ THE bug behind [[gw2-skeleton]]'s animation playback. Fixed 2026-07-12:
 `castlemist::granny::parse(b,n,ptrSize)` in granny_anim.hpp threads `ptr_` from gw2model.
 
 **Version discriminator (verified 2026-07-25):** the leaked full Granny 3D SDK
-source (C:\Users\...\Documents\Granny-3D-SDK-main) is **v2.9.12.0**
+source (<Documents>\Granny-3D-SDK-main) is **v2.9.12.0**
 (`granny_version.h` ProductVersion, branch //jeffr/granny_29/, CurrentGRNStandardTag
 = 0x80000000+55 = **0x80000037**). GW2's statically-linked Granny checks type tag
 **0x80000039** (0x80000000+57, seen as `-2147483591` in `GetFileInfo`/sub_140F9FE90

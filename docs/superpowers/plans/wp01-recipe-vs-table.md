@@ -23,7 +23,7 @@ tools, into the session scratch folder. They are not committed. Each set comes f
 ## Decoder gate
 
 - **Corpus:** every shader of the 31 raw AMATs, plus the loose `.bgfxsh` files on disk (the
-  `E:/cm_stage/amat` dumps and a few blobs of about five other AMATs found in other agents'
+  `E:/cm_stage/amat` dumps and a few blobs of about five other AMATs found in other
   scratch folders), deduplicated by FNV: **1865 distinct shaders**. No census `.bgfxsh` folders existed on disk, and no
   dat-wide census was run.
 - **Decoding:** 1865 of 1865 decoded completely, with 0 unhandled opcodes and no custom-data blocks.

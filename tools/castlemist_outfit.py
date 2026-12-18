@@ -1,7 +1,7 @@
 """castlemist: a GW2 equipment tab as a modular outfit fitted onto your own avatar, in one step.
 
     python tools/castlemist_outfit.py --character "Musa Blossom" --tab 2 --avatar <your avatar .fbx>
-           --out <folder> [--key-name "<GW2 API key name>"] [--dat <Gw2.dat>] [--body <mesh>]
+           --out <folder> --key-name "<GW2 API key name>" [--dat <Gw2.dat>] [--body <mesh>]
            [--subdivide N] [--skirt-drop K] [--own-piece SLOT=Mesh[:n][,Mesh..]]...
            [--blender <blender.exe>] [--cli <gw2dat_cli.exe>]
 
@@ -48,8 +48,9 @@ def main():
     ap.add_argument("--tab", type=int, required=True, help="equipment tab (1-based, as in game)")
     ap.add_argument("--avatar", required=True, help="your avatar's .fbx (its body and armature)")
     ap.add_argument("--out", required=True)
-    ap.add_argument("--key-name", default="vitalitas Key", help="the saved GW2 API key's name")
-    ap.add_argument("--dat", default=r"E:\Games\gw2\Guild Wars 2\Gw2.dat")
+    ap.add_argument("--key-name", required=True, help="the saved GW2 API key's name")
+    ap.add_argument("--dat", default=os.environ.get("GW2_DAT"), required=not os.environ.get("GW2_DAT"),
+                    help="the Gw2.dat to read (default: $GW2_DAT)")
     ap.add_argument("--body", default="", help="the avatar's body mesh (default: its largest Body* mesh)")
     ap.add_argument("--subdivide", type=int, default=1, help="times every armor edge is split before the fit")
     ap.add_argument("--skirt-drop", type=float, default=1.3, help="how much longer skirts / coat tails hang")

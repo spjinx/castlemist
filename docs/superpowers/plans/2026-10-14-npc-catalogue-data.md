@@ -21,7 +21,7 @@ status: active
 ## Global Constraints
 
 - Do not modify `content_map`, `content_schema`, `content_store`, `type_names` or any existing label. Add, never rename.
-- Never read Gw2.dat directly; real-data checks go through `gw2dat_cli` with `--dat "E:/Games/gw2/Guild Wars 2/Gw2.dat" --index <main checkout>/dumps/index/gw2_index.db`.
+- Never read Gw2.dat directly; real-data checks go through `gw2dat_cli` with `--dat "<Guild Wars 2>/Gw2.dat" --index <main checkout>/dumps/index/gw2_index.db`.
 - Build and test only through `scratchpad/cmbuild.sh` (`build [targets]`, `test`): it fixes PATH (ucrt64 first) and TMP.
 - Weapons: refs at +192/+200/+208, kept only when the target is type 35 with u32 @+44 == 24. Skills: refs at +120/+168, kept only when the target is type 64.
 - Race: first u64 decoding to `^(human|charr|norn|sylvari|asura)(male|femal[a-z]*)$` or `^creature[a-z]{2,3}$`. Modifier: u64 at +88 decoding to exactly `undead` or `ghost`.

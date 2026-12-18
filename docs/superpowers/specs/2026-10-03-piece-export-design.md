@@ -130,7 +130,7 @@ Depends on character, extract, exportgltf, format, db.
   52 fixture colors (exact `rgb`); bake on tiny images; `piece_rect`,
   `crop_piece`, `remap_uv` on hand values; manifest JSON with/without the new
   fields; resolver fills `skin_token`.
-- Live (skips without `GW2_TEST_DAT`, set to `E:\Games\gw2\Guild Wars 2\Gw2.dat`
+- Live (skips without `GW2_TEST_DAT`, set to `<Guild Wars 2>\Gw2.dat`
   locally): Composite has 29 races; SylvariFemale + Warden Coat token ->
   mesh 40405, base 151455; exporting that piece yields a .glb whose diffuse
   is 192x256 and whose armor UVs lie in [0,1].

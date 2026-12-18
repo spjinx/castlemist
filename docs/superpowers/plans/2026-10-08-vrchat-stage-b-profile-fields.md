@@ -22,7 +22,7 @@ status: active
 
 - Build from PowerShell with `$env:PATH = "C:\msys64\ucrt64\bin;" + $env:PATH` first; from Git Bash the compiler fails silently.
 - Unit tests: `cmake --build build/debug --target cm_test_exportgltf`, run `build/debug/bin/cm_test_exportgltf.exe` with `build/debug/bin` on PATH. Full suite: `ctest --test-dir build/debug`. Release: `cmake --build build/release --target gw2dat_cli castlemist`.
-- Real checks: `build\release\bin\gw2dat_cli.exe model --template dumps\packfile\gw2_packfile.json --dat "E:\Games\gw2\Guild Wars 2\Gw2.dat" --file-id <id> --vrchat %TEMP%\<dir> [--blender -]`. Never open, read or grep Gw2.dat directly. Exports only under %TEMP%.
+- Real checks: `build\release\bin\gw2dat_cli.exe model --template dumps\packfile\gw2_packfile.json --dat "<Guild Wars 2>\Gw2.dat" --file-id <id> --vrchat %TEMP%\<dir> [--blender -]`. Never open, read or grep Gw2.dat directly. Exports only under %TEMP%.
 - Profiles are switched on fields, never on names. Only hand-read AMAT ids go in the table (no signature-only ids). Table-integrity test (no duplicate id) stays green.
 - Values castlemist can't read are `null` in `materials.json`; every approximation adds a warning naming the layer/condition.
 - Poiyomi textures read UV0–UV3 only.

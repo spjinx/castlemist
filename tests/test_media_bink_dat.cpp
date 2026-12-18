@@ -19,7 +19,7 @@
 /// archive lacks or that is not a Bink stream, or any mismatching value.
 ///
 /// @code
-/// set GW2_TEST_DAT=E:\Games\gw2\Guild Wars 2\Gw2.dat
+/// set GW2_TEST_DAT=<Guild Wars 2>\Gw2.dat
 /// set GW2_BINK_DLL=C:\...\castlemist\dumps\binaries\bink2w64.dll
 /// ctest --preset debug -R dat --output-on-failure
 /// @endcode

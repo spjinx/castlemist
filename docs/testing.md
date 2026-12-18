@@ -267,7 +267,7 @@ foliage's cost; 0 when Foliage is off).
 The dump directory is not created for you; `dumps/mapwin` must already exist.
 
 ```bash
-GW2_DAT="E:\Games\gw2\Guild Wars 2\Gw2.dat" GW2_DUMP_DIR=dumps/mapwin \
+GW2_DAT="<Guild Wars 2>\Gw2.dat" GW2_DUMP_DIR=dumps/mapwin \
 GW2_MAPWIN=192711 GW2_MAPWIN_SHOT=dumps/mapwin/queensdale.bmp \
   ./build/debug/bin/castlemist.exe
 ```

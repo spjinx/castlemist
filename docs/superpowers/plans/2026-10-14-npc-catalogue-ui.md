@@ -86,5 +86,5 @@ Skill names: use the UI's existing name cache in `content_names.cpp`, if it has 
 
 - [ ] **Step 1:** Implement.
 - [ ] **Step 2:** `cmbuild.sh build castlemist` (the app target) and `cmbuild.sh test -j4` (expect 16/16).
-- [ ] **Step 3: No GUI launch from the agent** (it would leave a window on the user's desktop). Record in the report the manual checks for the user: open the window with a dat loaded, filter `104256`, Show clips, Open model, Export….
+- [ ] **Step 3: No GUI launch from the scripted steps** (it would leave a window on the user's desktop). Record in the report the manual checks for the user: open the window with a dat loaded, filter `104256`, Show clips, Open model, Export….
 - [ ] **Step 4:** Commit `feat(ui): NPC catalogue window`.

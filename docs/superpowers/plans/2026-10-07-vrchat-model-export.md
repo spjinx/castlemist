@@ -22,7 +22,7 @@ status: active
 
 - Build from PowerShell with `$env:PATH = "C:\msys64\ucrt64\bin;" + $env:PATH` first; from Git Bash the compiler fails silently.
 - Unit tests: `cmake --build build/debug --target cm_test_exportgltf` then run `build/debug/bin/cm_test_exportgltf.exe` with `build/debug/bin` on PATH. Full suite: `ctest --test-dir build/debug`.
-- Never open, read or grep `E:\Games\gw2\Guild Wars 2\Gw2.dat` directly; only through castlemist tools (`build\release\bin\gw2dat_cli.exe`). Template: `dumps\packfile\gw2_packfile.json`.
+- Never open, read or grep `<Guild Wars 2>\Gw2.dat` directly; only through castlemist tools (`build\release\bin\gw2dat_cli.exe`). Template: `dumps\packfile\gw2_packfile.json`.
 - Target shader: Poiyomi Toon 10 (10.0.24). Poiyomi textures read UV0–UV3 only.
 - Diffuse alpha (where a profile reads holes/shine): 0–63 hole (only when the profile clips), 64–127 opaque matte, 128–255 shine = `saturate(2a − 1)`. glTF `alphaCutoff` 0.25.
 - Packed map layout (Poiyomi): R metal, G smooth, B reflection mask, A specular mask.

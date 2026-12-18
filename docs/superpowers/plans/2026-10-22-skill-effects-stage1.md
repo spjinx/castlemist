@@ -36,7 +36,7 @@ docs/research/gw2-skill-effects.md.
 - Missing data is reported (empty lists, `error` fields), never filled in.
 - Build env: `export PATH="/c/msys64/ucrt64/bin:$PATH"`, `TMP`/`TEMP` in the scratchpad;
   configure with `-DCASTLEMIST_EXTERNAL_DIR=<castlemist>/external`.
-- Real-dat steps use `--dat "E:/Games/gw2/Guild Wars 2/Gw2.dat"` and
+- Real-dat steps use `--dat "<Guild Wars 2>/Gw2.dat"` and
   `--index <castlemist>/dumps/index/gw2_index.db`.
 - Spec deviations, both settled by the logs: (1) structural labels apply only to bundle
   slots (chapters get their names from the arcdps skill table); (2) the skill namespace

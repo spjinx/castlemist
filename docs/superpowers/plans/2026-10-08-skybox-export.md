@@ -27,7 +27,7 @@ status: active
 - PNG, 8-bit RGBA. No HDR.
 - Global sky only; `dataLocalArray` is not read.
 - Gw2.dat is only ever opened through castlemist code (`Gw2Dat`, `gw2dat_cli`) — never read or searched directly.
-- Dat-backed tests skip when the dat is absent (`SKIP(...)`), like `tests/test_extract_dat.cpp`. On this machine set `GW2_TEST_DAT="E:\Games\gw2\Guild Wars 2\Gw2.dat"`.
+- Dat-backed tests skip when the dat is absent (`SKIP(...)`), like `tests/test_extract_dat.cpp`. On this machine set `GW2_TEST_DAT="<Guild Wars 2>\Gw2.dat"`.
 - Test map fileIds: `187611` (panorama sky, modes 0–3, `starFile` 187544, mode 0 = NE 187554 / SW 187556 / T 187558, mode 3 repeats mode 0) and `3264516` (cube sky in modes 0–1: E 3263205, W 3263207, N 3263209, S 3263211, B 3263213, T 3263215; modes 2–3 null).
 
 ## Review Focus
@@ -158,7 +158,7 @@ CM_TEST(mapsky, no_env_chunk) {
 
 - [ ] **Step 2: Run to verify they fail**
 
-Run: `cmake --build --preset debug --target cm_test_dat && GW2_TEST_DAT="E:/Games/gw2/Guild Wars 2/Gw2.dat" ./build/debug/bin/cm_test_dat.exe mapsky`
+Run: `cmake --build --preset debug --target cm_test_dat && GW2_TEST_DAT="<Guild Wars 2>/Gw2.dat" ./build/debug/bin/cm_test_dat.exe mapsky`
 Expected: compile error, `parseMapSky` not a member.
 
 - [ ] **Step 3: Implement the structs and `parseMapSky()`** following `parseMapEnv`'s template navigation exactly: `env` → `dataGlobal` → `resolveVariant("PackMapEnvDataGlobal", ver)`, then each field by name; nested struct type names come from the field's `element.struct` / `target.struct`, never hard-coded versions. Every missing field leaves its default. Wrap each section (modes, clouds, cards, params) in its own `try` so one bad section doesn't drop the others.
@@ -461,7 +461,7 @@ CM_TEST(skyexport_dat, map_3264516_raw) {
 
 - [ ] **Step 2: Run to verify they fail**
 
-Run: `cmake --build --preset debug && ./build/debug/bin/cm_test_exportgltf.exe skyexport && GW2_TEST_DAT="E:/Games/gw2/Guild Wars 2/Gw2.dat" ./build/debug/bin/cm_test_dat.exe skyexport_dat`
+Run: `cmake --build --preset debug && ./build/debug/bin/cm_test_exportgltf.exe skyexport && GW2_TEST_DAT="<Guild Wars 2>/Gw2.dat" ./build/debug/bin/cm_test_dat.exe skyexport_dat`
 Expected: compile error, `sky_export.h` not found.
 
 - [ ] **Step 3: Implement** `load_sky_inputs` (decode every distinct non-zero fileId in the sky with `decode_texture_rgba`, converting `ModelTextureCPU` to `Image`) and `write_skybox` as specified above. If `cm_test_dat` doesn't link `castlemist::exportgltf`, add it to that target's `DEPS` in `tests/CMakeLists.txt`.
@@ -498,7 +498,7 @@ UI flow: `load_sky_inputs` runs on the UI thread (it uses `g_app->data_gw2`, whi
 
 Run:
 ```bash
-D="E:/Games/gw2/Guild Wars 2/Gw2.dat"; O="<scratchpad>/skyout"
+D="<Guild Wars 2>/Gw2.dat"; O="<scratchpad>/skyout"
 ./build/debug/bin/gw2dat_cli.exe skybox --dat "$D" --file-id 187611 --template dumps/packfile/gw2_packfile.json --out "$O"
 ./build/debug/bin/gw2dat_cli.exe skybox --dat "$D" --file-id 3264516 --template dumps/packfile/gw2_packfile.json --out "$O"
 ./build/debug/bin/gw2dat_cli.exe skybox --dat "$D" --file-id 1151420 --template dumps/packfile/gw2_packfile.json --out "$O"

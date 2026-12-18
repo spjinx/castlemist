@@ -46,7 +46,7 @@
     powershell -ExecutionPolicy Bypass -File tools\gate\run_gate.ps1 -ExternalDir C:\src\castlemist-external
 
 .EXAMPLE
-    $env:GW2_TEST_DAT = 'E:\Games\gw2\Guild Wars 2\Gw2.dat'   # and the other inputs
+    $env:GW2_TEST_DAT = '<Guild Wars 2>\Gw2.dat'   # and the other inputs
     powershell -ExecutionPolicy Bypass -File tools\gate\run_gate.ps1 -Mode realdata -ExternalDir ...
 #>
 param(

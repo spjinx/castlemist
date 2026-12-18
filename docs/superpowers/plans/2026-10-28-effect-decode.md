@@ -20,14 +20,14 @@ status: active
 
 ## Global Constraints
 
-- Gw2.dat only through castlemist tools (`E:\Games\gw2\Guild Wars 2\Gw2.dat`); never read it directly.
+- Gw2.dat only through castlemist tools (`<Guild Wars 2>\Gw2.dat`); never read it directly.
 - Gw2-64.exe only statically: `analyzeHeadless ... -noanalysis -readOnly`; never launch/attach.
 - No unsure names: template field names as-is; unproven meanings exported raw and marked unknown.
 - Every semantic claim cites its exe function address (2026-10 build) and, if possible, a real-data case.
 - Sidecar `_particles.json`: existing keys keep their meaning; only add keys.
 - `render/particles.cpp` is not changed in A.
 - Build recipe: `export PATH="/c/msys64/ucrt64/bin:$PATH"; export TMP=$SCRATCH/tmp TEMP=$SCRATCH/tmp; cmake --build build/debug` (worktree configured with `-DCASTLEMIST_EXTERNAL_DIR=<main checkout>/external`).
-- Real-dat tests run with `GW2_TEST_DAT="E:/Games/gw2/Guild Wars 2/Gw2.dat"`; 11 pre-existing `cm_test_dat` failures are known.
+- Real-dat tests run with `GW2_TEST_DAT="<Guild Wars 2>/Gw2.dat"`; 11 pre-existing `cm_test_dat` failures are known.
 
 Ghidra command (used by every RE step):
 ```

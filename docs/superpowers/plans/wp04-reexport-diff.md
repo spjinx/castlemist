@@ -14,7 +14,7 @@ compared with the live stage exports (read only; nothing under `E:/cm_stage/map_
 two `_wp04` folders).
 
 ```
-gw2dat_cli world-export --dat "E:/Games/gw2/Guild Wars 2/Gw2.dat" --file-id 3414888 \
+gw2dat_cli world-export --dat "<Guild Wars 2>/Gw2.dat" --file-id 3414888 \
     --template dumps/packfile/gw2_packfile.json --cmap build/debug/bin/content_map.bin --texels-per-chunk 1024 \
     --materials-only --materials-target E:/cm_stage/map_3414888_LowlandShore \
     --out-dir E:/cm_stage/map_3414888_LowlandShore_wp04

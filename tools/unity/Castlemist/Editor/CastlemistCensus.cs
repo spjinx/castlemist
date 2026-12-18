@@ -1,5 +1,5 @@
 // castlemist: the AMAT census integration (2026-11-07). The dat-wide census of GW2's pixel shaders found 2,189 unread
-// groups; batches 01-10 (amat_census/read/batch_NN.md, the read agents' specs) hold the ones skill effects use. This file
+// groups; batches 01-10 (amat_census/read/batch_NN.md, the read specs) hold the ones skill effects use. This file
 // routes those AMATs to the blocks / modes / families that port them; the HLSL lives in GW2Core.cginc (volume decal
 // modes 15+, the census mesh block _UseCensusFx), GW2Particle.cginc (families 100+) and GW2 Distort.shader.
 // Every port names its AMAT and "ps read 2026-11-07"; what the specs could not prove is marked UNPROVEN.

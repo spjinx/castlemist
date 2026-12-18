@@ -65,7 +65,7 @@ status: active
 
 **The dat and the client**
 - **Gw2.dat is opened only by castlemist code** (tools and tests). Never read, grep or hex-dump it directly.
-  - The dat is `E:/Games/gw2/Guild Wars 2/Gw2.dat`: `GW2_TEST_DAT` for tests, `GW2_DAT` for the app.
+  - The dat is `<Guild Wars 2>/Gw2.dat`: `GW2_TEST_DAT` for tests, `GW2_DAT` for the app.
   - The template is `<castlemist>/dumps/packfile/gw2_packfile.json` (`GW2_TEST_TEMPLATE`).
   - Dat tests `SKIP` without the dat. A running Gw2-64.exe locks the dat.
 - **Static client only.** Static disassembly of `Gw2-64.exe` is allowed: the repo's IDB (`gw2decomp/Gw2-64.exe.i64`, `docs/research/gw2-ida-naming-coverage.md`), the Ghidra project (`~/gw2re.gpr`, `docs/research/emu-ghidra-migration.md`), or `objdump` on `Gw2-64-disable-aslr.exe` as `gw2-world-frame.md` §0 did. **Never launch, attach to, hook or inject into the game.** `tools/hook/` and `tools/host/` are off limits for this sub-project.
@@ -418,7 +418,7 @@ enum class FoliageShow : uint8_t { Colliders, All };
 - [ ] **Step 3: Implement.** Foliage is on after `create()`, and the sub-mode starts at Colliders.
 - [ ] **Step 4: Run** `cm_test_ui.exe` → PASS. Then run the headless capture:
   ```bash
-  GW2_DAT="E:\Games\gw2\Guild Wars 2\Gw2.dat" GW2_DUMP_DIR=dumps/mapwin GW2_MAPWIN=192711 \
+  GW2_DAT="<Guild Wars 2>\Gw2.dat" GW2_DUMP_DIR=dumps/mapwin GW2_MAPWIN=192711 \
   GW2_MAPWIN_FOLIAGE=colliders GW2_MAPWIN_FOCUS=zonetree GW2_MAPWIN_SHOT=dumps/mapwin/queensdale_zonetree.bmp \
     ./build/debug/bin/castlemist.exe
   ```

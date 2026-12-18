@@ -59,7 +59,7 @@ So the migration has two parts:
 | `structs/gw2_ida_types*.h` | Plain C headers | Ghidra's C parser (File > Parse C Source); `#pragma pack(1)` is honoured |
 | `structs/gen_gw2_json.py` | IDAPython | Already ported: `gen_gw2_json_ghidra.py`, verified again today (below) |
 | `structs/dump_gw2_structs.py`, `templates/parseANStructs.idc` | IDAPython / IDC | Port alongside `gen_gw2_json_ghidra.py`; they share the reflection-table walk |
-| Agent access ("py_exec_file over MCP") | An IDA MCP server | A Ghidra MCP server (see Tooling) |
+| Scripted access ("py_exec_file over MCP") | An IDA MCP server | A Ghidra MCP server (see Tooling) |
 
 ## Measurements
 
@@ -170,7 +170,7 @@ In order. Each step is useful alone.
 4. **Port `ida_apply_cmp_img_names.py`** (string-anchored, so it ports
    directly). Then drop `ida_apply_rtti_names.py` in favour of Ghidra's RTTI
    analyzer, and keep the custom script only if the analyzer misses classes.
-5. **Agent access.** Point `.mcp.json` at a Ghidra MCP server so the
+5. **Scripted access.** Point `.mcp.json` at a Ghidra MCP server so the
    `py_exec_file` workflow has an equivalent.
 6. **Then the emu RE itself, in Ghidra:**
    - Patch #3: the `sub_140FE5D00(...,2)` call site in the MsgConn wrapper

@@ -44,7 +44,7 @@ Two importers ship with it, a Unity editor script and a Blender script. The old 
 
 **The dat**
 - Never read Gw2.dat directly. Only castlemist code opens it.
-- The dat is `E:/Games/gw2/Guild Wars 2/Gw2.dat`: `GW2_TEST_DAT` for tests, `GW2_DAT` for the app.
+- The dat is `<Guild Wars 2>/Gw2.dat`: `GW2_TEST_DAT` for tests, `GW2_DAT` for the app.
 - The template is `<castlemist>/dumps/packfile/gw2_packfile.json` (`GW2_TEST_TEMPLATE` for tests).
 - Dat tests `SKIP` when the dat is absent.
 
@@ -671,7 +671,7 @@ public static class BatchEntry { public static void CheckProbe(); public static 
     - the number of blocks split;
     - the folder bytes by kind;
     - the stage seconds.
-- [ ] **Step 2: Run** `GW2_TEST_DAT="E:/Games/gw2/Guild Wars 2/Gw2.dat" GW2_TEST_TEMPLATE=<tpl> build/debug/bin/cm_test_dat.exe world_export_dat.` → `spirit_vale` FAILS until every count holds.
+- [ ] **Step 2: Run** `GW2_TEST_DAT="<Guild Wars 2>/Gw2.dat" GW2_TEST_TEMPLATE=<tpl> build/debug/bin/cm_test_dat.exe world_export_dat.` → `spirit_vale` FAILS until every count holds.
 - [ ] **Step 3: Fix what fails.** Fix the code, never the expected values. A disagreement with the 106 figure is resolved against sub-project 3's measurement (spec amendments, Task 15 of that plan).
 - [ ] **Step 4: Run** → PASS, and keep the `measure` output.
 

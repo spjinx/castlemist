@@ -168,7 +168,7 @@ status: active
 - Consumes: `load_world`, `CollisionIndex::build(scene, true)`, `Walker`.
 
 - [ ] **Step 1: Add test** `world_dat.queensdale_walker_lands` (reuse the file's existing dat/template loading helpers and SKIP pattern): load 192711; build index with terrain; assert `triangle_count(kHitCollision) > 0`; place at the bounds centre with z = bounds lo z − 1000 (or terrain min − 1000); `snap_to_ground` true; then 300 steps of 1/60 with no move → grounded; eye XY inside `bounds`.
-- [ ] **Step 2: Run** `GW2_TEST_DAT="E:/Games/gw2/Guild Wars 2/Gw2.dat" build/debug/bin/cm_test_world_dat.exe queensdale_walker` → PASS (and SKIP without the env var).
+- [ ] **Step 2: Run** `GW2_TEST_DAT="<Guild Wars 2>/Gw2.dat" build/debug/bin/cm_test_world_dat.exe queensdale_walker` → PASS (and SKIP without the env var).
 - [ ] **Step 3: Commit** `test(world): a walker lands on Queensdale's collision`.
 
 ### Task 5: WorldView — device, camera, terrain

@@ -6,7 +6,7 @@ Failing ctest tests:
 
 Note: cm_test_dat ("dat", #8) passes here because GW2_TEST_DAT is unset, so its dat-backed sub-tests skip (the 13 known dat failures need the dat).
 
-Second baseline run with the dat-backed tests enabled (GW2_TEST_DAT=E:/Games/gw2/Guild Wars 2/Gw2.dat,
+Second baseline run with the dat-backed tests enabled (GW2_TEST_DAT=<Guild Wars 2>/Gw2.dat,
 GW2_TEST_TEMPLATE=dumps/packfile/gw2_packfile.json, GW2_TEST_INDEX_DB=dumps/index/gw2_index.db), ctest -j 4 -V:
   93% tests passed, 3 tests failed out of 43
 Failing ctest tests:

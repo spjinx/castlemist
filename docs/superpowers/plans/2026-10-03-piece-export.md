@@ -21,7 +21,7 @@ status: active
 ## Global Constraints
 
 - Never read Gw2.dat except through castlemist code paths that read single entries by fileId; never load or copy the whole archive.
-- Live tests read the dat path from `GW2_TEST_DAT` and `SKIP` without it; run them locally with `GW2_TEST_DAT=E:\Games\gw2\Guild Wars 2\Gw2.dat`.
+- Live tests read the dat path from `GW2_TEST_DAT` and `SKIP` without it; run them locally with `GW2_TEST_DAT=<Guild Wars 2>\Gw2.dat`.
 - Builds run from PowerShell (`cmake --build --preset debug`); tests from either shell (`build/debug/bin/cm_test_<layer>.exe [filter]`).
 - Atlas math: 1024-px atlas; piece texture drawn at 2x anchored at its rect origin (`tex_px = (atlas_px - rect_origin) / 2`); UVs unflipped.
 - Dye math: research §4 matrix, applied to BGR, truncate then clamp 0..255; must equal the API `rgb` for every fixture color/material.

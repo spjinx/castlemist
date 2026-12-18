@@ -28,7 +28,7 @@ status: active
 - UNPROVEN values are labelled settings in `WorldMaterialSettings` (Task 8). Each one is named in `WorldView::warnings()` and in its code comment, with the note section. Values from the spec: `groundRepeatsPerChunk = 8` (T3D's guess, note §1.6; `uvScale` stays 0 in `WorldScene`). `uvScrollUnit = per second` and `offset = frac(scroll · t)` on the UV set `uvIndex` (note §4). All animated props start at t = 0 and loop (note §5). The water plane covers the whole map and is depth-tested (note §6). `maxTextureSize = 512`, mip-mapped. The process-wide `set_texture_full_res` is never flipped.
 - Exact values from the spec: luminance (0.30, 0.59, 0.11); saturation `2·modx.g`; brightness `2·modx.r`; ground alpha + 0.01; an all-zero picker gives `w = (0,0,0,1/255)`; specular `nrm.a·0.854902`; rim `saturate(2·modx.b − 1)·0.239216`; fresnel `(1 − saturate(N·V))^8`. Clip below alpha 0.25. `MatVtx` is 32 bytes (position f32×3, normal+AO UNORM8×4, uv0 f32×2, uv1 f32×2). The terrain vertex grows from 16 to 20 bytes, adding `(s, t)` as UNORM16×2. `SkinVtx` holds bone indices UINT8×4 and weights UNORM8×4. Mips are CPU box-filtered down to 4×4. The HLSL must match the CPU blend within 2/255 per channel.
 - Targets (amendment): Queensdale models stream in well under 156 s, and the largest UI-thread `add_models` batch takes under 50 ms.
-- Never read Gw2.dat directly. Dat tests go through castlemist code and SKIP without `GW2_TEST_DAT`. The dat is `E:/Games/gw2/Guild Wars 2/Gw2.dat`, passed as `GW2_TEST_DAT` to tests and `GW2_DAT` to the app. The template is `<castlemist>/dumps/packfile/gw2_packfile.json`. Tests get it through `GW2_TEST_TEMPLATE`. The app finds it when the working directory is the main checkout.
+- Never read Gw2.dat directly. Dat tests go through castlemist code and SKIP without `GW2_TEST_DAT`. The dat is `<Guild Wars 2>/Gw2.dat`, passed as `GW2_TEST_DAT` to tests and `GW2_DAT` to the app. The template is `<castlemist>/dumps/packfile/gw2_packfile.json`. Tests get it through `GW2_TEST_TEMPLATE`. The app finds it when the working directory is the main checkout.
 - Headless runs use `GW2_DUMP_DIR` pointing to an existing directory.
 - T3D is GPL-3 and castlemist is MIT: re-derive behaviour, cite file:line, never copy code.
 - Doc comments follow the repo style (`/// @brief`, `/// @file`) and cite note sections.
@@ -640,7 +640,7 @@ Decision: `load_dat_file` already sorts `mft_file_id_data_list` by `file_id` (gw
 
 **Interfaces:**
 - Consumes: `load_world`, `decode_texture_capped`, `load_model_by_fileid(…, ModelLoadOptions)`, `resolve_prop_clip`, `castlemist::model::detokenizeName64`.
-- Every command: `GW2_TEST_DAT="E:/Games/gw2/Guild Wars 2/Gw2.dat" GW2_TEST_TEMPLATE="<castlemist>/dumps/packfile/gw2_packfile.json" build/debug/bin/cm_test_world_dat.exe world_dat.materials_`
+- Every command: `GW2_TEST_DAT="<Guild Wars 2>/Gw2.dat" GW2_TEST_TEMPLATE="<castlemist>/dumps/packfile/gw2_packfile.json" build/debug/bin/cm_test_world_dat.exe world_dat.materials_`
 
 - [ ] **Step 1: Measure (replaces the spec's "count the plan's first task measures").** The readers this count needs only exist after Tasks 2-6, so it is measured here. Write `world_dat.materials_spirit_vale_clips_resolve`:
   - For each distinct model of the `propAnimArray` placements of 1151420, load it with `{false, false}`.
@@ -670,7 +670,7 @@ Decision: `load_dat_file` already sorts `mft_file_id_data_list` by `file_id` (gw
   D=<castlemist>/dumps/mapwin; mkdir -p "$D"
   EXE=<worktree>/build/debug/bin/castlemist.exe
   cd <castlemist>
-  run() { GW2_DAT="E:/Games/gw2/Guild Wars 2/Gw2.dat" GW2_DUMP_DIR="$D" GW2_MAPWIN=$1 GW2_MAPWIN_SHOT="$D/$2.bmp" "${@:3}" "$EXE"; cp "$D/mapwin.txt" "$D/$2.txt"; }
+  run() { GW2_DAT="<Guild Wars 2>/Gw2.dat" GW2_DUMP_DIR="$D" GW2_MAPWIN=$1 GW2_MAPWIN_SHOT="$D/$2.bmp" "${@:3}" "$EXE"; cp "$D/mapwin.txt" "$D/$2.txt"; }
   run 192711 qd_mat env GW2_MAPWIN_TIME=0
   run 192711 qd_geo env GW2_MAPWIN_TIME=0 GW2_MAPWIN_SHADING=geometry
   run 191000 la_mat env GW2_MAPWIN_TIME=0
