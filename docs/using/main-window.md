@@ -14,7 +14,7 @@
 
 Drag the lines between the panes to resize them.
 
-![The main window with a model open and game names in the list](../assets/screenshot-main-window.png)
+![The main window with a model open and game names in the list](../assets/v060/main-window.png)
 
 ## The category tree (left)
 

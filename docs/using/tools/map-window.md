@@ -6,7 +6,7 @@ Window** on a map's preview.
 A separate window that loads a whole map: terrain, props, water, foliage and
 sky. Fly over it, or walk on it. It needs the struct template.
 
-![Queensdale in the Map Window, with the In-game look](../../assets/screenshot-map-window.png)
+![Queensdale in the Map Window, with the In-game look](../../assets/v060/map-window.png)
 
 ## Open a map
 

@@ -15,6 +15,9 @@ is still there.
 
 - **Help > Use the classic window next time** switches to it.
 - Or start `castlemist.exe --classic` for one time.
+- In the classic window, **Side by side** shows every level of detail of a
+  model in a row.
+- In dark mode, the classic window's search box and tab strip stay light.
 
 ## Help menu
 

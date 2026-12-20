@@ -5,7 +5,7 @@
 Gets one of your characters from the GW2 API, then rebuilds it from your
 `Gw2.dat` as a rigged, dyed 3D model.
 
-![The Character Ripper](../../assets/screenshot-ripper.png)
+![The Character Ripper](../../assets/v060/ripper.png)
 
 !!! warning "Armor is broken right now"
     On the current game build, armor doesn't show on the character. A fix is
@@ -25,7 +25,7 @@ Gets one of your characters from the GW2 API, then rebuilds it from your
 | **Composition** | the body parts the character is built from |
 | **Edit look** | face, hair, ears, skin pattern, colours, face sliders and physique. **Save look** keeps it. |
 
-![Edit look](../../assets/screenshot-look.png)
+![Edit look](../../assets/v060/look.png)
 
 ## Export
 

@@ -13,7 +13,7 @@ Click a file under **Materials** in the tree. The viewer has three parts:
 | **Techniques and effects** | which shaders the game picks, and when |
 | **Shaders** | each shader's inputs, textures and settings, and its code |
 
-![A material file: its texture slots and the shaders each effect uses](../../assets/screenshot-materials.png)
+![A material file: its texture slots and the shaders each effect uses](../../assets/v060/materials.png)
 
 Pick a shader and click **Open shader** to read its disassembly (the shader
 code, made readable).

@@ -3,7 +3,7 @@
 The archive has no names. Every file is a number. Castlemist finds names in
 the game's own data and in the public GW2 API.
 
-![Skin names in the content browser](../assets/screenshot-content-names.png)
+![Skin names in the content browser](../assets/v060/content-names.png)
 
 ## Get every name
 

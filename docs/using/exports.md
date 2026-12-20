@@ -43,7 +43,7 @@ Everything goes into `Assets/Castlemist_Exports`:
 It never writes outside that folder, and never over a file you changed. A
 second export of the same map gets a new name.
 
-![The message after Export to Unity Project](../assets/screenshot-unity-export.png)
+![The message after Export to Unity Project](../assets/v060/unity-export.png)
 
 ## Tips
 

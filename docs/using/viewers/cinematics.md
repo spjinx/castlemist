@@ -13,7 +13,7 @@ A cinematic file is a timeline. The viewer shows:
 | **Dialogue** | the lines spoken, with time and voice |
 | **Resources** | the files the scene uses. Click one to open it. |
 
-![A cinematic's timeline: track groups and their keys over time](../../assets/screenshot-cinematics.png)
+![A cinematic's timeline: track groups and their keys over time](../../assets/v060/cinematics.png)
 
 The command palette can switch between the timeline and the movie.
 

@@ -12,7 +12,7 @@ The game has a small web browser inside it. Its files are under
 | ICU data | the language data inside |
 | V8 snapshots | what the snapshot holds |
 
-![A resource pack: its files by kind, with one picture open](../../assets/screenshot-web-formats.png)
+![A resource pack: its files by kind, with one picture open](../../assets/v060/web-formats.png)
 
 ## Fonts
 

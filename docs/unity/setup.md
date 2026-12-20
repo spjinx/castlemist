@@ -69,7 +69,7 @@ A **Castlemist** menu now shows at the top of Unity. Click
 **Castlemist > Start Here**. It walks you through five steps: Setup check,
 Import, Avatar, Shaders and Upload prep.
 
-![The Start Here window. Setup check is done; the Import step is open.](../assets/screenshot-unity-start-here.png)
+![The Start Here window. Setup check is done; the Import step is open.](../assets/v060/unity-start-here.png)
 
 The setup check says what is missing. Click its button to fix it.
 

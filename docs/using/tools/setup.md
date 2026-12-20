@@ -17,7 +17,7 @@ while nothing is set up. Tick **Don't open this at startup** to stop that.
 Each step has its own button and shows **Done**, **Missing**, **Stale**,
 **Running...** or **Failed**.
 
-![The setup window. Steps 1 to 3 are done; game names are Optional.](../../assets/screenshot-setup-names.png)
+![The setup window. Steps 1 to 3 are done; game names are Optional.](../../assets/v060/setup-names.png)
 
 - **Do everything** runs the steps that are still needed, in order.
 - **Stop** cancels what **Do everything** started.

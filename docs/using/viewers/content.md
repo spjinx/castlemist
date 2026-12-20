@@ -4,7 +4,7 @@
 
 The game's list of items, skins, maps, outfits, skills and more.
 
-![The content browser: a skin, its assets and its model](../../assets/screenshot-content.png)
+![The content browser: a skin, its assets and its model](../../assets/v060/content.png)
 
 1. Pick a **type** (Item, Skin, Map...).
 2. Pick an **entry**. It shows its **Name** and **API id**.
@@ -26,7 +26,7 @@ game loads for each map.
 | **Start points** | where you can enter a map |
 | **Models** | the models the game loads for the start point you pick |
 
-![The content portal: maps, start points and the models they load](../../assets/screenshot-portal.png)
+![The content portal: maps, start points and the models they load](../../assets/v060/portal.png)
 
 Click a file ID to open it.
 

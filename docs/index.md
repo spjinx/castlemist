@@ -12,7 +12,7 @@ also rip your own character as a 3D model for Blender, Unity or VRChat.
 
 It only reads your own game. It ships none of the game's files.
 
-![Castlemist with game names in the file list](assets/screenshot-main-window.png)
+![Castlemist with game names in the file list](assets/v060/main-window.png)
 
 **New in 0.6:** a new main window, many new viewers, a Unity package with a
 Start Here window, and this site. [Read the release notes](release-notes/v0.6.0.md).

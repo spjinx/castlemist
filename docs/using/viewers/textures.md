@@ -1,6 +1,6 @@
 # Textures
 
-![A loading screen texture with its details](../../assets/screenshot-texture.png)
+![A loading screen texture with its details](../../assets/v060/texture.png)
 
 Every picture format in the game opens here: ATEX and its cousins, DDS, PNG,
 JPEG and WebP.
@@ -22,7 +22,7 @@ Double-click to switch between Fit and 1:1.
 World map tiles (PIMG) are many small pictures. Castlemist puts them
 together into one picture.
 
-![A world map atlas (PIMG): many map tiles in one picture](../../assets/screenshot-pimg.png)
+![A world map atlas (PIMG): many map tiles in one picture](../../assets/v060/pimg.png)
 
 ## Many textures at once
 

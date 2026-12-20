@@ -30,7 +30,7 @@ These files show as cards:
 | Emote animations | each emote's **Timings**: start, duration, blend in and out |
 | Bone scales | how much each bone grows or shrinks |
 
-![An animation sequence playing in 3D, with its variants and events](../../assets/screenshot-animation.png)
+![An animation sequence playing in 3D, with its variants and events](../../assets/v060/animation.png)
 
 **See also:** [Models](models.md),
 [Unity: animation](../../unity/animation.md),

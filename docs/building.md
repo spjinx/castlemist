@@ -1,5 +1,23 @@
 # Building
 
+## Folders
+
+| directory   | what lives there                                                    |
+| ----------- | ------------------------------------------------------------------- |
+| `src/`      | the application, one directory per layer (see [architecture.md](architecture.md)) |
+| `include/`  | public headers, always included as `castlemist/<layer>/<file>.h`      |
+| `tests/`    | unit tests, one file per layer, run with `ctest`                     |
+| `tools/`    | standalone dump / convert / probe utilities (indexer, dat CLI, shader and strs extractors, the Blender scripts, the Unity world and avatar importers, the test gate, in-process hooks) |
+| `mcp/`      | Model Context Protocol servers exposing the dat, the index and RenderDoc captures to any MCP client |
+| `docs/`     | the user guide, architecture, build and testing guides plus the reverse-engineering notes |
+| `dumps/`    | where the tools write their output (untracked; generate your own)    |
+| `external/` | third-party libraries (untracked; see `external/README.md`)          |
+
+The Character Ripper adds two layers under `ui`: `ripper` (character assembly:
+atlas, dyes, looks, physiques, the VRChat export) and `character` (the GW2 API
+client, key store and manifest). The browser shell, the default main window, is
+`src/shell/` (see below).
+
 ## Toolchain
 
 MinGW-w64 GCC 13 or newer (UCRT, POSIX threads, SEH) with CMake 3.21+ and
@@ -62,6 +80,25 @@ which archives everything into one binary with no DLLs to distribute.
 | `CASTLEMIST_BUILD_DOCS`        | `OFF` | add the `docs` target (needs Doxygen) |
 | `CASTLEMIST_WARNINGS_AS_ERRORS`| `OFF` | `-Wall -Wextra -Werror` |
 | `CASTLEMIST_EXTERNAL_DIR`      | `external` | where the third-party checkouts live |
+
+### The browser shell
+
+The main window is the browser shell (`src/shell/`), built with
+[Slint](https://slint.dev), whose core is Rust. Building it needs
+[rustup](https://rustup.rs) with `cargo` on `PATH` and the GNU target
+(`rustup target add x86_64-pc-windows-gnu`); the first configure downloads Slint.
+`CASTLEMIST_SLINT_SHELL` decides:
+
+| Value | With Rust | Without Rust |
+|---|---|---|
+| `AUTO` (default) | the shell | the classic window only, and a CMake warning saying how to get the shell |
+| `ON` | the shell | configure error naming what to install |
+| `OFF` | the classic window only, nothing downloaded | the same |
+
+The configure log says which one you got (`Browser shell: ON` or `OFF`). With the
+shell built in, `castlemist.exe --classic` still opens the classic window, and the
+release build has `slint_cpp.dll` beside the exe. The test gate configures with
+`ON`, so it always tests the shell that ships; `-SlintShell AUTO|OFF` changes that.
 
 Symbols are exported wholesale from the layer DLLs via
 `WINDOWS_EXPORT_ALL_SYMBOLS`, so no source file carries `__declspec` annotations

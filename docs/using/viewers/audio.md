@@ -12,7 +12,7 @@ many sounds lets you pick one.
 Lists every voice bank. Pick a **Bank** to see its **Sounds of the bank**:
 length, format and size for each.
 
-![The voice bank index: banks on the left, the sounds of one bank on the right](../../assets/screenshot-audio-index.png)
+![The voice bank index: banks on the left, the sounds of one bank on the right](../../assets/v060/audio-index.png)
 
 - **Hide encrypted** hides lines you can't play yet.
 
@@ -21,7 +21,7 @@ length, format and size for each.
 A sound script tells the game how to play sounds: which files, how loud,
 which pitch. Castlemist plays it with **Volume** and **Pitch** sliders.
 
-![A sound script with its sounds and the Volume and Pitch sliders](../../assets/screenshot-audio-script.png)
+![A sound script with its sounds and the Volume and Pitch sliders](../../assets/v060/audio-script.png)
 
 Values marked **UNPROVEN** are guesses.
 

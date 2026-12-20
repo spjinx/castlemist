@@ -1,6 +1,6 @@
 # Models
 
-![A model in Castlemist](../../assets/screenshot-model.png)
+![A model in Castlemist](../../assets/v060/model.png)
 
 ## Look around
 
@@ -24,7 +24,7 @@ On the right, the **Inspect** tab has the model's controls:
 | Section | Does |
 | --- | --- |
 | **Lighting** | headlight on or off, and how bright |
-| **Submeshes & LOD** | show one part, or one level of detail (LOD 0 is the closest) |
+| **Submeshes & LOD** | show one part, or one level of detail (LOD 0 is the closest; the last ones are the far stand-ins the game uses at a distance) |
 | **Textures & Materials** | every texture the model uses. Click one to open it. |
 | **Transform** | move, turn and scale the model |
 

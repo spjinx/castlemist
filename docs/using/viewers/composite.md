@@ -13,7 +13,7 @@ and sex, and every body part, face, hair and armor piece it can wear.
 
 The preview shows the part's mesh, texture, normal map and dye masks.
 
-![Character parts: one part's mesh and texture](../../assets/screenshot-composite.png)
+![Character parts: one part's mesh and texture](../../assets/v060/composite.png)
 
 **See also:** [Character Ripper](../tools/character-ripper.md),
 [Command line: composite](../../cli/characters.md#looks-and-parts).

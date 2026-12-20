@@ -7,7 +7,7 @@ Text files are under **Texts** in the tree.
 The game's text, in each language: English, French, German, Spanish,
 Chinese and Korean.
 
-![An English string table. Encrypted strings are marked.](../../assets/screenshot-strs.png)
+![An English string table. Encrypted strings are marked.](../../assets/v060/strs.png)
 
 Some strings are encrypted. Castlemist marks them, instead of showing them as
 junk. To read them you need string keys (advanced): see
