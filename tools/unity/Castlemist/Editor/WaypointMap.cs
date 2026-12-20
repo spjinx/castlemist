@@ -8,6 +8,7 @@
 // on the GW2Waypoints behaviour. Built under "GW2 Waypoints", PanelWidth metres wide, by the spawn;
 // move it into the GMMenu (or anywhere). Needs the network once.
 
+#if CASTLEMIST_UGUI   // 2026-12-19: needs Unity UI (com.unity.ugui); without it this file is left out so the package still compiles
 using System;
 using System.Collections.Generic;
 using System.IO;
@@ -201,3 +202,20 @@ namespace Castlemist
         }
     }
 }
+#else
+using System.Collections.Generic;
+using UnityEngine;
+
+namespace Castlemist
+{
+    public static class WaypointMap
+    {
+        public static bool Build(GameObject group, Component waypoints, string root, int apiId, int continent, int floor,
+                                 double[] contRect, List<string> names, List<string> kinds, List<Vector2> coords, List<string> warnings)
+        {
+            warnings.Add("waypoint map: skipped (install Unity UI from the Package Manager)");
+            return false;
+        }
+    }
+}
+#endif

@@ -607,12 +607,13 @@ bool run_blender(const std::string& blender, const std::string& script, const st
 
 // The model / avatar conversion: <glb> <fbx> [--mode <mode>]; it must also leave the .fbx.
 bool run_blender(const std::string& blender, const std::string& script, const std::string& glb, const std::string& fbx,
-                 std::string& log, const char* mode = nullptr, const std::string& logPath = {}) {
+                 std::string& log, const char* mode = nullptr, const std::string& logPath = {}, bool blend = true) {
     std::vector<std::string> args = {glb, fbx};
     if (mode) {
         args.push_back("--mode");
         args.push_back(mode);
     }
+    if (!blend) args.push_back("--no-blend");
     std::string why;
     const bool ran = run_blender(blender, script, args, why, logPath, 10 * 60 * 1000);
     std::error_code ec;
@@ -714,6 +715,8 @@ VrchatModelReport export_vrchat_model(const ModelPreview& model, const std::stri
     r.materials = f.materials;
     r.clips = f.clips;
     r.warnings = f.warnings;
+    r.missingTextures = f.missingTextures;
+    r.textureLogPath = f.textureLogPath;
     if (!f.ok) {
         r.error = f.error;
         return r;
@@ -736,7 +739,7 @@ VrchatModelReport export_vrchat_model(const ModelPreview& model, const std::stri
         const fs::path logPath = dir / from_utf8(safe + " blender.log");
         fs::remove(logPath, ec);
         std::string log;
-        if (run_blender(blender, script, r.glb, fbx, log, "model", to_utf8(logPath))) {
+        if (run_blender(blender, script, r.glb, fbx, log, "model", to_utf8(logPath), vrc.save_blend)) {
             r.fbx = fbx;
             r.blender = blender;
             fs::remove(logPath, ec);
@@ -808,6 +811,38 @@ bool convert_folder_to_fbx(const std::string& dirUtf8, std::string& log, const s
     return true;
 }
 
+bool convert_files_to_fbx(const std::string& dirUtf8, const std::vector<std::string>& glbsUtf8, std::string& log,
+                          const std::string& blenderExe, const std::atomic<bool>* cancel) {
+    if (glbsUtf8.empty()) {
+        log = "no .glb to convert";
+        return false;
+    }
+    const std::string blender = blenderExe.empty() ? find_blender() : blenderExe;
+    if (blender.empty()) {
+        log = "Blender not found";
+        return false;
+    }
+    std::error_code ec;
+    const std::string script = default_script("castlemist_world.py");
+    if (!fs::exists(from_utf8(script), ec)) {
+        log = "conversion script missing: " + script;
+        return false;
+    }
+    const std::string logPath = to_utf8(from_utf8(dirUtf8) / "blender.log");
+    std::vector<std::string> args;
+    for (const std::string& g : glbsUtf8) {
+        args.push_back("--to-fbx-file");
+        args.push_back(g);
+    }
+    std::string why;
+    if (!run_blender(blender, script, args, why, logPath, 60ul * 60 * 1000, cancel)) {
+        log = why + " (log: " + logPath + ")";
+        return false;
+    }
+    log = "Blender " + blender + " (log: " + logPath + ")";
+    return true;
+}
+
 VrchatReport export_vrchat(const character::CharacterManifest& manifest, const std::string& dat_path,
                            const std::string& out_dir, AssemblyOptions options, const VrchatOptions& vrc) {
     VrchatReport r;
@@ -836,7 +871,7 @@ VrchatReport export_vrchat(const character::CharacterManifest& manifest, const s
     } else {
         const std::string fbx = to_utf8(dir / from_utf8(name + ".fbx"));
         std::string log;
-        if (run_blender(blender, script, r.glb, fbx, log)) {
+        if (run_blender(blender, script, r.glb, fbx, log, nullptr, {}, vrc.save_blend)) {
             r.fbx = fbx;
             r.blender = blender;
         } else {

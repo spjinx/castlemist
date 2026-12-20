@@ -118,7 +118,10 @@ ExportResult export_npc(Gw2Dat& dat, const NpcRecord& r, const std::filesystem::
             }
             if (out_clips)
                 for (const auto& c : m->animClips) out_clips->push_back({c.name, c.duration});
-            auto er = exportgltf::export_model_gltf(*m, (res.folder / file).string());
+            const auto path = (res.folder / file).u8string();
+            auto er = exportgltf::export_model_gltf(*m, std::string(path.begin(), path.end()));
+            res.missingTextures.insert(res.missingTextures.end(), er.missingTextures.begin(),
+                                       er.missingTextures.end());
             if (!er.ok) {
                 res.notes.push_back(file + ": " + er.error);
                 return false;
@@ -142,6 +145,8 @@ ExportResult export_npc(Gw2Dat& dat, const NpcRecord& r, const std::filesystem::
                 // The ripper leaves aquatic pieces off the land body itself (assemble.cpp worn_slots), so none are dropped here.
                 ripper::AssemblyReport rep = ripper::assemble_character(
                     as->manifest, dat.file_info.file_path, (res.folder / "body.glb").string(), as->options);
+                res.missingTextures.insert(res.missingTextures.end(), rep.missingTextures.begin(),
+                                           rep.missingTextures.end());
                 for (const std::string& n : as->notes) res.notes.push_back(n);
                 if (!rep.ok) {
                     res.notes.push_back("body.glb: " + rep.error);
@@ -168,11 +173,19 @@ ExportResult export_npc(Gw2Dat& dat, const NpcRecord& r, const std::filesystem::
     }
 
     try {
+        exportgltf::sort_texture_issues(res.missingTextures);
+        if (!res.missingTextures.empty()) {
+            if (exportgltf::write_texture_issue_log(res.folder / "export.log", res.missingTextures))
+                res.files.push_back("export.log");
+            else
+                res.notes.push_back("Could not write export.log. See manifest.json.");
+        }
         std::vector<std::string> files = res.files;
         files.push_back("manifest.json");
         nlohmann::json j = export_manifest(r, clips, weapons, files, res.notes, look_used ? &*look_used : nullptr);
+        exportgltf::add_texture_issues(j, res.missingTextures);
         std::ofstream out(res.folder / "manifest.json", std::ios::binary);
-        out << j.dump(2) << '\n';
+        out << j.dump(2, ' ', false, nlohmann::json::error_handler_t::replace) << '\n';
         out.close();
         if (out) {
             res.files = files;

@@ -71,6 +71,9 @@ EXEMPT = {
     "README.md", "architecture.md", "building.md", "generating-data.md", "getting-started.md",
     "struct-template.md", "testing.md", "troubleshooting.md", "using-castlemist.md",
     "research/README.md",
+    # the Unity user guide (docs/unity/)
+    "unity/README.md", "unity/animation.md", "unity/avatars.md", "unity/models.md", "unity/shaders.md",
+    "unity/troubleshooting.md", "unity/worlds.md",
 }
 # Folders whose every page is a plain guide too (one release-notes page per release).
 EXEMPT_DIRS = ("release-notes/",)

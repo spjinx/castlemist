@@ -17,6 +17,7 @@
 
 #include "castlemist/character/manifest.h"
 #include "castlemist/extract/model_types.h"
+#include "castlemist/exportgltf/texture_issues.h"
 #include "castlemist/ripper/clip_rebase.h"
 #include "castlemist/ripper/assemble.h"
 #include "castlemist/ripper/avatar_manifest.h"
@@ -64,6 +65,7 @@ void set_blender_locations(std::filesystem::path executable, std::filesystem::pa
 struct VrchatOptions {
     std::string blender_exe;  // empty: find_blender(); none found -> .glb only
     std::string script;       // empty: the configured or bundled castlemist_vrchat.py
+    bool save_blend = true;   // false: no .blend beside the .fbx (an export into a Unity project)
 };
 
 struct VrchatReport {
@@ -86,6 +88,8 @@ VrchatReport export_vrchat(const character::CharacterManifest& manifest, const s
                            const std::string& out_dir, AssemblyOptions options, const VrchatOptions& vrc = {});
 
 struct VrchatModelReport {
+    std::vector<exportgltf::TextureIssue> missingTextures;
+    std::string textureLogPath;
     bool ok = false;
     std::string error;
     std::string folder, glb, fbx, blender, blenderLog;  // fbx empty when Blender didn't run or failed
@@ -125,6 +129,10 @@ bool convert_world_to_fbx(const std::string& exportDirUtf8, std::string& log, co
 /// `<dir>/blender.log`.
 bool convert_folder_to_fbx(const std::string& dirUtf8, std::string& log, const std::string& blenderExe = {},
                            const std::atomic<bool>* cancel = nullptr);
+/// As convert_folder_to_fbx for exactly the .glb files @p glbsUtf8 (each to an .fbx beside it,
+/// nothing else in the folder touched). Blender's output in `<dir>/blender.log`.
+bool convert_files_to_fbx(const std::string& dirUtf8, const std::vector<std::string>& glbsUtf8, std::string& log,
+                          const std::string& blenderExe = {}, const std::atomic<bool>* cancel = nullptr);
 
 /// What to do when a world export has no .fbx files (review I3). Both commands
 /// convert every .glb and record the .fbx files in manifest.json, which is the

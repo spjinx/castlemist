@@ -1,0 +1,668 @@
+// The material viewer (AMAT): the material's facts, its techniques with their
+// effects, and every shader it holds.
+//
+// Left: "Overview" and the shader list (index, stage, instruction count, the effects
+// that use it), with a filter. Right: the overview (summary, texture slots, header
+// facts, and each technique's effects with their render state, pixel shader and
+// vertex shaders per variant), or the picked shader (its uniforms with types and
+// registers, the textures and constants it takes, its inputs, outputs and vertex
+// attributes, and the whole disassembly in the shell's text viewer). Every shader
+// number in the overview opens that shader.
+//
+// Everything shown comes from the AmatView global, which C++ fills
+// (src/shell/shell_material.cpp over castlemist/ui/shell_material.h); every click goes
+// back through its callbacks. The card takes the whole preview body: the native pane
+// is hidden for this viewer, so nothing here is drawn over a native surface.
+
+import { ListView } from "std-widgets.slint";
+import { Theme, Glyph } from "theme.slint";
+import { ScrollThumb, SearchBox } from "widgets.slint";
+import { TextViewer } from "text_view.slint";
+
+export struct AmatFactItem {
+    label: string,
+    value: string,
+}
+
+export struct AmatChipItem {
+    index: string,
+    name: string,
+    tip: string,
+}
+
+export struct AmatVsItem {
+    variant: int,
+    shader: int,
+}
+
+export struct AmatTreeItem {
+    kind: int,          // ui::shell::MaterialTreeKind: 0 technique, 1 pass, 2 effect
+    title: string,
+    sub: string,
+    state: string,
+    flags: string,
+    pixel: int,         // -1 none
+    vs: [AmatVsItem],
+}
+
+export struct AmatShaderItem {
+    index: int,
+    label: string,      // "#12"
+    stage: string,      // "vertex" / "pixel"
+    instr: string,      // "75 instr."
+    users: string,
+    unproven: bool,
+}
+
+export struct AmatInfoItem {
+    kind: int,          // ui::shell::MaterialInfoKind: 0 heading, 1 row, 2 note
+    a: string,
+    b: string,
+    c: string,
+}
+
+export global AmatView {
+    in property <bool> loading;
+    in property <string> error;
+    in property <string> summary;               // "BGFX v3 · 4 techniques · 169 shaders · 8 samplers"
+    in property <[AmatFactItem]> facts;
+    in property <[AmatChipItem]> slots;
+    in property <[AmatTreeItem]> tree;
+    in-out property <length> tree-scroll-y;
+
+    in property <[AmatShaderItem]> shaders;     // the rows the filter keeps
+    in property <string> shader-count;          // "169 SHADERS", "12 OF 169 SHADERS"
+    in-out property <string> filter;
+    in-out property <int> current: -1;          // row of `shaders`; -1 the overview
+    in-out property <length> list-scroll-y;
+
+    in property <string> shader-title;          // "Shader #2"
+    in property <string> shader-facts;
+    in property <[AmatInfoItem]> left;
+    in property <[AmatInfoItem]> right;
+    in property <int> text-slot;                // the TextHub slot of the disassembly
+    in property <string> listing-note;          // "D3DDisassemble (d3dcompiler_47.dll)"
+
+    callback overview();
+    callback shader-clicked(int);               // a row of `shaders`
+    callback shader-moved(int);                 // by the keys: opens once it rests
+    callback open-shader(int);                  // a shader index (the overview's links)
+    callback filter-edited(string);
+}
+
+// ------------------------------------------------------------- primitives --
+
+// A shader number that opens it: "#157".
+component ShaderLink inherits Rectangle {
+    in property <int> shader;
+    in property <string> lead;      // "0→" for a vertex variant
+    callback clicked();
+    height: 20px;
+    width: row.preferred-width + 8px;
+    border-radius: Theme.badge-radius;
+    background: touch.has-hover ? Theme.accent.with-alpha(0.16) : transparent;
+    accessible-role: button;
+    accessible-label: "Open shader " + root.shader;
+    accessible-action-default => { root.clicked(); }
+    row := HorizontalLayout {
+        x: 4px;
+
+        if root.lead != "" : Text {
+            text: root.lead;
+            color: Theme.muted;
+            font-size: Theme.small;
+            font-family: "Consolas";
+            vertical-alignment: center;
+        }
+        Text {
+            text: "#" + root.shader;
+            color: Theme.accent;
+            font-size: Theme.small;
+            font-family: "Consolas";
+            font-weight: 600;
+            vertical-alignment: center;
+        }
+    }
+    touch := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+}
+
+component Notice inherits Rectangle {
+    in property <string> title;
+    in property <string> text;
+    in property <bool> error;
+    VerticalLayout {
+        alignment: center;
+        spacing: 10px;
+        padding: 24px;
+        Text {
+            text: root.title;
+            color: Theme.text;
+            font-size: Theme.title;
+            font-weight: 600;
+            horizontal-alignment: center;
+        }
+        Text {
+            text: root.text;
+            color: root.error ? Theme.warning : Theme.muted;
+            font-size: Theme.body;
+            horizontal-alignment: center;
+            wrap: word-wrap;
+        }
+    }
+}
+
+// ------------------------------------------------------------ shader list --
+
+component ShaderList inherits Rectangle {
+    property <length> row-h: 44px;
+    property <int> page: max(1, floor(list.visible-height / root.row-h) - 1);
+    function move-to(row: int) {
+        if AmatView.shaders.length == 0 { return; }
+        AmatView.current = clamp(row, 0, AmatView.shaders.length - 1);
+        if AmatView.current * root.row-h < -list.content-y {
+            list.content-y = -AmatView.current * root.row-h;
+        } else if (AmatView.current + 1) * root.row-h > -list.content-y + list.visible-height {
+            list.content-y = -((AmatView.current + 1) * root.row-h - list.visible-height);
+        }
+        AmatView.shader-moved(AmatView.current);
+    }
+    keys := FocusScope {
+        key-pressed(e) => {
+            if e.text == Key.UpArrow { root.move-to(AmatView.current - 1); return accept; }
+            if e.text == Key.DownArrow { root.move-to(AmatView.current + 1); return accept; }
+            if e.text == Key.PageUp { root.move-to(AmatView.current - root.page); return accept; }
+            if e.text == Key.PageDown { root.move-to(AmatView.current + root.page); return accept; }
+            if e.text == Key.Home { root.move-to(0); return accept; }
+            if e.text == Key.End { root.move-to(AmatView.shaders.length - 1); return accept; }
+            reject
+        }
+        list := ListView {
+            vertical-scrollbar-policy: always-off;
+            horizontal-scrollbar-policy: always-off;
+            accessible-label: "Shaders";
+            content-y <=> AmatView.list-scroll-y;
+            for s[i] in AmatView.shaders : Rectangle {
+                height: root.row-h;
+                background: i == AmatView.current ? Theme.selected : touch.has-hover ? Theme.hover : transparent;
+                accessible-role: list-item;
+                accessible-label: "Shader " + s.label + ", " + s.stage + ", " + s.instr + ", used by " + s.users;
+                accessible-item-selected: i == AmatView.current;
+                accessible-item-index: i;
+                accessible-action-default => { touch.clicked(); }
+                touch := TouchArea {
+                    clicked => {
+                        keys.focus();
+                        AmatView.current = i;
+                        AmatView.shader-clicked(i);
+                    }
+                }
+                Rectangle {
+                    x: 0;
+                    width: 2px;
+                    background: i == AmatView.current ? Theme.accent : transparent;
+                }
+                VerticalLayout {
+                    padding-left: 12px;
+                    padding-right: 16px;   // clear of the scroll thumb
+                    padding-top: 5px;
+                    padding-bottom: 5px;
+                    spacing: 1px;
+                    HorizontalLayout {
+                        spacing: 8px;
+                        Text {
+                            width: 42px;
+                            text: s.label;
+                            color: Theme.text;
+                            font-size: Theme.body;
+                            font-family: "Consolas";
+                            font-weight: 600;
+                            vertical-alignment: center;
+                        }
+                        Text {
+                            text: s.stage;
+                            color: s.stage == "pixel" ? Theme.accent : Theme.warning;
+                            font-size: Theme.body;
+                            vertical-alignment: center;
+                        }
+                        Text {
+                            horizontal-stretch: 1;
+                            text: s.instr;
+                            color: Theme.muted;
+                            font-size: Theme.small;
+                            font-family: "Consolas";
+                            vertical-alignment: center;
+                            overflow: elide;
+                        }
+                        if s.unproven : Text {
+                            text: "UNPROVEN";
+                            color: Theme.warning;
+                            font-size: 10px;
+                            font-weight: 600;
+                            vertical-alignment: center;
+                        }
+                    }
+                    Text {
+                        text: s.users;
+                        color: Theme.muted;
+                        font-size: 11px;
+                        vertical-alignment: center;
+                        overflow: elide;
+                    }
+                }
+            }
+        }
+    }
+    Text {
+        visible: AmatView.shaders.length == 0;
+        x: 16px;
+        width: parent.width - 32px;
+        text: AmatView.filter != "" ? "No shader matches the filter." : "This material holds no shader.";
+        color: Theme.muted;
+        font-size: Theme.small;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+        wrap: word-wrap;
+    }
+    ScrollThumb {
+        x: parent.width - self.width - 1px;
+        height: parent.height;
+        content-y <=> list.content-y;
+        content-height: list.content-height;
+        visible-height: list.visible-height;
+    }
+}
+
+component SidePanel inherits Rectangle {
+    background: Theme.panel;
+    Rectangle { x: parent.width - 1px; width: 1px; background: Theme.hairline; }
+    VerticalLayout {
+        padding-right: 1px;
+        // The overview.
+        Rectangle {
+            height: 36px;
+            background: AmatView.current < 0 ? Theme.selected : ov.has-hover ? Theme.hover : transparent;
+            accessible-role: button;
+            accessible-label: "Overview";
+            accessible-action-default => { AmatView.current = -1; AmatView.overview(); }
+            Rectangle { x: 0; width: 2px; background: AmatView.current < 0 ? Theme.accent : transparent; }
+            Text {
+                x: 12px;
+                text: "Overview";
+                color: Theme.text;
+                font-size: Theme.body;
+                font-weight: AmatView.current < 0 ? 600 : 400;
+                vertical-alignment: center;
+                height: parent.height;
+            }
+            ov := TouchArea {
+                clicked => { AmatView.current = -1; AmatView.overview(); }
+            }
+        }
+        Rectangle { height: 1px; background: Theme.hairline; }
+        VerticalLayout {
+            padding: 10px;
+            padding-bottom: 6px;
+            spacing: 8px;
+            Text {
+                text: AmatView.shader-count;
+                color: Theme.muted;
+                font-size: 11px;
+                font-weight: 600;
+                overflow: elide;
+            }
+            SearchBox {
+                placeholder: "Filter: #12, pixel, base";
+                text <=> AmatView.filter;
+                edited(t) => { AmatView.filter-edited(t); }
+            }
+        }
+        ShaderList { vertical-stretch: 1; }
+    }
+}
+
+// --------------------------------------------------------------- overview --
+
+component TreeList inherits Rectangle {
+    property <bool> narrow: root.width < 640px;
+    list := ListView {
+        vertical-scrollbar-policy: always-off;
+        horizontal-scrollbar-policy: always-off;
+        accessible-label: "Techniques and effects";
+        content-y <=> AmatView.tree-scroll-y;
+        for r[i] in AmatView.tree : Rectangle {
+            height: r.kind == 0 ? 60px : r.kind == 1 ? 28px : (r.flags != "" ? 42px : 30px);
+            // A technique: its name, quality and token, and the column heads.
+            if r.kind == 0 : VerticalLayout {
+                padding-left: 16px;
+                padding-right: 18px;
+                padding-top: 12px;
+                spacing: 6px;
+                HorizontalLayout {
+                    spacing: 8px;
+                    Text {
+                        text: r.title;
+                        color: Theme.text;
+                        font-size: Theme.title;
+                        font-weight: 600;
+                        vertical-alignment: center;
+                    }
+                    Text {
+                        horizontal-stretch: 1;
+                        text: r.sub;
+                        color: Theme.muted;
+                        font-size: Theme.small;
+                        font-family: "Consolas";
+                        vertical-alignment: center;
+                        overflow: elide;
+                    }
+                }
+                HorizontalLayout {
+                    spacing: 10px;
+                    Text { width: root.narrow ? 110px : 150px; text: "EFFECT"; color: Theme.muted; font-size: 11px; font-weight: 600; }
+                    Text { horizontal-stretch: 1; text: "RENDER STATE"; color: Theme.muted; font-size: 11px; font-weight: 600; overflow: elide; }
+                    Text { width: 64px; text: "PIXEL"; color: Theme.muted; font-size: 11px; font-weight: 600; }
+                    Text { width: root.narrow ? 180px : 330px; text: "VERTEX (VARIANT \u{2192} SHADER)"; color: Theme.muted; font-size: 11px; font-weight: 600; overflow: elide; }
+                }
+            }
+            if r.kind == 1 : HorizontalLayout {
+                padding-left: 16px;
+                padding-right: 18px;
+                spacing: 8px;
+                Text { text: r.title; color: Theme.text; font-size: Theme.body; font-weight: 600; vertical-alignment: center; }
+                Text { horizontal-stretch: 1; text: r.sub; color: Theme.muted; font-size: Theme.small; vertical-alignment: center; }
+            }
+            if r.kind == 2 : Rectangle {
+                Rectangle { y: 0; height: 1px; background: Theme.hairline; }
+                HorizontalLayout {
+                    padding-left: 16px;
+                    padding-right: 18px;
+                    padding-top: 5px;
+                    spacing: 10px;
+                    Text {
+                        width: root.narrow ? 110px : 150px;
+                        height: 20px;
+                        text: r.title;
+                        color: Theme.text;
+                        font-size: Theme.small;
+                        font-family: "Consolas";
+                        font-weight: 600;
+                        vertical-alignment: center;
+                        overflow: elide;
+                    }
+                    VerticalLayout {
+                        horizontal-stretch: 1;
+                        alignment: start;
+                        Text {
+                            height: 20px;
+                            text: r.state;
+                            color: Theme.muted;
+                            font-size: Theme.small;
+                            vertical-alignment: center;
+                            overflow: elide;
+                        }
+                        if r.flags != "" : Text {
+                            height: 14px;
+                            text: r.flags;
+                            color: Theme.muted.with-alpha(0.75);
+                            font-size: 11px;
+                            vertical-alignment: center;
+                            overflow: elide;
+                        }
+                    }
+                    HorizontalLayout {
+                        width: 64px;
+                        alignment: start;
+                        if r.pixel >= 0 : ShaderLink {
+                            shader: r.pixel;
+                            clicked => { AmatView.open-shader(r.pixel); }
+                        }
+                    }
+                    HorizontalLayout {
+                        width: root.narrow ? 180px : 330px;
+                        alignment: start;
+                        spacing: 2px;
+                        for v in r.vs : ShaderLink {
+                            shader: v.shader;
+                            lead: v.variant + "\u{2192}";
+                            clicked => { AmatView.open-shader(v.shader); }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    ScrollThumb {
+        x: parent.width - self.width - 1px;
+        height: parent.height;
+        content-y <=> list.content-y;
+        content-height: list.content-height;
+        visible-height: list.visible-height;
+    }
+}
+
+component OverviewPane inherits Rectangle {
+    VerticalLayout {
+        x: 0;
+        y: 0;
+        width: parent.width;
+        height: parent.height;
+        VerticalLayout {
+            vertical-stretch: 0;
+            padding: 16px;
+            padding-bottom: 8px;
+            spacing: 10px;
+            HorizontalLayout {
+                spacing: 10px;
+                Text { text: "Material"; color: Theme.text; font-size: 18px; font-weight: 600; vertical-alignment: center; }
+                Text {
+                    horizontal-stretch: 1;
+                    text: AmatView.summary;
+                    color: Theme.muted;
+                    font-size: Theme.body;
+                    vertical-alignment: center;
+                    overflow: elide;
+                }
+            }
+            if AmatView.slots.length > 0 : VerticalLayout {
+                vertical-stretch: 0;
+                spacing: 6px;
+                Text { text: "Texture slots"; color: Theme.text; font-size: Theme.body; font-weight: 600; }
+                HorizontalLayout {
+                    height: 24px;
+                    spacing: 6px;
+                    alignment: start;
+                    for c in AmatView.slots : Rectangle {
+                        height: 24px;
+                        width: chip.preferred-width + 18px;
+                        border-radius: 12px;
+                        border-width: 1px;
+                        border-color: Theme.hairline;
+                        background: Theme.raised;
+                        accessible-role: text;
+                        accessible-label: "Slot " + c.index + ", " + c.name + ", " + c.tip;
+                        chip := HorizontalLayout {
+                            x: 9px;
+                            spacing: 5px;
+                            Text { text: c.index; color: Theme.accent; font-size: Theme.small; font-family: "Consolas"; vertical-alignment: center; }
+                            Text { text: c.name; color: Theme.text; font-size: Theme.small; vertical-alignment: center; }
+                        }
+                    }
+                }
+            }
+            VerticalLayout {
+                spacing: 2px;
+                for f in AmatView.facts : HorizontalLayout {
+                    height: 20px;
+                    spacing: 10px;
+                    Text { width: 170px; text: f.label; color: Theme.muted; font-size: Theme.small; vertical-alignment: center; overflow: elide; }
+                    Text {
+                        horizontal-stretch: 1;
+                        text: f.value;
+                        color: Theme.text;
+                        font-size: Theme.small;
+                        font-family: "Consolas";
+                        vertical-alignment: center;
+                        overflow: elide;
+                    }
+                }
+            }
+        }
+        Rectangle { height: 1px; background: Theme.hairline; }
+        TreeList { vertical-stretch: 1; }
+    }
+}
+
+// ------------------------------------------------------------- one shader --
+
+component InfoList inherits Rectangle {
+    in property <[AmatInfoItem]> rows;
+    in property <string> label;
+    list := ListView {
+        vertical-scrollbar-policy: always-off;
+        horizontal-scrollbar-policy: always-off;
+        accessible-label: root.label;
+        for r in root.rows : Rectangle {
+            height: r.kind == 0 ? 30px : 22px;
+            if r.kind == 0 : HorizontalLayout {
+                padding-right: 14px;
+                spacing: 8px;
+                Text { text: r.a; color: r.a == "UNPROVEN" ? Theme.warning : Theme.text; font-size: Theme.body; font-weight: 600; vertical-alignment: bottom; }
+                Text { horizontal-stretch: 1; text: r.b; color: Theme.muted; font-size: Theme.small; vertical-alignment: bottom; }
+            }
+            if r.kind == 1 : HorizontalLayout {
+                padding-right: 14px;
+                spacing: 10px;
+                Text {
+                    width: (root.width - 34px) * 0.46;
+                    text: r.a;
+                    color: Theme.text;
+                    font-size: Theme.small;
+                    font-family: "Consolas";
+                    font-weight: 600;
+                    vertical-alignment: center;
+                    overflow: elide;
+                }
+                Text {
+                    width: (root.width - 34px) * 0.24;
+                    text: r.b;
+                    color: Theme.muted;
+                    font-size: Theme.small;
+                    font-family: "Consolas";
+                    vertical-alignment: center;
+                    overflow: elide;
+                }
+                Text {
+                    horizontal-stretch: 1;
+                    min-width: 0px;
+                    text: r.c;
+                    color: Theme.muted;
+                    font-size: Theme.small;
+                    font-family: "Consolas";
+                    vertical-alignment: center;
+                    overflow: elide;
+                }
+            }
+            if r.kind == 2 : Text {
+                width: parent.width - 14px;
+                text: r.a;
+                color: Theme.muted;
+                font-size: Theme.small;
+                vertical-alignment: center;
+                overflow: elide;
+            }
+        }
+    }
+    ScrollThumb {
+        x: parent.width - self.width - 1px;
+        height: parent.height;
+        content-y <=> list.content-y;
+        content-height: list.content-height;
+        visible-height: list.visible-height;
+    }
+}
+
+component ShaderPane inherits Rectangle {
+    property <bool> narrow: root.width < 620px;
+    VerticalLayout {
+        x: 0;
+        y: 0;
+        width: parent.width;
+        height: parent.height;
+        padding: 16px;
+        padding-bottom: 0px;
+        spacing: 8px;
+        HorizontalLayout {
+            spacing: 10px;
+            Text { text: AmatView.shader-title; color: Theme.text; font-size: 18px; font-weight: 600; vertical-alignment: center; }
+            Text {
+                horizontal-stretch: 1;
+                text: AmatView.shader-facts;
+                color: Theme.muted;
+                font-size: Theme.small;
+                vertical-alignment: center;
+                overflow: elide;
+            }
+        }
+        // The tables: side by side, or one above the other when narrow.
+        if !root.narrow : HorizontalLayout {
+            height: clamp(root.height * 0.42, 140px, 420px);
+            spacing: 16px;
+            InfoList { rows: AmatView.left; label: "Uniforms, textures and constants"; }
+            InfoList { rows: AmatView.right; label: "Inputs, outputs and vertex attributes"; }
+        }
+        if root.narrow : VerticalLayout {
+            height: clamp(root.height * 0.5, 160px, 480px);
+            spacing: 8px;
+            InfoList { rows: AmatView.left; label: "Uniforms, textures and constants"; }
+            InfoList { rows: AmatView.right; label: "Inputs, outputs and vertex attributes"; }
+        }
+        HorizontalLayout {
+            spacing: 10px;
+            Text { text: "Disassembly"; color: Theme.text; font-size: Theme.body; font-weight: 600; vertical-alignment: center; }
+            Text {
+                horizontal-stretch: 1;
+                text: AmatView.listing-note;
+                color: Theme.muted;
+                font-size: 11px;
+                vertical-alignment: center;
+                overflow: elide;
+            }
+        }
+        Rectangle {
+            vertical-stretch: 1;
+            border-radius: Theme.radius;
+            border-width: 1px;
+            border-color: Theme.hairline;
+            clip: true;
+            TextViewer { slot: AmatView.text-slot; }
+        }
+    }
+}
+
+// ---------------------------------------------------------------- the card --
+
+// The whole preview body for a material file.
+export component AmatDocCard inherits Rectangle {
+    background: Theme.bg;
+    property <length> side-w: clamp(root.width * 0.3, 180px, 280px);
+    if AmatView.loading || (AmatView.error != "" && AmatView.shaders.length == 0) : Notice {
+        title: AmatView.loading ? "Reading" : "The material did not read";
+        text: AmatView.loading ? "" : AmatView.error;
+        error: !AmatView.loading;
+    }
+    if !AmatView.loading && (AmatView.error == "" || AmatView.shaders.length > 0) : HorizontalLayout {
+        x: 0;
+        y: 0;
+        width: parent.width;
+        height: parent.height;
+        SidePanel { width: root.side-w; }
+        Rectangle {
+            horizontal-stretch: 1;
+            if AmatView.current < 0 : OverviewPane { }
+            if AmatView.current >= 0 : ShaderPane { }
+        }
+    }
+}

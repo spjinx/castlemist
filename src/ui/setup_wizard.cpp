@@ -25,8 +25,15 @@
 /// "Do everything" is pinned to the archive open when it started (archive_generation()):
 /// another Gw2.dat opened meanwhile (File > Open) stops it, and its Stop cancels only
 /// the jobs it started itself.
+///
+/// In the browser shell this window is never shown: the shell's own setup window reads
+/// and drives its controls (castlemist/ui/shell_dialogs.h). So every control has an id,
+/// the window shows itself through present_dialog(), and its questions go through
+/// ask(): a message box here, a prompt in the shell's window there, answered later --
+/// which is why what follows a question is a continuation.
 
 #include "detail/app_state.h"
+#include "detail/dialog_host.h"
 #include "detail/posted_result.h"
 #include "detail/setup_wizard.h"
 #include "detail/setup_locations.h"
@@ -147,6 +154,9 @@ bool g_offered_at_startup = false;
 // (opening an index), whose modal loop runs this window's timer: no other step may
 // start from inside it.
 bool g_in_step = false;
+// Questions of a step waiting for their answer (ask_step): in the shell they are
+// answered later, and the step is still being started until then.
+int g_step_asks = 0;
 // "Do everything" opened the index it found on disk: if that one is stale or refused,
 // the run builds instead of opening it again (gather() stops offering it).
 bool g_index_open_tried = false;
@@ -332,6 +342,27 @@ void set_note(const std::wstring& s) {
     if (g_sw_note) SetWindowTextW(g_sw_note, s.c_str());
 }
 
+// A question of this window. An answer that comes after the window closed (the shell's
+// prompts are answered later) is for nothing and is dropped.
+void ask(const std::wstring& text, const wchar_t* caption, UINT type, std::function<void(int)> answer) {
+    dialog_ask(shell::Dialog::Setup, g_sw_wnd, text, caption, type,
+               [gen = g_sw_open_gen, answer = std::move(answer)](int button) {
+                   if (g_sw_wnd && gen == g_sw_open_gen) answer(button);
+               });
+}
+
+// A question asked while a step is being started: no other step starts until it is
+// answered (step_busy), as none starts from inside a message box's loop.
+void ask_step(const std::wstring& text, const wchar_t* caption, UINT type, std::function<void(int)> answer) {
+    ++g_step_asks;
+    ask(text, caption, type, [answer = std::move(answer)](int button) {
+        --g_step_asks;
+        answer(button);
+    });
+}
+
+bool step_busy() { return g_in_step || g_step_asks > 0; }
+
 // A step just ended: the next "Do everything" decision waits for a Data status check
 // that started after it (data_status_checks_started()).
 void mark_settle() {
@@ -394,25 +425,40 @@ void on_dat_loaded(std::unique_ptr<DatLoaded> r) {
     mark_settle();
 }
 
-// True when the generator started.
-bool start_template() {
-    if (!g_game || !g_game->has_exe) return false;
+void generate_template(const fs::path& out);
+
+// Starts the generator, after asking when it would replace a template at a chosen
+// location. @p started runs once it has started.
+void start_template(std::function<void()> started) {
+    if (!g_game || !g_game->has_exe) return;
     if (g_tpl_worker_alive.load()) {
         set_note(L"The last template run is still stopping; try again in a moment.");
-        return false;
+        return;
     }
     const fs::path out = template_output();
     if (out.empty()) {
         g_tpl_error = L"No place to write the template to.";
-        return false;
+        return;
     }
     if (!setup_location(SetupLocation::Template).empty() && path_exists(out)) {
         const auto question = L"Replace the template at\n" + out.wstring() + L"\nwith a new template from Gw2-64.exe?";
-        if (MessageBoxW(g_sw_wnd, question.c_str(), L"Castlemist setup", MB_YESNO | MB_DEFBUTTON2) != IDYES) {
-            set_note(L"Template generation cancelled.");
-            return false;
-        }
+        ask_step(question, L"Castlemist setup", MB_YESNO | MB_DEFBUTTON2, [out, started = std::move(started)](int answer) {
+            if (answer != IDYES) {
+                set_note(L"Template generation cancelled.");
+                return;
+            }
+            // What the checks above looked at may have changed while the question was open.
+            if (!g_game || !g_game->has_exe || g_tpl_running || g_tpl_worker_alive.load()) return;
+            generate_template(out);
+            if (started) started();
+        });
+        return;
     }
+    generate_template(out);
+    if (started) started();
+}
+
+void generate_template(const fs::path& out) {
     std::error_code ec;
     fs::create_directories(out.parent_path(), ec);
     auto cancel = std::make_shared<std::atomic<bool>>(false);
@@ -449,7 +495,6 @@ bool start_template() {
         post_result(WM_APP_SETUP_TPL_DONE, done);
         --g_sw_workers;
     }).detach();
-    return true;
 }
 
 void on_template_done(std::unique_ptr<TplDone> d) {
@@ -519,62 +564,76 @@ void run_step_now(su::Step step, const su::StepView& v);
 
 // The step button: run the step, or cancel it while it runs.
 void run_step(su::Step step, const su::StepView& v) {
-    if (g_in_step) return;
+    if (step_busy()) return;
     g_in_step = true;
     run_step_now(step, v);
     g_in_step = false;
 }
 
+// One "where does the index go" conversation: the archive it is for, and what to do
+// with the destination it ends on (the identity shown to the user).
+struct IndexAsk {
+    fs::path dat;
+    uint64_t gen = 0;  // archive_generation() when it began
+    std::function<void(const fs::path& out, std::string destination)> build;
+    bool unchanged() const { return g_sw_wnd && archive_generation() == gen && !index_build_active(); }
+};
+
 // Keep the identity shown to the user. The builder checks it under the destination
 // lock, including when publication is deferred because the old index is open.
-std::optional<std::string> confirm_index_destination(fs::path& out) {
-    const fs::path dat = open_dat_path();
-    const uint64_t gen = archive_generation();
-    auto unchanged = [&] { return g_sw_wnd && archive_generation() == gen && !index_build_active(); };
-    while (unchanged()) {
-        const auto u8 = out.u8string();
-        std::string why;
-        auto destination = castlemist::db::index_destination_identity(std::string(u8.begin(), u8.end()), why);
-        if (!destination) {
-            set_note(L"Could not check the destination. " + utf8_to_wide(why));
-            return std::nullopt;
-        }
-        if (destination->empty()) return destination;
-
-        const auto meta = castlemist::db::index_meta(out);
-        const auto from = meta.find("dat_path");
-        const std::string built_from = from == meta.end() ? std::string{} : from->second;
-        if (su::index_owner(true, built_from, dat) == su::IndexOwner::ThisArchive) return destination;
-
-        const std::wstring description = built_from.empty()
-                                             ? L"with no recorded source archive"
-                                             : L"with recorded source archive\n" + utf8_to_wide(built_from);
-        const std::wstring message = out.wstring() + L"\nalready holds an index " + description +
-                                     L".\n\nBuilding for " + dat.wstring() + L" here replaces it.\n\n"
-                                     L"Yes: replace it.\nNo: choose another destination.\nCancel: stop.";
-        const int answer = MessageBoxW(g_sw_wnd, message.c_str(), L"castlemist",
-                                       MB_ICONWARNING | MB_YESNOCANCEL | MB_DEFBUTTON3);
-        if (!unchanged()) return std::nullopt;
-        if (answer == IDYES) return destination;
-        if (answer != IDNO) break;
-
-        wchar_t pick[MAX_PATH] = L"gw2_index.db";
-        const std::wstring dir = out.parent_path().wstring();
-        OPENFILENAMEW sfn{};
-        sfn.lStructSize = sizeof(sfn);
-        sfn.hwndOwner = g_sw_wnd;
-        sfn.lpstrFilter = L"Index database (*.db)\0*.db\0All Files\0*.*\0";
-        sfn.lpstrFile = pick;
-        sfn.nMaxFile = MAX_PATH;
-        sfn.lpstrInitialDir = dir.c_str();
-        sfn.lpstrTitle = L"Save the new index as";
-        sfn.lpstrDefExt = L"db";
-        sfn.Flags = OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
-        if (!GetSaveFileNameW(&sfn)) break;
-        out = pick;
+// Asks until the destination is free, this archive's own, or accepted (then
+// IndexAsk::build), or the user stops.
+void confirm_index_destination(fs::path out, std::shared_ptr<IndexAsk> conv) {
+    const auto cancelled = [] {
+        if (g_sw_wnd) set_note(L"Index build cancelled before it started.");
+    };
+    if (!conv->unchanged()) return cancelled();
+    const auto u8 = out.u8string();
+    std::string why;
+    auto destination = castlemist::db::index_destination_identity(std::string(u8.begin(), u8.end()), why);
+    if (!destination) {
+        set_note(L"Could not check the destination. " + utf8_to_wide(why));
+        return;
     }
-    if (g_sw_wnd) set_note(L"Index build cancelled before it started.");
-    return std::nullopt;
+    if (destination->empty()) return conv->build(out, std::move(*destination));
+
+    const auto meta = castlemist::db::index_meta(out);
+    const auto from = meta.find("dat_path");
+    const std::string built_from = from == meta.end() ? std::string{} : from->second;
+    if (su::index_owner(true, built_from, conv->dat) == su::IndexOwner::ThisArchive)
+        return conv->build(out, std::move(*destination));
+
+    const std::wstring description = built_from.empty()
+                                         ? L"with no recorded source archive"
+                                         : L"with recorded source archive\n" + utf8_to_wide(built_from);
+    const std::wstring message = out.wstring() + L"\nalready holds an index " + description +
+                                 L".\n\nBuilding for " + conv->dat.wstring() + L" here replaces it.\n\n"
+                                 L"Yes: replace it.\nNo: choose another destination.\nCancel: stop.";
+    ask_step(message, L"castlemist", MB_ICONWARNING | MB_YESNOCANCEL | MB_DEFBUTTON3,
+             [out, conv, cancelled, destination = std::move(*destination)](int answer) mutable {
+                 if (!conv->unchanged()) return;
+                 if (answer == IDYES) return conv->build(out, std::move(destination));
+                 if (answer != IDNO) return cancelled();
+
+                 wchar_t pick[MAX_PATH] = L"gw2_index.db";
+                 const std::wstring dir = out.parent_path().wstring();
+                 OPENFILENAMEW sfn{};
+                 sfn.lStructSize = sizeof(sfn);
+                 sfn.hwndOwner = dialog_owner(shell::Dialog::Setup, g_sw_wnd);
+                 sfn.lpstrFilter = L"Index database (*.db)\0*.db\0All Files\0*.*\0";
+                 sfn.lpstrFile = pick;
+                 sfn.nMaxFile = MAX_PATH;
+                 sfn.lpstrInitialDir = dir.c_str();
+                 sfn.lpstrTitle = L"Save the new index as";
+                 sfn.lpstrDefExt = L"db";
+                 sfn.Flags = OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
+                 // The picker's loop runs this window's timer: still a step being started.
+                 ++g_step_asks;
+                 const bool picked = GetSaveFileNameW(&sfn) != FALSE;
+                 if (g_step_asks > 0) --g_step_asks;
+                 if (!picked) return cancelled();
+                 confirm_index_destination(pick, std::move(conv));
+             });
 }
 
 void run_step_now(su::Step step, const su::StepView& v) {
@@ -594,8 +653,10 @@ void run_step_now(su::Step step, const su::StepView& v) {
         if (v.cancellable) {
             if (g_tpl_cancel) g_tpl_cancel->store(true);
             set_note(L"Cancelling...");
-        } else if (start_template() && g_auto) {
-            g_run_jobs.template_gen = true;
+        } else {
+            start_template([] {
+                if (g_auto) g_run_jobs.template_gen = true;
+            });
         }
         break;
     case su::Step::Index: {
@@ -611,19 +672,22 @@ void run_step_now(su::Step step, const su::StepView& v) {
             mark_settle();
             break;
         }
-        fs::path out = index_output();
-        auto destination = confirm_index_destination(out);
-        if (!destination) break;
-        std::error_code ec;
-        fs::create_directories(out.parent_path(), ec);
-        clear_index_build_failure();
-        g_index_done = g_index_total = 0;
-        if (start_index_build(g_app->hwnd_main, open_dat_path().wstring(), out.wstring(),
-                              /*open_when_done=*/true, std::move(destination))) {
-            if (g_auto) g_run_jobs.index_build = true;
-            set_note(L"Building the index into " + out.wstring() +
-                     L". It keeps going if this window is closed (progress in the status bar).");
-        }
+        auto conv = std::make_shared<IndexAsk>();
+        conv->dat = open_dat_path();
+        conv->gen = archive_generation();
+        conv->build = [](const fs::path& out, std::string destination) {
+            std::error_code ec;
+            fs::create_directories(out.parent_path(), ec);
+            clear_index_build_failure();
+            g_index_done = g_index_total = 0;
+            if (start_index_build(g_app->hwnd_main, open_dat_path().wstring(), out.wstring(),
+                                  /*open_when_done=*/true, std::optional<std::string>(std::move(destination)))) {
+                if (g_auto) g_run_jobs.index_build = true;
+                set_note(L"Building the index into " + out.wstring() +
+                         L". It keeps going if this window is closed (progress in the status bar).");
+            }
+        };
+        confirm_index_destination(index_output(), std::move(conv));
         break;
     }
     case su::Step::Extras: run_extras(); break;
@@ -639,6 +703,7 @@ COLORREF state_colour(su::State s) {
     case su::State::Missing:
     case su::State::Failed: return RGB(0xE5, 0x53, 0x4B);
     case su::State::Running: return kColAccent;
+    case su::State::Optional:
     case su::State::Checking: break;
     }
     return kColSubtle;
@@ -706,7 +771,7 @@ void refresh_view() {
 }
 
 void auto_step(const std::array<su::StepView, su::kStepCount>& views) {
-    if (!g_auto || g_in_step) return;
+    if (!g_auto || step_busy()) return;
     if (archive_generation() != g_run_archive_gen) {
         // Another Gw2.dat was opened (File > Open): the run's steps were for the other.
         g_auto = false;
@@ -825,35 +890,41 @@ void choose_setup_locations(HWND hwnd) {
     const auto previous_template = setup_location(SetupLocation::Template);
     const auto previous_index = setup_location(SetupLocation::Index);
     const auto previous_bink = setup_location(SetupLocation::Bink);
-    if (!edit_setup_locations(hwnd)) return;
-
-    const auto template_path = setup_location(SetupLocation::Template);
-    if (template_path != previous_template) {
-        g_tpl_error.clear();
-        std::error_code error;
-        if (fs::is_regular_file(template_path, error)) {
-            std::string why;
-            if (!load_template_path(template_path, why)) g_tpl_error = castlemist::core::from_ansi(why);
+    // Runs once changed locations were saved: at once in the classic dialog box, when
+    // its Save is clicked in the shell's editor.
+    edit_setup_locations(hwnd, [=, gen = g_sw_open_gen] {
+        if (!g_sw_wnd || gen != g_sw_open_gen) return;
+        const auto template_path = setup_location(SetupLocation::Template);
+        if (template_path != previous_template) {
+            g_tpl_error.clear();
+            std::error_code error;
+            if (fs::is_regular_file(template_path, error)) {
+                std::string why;
+                if (!load_template_path(template_path, why)) g_tpl_error = castlemist::core::from_ansi(why);
+            }
         }
-    }
-    if (previous_index != setup_location(SetupLocation::Index)) {
-        g_index_open_tried = false;
-        clear_index_build_failure();
-    }
-    const bool bink_changed = previous_bink != setup_location(SetupLocation::Bink);
-    if (bink_changed) apply_bink_preference();
-    set_note(bink_changed ? L"Locations saved. If video was already used, restart Castlemist to switch runtimes."
-                          : L"Setup locations saved.");
-    mark_settle();
-    refresh_view();
+        if (previous_index != setup_location(SetupLocation::Index)) {
+            g_index_open_tried = false;
+            clear_index_build_failure();
+        }
+        const bool bink_changed = previous_bink != setup_location(SetupLocation::Bink);
+        if (bink_changed) apply_bink_preference();
+        set_note(bink_changed ? L"Locations saved. If video was already used, restart Castlemist to switch runtimes."
+                              : L"Setup locations saved.");
+        mark_settle();
+        refresh_view();
+    });
 }
 
 void request_close(HWND hwnd) {
-    if (g_tpl_running &&
-        MessageBoxW(hwnd, L"The struct template is still being generated.\n\nClose this window and cancel it?",
-                    L"castlemist", MB_ICONQUESTION | MB_YESNO | MB_DEFBUTTON2) != IDYES)
+    if (!g_tpl_running) {
+        DestroyWindow(hwnd);
         return;
-    DestroyWindow(hwnd);
+    }
+    ask(L"The struct template is still being generated.\n\nClose this window and cancel it?", L"castlemist",
+        MB_ICONQUESTION | MB_YESNO | MB_DEFBUTTON2, [hwnd](int answer) {
+            if (answer == IDYES) DestroyWindow(hwnd);
+        });
 }
 
 LRESULT CALLBACK SetupWndProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) {
@@ -873,7 +944,7 @@ LRESULT CALLBACK SetupWndProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam)
             return 0;
         }
         switch (id) {
-        case ID_SW_BROWSE: browse_game_folder(hwnd); return 0;
+        case ID_SW_BROWSE: browse_game_folder(dialog_owner(shell::Dialog::Setup, hwnd)); return 0;
         case ID_SW_LOAD_JSON:
             SendMessageW(g_app->hwnd_main, WM_COMMAND, ID_FILE_LOAD_TEMPLATE, 0);
             mark_settle();
@@ -923,6 +994,8 @@ LRESULT CALLBACK SetupWndProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam)
     case WM_CLOSE: request_close(hwnd); return 0;
     case WM_DESTROY:
         KillTimer(hwnd, TIMER_SW_REFRESH);
+        dialog_destroyed(shell::Dialog::Setup);
+        g_step_asks = 0;
         // The generator stops at its next check; its result then goes nowhere. An index
         // build is the main window's and carries on there.
         if (g_tpl_cancel) g_tpl_cancel->store(true);
@@ -958,9 +1031,26 @@ LRESULT CALLBACK SetupWndProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam)
 
 } // namespace
 
+int setup_wizard_tone(int control_id) {
+    if (control_id == ID_SW_BINK_NOTE) return 5;
+    const int state = control_id - ID_SW_STATE_FIRST, detail = control_id - ID_SW_DETAIL_FIRST;
+    if (detail >= 0 && detail < su::kStepCount) return 5;
+    if (state < 0 || state >= su::kStepCount) return 0;
+    switch (g_ctl[static_cast<size_t>(state)].shown) {  // as state_colour()
+    case su::State::Done: return 1;
+    case su::State::Stale: return 2;
+    case su::State::Missing:
+    case su::State::Failed: return 3;
+    case su::State::Running: return 4;
+    case su::State::Optional:
+    case su::State::Checking: break;
+    }
+    return 5;
+}
+
 void open_setup_wizard(HWND owner) {
     if (g_sw_wnd) {
-        SetForegroundWindow(g_sw_wnd);
+        present_dialog(shell::Dialog::Setup, g_sw_wnd);
         request_data_status_refresh();
         return;
     }
@@ -1000,19 +1090,21 @@ void open_setup_wizard(HWND owner) {
        L"castlemist reads your own game files. This sets up what it needs, step by step: each step says where it "
        L"stands and runs on its own; Do everything runs the ones still needed, in order. Nothing leaves your PC "
        L"except step 4's name download.",
-       SS_LEFT, 12, 10, W - 44, 36, 0);
+       SS_LEFT, 12, 10, W - 44, 36, ID_SW_INTRO);
 
     const int kBlock = 104, kTop = 54, kButtonX = W - 214, kDetailW = W - 260;
     for (int i = 0; i < su::kStepCount; ++i) {
         const int y = kTop + i * kBlock;
         StepControls& c = g_ctl[static_cast<size_t>(i)];
-        c.title = mk(L"STATIC", kStepTitles[i], SS_LEFT, 12, y, 400, 20, 0, bold);
-        c.state = mk(L"STATIC", su::state_label(su::State::Checking), SS_LEFT, 420, y, 160, 20, 0, bold);
-        c.detail = mk(L"STATIC", L"", SS_LEFT, 28, y + 22, kDetailW, 52, 0);
+        const UINT_PTR n = static_cast<UINT_PTR>(i);
+        c.title = mk(L"STATIC", kStepTitles[i], SS_LEFT, 12, y, 400, 20, ID_SW_TITLE_FIRST + n, bold);
+        c.state = mk(L"STATIC", su::state_label(su::State::Checking), SS_LEFT, 420, y, 160, 20, ID_SW_STATE_FIRST + n,
+                     bold);
+        c.detail = mk(L"STATIC", L"", SS_LEFT, 28, y + 22, kDetailW, 52, ID_SW_DETAIL_FIRST + n);
         c.run = mk(L"BUTTON", L"", BS_PUSHBUTTON, kButtonX, y + 16, 180, 28, ID_SW_RUN_FIRST + i);
         c.shown = su::State::Checking;
         if (i == static_cast<int>(su::Step::Template) || i == static_cast<int>(su::Step::Index)) {
-            c.progress = mk(PROGRESS_CLASSW, L"", 0, 28, y + 78, kDetailW, 10, 0);
+            c.progress = mk(PROGRESS_CLASSW, L"", 0, 28, y + 78, kDetailW, 10, ID_SW_PROGRESS_FIRST + n);
             SendMessageW(c.progress, PBM_SETRANGE32, 0, 1000);
             ShowWindow(c.progress, SW_HIDE);
         }
@@ -1021,10 +1113,11 @@ void open_setup_wizard(HWND owner) {
     g_sw_load_json =
         mk(L"BUTTON", L"Load JSON...", BS_PUSHBUTTON, kButtonX, kTop + kBlock + 48, 180, 26, ID_SW_LOAD_JSON);
     g_sw_bink = mk(L"BUTTON", L"Use for videos", BS_PUSHBUTTON, kButtonX, kTop + 3 * kBlock + 48, 180, 26, ID_SW_BINK);
-    g_sw_bink_note = mk(L"STATIC", L"", SS_LEFT | SS_ENDELLIPSIS, 28, kTop + 3 * kBlock + 76, kDetailW, 18, 0);
+    g_sw_bink_note =
+        mk(L"STATIC", L"", SS_LEFT | SS_ENDELLIPSIS, 28, kTop + 3 * kBlock + 76, kDetailW, 18, ID_SW_BINK_NOTE);
 
     const int yNote = kTop + su::kStepCount * kBlock + 4;
-    g_sw_note = mk(L"STATIC", L"", SS_LEFT, 12, yNote, W - 44, 36, 0);
+    g_sw_note = mk(L"STATIC", L"", SS_LEFT, 12, yNote, W - 44, 36, ID_SW_NOTE);
     g_sw_no_startup = mk(L"BUTTON", L"Don't open this at startup", BS_AUTOCHECKBOX, 12, H - 76, 230, 22,
                          ID_SW_NO_STARTUP);
     SendMessageW(g_sw_no_startup, BM_SETCHECK, read_ui_pref_dword(kPrefNoStartup).value_or(0) ? BST_CHECKED : BST_UNCHECKED,
@@ -1043,7 +1136,7 @@ void open_setup_wizard(HWND owner) {
     g_prev = {};
     g_settle_need = 0;
     refresh_view();
-    ShowWindow(g_sw_wnd, SW_SHOW);
+    present_dialog(shell::Dialog::Setup, g_sw_wnd);
     SetTimer(g_sw_wnd, TIMER_SW_REFRESH, 400, nullptr);
     request_data_status_refresh();
 }

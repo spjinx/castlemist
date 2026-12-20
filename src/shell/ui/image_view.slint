@@ -1,0 +1,399 @@
+// The shell's image viewer: one component for every image Castlemist shows in a
+// Slint surface (a texture, an atlas, an image inside another file).
+//
+//   ImageViewer { slot: 0; }
+//
+// draws the image C++ put in that slot (src/shell/image_view.h, ImageHub) with its
+// own toolbar: the R, G, B and A channel buttons, Fit, 1:1, zoom out and in with the
+// percentage, a quarter turn, and the background behind transparency (checker,
+// black, white). The wheel zooms about the pointer, a drag pans, a double click
+// switches between Fit and 1:1, and with the keyboard: + and - zoom, 0 or F fits,
+// 1 is 1:1, the arrows pan, R, G, B and A switch a channel. The image is never
+// stretched: one zoom factor scales both sides.
+//
+// Zoom and pan live in the component. The channels and the turn live with the slot
+// (the pixels are made in C++), so they stay when the component is rebuilt. The
+// background choice is shared by every viewer (ImageViews.background).
+//
+// Extra toolbar buttons go in as children; `export-requested` shows an Export button.
+
+import { Theme, Glyph } from "theme.slint";
+import { ToolButton, ToolSep, VGlyph } from "viewer.slint";
+
+// What one slot shows. Filled by ImageHub.
+export struct ImageFrame {
+    image: image,       // the pixels to draw: channels and turn already applied
+    width: int,         // of `image`, in pixels
+    height: int,
+    label: string,      // "76 × 69 · JPEG"
+    status: string,     // why there is no image, "" when there is one
+    busy: bool,         // a newer image or view of it is being made
+    opaque: bool,       // the image has no transparent pixel (the A button has nothing to show)
+    channels: int,      // bit 0 red, 1 green, 2 blue, 3 alpha: the buttons
+    turns: int,         // quarter turns clockwise, 0 to 3
+    serial: int,        // grows with every new image: the view goes back to Fit
+}
+
+export global ImageViews {
+    in property <[ImageFrame]> frames;            // by slot
+    in property <image> checker;                  // the tile behind transparency
+    in-out property <int> background: 0;          // 0 checker, 1 black, 2 white
+    // Draw slot's image with these channel bits and quarter turns.
+    callback render(int, int, int);
+    // castlemist/ui/shell_image.h: image_zoom_step and image_fit_zoom.
+    pure callback zoom-step(float, int) -> float;
+    pure callback fit-zoom(int, int, float, float) -> float;
+}
+
+// One of R, G, B, A: filled with its colour while on.
+component ChannelButton inherits Rectangle {
+    in property <string> letter;
+    in property <color> tone;
+    in property <bool> on;
+    in property <bool> faded;
+    in property <string> tip;
+    callback clicked;
+    width: 24px;
+    height: 24px;
+    y: 2px;
+    border-radius: 5px;
+    border-width: 1px;
+    border-color: root.on ? root.tone : touch.has-hover ? root.tone : Theme.hairline;
+    background: root.on ? root.tone : touch.has-hover ? Theme.raised : transparent;
+    opacity: root.faded ? 0.55 : 1;
+    animate background, border-color { duration: Theme.fade; }
+    accessible-role: button;
+    accessible-label: root.tip;
+    accessible-checkable: true;
+    accessible-checked: root.on;
+    accessible-action-default => { root.clicked(); }
+    Text {
+        text: root.letter;
+        color: root.on ? #ffffff : root.tone;
+        font-size: 11px;
+        font-weight: 700;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+    touch := TouchArea { clicked => { root.clicked(); } }
+}
+
+// One background choice: 0 checker, 1 black, 2 white.
+component Swatch inherits Rectangle {
+    in property <int> kind;
+    in property <bool> current;
+    in property <string> tip;
+    callback clicked;
+    width: 24px;
+    height: 24px;
+    y: 2px;
+    border-radius: 5px;
+    border-width: root.current ? 2px : 1px;
+    border-color: root.current ? Theme.accent : touch.has-hover ? Theme.muted : Theme.hairline;
+    accessible-role: button;
+    accessible-label: root.tip;
+    accessible-checkable: true;
+    accessible-checked: root.current;
+    accessible-action-default => { root.clicked(); }
+    Rectangle {
+        x: 4px;
+        y: 4px;
+        width: 16px;
+        height: 16px;
+        border-radius: 3px;
+        clip: true;
+        background: root.kind == 1 ? #000000 : root.kind == 2 ? #ffffff : #8c8f96;
+        if root.kind == 0 : Rectangle { x: 0px; y: 0px; width: 8px; height: 8px; background: #d9dbe0; }
+        if root.kind == 0 : Rectangle { x: 8px; y: 8px; width: 8px; height: 8px; background: #d9dbe0; }
+    }
+    touch := TouchArea { clicked => { root.clicked(); } }
+}
+
+export component ImageViewer inherits Rectangle {
+    // Which image: an ImageHub slot.
+    in property <int> slot;
+    // Narrow: the buttons lose their words and the detail is left out.
+    in property <bool> compact;
+    // More for the corner, after the size and format ("10 mips").
+    in property <string> detail;
+    in property <bool> can-export;
+    callback export-requested(length, length);
+    out property <float> zoom: root.fit-mode ? root.fit : root.free-zoom;
+    out property <bool> fitted: root.fit-mode;
+
+    property <ImageFrame> frame: ImageViews.frames[root.slot];
+    property <bool> has-image: root.frame.width > 0 && root.frame.height > 0;
+    property <bool> fit-mode: true;     // follow the pane until the user zooms or pans
+    property <float> free-zoom: 1;
+    property <length> pan-x;            // the image's centre from the view's centre
+    property <length> pan-y;
+    property <length> wheel;            // wheel travel not yet turned into a step
+    property <float> fit-raw: ImageViews.fit-zoom(root.frame.width, root.frame.height, (canvas.width - 24px) / 1px, (canvas.height - 24px) / 1px);
+    property <float> fit: root.fit-raw > 0 ? root.fit-raw : 1;
+    property <length> img-w: root.frame.width * 1px * root.zoom;
+    property <length> img-h: root.frame.height * 1px * root.zoom;
+    property <int> frame-serial: root.frame.serial;
+    property <string> zoom-text: root.zoom < 0.1 ? (round(root.zoom * 1000) / 10) + " %" : round(root.zoom * 100) + " %";
+
+    // A new image starts fitted and centred.
+    changed frame-serial => { root.fit-view(); }
+
+    public function fit-view() {
+        root.fit-mode = true;
+        root.pan-x = 0px;
+        root.pan-y = 0px;
+    }
+    public function actual-size() { root.zoom-to(1, canvas.width / 2, canvas.height / 2); }
+    public function focus-view() { keys.focus(); }
+    function keep-in-view() {
+        // At least a strip of the image stays inside the view.
+        root.pan-x = clamp(root.pan-x, -max(0px, (root.img-w + canvas.width) / 2 - 40px), max(0px, (root.img-w + canvas.width) / 2 - 40px));
+        root.pan-y = clamp(root.pan-y, -max(0px, (root.img-h + canvas.height) / 2 - 40px), max(0px, (root.img-h + canvas.height) / 2 - 40px));
+    }
+    // Zoom to `z`, keeping the image point under (mx, my) of the view where it is.
+    function zoom-to(z: float, mx: length, my: length) {
+        if !root.has-image || z <= 0 { return; }
+        root.pan-x = (mx - canvas.width / 2) - ((mx - canvas.width / 2) - root.pan-x) * (z / root.zoom);
+        root.pan-y = (my - canvas.height / 2) - ((my - canvas.height / 2) - root.pan-y) * (z / root.zoom);
+        root.free-zoom = z;
+        root.fit-mode = false;
+        root.keep-in-view();
+    }
+    function step-zoom(direction: int, mx: length, my: length) {
+        root.zoom-to(ImageViews.zoom-step(root.zoom, direction), mx, my);
+    }
+    function pan-by(dx: length, dy: length) {
+        if root.fit-mode {
+            root.free-zoom = root.zoom;
+            root.fit-mode = false;
+        }
+        root.pan-x += dx;
+        root.pan-y += dy;
+        root.keep-in-view();
+    }
+    function toggle-channel(bit: int) {
+        // The bits are 1, 2, 4, 8: adding or taking one away flips it.
+        ImageViews.render(root.slot, Math.mod(Math.floor(root.frame.channels / bit), 2) == 1 ? root.frame.channels - bit : root.frame.channels + bit, root.frame.turns);
+    }
+    pure function channel-on(bit: int) -> bool {
+        Math.mod(Math.floor(root.frame.channels / bit), 2) == 1
+    }
+
+    background: Theme.bg;
+
+    VerticalLayout {
+        Rectangle {
+            height: 40px;
+            min-width: 0px;
+            clip: true;
+            background: Theme.panel;
+            Rectangle { y: parent.height - 1px; height: 1px; background: Theme.hairline; }
+            HorizontalLayout {
+                padding-left: 10px;
+                padding-right: 10px;
+                padding-top: 6px;
+                padding-bottom: 6px;
+                spacing: 3px;
+                ChannelButton { letter: "R"; tone: #d9534f; on: root.channel-on(1); tip: "Red channel (R)"; clicked => { root.toggle-channel(1); } }
+                ChannelButton { letter: "G"; tone: #3fa860; on: root.channel-on(2); tip: "Green channel (G)"; clicked => { root.toggle-channel(2); } }
+                ChannelButton { letter: "B"; tone: #3d7fe0; on: root.channel-on(4); tip: "Blue channel (B)"; clicked => { root.toggle-channel(4); } }
+                ChannelButton {
+                    letter: "A";
+                    tone: #7f8794;
+                    on: root.channel-on(8);
+                    faded: root.has-image && root.frame.opaque;
+                    tip: root.frame.opaque ? "Alpha (A): this image is opaque" : "Alpha: transparency (A)";
+                    clicked => { root.toggle-channel(8); }
+                }
+                ToolSep { }
+                ToolButton {
+                    glyph: root.compact ? VGlyph.fit : "";
+                    text: root.compact ? "" : "Fit";
+                    tip: "Fit to the pane (0 or F)";
+                    checked: root.fit-mode;
+                    clicked => { root.fit-view(); }
+                }
+                ToolButton {
+                    text: "1:1";
+                    tip: "Actual size: one image pixel on one screen pixel (1)";
+                    checked: !root.fit-mode && abs(root.zoom - 1) < 0.001;
+                    clicked => { root.actual-size(); }
+                }
+                ToolButton { glyph: VGlyph.zoom-out; tip: "Zoom out (-)"; enabled: root.has-image; clicked => { root.step-zoom(-1, canvas.width / 2, canvas.height / 2); } }
+                // Sized on its own: the zoom follows the pane's size, so the toolbar's
+                // layout must not follow the zoom.
+                Rectangle {
+                    width: 52px;
+                    height: 28px;
+                    Text {
+                        x: 0px;
+                        y: 0px;
+                        width: 100%;
+                        height: 100%;
+                        text: root.has-image ? root.zoom-text : "";
+                        color: Theme.text;
+                        font-size: Theme.small;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                        accessible-role: text;
+                        accessible-label: "Zoom " + root.zoom-text;
+                    }
+                }
+                ToolButton { glyph: VGlyph.zoom-in; tip: "Zoom in (+)"; enabled: root.has-image; clicked => { root.step-zoom(1, canvas.width / 2, canvas.height / 2); } }
+                ToolButton {
+                    glyph: VGlyph.rotate;
+                    tip: "Rotate 90°";
+                    enabled: root.has-image;
+                    clicked => { ImageViews.render(root.slot, root.frame.channels, Math.mod(root.frame.turns + 1, 4)); }
+                }
+                ToolSep { }
+                Swatch { tip: "Checkerboard background"; current: ImageViews.background == 0; clicked => { ImageViews.background = 0; } }
+                Swatch { kind: 1; tip: "Black background"; current: ImageViews.background == 1; clicked => { ImageViews.background = 1; } }
+                Swatch { kind: 2; tip: "White background"; current: ImageViews.background == 2; clicked => { ImageViews.background = 2; } }
+                @children
+                Rectangle { horizontal-stretch: 1; min-width: 4px; }
+                if root.can-export : ToolSep { }
+                if root.can-export : ToolButton {
+                    glyph: Glyph.export;
+                    text: root.compact ? "" : "Export…";
+                    tip: "Export";
+                    clicked => { root.export-requested(self.absolute-position.x, self.absolute-position.y + self.height); }
+                }
+            }
+        }
+
+        canvas := Rectangle {
+            vertical-stretch: 1;
+            clip: true;
+            background: ImageViews.background == 1 ? #000000 : ImageViews.background == 2 ? #ffffff : Theme.dark ? #26282d : #ececec;
+
+            if ImageViews.background == 0 : Image {
+                width: 100%;
+                height: 100%;
+                source: ImageViews.checker;
+                image-fit: preserve;
+                horizontal-alignment: left;
+                vertical-alignment: top;
+                horizontal-tiling: repeat;
+                vertical-tiling: repeat;
+                image-rendering: pixelated;
+            }
+
+            // The image's edge, so a transparent border still shows where it ends.
+            if root.has-image : Rectangle {
+                x: img.x - 1px;
+                y: img.y - 1px;
+                width: img.width + 2px;
+                height: img.height + 2px;
+                border-width: 1px;
+                border-color: ImageViews.background == 2 ? #00000030 : #ffffff28;
+            }
+            img := Image {
+                source: root.frame.image;
+                // On whole pixels, so 1:1 is sharp.
+                x: round(((canvas.width - self.width) / 2 + root.pan-x) / 1px) * 1px;
+                y: round(((canvas.height - self.height) / 2 + root.pan-y) / 1px) * 1px;
+                width: root.img-w;
+                height: root.img-h;
+                image-fit: fill;
+                image-rendering: root.zoom >= 1 ? pixelated : smooth;
+                visible: root.has-image;
+                accessible-role: image;
+                accessible-label: root.frame.label;
+            }
+
+            keys := FocusScope {
+                key-pressed(e) => {
+                    if e.modifiers.control || e.modifiers.alt || e.modifiers.meta { return reject; }
+                    if e.text == "+" || e.text == "=" { root.step-zoom(1, canvas.width / 2, canvas.height / 2); return accept; }
+                    if e.text == "-" || e.text == "_" { root.step-zoom(-1, canvas.width / 2, canvas.height / 2); return accept; }
+                    if e.text == "0" || e.text == "f" || e.text == "F" { root.fit-view(); return accept; }
+                    if e.text == "1" { root.actual-size(); return accept; }
+                    if e.text == Key.LeftArrow { root.pan-by(48px, 0px); return accept; }
+                    if e.text == Key.RightArrow { root.pan-by(-48px, 0px); return accept; }
+                    if e.text == Key.UpArrow { root.pan-by(0px, 48px); return accept; }
+                    if e.text == Key.DownArrow { root.pan-by(0px, -48px); return accept; }
+                    if e.text == "r" || e.text == "R" { root.toggle-channel(1); return accept; }
+                    if e.text == "g" || e.text == "G" { root.toggle-channel(2); return accept; }
+                    if e.text == "b" || e.text == "B" { root.toggle-channel(4); return accept; }
+                    if e.text == "a" || e.text == "A" { root.toggle-channel(8); return accept; }
+                    reject
+                }
+            }
+
+            touch := TouchArea {
+                property <length> from-x;
+                property <length> from-y;
+                mouse-cursor: !root.has-image ? MouseCursor.default : self.pressed ? MouseCursor.grabbing : MouseCursor.grab;
+                pointer-event(e) => {
+                    if e.kind == PointerEventKind.down {
+                        keys.focus();
+                        self.from-x = root.pan-x;
+                        self.from-y = root.pan-y;
+                    }
+                }
+                moved => {
+                    if self.pressed && root.has-image {
+                        if root.fit-mode {
+                            root.free-zoom = root.zoom;
+                            root.fit-mode = false;
+                        }
+                        root.pan-x = self.from-x + self.mouse-x - self.pressed-x;
+                        root.pan-y = self.from-y + self.mouse-y - self.pressed-y;
+                        root.keep-in-view();
+                    }
+                }
+                double-clicked => {
+                    if root.fit-mode {
+                        root.zoom-to(1, self.mouse-x, self.mouse-y);
+                    } else {
+                        root.fit-view();
+                    }
+                }
+                scroll-event(e) => {
+                    // One step of the ladder per notch; a touchpad's small moves add up to one.
+                    root.wheel += e.delta-y;
+                    if root.wheel >= 30px {
+                        root.wheel = 0px;
+                        root.step-zoom(1, self.mouse-x, self.mouse-y);
+                    } else if root.wheel <= -30px {
+                        root.wheel = 0px;
+                        root.step-zoom(-1, self.mouse-x, self.mouse-y);
+                    }
+                    accept
+                }
+            }
+
+            // Size and format in the corner, on a plate of its own so it reads on any
+            // background and never crowds the toolbar.
+            if root.has-image || root.frame.busy : Rectangle {
+                x: parent.width - self.width - 10px;
+                y: parent.height - self.height - 10px;
+                width: corner.preferred-width + 16px;
+                height: 22px;
+                border-radius: 4px;
+                background: #000000a0;
+                corner := Text {
+                    x: 8px;
+                    y: 0px;
+                    height: parent.height;
+                    text: root.frame.label + (root.detail != "" ? "  \u{00B7}  " + root.detail : "") + (root.frame.busy ? "  \u{2026}" : "");
+                    color: #e6e8ee;
+                    font-size: Theme.small;
+                    vertical-alignment: center;
+                }
+            }
+
+            if root.frame.status != "" : Text {
+                x: 24px;
+                width: parent.width - 48px;
+                text: root.frame.status;
+                color: ImageViews.background == 2 ? #50545c : Theme.muted;
+                font-size: Theme.body;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+                wrap: word-wrap;
+            }
+        }
+    }
+}

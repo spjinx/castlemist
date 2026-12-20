@@ -140,9 +140,15 @@ void axis_color(int k, int hi, float& r, float& g, float& b) {
 // model, the gizmo handles are a UI overlay and must stay on top of it. See
 // draw_gizmo.
 void build_gizmo_verts(std::vector<ColVtx>& v, size_t* gridVerts) {
-    // Ground grid on the XZ plane, under the model.
+    // Ground grid on the XZ plane, under the model. A view that stands the model up
+    // (set_grid_under_feet) has it on the XY plane at the model's feet instead: the
+    // archive's models stand along -Z.
     if (g_show_grid) {
-        float gy = g_center.y - g_radius;
+        const bool feet = g_grid_under_feet;
+        const float level = feet ? g_center.z + g_half_extent[2] : g_center.y - g_radius;
+        const auto at = [&](float u, float w) {
+            return feet ? Vec3{g_center.x + u, g_center.y + w, level} : Vec3{g_center.x + u, level, g_center.z + w};
+        };
         float ext = g_radius * 3.0f;
         int n = 12;
         float step = (ext * 2.0f) / n;
@@ -151,11 +157,11 @@ void build_gizmo_verts(std::vector<ColVtx>& v, size_t* gridVerts) {
             bool axisX = std::fabs(o) < step * 0.25f; // line running along Z through x=0
             float a = axisX ? 0.35f : 0.16f;
             float cr = axisX ? 0.30f : 0.55f, cg = axisX ? 0.45f : 0.55f, cb = axisX ? 0.95f : 0.55f;
-            push_line(v, {g_center.x + o, gy, g_center.z - ext}, {g_center.x + o, gy, g_center.z + ext}, cr, cg, cb, a);
+            push_line(v, at(o, -ext), at(o, ext), cr, cg, cb, a);
             bool axisZ = std::fabs(o) < step * 0.25f;
             float ar = axisZ ? 0.92f : 0.55f, ag = axisZ ? 0.24f : 0.55f, ab = axisZ ? 0.30f : 0.55f;
             float aa = axisZ ? 0.35f : 0.16f;
-            push_line(v, {g_center.x - ext, gy, g_center.z + o}, {g_center.x + ext, gy, g_center.z + o}, ar, ag, ab, aa);
+            push_line(v, at(-ext, o), at(ext, o), ar, ag, ab, aa);
         }
     }
     if (gridVerts) *gridVerts = v.size();

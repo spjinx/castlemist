@@ -10,6 +10,9 @@ a rigged, dyed model, ready for Blender or VRChat.
 
 Win32 + Direct3D 11, C++20, built with MinGW-w64.
 
+**User guide:** [spjinx.github.io/castlemist](https://spjinx.github.io/castlemist/):
+install, first run, using the app, and Unity and VRChat.
+
 > **Credits.** castlemist was created by **Ridwan Hidayatullah**
 > ([R-Hidayatullah/castlemist](https://github.com/R-Hidayatullah/castlemist)).
 > He wrote the archive explorer, the format decoders, the renderers and the
@@ -18,15 +21,15 @@ Win32 + Direct3D 11, C++20, built with MinGW-w64.
 > Ripper, the VRChat export, glTF export, and game names and chat links in the
 > browser. See [What came from where](#what-came-from-where).
 
-![castlemist with game names in the file list and the Game content panel](docs/assets/screenshot-names.png)
+![castlemist's main window with the Astralaria model open and game names in the file list](docs/assets/screenshot-main-window.png)
 
-The Astralaria skin model. The file list is sorted by in-game name, and the
-right-hand panel shows what uses the model: skin 6506 "Astralaria" with its chat
-link `[&CmoZAAA=]`, and every item that unlocks it.
+The Astralaria skin model in the main window. Files that the game names show
+that name in the list (Machined Axe, Plated Axe, ...); a grey `~` marks a
+guessed name.
 
 ## Install (prebuilt release)
 
-1. Download `castlemist-v0.5.3-windows-x64.zip` from the
+1. Download `castlemist-v0.6.0-windows-x64.zip` from the
    [Releases page](https://github.com/spjinx/castlemist/releases).
 2. Unzip it anywhere you can write to (your Documents or `C:\castlemist`, not
    `Program Files`). castlemist keeps its caches beside `castlemist.exe`.
@@ -40,11 +43,12 @@ link `[&CmoZAAA=]`, and every item that unlocks it.
   of the game's files.
 - Optional: a GW2 API key (scopes `account`, `characters`, `builds`) for the
   Character Ripper; [Blender](https://www.blender.org/) 4.x for the VRChat and
-  world `.fbx` exports; Unity with the packages in `tools/unity` (in the source
-  code download on the same release page) to import worlds and avatars.
+  world `.fbx` exports; Unity with the Castlemist package to import worlds and
+  avatars. The package is in `tools/unity` of the release zip, from 0.6 on.
+  [docs/unity/](docs/unity/README.md) shows how.
 
 Cinematics play through the `bink2w64.dll` from your own Guild Wars 2 install;
-castlemist ships no Bink files. [getting-started.md §9](docs/getting-started.md#9-extras-optional)
+castlemist ships no Bink files. [Cinematics](docs/using/viewers/cinematics.md#videos-bink)
 says how to get it out of your `Gw2.dat`.
 
 **First run:**
@@ -57,8 +61,9 @@ Builds without the setup window can open the archive and build the index
 from the **File** menu. See [docs/struct-template.md](docs/struct-template.md)
 for the manual Ghidra and IDA workflows.
 
-[docs/getting-started.md](docs/getting-started.md) walks through each step, and
-[docs/release-notes/v0.5.3.md](docs/release-notes/v0.5.3.md) lists what is new.
+[docs/get-started/](docs/get-started/index.md) walks through each step, and
+[docs/release-notes/v0.6.0.md](docs/release-notes/v0.6.0.md) lists what is new.
+For Unity and VRChat, read [docs/unity/](docs/unity/README.md).
 
 ## Character Ripper *(fork)*
 
@@ -151,11 +156,42 @@ animation, cloth, and the transform gizmo. The LOD box shows one level at a time
 with the engine's own shaders, with the stand-ins hidden. Maps, audio banks and
 Bink cinematics have their own previews.
 
+New in 0.6: viewers for material files, animation sequences, cinematic
+timelines, character parts, sound scripts and voice banks, the Game Content
+Portal and the in-game browser's files.
+
+| | |
+| --- | --- |
+| ![](docs/assets/screenshot-materials.png) | ![](docs/assets/screenshot-animation.png) |
+| **Materials (AMAT)**: texture slots, techniques and every shader. | **Animation**: sequences and events, played on the model in 3D. |
+| ![](docs/assets/screenshot-cinematics.png) | ![](docs/assets/screenshot-composite.png) |
+| **Cinematics**: the scene's timeline, dialogue and resources. | **Character parts**: each race's parts, with mesh and texture. |
+| ![](docs/assets/screenshot-audio-script.png) | ![](docs/assets/screenshot-web-formats.png) |
+| **Sound scripts (AMSP)**: sounds with Volume and Pitch sliders. | **Web browser files**: resource packs, Flash, ICU and V8 data. |
+
 Every panel is driven by what the extractor detected, so an unrecognised entry
 falls back to a hex view rather than an error. The right-hand pane always shows
 the archive header and the raw MFT record. When an index has been built, it also
 shows what `gw2index` recorded for that entry, including whether its compression
 flag told the truth.
+
+## Map Window
+
+![Queensdale in the Map Window with the In-game look](docs/assets/screenshot-map-window.png)
+
+**Tools > Map Window** loads a whole map: terrain, props, water, foliage and
+sky. Fly over it or walk on it. The **In-game** look draws it with the game's
+own shaders and fog. See [docs/using/tools/map-window.md](docs/using/tools/map-window.md).
+
+## Unity and VRChat
+
+| | |
+| --- | --- |
+| ![](docs/assets/screenshot-unity-start-here.png) | ![](docs/assets/screenshot-unity-export.png) |
+| **Castlemist > Start Here** in Unity checks your setup and walks you through import, avatars, shaders and upload. | **Export to Unity Project** writes a model, NPC, character or map straight into your project. |
+
+The Unity package is in `tools/unity/Castlemist`. Set it up with
+[docs/unity/setup.md](docs/unity/setup.md).
 
 ## Themes
 
@@ -170,14 +206,14 @@ a light base and a dark one on a dark base.
 
 ## Getting started
 
-New to castlemist? **[docs/getting-started.md](docs/getting-started.md)** goes
+New to castlemist? **[docs/get-started/](docs/get-started/index.md)** goes
 from a fresh PC to searching the archive by item name, starting with either the
 prebuilt release or a build from source. Use **Tools > Set up castlemist...**
 to generate the struct template from your Gw2-64.exe, build the index, and
 download game names. For command-line template generation, see
 [docs/struct-template.md](docs/struct-template.md). After that,
-[docs/using-castlemist.md](docs/using-castlemist.md) tours every panel and
-[docs/troubleshooting.md](docs/troubleshooting.md) covers what goes wrong.
+[docs/using/](docs/using/index.md) tours every panel and tool, and
+[docs/help/](docs/help/troubleshooting.md) covers what goes wrong.
 
 ## Running it
 
@@ -242,7 +278,8 @@ app       WinMain, the process entry point                    (castlemist.exe)
 
 Each layer builds as its own DLL in the development presets, so editing one
 file relinks one DLL rather than the whole program. The release presets archive
-everything into a single self-contained executable.
+everything into a single self-contained executable (with `slint_cpp.dll` beside
+it when the browser shell is built in, which is the default).
 
 ## Building
 
@@ -255,7 +292,24 @@ powershell -ExecutionPolicy Bypass -File tools\setup\fetch_externals.ps1 -WithBg
 
 With MSYS2, put `C:\msys64\ucrt64\bin` on `PATH` first; without it g++ fails with no
 message. The VRChat export also needs [Blender](https://www.blender.org/).
-Step by step: [docs/getting-started.md](docs/getting-started.md).
+Step by step: [docs/get-started/build-from-source.md](docs/get-started/build-from-source.md).
+
+The main window is the browser shell (`src/shell/`), built with
+[Slint](https://slint.dev), whose core is Rust. Building it needs
+[rustup](https://rustup.rs) with `cargo` on `PATH` and the GNU target
+(`rustup target add x86_64-pc-windows-gnu`), and the first configure downloads Slint.
+`CASTLEMIST_SLINT_SHELL` decides:
+
+| Value | With Rust | Without Rust |
+|---|---|---|
+| `AUTO` (default) | the shell | the classic window only, and a CMake warning saying how to get the shell |
+| `ON` | the shell | configure error naming what to install |
+| `OFF` | the classic window only, nothing downloaded | the same |
+
+The configure log says which one you got (`Browser shell: ON` or `OFF`). With the
+shell built in, `castlemist.exe --classic` still opens the classic window. The gate
+(`tools/gate/run_gate.ps1`) configures with `ON`, so it always tests the shell that
+ships; `-SlintShell AUTO|OFF` changes that.
 
 ```bash
 cmake --preset debug

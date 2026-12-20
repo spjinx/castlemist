@@ -152,6 +152,7 @@ void apply_theme(ThemeMode mode, COLORREF accent) {
     }
     g_theme_mode = mode;
     enable_dark_mode_support(); // the opt-in follows the palette, not the process
+    shell::notify(shell::Event{shell::EventKind::ThemeChanged});  // the browser shell's palette follows
 }
 
 // ---------------------------------------------------------------------------

@@ -102,6 +102,9 @@ struct CompositeRace {
     uint32_t flags = 0, type = 0;
     uint32_t skeleton_file = 0;
     std::unordered_map<uint64_t, CompositeFileData> file_data;  // keyed by token
+    /// Every FileData entry in file order. A token can repeat (some races name a
+    /// few parts twice); `file_data` keeps the first entry of each token.
+    std::vector<CompositeFileData> file_data_entries;
     /// Bare-body sets: {chest, feet, hands, legs} tokens into file_data (types 0-3).
     std::vector<std::array<uint64_t, 4>> skin_styles;
     std::vector<uint64_t> faces;        // type 5 entries (face + eyes)
@@ -131,6 +134,13 @@ constexpr uint64_t kUndergarmentTopToken = 0x000D32096F2291D5ull;
 constexpr uint64_t kUndergarmentBottomToken = 0x003132096F2291D5ull;
 
 struct Composite {
+    unsigned chunk_version = 0;   ///< the "comp" chunk's version (19)
+    unsigned config_version = 0;  ///< PackCompositeV20::configVersion (u16 at root +48)
+    /// PackCompositeV20::armorColorIds; empty when that array does not read.
+    std::vector<uint32_t> armor_color_ids;
+    /// PackCompositeV20::boneScales: the bone scale presets every race shares
+    /// (same record as a race's physiques); empty when that array does not read.
+    std::vector<BoneScalePreset> bone_scales;
     std::vector<BlitRectSet> blit_sets;
     std::vector<CompositeRace> races;
     const CompositeRace* race(std::string_view name) const;

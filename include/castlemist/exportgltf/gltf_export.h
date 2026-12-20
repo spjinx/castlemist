@@ -16,6 +16,7 @@
 
 #include "castlemist/extract/map_types.h"
 #include "castlemist/extract/model_types.h"
+#include "castlemist/exportgltf/texture_issues.h"
 
 /// @defgroup exportgltf exportgltf -- binary glTF (.glb) writer
 /// @brief Turns already-extracted CPU model/map data into a Blender/Unity-ready .glb.
@@ -182,6 +183,8 @@ struct GltfExportOptions {
     ///        beside which a particle sidecar is still written). The bytes are the
     ///        ones the file would hold. Null (the default) writes the file.
     std::vector<uint8_t>* glbBytes = nullptr;
+    uint32_t modelFileId = 0;   ///< For texture reports when the preview's source ID is unknown.
+    bool writeTextureLog = false;  ///< Write <stem>_export.log if an image is missing.
 };
 
 /// @brief One LOD0 mesh node export_model_gltf wrote (a source mesh it skipped has none).
@@ -206,6 +209,8 @@ struct GltfExportResult {
     bool ok = false;             ///< False on any hard failure; see @ref error.
     std::string error;           ///< Human-readable failure reason when !ok.
     std::string glbPath;         ///< The .glb actually written.
+    std::vector<TextureIssue> missingTextures;
+    std::string textureLogPath;  ///< The texture report, if requested and written.
     /// @brief `<stem>_particles.json` written alongside the .glb when the
     ///        model carries baked particle clouds/effect lights (see
     ///        exportgltf's particle_export.cpp). Empty when the model has

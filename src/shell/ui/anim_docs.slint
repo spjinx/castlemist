@@ -1,0 +1,852 @@
+// The animation document cards: the anic file's sequences, the emote file (emoc) and
+// the bone scale files (bone).
+//
+// Sequences: every sequence with its variant count, filtered by sequence or variant
+// name; the selected sequence's variants as cards: name, length and blend times, a
+// time bar of its steps with the triggers marked and numbered by kind, the step table
+// and the triggers as chips. "Play in 3D" turns the entry to the animation graph's 3D
+// view (anim.slint) and plays that variant there.
+// Emotes: every emote with its variant count; the selected emote's timings, one per
+// model, with the intro / loop / outro bar, blend times and start offset; a model id
+// opens that model.
+// Bone scales: the file's body regions, the bones each one moves, and its morph weights.
+//
+// Everything shown comes from the AnimDocsView global, which C++ fills
+// (src/shell/shell_anim_docs.cpp over castlemist/ui/shell_anim_docs.h); every click
+// goes back through its callbacks. The card takes the whole preview body: the native
+// pane is hidden for these viewers, so nothing here is drawn over a native surface.
+
+import { ListView } from "std-widgets.slint";
+import { Theme } from "theme.slint";
+import { ScrollThumb, SearchBox } from "widgets.slint";
+import { VGlyph, ToolButton } from "viewer.slint";
+
+export struct AnimDocListItem {
+    name: string,
+    count: string,
+}
+
+export struct AnimDocSegment {
+    start: float,       // 0..1 of the bar
+    span: float,
+    label: string,      // "1.00 s ×0.5"
+    move: bool,
+}
+
+export struct AnimDocMarker {
+    pos: float,         // 0..1 of the bar
+    kind: int,          // the stored trigger number
+    outside: bool,      // past the last step: drawn at the end
+}
+
+export struct AnimDocStep {
+    index: string,
+    step: string,
+    type: string,
+    duration: string,
+    speed: string,
+    velocity: string,
+    flags: string,
+}
+
+export struct AnimDocChip {
+    text: string,
+    kind: int,
+    tip: string,
+}
+
+export struct AnimDocChipLine {
+    chips: [AnimDocChip],
+}
+
+export struct AnimDocVariant {
+    name: string,
+    facts: string,
+    flags: string,
+    charge: string,
+    segments: [AnimDocSegment],
+    markers: [AnimDocMarker],
+    steps: [AnimDocStep],
+    chip-lines: [AnimDocChipLine],
+    playing: bool,
+}
+
+export struct AnimDocEmoteRow {
+    file: string,
+    kind: string,
+    intro: float,       // 0..1 of the widest timing
+    loop: float,
+    outro: float,
+    total: string,
+    parts: string,
+    blend: string,
+    start: string,
+    link: bool,         // the model is in the archive: the id opens it
+}
+
+export struct AnimDocBoneRow {
+    kind: int,          // 0 region, 1 bone, 2 morph heading, 3 morph
+    name: string,
+    value: string,
+    range: string,
+    rotate: string,
+    scale: string,
+    translate: string,
+}
+
+export global AnimDocsView {
+    // What is open: 1 the anic file's sequences, 2 the emote file, 3 a bone scale file.
+    in property <int> kind;
+    in property <bool> loading;
+    in property <string> error;
+
+    // ---- the list (sequences or emotes) ----
+    in property <[AnimDocListItem]> items;
+    in-out property <string> filter;
+    in property <string> filter-placeholder;
+    in property <string> list-summary;      // "1,854 of 1,854 sequences · 8,864 variants"
+    in-out property <int> current: -1;      // row of `items`
+    in-out property <length> list-scroll-y;
+
+    // ---- the selected sequence ----
+    in property <string> title;             // "summon"
+    in property <string> subtitle;          // "7 variants"
+    in property <[AnimDocVariant]> cards;
+    in-out property <length> cards-scroll-y;   // the variant cards' list, back at the top for a new sequence
+    in property <bool> can-play;            // the animation graph's 3D view is there
+    in property <string> note;              // what the card cannot say for sure
+
+    // ---- the selected emote ----
+    in property <string> clip-line;
+    in property <[AnimDocEmoteRow]> emote-rows;
+
+    // ---- the bone scale file ----
+    in property <string> summary;
+    in property <[AnimDocBoneRow]> bone-rows;
+
+    callback filter-edited(string);
+    callback item-clicked(int);
+    callback item-moved(int);               // by the keys: shows once they rest
+    callback card-play(int);                // a card of `cards`
+    callback open-graph();
+    callback emote-open(int);               // a row of `emote-rows`
+
+    // A colour per trigger number, so the same number reads the same on every card.
+    public pure function kind-color(k: int) -> color {
+        return mod(k, 8) == 0 ? #6ea8fe : mod(k, 8) == 1 ? #f0b45a : mod(k, 8) == 2 ? #7fd1a8 : mod(k, 8) == 3 ? #e9e36b
+            : mod(k, 8) == 4 ? #5ad0e6 : mod(k, 8) == 5 ? #f07fa8 : mod(k, 8) == 6 ? #b9a3f5 : #f59a6b;
+    }
+}
+
+// ------------------------------------------------------------- primitives --
+
+component Chip inherits Rectangle {
+    in property <string> text;
+    in property <color> tone;
+    in property <string> tip;
+    height: 20px;
+    width: t.preferred-width + 14px;
+    border-radius: 10px;
+    border-width: 1px;
+    border-color: root.tone.with-alpha(0.7);
+    background: root.tone.with-alpha(0.12);
+    accessible-role: AccessibleRole.text;
+    accessible-label: root.tip != "" ? root.tip : root.text;
+    t := Text {
+        text: root.text;
+        color: Theme.text;
+        font-size: 11px;
+        font-family: "Consolas";
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+}
+
+// What the card says while the file reads, or why it did not.
+component Notice inherits Rectangle {
+    in property <string> title;
+    in property <string> text;
+    in property <bool> error;
+    VerticalLayout {
+        alignment: center;
+        spacing: 10px;
+        padding: 24px;
+        Text {
+            text: root.title;
+            color: Theme.text;
+            font-size: Theme.title;
+            font-weight: 600;
+            horizontal-alignment: center;
+        }
+        Text {
+            text: root.text;
+            color: root.error ? Theme.warning : Theme.muted;
+            font-size: Theme.body;
+            horizontal-alignment: center;
+            wrap: word-wrap;
+        }
+    }
+}
+
+// The list on the left: a filter, what it holds, and the rows (virtual).
+component DocList inherits Rectangle {
+    property <length> row-h: 28px;
+    property <int> page: max(1, floor(list.visible-height / root.row-h) - 1);
+    function move-to(row: int) {
+        if AnimDocsView.items.length == 0 { return; }
+        AnimDocsView.current = clamp(row, 0, AnimDocsView.items.length - 1);
+        if AnimDocsView.current * root.row-h < -list.content-y {
+            list.content-y = -AnimDocsView.current * root.row-h;
+        } else if (AnimDocsView.current + 1) * root.row-h > -list.content-y + list.visible-height {
+            list.content-y = -((AnimDocsView.current + 1) * root.row-h - list.visible-height);
+        }
+        AnimDocsView.item-moved(AnimDocsView.current);
+    }
+    background: Theme.panel;
+    Rectangle { x: parent.width - 1px; width: 1px; background: Theme.hairline; }
+    VerticalLayout {
+        padding-right: 1px;
+        VerticalLayout {
+            padding: 10px;
+            padding-bottom: 6px;
+            spacing: 6px;
+            SearchBox {
+                placeholder: AnimDocsView.filter-placeholder;
+                text <=> AnimDocsView.filter;
+                edited(t) => { AnimDocsView.filter-edited(t); }
+            }
+            Text {
+                text: AnimDocsView.list-summary;
+                color: Theme.muted;
+                font-size: 11px;
+                wrap: word-wrap;
+            }
+        }
+        Rectangle {
+            vertical-stretch: 1;
+            keys := FocusScope {
+                key-pressed(e) => {
+                    if e.text == Key.UpArrow { root.move-to(AnimDocsView.current - 1); return accept; }
+                    if e.text == Key.DownArrow { root.move-to(AnimDocsView.current + 1); return accept; }
+                    if e.text == Key.PageUp { root.move-to(AnimDocsView.current - root.page); return accept; }
+                    if e.text == Key.PageDown { root.move-to(AnimDocsView.current + root.page); return accept; }
+                    if e.text == Key.Home { root.move-to(0); return accept; }
+                    if e.text == Key.End { root.move-to(AnimDocsView.items.length - 1); return accept; }
+                    reject
+                }
+                list := ListView {
+                    vertical-scrollbar-policy: always-off;
+                    horizontal-scrollbar-policy: always-off;
+                    accessible-label: AnimDocsView.kind == 1 ? "Sequences" : "Emotes";
+                    content-y <=> AnimDocsView.list-scroll-y;
+                    for item[i] in AnimDocsView.items : Rectangle {
+                        height: root.row-h;
+                        background: i == AnimDocsView.current ? Theme.selected : touch.has-hover ? Theme.hover : transparent;
+                        accessible-role: list-item;
+                        accessible-label: item.name + ", " + item.count;
+                        accessible-item-selected: i == AnimDocsView.current;
+                        accessible-item-index: i;
+                        accessible-action-default => { touch.clicked(); }
+                        touch := TouchArea {
+                            clicked => {
+                                keys.focus();
+                                AnimDocsView.current = i;
+                                AnimDocsView.item-clicked(i);
+                            }
+                        }
+                        Rectangle {
+                            x: 0;
+                            width: 2px;
+                            background: i == AnimDocsView.current ? Theme.accent : transparent;
+                        }
+                        HorizontalLayout {
+                            padding-left: 12px;
+                            padding-right: 18px;   // clear of the scroll thumb
+                            spacing: 8px;
+                            Text {
+                                horizontal-stretch: 1;
+                                text: item.name;
+                                color: Theme.text;
+                                font-size: Theme.body;
+                                font-family: "Consolas";
+                                font-weight: i == AnimDocsView.current ? 700 : 400;
+                                vertical-alignment: center;
+                                overflow: elide;
+                            }
+                            Text {
+                                text: item.count;
+                                color: Theme.muted;
+                                font-size: Theme.small;
+                                vertical-alignment: center;
+                            }
+                        }
+                    }
+                }
+            }
+            Text {
+                visible: AnimDocsView.items.length == 0;
+                x: 16px;
+                width: parent.width - 32px;
+                text: AnimDocsView.filter != "" ? "Nothing matches the filter." : "This file lists nothing.";
+                color: Theme.muted;
+                font-size: Theme.small;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+                wrap: word-wrap;
+            }
+            ScrollThumb {
+                x: parent.width - self.width - 1px;
+                height: parent.height;
+                content-y <=> list.content-y;
+                content-height: list.content-height;
+                visible-height: list.visible-height;
+            }
+        }
+    }
+}
+
+// ------------------------------------------------------------- sequences --
+
+component StepCell inherits Text {
+    color: Theme.text;
+    font-size: Theme.small;
+    vertical-alignment: center;
+    overflow: elide;
+}
+
+// A variant's step durations as a bar, with its triggers marked and numbered.
+component TimeBar inherits Rectangle {
+    in property <[AnimDocSegment]> segments;
+    in property <[AnimDocMarker]> markers;
+    property <length> bar-h: 26px;
+    height: root.bar-h + 16px;
+    Rectangle {
+        y: 0;
+        height: root.bar-h;
+        border-radius: 3px;
+        background: Theme.raised;
+    }
+    for g in root.segments : Rectangle {
+        x: root.width * g.start;
+        y: 0;
+        width: max(1px, root.width * g.span - 2px);
+        height: root.bar-h;
+        border-radius: 3px;
+        background: g.move ? #4f7fa8 : #a5654a;
+        Text {
+            x: 6px;
+            width: max(0px, parent.width - 8px);
+            text: g.label;
+            color: #f3eee9;
+            font-size: 11px;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+    }
+    for m in root.markers : Rectangle {
+        x: clamp(root.width * m.pos - 1px, 0px, root.width - 2px);
+        y: 0;
+        width: 2px;
+        height: root.bar-h + 4px;
+        background: AnimDocsView.kind-color(m.kind);
+        Text {
+            x: 3px;
+            y: parent.height - 2px;
+            text: (m.outside ? "\u{2192}" : "") + m.kind;
+            color: AnimDocsView.kind-color(m.kind);
+            font-size: 10px;
+            font-family: "Consolas";
+        }
+    }
+}
+
+component SeqCardView inherits Rectangle {
+    in property <AnimDocVariant> card;
+    in property <bool> can-play;
+    callback play();
+    // The step table fits the card instead of running off it. Its fixed columns take
+    // 416 px at full size and shrink with the card (28 px padding, 8 px gaps and at
+    // least 60 px of flags around them). A narrow card (the inspector open) keeps #,
+    // step, duration and speed only (276 px at full size).
+    property <bool> narrow: root.width < 440px;
+    property <float> col-k: root.narrow ? clamp((root.width - 28px - 24px) / 276px, 0.4, 1)
+                                        : clamp((root.width - 28px - 48px - 60px) / 416px, 0.4, 1);
+    border-radius: Theme.radius;
+    border-width: 1px;
+    border-color: root.card.playing ? Theme.accent : Theme.hairline;
+    background: Theme.panel;
+    height: col.preferred-height;
+    col := VerticalLayout {
+        padding: 14px;
+        padding-top: 10px;
+        spacing: 8px;
+        HorizontalLayout {
+            spacing: 10px;
+            height: 28px;
+            Text {
+                text: root.card.name;
+                color: Theme.text;
+                font-size: Theme.body;
+                font-family: "Consolas";
+                font-weight: 700;
+                vertical-alignment: center;
+            }
+            Text {
+                horizontal-stretch: 1;
+                text: root.card.facts + (root.card.flags != "" ? "   " + root.card.flags + " (UNPROVEN)" : "");
+                color: Theme.muted;
+                font-size: Theme.small;
+                vertical-alignment: center;
+                overflow: elide;
+            }
+            ToolButton {
+                glyph: VGlyph.play;
+                text: "Play in 3D";
+                tip: root.can-play ? "Play this variant in the animation graph's 3D view" : "The animation graph's 3D view is not available";
+                enabled: root.can-play;
+                checked: root.card.playing;
+                clicked => { root.play(); }
+            }
+        }
+        TimeBar {
+            segments: root.card.segments;
+            markers: root.card.markers;
+        }
+        // The step table.
+        VerticalLayout {
+            HorizontalLayout {
+                height: 22px;
+                spacing: 8px;
+                StepCell { width: 28px * root.col-k; text: "#"; color: Theme.muted; }
+                StepCell { width: 104px * root.col-k; text: "Step"; color: Theme.muted; }
+                if !root.narrow : StepCell { width: 44px * root.col-k; text: "Type"; color: Theme.muted; }
+                StepCell { width: 80px * root.col-k; text: "Duration"; color: Theme.muted; }
+                StepCell { width: 64px * root.col-k; text: "Speed"; color: Theme.muted; }
+                if !root.narrow : StepCell { width: 96px * root.col-k; text: "Velocity"; color: Theme.muted; }
+                if !root.narrow : StepCell { horizontal-stretch: 1; text: "Flags"; color: Theme.muted; }
+                if root.narrow : Rectangle { horizontal-stretch: 1; }
+            }
+            Rectangle { height: 1px; background: Theme.hairline; }
+            for s in root.card.steps : HorizontalLayout {
+                height: 22px;
+                spacing: 8px;
+                StepCell { width: 28px * root.col-k; text: s.index; color: Theme.muted; }
+                StepCell { width: 104px * root.col-k; text: s.step; }
+                if !root.narrow : StepCell { width: 44px * root.col-k; text: s.type; color: Theme.muted; }
+                StepCell { width: 80px * root.col-k; text: s.duration; font-family: "Consolas"; }
+                StepCell { width: 64px * root.col-k; text: s.speed; font-family: "Consolas"; }
+                if !root.narrow : StepCell { width: 96px * root.col-k; text: s.velocity; font-family: "Consolas"; }
+                if !root.narrow : StepCell { horizontal-stretch: 1; text: s.flags; font-family: "Consolas"; }
+                if root.narrow : Rectangle { horizontal-stretch: 1; }
+            }
+            if root.card.steps.length == 0 : StepCell { height: 22px; text: "No steps."; color: Theme.muted; }
+        }
+        if root.card.chip-lines.length > 0 : HorizontalLayout {
+            spacing: 8px;
+            Text {
+                y: 3px;
+                text: "Triggers:";
+                color: Theme.muted;
+                font-size: Theme.small;
+            }
+            VerticalLayout {
+                horizontal-stretch: 1;
+                spacing: 4px;
+                for line in root.card.chip-lines : HorizontalLayout {
+                    spacing: 6px;
+                    alignment: start;
+                    for c in line.chips : Chip { text: c.text; tone: AnimDocsView.kind-color(c.kind); tip: c.tip; }
+                }
+            }
+        }
+        if root.card.charge != "" : Text {
+            text: root.card.charge + " (UNPROVEN)";
+            color: Theme.muted;
+            font-size: Theme.small;
+            wrap: word-wrap;
+        }
+    }
+}
+
+component SequencesView inherits Rectangle {
+    property <length> list-w: clamp(root.width * 0.26, 200px, 280px);
+    HorizontalLayout {
+        // Placed, not sized from its content: its widths follow the card's.
+        x: 0;
+        y: 0;
+        width: parent.width;
+        height: parent.height;
+        DocList { width: root.list-w; }
+        Rectangle {
+            horizontal-stretch: 1;
+            background: Theme.bg;
+            if AnimDocsView.current < 0 : Text {
+                x: 24px;
+                width: parent.width - 48px;
+                text: "Pick a sequence on the left to see its variants.";
+                color: Theme.muted;
+                font-size: Theme.body;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+                wrap: word-wrap;
+            }
+            if AnimDocsView.current >= 0 : VerticalLayout {
+                Rectangle {
+                    height: head.preferred-height;
+                    Rectangle { y: parent.height - 1px; height: 1px; background: Theme.hairline; }
+                    head := VerticalLayout {
+                        padding-left: 16px;
+                        padding-right: 12px;
+                        padding-top: 10px;
+                        padding-bottom: 8px;
+                        spacing: 4px;
+                        HorizontalLayout {
+                            spacing: 10px;
+                            Text {
+                                text: AnimDocsView.title;
+                                color: Theme.text;
+                                font-size: Theme.title;
+                                font-family: "Consolas";
+                                font-weight: 700;
+                                vertical-alignment: center;
+                            }
+                            Text {
+                                horizontal-stretch: 1;
+                                text: AnimDocsView.subtitle;
+                                color: Theme.muted;
+                                font-size: Theme.body;
+                                vertical-alignment: center;
+                                overflow: elide;
+                            }
+                            ToolButton {
+                                text: "State machines and 3D";
+                                tip: "Show this file as the animation graph, with its 3D view";
+                                enabled: AnimDocsView.can-play;
+                                clicked => { AnimDocsView.open-graph(); }
+                            }
+                        }
+                        Text {
+                            text: AnimDocsView.note;
+                            color: Theme.muted;
+                            font-size: 11px;
+                            wrap: word-wrap;
+                        }
+                    }
+                }
+                // A ListView builds only the cards in view: a sequence has up to 118.
+                Rectangle {
+                    vertical-stretch: 1;
+                    cards := ListView {
+                        vertical-scrollbar-policy: always-off;
+                        horizontal-scrollbar-policy: always-off;
+                        accessible-label: "Variants";
+                        content-y <=> AnimDocsView.cards-scroll-y;
+                        for card[i] in AnimDocsView.cards : VerticalLayout {
+                            padding-left: 12px;
+                            padding-right: 16px;
+                            padding-top: i == 0 ? 12px : 0px;
+                            padding-bottom: i == AnimDocsView.cards.length - 1 ? 12px : 10px;
+                            SeqCardView {
+                                card: card;
+                                can-play: AnimDocsView.can-play;
+                                play => { AnimDocsView.card-play(i); }
+                            }
+                        }
+                    }
+                    ScrollThumb {
+                        x: parent.width - self.width - 1px;
+                        height: parent.height;
+                        content-y <=> cards.content-y;
+                        content-height: cards.content-height;
+                        visible-height: cards.visible-height;
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------- emotes --
+
+component LegendDot inherits HorizontalLayout {
+    in property <string> text;
+    in property <color> tone;
+    spacing: 5px;
+    Rectangle { y: 5px; width: 10px; height: 8px; border-radius: 2px; background: root.tone; }
+    Text { text: root.text; color: Theme.muted; font-size: Theme.small; vertical-alignment: center; }
+}
+
+component EmotesView inherits Rectangle {
+    property <length> list-w: clamp(root.width * 0.22, 180px, 240px);
+    property <color> intro-c: #5b9df0;
+    property <color> loop-c: #f09a4b;
+    property <color> outro-c: #6cc56f;
+    property <length> row-h: 30px;
+    HorizontalLayout {
+        // Placed, not sized from its content: its widths follow the card's.
+        x: 0;
+        y: 0;
+        width: parent.width;
+        height: parent.height;
+        DocList { width: root.list-w; }
+        Rectangle {
+            horizontal-stretch: 1;
+            background: Theme.bg;
+            if AnimDocsView.current < 0 : Text {
+                x: 24px;
+                width: parent.width - 48px;
+                text: "Pick an emote on the left to see its timings.";
+                color: Theme.muted;
+                font-size: Theme.body;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+                wrap: word-wrap;
+            }
+            if AnimDocsView.current >= 0 : VerticalLayout {
+                padding-left: 16px;
+                padding-right: 12px;
+                padding-top: 10px;
+                spacing: 6px;
+                HorizontalLayout {
+                    spacing: 10px;
+                    Text {
+                        text: AnimDocsView.title;
+                        color: Theme.text;
+                        font-size: Theme.title;
+                        font-family: "Consolas";
+                        font-weight: 700;
+                        vertical-alignment: center;
+                    }
+                    Text {
+                        horizontal-stretch: 1;
+                        text: AnimDocsView.subtitle;
+                        color: Theme.muted;
+                        font-size: Theme.body;
+                        vertical-alignment: center;
+                        overflow: elide;
+                    }
+                }
+                HorizontalLayout {
+                    spacing: 14px;
+                    alignment: start;
+                    LegendDot { text: "intro"; tone: root.intro-c; }
+                    LegendDot { text: "loop"; tone: root.loop-c; }
+                    LegendDot { text: "outro"; tone: root.outro-c; }
+                    Text {
+                        text: AnimDocsView.clip-line;
+                        color: Theme.muted;
+                        font-size: Theme.small;
+                        font-family: "Consolas";
+                        vertical-alignment: center;
+                        overflow: elide;
+                    }
+                }
+                Text {
+                    text: AnimDocsView.note;
+                    color: Theme.muted;
+                    font-size: 11px;
+                    wrap: word-wrap;
+                }
+                // The table.
+                HorizontalLayout {
+                    height: 26px;
+                    spacing: 10px;
+                    padding-right: 14px;
+                    StepCell { width: 82px; text: "Model file"; color: Theme.muted; }
+                    StepCell { width: 150px; text: "Catalogue"; color: Theme.muted; }
+                    StepCell { horizontal-stretch: 1; text: "Timeline"; color: Theme.muted; }
+                    StepCell { width: 96px; text: "Blend in / out"; color: Theme.muted; }
+                    StepCell { width: 62px; text: "Start"; color: Theme.muted; }
+                }
+                Rectangle { height: 1px; background: Theme.hairline; }
+                Rectangle {
+                    vertical-stretch: 1;
+                    elist := ListView {
+                        vertical-scrollbar-policy: always-off;
+                        horizontal-scrollbar-policy: always-off;
+                        accessible-label: "Timings";
+                        for r[i] in AnimDocsView.emote-rows : Rectangle {
+                            height: root.row-h;
+                            background: rt.has-hover ? Theme.hover : transparent;
+                            accessible-role: list-item;
+                            accessible-label: "Model " + r.file + ", " + r.parts;
+                            rt := TouchArea { }
+                            HorizontalLayout {
+                                spacing: 10px;
+                                padding-right: 14px;
+                                Rectangle {
+                                    width: 82px;
+                                    accessible-role: button;
+                                    accessible-enabled: r.link;
+                                    accessible-label: "Open model " + r.file;
+                                    accessible-action-default => { if r.link { AnimDocsView.emote-open(i); } }
+                                    Text {
+                                        x: 0;
+                                        text: r.file;
+                                        color: r.link ? (lt.has-hover ? Theme.accent.brighter(25%) : Theme.accent) : Theme.text;
+                                        font-size: Theme.body;
+                                        font-family: "Consolas";
+                                        vertical-alignment: center;
+                                    }
+                                    lt := TouchArea {
+                                        enabled: r.link;
+                                        mouse-cursor: r.link ? pointer : default;
+                                        clicked => { AnimDocsView.emote-open(i); }
+                                    }
+                                }
+                                StepCell { width: 150px; text: r.kind; color: Theme.muted; }
+                                Rectangle {
+                                    horizontal-stretch: 1;
+                                    Rectangle {
+                                        y: (parent.height - 16px) / 2;
+                                        height: 16px;
+                                        border-radius: 3px;
+                                        background: Theme.raised;
+                                    }
+                                    Rectangle {
+                                        x: 0;
+                                        y: (parent.height - 16px) / 2;
+                                        width: parent.width * r.intro;
+                                        height: 16px;
+                                        background: root.intro-c;
+                                    }
+                                    Rectangle {
+                                        x: parent.width * r.intro;
+                                        y: (parent.height - 16px) / 2;
+                                        width: parent.width * r.loop;
+                                        height: 16px;
+                                        background: root.loop-c;
+                                    }
+                                    Rectangle {
+                                        x: parent.width * (r.intro + r.loop);
+                                        y: (parent.height - 16px) / 2;
+                                        width: parent.width * r.outro;
+                                        height: 16px;
+                                        background: root.outro-c;
+                                    }
+                                    Text {
+                                        x: 6px;
+                                        width: parent.width - 12px;
+                                        text: r.total;
+                                        color: #0b1020;
+                                        font-size: 11px;
+                                        font-family: "Consolas";
+                                        horizontal-alignment: right;
+                                        vertical-alignment: center;
+                                    }
+                                    TouchArea { }
+                                    accessible-role: AccessibleRole.text;
+                                    accessible-label: r.parts;
+                                }
+                                StepCell { width: 96px; text: r.blend; font-family: "Consolas"; }
+                                StepCell { width: 62px; text: r.start; font-family: "Consolas"; color: Theme.muted; }
+                            }
+                        }
+                    }
+                    ScrollThumb {
+                        x: parent.width - self.width - 1px;
+                        height: parent.height;
+                        content-y <=> elist.content-y;
+                        content-height: elist.content-height;
+                        visible-height: elist.visible-height;
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ----------------------------------------------------------- bone scales --
+
+component BoneScalesView inherits Rectangle {
+    property <length> row-h: 26px;
+    background: Theme.bg;
+    VerticalLayout {
+        // Placed, not sized from its content: its widths follow the card's.
+        x: 0;
+        y: 0;
+        width: parent.width;
+        height: parent.height;
+        padding-left: 16px;
+        padding-right: 12px;
+        padding-top: 10px;
+        spacing: 6px;
+        Text {
+            text: AnimDocsView.summary;
+            color: Theme.text;
+            font-size: Theme.title;
+            font-weight: 600;
+        }
+        Text {
+            text: AnimDocsView.note;
+            color: Theme.muted;
+            font-size: 11px;
+            wrap: word-wrap;
+        }
+        HorizontalLayout {
+            height: 26px;
+            spacing: 10px;
+            padding-right: 14px;
+            StepCell { width: 190px; text: "Region / bone"; color: Theme.muted; }
+            StepCell { width: 70px; text: "Flags"; color: Theme.muted; }
+            StepCell { width: 110px; text: "Min \u{2026} max"; color: Theme.muted; }
+            StepCell { horizontal-stretch: 1; text: "Rotate"; color: Theme.muted; }
+            StepCell { horizontal-stretch: 1; text: "Scale"; color: Theme.muted; }
+            StepCell { horizontal-stretch: 1; text: "Translate"; color: Theme.muted; }
+        }
+        Rectangle { height: 1px; background: Theme.hairline; }
+        Rectangle {
+            vertical-stretch: 1;
+            blist := ListView {
+                vertical-scrollbar-policy: always-off;
+                horizontal-scrollbar-policy: always-off;
+                accessible-label: "Bone scales";
+                for r in AnimDocsView.bone-rows : Rectangle {
+                    height: root.row-h;
+                    background: r.kind == 0 || r.kind == 2 ? Theme.raised : transparent;
+                    accessible-role: list-item;
+                    accessible-label: r.name + " " + r.value + " " + r.range;
+                    HorizontalLayout {
+                        spacing: 10px;
+                        padding-left: r.kind == 1 || r.kind == 3 ? 16px : 6px;
+                        padding-right: 14px;
+                        StepCell {
+                            width: r.kind == 1 || r.kind == 3 ? 174px : 184px;
+                            text: r.name;
+                            font-family: "Consolas";
+                            font-weight: r.kind == 0 || r.kind == 2 ? 700 : 400;
+                        }
+                        StepCell { width: 70px; text: r.value; color: r.kind == 1 ? Theme.text : Theme.muted; font-family: "Consolas"; }
+                        StepCell { width: 110px; text: r.range; color: r.kind == 1 ? Theme.text : Theme.muted; font-family: r.kind == 1 ? "Consolas" : Theme.font; }
+                        StepCell { horizontal-stretch: 1; text: r.rotate; font-family: "Consolas"; }
+                        StepCell { horizontal-stretch: 1; text: r.scale; font-family: "Consolas"; }
+                        StepCell { horizontal-stretch: 1; text: r.translate; font-family: "Consolas"; }
+                    }
+                }
+            }
+            ScrollThumb {
+                x: parent.width - self.width - 1px;
+                height: parent.height;
+                content-y <=> blist.content-y;
+                content-height: blist.content-height;
+                visible-height: blist.visible-height;
+            }
+        }
+    }
+}
+
+// ------------------------------------------------------------------ card --
+
+export component AnimDocCard inherits Rectangle {
+    background: Theme.bg;
+    if AnimDocsView.loading || AnimDocsView.error != "" : Notice {
+        title: AnimDocsView.loading ? "Reading"
+            : AnimDocsView.kind == 1 ? "The sequences did not read"
+            : AnimDocsView.kind == 2 ? "The emotes did not read" : "The bone scales did not read";
+        text: AnimDocsView.loading ? "" : AnimDocsView.error;
+        error: !AnimDocsView.loading;
+    }
+    if !AnimDocsView.loading && AnimDocsView.error == "" && AnimDocsView.kind == 1 : SequencesView { }
+    if !AnimDocsView.loading && AnimDocsView.error == "" && AnimDocsView.kind == 2 : EmotesView { }
+    if !AnimDocsView.loading && AnimDocsView.error == "" && AnimDocsView.kind == 3 : BoneScalesView { }
+}

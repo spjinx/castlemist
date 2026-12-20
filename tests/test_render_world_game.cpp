@@ -455,8 +455,6 @@ CM_TEST(world_game, ingame_draws_past_the_shader_range_and_cap) {
     v.render(cam);
     CHECK_EQ(v.stats().shaderInstances, 0);
     CHECK_EQ(v.stats().shaderPending + v.stats().shaderCapped, 0);   // out of range: not a candidate
-    CHECK_EQ(v.stats().shaderOverBudget, 0);
-    CHECK_EQ(v.stats().shaderBudget, -1);
 
     v.set_shading(WorldShading::InGame);
     CHECK_EQ(v.prepare_shader(cam, 0), 0);
@@ -468,7 +466,6 @@ CM_TEST(world_game, ingame_draws_past_the_shader_range_and_cap) {
     CHECK_EQ(v.stats().shaderInstances, 1);
     CHECK_EQ(v.stats().shaderDraws, 1);
     CHECK_EQ(v.stats().shaderCapped, 0);
-    CHECK_EQ(v.stats().shaderBudget, -1);   // one draw: well under any budget
     CHECK(v.stats().shaderMB > 0);
     int px[3];
     CHECK(centre_pixel(v, W, H, px));
@@ -480,7 +477,7 @@ CM_TEST(world_game, ingame_draws_past_the_shader_range_and_cap) {
     cam.farDist = 5000;
     v.render(cam);
     CHECK_EQ(v.stats().shaderInstances, 0);
-    CHECK_EQ(v.stats().shaderPending + v.stats().shaderNoShader + v.stats().shaderOverBudget, 0);
+    CHECK_EQ(v.stats().shaderPending + v.stats().shaderNoShader, 0);
 }
 
 // In-game draws a far instance at a coarser LOD: here a second mesh whose LOD1
@@ -608,6 +605,132 @@ CM_TEST(world_game, ingame_terrain_draws_with_its_amat) {
     v.set_shading(WorldShading::Materials);
     v.render(cam);
     CHECK_EQ(v.stats().terrainGame, 0);
+}
+
+namespace {
+
+// A water material shaped like AMAT 187551's (map-game-look-plan.md §7): the VS
+// reads POSITION, NORMAL and COLOR; the PS reads the scene colour copy (t14,
+// role 36), the resolved scene depth (t12, role 35) and the reflection (t10,
+// role 46) at the screen position, and writes them out one per channel:
+// r = the copy's red, g = depth * ScreenDims.w * kscale.x (view depth / far
+// times far: view depth, scaled by the test), b = the reflection's blue.
+const char* const kWaterVS =
+    "cbuffer U : register(b0) { float4x4 WorldViewProjection; };\n"
+    "struct I { float3 p : POSITION; float3 n : NORMAL; float4 c : COLOR; };\n"
+    "float4 VSMain(I i) : SV_Position {\n"
+    "    return mul(float4(i.p + i.n * 0.0 + i.c.w * 0.0, 1.0), WorldViewProjection); }\n";
+const char* const kWaterPS =
+    "cbuffer U : register(b0) { float4 ScreenDims; float4 kscale; };\n"
+    "Texture2D t10 : register(t10); Texture2D t12 : register(t12); Texture2D t14 : register(t14);\n"
+    "SamplerState s10 : register(s10); SamplerState s12 : register(s12); SamplerState s14 : register(s14);\n"
+    "float4 PSMain(float4 pos : SV_Position) : SV_Target {\n"
+    "    float2 uv = pos.xy * ScreenDims.xy;\n"
+    "    return float4(t14.Sample(s14, uv).r, t12.Sample(s12, uv).r * ScreenDims.w * kscale.x,\n"
+    "                  t10.Sample(s10, uv).b, 1.0); }\n";
+
+std::shared_ptr<const GameMaterial> water_amat(float kscale, bool ok = true) {
+    auto m = std::make_shared<GameMaterial>();
+    m->ok = ok;
+    m->vsDXBC = compile(kWaterVS, "VSMain", "vs_5_0");
+    m->psDXBC = compile(kWaterPS, "PSMain", "ps_5_0");
+    m->vsUniforms = {{"WorldViewProjection", 4, 0, 0, 4}};
+    m->psUniforms = {{"ScreenDims", 2, 1, 0, 1}, {"kscale", 2, 1, 16, 1}};
+    GameConstOverride c;
+    c.byteOff = 16;
+    c.value[0] = kscale;
+    m->psConsts = {c};
+    for (const auto& [slot, role] : {std::pair<int, int>{10, 46}, {12, 35}, {14, 36}}) {
+        GameSamplerCPU smp;
+        smp.slot = slot;
+        smp.global = role == 35 ? 4 : 1;   // the extraction's stand-ins
+        smp.engineRole = role;
+        m->samplers.push_back(smp);
+    }
+    return m;
+}
+
+} // namespace
+
+// In-game water: until its game material arrives the Materials preset water
+// draws (counted); a material that fails to build is reported and changes
+// nothing. A working one draws after the opaque terrain, sampling the scene
+// colour copy (the game terrain's colour under it), the scene depth resolved
+// to view depth / far with ScreenDims.w = far, and the reflection target
+// (the clear colour: nothing lies above this water).
+CM_TEST(world_game, ingame_water_binds_scene_copy_depth_and_reflection) {
+    const int W = 160, H = 120;
+    HWND wnd = game_window(W, H);
+    if (!wnd) SKIP_NO_DEVICE("no window");
+    struct Closer { HWND h; ~Closer() { DestroyWindow(h); } } closer{wnd};
+    castlemist::world::WorldScene s = terrain_scene();
+    for (float& z : s.terrain.chunks[0].heights) z = 100;   // 100 under the water (up is -Z)
+    s.water.hasPlane = true;
+    s.water.planeZ = 0;
+    castlemist::model::Extractor::MapEnvWater preset;
+    preset.materialFileId = 187551;
+    preset.depthAttenuation = 12;
+    s.environment.light.presetIndex = 0;
+    s.environment.water = {preset};
+    CHECK(world_water_preset(s) != nullptr);
+    CHECK(world_water_game_texture_ids(s).empty());
+
+    auto view = [&](WorldView& v) {
+        v.set_world(s);
+        v.add_textures({white_701()});
+        v.set_shading(WorldShading::InGame);
+        v.add_terrain_game_materials({{187795u, terrain_amat()}});
+    };
+    WorldView v;
+    CREATE_VIEW_OR_SKIP(v, wnd);
+    view(v);
+    const WorldCamera cam = v.frame_all(nullptr);
+    v.prepare_shader(cam, 0);
+    v.render(cam);
+    CHECK_EQ(v.stats().terrainGame, 1);
+    CHECK_EQ(v.stats().waterGame, 0);       // no material yet: the Materials preset water
+    CHECK_EQ(v.stats().waterGameState, 0);
+
+    // The view depth of the terrain under the centre pixel (the ray along fwd).
+    const float fz = cam.fwd[2];
+    CHECK(fz > 0.1f);   // looking down (+Z)
+    const float t = (100.0f - cam.pos[2]) / fz;
+    v.add_water_game_material({187551u, water_amat(0.5f / t)});
+    v.render(cam);
+    CHECK_EQ(v.stats().waterGameState, 2);
+    CHECK_EQ(v.stats().waterGame, 1);
+    CHECK(v.stats().waterMB > 0);
+    int px[3];
+    CHECK(centre_pixel(v, W, H, px));
+    CHECK_NEAR(px[0], 128, 3);   // the game terrain's red (texture 701 * tintc) through the copy
+    CHECK_NEAR(px[1], 128, 4);   // depth * far * 0.5 / t = 0.5
+    CHECK_NEAR(px[2], 33, 3);    // the reflection target's clear colour (0.13)
+    bool named = false;
+    for (const std::string& w : v.warnings()) named = named || w.find("water reflection") != std::string::npos;
+    CHECK(named);
+
+    // Water layer off: no water; Materials shading: the Materials water.
+    v.set_layer(WorldLayer::Water, false);
+    v.render(cam);
+    CHECK_EQ(v.stats().waterGame, 0);
+    v.set_layer(WorldLayer::Water, true);
+    v.set_shading(WorldShading::Materials);
+    v.render(cam);
+    CHECK_EQ(v.stats().waterGame, 0);
+    CHECK_EQ(v.stats().waterReflDraws, 0);
+
+    // A material that does not build: failed, the Materials water stays.
+    WorldView f;
+    CREATE_VIEW_OR_SKIP(f, wnd);
+    view(f);
+    f.add_water_game_material({187551u, water_amat(1.0f, false)});
+    f.prepare_shader(cam, 0);
+    f.render(cam);
+    CHECK_EQ(f.stats().waterGameState, 3);
+    CHECK_EQ(f.stats().waterGame, 0);
+    bool failed = false;
+    for (const std::string& w : f.warnings()) failed = failed || w.find("failed to trace or build") != std::string::npos;
+    CHECK(failed);
 }
 
 CM_TEST(world_game, ingame_terrain_failed_trace_keeps_materials_terrain) {
@@ -761,6 +884,25 @@ CM_TEST(world_game, ingame_fog_uniforms_reach_the_game_shader) {
     CHECK(centre_pixel(v, W, H, px));
     CHECK_NEAR(px[0], 0, 1);
     CHECK_EQ(px[1], 255);
+
+    // The Fog toggle off: the fog uniforms are all zero (no slot), so the
+    // game shaders' fog weighs nothing; on again, the slot comes back.
+    WorldMaterialSettings ms = v.material_settings();
+    ms.fog = false;
+    v.set_material_settings(ms);
+    v.render(cam);
+    CHECK(!v.stats().fog);
+    CHECK_EQ(v.stats().gameFog, -1);
+    CHECK(centre_pixel(v, W, H, px));
+    CHECK_EQ(px[0] + px[1] + px[2], 0);
+    bool said = false;
+    for (const std::string& w : v.warnings()) said = said || w.find("Fog off") != std::string::npos;
+    CHECK(said);
+    ms.fog = true;
+    v.set_material_settings(ms);
+    v.render(cam);
+    CHECK(v.stats().fog);
+    CHECK_EQ(v.stats().gameFog, 1);
 }
 
 // ---- Clip-driven UV offsets and constants (clip_material_anim.h) ---------------------
@@ -976,5 +1118,141 @@ CM_TEST(world_game, ingame_real_terrain_amats_build_and_fog) {
         CHECK_EQ(v.stats().terrainChunksFailed, 0);
         CHECK_EQ(static_cast<size_t>(v.stats().terrainChunksBuilt), withTiles);
         CHECK_EQ(v.stats().gameFog, 0);
+    }
+}
+
+// ---- Real data: In-game water on Queensdale and Lion's Arch ----------------
+// Each map's light preset picks a water preset on AMAT 187551 (the env water,
+// map-game-look-plan.md §7). Its trace keeps the engine targets' roles (scene
+// depth 35, scene colour copy 36, reflection 46), binds the preset's shore and
+// specular constants through the shader tokens (SpecularCp's power, ShoreDepth
+// and ShoreColor as stored), and its VS reads only POSITION, NORMAL and COLOR.
+// On a device the water mesh builds on it (waiting for its textures).
+CM_TEST(world_game, ingame_real_water_amat_traces_and_builds) {
+    Gw2Dat& dat = ingame_dat_or_skip();
+    for (const uint32_t mapId : {192711u, 191000u}) {
+        const castlemist::world::WorldScene s = castlemist::world::load_world(dat, mapId, *castlemist::tpl::get());
+        const auto* w = world_water_preset(s);
+        CHECK(w != nullptr);
+        if (!w) continue;
+        CHECK_EQ(w->materialFileId, 187551u);
+        const auto g = trace_water_game_material(dat, w->materialFileId, w->textureFileIds.size(), w->constantTokens,
+                                                 w->constantValues);
+        CHECK(g != nullptr);
+        if (!g) continue;
+        CHECK(g->ok);
+        std::set<int> roles;
+        int material = 0;
+        for (const GameSamplerCPU& smp : g->samplers) {
+            if (smp.engineRole) roles.insert(smp.engineRole);
+            if (smp.gameTex >= 0) {
+                CHECK(static_cast<size_t>(smp.gameTex) < w->textureFileIds.size());
+                ++material;
+            }
+        }
+        std::printf("    map %u: water preset %d, %d material samplers, engine roles", mapId,
+                    s.environment.light.presetIndex, material);
+        for (int r : roles) std::printf(" %d", r);
+        std::printf("\n");
+        CHECK(roles.count(35) == 1 && roles.count(36) == 1 && roles.count(46) == 1);
+        CHECK(material >= 2);
+        auto constant = [](const std::vector<GameShaderUniform>& us, const std::vector<GameConstOverride>& cs,
+                           const char* name, float out[4]) {
+            for (const GameShaderUniform& u : us)
+                if (u.name == name)
+                    for (const GameConstOverride& c : cs)
+                        if (c.byteOff == u.byteOff) {
+                            std::memcpy(out, c.value, 4 * sizeof(float));
+                            return true;
+                        }
+            return false;
+        };
+        float spec[4] = {}, shoreDepth[4] = {}, shoreColor[4] = {};
+        CHECK(constant(g->psUniforms, g->psConsts, "SpecularCp", spec));
+        CHECK(constant(g->vsUniforms, g->vsConsts, "ShoreDepth", shoreDepth));
+        CHECK(constant(g->psUniforms, g->psConsts, "ShoreColor", shoreColor));
+        std::printf("    map %u: SpecularCp (%.3f %.3f %.3f %.0f), ShoreDepth %.1f, ShoreColor (%.3f %.3f %.3f)\n", mapId,
+                    spec[0], spec[1], spec[2], spec[3], shoreDepth[0], shoreColor[0], shoreColor[1], shoreColor[2]);
+        CHECK_NEAR(spec[3], 2048.0f, 0.5f);
+        CHECK(shoreDepth[0] > 0);
+        std::vector<std::string> names;
+        std::vector<D3D11_INPUT_ELEMENT_DESC> el;
+        CHECK(game_input_layout(g->vsDXBC, names, el));
+        for (const std::string& n : names) CHECK(n == "POSITION" || n == "NORMAL" || n == "COLOR");
+
+        HWND wnd = game_window(160, 120);
+        if (!wnd) SKIP_NO_DEVICE("no window");
+        struct Closer { HWND h; ~Closer() { DestroyWindow(h); } } closer{wnd};
+        WorldView v;
+        CREATE_VIEW_OR_SKIP(v, wnd);
+        v.set_world(s);
+        v.set_shading(WorldShading::InGame);
+        v.add_water_game_material({w->materialFileId, g});
+        WorldCamera cam = v.frame_all(nullptr);
+        CHECK(v.focus_water(cam));
+        v.render(cam);
+        std::printf("    map %u: water state %d, %.2f MB, focus (%.0f %.0f %.0f)\n", mapId, v.stats().waterGameState,
+                    v.stats().waterMB, cam.pos[0], cam.pos[1], cam.pos[2]);
+        CHECK_EQ(v.stats().waterGameState, 1);   // built; its textures were never given
+        CHECK(v.stats().waterMB > 0);
+        CHECK_EQ(v.stats().waterGame, 0);        // the Materials preset water stands in meanwhile
+    }
+}
+
+// Animated props (map-game-look-plan.md §8): Queensdale's smooth-skinned gate
+// (model 81068, AMAT 75863) and salmon (70828, AMAT 22906) carry their AMAT's
+// skinned VS (effect variant 1). Its uniform table has `mat4 grbones[255]`
+// (byte 368 on the gate, 304 on the salmon: fewer TexTransforms before it)
+// and its BLENDINDICES lay out as uint4 over GVertex::bidx; the torch
+// (71947) is rigid only and needs none.
+CM_TEST(world_game, ingame_real_animated_props_carry_their_skinned_vs) {
+    Gw2Dat& dat = ingame_dat_or_skip();
+    for (const uint32_t fid : {81068u, 70828u, 71947u}) {
+        const std::shared_ptr<ModelPreview> pv = load_model_by_fileid(dat, fid, true);
+        CHECK(pv != nullptr);
+        if (!pv) continue;
+        int smooth = 0, rigid = 0, fed = 0;
+        for (const ModelMeshCPU& mesh : pv->meshes) {
+            const GameSkinKind k = game_mesh_skin_kind(mesh.hasSkin, mesh.fvf);
+            if (k == GameSkinKind::Rigid) ++rigid;
+            if (k != GameSkinKind::Smooth) continue;
+            ++smooth;
+            const GameMaterial* g = nullptr;
+            for (const GameMaterial& x : pv->gameMaterials)
+                if (x.index == mesh.materialIndex) g = &x;
+            CHECK(g != nullptr);
+            if (!g || !g->ok) continue;
+            CHECK(!g->vsSkinDXBC.empty());
+            if (g->vsSkinDXBC.empty()) continue;
+            ++fed;
+            bool bones = false;
+            for (const GameShaderUniform& u : g->vsSkinUniforms)
+                if (u.name == "grbones") {
+                    bones = true;
+                    CHECK_EQ(u.type, 4);
+                    CHECK_EQ(u.byteOff, fid == 81068u ? 368 : 304);   // after the TexTransforms each VS has
+                    CHECK_EQ(u.vec4s, 1020);
+                }
+            CHECK(bones);
+            std::vector<std::string> names;
+            std::vector<D3D11_INPUT_ELEMENT_DESC> el;
+            CHECK(game_input_layout(g->vsSkinDXBC, names, el));
+            bool idx = false;
+            for (const D3D11_INPUT_ELEMENT_DESC& e : el)
+                if (std::string(e.SemanticName) == "BLENDINDICES") {
+                    idx = true;
+                    CHECK(e.Format == DXGI_FORMAT_R32G32B32A32_UINT);
+                }
+            CHECK(idx);
+        }
+        std::printf("    model %u: %zu meshes, %d smooth (%d with a skinned VS), %d rigid\n", fid, pv->meshes.size(),
+                    smooth, fed, rigid);
+        if (fid == 71947u) {
+            CHECK_EQ(smooth, 0);
+            CHECK(rigid > 0);
+        } else {
+            CHECK(smooth > 0);
+            CHECK_EQ(fed, smooth);
+        }
     }
 }

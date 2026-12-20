@@ -60,6 +60,10 @@ struct IndexStatus {
     /// can answer. False for an index built before them -- rebuilding adds them.
     bool clue_tables = false;
     std::string clue_provenance;  ///< meta.clue_provenance; empty when no clue stamp is present.
+    /// clue_tables of a clue revision that fills entry_facts and entry_links: load_entry_facts()
+    /// and load_font_glyph_files() can answer. False for an index built before them --
+    /// rebuilding adds them.
+    bool fact_tables = false;
     /// Complete and stamped with texture tables (kMetaTextureTables): lookup_texture()
     /// can answer. False for an index built before them -- an incremental build adds them.
     bool texture_tables = false;
@@ -190,6 +194,48 @@ EntryInfo lookup(uint32_t base_id);
 
 /// Packfile baseIds with the given chunk fourcc and version, in baseId order.
 std::vector<uint32_t> packfiles_with_chunk(const std::string& fourcc, uint16_t version);
+
+/// One entry as the browser's category tree first reads it (load_catalog_entries()). The
+/// strings are SQLite's, valid during the callback only.
+struct CatalogEntryRow {
+    uint32_t base_id = 0;
+    const char* type = "";
+    const char* container = "";
+    const char* magic = "";
+    long long size = 0;  ///< the real decompressed size (as load_size_map())
+    bool geom = false;   ///< a MODL packfile with a GEOM chunk
+};
+
+// The category tree's loaders below each stream in base-id order and return false when
+// SQLite failed (prepare or step): the rows before the failure were delivered, and the
+// caller must not take them for all. With no usable index, or no tables of the kind they
+// read, they deliver nothing and return true. A callback may throw: the statement is
+// finalized on the way out.
+
+/// Every entry: type, container, magic, real size and whether it is a model with meshes,
+/// in one pass. False as well when no index may answer (no entries is no catalogue).
+bool load_catalog_entries(const std::function<void(const CatalogEntryRow& row)>& cb);
+
+/// @brief What the browser's category tree files an entry by (index_builder.h
+/// EntryClues::kind, width and height), for every entry that has a row. Nothing unless
+/// status().fact_tables.
+bool load_entry_facts(const std::function<void(uint32_t base_id, const char* kind, uint32_t width, uint32_t height)>& cb);
+
+/// The base ids of the files the archive's bitmap font tables (AFNT) reference, each once
+/// (entry_links joined to the file-id table). Nothing unless status().fact_tables.
+bool load_font_glyph_files(const std::function<void(uint32_t base_id)>& cb);
+
+/// The string tables the text-pack manifest (txtm) lists, each once with the GameLanguage
+/// it lists it under (core/packfile.h language_name(); entry_links joined to the file-id
+/// table). Nothing unless status().fact_tables.
+bool load_string_languages(const std::function<void(uint32_t base_id, int language)>& cb);
+
+/// The model base ids and external rig file ids stored in entry_links, in base-id order.
+bool load_model_rig_links(const std::function<void(uint32_t base_id, uint32_t rig_file_id)>& cb);
+
+/// Streams (base_id, width, height) of every texture entry's first surface
+/// (texture_metadata). Nothing unless status().texture_tables.
+bool load_texture_sizes(const std::function<void(uint32_t base_id, uint32_t width, uint32_t height)>& cb);
 
 /// Stream (model baseId, UTF-8 asset path) from manifest clues. If a model has several
 /// paths, the first in manifest baseId and row order is the display path.

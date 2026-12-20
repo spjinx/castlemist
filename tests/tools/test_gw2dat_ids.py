@@ -191,6 +191,17 @@ def test_cli_id_parser(exe: str, dat: str) -> None:
     h = cli(exe, "--help")
     check(h.get("ok") is True and any("mftIndex" in n and "baseId - 1" in n for n in h.get("notes", [])),
           f"--help should carry the lookup migration note: {h}")
+    # The command-line reference (castlemist/core/cli_reference.h): --help lists every command
+    # with its flags, <command> --help that command alone, and a command it lacks is refused.
+    names = {c.get("command") for c in h.get("commands", []) if c.get("program") == "gw2dat_cli"}
+    check({"info", "lookup", "world-export", "history record"} <= names, f"--help commands: {sorted(names)[:8]}...")
+    check(any(e.get("name") == "GW2_MAPWIN" for e in h.get("environment", [])), "--help should list the environment hooks")
+    one = cli(exe, "lookup", "--help")
+    flags = [f.get("name") for c in one.get("commands", []) for f in c.get("flags", [])]
+    check(len(one.get("commands", [])) == 1 and "--search-file-id" in flags and one.get("usage", "").startswith("gw2dat_cli lookup --dat"),
+          f"lookup --help: {one.get('usage')} {flags}")
+    bad = cli(exe, "no-such-command", "--dat", dat)
+    check(bad.get("ok") is False and "unknown command: no-such-command" in str(bad.get("error", "")), f"unknown command: {bad}")
 
 
 def is_junk(r: dict, flag: str) -> bool:

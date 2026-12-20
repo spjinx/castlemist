@@ -7,14 +7,19 @@
 
 // Ogg Vorbis decoder (some GW2 sounds are Vorbis, e.g. AMSP music banks). stb_vorbis
 // is compiled as a separate C unit (src/stb_vorbis_impl.c); declare its entry point.
-extern "C" int stb_vorbis_decode_memory(const unsigned char* mem, int len,
-                                        int* channels, int* sample_rate, short** output);
+// stb_vorbis's pull decoder behind a handle (src/media/stb_vorbis_impl.c).
+extern "C" void* cm_vorbis_open(const unsigned char* mem, size_t len, int* channels, int* sample_rate);
+extern "C" int cm_vorbis_read(void* h, short* buffer, int num_shorts);
+extern "C" void cm_vorbis_close(void* h);
 
 #include "castlemist/native/gw2_audio.hpp" // codec detection (shared with the parser)
 
 #include <windows.h>
 #include <mmsystem.h>
+#include <algorithm>
 #include <atomic>
+#include <cstdlib>
+#include <memory>
 #include <vector>
 
 namespace castlemist::snd {
@@ -45,44 +50,91 @@ void close_device() {
     g_hdr = WAVEHDR{};
 }
 
-// Decode an MP3 buffer fully to interleaved s16 PCM. Returns false on failure.
-bool decode_mp3(const uint8_t* data, size_t size, std::vector<int16_t>& pcm,
-                unsigned& channels, unsigned& sampleRate, double& seconds) {
-    drmp3 mp3;
-    if (!drmp3_init_memory(&mp3, data, size, nullptr)) return false;
-    channels = mp3.channels;
-    sampleRate = mp3.sampleRate;
-    drmp3_uint64 total = drmp3_get_pcm_frame_count(&mp3);
-    if (channels == 0 || sampleRate == 0 || total == 0) { drmp3_uninit(&mp3); return false; }
-    pcm.assign((size_t)total * channels, 0);
-    drmp3_uint64 got = drmp3_read_pcm_frames_s16(&mp3, total, pcm.data());
-    pcm.resize((size_t)got * channels);
-    seconds = (double)got / sampleRate;
-    drmp3_uninit(&mp3);
-    return got > 0;
+// Makes room for `needed` samples without ever asking for more than `limit`: the
+// buffer doubles as vector growth would, but a doubling past the bound asks for the
+// bound instead (growth by resize() alone may ask for twice the bound while the old
+// block still lives). needed <= limit.
+void grow_to(std::vector<int16_t>& pcm, size_t needed, size_t limit) {
+    if (pcm.capacity() < needed) pcm.reserve(std::min(limit, std::max(needed, pcm.capacity() * 2)));
+    pcm.resize(needed);
 }
 
-// Decode an Ogg Vorbis buffer fully to interleaved s16 PCM (stb_vorbis).
+// The decoder's state, released however the decode ends.
+struct Mp3Decoder {
+    drmp3 d{};
+    bool open = false;
+    ~Mp3Decoder() { if (open) drmp3_uninit(&d); }
+};
+
+// Decode an MP3 buffer to interleaved s16 PCM, block by block, keeping at most
+// `maxSamples` (whole frames): the frame count is never trusted for an allocation.
+bool decode_mp3(const uint8_t* data, size_t size, std::vector<int16_t>& pcm,
+                unsigned& channels, unsigned& sampleRate, double& seconds, size_t maxSamples) {
+    Mp3Decoder mp3;
+    if (!drmp3_init_memory(&mp3.d, data, size, nullptr)) return false;
+    mp3.open = true;
+    channels = mp3.d.channels;
+    sampleRate = mp3.d.sampleRate;
+    if (channels == 0 || sampleRate == 0) return false;
+    const size_t maxFrames = maxSamples / channels;
+    constexpr size_t kBlock = 4096;
+    pcm.clear();
+    size_t frames = 0;
+    while (frames < maxFrames) {
+        const size_t want = std::min(kBlock, maxFrames - frames);
+        grow_to(pcm, (frames + want) * channels, maxFrames * channels);
+        const drmp3_uint64 got = drmp3_read_pcm_frames_s16(&mp3.d, want, pcm.data() + frames * channels);
+        frames += static_cast<size_t>(got);
+        if (got < want) break;
+    }
+    pcm.resize(frames * channels);
+    seconds = (double)frames / sampleRate;
+    return frames > 0;
+}
+
+// The Vorbis decoder's state, released however the decode ends.
+struct VorbisDecoder {
+    void* h = nullptr;
+    ~VorbisDecoder() { cm_vorbis_close(h); }
+};
+
+// Decode an Ogg Vorbis buffer to interleaved s16 PCM (stb_vorbis), block by block into
+// `pcm` itself, keeping at most `maxSamples` (whole frames): one buffer, never a copy.
+// A buffer past INT_MAX bytes is refused, not narrowed.
 bool decode_ogg(const uint8_t* data, size_t size, std::vector<int16_t>& pcm,
-                unsigned& channels, unsigned& sampleRate, double& seconds) {
-    int ch = 0, sr = 0; short* out = nullptr;
-    int frames = stb_vorbis_decode_memory(data, (int)size, &ch, &sr, &out);
-    if (frames <= 0 || !out || ch <= 0 || sr <= 0) { if (out) free(out); return false; }
-    channels = (unsigned)ch; sampleRate = (unsigned)sr;
-    pcm.assign(out, out + (size_t)frames * ch);
-    free(out);
-    seconds = (double)frames / sr;
-    return true;
+                unsigned& channels, unsigned& sampleRate, double& seconds, size_t maxSamples) {
+    int ch = 0, sr = 0;
+    VorbisDecoder dec;
+    dec.h = cm_vorbis_open(data, size, &ch, &sr);
+    if (!dec.h || ch <= 0 || sr <= 0) return false;
+    channels = (unsigned)ch;
+    sampleRate = (unsigned)sr;
+    const size_t maxFrames = maxSamples / channels;
+    constexpr size_t kBlock = 4096;
+    pcm.clear();
+    size_t frames = 0;
+    while (frames < maxFrames) {
+        const size_t want = std::min(kBlock, maxFrames - frames);
+        grow_to(pcm, (frames + want) * channels, maxFrames * channels);
+        const int got = cm_vorbis_read(dec.h, pcm.data() + frames * channels, static_cast<int>(want * channels));
+        if (got <= 0) break;
+        frames += static_cast<size_t>(got);
+        // stb_vorbis fills the whole request unless the stream ended.
+        if (static_cast<size_t>(got) < want) break;
+    }
+    pcm.resize(frames * channels);
+    seconds = (double)frames / sampleRate;
+    return frames > 0;
 }
 
 // Decode any supported clip (MPEG audio of any layer, or Ogg Vorbis) to interleaved s16 PCM.
 bool decode_clip(const uint8_t* data, size_t size, std::vector<int16_t>& pcm,
-                 unsigned& channels, unsigned& sampleRate, double& seconds) {
+                 unsigned& channels, unsigned& sampleRate, double& seconds, size_t maxSamples = kMaxDecodedSamples) {
     auto clips = castlemist::audio::extract(data, size);
     if (clips.empty()) return false;
     const auto& c = clips.front();
-    if (castlemist::audio::isMpeg(c.codec)) return decode_mp3(c.data.data(), c.data.size(), pcm, channels, sampleRate, seconds);
-    if (c.codec == castlemist::audio::CODEC_OGG) return decode_ogg(c.data.data(), c.data.size(), pcm, channels, sampleRate, seconds);
+    if (castlemist::audio::isMpeg(c.codec)) return decode_mp3(c.data.data(), c.data.size(), pcm, channels, sampleRate, seconds, maxSamples);
+    if (c.codec == castlemist::audio::CODEC_OGG) return decode_ogg(c.data.data(), c.data.size(), pcm, channels, sampleRate, seconds, maxSamples);
     return false;
 }
 
@@ -122,9 +174,13 @@ static bool start_at(size_t frameOffset) {
         return false;
     }
     size_t sampleOff = frameOffset * g_channels;
+    // One waveOut buffer: its length is a DWORD, so a clip past that is not narrowed
+    // into one (decode() keeps far less; fit_for_playback() says so).
+    const uint64_t bytes = (uint64_t)(g_pcm.size() - sampleOff) * sizeof(int16_t);
+    if (bytes == 0 || bytes > MAXDWORD) { close_device(); return false; }
     g_hdr = WAVEHDR{};
     g_hdr.lpData = (LPSTR)(g_pcm.data() + sampleOff);
-    g_hdr.dwBufferLength = (DWORD)((g_pcm.size() - sampleOff) * sizeof(int16_t));
+    g_hdr.dwBufferLength = (DWORD)bytes;
     if (waveOutPrepareHeader(g_hwo, &g_hdr, sizeof(g_hdr)) != MMSYSERR_NOERROR) { close_device(); return false; }
     g_done.store(false);
     if (waveOutWrite(g_hwo, &g_hdr, sizeof(g_hdr)) != MMSYSERR_NOERROR) { g_done.store(true); close_device(); return false; }
@@ -132,14 +188,49 @@ static bool start_at(size_t frameOffset) {
 }
 
 bool play(const uint8_t* data, size_t size) {
+    // The current clip stops first, as the header says: not after a long decode, and
+    // not never when the decode fails or throws.
     stop();
     g_pcm.clear();
     g_channels = g_sampleRate = 0; g_totalFrames = 0; g_baseFrame = 0;
-    if (!data || size == 0) return false;
+    Pcm pcm;
+    if (!decode(data, size, pcm)) return false;
+    return play_decoded(std::move(pcm));
+}
 
+bool decode(const uint8_t* data, size_t size, Pcm& out, size_t maxSamples) {
+    return detail::decode_with_ceiling(data, size, out, maxSamples, kMaxDecodedSamples);
+}
+
+bool detail::decode_with_ceiling(const uint8_t* data, size_t size, Pcm& out, size_t maxSamples, size_t ceiling) {
+    out = Pcm{};
+    if (!data || size == 0) return false;
+    // A caller may ask for less, never for more than the ceiling.
+    maxSamples = std::min({maxSamples, ceiling, kMaxDecodedSamples});
     double seconds = 0;
-    if (!decode_clip(data, size, g_pcm, g_channels, g_sampleRate, seconds)) { g_pcm.clear(); return false; }
-    g_totalFrames = g_channels ? g_pcm.size() / g_channels : 0;
+    if (!decode_clip(data, size, out.samples, out.channels, out.sampleRate, seconds, maxSamples) || !fit_for_playback(out)) {
+        out = Pcm{};
+        return false;
+    }
+    return true;
+}
+
+bool fit_for_playback(Pcm& pcm) {
+    if (pcm.channels < 1 || pcm.channels > 8 || pcm.sampleRate < 1 || pcm.sampleRate > 384000) return false;
+    if (pcm.samples.size() > kMaxDecodedSamples) pcm.samples.resize(kMaxDecodedSamples);
+    pcm.samples.resize(pcm.samples.size() - pcm.samples.size() % pcm.channels);
+    return !pcm.samples.empty();
+}
+
+bool play_decoded(Pcm&& pcm) {
+    stop();
+    g_pcm.clear();
+    g_channels = g_sampleRate = 0; g_totalFrames = 0; g_baseFrame = 0;
+    if (!fit_for_playback(pcm)) return false;
+    g_pcm = std::move(pcm.samples);
+    g_channels = pcm.channels;
+    g_sampleRate = pcm.sampleRate;
+    g_totalFrames = g_pcm.size() / g_channels;
     return start_at(0);
 }
 

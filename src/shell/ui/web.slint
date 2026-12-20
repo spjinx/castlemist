@@ -1,0 +1,755 @@
+// The web browser viewers: an ICU data file, a Chromium resource pack, a V8 startup
+// snapshot and a Flash movie, the in-game browser's own files.
+//
+// ICU data and resource packs: a header, a filter box, one chip per tree or kind with
+// its count, a virtual list of every entry, and the selected entry on the right in the
+// shell's own image or text viewer (slots of App's ImageHub and TextHub), or as hex.
+// V8 snapshots and Flash movies: their facts, what they are in plain words, and (Flash)
+// the stage and an outline of the movie in the text viewer.
+//
+// Everything shown comes from the WebView global, which C++ fills
+// (src/shell/shell_web.cpp over castlemist/ui/shell_web.h); every click goes back
+// through its callbacks. The card takes the whole preview body: the native pane is
+// hidden for it, so nothing here is drawn over a native surface.
+
+import { ListView } from "std-widgets.slint";
+import { Theme, Glyph } from "theme.slint";
+import { ScrollThumb, SearchBox } from "widgets.slint";
+import { ImageViewer } from "image_view.slint";
+import { TextViewer } from "text_view.slint";
+
+export struct WebChipItem {
+    label: string,
+    count: string,
+    x: length,          // where C++ laid it out in the strip (shell_web.cpp)
+    y: length,
+}
+
+export struct WebRowItem {
+    name: string,
+    kind: string,
+    size: string,
+    note: string,
+    muted: bool,
+}
+
+export struct WebFactItem {
+    label: string,
+    value: string,
+    mono: bool,
+    unproven: bool,
+    tip: string,
+}
+
+export struct WebSectionItem {
+    name: string,
+    offset: string,
+    size: string,
+    share: float,       // of the whole file, 0..1
+}
+
+export global WebView {
+    in property <int> kind;             // 1 ICU data, 2 resource pack, 3 V8 snapshot, 4 Flash movie
+    in property <bool> loading;
+    in property <string> error;
+    in property <string> title;         // "ICU data"
+    in property <string> tag;           // "icudt71l", "v5"
+    in property <string> summary;       // what the file is, with its versions and counts
+    in property <string> detail;        // the copyright line, the brotli decoder
+
+    // ---- the list (ICU data, resource packs) ----
+    in property <[WebChipItem]> chips;
+    in property <length> chips-height: 34px;   // the lines the chips take
+    in-out property <int> chip: 0;
+    in-out property <string> filter;
+    in property <string> filter-hint: "Filter entries";
+    in property <string> count-label;   // "2,124 entries", "12 of 1,955 resources"
+    in property <string> col-name: "Entry";
+    in property <bool> wide-names;      // ICU: names take the room, no note column
+    in property <[WebRowItem]> rows;
+    in-out property <int> current-row: -1;
+    in-out property <length> row-scroll-y;
+
+    // ---- the entry picked ----
+    in property <int> view;             // 0 a message, 1 the image viewer, 2 the text viewer
+    in property <bool> item-loading;
+    in property <string> item-title;    // "Resource 12168", "af.res"
+    in property <string> item-facts;    // "png · 3.91 KiB · gzip"
+    in property <string> item-message;  // view 0: what there is to say instead
+    in property <bool> item-can-hex: true;
+    in-out property <bool> hex;
+    in property <int> image-slot;
+    in property <int> text-slot;
+
+    // ---- V8 snapshots and Flash movies ----
+    in property <[WebFactItem]> facts;
+    in property <string> explain;
+    in property <string> sections-title;
+    in property <[WebSectionItem]> sections;
+    in property <bool> stage-known;
+    in property <color> stage-color: #ffffff;
+    in property <float> stage-aspect: 1.3333;
+    in property <string> stage-label;
+    in property <color> stage-ink: #00000099;   // the label's colour over the stage
+
+    callback chip-selected(int);
+    callback chips-width(length);       // the strip's width: the chips are laid out again
+    callback filter-edited(string);
+    callback row-clicked(int);
+    callback row-moved(int);            // by the keys: shows once it rests
+    callback hex-toggled();
+}
+
+// ------------------------------------------------------------- primitives --
+
+component Notice inherits Rectangle {
+    in property <string> title;
+    in property <string> text;
+    in property <bool> error;
+    VerticalLayout {
+        alignment: center;
+        spacing: 10px;
+        padding: 24px;
+        Text {
+            text: root.title;
+            color: Theme.text;
+            font-size: Theme.title;
+            font-weight: 600;
+            horizontal-alignment: center;
+        }
+        Text {
+            text: root.text;
+            color: root.error ? Theme.warning : Theme.muted;
+            font-size: Theme.body;
+            horizontal-alignment: center;
+            wrap: word-wrap;
+        }
+    }
+}
+
+component WebChip inherits Rectangle {
+    in property <string> label;
+    in property <string> count;
+    in property <bool> current;
+    callback clicked();
+    height: 26px;
+    width: row.preferred-width + 18px;
+    border-radius: 5px;
+    background: root.current ? Theme.accent.with-alpha(0.20) : touch.has-hover ? Theme.hover : transparent;
+    border-width: 1px;
+    border-color: root.current ? Theme.accent.with-alpha(0.55) : transparent;
+    accessible-role: button;
+    accessible-label: root.label + (root.count == "" ? "" : ", " + root.count);
+    accessible-checked: root.current;
+    accessible-action-default => { root.clicked(); }
+    row := HorizontalLayout {
+        x: 9px;
+        spacing: 5px;
+        Text {
+            text: root.label;
+            color: root.current ? Theme.text : Theme.text.with-alpha(0.88);
+            font-size: Theme.small;
+            font-weight: root.current ? 600 : 400;
+            vertical-alignment: center;
+        }
+        if root.count != "" : Text {
+            text: "(" + root.count + ")";
+            color: root.current ? Theme.accent : Theme.muted;
+            font-size: Theme.small;
+            vertical-alignment: center;
+        }
+    }
+    touch := TouchArea { clicked => { root.clicked(); } }
+}
+
+// The chips, wrapped onto as many lines as they need. C++ places them (it knows the
+// labels; the strip tells it its width).
+component ChipStrip inherits Rectangle {
+    height: WebView.chips-height;
+    clip: true;
+    init => { WebView.chips-width(self.width); }
+    changed width => { WebView.chips-width(self.width); }
+    for c[i] in WebView.chips : WebChip {
+        x: c.x;
+        y: c.y;
+        label: c.label;
+        count: c.count;
+        current: i == WebView.chip;
+        clicked => {
+            WebView.chip = i;
+            WebView.chip-selected(i);
+        }
+    }
+}
+
+component HexCheck inherits Rectangle {
+    in property <bool> checked;
+    in property <bool> enabled: true;
+    callback toggled;
+    height: 24px;
+    width: row.preferred-width;
+    opacity: root.enabled ? 1 : 0.45;
+    accessible-role: checkbox;
+    accessible-label: "Hex";
+    accessible-checked: root.checked;
+    accessible-action-default => { root.toggled(); }
+    row := HorizontalLayout {
+        spacing: 7px;
+        Rectangle {
+            y: (parent.height - 14px) / 2;
+            width: 14px;
+            height: 14px;
+            border-radius: 3px;
+            border-width: 1px;
+            border-color: root.checked ? Theme.accent : touch.has-hover ? Theme.muted : Theme.hairline.brighter(30%);
+            background: root.checked ? Theme.accent : transparent;
+            Text {
+                visible: root.checked;
+                text: "\u{E73E}";
+                font-family: Theme.icons;
+                font-size: 10px;
+                color: #0b1020;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+            }
+        }
+        Text {
+            text: "Hex";
+            color: Theme.text;
+            font-size: Theme.small;
+            vertical-alignment: center;
+        }
+    }
+    touch := TouchArea {
+        enabled: root.enabled;
+        clicked => { root.toggled(); }
+    }
+}
+
+component Unproven inherits Rectangle {
+    height: 16px;
+    width: t.preferred-width + 10px;
+    border-radius: 3px;
+    background: Theme.warning.with-alpha(0.16);
+    t := Text {
+        text: "UNPROVEN";
+        color: Theme.warning;
+        font-size: 10px;
+        font-weight: 600;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+}
+
+// The title block every document starts with.
+component Head inherits Rectangle {
+    height: col.preferred-height;
+    col := VerticalLayout {
+        padding-left: 14px;
+        padding-right: 14px;
+        padding-top: 12px;
+        padding-bottom: 8px;
+        spacing: 4px;
+        HorizontalLayout {
+            spacing: 8px;
+            alignment: start;
+            Text {
+                text: WebView.title;
+                color: Theme.text;
+                font-size: Theme.title + 2px;
+                font-weight: 600;
+                vertical-alignment: center;
+            }
+            if WebView.tag != "" : Text {
+                text: WebView.tag;
+                color: Theme.muted;
+                font-size: Theme.body;
+                font-family: "Consolas";
+                vertical-alignment: center;
+            }
+        }
+        if WebView.summary != "" : Text {
+            text: WebView.summary;
+            color: Theme.muted;
+            font-size: Theme.body;
+            wrap: word-wrap;
+        }
+        if WebView.detail != "" : Text {
+            text: WebView.detail;
+            color: Theme.muted.with-alpha(0.8);
+            font-size: 11px;
+            wrap: word-wrap;
+        }
+    }
+}
+
+// ----------------------------------------------------------------- the list --
+
+component EntryList inherits Rectangle {
+    property <length> row-h: 26px;
+    property <int> page: max(1, floor(list.visible-height / root.row-h) - 1);
+    property <bool> narrow: root.width < 300px;
+    function move-to(row: int) {
+        if WebView.rows.length == 0 { return; }
+        WebView.current-row = clamp(row, 0, WebView.rows.length - 1);
+        if WebView.current-row * root.row-h < -list.content-y {
+            list.content-y = -WebView.current-row * root.row-h;
+        } else if (WebView.current-row + 1) * root.row-h > -list.content-y + list.visible-height {
+            list.content-y = -((WebView.current-row + 1) * root.row-h - list.visible-height);
+        }
+        WebView.row-moved(WebView.current-row);
+    }
+    VerticalLayout {
+        Rectangle {
+            height: 26px;
+            background: Theme.panel;
+            HorizontalLayout {
+                padding-left: 12px;
+                padding-right: 18px;
+                spacing: 8px;
+                Text {
+                    horizontal-stretch: 1;
+                    text: WebView.col-name;
+                    color: Theme.muted;
+                    font-size: 11px;
+                    font-weight: 600;
+                    vertical-alignment: center;
+                }
+                Text {
+                    width: 62px;
+                    text: "Size";
+                    color: Theme.muted;
+                    font-size: 11px;
+                    font-weight: 600;
+                    horizontal-alignment: right;
+                    vertical-alignment: center;
+                }
+            }
+            Rectangle { y: parent.height - 1px; height: 1px; background: Theme.hairline; }
+        }
+        Rectangle {
+            vertical-stretch: 1;
+            keys := FocusScope {
+                key-pressed(e) => {
+                    if e.text == Key.UpArrow { root.move-to(WebView.current-row - 1); return accept; }
+                    if e.text == Key.DownArrow { root.move-to(WebView.current-row + 1); return accept; }
+                    if e.text == Key.PageUp { root.move-to(WebView.current-row - root.page); return accept; }
+                    if e.text == Key.PageDown { root.move-to(WebView.current-row + root.page); return accept; }
+                    if e.text == Key.Home { root.move-to(0); return accept; }
+                    if e.text == Key.End { root.move-to(WebView.rows.length - 1); return accept; }
+                    reject
+                }
+                list := ListView {
+                    vertical-scrollbar-policy: always-off;
+                    horizontal-scrollbar-policy: always-off;
+                    accessible-label: WebView.col-name + " list";
+                    content-y <=> WebView.row-scroll-y;
+                    for r[i] in WebView.rows : Rectangle {
+                        height: root.row-h;
+                        background: i == WebView.current-row ? Theme.selected : touch.has-hover ? Theme.hover : transparent;
+                        accessible-role: list-item;
+                        accessible-label: r.name + ", " + r.kind + ", " + r.size;
+                        accessible-item-selected: i == WebView.current-row;
+                        accessible-item-index: i;
+                        accessible-action-default => { touch.clicked(); }
+                        touch := TouchArea {
+                            clicked => {
+                                keys.focus();
+                                WebView.current-row = i;
+                                WebView.row-clicked(i);
+                            }
+                        }
+                        Rectangle {
+                            x: 0;
+                            width: 2px;
+                            background: i == WebView.current-row ? Theme.accent : transparent;
+                        }
+                        HorizontalLayout {
+                            padding-left: 12px;
+                            padding-right: 18px;   // clear of the scroll thumb
+                            spacing: 8px;
+                            Text {
+                                // ICU: the name takes what the size leaves.
+                                width: WebView.wide-names ? max(0px, parent.width - 12px - 18px - 8px - 62px) : 48px;
+                                text: r.name;
+                                color: r.muted ? Theme.muted : Theme.text;
+                                font-size: Theme.small;
+                                font-family: "Consolas";
+                                vertical-alignment: center;
+                                overflow: elide;
+                            }
+                            if !WebView.wide-names : Text {
+                                width: 70px;
+                                text: r.kind;
+                                color: r.muted ? Theme.muted : Theme.text;
+                                font-size: Theme.small;
+                                vertical-alignment: center;
+                                overflow: elide;
+                            }
+                            if !WebView.wide-names && !root.narrow : Text {
+                                horizontal-stretch: 1;
+                                text: r.note;
+                                color: Theme.muted;
+                                font-size: 11px;
+                                vertical-alignment: center;
+                                overflow: elide;
+                            }
+                            if !WebView.wide-names && root.narrow : Rectangle { horizontal-stretch: 1; }
+                            Text {
+                                width: 62px;
+                                text: r.size;
+                                color: Theme.muted;
+                                font-size: 11px;
+                                font-family: "Consolas";
+                                horizontal-alignment: right;
+                                vertical-alignment: center;
+                            }
+                        }
+                    }
+                }
+            }
+            Text {
+                visible: WebView.rows.length == 0;
+                x: 16px;
+                width: parent.width - 32px;
+                text: WebView.filter != "" ? "Nothing matches the filter." : "Nothing in this group.";
+                color: Theme.muted;
+                font-size: Theme.small;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+                wrap: word-wrap;
+            }
+            ScrollThumb {
+                x: parent.width - self.width - 1px;
+                height: parent.height;
+                content-y <=> list.content-y;
+                content-height: list.content-height;
+                visible-height: list.visible-height;
+            }
+        }
+    }
+}
+
+// The entry picked: its name, facts and Hex, then the viewer that shows it.
+component ItemPane inherits Rectangle {
+    // The image viewer's toolbar drops its labels below this width; given by the parent
+    // (from its own width), since this pane's width is the layout's and would loop.
+    in property <bool> compact;
+    VerticalLayout {
+        Rectangle {
+            height: 40px;
+            background: Theme.panel;
+            HorizontalLayout {
+                padding-left: 12px;
+                padding-right: 12px;
+                spacing: 10px;
+                Text {
+                    text: WebView.item-title;
+                    color: Theme.text;
+                    font-size: Theme.body;
+                    font-weight: 600;
+                    vertical-alignment: center;
+                }
+                Text {
+                    horizontal-stretch: 1;
+                    text: WebView.item-loading ? "Loading\u{2026}" : WebView.item-facts;
+                    color: Theme.muted;
+                    font-size: Theme.small;
+                    vertical-alignment: center;
+                    overflow: elide;
+                }
+                HexCheck {
+                    y: 8px;
+                    checked: WebView.hex;
+                    enabled: WebView.item-can-hex && WebView.item-title != "";
+                    toggled => { WebView.hex-toggled(); }
+                }
+            }
+            Rectangle { y: parent.height - 1px; height: 1px; background: Theme.hairline; }
+        }
+        Rectangle {
+            vertical-stretch: 1;
+            if WebView.view == 1 : ImageViewer {
+                slot: WebView.image-slot;
+                compact: root.compact;
+            }
+            if WebView.view == 2 : TextViewer { slot: WebView.text-slot; }
+            if WebView.view == 0 : Notice {
+                title: "";
+                text: WebView.item-message;
+            }
+        }
+    }
+}
+
+component ListDoc inherits Rectangle {
+    property <length> list-w: clamp(root.width * 0.40, 230px, WebView.wide-names ? 340px : 380px);
+    VerticalLayout {
+        x: 0;
+        y: 0;
+        width: parent.width;
+        height: parent.height;
+        Head { }
+        HorizontalLayout {
+            padding-left: 10px;
+            padding-right: 14px;
+            padding-bottom: 2px;
+            spacing: 10px;
+            SearchBox {
+                width: min(280px, root.width - 40px);
+                placeholder: WebView.filter-hint;
+                text <=> WebView.filter;
+                edited(t) => { WebView.filter-edited(t); }
+            }
+            Text {
+                horizontal-stretch: 1;
+                text: WebView.count-label;
+                color: Theme.muted;
+                font-size: Theme.small;
+                vertical-alignment: center;
+                overflow: elide;
+            }
+        }
+        ChipStrip { }
+        Rectangle { height: 1px; background: Theme.hairline; }
+        HorizontalLayout {
+            vertical-stretch: 1;
+            EntryList { width: root.list-w; }
+            Rectangle { width: 1px; background: Theme.hairline; }
+            ItemPane {
+                horizontal-stretch: 1;
+                compact: root.width - root.list-w < 560px;
+            }
+        }
+    }
+}
+
+// ------------------------------------------------------ facts (V8, Flash) --
+
+component Facts inherits Rectangle {
+    height: col.preferred-height;
+    col := VerticalLayout {
+        spacing: 2px;
+        for f in WebView.facts : HorizontalLayout {
+            spacing: 12px;
+            height: max(24px, v.preferred-height + 6px);
+            Text {
+                width: 150px;
+                text: f.label;
+                color: Theme.muted;
+                font-size: Theme.body;
+                vertical-alignment: center;
+            }
+            v := Text {
+                horizontal-stretch: 1;
+                text: f.value;
+                color: Theme.text;
+                font-size: f.mono ? Theme.small : Theme.body;
+                font-family: f.mono ? "Consolas" : Theme.font;
+                font-weight: f.mono ? 600 : 400;
+                vertical-alignment: center;
+                wrap: word-wrap;
+            }
+            if f.unproven : Unproven { y: 4px; }
+        }
+    }
+}
+
+component Sections inherits Rectangle {
+    height: col.preferred-height;
+    col := VerticalLayout {
+        spacing: 4px;
+        Text {
+            text: WebView.sections-title;
+            color: Theme.text;
+            font-size: Theme.body;
+            font-weight: 600;
+        }
+        for s in WebView.sections : HorizontalLayout {
+            height: 24px;
+            spacing: 12px;
+            Text {
+                width: 150px;
+                text: s.name;
+                color: Theme.text;
+                font-size: Theme.small;
+                vertical-alignment: center;
+            }
+            Text {
+                width: 90px;
+                text: s.offset;
+                color: Theme.muted;
+                font-size: 11px;
+                font-family: "Consolas";
+                horizontal-alignment: right;
+                vertical-alignment: center;
+            }
+            Text {
+                width: 80px;
+                text: s.size;
+                color: Theme.text;
+                font-size: 11px;
+                font-family: "Consolas";
+                horizontal-alignment: right;
+                vertical-alignment: center;
+            }
+            Rectangle {
+                horizontal-stretch: 1;
+                Rectangle {
+                    x: 0;
+                    y: (parent.height - 8px) / 2;
+                    height: 8px;
+                    width: max(2px, parent.width * s.share);
+                    border-radius: 2px;
+                    background: Theme.accent.with-alpha(0.55);
+                }
+            }
+        }
+    }
+}
+
+component V8Doc inherits Rectangle {
+    flick := Flickable {
+        width: root.width;
+        height: root.height;
+        viewport-height: col.preferred-height;
+        col := VerticalLayout {
+            width: root.width;
+            Head { }
+            VerticalLayout {
+                padding-left: 14px;
+                padding-right: 24px;
+                padding-bottom: 16px;
+                spacing: 16px;
+                Facts { }
+                Text {
+                    text: WebView.explain;
+                    color: Theme.muted;
+                    font-size: Theme.body;
+                    wrap: word-wrap;
+                }
+                if WebView.sections.length > 0 : Sections { }
+            }
+        }
+    }
+    ScrollThumb {
+        x: parent.width - self.width - 1px;
+        height: parent.height;
+        content-y <=> flick.viewport-y;
+        content-height: flick.viewport-height;
+        visible-height: flick.height;
+    }
+}
+
+component Stage inherits Rectangle {
+    // The stage at its aspect, in its background colour.
+    height: col.preferred-height;
+    col := VerticalLayout {
+        spacing: 6px;
+        Text {
+            text: "Stage";
+            color: Theme.text;
+            font-size: Theme.body;
+            font-weight: 600;
+        }
+        Rectangle {
+            height: min(220px, root.width / max(0.2, WebView.stage-aspect));
+            Rectangle {
+                x: 0;
+                width: min(parent.width, parent.height * WebView.stage-aspect);
+                border-width: 1px;
+                border-color: Theme.hairline.brighter(30%);
+                background: WebView.stage-known ? WebView.stage-color : Theme.raised;
+                Text {
+                    text: WebView.stage-label;
+                    color: WebView.stage-known ? WebView.stage-ink : Theme.muted;
+                    font-size: Theme.small;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                    wrap: word-wrap;
+                    width: parent.width - 24px;
+                }
+            }
+        }
+    }
+}
+
+component SwfDoc inherits Rectangle {
+    property <bool> narrow: root.width < 760px;
+    property <length> left-w: root.narrow ? root.width : clamp(root.width * 0.48, 340px, 500px);
+    HorizontalLayout {
+        x: 0;
+        y: 0;
+        width: parent.width;
+        height: parent.height;
+        Rectangle {
+            width: root.left-w;
+            flick := Flickable {
+                width: parent.width;
+                height: parent.height;
+                viewport-height: col.preferred-height;
+                col := VerticalLayout {
+                    width: root.left-w;
+                    Head { }
+                    VerticalLayout {
+                        padding-left: 14px;
+                        padding-right: 20px;
+                        padding-bottom: 16px;
+                        spacing: 14px;
+                        Facts { }
+                        Text {
+                            text: WebView.explain;
+                            color: Theme.muted;
+                            font-size: Theme.body;
+                            wrap: word-wrap;
+                        }
+                        Stage { }
+                    }
+                }
+            }
+            ScrollThumb {
+                x: parent.width - self.width - 1px;
+                height: parent.height;
+                content-y <=> flick.viewport-y;
+                content-height: flick.viewport-height;
+                visible-height: flick.height;
+            }
+        }
+        if !root.narrow : Rectangle { width: 1px; background: Theme.hairline; }
+        if !root.narrow : VerticalLayout {
+            horizontal-stretch: 1;
+            Rectangle {
+                height: 40px;
+                background: Theme.panel;
+                Text {
+                    x: 12px;
+                    text: "Inside the movie";
+                    color: Theme.text;
+                    font-size: Theme.body;
+                    font-weight: 600;
+                    vertical-alignment: center;
+                }
+                Rectangle { y: parent.height - 1px; height: 1px; background: Theme.hairline; }
+            }
+            TextViewer {
+                vertical-stretch: 1;
+                slot: WebView.text-slot;
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------- the card --
+
+// The whole preview body for the web browser documents.
+export component WebDocCard inherits Rectangle {
+    background: Theme.bg;
+    if WebView.loading || WebView.error != "" : Notice {
+        title: WebView.loading ? "Reading" : WebView.title != "" ? WebView.title + " did not read" : "The file did not read";
+        text: WebView.loading ? "" : WebView.error;
+        error: !WebView.loading;
+    }
+    if !WebView.loading && WebView.error == "" && (WebView.kind == 1 || WebView.kind == 2) : ListDoc { }
+    if !WebView.loading && WebView.error == "" && WebView.kind == 3 : V8Doc { }
+    if !WebView.loading && WebView.error == "" && WebView.kind == 4 : SwfDoc { }
+}

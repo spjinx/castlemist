@@ -1,0 +1,1361 @@
+// The command line in the browser shell: Help > Command-line reference, the
+// command bar (a leading ">" in the search box), the argument form of a
+// command-line command and the Output panel of its runs.
+//
+// All of it is the Cli global: C++ (src/shell/shell_cli.cpp over
+// castlemist/ui/shell_cli.h and castlemist/core/cli_reference.h) fills its models
+// and answers its callbacks; this file lays out and styles. Every control works
+// from the keyboard: the lists move with the arrows, buttons and switches take
+// focus with Tab and act on Enter or Space, Escape closes.
+
+import { ListView } from "std-widgets.slint";
+import { Theme, Glyph } from "theme.slint";
+import { ScrollThumb, IconButton } from "widgets.slint";
+
+export struct CliMatch {
+    title: string,      // "Open .dat..." / "gw2dat_cli lookup"
+    detail: string,     // the shortcut, or the brief synopsis
+    group: string,      // "File" / "Inspect"
+    cli: bool,          // a command-line command (drawn in the fixed-width face)
+    runnable: bool,     // false for castlemist.exe: listed only
+}
+
+export struct CliGroup {
+    name: string,
+    count: string,
+}
+
+export struct CliFlagRow {
+    usage: string,      // "--file-id N"
+    help: string,
+    fallback: string,   // what applies without it, or ""
+    required: bool,
+}
+
+export struct CliCard {
+    title: string,
+    group: string,
+    summary: string,
+    synopsis: string,   // the whole line: "gw2dat_cli lookup --dat <Gw2.dat> (...)"
+    example: string,
+    notes: string,
+    writes: bool,
+    online: bool,
+    runnable: bool,
+    open: bool,
+    flags: [CliFlagRow],
+}
+
+export struct CliHook {
+    name: string,
+    value: string,
+    help: string,
+    area: string,
+    first: bool,        // the first of its area: the area's name is drawn above it
+}
+
+export struct CliField {
+    name: string,       // "--file-id"
+    hint: string,       // "N", "<png>"
+    help: string,
+    fallback: string,
+    value: string,
+    kind: int,          // 0 switch, 1 text, 2 choice, 3 a path (with Browse)
+    on: bool,           // a switch: given
+    required: bool,
+    choices: [string],
+}
+
+export struct CliRun {
+    title: string,      // "gw2dat_cli lookup"
+    detail: string,     // "exit 0 - 1.4 s"
+    state: int,         // 0 running, 1 succeeded, 2 failed, 3 cancelled
+}
+
+export struct CliOutRow {
+    depth: int,
+    key: string,
+    value: string,
+    type: int,          // 0 object, 1 array, 2 string, 3 number, 4 bool, 5 null, 6 text
+    container: bool,
+    open: bool,
+    link: bool,         // the value is a path that exists
+}
+
+export global Cli {
+    // ---- Help > Command-line reference ----
+    in-out property <bool> reference-open;
+    in-out property <string> reference-query;
+    in property <[CliGroup]> groups;            // "All" first
+    in-out property <int> reference-group;      // index into groups
+    in property <[CliCard]> cards;
+    in-out property <int> reference-current;
+    in property <[CliHook]> hooks;
+    in property <string> hooks-title;
+    in-out property <bool> hooks-open;
+    callback reference-filter();                // the query or the group changed
+    callback card-toggle(int);
+    callback card-copy(int, int);               // card, what: 0 example, 1 synopsis
+    callback card-run(int);
+    callback hook-copy(int);
+
+    // ---- the command bar ----
+    in-out property <bool> bar-open;
+    in property <[CliMatch]> matches;
+    in-out property <int> bar-current;
+    in property <string> bar-note;              // what Enter does with a typed line, or why it is refused
+    in property <bool> bar-note-error;
+    callback bar-run(int);
+    callback bar-complete(int);
+
+    // ---- the argument form ----
+    in-out property <bool> form-open;
+    in property <string> form-title;
+    in property <string> form-summary;
+    in property <bool> form-writes;
+    in property <bool> form-online;
+    in property <[CliField]> fields;
+    in property <string> form-line;             // the exact command line
+    in property <string> form-error;            // what is missing; "" when it can run
+    in property <[string]> form-warnings;       // what a run would overwrite or close
+    in property <bool> form-armed;              // Run was pressed once with them on show: the next press runs
+    callback field-edited(int, string);
+    callback field-toggled(int);
+    callback field-step(int, int);              // a choice: the next (+1) or the one before (-1)
+    callback field-browse(int);
+    callback form-run();
+    callback form-copy();
+    callback form-cancel();
+
+    // ---- the Output panel ----
+    in-out property <bool> output-open;
+    in-out property <length> output-height: 280px;
+    in property <[CliRun]> runs;                // newest first
+    in-out property <int> current-run: -1;
+    in property <string> out-line;              // the current run's command line
+    in property <string> out-status;            // "running, 12 s" / "exit 0 in 1.4 s"
+    in property <int> out-state;                // as CliRun.state; -1 without a run
+    in property <[CliOutRow]> out-rows;
+    in property <string> out-latest;            // the newest message while it runs
+    in property <[string]> out-log;             // what the program wrote to stderr
+    in-out property <int> out-tab;              // 0 output, 1 messages
+    in-out property <int> out-current: -1;
+    callback run-selected(int);
+    callback out-toggle(int);
+    callback out-link(int);
+    callback out-cancel();
+    callback out-again();
+    callback out-copy();
+    callback out-open-all(bool);
+    callback output-closed();
+}
+
+// ----------------------------------------------------------------- pieces --
+
+component Surface inherits Rectangle {
+    border-radius: Theme.radius;
+    background: Theme.raised;
+    border-width: 1px;
+    border-color: Theme.hairline;
+    drop-shadow-blur: 24px;
+    drop-shadow-color: #0009;
+}
+
+// A button that takes the keyboard focus: Enter or Space presses it.
+export component CliButton inherits Rectangle {
+    in property <string> text;
+    in property <bool> primary;
+    in property <bool> enabled: true;
+    out property <bool> focused: keys.has-focus;
+    callback clicked;
+    public function take-focus() { keys.focus(); }
+
+    height: 28px;
+    min-width: label.preferred-width + 24px;
+    horizontal-stretch: 0;
+    border-radius: Theme.radius;
+    border-width: 1px;
+    border-color: keys.has-focus ? Theme.accent : root.primary ? Theme.accent.with-alpha(0.55) : Theme.hairline;
+    background: !root.enabled ? transparent
+        : root.primary ? (touch.pressed ? Theme.accent.with-alpha(0.45) : touch.has-hover || keys.has-focus ? Theme.accent.with-alpha(0.3) : Theme.selected)
+        : touch.pressed ? Theme.raised.brighter(12%) : touch.has-hover || keys.has-focus ? Theme.hover : transparent;
+    opacity: root.enabled ? 1 : 0.45;
+    animate background, border-color { duration: Theme.fade; }
+    accessible-role: button;
+    accessible-label: root.text;
+    accessible-enabled: root.enabled;
+    accessible-action-default => { if root.enabled { root.clicked(); } }
+
+    keys := FocusScope {
+        enabled: root.enabled;
+        key-pressed(e) => {
+            if e.text == Key.Return || e.text == " " { root.clicked(); return accept; }
+            reject
+        }
+    }
+    label := Text {
+        text: root.text;
+        color: root.primary ? Theme.accent.brighter(10%) : Theme.text;
+        font-size: Theme.small;
+        font-weight: root.primary ? 600 : 400;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+    touch := TouchArea {
+        enabled: root.enabled;
+        clicked => { keys.focus(); root.clicked(); }
+    }
+}
+
+// One line of text to edit, in the fixed-width face. `key` sees a key first.
+component LineEdit inherits Rectangle {
+    in-out property <string> text <=> input.text;
+    in property <string> placeholder;
+    in property <bool> proportional;
+    out property <bool> focused: input.has-focus;
+    callback edited(string);
+    callback accepted();
+    callback key(KeyEvent) -> EventResult;
+    public function focus-input() { input.focus(); }
+
+    height: 28px;
+    border-radius: 4px;
+    background: input.has-focus ? Theme.bg : Theme.panel;
+    border-width: 1px;
+    border-color: input.has-focus ? Theme.accent : hover.has-hover ? Theme.hairline.brighter(25%) : Theme.hairline;
+    animate border-color { duration: Theme.fade; }
+
+    hover := TouchArea {
+        mouse-cursor: MouseCursor.text;
+        clicked => { input.focus(); }
+    }
+    Text {
+        x: 8px;
+        width: parent.width - 16px;
+        height: parent.height;
+        text: root.placeholder;
+        visible: input.text == "";
+        color: Theme.muted.with-alpha(0.65);
+        font-size: Theme.small;
+        vertical-alignment: center;
+        overflow: elide;
+    }
+    input := TextInput {
+        x: 8px;
+        width: parent.width - 16px;
+        height: parent.height;
+        color: Theme.text;
+        font-size: Theme.small;
+        font-family: root.proportional ? Theme.font : "Consolas";
+        vertical-alignment: center;
+        single-line: true;
+        selection-background-color: Theme.accent.with-alpha(0.35);
+        selection-foreground-color: Theme.text;
+        accessible-role: text-input;
+        accessible-label: root.placeholder;
+        edited => { root.edited(self.text); }
+        accepted => { root.accepted(); }
+        key-pressed(e) => { root.key(e) }
+    }
+}
+
+component Tag inherits Rectangle {
+    in property <string> text;
+    in property <color> tone: Theme.muted;
+    height: 16px;
+    width: label.preferred-width + 10px;
+    border-radius: 3px;
+    background: root.tone.with-alpha(0.16);
+    label := Text {
+        text: root.text;
+        color: root.tone.brighter(15%);
+        font-size: 10px;
+        font-weight: 600;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+}
+
+// Fixed-width text on a dark well: a synopsis, an example, a command line.
+component CodeWell inherits Rectangle {
+    in property <string> text;
+    border-radius: 4px;
+    background: Theme.bg;
+    border-width: 1px;
+    border-color: Theme.hairline;
+    min-height: body.preferred-height + 12px;
+    body := Text {
+        x: 8px;
+        y: 6px;
+        width: parent.width - 16px;
+        text: root.text;
+        color: Theme.text;
+        font-family: "Consolas";
+        font-size: Theme.small;
+        wrap: char-wrap;
+    }
+}
+
+// ------------------------------------------------- command-line reference --
+
+component FlagLine inherits Rectangle {
+    in property <CliFlagRow> flag;
+    min-height: max(usage.preferred-height, about.preferred-height) + 8px;
+    usage := Text {
+        x: 0;
+        y: 4px;
+        width: 250px;
+        text: root.flag.usage;
+        color: root.flag.required ? Theme.accent.brighter(10%) : Theme.text;
+        font-family: "Consolas";
+        font-size: Theme.small;
+        wrap: word-wrap;
+    }
+    about := Text {
+        x: 262px;
+        y: 4px;
+        width: parent.width - 262px;
+        text: root.flag.fallback == "" ? root.flag.help : root.flag.help + "  Default: " + root.flag.fallback + ".";
+        color: Theme.muted;
+        font-size: Theme.small;
+        wrap: word-wrap;
+    }
+}
+
+component CommandCard inherits Rectangle {
+    in property <CliCard> card;
+    in property <bool> current;
+    callback toggle();
+    callback copy(int);
+    callback run();
+    callback picked();
+
+    border-radius: Theme.radius;
+    background: root.current ? Theme.selected.with-alpha(0.10) : Theme.panel;
+    border-width: 1px;
+    border-color: root.current ? Theme.accent.with-alpha(0.7) : Theme.hairline;
+    animate border-color, background { duration: Theme.fade; }
+    accessible-role: list-item;
+    accessible-label: root.card.title + ". " + root.card.summary;
+    accessible-expandable: true;
+    accessible-expanded: root.card.open;
+    accessible-action-default => { root.toggle(); }
+
+    VerticalLayout {
+        // The head: always shown, a click folds or unfolds.
+        head := Rectangle {
+            height: 46px;
+            head-touch := TouchArea { clicked => { root.picked(); root.toggle(); } }
+            HorizontalLayout {
+                padding-left: 10px;
+                padding-right: 12px;
+                spacing: 8px;
+                Text {
+                    width: 12px;
+                    text: root.card.open ? Glyph.chevron-down : Glyph.chevron-right;
+                    font-family: Theme.icons;
+                    font-size: 9px;
+                    color: Theme.muted;
+                    vertical-alignment: center;
+                }
+                VerticalLayout {
+                    horizontal-stretch: 1;
+                    alignment: center;
+                    spacing: 2px;
+                    HorizontalLayout {
+                        spacing: 8px;
+                        alignment: start;
+                        Text {
+                            text: root.card.title;
+                            color: head-touch.has-hover ? Theme.accent.brighter(15%) : Theme.accent;
+                            font-family: "Consolas";
+                            font-size: Theme.body;
+                            font-weight: 600;
+                            vertical-alignment: center;
+                        }
+                        if root.card.writes : VerticalLayout { alignment: center; Tag { text: "WRITES FILES"; tone: Theme.warning; } }
+                        if root.card.online : VerticalLayout { alignment: center; Tag { text: "GOES ONLINE"; tone: #a98bf5; } }
+                        if !root.card.runnable : VerticalLayout { alignment: center; Tag { text: "LISTED ONLY"; } }
+                    }
+                    Text {
+                        text: root.card.summary;
+                        color: Theme.muted;
+                        font-size: Theme.small;
+                        overflow: elide;
+                    }
+                }
+                Text {
+                    text: root.card.group;
+                    color: Theme.muted.with-alpha(0.7);
+                    font-size: Theme.small;
+                    vertical-alignment: center;
+                }
+            }
+        }
+
+        if root.card.open : VerticalLayout {
+            padding-left: 30px;
+            padding-right: 14px;
+            padding-bottom: 12px;
+            spacing: 8px;
+            CodeWell { text: root.card.synopsis; }
+            if root.card.flags.length > 0 : VerticalLayout {
+                spacing: 0px;
+                for f in root.card.flags : FlagLine { flag: f; }
+            }
+            if root.card.notes != "" : Text {
+                text: root.card.notes;
+                color: Theme.muted;
+                font-size: Theme.small;
+                wrap: word-wrap;
+            }
+            Text { text: "EXAMPLE"; color: Theme.muted; font-size: 10px; font-weight: 600; }
+            CodeWell { text: root.card.example; }
+            HorizontalLayout {
+                spacing: 8px;
+                alignment: start;
+                CliButton { text: "Copy example"; clicked => { root.copy(0); } }
+                CliButton { text: "Copy synopsis"; clicked => { root.copy(1); } }
+                CliButton {
+                    text: root.card.runnable ? "Run..." : "Not run from here";
+                    primary: root.card.runnable;
+                    enabled: root.card.runnable;
+                    clicked => { root.run(); }
+                }
+            }
+        }
+    }
+}
+
+export component CliReference inherits Rectangle {
+    public function focus-input() { find.focus-input(); }
+    function reveal(y: length, h: length) {
+        if y < -flick.content-y {
+            flick.content-y = -y;
+        } else if y + h > -flick.content-y + flick.height {
+            flick.content-y = -(min(y, y + h - flick.height));
+        }
+    }
+    function move(step: int) {
+        if Cli.cards.length == 0 { return; }
+        Cli.reference-current = clamp(Cli.reference-current + step, 0, Cli.cards.length - 1);
+    }
+    function group-step(step: int) {
+        if Cli.groups.length == 0 { return; }
+        Cli.reference-group = Math.mod(Cli.reference-group + step + Cli.groups.length, Cli.groups.length);
+        Cli.reference-current = 0;
+        flick.content-y = 0;
+        Cli.reference-filter();
+    }
+
+    Surface {
+        x: (parent.width - self.width) / 2;
+        y: 56px;
+        width: min(1180px, parent.width - 48px);
+        height: parent.height - 84px;
+        TouchArea { }   // clicks inside do not close
+
+        keys := FocusScope {
+            key-pressed(e) => {
+                if e.text == Key.Escape { Cli.reference-open = false; return accept; }
+                reject
+            }
+
+            VerticalLayout {
+                padding: 14px;
+                spacing: 10px;
+
+                HorizontalLayout {
+                    spacing: 12px;
+                    VerticalLayout {
+                        alignment: center;
+                        Text { text: "Command-line reference"; color: Theme.text; font-size: Theme.title; font-weight: 600; }
+                    }
+                    find := LineEdit {
+                        horizontal-stretch: 1;
+                        max-width: 520px;
+                        proportional: true;
+                        placeholder: "Search commands, flags and descriptions";
+                        text <=> Cli.reference-query;
+                        edited(t) => { Cli.reference-current = 0; flick.content-y = 0; Cli.reference-filter(); }
+                        accepted => { Cli.card-toggle(Cli.reference-current); }
+                        key(e) => {
+                            if e.text == Key.DownArrow { root.move(1); return accept; }
+                            if e.text == Key.UpArrow { root.move(-1); return accept; }
+                            if e.text == Key.PageDown { root.move(8); return accept; }
+                            if e.text == Key.PageUp { root.move(-8); return accept; }
+                            if e.text == Key.Tab && e.modifiers.control { root.group-step(e.modifiers.shift ? -1 : 1); return accept; }
+                            if e.text == Key.Return && e.modifiers.control { Cli.card-run(Cli.reference-current); return accept; }
+                            if (e.text == "c" || e.text == "C") && e.modifiers.control && e.modifiers.shift { Cli.card-copy(Cli.reference-current, 0); return accept; }
+                            reject
+                        }
+                    }
+                    Rectangle { horizontal-stretch: 1; }
+                    VerticalLayout {
+                        alignment: center;
+                        IconButton { glyph: Glyph.dismiss; tip: "Close (Esc)"; clicked => { Cli.reference-open = false; } }
+                    }
+                }
+
+                HorizontalLayout {
+                    vertical-stretch: 1;
+                    spacing: 12px;
+
+                    // The groups.
+                    VerticalLayout {
+                        width: 196px;
+                        spacing: 1px;
+                        alignment: start;
+                        Text { height: 20px; text: "GROUPS"; color: Theme.muted; font-size: 10px; font-weight: 600; vertical-alignment: center; }
+                        for g[i] in Cli.groups : Rectangle {
+                            height: 26px;
+                            border-radius: 4px;
+                            background: i == Cli.reference-group ? Theme.selected : gt.has-hover ? Theme.hover : transparent;
+                            accessible-role: list-item;
+                            accessible-label: g.name + ", " + g.count;
+                            accessible-item-selected: i == Cli.reference-group;
+                            accessible-action-default => { gt.clicked(); }
+                            gt := TouchArea {
+                                clicked => {
+                                    Cli.reference-group = i;
+                                    Cli.reference-current = 0;
+                                    flick.content-y = 0;
+                                    Cli.reference-filter();
+                                    find.focus-input();
+                                }
+                            }
+                            Rectangle {
+                                x: 0;
+                                y: 6px;
+                                width: 2px;
+                                height: parent.height - 12px;
+                                border-radius: 1px;
+                                background: i == Cli.reference-group ? Theme.accent : transparent;
+                            }
+                            HorizontalLayout {
+                                padding-left: 10px;
+                                padding-right: 8px;
+                                Text { horizontal-stretch: 1; text: g.name; color: i == Cli.reference-group ? Theme.text : Theme.muted.brighter(20%); font-size: Theme.body; vertical-alignment: center; overflow: elide; }
+                                Text { text: g.count; color: Theme.muted; font-size: Theme.small; vertical-alignment: center; }
+                            }
+                        }
+                        Rectangle { height: 10px; }
+                        Text {
+                            text: "Up and Down move, Enter unfolds, Ctrl+Enter opens the form, Ctrl+Shift+C copies the example, Ctrl+Tab changes the group.";
+                            color: Theme.muted.with-alpha(0.75);
+                            font-size: 11px;
+                            wrap: word-wrap;
+                        }
+                    }
+
+                    // The commands, then the environment hooks.
+                    Rectangle {
+                        horizontal-stretch: 1;
+                        clip: true;
+                        flick := Flickable {
+                            content-height: col.preferred-height;
+                            col := VerticalLayout {
+                                alignment: start;
+                                spacing: 6px;
+                                padding-right: 14px;
+                                for card[i] in Cli.cards : CommandCard {
+                                    property <bool> is-current: i == Cli.reference-current;
+                                    card: card;
+                                    current: self.is-current;
+                                    toggle => { Cli.card-toggle(i); }
+                                    copy(what) => { Cli.card-copy(i, what); }
+                                    run => { Cli.card-run(i); }
+                                    picked => { Cli.reference-current = i; }
+                                    changed is-current => { if self.is-current { root.reveal(self.y, self.height); } }
+                                }
+                                if Cli.cards.length == 0 && Cli.hooks.length == 0 : Text {
+                                    height: 60px;
+                                    text: "Nothing matches \"" + Cli.reference-query + "\".";
+                                    color: Theme.muted;
+                                    horizontal-alignment: center;
+                                    vertical-alignment: center;
+                                }
+
+                                // Developer hooks: folded until asked for.
+                                if Cli.hooks.length > 0 : Rectangle {
+                                    border-radius: Theme.radius;
+                                    background: Theme.panel;
+                                    border-width: 1px;
+                                    border-color: hook-keys.has-focus ? Theme.accent.with-alpha(0.7) : Theme.hairline;
+                                    VerticalLayout {
+                                        Rectangle {
+                                            height: 46px;
+                                            accessible-role: button;
+                                            accessible-label: Cli.hooks-title;
+                                            accessible-expandable: true;
+                                            accessible-expanded: Cli.hooks-open;
+                                            accessible-action-default => { Cli.hooks-open = !Cli.hooks-open; }
+                                            hook-keys := FocusScope {
+                                                key-pressed(e) => {
+                                                    if e.text == Key.Return || e.text == " " { Cli.hooks-open = !Cli.hooks-open; return accept; }
+                                                    reject
+                                                }
+                                            }
+                                            TouchArea { clicked => { hook-keys.focus(); Cli.hooks-open = !Cli.hooks-open; } }
+                                            HorizontalLayout {
+                                                padding-left: 10px;
+                                                padding-right: 12px;
+                                                spacing: 8px;
+                                                Text {
+                                                    width: 12px;
+                                                    text: Cli.hooks-open ? Glyph.chevron-down : Glyph.chevron-right;
+                                                    font-family: Theme.icons;
+                                                    font-size: 9px;
+                                                    color: Theme.muted;
+                                                    vertical-alignment: center;
+                                                }
+                                                VerticalLayout {
+                                                    horizontal-stretch: 1;
+                                                    alignment: center;
+                                                    spacing: 2px;
+                                                    Text { text: Cli.hooks-title; color: Theme.text; font-size: Theme.body; font-weight: 600; }
+                                                    Text {
+                                                        text: "Environment variables the programs read. Listed for reference: nothing here sets or runs them.";
+                                                        color: Theme.muted;
+                                                        font-size: Theme.small;
+                                                        overflow: elide;
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        if Cli.hooks-open : VerticalLayout {
+                                            padding-left: 30px;
+                                            padding-right: 14px;
+                                            padding-bottom: 12px;
+                                            for h[i] in Cli.hooks : VerticalLayout {
+                                                if h.first : Text {
+                                                    height: 28px;
+                                                    text: h.area;
+                                                    color: Theme.text;
+                                                    font-size: Theme.small;
+                                                    font-weight: 600;
+                                                    vertical-alignment: bottom;
+                                                }
+                                                Rectangle {
+                                                    min-height: max(hook-name.preferred-height, hook-help.preferred-height) + 8px;
+                                                    border-radius: 3px;
+                                                    background: hook-touch.has-hover ? Theme.hover : transparent;
+                                                    hook-touch := TouchArea { clicked => { Cli.hook-copy(i); } }
+                                                    hook-name := Text {
+                                                        x: 0;
+                                                        y: 4px;
+                                                        width: 330px;
+                                                        text: h.name + "=" + h.value;
+                                                        color: Theme.text;
+                                                        font-family: "Consolas";
+                                                        font-size: Theme.small;
+                                                        wrap: char-wrap;
+                                                    }
+                                                    hook-help := Text {
+                                                        x: 342px;
+                                                        y: 4px;
+                                                        width: parent.width - 342px;
+                                                        text: h.help;
+                                                        color: Theme.muted;
+                                                        font-size: Theme.small;
+                                                        wrap: word-wrap;
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        ScrollThumb {
+                            x: parent.width - self.width;
+                            height: parent.height;
+                            content-y <=> flick.content-y;
+                            content-height: flick.content-height;
+                            visible-height: flick.height;
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ------------------------------------------------------------ command bar --
+
+// The matches under the search box while it starts with ">". The search box keeps
+// the focus and the keys (shell.slint, TopBar): this only shows and takes clicks.
+export component CliBar inherits Rectangle {
+    function reveal(y: length, h: length) {
+        if y < -flick.content-y {
+            flick.content-y = -y;
+        } else if y + h > -flick.content-y + flick.height {
+            flick.content-y = -(y + h - flick.height);
+        }
+    }
+    height: min(460px, 46px + (Cli.bar-note != "" ? 30px : 0px) + max(1, Cli.matches.length) * 30px);
+
+    Surface {
+        TouchArea { }
+        VerticalLayout {
+            padding: 6px;
+            spacing: 4px;
+            if Cli.bar-note != "" : Rectangle {
+                height: 26px;
+                border-radius: 4px;
+                background: Cli.bar-note-error ? Theme.warning.with-alpha(0.14) : Theme.selected;
+                Text {
+                    x: 10px;
+                    width: parent.width - 20px;
+                    height: parent.height;
+                    text: Cli.bar-note;
+                    color: Cli.bar-note-error ? Theme.warning.brighter(10%) : Theme.text;
+                    font-size: Theme.small;
+                    vertical-alignment: center;
+                    overflow: elide;
+                }
+            }
+            Rectangle {
+                vertical-stretch: 1;
+                clip: true;
+                flick := Flickable {
+                    content-height: col.preferred-height;
+                    col := VerticalLayout {
+                        alignment: start;
+                        for m[i] in Cli.matches : Rectangle {
+                            property <bool> is-current: i == Cli.bar-current;
+                            height: 30px;
+                            border-radius: 4px;
+                            background: self.is-current ? Theme.selected : touch.has-hover ? Theme.hover : transparent;
+                            accessible-role: list-item;
+                            accessible-label: m.title + ", " + m.detail;
+                            accessible-item-selected: self.is-current;
+                            accessible-action-default => { Cli.bar-run(i); }
+                            changed is-current => { if self.is-current { root.reveal(self.y, self.height); } }
+                            touch := TouchArea { clicked => { Cli.bar-run(i); } }
+                            HorizontalLayout {
+                                padding-left: 10px;
+                                padding-right: 10px;
+                                spacing: 10px;
+                                Text { width: 118px; text: m.group; color: Theme.muted; font-size: Theme.small; vertical-alignment: center; overflow: elide; }
+                                Text {
+                                    text: m.title;
+                                    color: m.runnable ? Theme.text : Theme.muted;
+                                    font-family: m.cli ? "Consolas" : Theme.font;
+                                    font-size: Theme.body;
+                                    vertical-alignment: center;
+                                }
+                                Text {
+                                    horizontal-stretch: 1;
+                                    text: m.detail;
+                                    color: Theme.muted;
+                                    font-family: m.cli ? "Consolas" : Theme.font;
+                                    font-size: Theme.small;
+                                    horizontal-alignment: m.cli ? left : right;
+                                    vertical-alignment: center;
+                                    overflow: elide;
+                                }
+                            }
+                        }
+                        if Cli.matches.length == 0 : Text {
+                            height: 30px;
+                            text: "No command matches.";
+                            color: Theme.muted;
+                            font-size: Theme.small;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                        }
+                    }
+                }
+                ScrollThumb {
+                    x: parent.width - self.width;
+                    height: parent.height;
+                    content-y <=> flick.content-y;
+                    content-height: flick.content-height;
+                    visible-height: flick.height;
+                }
+            }
+            Text {
+                height: 20px;
+                x: 10px;
+                text: "Enter runs  \u{00B7}  Tab completes  \u{00B7}  Up and Down choose  \u{00B7}  Esc leaves  \u{00B7}  a whole line works too:  > gw2dat_cli lookup --file-id 1200313";
+                color: Theme.muted.with-alpha(0.75);
+                font-size: 11px;
+                vertical-alignment: center;
+                overflow: elide;
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------- argument form --
+
+component SwitchBox inherits Rectangle {
+    in property <bool> on;
+    in property <string> label;
+    callback toggled();
+    height: 28px;
+    accessible-role: checkbox;
+    accessible-label: root.label;
+    accessible-checked: root.on;
+    accessible-checkable: true;
+    accessible-action-default => { root.toggled(); }
+    keys := FocusScope {
+        key-pressed(e) => {
+            if e.text == " " { root.toggled(); return accept; }
+            reject
+        }
+    }
+    touch := TouchArea { clicked => { keys.focus(); root.toggled(); } }
+    HorizontalLayout {
+        spacing: 8px;
+        alignment: start;
+        VerticalLayout {
+            alignment: center;
+            Rectangle {
+                width: 16px;
+                height: 16px;
+                border-radius: 3px;
+                border-width: 1px;
+                border-color: keys.has-focus ? Theme.accent : root.on ? Theme.accent : touch.has-hover ? Theme.muted : Theme.hairline.brighter(40%);
+                background: root.on ? Theme.accent.with-alpha(0.3) : Theme.panel;
+                animate background, border-color { duration: Theme.fade; }
+                Text {
+                    visible: root.on;
+                    text: "\u{E73E}";
+                    font-family: Theme.icons;
+                    font-size: 10px;
+                    color: Theme.accent.brighter(20%);
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+            }
+        }
+        Text {
+            text: root.on ? "on" : "off";
+            color: root.on ? Theme.text : Theme.muted;
+            font-size: Theme.small;
+            vertical-alignment: center;
+        }
+    }
+}
+
+component ChoiceRow inherits Rectangle {
+    in property <[string]> choices;
+    in property <string> value;
+    callback picked(string);
+    callback step(int);
+    height: 28px;
+    accessible-role: combobox;
+    accessible-value: root.value;
+    keys := FocusScope {
+        key-pressed(e) => {
+            if e.text == Key.RightArrow { root.step(1); return accept; }
+            if e.text == Key.LeftArrow { root.step(-1); return accept; }
+            reject
+        }
+    }
+    HorizontalLayout {
+        spacing: 4px;
+        alignment: start;
+        for c in root.choices : Rectangle {
+            property <bool> chosen: c == root.value;
+            y: 2px;
+            height: 24px;
+            width: label.preferred-width + 18px;
+            border-radius: 12px;
+            border-width: 1px;
+            border-color: self.chosen ? Theme.accent : keys.has-focus ? Theme.accent.with-alpha(0.45) : Theme.hairline;
+            background: self.chosen ? Theme.selected : touch.has-hover ? Theme.hover : transparent;
+            animate background, border-color { duration: Theme.fade; }
+            label := Text {
+                text: c == "" ? "default" : c;
+                color: parent.chosen ? Theme.accent.brighter(10%) : Theme.muted.brighter(15%);
+                font-family: c == "" ? Theme.font : "Consolas";
+                font-size: Theme.small;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+            }
+            touch := TouchArea { clicked => { keys.focus(); root.picked(c); } }
+        }
+    }
+}
+
+export component CliForm inherits Rectangle {
+    public function focus-first() { keys.focus(); }
+
+    Surface {
+        x: (parent.width - self.width) / 2;
+        y: 56px;
+        width: min(900px, parent.width - 48px);
+        height: min(parent.height - 84px, 150px + lines.preferred-height + foot.preferred-height);
+        TouchArea { }
+
+        keys := FocusScope {
+            key-pressed(e) => {
+                if e.text == Key.Escape { Cli.form-cancel(); return accept; }
+                if e.text == Key.Return { Cli.form-run(); return accept; }
+                reject
+            }
+
+            VerticalLayout {
+                padding: 14px;
+                spacing: 10px;
+
+                HorizontalLayout {
+                    spacing: 10px;
+                    VerticalLayout {
+                        horizontal-stretch: 1;
+                        spacing: 3px;
+                        HorizontalLayout {
+                            spacing: 8px;
+                            alignment: start;
+                            Text { text: Cli.form-title; color: Theme.accent; font-family: "Consolas"; font-size: Theme.title; font-weight: 600; vertical-alignment: center; }
+                            if Cli.form-writes : VerticalLayout { alignment: center; Tag { text: "WRITES FILES"; tone: Theme.warning; } }
+                            if Cli.form-online : VerticalLayout { alignment: center; Tag { text: "GOES ONLINE"; tone: #a98bf5; } }
+                        }
+                        Text { text: Cli.form-summary; color: Theme.muted; font-size: Theme.small; wrap: word-wrap; }
+                    }
+                    VerticalLayout {
+                        alignment: start;
+                        IconButton { glyph: Glyph.dismiss; tip: "Cancel (Esc)"; clicked => { Cli.form-cancel(); } }
+                    }
+                }
+
+                Rectangle {
+                    vertical-stretch: 1;
+                    clip: true;
+                    flick := Flickable {
+                        content-height: lines.preferred-height;
+                        lines := VerticalLayout {
+                            alignment: start;
+                            spacing: 6px;
+                            padding-right: 14px;
+                            for f[i] in Cli.fields : HorizontalLayout {
+                                spacing: 12px;
+                                VerticalLayout {
+                                    width: 210px;
+                                    alignment: start;
+                                    Text {
+                                        height: 28px;
+                                        text: f.kind == 0 || f.hint == "" ? f.name : f.name + " " + f.hint;
+                                        color: f.required ? Theme.accent.brighter(10%) : Theme.text;
+                                        font-family: "Consolas";
+                                        font-size: Theme.small;
+                                        vertical-alignment: center;
+                                        overflow: elide;
+                                    }
+                                }
+                                VerticalLayout {
+                                    horizontal-stretch: 1;
+                                    spacing: 2px;
+                                    if f.kind == 0 : SwitchBox {
+                                        on: f.on;
+                                        label: f.name;
+                                        toggled => { Cli.field-toggled(i); }
+                                    }
+                                    if f.kind == 1 : LineEdit {
+                                        property <string> from-model: f.value;
+                                        init => { self.text = f.value; }
+                                        changed from-model => { if self.text != self.from-model { self.text = self.from-model; } }
+                                        placeholder: f.fallback != "" ? "default: " + f.fallback : f.required ? "needed" : "not given";
+                                        edited(t) => { Cli.field-edited(i, t); }
+                                        accepted => { Cli.form-run(); }
+                                    }
+                                    if f.kind == 2 : ChoiceRow {
+                                        choices: f.choices;
+                                        value: f.value;
+                                        picked(c) => { Cli.field-edited(i, c); }
+                                        step(d) => { Cli.field-step(i, d); }
+                                    }
+                                    if f.kind == 3 : HorizontalLayout {
+                                        spacing: 6px;
+                                        LineEdit {
+                                            horizontal-stretch: 1;
+                                            property <string> from-model: f.value;
+                                            init => { self.text = f.value; }
+                                            changed from-model => { if self.text != self.from-model { self.text = self.from-model; } }
+                                            placeholder: f.fallback != "" ? "default: " + f.fallback : f.required ? "needed" : "not given";
+                                            edited(t) => { Cli.field-edited(i, t); }
+                                            accepted => { Cli.form-run(); }
+                                        }
+                                        CliButton { text: "Browse..."; clicked => { Cli.field-browse(i); } }
+                                    }
+                                    Text {
+                                        text: f.help;
+                                        color: Theme.muted;
+                                        font-size: 11px;
+                                        wrap: word-wrap;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    ScrollThumb {
+                        x: parent.width - self.width;
+                        height: parent.height;
+                        content-y <=> flick.content-y;
+                        content-height: flick.content-height;
+                        visible-height: flick.height;
+                    }
+                }
+
+                foot := VerticalLayout {
+                    spacing: 8px;
+                    Text { text: "COMMAND LINE"; color: Theme.muted; font-size: 10px; font-weight: 600; }
+                    CodeWell { text: Cli.form-line; }
+                    if Cli.form-warnings.length > 0 : Rectangle {
+                        border-radius: 4px;
+                        background: Theme.warning.with-alpha(0.12);
+                        border-width: 1px;
+                        border-color: Theme.warning.with-alpha(0.5);
+                        min-height: warn.preferred-height + 12px;
+                        warn := VerticalLayout {
+                            x: 10px;
+                            y: 6px;
+                            width: parent.width - 20px;
+                            spacing: 2px;
+                            Text { text: Cli.form-armed ? "Press Run anyway to go ahead, or Cancel:" : "Run asks once more, because:"; color: Theme.warning.brighter(10%); font-size: Theme.small; font-weight: 600; }
+                            for w in Cli.form-warnings : Text { text: w; color: Theme.text; font-size: Theme.small; wrap: word-wrap; }
+                        }
+                    }
+                    HorizontalLayout {
+                        spacing: 8px;
+                        Text {
+                            horizontal-stretch: 1;
+                            text: Cli.form-error;
+                            color: Theme.warning.brighter(10%);
+                            font-size: Theme.small;
+                            vertical-alignment: center;
+                            wrap: word-wrap;
+                        }
+                        CliButton { text: "Copy command line"; clicked => { Cli.form-copy(); } }
+                        CliButton { text: "Cancel"; clicked => { Cli.form-cancel(); } }
+                        run-button := CliButton {
+                            text: Cli.form-armed ? "Run anyway" : "Run";
+                            primary: true;
+                            enabled: Cli.form-error == "";
+                            clicked => { Cli.form-run(); }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ----------------------------------------------------------- output panel --
+
+component StateDot inherits Rectangle {
+    in property <int> state;
+    width: 8px;
+    height: 8px;
+    border-radius: 4px;
+    background: root.state == 0 ? Theme.accent : root.state == 1 ? #6cc57f : root.state == 2 ? #ee7f7f : Theme.warning;
+}
+
+export component CliOutput inherits Rectangle {
+    property <length> press-y;
+    property <length> press-height;
+    property <int> page: max(1, floor(list.visible-height / 22px) - 1);
+    public function focus-rows() { row-keys.focus(); }
+    function reveal(row: int) {
+        if row < 0 { return; }
+        if row * 22px < -list.content-y {
+            list.content-y = -row * 22px;
+        } else if (row + 1) * 22px > -list.content-y + list.visible-height {
+            list.content-y = -((row + 1) * 22px - list.visible-height);
+        }
+    }
+    function move-to(row: int) {
+        if Cli.out-rows.length == 0 { return; }
+        Cli.out-current = clamp(row, 0, Cli.out-rows.length - 1);
+        root.reveal(Cli.out-current);
+    }
+
+    // In the shell's column always; without height, and not drawn, while closed.
+    height: Cli.output-open ? Cli.output-height : 0px;
+    visible: Cli.output-open;
+    background: Theme.panel;
+
+    // The top edge is the grab zone that sizes the panel.
+    Rectangle { height: 1px; background: grab.has-hover || grab.pressed ? Theme.accent : Theme.hairline; }
+    grab := TouchArea {
+        y: -3px;
+        height: 7px;
+        mouse-cursor: row-resize;
+        pointer-event(e) => {
+            if e.kind == PointerEventKind.down {
+                root.press-y = self.absolute-position.y + self.mouse-y;
+                root.press-height = Cli.output-height;
+            }
+        }
+        moved => {
+            if self.pressed {
+                Cli.output-height = clamp(root.press-height - (self.absolute-position.y + self.mouse-y - root.press-y), 150px, 640px);
+            }
+        }
+    }
+
+    HorizontalLayout {
+        padding-top: 1px;
+
+        // The session's runs, newest first.
+        Rectangle {
+            width: 230px;
+            background: Theme.bg;
+            run-keys := FocusScope {
+                key-pressed(e) => {
+                    if e.text == Key.DownArrow { Cli.run-selected(min(Cli.runs.length - 1, Cli.current-run + 1)); return accept; }
+                    if e.text == Key.UpArrow { Cli.run-selected(max(0, Cli.current-run - 1)); return accept; }
+                    reject
+                }
+                VerticalLayout {
+                    Text {
+                        height: 30px;
+                        x: 12px;
+                        text: "RUNS THIS SESSION";
+                        color: Theme.muted;
+                        font-size: 10px;
+                        font-weight: 600;
+                        vertical-alignment: center;
+                    }
+                    Rectangle {
+                        vertical-stretch: 1;
+                        clip: true;
+                        runs-flick := Flickable {
+                            content-height: runs-col.preferred-height;
+                            runs-col := VerticalLayout {
+                                alignment: start;
+                                for r[i] in Cli.runs : Rectangle {
+                                    height: 40px;
+                                    background: i == Cli.current-run ? Theme.selected : rt.has-hover ? Theme.hover : transparent;
+                                    accessible-role: list-item;
+                                    accessible-label: r.title + ", " + r.detail;
+                                    accessible-item-selected: i == Cli.current-run;
+                                    accessible-action-default => { Cli.run-selected(i); }
+                                    rt := TouchArea { clicked => { run-keys.focus(); Cli.run-selected(i); } }
+                                    Rectangle { x: 0; width: 2px; background: i == Cli.current-run ? (run-keys.has-focus ? Theme.accent : Theme.accent.with-alpha(0.5)) : transparent; }
+                                    HorizontalLayout {
+                                        padding-left: 12px;
+                                        padding-right: 8px;
+                                        spacing: 8px;
+                                        VerticalLayout { alignment: center; StateDot { state: r.state; } }
+                                        VerticalLayout {
+                                            horizontal-stretch: 1;
+                                            alignment: center;
+                                            spacing: 1px;
+                                            Text { text: r.title; color: Theme.text; font-family: "Consolas"; font-size: Theme.small; overflow: elide; }
+                                            Text { text: r.detail; color: Theme.muted; font-size: 11px; overflow: elide; }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        ScrollThumb {
+                            x: parent.width - self.width;
+                            height: parent.height;
+                            content-y <=> runs-flick.content-y;
+                            content-height: runs-flick.content-height;
+                            visible-height: runs-flick.height;
+                        }
+                    }
+                }
+            }
+            Rectangle { x: parent.width - 1px; width: 1px; background: Theme.hairline; }
+        }
+
+        VerticalLayout {
+            horizontal-stretch: 1;
+
+            // The run on show: its line, how it ended, what can be done with it.
+            Rectangle {
+                height: 36px;
+                Rectangle { y: parent.height - 1px; height: 1px; background: Theme.hairline; }
+                HorizontalLayout {
+                    padding-left: 12px;
+                    padding-right: 6px;
+                    spacing: 8px;
+                    if Cli.out-state >= 0 : VerticalLayout { alignment: center; StateDot { state: Cli.out-state; } }
+                    Text {
+                        horizontal-stretch: 1;
+                        text: Cli.out-state < 0 ? "No command has run yet. Type > in the search bar (Ctrl+Shift+P), or pick one in Help > Command-line reference." : Cli.out-line;
+                        color: Cli.out-state < 0 ? Theme.muted : Theme.text;
+                        font-family: Cli.out-state < 0 ? Theme.font : "Consolas";
+                        font-size: Theme.small;
+                        vertical-alignment: center;
+                        overflow: elide;
+                    }
+                    Text {
+                        text: Cli.out-status;
+                        color: Cli.out-state == 2 ? #ee7f7f : Cli.out-state == 3 ? Theme.warning : Theme.muted;
+                        font-size: Theme.small;
+                        vertical-alignment: center;
+                    }
+                    HorizontalLayout {
+                        padding-top: 4px;
+                        padding-bottom: 4px;
+                        spacing: 4px;
+                        if Cli.out-state == 0 : CliButton { text: "Cancel"; primary: true; clicked => { Cli.out-cancel(); } }
+                        if Cli.out-state > 0 : CliButton { text: "Run again"; clicked => { Cli.out-again(); } }
+                        CliButton { text: "Output"; primary: Cli.out-tab == 0; clicked => { Cli.out-tab = 0; } }
+                        CliButton { text: "Messages (" + Cli.out-log.length + ")"; primary: Cli.out-tab == 1; clicked => { Cli.out-tab = 1; } }
+                        if Cli.out-tab == 0 : CliButton { text: "Unfold all"; clicked => { Cli.out-open-all(true); } }
+                        if Cli.out-tab == 0 : CliButton { text: "Fold all"; clicked => { Cli.out-open-all(false); } }
+                        CliButton { text: "Copy"; enabled: Cli.out-state >= 0; clicked => { Cli.out-copy(); } }
+                        IconButton { width: 28px; height: 28px; glyph: Glyph.dismiss; tip: "Close the Output panel"; clicked => { Cli.output-open = false; Cli.output-closed(); } }
+                    }
+                }
+            }
+
+            Rectangle {
+                vertical-stretch: 1;
+                background: Theme.bg;
+                clip: true;
+
+                // Output: the program's JSON as a tree.
+                row-keys := FocusScope {
+                    visible: Cli.out-tab == 0;
+                    key-pressed(e) => {
+                        if e.text == Key.UpArrow { root.move-to(Cli.out-current - 1); return accept; }
+                        if e.text == Key.DownArrow { root.move-to(Cli.out-current + 1); return accept; }
+                        if e.text == Key.PageUp { root.move-to(Cli.out-current - root.page); return accept; }
+                        if e.text == Key.PageDown { root.move-to(Cli.out-current + root.page); return accept; }
+                        if e.text == Key.Home { root.move-to(0); return accept; }
+                        if e.text == Key.End { root.move-to(Cli.out-rows.length - 1); return accept; }
+                        if Cli.out-current < 0 || Cli.out-current >= Cli.out-rows.length { return reject; }
+                        if e.text == Key.RightArrow {
+                            if Cli.out-rows[Cli.out-current].container && !Cli.out-rows[Cli.out-current].open { Cli.out-toggle(Cli.out-current); }
+                            return accept;
+                        }
+                        if e.text == Key.LeftArrow {
+                            if Cli.out-rows[Cli.out-current].container && Cli.out-rows[Cli.out-current].open { Cli.out-toggle(Cli.out-current); }
+                            return accept;
+                        }
+                        if e.text == Key.Return || e.text == " " {
+                            if Cli.out-rows[Cli.out-current].link { Cli.out-link(Cli.out-current); }
+                            else if Cli.out-rows[Cli.out-current].container { Cli.out-toggle(Cli.out-current); }
+                            return accept;
+                        }
+                        if (e.text == "c" || e.text == "C") && e.modifiers.control { Cli.out-copy(); return accept; }
+                        reject
+                    }
+
+                    list := ListView {
+                        vertical-scrollbar-policy: always-off;
+                        horizontal-scrollbar-policy: always-off;
+                        accessible-label: "Command output";
+                        for row[i] in Cli.out-rows : Rectangle {
+                            height: 22px;
+                            background: i == Cli.out-current ? (row-keys.has-focus ? Theme.selected : Theme.hover) : touch.has-hover ? Theme.hover : transparent;
+                            accessible-role: list-item;
+                            accessible-label: row.key + " " + row.value;
+                            accessible-item-selected: i == Cli.out-current;
+                            touch := TouchArea {
+                                mouse-cursor: row.link ? pointer : default;
+                                clicked => {
+                                    row-keys.focus();
+                                    Cli.out-current = i;
+                                    if row.link { Cli.out-link(i); }
+                                    else if row.container { Cli.out-toggle(i); }
+                                }
+                            }
+                            HorizontalLayout {
+                                padding-left: 10px + row.depth * 16px;
+                                padding-right: 14px;
+                                spacing: 6px;
+                                Text {
+                                    width: 10px;
+                                    text: !row.container ? "" : row.open ? Glyph.chevron-down : Glyph.chevron-right;
+                                    font-family: Theme.icons;
+                                    font-size: 8px;
+                                    color: Theme.muted;
+                                    vertical-alignment: center;
+                                }
+                                if row.key != "" : Text {
+                                    text: row.key;
+                                    color: #5fb0e0;
+                                    font-family: "Consolas";
+                                    font-size: Theme.small;
+                                    vertical-alignment: center;
+                                }
+                                Text {
+                                    horizontal-stretch: 1;
+                                    text: row.type == 2 && !row.link ? "\"" + row.value + "\"" : row.value;
+                                    color: row.link ? Theme.accent.brighter(10%)
+                                        : row.container ? Theme.muted
+                                        : row.type == 2 ? #c9d39a
+                                        : row.type == 3 ? #e9a94b
+                                        : row.type == 4 || row.type == 5 ? #a98bf5
+                                        : Theme.text;
+                                    font-family: "Consolas";
+                                    font-size: Theme.small;
+                                    vertical-alignment: center;
+                                    overflow: elide;
+                                }
+                                if row.link : Text {
+                                    text: "open";
+                                    color: Theme.accent;
+                                    font-size: 11px;
+                                    vertical-alignment: center;
+                                }
+                            }
+                        }
+                    }
+                }
+                Text {
+                    visible: Cli.out-tab == 0 && Cli.out-rows.length == 0;
+                    text: Cli.out-state == 0 ? (Cli.out-latest == "" ? "Running. What the program reports while it works is under Messages." : "Running.  " + Cli.out-latest) : Cli.out-state < 0 ? "" : "The program wrote nothing to its standard output.";
+                    color: Theme.muted;
+                    font-size: Theme.small;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+                if Cli.out-tab == 0 : ScrollThumb {
+                    x: parent.width - self.width - 1px;
+                    height: parent.height;
+                    content-y <=> list.content-y;
+                    content-height: list.content-height;
+                    visible-height: list.visible-height;
+                }
+
+                // Messages: what the program wrote to stderr (progress, warnings).
+                log := ListView {
+                    visible: Cli.out-tab == 1;
+                    vertical-scrollbar-policy: always-off;
+                    horizontal-scrollbar-policy: always-off;
+                    accessible-label: "Messages";
+                    for line in Cli.out-log : Rectangle {
+                        height: 20px;
+                        Text {
+                            x: 12px;
+                            width: parent.width - 28px;
+                            height: parent.height;
+                            text: line;
+                            color: Theme.text;
+                            font-family: "Consolas";
+                            font-size: Theme.small;
+                            vertical-alignment: center;
+                            overflow: elide;
+                        }
+                    }
+                }
+                Text {
+                    visible: Cli.out-tab == 1 && Cli.out-log.length == 0;
+                    text: "No messages.";
+                    color: Theme.muted;
+                    font-size: Theme.small;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+                if Cli.out-tab == 1 : ScrollThumb {
+                    x: parent.width - self.width - 1px;
+                    height: parent.height;
+                    content-y <=> log.content-y;
+                    content-height: log.content-height;
+                    visible-height: log.visible-height;
+                }
+            }
+        }
+    }
+}

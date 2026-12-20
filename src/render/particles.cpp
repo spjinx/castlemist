@@ -11,13 +11,8 @@
 
 namespace castlemist::render {
 
-namespace {
-uint64_t g_fxGeneration = 0;   // +1 per capture_effects (the browser keys its inspector on it)
-uint32_t g_fxSeed = 1;
-float g_fxSpeed = 1.0f;
-bool g_fxPaused = false;
-std::vector<bool> g_fxSolo;   // per SimInput emitter; empty or mismatched = all drawn
-}  // namespace
+// The playback state (generation, seed, speed, pause, solo) is in detail/state.h with the
+// rest of the view's state: every model view has its own (castlemist/render/model_view.h).
 
 void set_show_effects(bool on) {
     g_show_effects = on;

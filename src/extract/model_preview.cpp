@@ -6,6 +6,7 @@
 #include "internal.h"
 #include "castlemist/extract/entry_extractor.h"
 #include "castlemist/extract/clip_material_anim.h"
+#include "castlemist/extract/anim_view.h"
 
 #include <algorithm>
 #include <cmath>
@@ -402,13 +403,23 @@ std::shared_ptr<ModelPreview> build_model_preview(const std::vector<uint8_t>& mo
         // every slot that isn't the diffuse's / normal's own role is kept as an
         // ExtraTexture instead of silently dropped (see that struct's doc comment).
         assign_texture_slots(mat, slots, layerFiles, get_texture);
+        // A material that names no texture at all ("Black", "AmatShader1") is meant to have none:
+        // only slots the file actually names can be missing.
         // A slot no RGBA8 path decodes may be a DDS cubemap (the water 3121604's
         // projection / reflect): kept raw, for the export to write as .dds.
         for (const auto& s : slots) {
-            if (s.fileId == 0 || get_texture(s.fileId) >= 0) continue;
+            if (get_texture(s.fileId) >= 0) continue;
+            const MissingTextureReason reason = missing_texture_reason(dat, s.fileId);
+            if (reason != MissingTextureReason::DecodeFailed) {
+                mat.missingTextureSlots.push_back({s.fileId, s.role, reason});
+                continue;
+            }
             if (!out->cubeMaps.count(s.fileId)) {
                 std::vector<uint8_t> bytes;
-                if (!read_dds_cube_by_fileid(dat, s.fileId, bytes)) continue;
+                if (!read_dds_cube_by_fileid(dat, s.fileId, bytes)) {
+                    mat.missingTextureSlots.push_back({s.fileId, s.role, reason});
+                    continue;
+                }
                 out->cubeMaps.emplace(s.fileId, std::move(bytes));
             }
             mat.cubeTextures.push_back({-1, s.uv, s.fileId, s.role});
@@ -558,9 +569,10 @@ std::shared_ptr<ModelPreview> build_model_preview(const std::vector<uint8_t>& mo
     // above, one level over: reference by fileId, followed through the DAT.
     // Cheap when there is nothing to do -- the call returns immediately on an
     // empty import list.
-    castlemist::model::resolveAnimImports(model, tpl, [&](uint32_t fileId) {
-        return load_modl_bytes_by_fileid(dat, fileId);
-    });
+    if (opts.resolveAnimImports)
+        castlemist::model::resolveAnimImports(model, tpl, [&](uint32_t fileId) {
+            return load_modl_bytes_by_fileid(dat, fileId);
+        });
 
     append_decoded_clips(model.anim.clips, *out);
 
@@ -764,6 +776,19 @@ std::shared_ptr<ModelPreview> build_model_preview(const std::vector<uint8_t>& mo
     return build_model_preview(modl_bytes, dat, tpl, want_game);
 }
 
+std::shared_ptr<ModelPreview> build_anim_entry_preview(const std::vector<uint8_t>& modl_bytes, const std::string& dat_path,
+                                                       const nlohmann::json& tpl) {
+    Gw2Dat dat;
+    try {
+        load_dat_file(dat, dat_path);
+    } catch (const std::exception&) {
+        // As the overload above: an empty archive resolves nothing, and the rig still builds.
+    }
+    ModelLoadOptions opts;
+    opts.resolveAnimImports = !animation_entries_light();
+    return build_model_preview(modl_bytes, dat, tpl, opts);
+}
+
 // Decompress a MODL entry addressed by fileId (mirrors decode_texture_by_fileid
 // but returns the raw decompressed packfile bytes).
 std::vector<uint8_t> load_modl_bytes_by_fileid(Gw2Dat& dat, uint32_t fileId) {
@@ -797,7 +822,9 @@ std::shared_ptr<ModelPreview> load_model_by_fileid(Gw2Dat& dat, uint32_t file_id
     if (!tpl) return nullptr;
     std::vector<uint8_t> bytes = castlemist::extract::load_modl_bytes_by_fileid(dat, file_id);
     if (bytes.empty()) return nullptr;
-    return castlemist::extract::build_model_preview(bytes, dat, *tpl, opts);
+    auto model = castlemist::extract::build_model_preview(bytes, dat, *tpl, opts);
+    if (model) model->sourceFileId = file_id;
+    return model;
 }
 
 std::shared_ptr<const GameMaterial> trace_terrain_game_material(Gw2Dat& dat, uint32_t amatFileId, size_t positions) {
@@ -816,6 +843,50 @@ std::shared_ptr<const GameMaterial> trace_terrain_game_material(Gw2Dat& dat, uin
             dat, *tpl, m, [](uint32_t fid) { return static_cast<int>(fid) - 1; }, false);
         if (!g.ok) return nullptr;
         g.source.reset();   // the stand-in material means nothing to a reader
+        return std::make_shared<const GameMaterial>(std::move(g));
+    } catch (const std::exception&) {
+        return nullptr;
+    }
+}
+
+std::shared_ptr<const GameMaterial> trace_water_game_material(Gw2Dat& dat, uint32_t amatFileId, size_t positions,
+                                                              const std::vector<uint32_t>& constantTokens,
+                                                              const std::vector<std::array<float, 4>>& constantValues) {
+    if (amatFileId == 0 || positions > 255) return nullptr;
+    auto tpl = castlemist::tpl::get_or_auto_load();
+    if (!tpl) return nullptr;
+    // As trace_terrain_game_material: texture j is the made-up fileId j + 1.
+    castlemist::model::Material m;
+    m.materialFile = amatFileId;
+    m.textures.resize(positions);
+    for (size_t j = 0; j < positions; ++j) m.textures[j].fileId = static_cast<uint32_t>(j + 1);
+    for (size_t k = 0; k < constantTokens.size() && k < constantValues.size(); ++k) {
+        castlemist::model::MatConstant c;
+        c.name = constantTokens[k];
+        for (int i = 0; i < 4; ++i) c.value[i] = constantValues[k][static_cast<size_t>(i)];
+        m.constants.push_back(c);
+    }
+    try {
+        GameMaterial g = castlemist::extract::extract_game_material(
+            dat, *tpl, m, [](uint32_t fid) { return static_cast<int>(fid) - 1; }, false);
+        if (!g.ok) return nullptr;
+        // The preset's shore and specular constants (`spclr`, `shrclr`, ...) do not
+        // spell their uniforms' names (`SpecularCp`, `ShoreColor`, ...): they pair
+        // through the picked shaders' own constant tokens.
+        const uint32_t base = get_by_base_id(dat, amatFileId);
+        if (base != 0) {
+            const std::vector<uint8_t> amat = castlemist::extract::decompress_by_index(dat, base - 1);
+            const castlemist::model::AmatSet set = castlemist::model::Extractor(amat, *tpl).extractAmat(0);
+            auto tokens = [&](int idx) -> const std::vector<uint32_t>* {
+                return idx >= 0 && static_cast<size_t>(idx) < set.shaders.size()
+                           ? &set.shaders[static_cast<size_t>(idx)].constantTokens : nullptr;
+            };
+            if (const auto* t = tokens(set.vsIndex))
+                castlemist::extract::bind_constants_by_shader_tokens(m.constants, g.vsUniforms, *t, g.vsConsts);
+            if (const auto* t = tokens(set.psIndex))
+                castlemist::extract::bind_constants_by_shader_tokens(m.constants, g.psUniforms, *t, g.psConsts);
+        }
+        g.source.reset();
         return std::make_shared<const GameMaterial>(std::move(g));
     } catch (const std::exception&) {
         return nullptr;

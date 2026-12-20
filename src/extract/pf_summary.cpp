@@ -13,6 +13,7 @@
 #include "castlemist/format/composite.h"
 #include "castlemist/format/strs_keys.h"
 #include "castlemist/format/strs_view.h"
+#include "castlemist/format/text_variants.h"
 #include "castlemist/format/text_voices.h"
 #include "castlemist/native/gw2_audio.hpp"
 
@@ -211,18 +212,23 @@ std::wstring parse_textpack_summary(const std::vector<uint8_t>& d, const std::st
         if (rows.size() > nn) s += L"  ...\r\n";
         return s;
     }
-    if (castlemist::core::is_packfile(d, "txtV") && castlemist::core::open_chunk(d, "vari", r, root)) {           // TextPackVariants
-        size_t off; uint32_t cnt = r.array(root, off);
+    if (castlemist::core::is_packfile(d, "txtV")) {           // TextPackVariants
+        // Every pointer and count checked against the vari chunk (text_variants.h).
+        std::vector<castlemist::txtvari::VariantRecord> rows;
         s  = L"GW2 text variants (txtV / TextPackVariants)\r\n";
+        // Still a text preview when it does not read: the file is a txtV, and saying so
+        // beats a generic binary view.
+        if (!castlemist::txtvari::read(d, rows))
+            return s + L"The variant map does not read: its vari chunk, its record array or a variant list "
+                       L"runs outside the file.\r\n";
+        const uint32_t cnt = static_cast<uint32_t>(rows.size());
         s += std::to_wstring(cnt) + L" textId -> variant textId list(s).\r\n\r\n"
              L"Resolves a base textId to gender/race/profession variant lines that cntc\r\n"
              L"content references (chosen per character at display time).\r\n\r\n";
-        const size_t stride = 4 + r.array_ptr_size();          // {dword textId; array_ptr variantTextIds}
         uint32_t nn = cnt < 40 ? cnt : 40;
         for (uint32_t i = 0; i < nn; ++i) {
-            size_t e = off + (size_t)i * stride;
-            size_t vo; uint32_t vc = r.array(e + 4, vo);
-            uint32_t tid = r.u32(e);
+            const uint32_t vc = rows[i].count;
+            const uint32_t tid = rows[i].text_id;
             wchar_t line[64];
             swprintf(line, 64, L"  textId %-10u -> %-2u variant(s)", tid, vc);
             s += line;
@@ -230,7 +236,7 @@ std::wstring parse_textpack_summary(const std::vector<uint8_t>& d, const std::st
             s += L"\r\n";
             // The variant textIds themselves (each an alternate line), resolved too.
             for (uint32_t v = 0; v < vc && v < 4; ++v) {
-                uint32_t vtid = r.u32(vo + (size_t)v * 4);
+                const uint32_t vtid = castlemist::txtvari::variant_id(d, rows[i], v);
                 std::wstring vs = resolver(vtid);
                 if (vs.empty()) continue;
                 swprintf(line, 64, L"      variant %u: %u", v, vtid);

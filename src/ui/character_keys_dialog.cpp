@@ -13,6 +13,7 @@
 #include "castlemist/character/key_source.h"
 #include "castlemist/character/key_store.h"
 #include "castlemist/character/key_vault.h"
+#include "castlemist/ui/shell_tools.h"
 
 namespace castlemist::ui {
 namespace {
@@ -236,6 +237,7 @@ bool prepare_api_keys(HWND owner) {
 }
 
 void open_character_keys_dialog(HWND owner, std::function<void()> on_changed) {
+    if (const auto& open = shell::tool_openers().keys) return open(owner, std::move(on_changed));   // the shell draws its own
     if (g_ck_wnd) {
         SetForegroundWindow(g_ck_wnd);
         return;

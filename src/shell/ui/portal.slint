@@ -1,0 +1,681 @@
+// The Game Content Portal viewer (prlt) and the content database's XML view (cntc).
+//
+// Portal: the maps the file lists (left), and for the map picked its start points,
+// the models the picked start point loads, and the other maps it links to. A model id
+// opens that model; a start point's position opens the Map window there.
+// Content XML: the shell's text viewer on one slot of the window's TextHub.
+//
+// Everything shown comes from the PortalView global, which C++ fills
+// (src/shell/shell_portal.cpp over castlemist/ui/shell_portal.h); every click goes back
+// through its callbacks. Both cards take the whole preview body: the native pane is
+// hidden for them, so nothing here is drawn over a native surface.
+
+import { ListView } from "std-widgets.slint";
+import { Theme } from "theme.slint";
+import { ScrollThumb, SearchBox } from "widgets.slint";
+import { TextViewer } from "text_view.slint";
+
+export struct PortalMapItem {
+    label: string,      // the GUID
+    sub: string,        // "1 start · 670 models"
+    codename: string,
+}
+
+export struct PortalStartItem {
+    token: string,
+    position: string,
+    radius: string,
+    total: string,
+    statics: string,    // "567 static", "" for none
+    animated: string,
+    skeleton: string,
+    other: string,
+}
+
+export struct PortalModelItem {
+    id: string,
+    kind: string,
+    name: string,
+    flags: string,
+    permutation: string,
+    link: bool,
+}
+
+export struct PortalRedirectItem {
+    target: string,
+    token: string,
+    position: string,
+    radius: string,
+    known: bool,        // the target is a map of this file: a click picks it
+}
+
+export struct PortalKindItem {
+    label: string,      // "All", "Static", ...
+    count: string,
+}
+
+export global PortalView {
+    in property <bool> loading;
+    in property <string> error;
+    in property <string> summary;               // "23 maps · 26 start points · 17,859 models"
+    in-out property <string> filter;
+    in property <[PortalMapItem]> maps;
+    in-out property <int> current-map: -1;
+    in-out property <length> map-scroll-y;
+
+    in property <string> map-title;             // the GUID
+    in property <string> map-note;              // what the GUID is
+    in property <string> map-file;              // "Map file 187544 · Lion's Arch", "Finding the map file…"
+    in property <bool> map-file-link;
+    in property <[PortalStartItem]> starts;
+    in-out property <int> current-start: -1;
+    in property <[PortalRedirectItem]> redirects;
+
+    in property <string> models-title;          // "668 models loaded at 0xd2fa8d3f"
+    in property <[PortalKindItem]> kinds;
+    in-out property <int> kind: 0;
+    in-out property <string> model-filter;
+    in property <[PortalModelItem]> models;
+    in-out property <int> current-model: -1;
+    in-out property <length> model-scroll-y;
+    in property <string> kind-note;             // why the kinds are UNPROVEN, or ""
+    in property <string> status;                // the last action's outcome
+
+    // The content XML card.
+    in property <int> xml-slot;
+    in property <string> xml-note;
+
+    callback filter-edited(string);
+    callback map-clicked(int);
+    callback map-file-open();
+    callback start-clicked(int);
+    callback position-clicked(int);
+    callback redirect-clicked(int);
+    callback kind-selected(int);
+    callback model-filter-edited(string);
+    callback model-clicked(int);
+    callback model-open(int);
+}
+
+component Mono inherits Text {
+    font-family: "Consolas";
+    font-size: Theme.small;
+    vertical-alignment: center;
+    overflow: elide;
+}
+
+component Pill inherits Rectangle {
+    in property <string> text;
+    in property <color> tone: Theme.muted;
+    height: 18px;
+    width: t.preferred-width + 12px;
+    border-radius: 9px;
+    border-width: 1px;
+    border-color: root.tone.with-alpha(0.5);
+    t := Text {
+        text: root.text;
+        color: root.tone;
+        font-size: 11px;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+}
+
+component LinkText inherits Rectangle {
+    in property <string> text;
+    in property <bool> enabled: true;
+    in property <bool> mono: true;
+    in property <string> tip;
+    callback clicked;
+    min-width: 20px;
+    preferred-width: t.preferred-width;
+    accessible-role: button;
+    accessible-label: root.tip;
+    accessible-action-default => { root.clicked(); }
+    t := Text {
+        width: parent.width;
+        height: parent.height;
+        text: root.text;
+        font-family: root.mono ? "Consolas" : Theme.font;
+        font-size: Theme.small;
+        vertical-alignment: center;
+        overflow: elide;
+        color: root.enabled ? (touch.has-hover ? Theme.accent.brighter(25%) : Theme.accent) : Theme.text;
+    }
+    touch := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: root.enabled ? pointer : default;
+        clicked => { root.clicked(); }
+    }
+}
+
+component Heading inherits Text {
+    color: Theme.text;
+    font-size: Theme.body;
+    font-weight: 600;
+    vertical-alignment: center;
+}
+
+component ColHead inherits Text {
+    color: Theme.muted;
+    font-size: 11px;
+    vertical-alignment: center;
+    overflow: elide;
+}
+
+component KindTab inherits Rectangle {
+    in property <string> label;
+    in property <string> count;
+    in property <bool> current;
+    callback clicked;
+    height: 24px;
+    width: row.preferred-width + 16px;
+    border-radius: 12px;
+    background: root.current ? Theme.accent.with-alpha(0.22) : touch.has-hover ? Theme.hover : Theme.raised;
+    accessible-role: tab;
+    accessible-label: root.label + ", " + root.count;
+    accessible-item-selected: root.current;
+    accessible-action-default => { root.clicked(); }
+    row := HorizontalLayout {
+        x: 8px;
+        spacing: 5px;
+        Text {
+            text: root.label;
+            color: root.current ? Theme.accent : Theme.text;
+            font-size: Theme.small;
+            vertical-alignment: center;
+        }
+        Text {
+            text: root.count;
+            color: root.current ? Theme.accent : Theme.muted;
+            font-size: 11px;
+            vertical-alignment: center;
+        }
+    }
+    touch := TouchArea { clicked => { root.clicked(); } }
+}
+
+// ------------------------------------------------------------- the maps --
+
+component MapList inherits Rectangle {
+    property <length> row-h: 46px;
+    function move-to(row: int) {
+        if PortalView.maps.length == 0 { return; }
+        PortalView.current-map = clamp(row, 0, PortalView.maps.length - 1);
+        if PortalView.current-map * root.row-h < -list.content-y {
+            list.content-y = -PortalView.current-map * root.row-h;
+        } else if (PortalView.current-map + 1) * root.row-h > -list.content-y + list.visible-height {
+            list.content-y = -((PortalView.current-map + 1) * root.row-h - list.visible-height);
+        }
+        PortalView.map-clicked(PortalView.current-map);
+    }
+    keys := FocusScope {
+        key-pressed(e) => {
+            if e.text == Key.UpArrow { root.move-to(PortalView.current-map - 1); return accept; }
+            if e.text == Key.DownArrow { root.move-to(PortalView.current-map + 1); return accept; }
+            if e.text == Key.Home { root.move-to(0); return accept; }
+            if e.text == Key.End { root.move-to(PortalView.maps.length - 1); return accept; }
+            reject
+        }
+        list := ListView {
+            vertical-scrollbar-policy: always-off;
+            horizontal-scrollbar-policy: always-off;
+            accessible-label: "Maps";
+            content-y <=> PortalView.map-scroll-y;
+            for map[i] in PortalView.maps : Rectangle {
+                height: root.row-h;
+                background: i == PortalView.current-map ? Theme.selected : touch.has-hover ? Theme.hover : transparent;
+                accessible-role: list-item;
+                accessible-label: map.label + ", " + map.sub;
+                accessible-item-selected: i == PortalView.current-map;
+                accessible-item-index: i;
+                accessible-action-default => { touch.clicked(); }
+                touch := TouchArea {
+                    clicked => {
+                        keys.focus();
+                        PortalView.current-map = i;
+                        PortalView.map-clicked(i);
+                    }
+                }
+                Rectangle {
+                    x: 0;
+                    width: 2px;
+                    background: i == PortalView.current-map ? Theme.accent : transparent;
+                }
+                VerticalLayout {
+                    padding-left: 12px;
+                    padding-right: 14px;
+                    padding-top: 5px;
+                    padding-bottom: 5px;
+                    Mono { text: map.label; color: Theme.text; }
+                    Text {
+                        text: map.codename == "" ? map.sub : map.sub + " \u{00B7} " + map.codename;
+                        color: Theme.muted;
+                        font-size: 11px;
+                        overflow: elide;
+                        vertical-alignment: center;
+                    }
+                }
+            }
+        }
+    }
+    ScrollThumb {
+        x: parent.width - self.width - 1px;
+        height: parent.height;
+        content-y <=> list.content-y;
+        content-height: list.content-height;
+        visible-height: list.visible-height;
+    }
+}
+
+// ----------------------------------------------------- the start points --
+
+component StartTable inherits Rectangle {
+    in property <bool> narrow;
+    property <length> row-h: 46px;
+    property <length> pos-w: root.narrow ? 150px : 210px;
+    property <length> token-w: root.narrow ? 80px : 92px;
+    VerticalLayout {
+        Rectangle {
+            height: 24px;
+            HorizontalLayout {
+                padding-left: 10px;
+                padding-right: 14px;
+                spacing: 10px;
+                ColHead { width: root.token-w; text: "Token"; }
+                ColHead { width: root.pos-w; text: root.narrow ? "Position (Map window)" : "Position (opens the Map window)"; }
+                // Narrow: no radius column (it is in the position's tip), so the kind pills fit.
+                if !root.narrow : ColHead { width: 56px; text: "Radius"; }
+                ColHead { horizontal-stretch: 1; text: "Models"; }
+            }
+            Rectangle { y: parent.height - 1px; height: 1px; background: Theme.hairline; }
+        }
+        Rectangle {
+            vertical-stretch: 1;
+            list := ListView {
+                vertical-scrollbar-policy: always-off;
+                horizontal-scrollbar-policy: always-off;
+                accessible-label: "Start points";
+                for s[i] in PortalView.starts : Rectangle {
+                    height: root.row-h;
+                    background: i == PortalView.current-start ? Theme.selected : touch.has-hover ? Theme.hover : transparent;
+                    accessible-role: list-item;
+                    accessible-label: "Start point " + s.token + ", " + s.total + " models";
+                    accessible-item-selected: i == PortalView.current-start;
+                    accessible-item-index: i;
+                    accessible-action-default => { touch.clicked(); }
+                    touch := TouchArea {
+                        clicked => {
+                            PortalView.current-start = i;
+                            PortalView.start-clicked(i);
+                        }
+                    }
+                    HorizontalLayout {
+                        padding-left: 10px;
+                        padding-right: 14px;
+                        spacing: 10px;
+                        Mono { width: root.token-w; text: s.token; color: Theme.text; }
+                        LinkText {
+                            width: root.pos-w;
+                            text: s.position;
+                            enabled: PortalView.map-file-link;
+                            tip: "Open the Map window at " + s.position + (root.narrow ? " (radius " + s.radius + ")" : "");
+                            clicked => {
+                                PortalView.current-start = i;
+                                PortalView.start-clicked(i);
+                                PortalView.position-clicked(i);
+                            }
+                        }
+                        if !root.narrow : Mono { width: 56px; text: s.radius; color: Theme.text; }
+                        VerticalLayout {
+                            horizontal-stretch: 1;
+                            alignment: center;
+                            spacing: 3px;
+                            HorizontalLayout {
+                                spacing: 6px;
+                                alignment: start;
+                                Text {
+                                    text: s.total;
+                                    color: Theme.text;
+                                    font-size: Theme.body;
+                                    font-weight: 600;
+                                    vertical-alignment: center;
+                                }
+                                if s.statics != "" : Pill { text: s.statics; }
+                                if s.other != "" && root.narrow : Pill { text: s.other; tone: Theme.warning; }
+                            }
+                            HorizontalLayout {
+                                spacing: 6px;
+                                alignment: start;
+                                if s.animated != "" : Pill { text: s.animated; tone: Theme.accent; }
+                                if s.skeleton != "" : Pill { text: s.skeleton; tone: #b48ef0; }
+                                if s.other != "" && !root.narrow : Pill { text: s.other; tone: Theme.warning; }
+                            }
+                        }
+                    }
+                    Rectangle { y: parent.height - 1px; height: 1px; background: Theme.hairline.with-alpha(0.5); }
+                }
+            }
+            ScrollThumb {
+                x: parent.width - self.width - 1px;
+                height: parent.height;
+                content-y <=> list.content-y;
+                content-height: list.content-height;
+                visible-height: list.visible-height;
+            }
+        }
+    }
+}
+
+// ------------------------------------------------------------ the models --
+
+component ModelList inherits Rectangle {
+    /// Little room: the permutation column is left out (the wide card shows it).
+    in property <bool> narrow;
+    property <length> row-h: 26px;
+    property <length> perm-w: root.narrow ? 0px : 150px;
+    VerticalLayout {
+        Rectangle {
+            height: 24px;
+            HorizontalLayout {
+                padding-left: 10px;
+                padding-right: 14px;
+                spacing: 10px;
+                ColHead { width: 96px; text: "File ID (opens it)"; }
+                ColHead { width: 76px; text: "Kind"; }
+                ColHead { horizontal-stretch: 1; text: "Name"; }
+                ColHead { width: 64px; text: "Flags"; }
+                if !root.narrow : ColHead { width: root.perm-w; text: "Permutation"; }
+            }
+            Rectangle { y: parent.height - 1px; height: 1px; background: Theme.hairline; }
+        }
+        Rectangle {
+            vertical-stretch: 1;
+            list := ListView {
+                vertical-scrollbar-policy: always-off;
+                horizontal-scrollbar-policy: always-off;
+                accessible-label: "Models";
+                content-y <=> PortalView.model-scroll-y;
+                for m[i] in PortalView.models : Rectangle {
+                    height: root.row-h;
+                    background: i == PortalView.current-model ? Theme.selected : touch.has-hover ? Theme.hover : transparent;
+                    accessible-role: list-item;
+                    accessible-label: "Model " + m.id + ", " + m.kind + (m.name == "" ? "" : ", " + m.name);
+                    accessible-item-selected: i == PortalView.current-model;
+                    accessible-item-index: i;
+                    accessible-action-default => { PortalView.model-open(i); }
+                    touch := TouchArea {
+                        clicked => {
+                            PortalView.current-model = i;
+                            PortalView.model-clicked(i);
+                        }
+                        double-clicked => { PortalView.model-open(i); }
+                    }
+                    HorizontalLayout {
+                        padding-left: 10px;
+                        padding-right: 14px;
+                        spacing: 10px;
+                        LinkText {
+                            width: 96px;
+                            text: m.id;
+                            enabled: m.link;
+                            tip: "Open model " + m.id;
+                            clicked => {
+                                PortalView.current-model = i;
+                                PortalView.model-open(i);
+                            }
+                        }
+                        Text {
+                            width: 76px;
+                            text: m.kind;
+                            color: m.kind == "animated" ? Theme.accent : m.kind == "skeleton" ? #b48ef0 : m.kind == "static" ? Theme.muted : Theme.warning;
+                            font-size: Theme.small;
+                            vertical-alignment: center;
+                        }
+                        Text {
+                            horizontal-stretch: 1;
+                            text: m.name;
+                            color: Theme.text;
+                            font-size: Theme.small;
+                            vertical-alignment: center;
+                            overflow: elide;
+                        }
+                        Mono { width: 64px; text: m.flags; color: Theme.muted; }
+                        if !root.narrow : Mono { width: root.perm-w; text: m.permutation; color: Theme.muted; }
+                    }
+                }
+            }
+            ScrollThumb {
+                x: parent.width - self.width - 1px;
+                height: parent.height;
+                content-y <=> list.content-y;
+                content-height: list.content-height;
+                visible-height: list.visible-height;
+            }
+        }
+    }
+}
+
+component Notice inherits Rectangle {
+    in property <string> title;
+    in property <string> text;
+    in property <bool> error;
+    VerticalLayout {
+        alignment: center;
+        spacing: 10px;
+        padding: 24px;
+        Text {
+            text: root.title;
+            color: Theme.text;
+            font-size: Theme.title;
+            font-weight: 600;
+            horizontal-alignment: center;
+        }
+        Text {
+            text: root.text;
+            color: root.error ? Theme.warning : Theme.muted;
+            font-size: Theme.body;
+            horizontal-alignment: center;
+            wrap: word-wrap;
+        }
+    }
+}
+
+component MapDetail inherits Rectangle {
+    /// Little room: the model search box gets a row of its own.
+    in property <bool> narrow;
+    // Start points take at most five rows (three when narrow); the models the rest.
+    property <length> starts-h: min(PortalView.starts.length * 46px + 24px, root.narrow ? 162px : 254px);
+    VerticalLayout {
+        padding: root.narrow ? 10px : 16px;
+        padding-bottom: 8px;
+        spacing: 6px;
+        Text {
+            text: PortalView.map-title;
+            color: Theme.text;
+            font-family: "Consolas";
+            font-size: Theme.title;
+            font-weight: 600;
+            overflow: elide;
+        }
+        Text {
+            text: PortalView.map-note;
+            color: Theme.muted;
+            font-size: Theme.small;
+            wrap: word-wrap;
+        }
+        HorizontalLayout {
+            height: 20px;
+            spacing: 8px;
+            LinkText {
+                text: PortalView.map-file;
+                enabled: PortalView.map-file-link;
+                tip: "Open the map file";
+                mono: false;
+                clicked => { PortalView.map-file-open(); }
+            }
+        }
+        Rectangle { height: 4px; }
+        Heading { text: "Start points"; height: 22px; }
+        if PortalView.starts.length == 0 : Text {
+            text: "This map lists no start points.";
+            color: Theme.muted;
+            font-size: Theme.small;
+        }
+        if PortalView.starts.length > 0 : StartTable { narrow: root.narrow; height: root.starts-h; }
+        Rectangle { height: 6px; }
+        HorizontalLayout {
+            height: 26px;
+            spacing: 8px;
+            Heading { text: PortalView.models-title; overflow: elide; horizontal-stretch: 1; }
+        }
+        if PortalView.current-start >= 0 : HorizontalLayout {
+            height: 30px;
+            spacing: 6px;
+            for k[i] in PortalView.kinds : KindTab {
+                y: 3px;
+                label: k.label;
+                count: k.count;
+                current: i == PortalView.kind;
+                clicked => {
+                    PortalView.kind = i;
+                    PortalView.kind-selected(i);
+                }
+            }
+            Rectangle { horizontal-stretch: 1; }
+            if !root.narrow : SearchBox {
+                width: 220px;
+                placeholder: "File id, kind or name";
+                text <=> PortalView.model-filter;
+                edited(t) => { PortalView.model-filter-edited(t); }
+            }
+        }
+        if PortalView.current-start >= 0 && root.narrow : SearchBox {
+            placeholder: "File id, kind or name";
+            text <=> PortalView.model-filter;
+            edited(t) => { PortalView.model-filter-edited(t); }
+        }
+        if PortalView.current-start >= 0 && PortalView.kind-note != "" : Text {
+            text: PortalView.kind-note;
+            color: Theme.warning;
+            font-size: 11px;
+            wrap: word-wrap;
+        }
+        if PortalView.current-start < 0 : Text {
+            text: "Pick a start point to list the models the game loads for it.";
+            color: Theme.muted;
+            font-size: Theme.small;
+        }
+        if PortalView.current-start >= 0 : ModelList { narrow: root.narrow; vertical-stretch: 1; }
+        if PortalView.current-start < 0 : Rectangle { vertical-stretch: 1; }
+        if PortalView.redirects.length > 0 : VerticalLayout {
+            spacing: 2px;
+            Heading { text: "Links to other maps (mapRedirectorArray)"; height: 22px; }
+            for r[i] in PortalView.redirects : HorizontalLayout {
+                height: 20px;
+                spacing: 10px;
+                LinkText {
+                    width: 290px;
+                    text: r.target;
+                    enabled: r.known;
+                    tip: "Show this map";
+                    clicked => { PortalView.redirect-clicked(i); }
+                }
+                Mono { width: 92px; text: r.token; color: Theme.muted; }
+                Mono { width: 200px; text: r.position; color: Theme.muted; }
+                Mono { horizontal-stretch: 1; text: "radius " + r.radius; color: Theme.muted; }
+            }
+        }
+        if PortalView.status != "" : Text {
+            text: PortalView.status;
+            color: Theme.muted;
+            font-size: 11px;
+            overflow: elide;
+        }
+    }
+}
+
+// The map list with its summary and search box: a column beside the map (wide), or a
+// band above it (narrow).
+component MapColumn inherits Rectangle {
+    in property <bool> stacked;
+    background: Theme.panel;
+    VerticalLayout {
+        padding-top: 10px;
+        spacing: 6px;
+        HorizontalLayout {
+            padding-left: 12px;
+            padding-right: 12px;
+            Text {
+                text: PortalView.summary;
+                color: Theme.muted;
+                font-size: 11px;
+                overflow: elide;
+            }
+        }
+        HorizontalLayout {
+            padding-left: 10px;
+            padding-right: 10px;
+            SearchBox {
+                placeholder: "GUID or codename";
+                text <=> PortalView.filter;
+                edited(t) => { PortalView.filter-edited(t); }
+            }
+        }
+        MapList { vertical-stretch: 1; }
+    }
+    if !root.stacked : Rectangle { x: parent.width - 1px; width: 1px; background: Theme.hairline; }
+    if root.stacked : Rectangle { y: parent.height - 1px; height: 1px; background: Theme.hairline; }
+}
+
+export component PortalCard inherits Rectangle {
+    /// Too little room for the map column beside the map (the inspector is open, or
+    /// the window is small): the map list goes above instead. Set by the shell from the
+    /// body's width, not from this card's own, so no layout loop.
+    in property <bool> narrow;
+    background: Theme.bg;
+    if PortalView.loading || PortalView.error != "" : Notice {
+        title: PortalView.loading ? "Reading" : "The portal file did not read";
+        text: PortalView.loading ? "" : PortalView.error;
+        error: !PortalView.loading;
+    }
+    if !PortalView.loading && PortalView.error == "" && !root.narrow : HorizontalLayout {
+        MapColumn { width: 320px; }
+        if PortalView.current-map >= 0 : MapDetail { horizontal-stretch: 1; }
+        if PortalView.current-map < 0 : Notice {
+            horizontal-stretch: 1;
+            text: PortalView.maps.length == 0 ? "This file lists no maps." : "Pick a map to see its start points.";
+        }
+    }
+    if !PortalView.loading && PortalView.error == "" && root.narrow : VerticalLayout {
+        MapColumn {
+            stacked: true;
+            height: min(PortalView.maps.length * 46px + 72px, 210px);
+        }
+        if PortalView.current-map >= 0 : MapDetail { narrow: true; vertical-stretch: 1; }
+        if PortalView.current-map < 0 : Notice {
+            vertical-stretch: 1;
+            text: PortalView.maps.length == 0 ? "This file lists no maps." : "Pick a map to see its start points.";
+        }
+    }
+}
+
+export component ContentXmlCard inherits Rectangle {
+    background: Theme.bg;
+    VerticalLayout {
+        if PortalView.xml-note != "" : Rectangle {
+            height: 28px;
+            background: Theme.panel;
+            Text {
+                x: 12px;
+                width: parent.width - 24px;
+                text: PortalView.xml-note;
+                color: Theme.muted;
+                font-size: 11px;
+                vertical-alignment: center;
+                overflow: elide;
+            }
+        }
+        TextViewer { vertical-stretch: 1; slot: PortalView.xml-slot; }
+    }
+}

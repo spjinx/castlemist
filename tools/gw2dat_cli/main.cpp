@@ -103,7 +103,12 @@
 //
 // On success exit code is 0 and the JSON has "ok": true; on failure exit code
 // is 1 and the JSON is {"ok": false, "error": "..."}. `gw2dat_cli --help` (or
-// help, or any command with --help) prints {"ok": true, "usage": ..., "notes": [...]}.
+// help, or any command with --help) prints {"ok": true, "usage": ..., "commands": [...],
+// "environment": [...], "notes": [...]}.
+//
+// The commands and flags above are also data: castlemist/core/cli_reference.h is the table
+// --help prints and the app's Help > Command-line reference shows. A command or a flag added
+// here goes into that table too (tests/test_cli_reference.cpp fails otherwise).
 //
 // Ids (contract K2): every fileId / baseId / --index argument goes through
 // parse_id -- decimal digits only, at most 4294967295 -- so an out-of-range id
@@ -145,6 +150,7 @@
 #include "castlemist/media/audio_player.h"
 #include "castlemist/format/strs_keys.h"
 #include "castlemist/format/text_voices.h"
+#include "castlemist/core/cli_reference.h"
 #include "castlemist/core/packfile.h"
 #include "castlemist/native/cmp_decompress_method0.hpp"
 #include "castlemist/native/cmp_compress_method0.hpp"
@@ -159,6 +165,7 @@
 #include "castlemist/format/collision_manifest.h"
 #include "castlemist/format/star_field.h"
 #include "castlemist/format/content_map.h"
+#include "castlemist/extract/anim_view.h"
 #include "castlemist/extract/content_names.h"
 #include "castlemist/character/fetch.h"
 #include "castlemist/character/key_source.h"
@@ -174,6 +181,7 @@
 #include "castlemist/npc/export.h"
 #include "castlemist/npc/look.h"
 #include "castlemist/npc/tokens.h"
+#include "castlemist/npc/unity_folder.h"
 #include "castlemist/format/cntc_pack.h"
 #include "castlemist/fxsim/features.h"
 #include "castlemist/fxsim/sim.h"
@@ -185,6 +193,7 @@
 #include "castlemist/extract/cinematic.h"
 #include "castlemist/extract/entry_extractor.h"
 #include "castlemist/exportgltf/vrchat_export.h"
+#include "castlemist/exportgltf/unity_project.h"
 #include "castlemist/exportgltf/sound_export.h"
 #include "castlemist/exportgltf/gltf_export.h"
 #include "castlemist/exportgltf/sky_export.h"
@@ -205,6 +214,8 @@
 #include "castlemist/character/gw2_api.h"
 #include "castlemist/ripper/look.h"
 #include "castlemist/ripper/vrchat.h"
+#include "castlemist/ripper/vrchat_avatar.h"
+#include "castlemist/ripper/unity_export.h"
 #include "castlemist/ripper/animator.h"
 #include "castlemist/ripper/character_export.h"
 #include "castlemist/world/anim.h"
@@ -1232,17 +1243,27 @@ void cmd_amat(const Args& a) {
     };
     dump(set.vsIndex, "vs");
     dump(set.psIndex, "ps");
+    dump(set.skinVsIndex, "vsskin");
     if (has(a, "dump-all"))
         for (int i = 0; i < (int)set.shaders.size(); ++i) dump(i, "all");
 
-    int vsN = 0, psN = 0;
-    for (const auto& s : set.shaders) (s.isPixel ? psN : vsN)++;
+    using castlemist::model::AmatShaderStage;
+    int vsN = 0, psN = 0, unknownN = 0;
+    for (const auto& s : set.shaders) {
+        switch (s.stage) {
+            case AmatShaderStage::Vertex: ++vsN; break;
+            case AmatShaderStage::Pixel: ++psN; break;
+            case AmatShaderStage::Unknown: ++unknownN; break;
+        }
+    }
     json j;
     j["ok"] = true;
     j["shaderCount"] = set.shaders.size();
     j["vertexShaders"] = vsN;
     j["pixelShaders"] = psN;
-    j["selected"] = {{"vsIndex", set.vsIndex}, {"psIndex", set.psIndex}, {"renderState", set.renderState}};
+    j["unknownShaders"] = unknownN;
+    j["selected"] = {{"vsIndex", set.vsIndex}, {"psIndex", set.psIndex}, {"renderState", set.renderState},
+                     {"skinVsIndex", set.skinVsIndex}};
     if (set.vsIndex >= 0 && set.vsIndex < (int)set.shaders.size())
         j["selected"]["vsBlobSize"] = set.shaders[set.vsIndex].dxbc.size();
     if (set.psIndex >= 0 && set.psIndex < (int)set.shaders.size()) {
@@ -1253,7 +1274,8 @@ void cmd_amat(const Args& a) {
     // is what a material with MODL sortLayer>0 should actually draw with, not the opaque one above.
     j["hasTransparentEffect"] = set.hasTrans;
     if (set.hasTrans) {
-        j["transparent"] = {{"vsIndex", set.transVsIndex}, {"psIndex", set.transPsIndex}, {"renderState", set.transRenderState}};
+        j["transparent"] = {{"vsIndex", set.transVsIndex}, {"psIndex", set.transPsIndex}, {"renderState", set.transRenderState},
+                            {"skinVsIndex", set.transSkinVsIndex}};
         if (set.transPsIndex >= 0 && set.transPsIndex < (int)set.shaders.size())
             j["transparent"]["psSamplers"] = sampJson(set.shaders[set.transPsIndex]);
     }
@@ -1602,7 +1624,18 @@ void cmd_amatscan(const Args& a) {
 /// --sounds --template <packfile json> (2026-11-08, the warclaw's roars): the model's AMSP sound
 /// script as <out-dir>/<id>_sounds.json with its audio files in <out-dir>/sounds/ (sound_export.h).
 std::vector<uint8_t> bytes_by_fileid(Gw2Dat& dat, uint32_t fileId);
+castlemist::exportgltf::UnityTarget model_unity_plan(const Args& a);
+void model_export_unity(const Args& a, const castlemist::exportgltf::UnityTarget& t, Gw2Dat& dat, ModelPreview& m,
+                        uint32_t fileId, const json& dyed);
+
 void cmd_model_export(const Args& a) {
+    // --unity-project: the folder is planned first, so a refusal (--replace missing) costs nothing.
+    std::optional<castlemist::exportgltf::UnityTarget> unity;
+    if (has(a, "unity-project")) unity = model_unity_plan(a);
+    if (has(a, "template") || has(a, "sounds")) {
+        std::string error;
+        if (!castlemist::tpl::load_from_file(need(a, "template"), error)) fail(error);
+    }
     Gw2Dat dat;
     load_cli_dat(dat, need(a, "dat"));
     const uint32_t fileId = id_arg(a, "file-id");
@@ -1639,6 +1672,7 @@ void cmd_model_export(const Args& a) {
         const ModelPreview pristine = *m;
         rp::set_shader_dyes(*m, pristine, rp::shader_dye_uniforms(mats));
     }
+    if (unity) return model_export_unity(a, *unity, dat, *m, fileId, dyed);
     castlemist::exportgltf::VrchatFolderOptions vo;
     vo.gltf.uv1CopyToUv4 = true;
     vo.gltf.vertexColors = true;
@@ -1646,29 +1680,26 @@ void cmd_model_export(const Args& a) {
     const castlemist::exportgltf::VrchatFolderResult r =
         castlemist::exportgltf::write_vrchat_folder(*m, need(a, "out-dir"), id, fileId, vo);
     json j{{"ok", r.ok}, {"error", r.error}, {"warnings", r.warnings}};
+    castlemist::exportgltf::add_texture_issues(j, r.missingTextures);
     if (!dyed.empty()) j["dyes"] = dyed;
     if (has(a, "sounds")) {
         // --sound-script <fileId>: a script the model doesn't name (a mount skin's own AMSP, e.g. 3106892 for 3106876)
         if (has(a, "sound-script")) m->soundScript = id_arg(a, "sound-script");
-        std::ifstream tin(need(a, "template"), std::ios::binary);
-        if (!tin) fail("cannot open template");
-        json tpl; tin >> tpl;
         std::vector<std::string> sw;
         auto readFile = [&](uint32_t f) { try { return bytes_by_fileid(dat, f); } catch (...) { return std::vector<uint8_t>{}; } };
-        j["sounds"] = castlemist::exportgltf::write_model_sounds(*m, readFile, tpl, need(a, "out-dir"), id, sw);
+        j["sounds"] = castlemist::exportgltf::write_model_sounds(*m, readFile, *castlemist::tpl::get(),
+                                                               need(a, "out-dir"), id, sw);
         j["soundScript"] = m->soundScript;
         j["soundWarnings"] = sw;
     }
     emit(j);
+    if (!r.ok) std::exit(1);
 }
 
 void cmd_model(const Args& a) {
-    // template
-    std::string tpl_path = need(a, "template");
-    std::ifstream tin(tpl_path, std::ios::binary);
-    if (!tin) fail("cannot open template: " + tpl_path);
-    json tpl;
-    try { tin >> tpl; } catch (const std::exception& ex) { fail(std::string("template JSON error: ") + ex.what()); }
+    std::string tplError;
+    if (!castlemist::tpl::load_from_file(need(a, "template"), tplError)) fail(tplError);
+    const json& tpl = *castlemist::tpl::get();
 
     // decompressed MODL bytes, and the model's file id (the built preview and
     // the exports below load by file id, whichever way the entry was picked)
@@ -1770,6 +1801,8 @@ void cmd_model(const Args& a) {
             }
             voff += m.vertices.size();
         }
+        o.close();
+        if (!o) fail("cannot write --obj");
     }
 
     json j;
@@ -1807,8 +1840,11 @@ void cmd_model(const Args& a) {
         Gw2Dat pdat;
         load_cli_dat(pdat, a.at("dat"));
         pv = load_model_by_fileid(pdat, modelFileId);
-    } else if (has(a, "glb") || has(a, "vrchat")) {
-        fail("--glb/--vrchat need --dat and the model's file id (pass --file-id with --data)");
+    }
+    if (!pv && (has(a, "glb") || has(a, "vrchat"))) {
+        if (!has(a, "dat") || !modelFileId)
+            fail("--glb/--vrchat need --dat and the model's file id (pass --file-id with --data)");
+        fail("Could not load model " + std::to_string(modelFileId) + " for export.");
     }
     if (pv) {
         json gm = json::array();
@@ -1825,8 +1861,12 @@ void cmd_model(const Args& a) {
         }
         j["materialRoles"] = roles;
         if (has(a, "glb")) {  // the same .glb the app's "Export glTF (Model)..." writes
-            auto r = castlemist::exportgltf::export_model_gltf(*pv, a.at("glb"));
+            castlemist::exportgltf::GltfExportOptions opts;
+            opts.writeTextureLog = true;
+            auto r = castlemist::exportgltf::export_model_gltf(*pv, a.at("glb"), opts);
             j["glb"] = r.ok ? json(r.glbPath) : json{{"error", r.error}};
+            castlemist::exportgltf::add_texture_issues(j, r.missingTextures);
+            if (!r.ok) j["ok"] = false;
         }
         if (has(a, "vrchat")) {  // the VRChat folder: .glb, .fbx, .blend, Textures, materials.json
             const uint32_t fid = modelFileId;
@@ -1834,11 +1874,16 @@ void cmd_model(const Args& a) {
             if (has(a, "blender")) vo.blender_exe = a.at("blender");
             if (has(a, "blender-script")) vo.script = a.at("blender-script");
             auto r = castlemist::ripper::export_vrchat_model(*pv, a.at("vrchat"), "model_" + std::to_string(fid), fid, vo);
-            json v = {{"ok", r.ok}, {"folder", r.folder}, {"glb", r.glb}, {"fbx", r.fbx}, {"blender", r.blender},
+            const bool fbxRequested = (has(a, "blender") || has(a, "blender-script")) && vo.blender_exe != "-";
+            const bool ok = r.ok && (!fbxRequested || !r.fbx.empty());
+            json v = {{"ok", ok}, {"folder", r.folder}, {"glb", r.glb}, {"fbx", r.fbx}, {"blender", r.blender},
                       {"materials", r.materials}, {"clips", r.clips}, {"warnings", r.warnings}};
             if (!r.ok) v["error"] = r.error;
+            else if (!ok) v["error"] = "Could not write the FBX. See the Blender log.";
             if (!r.blenderLog.empty()) v["blenderLog"] = r.blenderLog;
+            castlemist::exportgltf::add_texture_issues(v, r.missingTextures);
             j["vrchat"] = std::move(v);
+            if (!ok) j["ok"] = false;
         }
     }
     // particle clouds + effect lights
@@ -1875,6 +1920,7 @@ void cmd_model(const Args& a) {
                     {"lightCount", fx.lights.size()}, {"clouds", clouds}, {"emitters", emitters}, {"lights", lights}};
     if (has(a, "obj")) j["obj"] = a.at("obj");
     emit(j);
+    if (!j["ok"].get<bool>()) std::exit(1);
 }
 
 // Scan a range of MODL entries and report which carry particle clouds / lights.
@@ -2176,6 +2222,299 @@ void cmd_animmach(const Args& a) {
     } else {
         emit(j);
     }
+}
+
+// Research (like animmach): what a clip and a sequence key on a time. One file, or a census.
+//
+//   gw2dat_cli animevents --dat <Gw2.dat> --template <json> (--index N | --file-id N | --base-id N)
+//     A MODL: its bank's clips with triggerTimes, triggerTokens and properties as stored
+//     (Extractor::parseAnimBankExtras), each clip's decoded duration beside them.
+//     An anic: its seqn/fall/cnfg chunks (Extractor::parseAnimGraphExtras), `--limit N`
+//     sequences in full (default 20) and a census of the trigger numbers, step types and flags.
+//     `--view` on a MODL: the animation viewer's reading of it (extract/anim_view.h), timed.
+//     `--hosts` on the anic: the viewer's host map (bank and clip files -> models), timed;
+//     `--find <fileId>` adds the models that file maps to.
+//   gw2dat_cli animevents --dat ... --template ... --scan [--offset N --count N --step N]
+//     Walks MFT rows and counts, over every MODL with a bank: clips with triggers, whether
+//     times and tokens pair up, how often a time lies past the clip's end, and the trigger
+//     tokens and property ids by how often they occur.
+void cmd_animevents(const Args& a) {
+    std::string tpl_path = need(a, "template");
+    std::ifstream tin(tpl_path, std::ios::binary);
+    if (!tin) fail("cannot open template: " + tpl_path);
+    json tpl; try { tin >> tpl; } catch (const std::exception& ex) { fail(std::string("template JSON error: ") + ex.what()); }
+    Gw2Dat dat;
+    load_cli_dat(dat, need(a, "dat"));
+    const auto hex64 = [](uint64_t v) { char b[24]; std::snprintf(b, sizeof b, "0x%016llx", (unsigned long long)v); return std::string(b); };
+    const auto tok = [&](uint64_t v) { return json{{"token", hex64(v)}, {"label", castlemist::model::labelName64(v)}}; };
+
+    if (has(a, "scan")) {
+        const size_t off = has(a, "offset") ? to_u64(a.at("offset")) : 0;
+        const size_t cnt = has(a, "count") ? to_u64(a.at("count")) : dat.mft_data_list.size();
+        const size_t step = has(a, "step") ? to_u64(a.at("step")) : 1;
+        const size_t end = std::min(dat.mft_data_list.size(), off + cnt);
+        size_t scanned = 0, modl = 0, banks = 0, clips = 0, withTriggers = 0, unpaired = 0, triggers = 0,
+               pastEnd = 0, timed = 0, withProps = 0, props = 0, additive = 0, variants = 0, compounds = 0, fallbacks = 0;
+        std::map<uint64_t, size_t> trigTokens, propIds;
+        std::map<uint32_t, size_t> propTypes;
+        std::map<uint64_t, json> propExample;
+        json examples = json::array();
+        for (size_t idx = off; idx < end; idx += step) {
+            const MftData& e = dat.mft_data_list[idx];
+            if (e.size == 0) continue;
+            std::vector<uint8_t> data;
+            try { data = decompress_entry(read_entry_bytes(dat.file_info.file_path, e), e.compression_flag); }
+            catch (...) { continue; }
+            ++scanned;
+            if (data.size() < 16 || data[0] != 'P' || data[1] != 'F' || tag_at(data, 8) != "MODL") continue;
+            ++modl;
+            castlemist::model::AnimBankExtras x;
+            castlemist::model::Model m;
+            try {
+                castlemist::model::Extractor ex(data, tpl);
+                x = ex.parseAnimBankExtras();
+                if (!x.hasBank) continue;
+                m = ex.extract();
+            } catch (...) { continue; }
+            ++banks;
+            compounds += x.compounds.size();
+            fallbacks += x.fallbacks.size();
+            bool listed = false;
+            for (size_t i = 0; i < x.clips.size(); ++i) {
+                const auto& c = x.clips[i];
+                ++clips;
+                if (c.isAdditive) ++additive;
+                if (c.variantCount) ++variants;
+                float dur = -1.0f;
+                if (i < m.anim.clips.size() && !m.anim.clips[i].rawGranny.empty()) {
+                    const auto g = castlemist::granny::parse(m.anim.clips[i].rawGranny.data(), m.anim.clips[i].rawGranny.size(),
+                                                             m.anim.clips[i].ptrSize);
+                    if (g.valid) dur = g.duration;
+                }
+                if (!c.triggerTimes.empty() || !c.triggerTokens.empty()) {
+                    ++withTriggers;
+                    if (c.triggerTimes.size() != c.triggerTokens.size()) ++unpaired;
+                    triggers += c.triggerTokens.size();
+                    for (uint64_t t : c.triggerTokens) ++trigTokens[t];
+                    for (float t : c.triggerTimes)
+                        if (dur >= 0) { ++timed; if (t > dur + 1e-3f || t < 0) ++pastEnd; }
+                    if (!listed && examples.size() < 12) { examples.push_back(idx); listed = true; }
+                }
+                if (!c.properties.empty()) {
+                    ++withProps;
+                    props += c.properties.size();
+                    for (const auto& p : c.properties) {
+                        ++propIds[p.id]; ++propTypes[p.type];
+                        if (!propExample.count(p.id))
+                            propExample[p.id] = json{{"mft", idx}, {"type", p.type}, {"time", p.time}, {"val", hex64(p.val)},
+                                                     {"strFile", p.strFile}, {"clipDuration", dur}};
+                    }
+                }
+            }
+        }
+        const auto top = [&](const std::map<uint64_t, size_t>& m, size_t n, bool withExample) {
+            std::vector<std::pair<size_t, uint64_t>> v;
+            for (const auto& [k, c] : m) v.push_back({c, k});
+            std::sort(v.rbegin(), v.rend());
+            json out = json::array();
+            for (size_t i = 0; i < v.size() && i < n; ++i) {
+                json j = tok(v[i].second);
+                j["count"] = v[i].first;
+                if (withExample) j["example"] = propExample[v[i].second];
+                out.push_back(std::move(j));
+            }
+            return out;
+        };
+        json types = json::object();
+        for (const auto& [k, c] : propTypes) types[std::to_string(k)] = c;
+        emit({{"ok", true}, {"scanned", scanned}, {"modl", modl}, {"banks", banks}, {"clips", clips},
+              {"clipsWithTriggers", withTriggers}, {"clipsTimesTokensUnpaired", unpaired}, {"triggers", triggers},
+              {"triggerTimesChecked", timed}, {"triggerTimesOutsideClip", pastEnd},
+              {"distinctTriggerTokens", trigTokens.size()}, {"triggerTokens", top(trigTokens, 60, false)},
+              {"clipsWithProperties", withProps}, {"properties", props}, {"distinctPropertyIds", propIds.size()},
+              {"propertyIds", top(propIds, 60, true)}, {"propertyTypes", types},
+              {"additiveClips", additive}, {"clipsWithVariantCount", variants}, {"compounds", compounds},
+              {"bankFallbacks", fallbacks}, {"exampleMft", examples}});
+        return;
+    }
+
+    uint32_t idx = 0;
+    const std::vector<uint8_t> data = extract_bytes(dat, a, idx);
+    if (data.size() < 16 || data[0] != 'P' || data[1] != 'F') fail("not a PF packfile");
+    const std::string container = tag_at(data, 8);
+    const size_t limit = has(a, "limit") ? to_u64(a.at("limit")) : 20;
+    if (container == "anic" && has(a, "hosts")) {
+        // The animation viewer's host map (extract/anim_view.h): what it reads and how long it takes.
+        const castlemist::extract::AnimGraphView g = castlemist::extract::read_anim_graph(data, tpl);
+        std::vector<uint32_t> models;
+        for (const auto& m : g.set.models) models.push_back(m.modelFileId);
+        const auto t0 = std::chrono::steady_clock::now();
+        const castlemist::extract::AnimHostMap map = castlemist::extract::build_anim_host_map(
+            models, tpl, [&](uint32_t fileId) {
+                uint32_t base = 0, row = 0;
+                if (!mft_row_of_file_id(dat, fileId, base, row)) return std::vector<uint8_t>();
+                const MftData& e = dat.mft_data_list[row];
+                return decompress_entry(read_entry_bytes(dat.file_info.file_path, e), e.compression_flag);
+            });
+        const double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+        std::map<size_t, size_t> perFile;
+        for (const auto& [f, v] : map.hosts) ++perFile[v.size()];
+        json hist = json::object();
+        for (const auto& [k, c] : perFile) hist[std::to_string(k)] = c;
+        json sample = json::array();
+        if (has(a, "find")) {
+            const uint32_t f = id_arg(a, "find");
+            const auto it = map.hosts.find(f);
+            sample.push_back({{"file", f}, {"hosts", it == map.hosts.end() ? std::vector<uint32_t>() : it->second}});
+        }
+        emit({{"ok", true}, {"boundModels", models.size()}, {"modelsRead", map.models}, {"banksRead", map.banks},
+              {"clipFiles", map.clips}, {"filesMapped", map.hosts.size()}, {"hostsPerFile", hist}, {"seconds", sec},
+              {"find", sample}});
+        return;
+    }
+    if (container == "MODL" && has(a, "view")) {
+        // The animation viewer's reading of one file (extract/anim_view.h read_anim_file).
+        const auto t0 = std::chrono::steady_clock::now();
+        const castlemist::extract::AnimFileView v = castlemist::extract::read_anim_file(data, tpl);
+        const double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+        json clips = json::array();
+        size_t decoded = 0, withEvents = 0;
+        for (const auto& c : v.clips) {
+            if (c.decoded) ++decoded;
+            if (!c.events.empty()) ++withEvents;
+            if (clips.size() >= limit) continue;
+            json ev = json::array();
+            for (const auto& e : c.events)
+                ev.push_back({{"kind", int(e.kind)}, {"time", e.time}, {"name", e.name}, {"payload", e.payload}, {"proven", e.proven}});
+            clips.push_back({{"name", c.name}, {"token", hex64(c.token)}, {"granny", c.grannyName}, {"own", c.ownIndex},
+                             {"bank", c.bankFileId}, {"full", c.fullFileId}, {"decoded", c.decoded}, {"reduced", c.reduced},
+                             {"duration", c.duration}, {"frames", c.frames}, {"tracks", c.tracks}, {"moveSpeed", c.moveSpeed},
+                             {"additive", c.additive}, {"variants", c.variantCount}, {"events", ev}});
+        }
+        emit({{"ok", true}, {"index", idx}, {"seconds", sec}, {"hasBank", v.hasBank}, {"hasSkeleton", v.hasSkeleton},
+              {"hasGeometry", v.hasGeometry}, {"externalSkeleton", v.externalSkeleton}, {"modelReference", v.modelReference},
+              {"soundScript", v.soundScript}, {"version", v.version}, {"type", v.type}, {"ownClips", v.ownClips},
+              {"clips", v.clips.size()}, {"decoded", decoded}, {"clipsWithEvents", withEvents}, {"imports", v.imports.size()},
+              {"compounds", v.compounds.size()}, {"fallbacks", v.fallbacks.size()}, {"joints", v.joints.size()},
+              {"sample", clips}});
+        return;
+    }
+    if (container == "anic") {
+        castlemist::model::AnimGraphExtras g;
+        try { g = castlemist::model::Extractor(data, tpl).parseAnimGraphExtras(); }
+        catch (const std::exception& ex) { fail(std::string("parse failed: ") + ex.what()); }
+        std::map<uint32_t, size_t> trigNums, trigFlags, stepTypes, stepFlags, dataFlags, dataPerSeq;
+        size_t datas = 0, steps = 0, trigs = 0, charges = 0, actions = 0, moves = 0, speedNot1 = 0;
+        json seqs = json::array();
+        for (const auto& s : g.sequences) {
+            ++dataPerSeq[(uint32_t)s.animationData.size()];
+            json ds = json::array();
+            for (const auto& d : s.animationData) {
+                ++datas; ++dataFlags[d.flags];
+                steps += d.steps.size(); trigs += d.triggers.size(); charges += d.chargeStages.size();
+                json st = json::array(), tr = json::array(), ch = json::array();
+                for (const auto& p : d.steps) {
+                    ++stepTypes[p.type]; ++stepFlags[p.flags];
+                    if (p.hasAction) ++actions;
+                    if (p.hasMove) ++moves;
+                    if (p.animationSpeed != 1.0f) ++speedNot1;
+                    json j{{"type", p.type}, {"speed", p.animationSpeed}, {"flags", p.flags}};
+                    if (p.hasAction) j["actionDuration"] = p.actionDuration;
+                    if (p.hasMove) {
+                        j["moveDuration"] = p.moveDuration;
+                        j["velocity"] = {p.velocity[0], p.velocity[1]};
+                    }
+                    st.push_back(std::move(j));
+                }
+                for (const auto& t : d.triggers) {
+                    ++trigNums[t.trigger]; ++trigFlags[t.flags];
+                    tr.push_back({{"trigger", t.trigger}, {"time", t.time}, {"flags", t.flags}});
+                }
+                for (const auto& c : d.chargeStages) ch.push_back({{"duration", c.duration}, {"level", c.endingChargeLevel}});
+                json j = tok(d.token);
+                j["flags"] = d.flags; j["blendIn"] = d.blendInTime; j["blendOut"] = d.blendOutTime;
+                j["steps"] = std::move(st); j["triggers"] = std::move(tr); j["chargeStages"] = std::move(ch);
+                ds.push_back(std::move(j));
+            }
+            if (seqs.size() < limit) {
+                json j = tok(s.sequence);
+                j["animationData"] = std::move(ds);
+                seqs.push_back(std::move(j));
+            }
+        }
+        const auto hist = [](const std::map<uint32_t, size_t>& m) {
+            json o = json::object();
+            for (const auto& [k, c] : m) o[std::to_string(k)] = c;
+            return o;
+        };
+        json falls = json::array();
+        for (size_t i = 0; i < g.fallbacks.size() && i < limit; ++i) {
+            json t = json::array();
+            for (uint64_t v : g.fallbacks[i].targets) t.push_back(tok(v));
+            json j = tok(g.fallbacks[i].source);
+            j["targets"] = std::move(t);
+            falls.push_back(std::move(j));
+        }
+        json aim = json::array(), chains = json::array();
+        for (uint64_t v : g.aimIkConfigs) aim.push_back(tok(v));
+        for (uint64_t v : g.ikChainGroups) chains.push_back(tok(v));
+        emit({{"ok", true}, {"index", idx}, {"container", container}, {"hasSeqn", g.hasSeqn}, {"hasFall", g.hasFall},
+              {"hasCnfg", g.hasCnfg}, {"sequences", g.sequences.size()}, {"animationData", datas}, {"steps", steps},
+              {"triggers", trigs}, {"chargeStages", charges}, {"stepActions", actions}, {"stepMoves", moves},
+              {"stepsSpeedNot1", speedNot1}, {"dataPerSequence", hist(dataPerSeq)}, {"dataFlags", hist(dataFlags)},
+              {"stepTypes", hist(stepTypes)}, {"stepFlags", hist(stepFlags)}, {"triggerNumbers", hist(trigNums)},
+              {"triggerFlags", hist(trigFlags)}, {"fallbacks", g.fallbacks.size()}, {"fallbackSample", falls},
+              {"aimIkConfigs", aim}, {"ikChainGroups", chains}, {"sample", seqs}});
+        return;
+    }
+    if (container != "MODL") fail("container is '" + container + "', neither MODL nor anic");
+    castlemist::model::AnimBankExtras x;
+    castlemist::model::Model m;
+    try {
+        castlemist::model::Extractor ex(data, tpl);
+        x = ex.parseAnimBankExtras();
+        m = ex.extract();
+    } catch (const std::exception& ex) { fail(std::string("parse failed: ") + ex.what()); }
+    json clips = json::array();
+    for (size_t i = 0; i < x.clips.size(); ++i) {
+        const auto& c = x.clips[i];
+        const bool quiet = c.triggerTokens.empty() && c.triggerTimes.empty() && c.properties.empty();
+        if (quiet && !has(a, "all")) continue;
+        json j = tok(c.token);
+        j["clip"] = i;
+        if (i < m.anim.clips.size()) {
+            const auto& mc = m.anim.clips[i];
+            j["lodFileId"] = mc.lodFileId;
+            if (!mc.rawGranny.empty()) {
+                const auto g = castlemist::granny::parse(mc.rawGranny.data(), mc.rawGranny.size(), mc.ptrSize);
+                if (g.valid) { j["duration"] = g.duration; j["timeStep"] = g.timeStep; j["name"] = g.name; }
+            }
+        }
+        j["triggerTimes"] = c.triggerTimes;
+        json tt = json::array();
+        for (uint64_t v : c.triggerTokens) tt.push_back(tok(v));
+        j["triggerTokens"] = std::move(tt);
+        json pr = json::array();
+        for (const auto& p : c.properties) {
+            json pj = tok(p.id);
+            pj["type"] = p.type; pj["time"] = p.time; pj["val"] = hex64(p.val); pj["strFile"] = p.strFile;
+            pr.push_back(std::move(pj));
+        }
+        j["properties"] = std::move(pr);
+        j["isAdditive"] = c.isAdditive; j["variantCount"] = c.variantCount;
+        j["variantIndices"] = {c.variantIndices[0], c.variantIndices[1], c.variantIndices[2]};
+        j["center"] = {c.center[0], c.center[1], c.center[2]}; j["radius"] = c.radius;
+        clips.push_back(std::move(j));
+        if (clips.size() >= limit && !has(a, "all")) break;
+    }
+    json comp = json::array();
+    for (const auto& k : x.compounds)
+        comp.push_back({{"token", tok(k.token)}, {"start", tok(k.start)}, {"loop", tok(k.loop)}, {"end", tok(k.end)}});
+    json fb = json::array();
+    for (uint64_t v : x.fallbacks) fb.push_back(tok(v));
+    emit({{"ok", true}, {"index", idx}, {"container", container}, {"hasBank", x.hasBank}, {"bankClips", x.clips.size()},
+          {"modelClips", m.anim.clips.size()}, {"imports", m.anim.imports.size()}, {"compounds", comp},
+          {"fallbacks", fb}, {"clips", clips}});
 }
 
 // ---- tiny pose math for validating the Granny decode against the bind pose ----
@@ -2773,7 +3112,12 @@ void cmd_encode_texture(const Args& a) {
 
 // The UTF-8 value of `--flag` from the wide command line. argv is in the ANSI
 // code page, which mangles character names like "Þórr"; the API needs UTF-8.
+// --unity-project (cmd_unity_*) points a command's --out / --out-dir into the project:
+// what utf8_arg returns for those flags instead of the command line's.
+std::map<std::string, std::string> g_utf8_arg_override;
+
 std::string utf8_arg(const char* flag) {
+    if (auto it = g_utf8_arg_override.find(flag); it != g_utf8_arg_override.end()) return it->second;
     int n = 0;
     LPWSTR* wargv = CommandLineToArgvW(GetCommandLineW(), &n);
     std::string out;
@@ -3454,23 +3798,39 @@ void cmd_npc_folder(const Args& a) {
     const std::u8string dir = folder.u8string();
     auto r = castlemist::exportgltf::write_vrchat_folder(*nm.model, std::string(dir.begin(), dir.end()), name, key, vo);
     if (!r.ok) fail(r.error.empty() ? std::string("export failed") : r.error);
+    bool ok = true;
+    json meshNotes = json::array();
     for (const auto& em : nm.model->emitters) {
         if (!em.hasMesh || !em.meshFileId) continue;
         const fs::path mesh = folder / (std::to_string(em.meshFileId) + ".glb");
         if (fs::exists(mesh)) continue;
-        if (auto mm = load_model_by_fileid(dat, em.meshFileId)) castlemist::exportgltf::export_model_gltf(*mm, mesh.string());
+        if (auto mm = load_model_by_fileid(dat, em.meshFileId)) {
+            const std::u8string mp = mesh.u8string();
+            auto mr = castlemist::exportgltf::export_model_gltf(*mm, std::string(mp.begin(), mp.end()));
+            r.missingTextures.insert(r.missingTextures.end(), mr.missingTextures.begin(), mr.missingTextures.end());
+            if (!mr.ok) {
+                ok = false;
+                meshNotes.push_back("emitter mesh " + std::to_string(em.meshFileId) + " failed: " + mr.error);
+            }
+        }
     }
     json fbx = nullptr;
     if (has(a, "fbx")) {
         std::string log;
-        const bool ok = castlemist::ripper::convert_folder_to_fbx(std::string(dir.begin(), dir.end()), log,
-                                                                  has(a, "blender") ? a.at("blender") : std::string());
-        fbx = {{"ok", ok}, {"log_tail", log.size() > 400 ? log.substr(log.size() - 400) : log}};
+        const bool fbxOk = castlemist::ripper::convert_folder_to_fbx(std::string(dir.begin(), dir.end()), log,
+                                                                     has(a, "blender") ? a.at("blender") : std::string());
+        fbx = {{"ok", fbxOk}, {"log_tail", log.size() > 400 ? log.substr(log.size() - 400) : log}};
+        ok = ok && fbxOk;
     }
     json files = json::array();
     for (const auto& f : fs::directory_iterator(folder)) files.push_back(f.path().filename().string());
-    emit({{"ok", true}, {"npc", id}, {"folder", folder.generic_string()}, {"clips", nm.model->animClips.size()},
-          {"emitters", nm.model->emitters.size()}, {"notes", nm.notes}, {"files", files}, {"fbx", fbx}});
+    json notes = nm.notes;
+    for (const auto& n : meshNotes) notes.push_back(n);
+    json report{{"ok", ok}, {"npc", id}, {"folder", folder.generic_string()}, {"clips", nm.model->animClips.size()},
+                {"emitters", nm.model->emitters.size()}, {"notes", notes}, {"files", files}, {"fbx", fbx}};
+    castlemist::exportgltf::add_texture_issues(report, r.missingTextures);
+    emit(report);
+    if (!ok) std::exit(1);
 }
 
 // npc-anim-scan --dat D [--template T]: for every distinct NPC body model, what links it to others:
@@ -3602,7 +3962,10 @@ void cmd_npc_export(const Args& a) {
     load_cli_dat(dat, need(a, "dat"));
     castlemist::npc::ExportResult r =
         castlemist::npc::export_npc(dat, *n, std::filesystem::path(utf8_arg("--out-dir")), opt);
-    emit({{"ok", r.ok}, {"folder", r.folder.generic_string()}, {"files", r.files}, {"notes", r.notes}});
+    json report{{"ok", r.ok}, {"folder", r.folder.generic_string()}, {"files", r.files}, {"notes", r.notes}};
+    castlemist::exportgltf::add_texture_issues(report, r.missingTextures);
+    emit(report);
+    if (!r.ok) std::exit(1);
 }
 
 // What the NPC catalogue's "Open model" shows: the body model, or a race-body NPC dressed from look --look (default 0).
@@ -5995,11 +6358,9 @@ void cmd_character_export(const Args& a) {
 void cmd_world(const Args& a) {
     // --props ids first (R8-6): a malformed one fails before the template or the dat is read.
     const std::vector<uint32_t> propIds = has(a, "props") ? id_list(a.at("props"), "--props") : std::vector<uint32_t>();
-    std::string tpl_path = need(a, "template");
-    std::ifstream tin(tpl_path, std::ios::binary);
-    if (!tin) fail("cannot open template: " + tpl_path);
-    json tpl;
-    try { tin >> tpl; } catch (const std::exception& ex) { fail(std::string("template JSON error: ") + ex.what()); }
+    std::string tplError;
+    if (!castlemist::tpl::load_from_file(need(a, "template"), tplError)) fail(tplError);
+    const json& tpl = *castlemist::tpl::get();
     Gw2Dat dat;
     load_cli_dat(dat, need(a, "dat"));
     const uint32_t fileId = id_arg(a, "file-id");
@@ -6837,11 +7198,31 @@ void cmd_profile_audit(const Args& a) {
 
 } // namespace
 
-// --help: the command list and the notes a script that reads this JSON needs.
-[[noreturn]] void print_help() {
+// --help: the command list and the notes a script that reads this JSON needs. "commands" and
+// "environment" are the command-line reference (castlemist/core/cli_reference.h), the table the
+// app's Help > Command-line reference shows; with a command before --help, "commands" holds that
+// command alone and "usage" is its synopsis.
+[[noreturn]] void print_help(const char* command = nullptr) {
+    namespace ref = castlemist::cli;
+    json commands = json::array();
+    std::string usage = "gw2dat_cli <command> [--flags]; \"commands\" lists every command with its flags, as do "
+                        "Help > Command-line reference in the app and docs/using-castlemist.md";
+    const bool one = command && ref::has_dispatch_word("gw2dat_cli", command);
+    for (const ref::Command& c : ref::commands()) {
+        if (one) {
+            const std::string_view name = c.name;
+            const std::string_view word = command;
+            if (std::string_view(c.program) != "gw2dat_cli" || name.substr(0, word.size()) != word ||
+                (name.size() > word.size() && name[word.size()] != ' '))
+                continue;
+        }
+        commands.push_back(json::parse(ref::command_json(c)));
+    }
+    if (one && commands.size() == 1) usage = commands[0]["usage"].get<std::string>();
     emit({{"ok", true},
-          {"usage", "gw2dat_cli <command> [--flags]; commands and flags are listed at the top of "
-                    "tools/gw2dat_cli/main.cpp and in docs/using-castlemist.md"},
+          {"usage", usage},
+          {"commands", commands},
+          {"environment", json::parse(ref::env_hooks_json())},
           {"content", "gw2dat_cli content --dat <Gw2.dat> --namespaces [--verify-names] "
                       "[--name-source <source>] [--word-list <file>] [--literal-words] "
                       "[--max-name-attempts <N>]"},
@@ -6870,6 +7251,215 @@ void cmd_profile_audit(const Args& a) {
     std::exit(0);
 }
 
+namespace {
+
+// --unity-project <project> [--unity-name <name>] [--replace] on model-export, world-export (folder
+// mode), character-vrchat and npc-folder: the export goes into the Unity project's
+// Assets/Castlemist_Exports/<Models|NPCs|Avatars>/<name>/ (a world into map_<id>_<name>/ at the
+// top), laid out as the Unity package reads it, exactly where and how the app's "Export to Unity
+// project" writes it (exportgltf/unity_project.h: the project check, safe names, never outside that
+// folder, a staging folder then a commit that updates only the files Castlemist wrote and nobody
+// changed; a world never written over). The model, NPC and avatar exports are the app's own
+// (ripper/unity_export.h, npc/unity_folder.h), .fbx included.
+//
+// unity_plan: plans the folder (reads --unity-project and --unity-name, which all four commands
+// list). A folder holding Castlemist's earlier export of the same thing is reused only with
+// @p replace (the command's --replace; a world is never reused). Nothing is written until the
+// export's own claim.
+castlemist::exportgltf::UnityTarget unity_plan(const Args& a, castlemist::exportgltf::UnityKind kind,
+                                               const std::string& name, const std::string& world_prefix,
+                                               const std::string& source, bool replace) {
+    namespace eg = castlemist::exportgltf;
+    std::string project = utf8_arg("--unity-project");
+    if (project.empty()) project = a.at("unity-project");
+    if (project.empty() || project == "true") fail("--unity-project needs the Unity project's folder");
+    const std::string asked = has(a, "unity-name") ? utf8_arg("--unity-name") : std::string();
+    const std::string chosen = world_prefix + (asked.empty() ? name : asked);
+    const eg::UnityTarget t =
+        eg::plan_unity_export(std::filesystem::path(std::u8string(project.begin(), project.end())), kind, chosen, source);
+    if (!t.ok) fail(t.why);
+    if (t.exists && !replace)
+        fail(t.assetsPath + " already holds Castlemist's export of this. Add --replace to update the files Castlemist "
+             "made there (files you changed stay), or pick another name with --unity-name.");
+    std::cerr << "unity: " << (t.exists ? "replacing " : "writing ") << t.assetsPath << std::endl;
+    return t;
+}
+
+/// The report of a Unity export: where, what was written and kept, and the message the app shows.
+json unity_report(const castlemist::exportgltf::UnityExportSummary& s) {
+    const std::u8string f8 = s.folder.u8string();
+    json j{{"ok", s.ok},           {"assets", s.assetsPath}, {"folder", std::string(f8.begin(), f8.end())},
+           {"replaced", s.replaced}, {"renamed", s.renamed}, {"written", s.written},
+           {"kept", s.kept},       {"fbx", s.fbx},           {"missingTextures", s.missingTextures},
+           {"message", castlemist::exportgltf::unity_export_message(s)}};
+    if (!s.ok) j["error"] = s.error;
+    if (!s.fbx) j["fbxWhy"] = s.fbxWhy;
+    if (s.kind == castlemist::exportgltf::UnityKind::Avatar) {
+        j["animator"] = s.animator;
+        if (!s.animator) j["animatorWhy"] = s.animatorWhy;
+    }
+    return j;
+}
+
+/// model-export --unity-project: the loaded (and dyed) model through the app's Unity model export
+/// (Models/model_<id>/: <name>.glb, <name>.fbx, materials.json, Textures/); --sounds go in the same folder.
+castlemist::exportgltf::UnityTarget model_unity_plan(const Args& a) {
+    if (has(a, "out-dir")) fail("give --unity-project or --out-dir, not both");
+    const uint32_t fileId = id_arg(a, "file-id");
+    return unity_plan(a, castlemist::exportgltf::UnityKind::Model, "model_" + std::to_string(fileId), "",
+                      "model " + std::to_string(fileId), has(a, "replace"));
+}
+
+void model_export_unity(const Args& a, const castlemist::exportgltf::UnityTarget& t, Gw2Dat& dat, ModelPreview& m,
+                        uint32_t fileId, const json& dyed) {
+    namespace eg = castlemist::exportgltf;
+    castlemist::ripper::VrchatOptions vo;
+    if (has(a, "blender")) vo.blender_exe = utf8_arg("--blender");
+    json sounds;
+    std::vector<std::string> sw;
+    auto extra = [&](const std::filesystem::path& folder) {
+        if (!has(a, "sounds")) return;
+        if (has(a, "sound-script")) m.soundScript = id_arg(a, "sound-script");
+        auto readFile = [&](uint32_t f) { try { return bytes_by_fileid(dat, f); } catch (...) { return std::vector<uint8_t>{}; } };
+        const std::u8string f8 = folder.u8string();
+        sounds = eg::write_model_sounds(m, readFile, *castlemist::tpl::get(), std::string(f8.begin(), f8.end()),
+                                        std::to_string(fileId), sw);
+    };
+    castlemist::ripper::VrchatModelReport r;
+    const eg::UnityExportSummary s = castlemist::ripper::export_unity_model(m, t, fileId, vo, extra, &r);
+    json j = unity_report(s);
+    j["warnings"] = r.warnings;
+    eg::add_texture_issues(j, r.missingTextures);
+    if (!dyed.empty()) j["dyes"] = dyed;
+    if (has(a, "sounds")) {
+        j["sounds"] = sounds;
+        j["soundScript"] = m.soundScript;
+        j["soundWarnings"] = sw;
+    }
+    emit(j);
+    if (!s.ok) std::exit(1);
+}
+
+// world-export --unity-project: the world's folder is claimed new (exclusively) and --out-dir points
+// at it, then the command runs as usual. After it, unity_world_commit writes the folder's marker; a
+// failed export (fail() exits) removes the folder it claimed, and only that.
+struct UnityWorldRun {
+    castlemist::exportgltf::UnityTarget target;
+    castlemist::exportgltf::UnityClaim claim;
+    bool active = false, committed = false;
+};
+UnityWorldRun g_unity_world;
+
+Args& unity_point_out(Args& a, const std::filesystem::path& folder, const std::string& flag) {
+    const std::u8string f8 = folder.u8string();
+    const std::string dir(f8.begin(), f8.end());
+    a[flag] = dir;
+    g_utf8_arg_override["--" + flag] = dir;
+    return a;
+}
+
+Args& cmd_unity_world_export(Args& a) {
+    if (!has(a, "unity-project")) return a;
+    if (has(a, "out-dir") || has(a, "out")) fail("give --unity-project or --out / --out-dir, not both");
+    if (has(a, "overwrite")) fail("--unity-project never writes over a world: the next export gets a new name");
+    namespace eg = castlemist::exportgltf;
+    const uint32_t id = id_arg(a, "file-id");
+    g_unity_world.target =
+        unity_plan(a, eg::UnityKind::World, "World", "map_" + std::to_string(id) + "_", "world " + std::to_string(id), false);
+    g_unity_world.claim = eg::claim_unity_target(g_unity_world.target);
+    if (!g_unity_world.claim.ok) fail(g_unity_world.claim.why);
+    g_unity_world.active = true;
+    std::atexit([] {
+        if (g_unity_world.active && !g_unity_world.committed)
+            castlemist::exportgltf::abandon_unity_export(g_unity_world.target, g_unity_world.claim);
+    });
+    return unity_point_out(a, g_unity_world.target.folder, "out-dir");
+}
+
+void unity_world_commit() {
+    if (!g_unity_world.active) return;
+    const castlemist::exportgltf::UnityCommit c =
+        castlemist::exportgltf::commit_unity_export(g_unity_world.target, g_unity_world.claim);
+    g_unity_world.committed = true;   // the export finished: its folder stays either way
+    std::cerr << "unity: " << (c.ok ? "wrote " + std::to_string(c.written.size()) + " files in " : "no marker in ")
+              << g_unity_world.target.assetsPath << (c.ok ? std::string() : ": " + c.why) << std::endl;
+}
+
+// character-vrchat --unity-project P --manifest m.json --dat Gw2.dat [--stance u,w,g] [--weapons ...]
+// [--blender exe]: the app's avatar export (Avatars/<name>/: .fbx, .avatar.json, .animator.json).
+void cmd_character_vrchat_unity(const Args& a) {
+    namespace rp = castlemist::ripper;
+    namespace ch = castlemist::character;
+    namespace eg = castlemist::exportgltf;
+    if (has(a, "out")) fail("give --unity-project or --out, not both");
+    ch::CharacterManifest m = read_manifest(a);
+    const std::string dat = need(a, "dat");
+    const eg::UnityTarget t = unity_plan(a, eg::UnityKind::Avatar, m.name, "", "avatar " + m.name, has(a, "replace"));
+    rp::AssemblyOptions opt;
+    opt.weapons = rp::WeaponPlacement::None;
+    if (has(a, "weapons")) {
+        const std::string w = a.at("weapons");
+        opt.weapons = w == "stowed" ? rp::WeaponPlacement::Stowed : w == "hands" ? rp::WeaponPlacement::Hands
+                                                                                  : rp::WeaponPlacement::None;
+    }
+    open_index(a);
+    ch::LookStore store;
+    std::string err;
+    ch::CharacterLook look;
+    if (store.load(ch::default_look_file(), &err)) look = store.get(m.name).value_or(ch::CharacterLook{});
+    ensure_cmap(a);
+    rp::apply_look(opt, look, m.race, m.gender);
+    rp::VrchatOptions vo;
+    if (has(a, "blender")) vo.blender_exe = utf8_arg("--blender");
+    const std::string stances = has(a, "stance") ? a.at("stance") : std::string(rp::kAvatarStances);
+    rp::AvatarExportReport r;
+    const eg::UnityExportSummary s = rp::export_unity_avatar(m, dat, t, opt, vo, stances, &r);
+    json j = unity_report(s);
+    j["joints"] = r.vrchat.joints;
+    j["physbone_chains"] = r.vrchat.physbone_chains;
+    j["animator_clips"] = r.animator_clips;
+    j["animator_stances"] = r.animator_stances;
+    warn(j, r.vrchat.assembly.warnings);
+    emit(j);
+    if (!s.ok) std::exit(1);
+}
+
+// npc-folder --unity-project P --id N [--look K] [--no-fbx] [--blender exe]: the NPC as the Unity
+// importer's model folder in P/Assets/Castlemist_Exports/NPCs/<id>_<codename>/ (npc/unity_folder.h:
+// the app's own export), with its .fbx unless --no-fbx; the report adds the message the app shows.
+void cmd_npc_folder_unity(const Args& a) {
+    namespace eg = castlemist::exportgltf;
+    if (has(a, "out")) fail("give --unity-project or --out, not both");
+    const uint32_t id = id_arg(a, "id");   // before the catalogue loads (R8-6)
+    castlemist::npc::Catalogue cat = ensure_npc(a);
+    const castlemist::npc::NpcRecord* n = cat.find(id);
+    if (!n) fail("no npc with id " + std::to_string(id));
+    if (has(a, "template")) {
+        std::string err;
+        if (!castlemist::tpl::load_from_file(utf8_arg("--template"), err)) fail("template: " + err);
+    }
+    const size_t look = has(a, "look") ? static_cast<size_t>(to_u64(a.at("look"))) : 0;
+    Gw2Dat dat;
+    load_cli_dat(dat, need(a, "dat"));
+    const eg::UnityTarget t = unity_plan(a, eg::UnityKind::Npc, castlemist::npc::export_folder_name(*n), "",
+                                         castlemist::npc::unity_npc_source(*n, look), has(a, "replace"));
+    castlemist::npc::UnityFolderResult r;
+    eg::UnityExportSummary s = castlemist::npc::export_npc_unity(
+        dat, *n, look, t, !has(a, "no-fbx"), has(a, "blender") ? a.at("blender") : std::string(), nullptr, &r);
+    if (has(a, "no-fbx") && !s.fbx) s.fbxWhy = "--no-fbx";
+    json j = unity_report(s);
+    j["npc"] = id;
+    j["clips"] = r.clips;
+    j["emitters"] = r.emitters;
+    j["notes"] = r.notes;
+    j["warnings"] = r.warnings.size();
+    j["fbxLog"] = r.fbxLog.size() > 400 ? r.fbxLog.substr(r.fbxLog.size() - 400) : r.fbxLog;
+    emit(j);
+    if (!s.ok) std::exit(1);
+}
+
+} // namespace
+
 int main(int argc, char** argv) {
     if (argc >= 2) {
         // R12: compared in place, never copied: a legacy `--key VALUE` is still in argv here, and a
@@ -6878,14 +7468,23 @@ int main(int argc, char** argv) {
         if (std::strcmp(first, "--help") == 0 || std::strcmp(first, "-h") == 0 || std::strcmp(first, "help") == 0)
             print_help();
         for (int i = 2; i < argc; ++i)
-            if (std::strcmp(argv[i], "--help") == 0) print_help();
+            if (std::strcmp(argv[i], "--help") == 0) print_help(first);
     }
     if (argc < 2) {
-        fail("usage: gw2dat_cli <info|list|lookup|resolve|extract|texture|parse|cinematic-tracks|collision-manifest|gen-template|sniff|"
-             "compress|decompress|content|encode-texture|scananim|map|skybox|star-field|world|world-export|terrain-splats|world-fbx|character|keys|character-export|"
-             "character-assemble|evtc-pairs|skillfx-export|history> [--flags] (skillfx-export --help)");
+        std::string names;
+        for (const castlemist::cli::Command& c : castlemist::cli::commands()) {
+            if (std::string_view(c.program) != "gw2dat_cli") continue;
+            const std::string word = std::string(c.name).substr(0, std::string_view(c.name).find(' '));
+            if (("|" + names + "|").find("|" + word + "|") != std::string::npos) continue;
+            names += (names.empty() ? "" : "|") + word;
+        }
+        fail("usage: gw2dat_cli <" + names + "> [--flags] (gw2dat_cli --help, or <command> --help, lists the flags)");
     }
     std::string cmd = argv[1];
+    // The command-line reference is the list of commands: one it does not have is refused here,
+    // before anything is read (tests/test_cli_reference.cpp keeps the table and the dispatch
+    // below the same).
+    if (!castlemist::cli::has_dispatch_word("gw2dat_cli", cmd)) fail("unknown command: " + cmd);
     // T09b-F04 / R10: GW2_API_KEY leaves the environment before any command runs, so no child
     // process (Blender from npc-folder, skillfx-export, character-vrchat) inherits it; only
     // `character` keeps the value, every other command wipes it here.
@@ -6939,7 +7538,7 @@ int main(int argc, char** argv) {
         else if (cmd == "map") cmd_map(a);
         else if (cmd == "skybox") cmd_skybox(a);
         else if (cmd == "world") cmd_world(a);
-        else if (cmd == "world-export") cmd_world_export(a);
+        else if (cmd == "world-export") { cmd_world_export(cmd_unity_world_export(a)); unity_world_commit(); }
         else if (cmd == "terrain-splats") cmd_terrain_splats(a);
         else if (cmd == "world-fbx") cmd_world_fbx(a);
         else if (cmd == "scanpf") cmd_scanpf(a);
@@ -6959,6 +7558,7 @@ int main(int argc, char** argv) {
         else if (cmd == "fvf-census") cmd_fvf_census(a);
         else if (cmd == "terrain-census") cmd_terrain_census(a);
         else if (cmd == "animmach") cmd_animmach(a);
+        else if (cmd == "animevents") cmd_animevents(a);
         else if (cmd == "matcensus") cmd_matcensus(a);
         else if (cmd == "compress") cmd_compress(a);
         else if (cmd == "decompress") cmd_decompress(a);
@@ -6975,7 +7575,7 @@ int main(int argc, char** argv) {
         else if (cmd == "npc-export") cmd_npc_export(a);
         else if (cmd == "npc-model") cmd_npc_model(a);
         else if (cmd == "npc-anim-scan") cmd_npc_anim_scan(a);
-        else if (cmd == "npc-folder") cmd_npc_folder(a);
+        else if (cmd == "npc-folder") has(a, "unity-project") ? cmd_npc_folder_unity(a) : cmd_npc_folder(a);
         else if (cmd == "clips") cmd_clips(a);
         else if (cmd == "npc-names") cmd_npc_names(a);
         else if (cmd == "look-options") cmd_look_options(a);
@@ -6989,7 +7589,7 @@ int main(int argc, char** argv) {
         else if (cmd == "audio-bank-census") cmd_audio_bank_census(a);
         else if (cmd == "look-set") cmd_look_set(a);
         else if (cmd == "look-thumbs") cmd_look_thumbs(a);
-        else if (cmd == "character-vrchat") cmd_character_vrchat(a);
+        else if (cmd == "character-vrchat") has(a, "unity-project") ? cmd_character_vrchat_unity(a) : cmd_character_vrchat(a);
         else if (cmd == "keys") cmd_keys(a);
         else if (cmd == "character") cmd_character(a, std::move(key_flags), std::move(env_key));
         else if (cmd == "character-export") cmd_character_export(a);

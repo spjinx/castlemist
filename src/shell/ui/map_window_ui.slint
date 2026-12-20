@@ -1,0 +1,466 @@
+// The Map window as the shell draws it: everything around the world view.
+//
+// The view itself is the classic Map window's Direct3D 11 surface, a bare native
+// child placed over `host` (shell_tools_map.cpp). Each control is one entry of
+// `controls`, indexed by MapCtl, which numbers them as
+// castlemist/ui/shell_map_window.h (MapControl) does. C++ reads each entry off the
+// classic control it stands for, and every click goes back to that control, so the
+// behaviour (the saved Fog setting, Shader and In-game excluding each other, Walk
+// needing collision, the walk-mode mouse rule) is the classic window's own.
+//
+// Nothing here may be drawn over the native view (it would be hidden): the
+// toolbar, the warnings pane and the status lines all sit around `host`.
+//
+// MapPrompt is Tools > Map Window...: the fileId prompt.
+
+import { Theme, Glyph } from "theme.slint";
+import { ScrollThumb, ProgressBar } from "widgets.slint";
+import { ToolButton, ToolSep, VGlyph } from "viewer.slint";
+
+export { Theme }
+
+export struct MapItem {
+    label: string,
+    enabled: bool,
+    checked: bool,
+    text: string,
+}
+
+// Control ids: castlemist/ui/shell_map_window.h, enum MapControl, in the same order.
+export global MapCtl {
+    out property <int> walk: 0;
+    out property <int> fly: 1;
+    out property <int> reset-view: 2;
+    out property <int> shade-geometry: 3;
+    out property <int> shade-materials: 4;
+    out property <int> shade-shader: 5;
+    out property <int> shade-in-game: 6;
+    out property <int> fog: 7;
+    out property <int> motion: 8;
+    out property <int> sky: 9;
+    out property <int> sky-approx: 10;
+    out property <int> terrain: 11;
+    out property <int> props: 12;
+    out property <int> collision: 13;
+    out property <int> water: 14;
+    out property <int> foliage: 15;
+    out property <int> foliage-colliders: 16;
+    out property <int> foliage-all: 17;
+    out property <int> warnings: 18;
+    out property <int> warnings-text: 19;
+    out property <int> status: 20;
+    out property <int> help: 21;
+    out property <int> count: 22;
+}
+
+// A group of toolbar buttons in one outline: a choice of one, or a set of switches.
+component Group inherits Rectangle {
+    border-radius: Theme.radius;
+    border-width: 1px;
+    border-color: Theme.hairline;
+    width: row.preferred-width;
+    height: 28px;
+    row := HorizontalLayout {
+        padding: 0;
+        @children
+    }
+}
+
+// A small caption before a group ("Look", "Layers").
+component Caption inherits Text {
+    color: Theme.muted;
+    font-size: Theme.small;
+    font-weight: 600;
+    vertical-alignment: center;
+}
+
+component ToolRow inherits Rectangle {
+    height: 40px;
+    background: Theme.panel;
+    clip: true;
+    Rectangle { y: parent.height - 1px; height: 1px; background: Theme.hairline; }
+    HorizontalLayout {
+        padding-left: 10px;
+        padding-right: 10px;
+        padding-top: 6px;
+        padding-bottom: 6px;
+        spacing: 4px;
+        @children
+    }
+}
+
+export component MapWindow inherits Window {
+    in property <string> caption: "Map Window";   // "Map Window - 192711", as the classic title
+    title: root.caption;
+    preferred-width: 1280px;
+    preferred-height: 820px;
+    min-width: 900px;
+    min-height: 480px;
+    background: Theme.bg;
+    default-font-family: Theme.font;
+    default-font-size: Theme.body;
+
+    in property <[MapItem]> controls;
+    in property <bool> map-open;            // a map's view exists
+    in property <string> heading;           // "Map 192711"
+    in property <string> status-head;       // the classic status line's first part: what loaded
+    in property <string> status-rest;       // its other parts
+    in property <string> stage;             // what is loading, or what loaded
+    in property <bool> loading;
+    in property <bool> failed;
+    in property <float> progress: -1;
+    in property <[string]> warnings;        // the warnings pane, one line each
+    in property <int> warning-count;
+    in property <string> keys;              // the keys line
+    callback click(int);
+
+    // Where the native view goes, in window coordinates.
+    out property <length> host-x: host.absolute-position.x;
+    out property <length> host-y: host.absolute-position.y;
+    out property <length> host-w: host.width;
+    out property <length> host-h: host.height;
+
+    property <bool> warnings-shown: root.controls.length > MapCtl.warnings && root.controls[MapCtl.warnings].checked;
+
+    VerticalLayout {
+        // Row 1: how to move, and the look.
+        ToolRow {
+            Group {
+                for id in [MapCtl.walk, MapCtl.fly] : ToolButton {
+                    text: root.controls[id].label;
+                    checked: root.controls[id].checked;
+                    enabled: root.controls[id].enabled;
+                    tip: id == MapCtl.walk ? "Walk on the map's collision (Tab switches)" : "Fly freely (Tab switches)";
+                    clicked => { root.click(id); }
+                }
+            }
+            ToolButton {
+                glyph: VGlyph.reset;
+                text: root.controls[MapCtl.reset-view].label;
+                enabled: root.controls[MapCtl.reset-view].enabled;
+                tip: "Frame the whole map (F)";
+                clicked => { root.click(MapCtl.reset-view); }
+            }
+            ToolSep { }
+            Caption { text: "Look"; }
+            Group {
+                for id in [MapCtl.shade-geometry, MapCtl.shade-materials, MapCtl.shade-shader, MapCtl.shade-in-game] : ToolButton {
+                    text: root.controls[id].label;
+                    checked: root.controls[id].checked;
+                    enabled: root.controls[id].enabled;
+                    clicked => { root.click(id); }
+                }
+            }
+            ToolSep { }
+            for id in [MapCtl.fog, MapCtl.motion] : ToolButton {
+                text: root.controls[id].label;
+                checked: root.controls[id].checked;
+                enabled: root.controls[id].enabled;
+                clicked => { root.click(id); }
+            }
+            ToolButton {
+                // "Sky: Day": each click takes the next of Day, Night and Off.
+                text: root.controls[MapCtl.sky].text != "" ? root.controls[MapCtl.sky].text : root.controls[MapCtl.sky].label;
+                enabled: root.controls[MapCtl.sky].enabled;
+                tip: "Sky: the next of Day, Night and Off";
+                clicked => { root.click(MapCtl.sky); }
+            }
+            ToolButton {
+                text: root.controls[MapCtl.sky-approx].label;
+                checked: root.controls[MapCtl.sky-approx].checked;
+                enabled: root.controls[MapCtl.sky-approx].enabled;
+                clicked => { root.click(MapCtl.sky-approx); }
+            }
+            Rectangle { horizontal-stretch: 1; }
+            Text {
+                text: root.heading;
+                color: Theme.muted;
+                font-size: Theme.small;
+                vertical-alignment: center;
+            }
+        }
+        // Row 2: what is drawn.
+        ToolRow {
+            Caption { text: "Layers"; }
+            for id in [MapCtl.terrain, MapCtl.props, MapCtl.collision, MapCtl.water] : ToolButton {
+                text: root.controls[id].label;
+                checked: root.controls[id].checked;
+                enabled: root.controls[id].enabled;
+                clicked => { root.click(id); }
+            }
+            ToolSep { }
+            ToolButton {
+                text: root.controls[MapCtl.foliage].label;
+                checked: root.controls[MapCtl.foliage].checked;
+                enabled: root.controls[MapCtl.foliage].enabled;
+                tip: "Foliage on or off";
+                clicked => { root.click(MapCtl.foliage); }
+            }
+            // Which foliage: only what has collision, or all of it.
+            Group {
+                for id in [MapCtl.foliage-colliders, MapCtl.foliage-all] : ToolButton {
+                    text: root.controls[id].label;
+                    checked: root.controls[id].checked;
+                    enabled: root.controls[id].enabled;
+                    tip: id == MapCtl.foliage-colliders ? "Foliage with collision only" : "All foliage";
+                    clicked => { root.click(id); }
+                }
+            }
+            Rectangle { horizontal-stretch: 1; }
+            ToolButton {
+                glyph: Glyph.info;
+                text: root.failed ? "Error" : root.warning-count == 0 ? "Warnings" : root.warning-count == 1 ? "1 warning" : root.warning-count + " warnings";
+                checked: root.controls[MapCtl.warnings].checked;
+                enabled: root.controls[MapCtl.warnings].enabled;
+                tip: "Show or hide the warnings pane";
+                clicked => { root.click(MapCtl.warnings); }
+            }
+        }
+
+        // The world view's place. What is drawn here shows only until the view is placed.
+        host := Rectangle {
+            vertical-stretch: 1;
+            background: #000000;
+            Text {
+                x: 24px;
+                width: parent.width - 48px;
+                text: root.failed ? "The map could not be loaded. The reason is in the warnings pane." : root.map-open ? root.stage : "No map is open.";
+                color: Theme.muted;
+                font-size: Theme.body;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+                wrap: word-wrap;
+            }
+        }
+
+        // The warnings pane (the Warnings switch): the classic pane's lines.
+        if root.warnings-shown : Rectangle {
+            height: 148px;
+            background: Theme.panel;
+            Rectangle { y: 0; height: 1px; background: Theme.hairline; }
+            VerticalLayout {
+                padding-top: 1px;
+                HorizontalLayout {
+                    height: 28px;
+                    padding-left: 12px;
+                    padding-right: 12px;
+                    Text {
+                        text: root.failed ? "Load error" : root.warning-count == 0 ? "Warnings" : "Warnings (" + root.warning-count + ")";
+                        color: root.failed ? Theme.warning : Theme.text;
+                        font-size: Theme.small;
+                        font-weight: 600;
+                        vertical-alignment: center;
+                    }
+                }
+                Rectangle {
+                    vertical-stretch: 1;
+                    clip: true;
+                    flick := Flickable {
+                        content-height: lines.preferred-height + 8px;
+                        lines := VerticalLayout {
+                            width: parent.width;
+                            padding-left: 12px;
+                            padding-right: 16px;
+                            spacing: 2px;
+                            alignment: start;
+                            for line in root.warnings : TextInput {
+                                // Selectable and copyable (drag, then Ctrl+C).
+                                read-only: true;
+                                single-line: false;
+                                wrap: word-wrap;
+                                text: line;
+                                color: root.failed ? Theme.warning : Theme.text;
+                                font-size: Theme.small;
+                            }
+                        }
+                    }
+                    ScrollThumb {
+                        x: parent.width - self.width - 1px;
+                        height: parent.height;
+                        content-y <=> flick.content-y;
+                        content-height: flick.content-height;
+                        visible-height: flick.height;
+                    }
+                }
+            }
+        }
+
+        // The keys line.
+        Rectangle {
+            height: 24px;
+            background: Theme.panel;
+            Rectangle { y: 0; height: 1px; background: Theme.hairline; }
+            HorizontalLayout {
+                padding-left: 12px;
+                padding-right: 12px;
+                spacing: 8px;
+                Text { text: Glyph.keyboard; font-family: Theme.icons; font-size: 12px; color: Theme.muted; vertical-alignment: center; }
+                Text { horizontal-stretch: 1; text: root.keys; color: Theme.muted; font-size: Theme.small; vertical-alignment: center; overflow: elide; }
+            }
+        }
+
+        // The status line: what is loading (with its progress) and what loaded, then the
+        // rest of the classic line on two rows of its own. Their height is fixed: the
+        // line changes with every frame, and the view above must not move with it.
+        Rectangle {
+            height: 64px;
+            background: Theme.panel;
+            Rectangle { y: 0; height: 1px; background: Theme.hairline; }
+            VerticalLayout {
+                padding-left: 12px;
+                padding-right: 12px;
+                padding-top: 5px;
+                padding-bottom: 6px;
+                spacing: 2px;
+                HorizontalLayout {
+                    height: 20px;
+                    spacing: 12px;
+                    if root.loading || root.failed : HorizontalLayout {
+                        spacing: 8px;
+                        Text {
+                            text: root.failed ? "Load failed" : root.stage;
+                            color: root.failed ? Theme.warning : Theme.accent;
+                            font-size: Theme.small;
+                            font-weight: 600;
+                            vertical-alignment: center;
+                        }
+                        if root.loading : VerticalLayout {
+                            alignment: center;
+                            ProgressBar { progress: root.progress; }
+                        }
+                    }
+                    Text {
+                        horizontal-stretch: 1;
+                        text: root.status-head;
+                        color: Theme.text;
+                        font-size: Theme.small;
+                        vertical-alignment: center;
+                        overflow: elide;
+                    }
+                }
+                Rectangle {
+                    vertical-stretch: 1;
+                    clip: true;
+                    Text {
+                        x: 0;
+                        y: 0;
+                        width: parent.width;
+                        text: root.status-rest;
+                        color: Theme.muted;
+                        font-size: Theme.small;
+                        wrap: word-wrap;
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ------------------------------------------------------------------ prompt --
+
+component DialogButton inherits Rectangle {
+    in property <string> text;
+    in property <bool> primary;
+    in property <bool> enabled: true;
+    callback clicked;
+    height: 30px;
+    width: max(84px, label.preferred-width + 28px);
+    border-radius: Theme.radius;
+    border-width: root.primary ? 0px : 1px;
+    border-color: Theme.hairline;
+    background: !root.enabled ? Theme.raised : root.primary ? (touch.has-hover ? Theme.accent.brighter(10%) : Theme.accent) : touch.has-hover ? Theme.raised : transparent;
+    animate background { duration: Theme.fade; }
+    accessible-role: button;
+    accessible-label: root.text;
+    accessible-enabled: root.enabled;
+    accessible-action-default => { if root.enabled { root.clicked(); } }
+    label := Text {
+        text: root.text;
+        color: !root.enabled ? Theme.muted : root.primary ? #0b1020 : Theme.text;
+        font-size: Theme.body;
+        font-weight: root.primary ? 600 : 400;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+    touch := TouchArea {
+        enabled: root.enabled;
+        clicked => { root.clicked(); }
+    }
+}
+
+export component MapPrompt inherits Window {
+    title: "Map Window";
+    width: 420px;
+    height: 176px;
+    background: Theme.panel;
+    default-font-family: Theme.font;
+    default-font-size: Theme.body;
+
+    in-out property <string> value <=> input.text;
+    in property <bool> valid;            // the text is a map fileId (C++: parse_map_file_id)
+    in property <string> error;          // shown after a refused Open
+    callback edited(string);
+    callback accepted(string);
+    callback cancelled;
+    public function focus-input() { input.focus(); input.select-all(); }
+
+    forward-focus: input;
+
+    VerticalLayout {
+        padding: 16px;
+        spacing: 8px;
+        Text { text: "Open a map in the Map Window"; color: Theme.text; font-size: Theme.title; font-weight: 600; }
+        Text {
+            text: "Map fileId (e.g. 192711 Queensdale, 191000 Lion's Arch)";
+            color: Theme.muted;
+            font-size: Theme.small;
+        }
+        Rectangle {
+            height: 32px;
+            border-radius: Theme.radius;
+            border-width: 1px;
+            border-color: root.error != "" ? Theme.warning : input.has-focus ? Theme.accent : Theme.hairline;
+            background: Theme.bg;
+            animate border-color { duration: Theme.fade; }
+            TouchArea {
+                mouse-cursor: MouseCursor.text;
+                clicked => { input.focus(); }
+            }
+            input := TextInput {
+                x: 10px;
+                width: parent.width - 20px;
+                height: parent.height;
+                color: Theme.text;
+                font-size: Theme.body;
+                vertical-alignment: center;
+                input-type: number;
+                selection-background-color: Theme.accent.with-alpha(0.35);
+                selection-foreground-color: Theme.text;
+                accessible-role: text-input;
+                accessible-label: "Map fileId";
+                edited => { root.edited(self.text); }
+                accepted => { root.accepted(self.text); }
+                key-pressed(e) => {
+                    if e.text == Key.Escape {
+                        root.cancelled();
+                        return accept;
+                    }
+                    reject
+                }
+            }
+        }
+        Text {
+            height: 16px;
+            text: root.error;
+            color: Theme.warning;
+            font-size: Theme.small;
+            overflow: elide;
+        }
+        HorizontalLayout {
+            spacing: 8px;
+            alignment: end;
+            DialogButton { text: "Cancel"; clicked => { root.cancelled(); } }
+            DialogButton { text: "Open"; primary: true; enabled: root.valid; clicked => { root.accepted(input.text); } }
+        }
+    }
+}

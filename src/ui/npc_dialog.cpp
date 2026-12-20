@@ -3,6 +3,7 @@
 ///        show a body's animation clips, open its model, export an NPC to glb.
 
 #include "detail/app_state.h"
+#include "detail/unity_export.h"
 
 #include <shlobj.h>
 
@@ -22,6 +23,7 @@
 #include "castlemist/npc/catalogue.h"
 #include "castlemist/npc/export.h"
 #include "castlemist/npc/tokens.h"
+#include "castlemist/ui/shell_tools.h"
 
 namespace castlemist::ui {
 namespace {
@@ -32,7 +34,7 @@ constexpr UINT WM_APP_NPC_BUILT = WM_APP + 30;  // lParam: BuildResult* (owned b
 constexpr UINT WM_APP_NPC_NAMES = WM_APP + 31;  // lParam: NamesResult* (owned by the receiver)
 constexpr int ID_NPC_FILTER = 2200, ID_NPC_CREATURES = 2201, ID_NPC_LIST = 2202, ID_NPC_CLIPS = 2203;
 constexpr UINT_PTR ID_NPC_SHOW_CLIPS = 2204, ID_NPC_OPEN_MODEL = 2205, ID_NPC_EXPORT = 2206, ID_NPC_CLOSE = 2207,
-                ID_NPC_FETCH_NAMES = 2208;
+                ID_NPC_FETCH_NAMES = 2208, ID_NPC_UNITY = 2209;
 
 struct BuildResult {
     unsigned generation = 0;
@@ -316,7 +318,19 @@ void export_selected() {
     npc::ExportResult r = npc::export_npc(g_app->data_gw2, *n, std::filesystem::path(folder));
     SetCursor(old);
     set_status((r.ok ? L"Exported to " : L"Export failed: ") + r.folder.wstring() + L" (" + std::to_wstring(r.files.size()) +
-               L" files, " + std::to_wstring(r.notes.size()) + L" notes)");
+               L" files, " + std::to_wstring(r.notes.size()) + L" notes)" +
+               (r.missingTextures.empty() ? std::wstring{} :
+                L" " + utf8_to_wide(exportgltf::texture_issue_summary(r.missingTextures)) + L" See manifest.json."));
+}
+
+// Export to Unity...: the NPC as the Unity importer's folder in the Unity project (unity_export.h).
+void export_unity_selected() {
+    const npc::NpcRecord* n = current_npc();
+    if (!n) return;
+    if (!g_app->dat_loaded) { set_status(L"Open Gw2.dat first - the models come from it."); return; }
+    export_unity_npc(g_wnd, *n, g_app->data_gw2.file_info.file_path, [](bool, const std::string& status) {
+        if (g_wnd) set_status(utf8_to_wide(status));
+    });
 }
 
 LRESULT on_notify(NMHDR* h) {
@@ -338,6 +352,7 @@ LRESULT CALLBACK NpcWndProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) {
         case ID_NPC_SHOW_CLIPS: show_clips(); return 0;
         case ID_NPC_OPEN_MODEL: open_model(); return 0;
         case ID_NPC_EXPORT: export_selected(); return 0;
+        case ID_NPC_UNITY: export_unity_selected(); return 0;
         case ID_NPC_FETCH_NAMES: fetch_names(); return 0;
         case ID_NPC_CLOSE: DestroyWindow(hwnd); return 0;
         }
@@ -378,6 +393,7 @@ bool open_npc_body(uint32_t npcId) {
 }
 
 void open_npc_catalogue(HWND owner) {
+    if (const auto& open = shell::tool_openers().npc) return open(owner);   // the shell draws its own
     if (g_wnd) { SetForegroundWindow(g_wnd); return; }
     static bool registered = false;
     if (!registered) {
@@ -432,7 +448,8 @@ void open_npc_catalogue(HWND owner) {
     mk(L"BUTTON", L"Show clips", BS_PUSHBUTTON, 10, 524, 100, 28, ID_NPC_SHOW_CLIPS);
     mk(L"BUTTON", L"Open model", BS_PUSHBUTTON, 115, 524, 100, 28, ID_NPC_OPEN_MODEL);
     mk(L"BUTTON", L"Export...", BS_PUSHBUTTON, 220, 524, 100, 28, ID_NPC_EXPORT);
-    mk(L"BUTTON", L"Fetch names (GW2 API)", BS_PUSHBUTTON, 325, 524, 170, 28, ID_NPC_FETCH_NAMES);
+    mk(L"BUTTON", L"Export to Unity...", BS_PUSHBUTTON, 325, 524, 130, 28, ID_NPC_UNITY);
+    mk(L"BUTTON", L"Fetch names (GW2 API)", BS_PUSHBUTTON, 460, 524, 170, 28, ID_NPC_FETCH_NAMES);
     mk(L"BUTTON", L"Close", BS_PUSHBUTTON, 810, 524, 80, 28, ID_NPC_CLOSE);
     g_status = mk(L"STATIC", L"", SS_LEFT, 10, 566, 880, 20, 0);
 

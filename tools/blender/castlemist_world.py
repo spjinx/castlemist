@@ -13,6 +13,9 @@ Commands run in order, in one Blender session:
                                   Then the manifest's fbx fields are set to the .fbx
                                   files present (TO_FBX_MANIFEST fbxSet=<n>), as
                                   gw2dat_cli world-fbx does, so Unity can import
+    --to-fbx-file <file.glb>      that one .glb to a .fbx beside it, always (the Unity
+                                  export names each file it wrote; nothing else in the
+                                  folder is touched). Prints TO_FBX_FAIL on a failure.
     --import <exportDir> [--no-colliders] [--no-dark-decal] [--scale 1.0] [--verify]
                          [--save <file.blend>]
                                   builds the scene (spec D6 "Blender"), see import_world();
@@ -61,6 +64,7 @@ shared pool (../../textures/<fileId>.png) and a cell's at its own PNGs, the file
 already in the folder. Unity's importer builds its materials from materials.json
 (spec D6) and only needs the FBX for geometry, rig and clips.
 """
+import hashlib
 import json
 import math
 import os
@@ -70,6 +74,7 @@ import sys
 import time
 
 import bpy
+from io_scene_fbx import parse_fbx
 from mathutils import Matrix, Quaternion, Vector
 from mathutils.kdtree import KDTree
 
@@ -644,16 +649,62 @@ def glb_to_fbx(src, out):
     tmp = out[:-4] + FBX_TMP_SUFFIX
     try:
         _glb_to_fbx(src, tmp)
+        validate_fbx_image_links(tmp)
         os.replace(tmp, out)
     finally:
         if os.path.exists(tmp):
             os.remove(tmp)
 
 
+def validate_fbx_image_links(path):
+    """Read the links actually written by the exporter. A directory is not an image."""
+    root, _version = parse_fbx.parse(path)
+    objects = next(e for e in root.elems if e.id == b"Objects")
+    links = set()
+    for obj in objects.elems:
+        if obj.id not in (b"Texture", b"Video"):
+            continue
+        fields = {e.id: e.props[0] for e in obj.elems
+                  if e.id in (b"RelativeFilename", b"FileName", b"Filename")}
+        relative = fields.get(b"RelativeFilename")
+        link = relative or fields.get(b"FileName") or fields.get(b"Filename")
+        if not link:
+            raise ValueError("FBX image has no file path")
+        image = os.path.normpath(os.path.join(os.path.dirname(path), os.fsdecode(link)))
+        if not os.path.isfile(image):
+            raise ValueError("FBX image is missing or is a folder: " + image)
+        links.add(os.path.normcase(image))
+    return len(links)
+
+
+def externalize_packed_images(src):
+    # The glTF importer packs embedded images with no file path. Give those
+    # images a real file so the FBX has links that also work outside Blender.
+    folder = os.path.join(os.path.dirname(src), "FBX_Images")
+    for image in bpy.data.images:
+        if not image.packed_file:
+            continue
+        data = image.packed_file.data
+        name = hashlib.sha256(data).hexdigest() + "." + image.file_format.lower()
+        os.makedirs(folder, exist_ok=True)
+        path = os.path.join(folder, name)
+        if not os.path.isfile(path):
+            tmp = path + TMP_MARK + str(os.getpid())
+            try:
+                with open(tmp, "wb") as f:
+                    f.write(data)
+                os.replace(tmp, path)
+            finally:
+                if os.path.exists(tmp):
+                    os.remove(tmp)
+        image.filepath_raw = path
+
+
 def _glb_to_fbx(src, out):
     empty_scene()
     import_gltf(src)
     bake_objects(list(bpy.context.scene.objects))
+    externalize_packed_images(src)
     bpy.ops.export_scene.fbx(
         filepath=out,
         use_selection=False,
@@ -689,10 +740,15 @@ def to_fbx(export_dir):
                 continue
             src = os.path.join(dirpath, f)
             out = os.path.splitext(src)[0] + ".fbx"
-            if os.path.exists(out) and os.path.getmtime(out) >= os.path.getmtime(src):
-                skipped += 1
-                continue
             try:
+                if os.path.isfile(out) and os.path.getmtime(out) >= os.path.getmtime(src):
+                    try:
+                        validate_fbx_image_links(out)
+                    except Exception as e:
+                        print("TO_FBX_RETRY %s: %s" % (out, e))
+                    else:
+                        skipped += 1
+                        continue
                 glb_to_fbx(src, out)
                 done += 1
             except Exception as e:  # one bad file never stops the session
@@ -703,6 +759,19 @@ def to_fbx(export_dir):
     if n is not None:
         print("TO_FBX_MANIFEST fbxSet=%d" % n)
     return failed == 0
+
+
+def to_fbx_file(src):
+    """One named .glb to the .fbx beside it (--to-fbx-file)."""
+    try:
+        if not src.lower().endswith(".glb") or not os.path.isfile(src):
+            raise ValueError("not a .glb file")
+        glb_to_fbx(src, os.path.splitext(src)[0] + ".fbx")
+        print("TO_FBX_FILE %s" % src)
+        return True
+    except Exception as e:
+        print("TO_FBX_FAIL %s: %s: %s" % (src, type(e).__name__, e))
+        return False
 
 
 def set_manifest_fbx(export_dir):
@@ -1557,10 +1626,13 @@ def main():
     i = 0
     while i < len(args):
         cmd = args[i]
-        if cmd in ("--to-fbx", "--check-probe", "--check-skinned-probe", "--import") and i + 1 >= len(args):
+        if cmd in ("--to-fbx", "--to-fbx-file", "--check-probe", "--check-skinned-probe", "--import") and i + 1 >= len(args):
             raise SystemExit(cmd + " needs a path")
         if cmd == "--to-fbx":
             ok = to_fbx(args[i + 1]) and ok
+            i += 2
+        elif cmd == "--to-fbx-file":
+            ok = to_fbx_file(args[i + 1]) and ok
             i += 2
         elif cmd == "--check-probe":
             ok = check_probe(args[i + 1]) and ok

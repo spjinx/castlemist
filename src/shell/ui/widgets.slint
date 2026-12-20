@@ -1,0 +1,303 @@
+// Small building blocks drawn from Slint's base elements only, so that no
+// std-widgets style (Fluent, Material, ...) shows through: the scroll bar,
+// badge, icon button, search box, splitter, progress bar, menu button and
+// chip all use the Theme palette.
+
+import { Theme, Glyph } from "theme.slint";
+
+// A thin overlay scroll bar for any Flickable-like view. Bind content-y both ways
+// and give it the content and visible heights; it hides when nothing scrolls.
+export component ScrollThumb inherits Rectangle {
+    in-out property <length> content-y;          // <= 0, as Flickable has it
+    in property <length> content-height;
+    in property <length> visible-height;
+    property <length> range: max(0px, self.content-height - self.visible-height);
+    property <float> ratio: self.content-height > 0 ? min(1, self.visible-height / self.content-height) : 1;
+    property <length> thumb-h: max(24px, self.height * self.ratio);
+    property <length> track: self.height - self.thumb-h;
+    property <length> drag-start-y;
+    property <length> drag-start-content;
+
+    width: 10px;
+    visible: self.range > 0;
+
+
+    thumb := Rectangle {
+        x: (parent.width - self.width) / 2;
+        width: area.has-hover || area.pressed ? 8px : 5px;
+        height: root.thumb-h;
+        y: root.range > 0 ? root.track * (-root.content-y / root.range) : 0;
+        border-radius: self.width / 2;
+        background: area.pressed ? Theme.accent : area.has-hover ? Theme.thumb-hover : Theme.thumb;
+        animate width, background { duration: Theme.fade; easing: ease-out; }
+    }
+
+    area := TouchArea {
+
+        pointer-event(e) => {
+            if e.kind == PointerEventKind.down && e.button == PointerEventButton.left {
+                // A press off the thumb jumps there first, then drags from it.
+                if self.mouse-y < thumb.y || self.mouse-y > thumb.y + thumb.height {
+                    root.content-y = -clamp((self.mouse-y - root.thumb-h / 2) / max(1px, root.track), 0, 1) * root.range;
+                }
+                root.drag-start-y = self.mouse-y;
+                root.drag-start-content = root.content-y;
+            }
+        }
+        moved => {
+            if self.pressed && root.track > 0 {
+                root.content-y = clamp(root.drag-start-content - (self.mouse-y - root.drag-start-y) / root.track * root.range,
+                                       -root.range, 0px);
+            }
+        }
+    }
+}
+
+export component Badge inherits Rectangle {
+    in property <string> text;
+    in property <int> cat;
+    property <color> tone: Theme.cat-color(root.cat);
+    height: 18px;
+    width: label.preferred-width + 12px;
+    border-radius: Theme.badge-radius;
+    background: self.tone.with-alpha(0.16);
+    label := Text {
+        text: root.text;
+        color: root.tone.brighter(15%);
+        font-size: Theme.small;
+        font-weight: 600;
+        vertical-alignment: center;
+        horizontal-alignment: center;
+    }
+}
+
+// A text button for the menu bar (File, View, Tools, Help) and the header's
+// actions: `clicked` gives its bottom-left corner in window coordinates, where
+// the native popup menu opens.
+export component TextButton inherits Rectangle {
+    in property <string> text;
+    in property <string> glyph;
+    in property <bool> enabled: true;
+    in property <bool> active;
+    in property <string> tip;
+    callback clicked(length, length);
+    height: 28px;
+    width: row.preferred-width;
+    border-radius: Theme.radius;
+    background: root.active ? Theme.selected : !root.enabled ? transparent : touch.pressed ? Theme.raised.brighter(10%) : touch.has-hover ? Theme.raised : transparent;
+    animate background { duration: Theme.fade; }
+    accessible-role: button;
+    accessible-label: root.tip != "" ? root.tip : root.text;
+    accessible-enabled: root.enabled;
+    accessible-action-default => { if root.enabled { root.clicked(root.absolute-position.x, root.absolute-position.y + root.height); } }
+    row := HorizontalLayout {
+        padding-left: 10px;
+        padding-right: 10px;
+        spacing: 6px;
+        if root.glyph != "" : Text {
+            text: root.glyph;
+            font-family: Theme.icons;
+            font-size: 12px;
+            color: root.enabled ? Theme.muted : Theme.hairline.brighter(30%);
+            vertical-alignment: center;
+        }
+        Text {
+            text: root.text;
+            color: root.enabled ? (root.active ? Theme.accent : Theme.text) : Theme.muted;
+            font-size: Theme.body;
+            vertical-alignment: center;
+        }
+    }
+    touch := TouchArea {
+        enabled: root.enabled;
+        clicked => { root.clicked(root.absolute-position.x, root.absolute-position.y + root.height); }
+    }
+}
+
+// A filter chip: its name, the current choice, and a highlight when it restricts.
+export component Chip inherits Rectangle {
+    in property <string> label;
+    in property <string> value;
+    in property <bool> active;
+    in property <bool> enabled: true;
+    callback clicked(length, length);
+    height: 26px;
+    width: row.preferred-width;
+    border-radius: 13px;
+    border-width: 1px;
+    border-color: root.active ? Theme.accent : Theme.hairline;
+    background: root.active ? Theme.selected : touch.has-hover && root.enabled ? Theme.raised : transparent;
+    opacity: root.enabled ? 1 : 0.5;
+    animate background, border-color { duration: Theme.fade; }
+    accessible-role: button;
+    accessible-label: root.label + ": " + root.value;
+    accessible-enabled: root.enabled;
+    accessible-action-default => { if root.enabled { root.clicked(root.absolute-position.x, root.absolute-position.y + root.height); } }
+    row := HorizontalLayout {
+        padding-left: 10px;
+        padding-right: 10px;
+        spacing: 4px;
+        Text { text: root.label + ":"; color: Theme.muted; font-size: Theme.small; vertical-alignment: center; }
+        Text { text: root.value; color: root.active ? Theme.accent : Theme.text; font-size: Theme.small; vertical-alignment: center; }
+        Text { text: Glyph.chevron-down; font-family: Theme.icons; font-size: 8px; color: Theme.muted; vertical-alignment: center; }
+    }
+    touch := TouchArea {
+        enabled: root.enabled;
+        clicked => { root.clicked(root.absolute-position.x, root.absolute-position.y + root.height); }
+    }
+}
+
+export component IconButton inherits Rectangle {
+    in property <string> glyph;
+    in property <bool> enabled: true;
+    in property <string> tip;
+    callback clicked;
+    width: 30px;
+    height: 30px;
+    border-radius: Theme.radius;
+    background: !root.enabled ? transparent : touch.pressed ? Theme.raised.brighter(10%) : touch.has-hover ? Theme.raised : transparent;
+    animate background { duration: Theme.fade; }
+    accessible-role: button;
+    accessible-label: root.tip;
+    accessible-enabled: root.enabled;
+    accessible-action-default => { if root.enabled { root.clicked(); } }
+    Text {
+        text: root.glyph;
+        font-family: Theme.icons;
+        font-size: 14px;
+        color: root.enabled ? (touch.has-hover ? Theme.text : Theme.muted) : Theme.hairline.brighter(30%);
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+    touch := TouchArea {
+        enabled: root.enabled;
+        clicked => { root.clicked(); }
+    }
+}
+
+// The single search box: an icon, a borderless TextInput, a placeholder and a
+// clear button. Escape clears. The focus ring is the accent hairline.
+export component SearchBox inherits Rectangle {
+    in-out property <string> text <=> input.text;
+    in property <string> placeholder: "Search names and ids";
+    callback edited(string);
+    // Sees every key before the box does (the command bar's arrows, Enter and Tab).
+    callback key(KeyEvent) -> EventResult;
+    public function focus-input() { input.focus(); }
+    // Focus with the caret at byte @offset of the text.
+    public function focus-at(offset: int) { input.focus(); input.set-selection-offsets(offset, offset); }
+    public function clear() { input.text = ""; root.edited(""); }
+
+    height: 32px;
+    border-radius: Theme.radius;
+    background: input.has-focus ? Theme.bg : Theme.raised;
+    border-width: 1px;
+    border-color: input.has-focus ? Theme.accent : (hover.has-hover ? Theme.hairline.brighter(25%) : Theme.hairline);
+    animate border-color, background { duration: Theme.fade; }
+
+    hover := TouchArea {
+        mouse-cursor: MouseCursor.text;
+        clicked => { input.focus(); }
+    }
+
+    HorizontalLayout {
+        padding-left: 10px;
+        padding-right: 4px;
+        spacing: 8px;
+        Text {
+            text: Glyph.search;
+            font-family: Theme.icons;
+            font-size: 13px;
+            color: input.has-focus ? Theme.accent : Theme.muted;
+            vertical-alignment: center;
+        }
+        Rectangle {
+            horizontal-stretch: 1;
+            Text {
+                x: 0;
+                width: parent.width;
+                height: parent.height;
+                text: root.placeholder;
+                visible: input.text == "";
+                color: Theme.muted;
+                font-size: Theme.body;
+                vertical-alignment: center;
+            }
+            input := TextInput {
+                width: parent.width;
+                height: parent.height;
+                color: Theme.text;
+                font-size: Theme.body;
+                vertical-alignment: center;
+
+                selection-background-color: Theme.accent.with-alpha(0.35);
+                selection-foreground-color: Theme.text;
+                accessible-role: text-input;
+                accessible-label: "Search";
+                edited => { root.edited(self.text); }
+                key-pressed(e) => {
+                    if root.key(e) == EventResult.accept { return accept; }
+                    if e.text == Key.Escape {
+                        root.clear();
+                        return accept;
+                    }
+                    reject
+                }
+            }
+        }
+        IconButton {
+            y: 1px;
+            width: 26px;
+            height: 26px;
+            glyph: Glyph.dismiss;
+            tip: "Clear search";
+            visible: input.text != "";
+            clicked => { root.clear(); }
+        }
+    }
+}
+
+// A vertical splitter: a 1 px hairline with a 7 px grab zone. `dragged` reports the
+// drag distance from where the press started, in window coordinates (the splitter
+// itself moves while it is dragged), so the owner clamps its own width.
+export component Splitter inherits Rectangle {
+    callback drag-started;
+    callback dragged(length);
+    property <length> press-x;
+    width: 7px;
+    Rectangle {
+        x: (parent.width - self.width) / 2;
+        width: touch.pressed || touch.has-hover ? 2px : 1px;
+        background: touch.pressed ? Theme.accent : touch.has-hover ? Theme.accent.with-alpha(0.5) : Theme.hairline;
+        animate background { duration: Theme.fade; }
+    }
+    touch := TouchArea {
+        mouse-cursor: col-resize;
+        pointer-event(e) => {
+            if e.kind == PointerEventKind.down {
+                root.press-x = self.absolute-position.x + self.mouse-x;
+                root.drag-started();
+            }
+        }
+        moved => {
+            if self.pressed { root.dragged(self.absolute-position.x + self.mouse-x - root.press-x); }
+        }
+    }
+}
+
+// A slim determinate progress bar for the status bar.
+export component ProgressBar inherits Rectangle {
+    in property <float> progress;       // 0..1; < 0 = indeterminate
+    width: 120px;
+    height: 4px;
+    border-radius: 2px;
+    background: Theme.hairline;
+    clip: true;
+    Rectangle {
+        x: root.progress < 0 ? (parent.width - self.width) * 0.5 : 0;
+        width: root.progress < 0 ? parent.width * 0.35 : parent.width * clamp(root.progress, 0, 1);
+        border-radius: 2px;
+        background: Theme.accent;
+        animate width { duration: 200ms; easing: ease-out; }
+    }
+}

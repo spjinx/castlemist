@@ -259,6 +259,30 @@ Limits:
 - The text is only as resolvable as the strs record: packed records need keys the client captured.
 - The UI half is unverified by eye: nothing here launched castlemist.exe.
 
+## AMSP volume and pitch: what the numbers look like (2026-12-19)
+
+The script viewer applies a sound's `volume` and `pitch` (MetaSoundData DynamicParamData: type 0 a
+value, 1 random between two, 2 an envelope) when it plays one. Nothing in the template or in these
+notes gives their units, so the viewer reads volume as a linear gain and pitch as a playback-rate
+ratio, and says UNPROVEN. A census of every AMSP in the archive of 2026-12-16 (21,201 scripts that
+read, 133,494 sounds; a throwaway test over `read_sound_script`, not kept) supports that reading
+without proving it:
+
+- Volume runs 0 to 10; type 1 (random) 104,993, type 0 23,844, type 2 4,657. The common bounds are
+  1.00, 0.71, 0.63, 0.56, 0.50, 0.45, 0.40, 0.35, 0.32, 0.25 (e.g. 0.71 to 1.00 on 16,968 sounds):
+  linear amplitudes of whole decibel steps (-3 dB is 0.708, -6 dB 0.501), so a gain picked in dB
+  and stored linear.
+- Pitch runs 0 to 2; type 1 106,465, type 0 19,563, type 2 7,466. It centres on 1 (0.95 to 1.05 on
+  40,621 sounds, a fixed 1.00 on 13,193), with bounds near musical ratios (1.12 and 0.89 for two
+  semitones, 1.50, 0.75): a rate ratio, 1 the file's own. A ratio does not tell whether the engine
+  changes speed with pitch; the viewer resamples, so both change, as a rate does.
+- Every file entry's own `volume` (FileNameData) is 1.00 (570,627 entries); the script's own
+  `volume` is 1.00 on 20,314 scripts. The viewer multiplies both in (UNPROVEN that the engine does).
+
+The viewer's defaults: a fixed value starts the slider there; a random range or an envelope starts
+it in the middle of its range (an envelope's input is not decoded). A pitch of 0 or less starts at
+x1 and says it is not a rate.
+
 ## Not established
 
 - What the bank slot's `flags` bit 0x1 means.
@@ -267,3 +291,4 @@ Limits:
   Only that their bytes are high-entropy and carry no audio stream is shown.
 - Whether any shipped bank legitimately shares bytes between slots. None does in this dat (census:
   no overlapping slots), and the walk now refuses a slot that overlaps an earlier one.
+- The units of an AMSP sound's volume and pitch, and whether pitch changes the speed too (see above).

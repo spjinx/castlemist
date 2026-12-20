@@ -64,7 +64,9 @@ struct GameMatWorld {
     bool depthWrite = true;                   ///< shaderPassFlags & 0x40 clears it
     /// Per PS slot: a material texture by fileId (TextureCache, UNORM view),
     /// or one of the stand-ins (GameSamplerCPU::global: 1 grey light buffer,
-    /// 2 grey env cube, 3 white shadow map, 4 far depth). -1 = unbound.
+    /// 2 grey env cube, 3 white shadow map, 4 far depth), or for the water
+    /// one of the targets WorldView fills (5 scene depth, 6 scene colour
+    /// copy, 7 water reflection; draw_water). -1 = unbound.
     uint32_t texFile[16] = {};
     int8_t global[16];
     /// Per-draw textures that are neither a cached fileId nor a stand-in (a
@@ -82,6 +84,18 @@ struct GameMatWorld {
     /// The light pre-pass alpha-tests slot 0 (GameMaterial::prepassTextureCutout:
     /// a texture-sampling discard, not the stipple fade).
     bool cutout = false;
+    /// In-game animated props (map-game-look-plan.md §8): the effect's skinned
+    /// VS (GameMaterial::vsSkinDXBC, variant 1), its layout and cbuffer plan,
+    /// and where its `grbones` palette sits. `skinWanted` with a null `vsSkin`:
+    /// the trace had one and it failed to build here.
+    ID3D11VertexShader* vsSkin = nullptr;
+    ID3D11InputLayout* ilSkin = nullptr;
+    std::vector<uint8_t> vsSkinBase;
+    std::vector<Dyn> vsSkinDyn;
+    std::vector<GameUvScroll> vsSkinScroll;
+    int bonesOff = -1;   ///< grbones' byte offset in vsSkinBase
+    int bonesMax = 0;    ///< palette entries the shader declares (255 in every traced one)
+    bool skinWanted = false;
     bool ok = false;
     GameMatWorld() { for (auto& g : global) g = -1; }
 };
@@ -91,7 +105,13 @@ struct GameModelWorld {
     enum class State : uint8_t { NoData, Waiting, Ready, NoShader };
     std::shared_ptr<const ModelPreview> game;   ///< add(): gameMaterials + texture headers
     Microsoft::WRL::ComPtr<ID3D11Buffer> vb, ib;
-    struct Sub { uint32_t first = 0, count = 0, mat = 0; };
+    /// kind / bone: how the submesh follows an animated instance's pose
+    /// (game_mesh_skin_kind; bone = the Rigid submesh's bone, -1 otherwise).
+    struct Sub {
+        uint32_t first = 0, count = 0, mat = 0;
+        GameSkinKind kind = GameSkinKind::Static;
+        int bone = -1;
+    };
     /// Per LOD, one per non-empty mesh: lodSubs[0] is LOD0 (`indices`), lodSubs[k]
     /// each mesh's index set k clamped to the sets it has (mesh_bake.cpp flatten's
     /// packing, so the game pass and the Materials look agree on a LOD).
@@ -102,6 +122,14 @@ struct GameModelWorld {
     bool built = false;               ///< build() ran (Ready or NoShader)
     bool texturesSettled = false;     ///< every material texture Ready or Failed
     bool lightStandIn = false;
+    /// Animated instances (map-game-look-plan.md §8): the largest bone a
+    /// Smooth submesh drawn with its skinned VS indexes (-1: none), the
+    /// smallest palette those submeshes' shaders declare, whether one of
+    /// them failed to build its skinned VS (skinFailed), and whether one has
+    /// no skinned VS in its AMAT (skinUnskinned: the client then draws it
+    /// with variant 0, unskinned, BgfxShader_FindVsVariant's fallback).
+    int maxBone = -1, bonesMax = 0;
+    bool skinFailed = false, skinUnskinned = false;
 };
 
 /// Per-frame values of the GameDyn uniforms (16 floats each; the bgfx
@@ -169,11 +197,13 @@ public:
     /// (Re)creates the pre-pass targets at @p w x @p h; false on failure
     /// (the pass then binds the grey stand-in).
     bool resize_prepass(ID3D11Device* dev, int w, int h);
-    /// One instance of the light pre-pass: model, world, LOD.
+    /// One instance of the light pre-pass: model, world, LOD, and for an
+    /// animated instance its pose (pose_palette; null: static).
     struct PrepassInst {
         uint32_t m = 0;
         const Mat4* world = nullptr;
         int lod = 0;
+        const std::vector<float>* pose = nullptr;
     };
     /// The light pre-pass over the opaque submeshes of @p insts using @p dsv
     /// (cleared here): fills the light buffer the draws then bind at their
@@ -191,10 +221,53 @@ public:
                           const TextureCache& tex, ID3D11DepthStencilState* dss, size_t& tris, int lod = 0);
     /// Whether Ready model @p m has any blended submesh.
     bool has_blended(uint32_t m) const;
+    /// In-game animated props (map-game-look-plan.md §8): whether instances of
+    /// Ready model @p m posed with a @p bones-bone pose draw on their game
+    /// shaders. False when a Smooth submesh's skinned VS failed to build, or
+    /// indexes a bone past the pose or past its shader's palette; the caller
+    /// then keeps the Materials skinned pass for them.
+    bool can_animate(uint32_t m, size_t bones) const;
+    /// draw_instance for an animated instance posed by @p pose (pose_palette:
+    /// 16 floats per bone): a Smooth submesh with its material's skinned VS
+    /// and `grbones` = game_bone_palette(pose, world); a Rigid one with the
+    /// plain VS and World = game_rigid_world; a Static one, and a Smooth one
+    /// whose AMAT has no skinned VS (the client's variant-0 fallback, bind
+    /// pose), with the plain VS and @p world. Call can_animate first.
+    int draw_animated(ID3D11Device* dev, ID3D11DeviceContext* ctx, uint32_t m, const Mat4& world,
+                      const std::vector<float>& pose, bool blendedPass, const TextureCache& tex,
+                      ID3D11DepthStencilState* dss, ID3D11DepthStencilState* dssNoWrite, size_t& tris, int lod = 0);
+    /// Built models with a Smooth submesh whose skinned VS failed to build /
+    /// whose AMAT has none (cumulative since reset()).
+    int skin_models_failed() const { return skinFailed_; }
+    int skin_models_unskinned() const { return skinUnskinned_; }
     /// How many LODs Ready model @p m has (0 when it is not built).
     int lod_count(uint32_t m) const;
     /// Draw calls one instance of Ready model @p m costs at LOD @p lod (both passes).
     int draws_per_instance(uint32_t m, int lod) const;
+
+    /// The In-game water (map-game-look-plan.md §7): one slot apart from the
+    /// models and terrain, built from the water preset's game material @p c
+    /// (trace_water_game_material: the sampler at texture position j binds
+    /// @p texFileIds[j]; the engine roles 35 / 36 / 46 bind draw_water's
+    /// targets) over @p mesh, with its own GameWaterVtx input layout. NoShader
+    /// when the material fails to build or its VS reads an input other than
+    /// POSITION, NORMAL and COLOR.
+    void build_water(ID3D11Device* dev, const GameMaterial& c, const std::vector<uint32_t>& texFileIds,
+                     const GameWaterMesh& mesh, const GameVals& vals);
+    /// The water slot's state: NoData before build_water, Waiting until its
+    /// textures settle in @p tex, then Ready or NoShader.
+    GameModelWorld::State water_state(const TextureCache& tex);
+    /// Draws the Ready water with frame @p f (its ScreenDims as
+    /// game_water_screen_dims), the client-filled uniforms @p u and the
+    /// frame's scene depth (view depth / far), scene colour copy and
+    /// reflection (null: the stand-ins). Depth-tested; depth written unless
+    /// the material says not. Returns draw calls, adds triangles to @p tris.
+    int draw_water(ID3D11Device* dev, ID3D11DeviceContext* ctx, const GameFrame& f, const GameWaterUniforms& u,
+                   ID3D11ShaderResourceView* sceneDepth, ID3D11ShaderResourceView* sceneColour,
+                   ID3D11ShaderResourceView* reflection, const TextureCache& tex, ID3D11DepthStencilState* dss,
+                   ID3D11DepthStencilState* dssNoWrite, size_t& tris);
+    /// Bytes of the water mesh's buffers (0 before build_water).
+    size_t water_bytes() const { return waterBytes_; }
 
     int models_built() const { return built_; }
     int models_failed() const { return failed_; }
@@ -209,9 +282,14 @@ private:
     ID3D11Buffer* cbuffer(ID3D11Device* dev, size_t bytes, bool vs);
     void write_cb(ID3D11DeviceContext* ctx, ID3D11Buffer* b, const std::vector<uint8_t>& base,
                   const std::vector<GameMatWorld::Dyn>& dyn, const std::vector<GameUvScroll>& scroll);
-    /// Binds @p g's shaders, layout, cbuffers and textures (not blend/depth).
+    /// Binds @p g's shaders, layout, cbuffers and textures (not blend/depth);
+    /// with @p skinned its skinned VS and layout instead of the plain ones.
     void bind_material(ID3D11DeviceContext* ctx, const GameMatWorld& g, ID3D11Buffer* vcb, ID3D11Buffer* pcb,
-                       const TextureCache& tex);
+                       const TextureCache& tex, bool skinned = false);
+    /// write_cb for @p g's skinned VS: its base with the frame's values, then
+    /// @p palette (game_bone_palette) at bonesOff.
+    void write_skin_cb(ID3D11DeviceContext* ctx, ID3D11Buffer* b, const GameMatWorld& g,
+                       const std::vector<float>& palette);
     /// inst_ for one instance.
     void set_instance(const Mat4& world);
     /// @p m's submeshes at LOD @p lod, clamped to its LODs (null when it has none).
@@ -226,9 +304,21 @@ private:
     std::unordered_map<uint64_t, Microsoft::WRL::ComPtr<ID3D11BlendState>> blend_;
     std::unordered_map<size_t, Microsoft::WRL::ComPtr<ID3D11Buffer>> vsCb_, psCb_;
     Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> grey_, envCube_, white_, farDepth_;
-    Microsoft::WRL::ComPtr<ID3D11SamplerState> sampler_;
+    Microsoft::WRL::ComPtr<ID3D11SamplerState> sampler_, clamp_;
+    // The water slot.
+    GameModelWorld water_;
+    Microsoft::WRL::ComPtr<ID3D11InputLayout> waterIl_;
+    /// Byte offsets of the client-filled water uniforms in the water material's
+    /// cbuffers (-1: the shader has none): wtrprmv, wtrprmd, wtrprme (VS);
+    /// wtrprmp, wtrclrs, wtrclrd, wtrclrp, BlurryWater (PS).
+    int waterVsOff_[3] = {-1, -1, -1}, waterPsOff_[5] = {-1, -1, -1, -1, -1};
+    ID3D11ShaderResourceView* engine_[3] = {};   ///< draw_water's targets while it draws
+    size_t waterBytes_ = 0;
     // Light pre-pass.
-    Microsoft::WRL::ComPtr<ID3D11VertexShader> nrmVs_, lightVs_;
+    Microsoft::WRL::ComPtr<ID3D11VertexShader> nrmVs_, lightVs_, nrmSkinVs_;
+    Microsoft::WRL::ComPtr<ID3D11InputLayout> nrmSkinIl_;
+    Microsoft::WRL::ComPtr<ID3D11Buffer> bonesCb_;   ///< kNormalGBufferSkin's palette (255 row-vector matrices)
+    std::vector<float> pal_, palRow_;               ///< scratch: a draw's grbones / the pre-pass palette
     Microsoft::WRL::ComPtr<ID3D11PixelShader> nrmPs_, lightPs_;
     Microsoft::WRL::ComPtr<ID3D11InputLayout> nrmIl_;
     Microsoft::WRL::ComPtr<ID3D11Buffer> nrmCb_, lightCb_;
@@ -241,6 +331,7 @@ private:
     std::vector<uint8_t> scratch_;
     int built_ = 0, failed_ = 0, lightStandIns_ = 0;
     int terrainBuilt_ = 0, terrainFailed_ = 0;
+    int skinFailed_ = 0, skinUnskinned_ = 0;
     size_t terrainBase_ = 0;
     size_t gpuBytes_ = 0;
 };

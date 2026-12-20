@@ -4,7 +4,10 @@
 
 #include "castlemist/format/wic_image.h"
 
+#include <algorithm>
+#include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <csetjmp>
 
 // ---- original reference libraries ------------------------------------------
@@ -14,13 +17,54 @@ extern "C" {
 #include <webp/decode.h> // libwebp 1.6.0
 }
 
+namespace {
+
+// stb grows the PNG IDAT and inflated pixel buffers via these allocators.
+// A per-call ceiling keeps even inconsistent IDAT data within the image budget.
+thread_local size_t stb_allocation_limit = SIZE_MAX;
+
+struct StbAllocationLimit {
+    size_t previous = stb_allocation_limit;
+    explicit StbAllocationLimit(size_t limit) { stb_allocation_limit = limit; }
+    ~StbAllocationLimit() { stb_allocation_limit = previous; }
+};
+
+} // namespace
+
 // ---- last-resort fallback ---------------------------------------------------
 #define STB_IMAGE_IMPLEMENTATION
 #define STBI_NO_STDIO
 #define STBI_NO_HDR
 // stb is only ever the fallback, so drop the codecs the OG libs already own.
 #define STBI_NO_JPEG
+#define STBI_MALLOC(bytes) ((bytes) <= stb_allocation_limit ? std::malloc(bytes) : nullptr)
+#define STBI_REALLOC(p, bytes) ((bytes) <= stb_allocation_limit ? std::realloc(p, bytes) : nullptr)
+#define STBI_FREE(p) std::free(p)
 #include "stb_image.h"
+
+#include "web_deflate.h"
+
+namespace castlemist::format::web {
+
+bool deflate_exact(const uint8_t* data, int input_size, int trailer_size,
+                   uint8_t* output, int output_size, int* consumed) {
+    stbi__zbuf z{};
+    z.zbuffer = const_cast<uint8_t*>(data);
+    z.zbuffer_end = z.zbuffer + input_size;
+    char empty = 0;
+    char* dst = output_size ? reinterpret_cast<char*>(output) : &empty;
+    if (!stbi__do_zlib(&z, dst, output_size, 0, 0)) return false;
+    // stb can have read ahead into the trailer. Undo the whole unread bytes
+    // and find where the final block ended.
+    if (z.hit_zeof_once || z.zout - dst != output_size) return false;
+    const ptrdiff_t end = z.zbuffer - data - z.num_bits / 8;
+    if (!consumed) return end == input_size - trailer_size;
+    if (end < 0 || end > input_size - trailer_size) return false;
+    *consumed = static_cast<int>(end);
+    return true;
+}
+
+} // namespace castlemist::format::web
 
 namespace castlemist::img {
 namespace {
@@ -54,7 +98,8 @@ void jpeg_error_exit(j_common_ptr cinfo) {
 }
 void jpeg_output_silent(j_common_ptr) {}  // swallow warnings
 
-std::optional<Image> decode_jpeg_turbo(const uint8_t* d, size_t n) {
+std::optional<Image> decode_jpeg_turbo(const uint8_t* d, size_t n, uint32_t max_dimension) {
+    if (n > std::numeric_limits<unsigned long>::max()) return std::nullopt;
     jpeg_decompress_struct cinfo{};
     JpegErr jerr{};
     cinfo.err = jpeg_std_error(&jerr.pub);
@@ -69,7 +114,8 @@ std::optional<Image> decode_jpeg_turbo(const uint8_t* d, size_t n) {
     }
     jpeg_CreateDecompress(&cinfo, JPEG_LIB_VERSION, sizeof(cinfo));
     jpeg_mem_src(&cinfo, d, static_cast<unsigned long>(n));
-    if (jpeg_read_header(&cinfo, TRUE) != JPEG_HEADER_OK) {
+    if (jpeg_read_header(&cinfo, TRUE) != JPEG_HEADER_OK ||
+        cinfo.image_width > max_dimension || cinfo.image_height > max_dimension) {
         jpeg_destroy_decompress(&cinfo);
         return std::nullopt;
     }
@@ -106,10 +152,11 @@ std::optional<Image> decode_jpeg_turbo(const uint8_t* d, size_t n) {
 }
 
 // --- libwebp ----------------------------------------------------------------
-std::optional<Image> decode_webp(const uint8_t* d, size_t n) {
+std::optional<Image> decode_webp(const uint8_t* d, size_t n, uint32_t max_dimension) {
     WebPBitstreamFeatures f{};
     if (WebPGetFeatures(d, n, &f) != VP8_STATUS_OK) return std::nullopt;
-    if (f.width <= 0 || f.height <= 0) return std::nullopt;
+    if (f.width <= 0 || f.height <= 0 ||
+        uint32_t(f.width) > max_dimension || uint32_t(f.height) > max_dimension) return std::nullopt;
 
     Image out;
     out.width = static_cast<uint32_t>(f.width);
@@ -127,8 +174,8 @@ std::optional<Image> decode_webp(const uint8_t* d, size_t n) {
 }
 
 // --- WIC (OS decoder) --------------------------------------------------------
-std::optional<Image> decode_wic(const uint8_t* d, size_t n, const char* label) {
-    auto w = castlemist::wic::decode(d, n);
+std::optional<Image> decode_wic(const uint8_t* d, size_t n, const char* label, uint32_t max_dimension) {
+    auto w = castlemist::wic::decode(d, n, max_dimension);
     if (!w) return std::nullopt;
     Image out;
     out.width = w->width; out.height = w->height;
@@ -140,8 +187,22 @@ std::optional<Image> decode_wic(const uint8_t* d, size_t n, const char* label) {
 }
 
 // --- stb_image (fallback) ----------------------------------------------------
-std::optional<Image> decode_stb(const uint8_t* d, size_t n, const char* label) {
+std::optional<Image> decode_stb(const uint8_t* d, size_t n, const char* label, uint32_t max_dimension) {
+    if (n > std::numeric_limits<int>::max()) return std::nullopt;
     int w = 0, h = 0, comp = 0;
+    if (!stbi_info_from_memory(d, static_cast<int>(n), &w, &h, &comp) ||
+        w <= 0 || h <= 0 || uint32_t(w) > max_dimension || uint32_t(h) > max_dimension)
+        return std::nullopt;
+    // Eight bytes per pixel covers 16-bit RGBA. Allow a filter byte per
+    // scanline of each Adam7 pass, plus stb's doubling on a grow.
+    size_t allocation_limit = SIZE_MAX;
+    if (is_png(d, n)) {
+        const uint64_t scanlines = uint64_t(h) * 7;
+        const uint64_t raw = uint64_t(w) * h * 8 + scanlines;
+        allocation_limit = static_cast<size_t>(std::min<uint64_t>(
+            2 * std::max<uint64_t>(raw, n) + 4096, std::numeric_limits<int>::max()));
+    }
+    const StbAllocationLimit limit(allocation_limit);
     stbi_uc* px = stbi_load_from_memory(d, static_cast<int>(n), &w, &h, &comp, 4);
     if (!px) return std::nullopt;
     Image out;
@@ -175,29 +236,29 @@ bool is_image(const uint8_t* d, size_t n) {
     return is_png(d, n) || is_jpeg(d, n) || is_webp(d, n) || is_bmp(d, n) || is_gif(d, n);
 }
 
-std::optional<Image> decode(const uint8_t* d, size_t n) {
+std::optional<Image> decode(const uint8_t* d, size_t n, uint32_t max_dimension) {
     if (!d || n < 8) return std::nullopt;
 
     // WebP: only libwebp can do this (WIC needs an optional OS codec pack, stb
     // has no WebP support at all), so there's nothing to fall back to.
-    if (is_webp(d, n)) return decode_webp(d, n);
+    if (is_webp(d, n)) return decode_webp(d, n, max_dimension);
 
     // JPEG: the OG library first, then the OS, then stb.
     if (is_jpeg(d, n)) {
-        if (auto r = decode_jpeg_turbo(d, n)) return r;
-        if (auto r = decode_wic(d, n, "JPEG")) return r;
-        return decode_stb(d, n, "JPEG");
+        if (auto r = decode_jpeg_turbo(d, n, max_dimension)) return r;
+        if (auto r = decode_wic(d, n, "JPEG", max_dimension)) return r;
+        return decode_stb(d, n, "JPEG", max_dimension);
     }
 
     // PNG: libpng would head this chain once zlib is available (see header note).
     if (is_png(d, n)) {
-        if (auto r = decode_wic(d, n, "PNG")) return r;
-        return decode_stb(d, n, "PNG");
+        if (auto r = decode_wic(d, n, "PNG", max_dimension)) return r;
+        return decode_stb(d, n, "PNG", max_dimension);
     }
 
     const char* label = is_bmp(d, n) ? "BMP" : (is_gif(d, n) ? "GIF" : "image");
-    if (auto r = decode_wic(d, n, label)) return r;
-    return decode_stb(d, n, label);
+    if (auto r = decode_wic(d, n, label, max_dimension)) return r;
+    return decode_stb(d, n, label, max_dimension);
 }
 
 std::string decoder_versions() {

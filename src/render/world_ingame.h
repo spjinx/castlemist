@@ -1,17 +1,21 @@
 /// @file
 /// @brief WorldView's In-game shading: the pure rules that replace the Shader
 ///        pass's range and instance cap (docs/research/map-game-look-plan.md
-///        §3) -- the LOD of a game-drawn instance and the adaptive draw-call
-///        budget. No Direct3D; the render tests check them without a device.
+///        §3) -- the LOD of a game-drawn instance, the fog uniforms and the
+///        Fog toggle, the water maths and the skinned bone palette. No
+///        Direct3D; the render tests check them without a device.
 ///
 /// @warning Not a public header -- internal to `src/render/`.
 #pragma once
 
-#include <climits>
 #include <cstddef>
 #include <vector>
 
 #include "castlemist/extract/model_types.h"
+#include "castlemist/native/gw2model.hpp"
+#include "castlemist/render/world_view.h"
+
+#include "detail/math.h"
 
 namespace castlemist::render {
 
@@ -88,29 +92,177 @@ void game_fog_eval(const GameFog& f, float dist, float z, float out[4]);
 /// (and nothing written) when @p f has no distance term.
 bool game_fog_linear_ramp(const GameFog& f, float& start, float& end);
 
+/// The fog the frame's game shaders get (map window Fog toggle,
+/// WorldMaterialSettings::fog): @p f when @p fogOn and @p f is non-null, else
+/// all zero, which VSCalculateFog weighs 0 at every distance and height
+/// (game_fog_eval's alpha is 0: the material colour is left as it is). Shader
+/// shading passes null: its base uniforms always had the zeros.
+GameFog game_fog_for_frame(const GameFog* f, bool fogOn);
+
+/// The Materials-look distance fog (world_view_shaders.h: saturate((d -
+/// start) / max(1, end - start)), then lerp towards the fog colour) at
+/// distance @p dist. For the tests; the shaders compute the same.
+float world_fog_factor(float dist, float start, float end);
+
+/// The Materials-look fog ramp with the Fog toggle off: a start no distance
+/// reaches, so world_fog_factor is 0 everywhere (sky and clear colour stay).
+void world_fog_ramp_off(float& start, float& end);
+
 /// The LOD a game-drawn instance uses: the props' screen-size rule
 /// (world_draw.cpp screen_lod: radius / distance above 0.20 -> 0, 0.06 -> 1,
 /// 0.02 -> 2, else 3), clamped to the model's @p lodCount LODs. 0 when
 /// @p lodCount <= 1 or the distance is not finite.
 int game_lod(float radiusW, float d2, int lodCount);
 
-/// The In-game pass's draw-call allowance (plan §3): not a cap but a
-/// controller on the UI thread's frame time. Unlimited (INT_MAX) until a
-/// frame runs over the target; then the allowance follows the draws that fit
-/// the target; frames well under it grow it back, and once every candidate of
-/// a frame fits again it is unlimited. Candidates past the allowance draw in
-/// the Materials look for that frame (nearest are taken first).
-struct GameDrawBudget {
-    float targetMs = 16;       ///< WorldMaterialSettings::inGameTargetMs; <= 0: always unlimited
-    int floorDraws = 2000;     ///< never below this many draws
-    int allowance = INT_MAX;   ///< this frame's allowance
+/// @name In-game animated props (docs/research/map-game-look-plan.md §8)
+/// How a placement that plays a clip draws on its AMAT's game shaders. What
+/// the shaders read is PROVEN from their DXBC (AMATs 75863, 22906, 85101,
+/// 14084: the skinned VS variant 1 declares `mat4 grbones[255]` after its
+/// TexTransforms (byte 368 in 75863's, 304 in 22906's; WorldGamePass takes it
+/// from each shader's uniform table), reads BLENDINDICES as uint4, shifts each index left by 2 and dots rows
+/// 0..2 of each palette entry with (POSITION, 1), weighted by BLENDWEIGHT,
+/// not renormalised, into the world position it then fogs and projects with
+/// ViewProjection; it declares `View` where the plain VS declares `World`).
+/// @{
 
-    bool unlimited() const { return allowance == INT_MAX; }
-    /// Back to unlimited (set_world, a new mode, a new target).
-    void reset() { allowance = INT_MAX; }
-    /// After a frame: @p frameMs its CPU time, @p used the game draws it made,
-    /// @p wanted the draws its candidates asked for (used < wanted: some fell back).
-    void update(float frameMs, int used, int wanted);
+/// GR_FVF bits a mesh's vertex feed carries (gr_fvf.h): blend weights and
+/// blend indices. Both set is the feed BgfxDraw_MeshDrawLoop (0x140AB2CA0)
+/// draws with VS variant 1, the skinned one.
+inline constexpr uint32_t kGameFvfWeights = 0x2, kGameFvfGroup = 0x4;
+
+/// How a submesh of an animated model follows the pose.
+enum class GameSkinKind : uint8_t {
+    Static,   ///< no bone binding: the instance's World
+    Rigid,    ///< one bone binding, no per-vertex weights: variant 0 with that bone folded into World
+    Smooth,   ///< weights and indices: variant 1, the grbones palette
 };
+
+/// The kind of a ModelMeshCPU: Smooth when @p fvf carries weights and
+/// indices and @p hasSkin; Rigid when @p hasSkin without them
+/// (model_preview.cpp's rigid attach: every vertex bound to one bone); else
+/// Static. The rigid rule is the client's (gw2-animation-banks.md "Rigid
+/// attach": the bone's animated world matrix becomes the surface transform).
+GameSkinKind game_mesh_skin_kind(bool hasSkin, uint32_t fvf);
+
+/// The `grbones` entries for one draw: for each bone b of @p pose (16 floats
+/// per bone, granny::skinMatrix as pose_palette writes it: row-major,
+/// row-vector), C = pose[b] * @p world, stored as the bgfx uniform layout of
+/// a row-vector matrix (transposed, as World is written), so the VS's row k
+/// dotted with (p, 1) is (p C)_k. The first min(bones, @p maxBones) entries
+/// (the shader's declared count; WorldGamePass::can_animate checks no vertex
+/// indexes past them). False, @p out cleared, when @p pose is empty or not a
+/// multiple of 16, or @p maxBones <= 0.
+bool game_bone_palette(const std::vector<float>& pose, const Mat4& world, int maxBones, std::vector<float>& out);
+
+/// The skinned VS's position maths on the CPU, for the tests: sum over k of
+/// wt[k] * (rows 0..2 of palette entry idx[k]) . (p, 1). An index at or past
+/// @p count reads zeros, as an out-of-range constant read does.
+void game_skin_point(const std::vector<float>& palette, size_t count, const uint32_t idx[4], const float wt[4],
+                     const float p[3], float out[3]);
+
+/// The World a Rigid submesh draws with: pose[@p bone] * @p world (row-vector);
+/// @p world when the bone is out of range.
+Mat4 game_rigid_world(const std::vector<float>& pose, int bone, const Mat4& world);
+/// @}
+
+/// @name In-game water (docs/research/map-game-look-plan.md §7)
+/// The env water AMAT 187551 (VS 0, PS 3 in the current dat) as WorldView
+/// feeds it. What the shader reads is PROVEN from its DXBC; what the client
+/// writes into the uniforms it fills itself (wtrprm*, wtrclr*, BlurryWater)
+/// is castlemist's reading of the preset and is UNPROVEN unless said.
+/// @{
+
+/// One vertex of the water mesh: VS 0's inputs POSITION, NORMAL and COLOR
+/// (only COLOR.w is read, squared, as the depth weight; R8G8B8A8_UNORM).
+struct GameWaterVtx {
+    float px, py, pz;
+    float nx, ny, nz;
+    uint8_t rgba[4];
+};
+static_assert(sizeof(GameWaterVtx) == 28, "GameWaterVtx: the water input layout hardcodes the stride");
+
+/// The water mesh: a grid at the water height over the cells of the terrain
+/// height grid that dip below it.
+struct GameWaterMesh {
+    std::vector<GameWaterVtx> verts;
+    std::vector<uint32_t> indices;
+    int cells = 0;   ///< grid cells kept (two triangles each)
+};
+
+/// COLOR.w of a water vertex @p depth map units above the ground under it:
+/// 255 saturate(depth / @p depthAttenuation), rounded; 255 when
+/// depthAttenuation <= 0. The shader squares it into the weight that tints
+/// the refraction, scales its distortion and fades the pattern
+/// (castlemist's reading of the preset's depthAttenuation, UNPROVEN).
+uint8_t game_water_depth_alpha(float depth, float depthAttenuation);
+
+/// The water mesh over the terrain height grid @p z (@p w x @p h, row-major;
+/// texel (i, j) at map (origin[0] + i step[0], origin[1] - j step[1]), as
+/// WorldView's HeightGrid): one vertex per sample of a grid coarsened so
+/// neither side passes @p maxCells cells, at height @p planeZ, normal up
+/// (0, 0, -1); a cell is kept when any fine sample inside it lies below the
+/// plane (z > planeZ: up is -Z) or has no terrain (not finite: open water).
+/// COLOR.w = game_water_depth_alpha of the coarse sample's depth (255 where
+/// it has no terrain). With @p bounds (x0, y0, x1, y1, any order), up to four
+/// more quads cover the part of that rectangle outside the grid, deep: the
+/// open sea past the terrain. Empty when the grid is unusable.
+GameWaterMesh game_water_mesh(const std::vector<float>& z, int w, int h, const float origin[2], const float step[2],
+                              float planeZ, float depthAttenuation, int maxCells, const float* bounds = nullptr);
+
+/// A water preset colour as the shader's wtrclrs / wtrclrd / wtrclrp: bytes
+/// 2, 1, 0 as R, G, B (the client's order for the env light and haze colours,
+/// world/surface_rules water_colour) and byte 3 / 255 as A. UNPROVEN order.
+void game_water_colour(const uint8_t stored[4], float out[4]);
+
+/// The client-filled uniforms of AMAT 187551 (VS wtrprmv / wtrprmd /
+/// wtrprme, PS wtrprmp / wtrclrs / wtrclrd / wtrclrp / BlurryWater).
+struct GameWaterUniforms {
+    float prmv[4] = {0, 0, 0, 0};    ///< xy: bump 0 / 1 tiling; zw: pattern scroll
+    float prmd[4] = {0, 0, 0, 0};    ///< bump 0 scroll (xy), bump 1 scroll (zw)
+    float prme[4] = {0, 0, 0, 0};    ///< x: pattern tiling
+    float prmp[4] = {0, 0, 0, 0};    ///< bump 0 / 1 normal gain, distortion, fresnel power
+    float clrs[4] = {0, 0, 0, 0};    ///< shallow colour (a: pattern weight at the shore)
+    float clrd[4] = {0, 0, 0, 0};    ///< deep colour
+    float clrp[4] = {0, 0, 0, 0};    ///< pattern colour (a: pattern opacity)
+    float blurry[4] = {0, 0, 0, 0};  ///< BlurryWater: x/y env-cube share, z its mip
+};
+
+/// GameWaterUniforms from preset @p w at @p seconds. The VS maps a bump UV
+/// as xy * tiling + scroll with no rotation (PROVEN from its DXBC), so the
+/// stored angle can only steer the scroll: tiling = bumpTile / @p tileUnit
+/// (and patternTile), scroll = speed seconds (cos, sin)(angle) frac'd, the
+/// angle in degrees when @p angleDegrees -- the units are the Materials
+/// water's (WorldMaterialSettings::waterTileUnit, waterBumpAngleDegrees),
+/// UNPROVEN. prmp = (bumpScale0, bumpScale1, distortAmount, surfaceFresnel)
+/// and BlurryWater 0 (the planar reflection alone, no env cube): UNPROVEN.
+GameWaterUniforms game_water_uniforms(const castlemist::model::Extractor::MapEnvWater& w, double seconds,
+                                      float tileUnit, bool angleDegrees);
+
+/// The camera the reflection target is drawn from: @p c mirrored in the
+/// plane z = @p planeZ (position and forward), with up the negated mirror of
+/// c's up. That keeps the camera right-handed (no winding flip) and draws the
+/// reflection upside down, which is how PS 3 samples it: at
+/// (u, 1 - v) of the screen position (PROVEN from its DXBC).
+WorldCamera game_water_mirror(const WorldCamera& c, float planeZ);
+
+/// Clips @p vp (row-vector view * proj for @p mirror at @p aspect, D3D 0..1
+/// depth) at the water plane: column 2 becomes s (0, 0, -1, planeZ + bias),
+/// so clip z < 0 below the water and the near plane lies on it (Lengyel's
+/// oblique near plane); s, the largest that keeps every far-plane corner
+/// above the water inside the far plane. False, @p vp untouched, when no
+/// far corner is above the water (nothing there to reflect).
+bool game_water_oblique(Mat4& vp, const WorldCamera& mirror, float aspect, float planeZ, float bias);
+
+/// ScreenDims as PS 3 reads it: (1/w, 1/h, near, far). Its refraction test
+/// and shore fade only work out with zw = (near, far): z/(w - d (w - z))
+/// is then view depth / far for a D3D depth d, and depth * far - near -
+/// clip z the water depth along the view ray (derived from the DXBC; the
+/// other game shaders read only xy, so this is the water's own frame).
+void game_water_screen_dims(int width, int height, float farDist, float out[4]);
+
+/// The scene depth PS 3 samples (role 35) for D3D depth @p d: view depth /
+/// far = near / (far - d (far - near)). What WorldView's depth resolve writes.
+float game_water_linear_depth(float d, float nearZ, float farZ);
+/// @}
 
 } // namespace castlemist::render

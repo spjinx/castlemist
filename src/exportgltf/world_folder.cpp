@@ -121,6 +121,8 @@ uint64_t capped_bytes(int w, int h) { return uint64_t(std::max(w, 0)) * uint64_t
 struct ModelOut {
     ManifestModel mm;
     std::vector<std::string> warnings;
+    std::vector<TextureIssue> missingTextures;
+    std::multimap<std::string, std::pair<uint32_t, std::string>> blitMaterials;
     std::vector<uint32_t> textures;                    ///< distinct texture fileIds
     std::unordered_map<uint32_t, uint64_t> texBytes;   ///< RGBA8 + mips at the cap
     std::vector<uint64_t> clipTokens, allTokens;       ///< animClipTokens, animationTokens
@@ -262,6 +264,8 @@ void export_one_model(const cw::WorldScene& scene, uint32_t mi, ModelSource& src
         out.allTokens = m->animationTokens;
 
         for (ModelMaterialCPU& mat : m->materials) {
+            for (const auto& [id, slot] : mat.blitSlots)
+                out.blitMaterials.emplace(slot, std::pair{mat.index, material_name(mat)});
             const bool hasDiffuse = mat.diffuseTex >= 0 && static_cast<size_t>(mat.diffuseTex) < m->textures.size();
             const CappedTexture* d = hasDiffuse ? capped[static_cast<size_t>(mat.diffuseTex)].get() : nullptr;
             // No render state (a wantGame = false load): the pixel guesses the
@@ -322,6 +326,7 @@ void export_one_model(const cw::WorldScene& scene, uint32_t mi, ModelSource& src
         vo.shaderFacts = pools.facts;                     // WP07: shader_facts.json, one table per export
         vo.shaderFactsFile = "../../shader_facts.json";
         const VrchatFolderResult r = write_vrchat_folder(*m, utf8(folder), id, fileId, vo);
+        out.missingTextures = r.missingTextures;
         // 2026-10-25: the model's sounds (its AMSP sound script) beside the glb.
         std::string sounds;
         if (r.ok && opts.sounds && !materialsOnly && m->soundScript)
@@ -970,6 +975,12 @@ WorldFolderReport export_world_folder_impl(const cw::WorldScene& scene, ModelSou
     lap("models");
     if (fatal.stopped()) { rep.error = fatal.error; return rep; }
 
+    std::vector<const ModelOut*> outOf(scene.models.size(), nullptr);
+    for (const ModelOut& o : mouts) {
+        outOf[o.mm.index] = &o;
+        rep.missingTextures.insert(rep.missingTextures.end(), o.missingTextures.begin(), o.missingTextures.end());
+    }
+
     // 2026-11-10: the placements' texture swaps (prp2 blitTextures; manifest instances[].blit) into the shared
     // pool as textures/<fileId>.png, decoded as the models' own textures are (capped at maxTextureSize).
     {
@@ -977,26 +988,54 @@ WorldFolderReport export_world_folder_impl(const cw::WorldScene& scene, ModelSou
         for (const cw::PropInstance& p : scene.props)
             for (uint32_t f : p.blit)
                 if (f) blits.insert(f);
-        size_t failedBlits = 0;
+        std::map<uint32_t, extract::MissingTextureReason> failedBlits;
         for (uint32_t id : blits) {
             const auto tex = src.texture(id, opts.maxTextureSize);
             const int w = tex ? tex->width : 0, h = tex ? tex->height : 0;
-            if (!tex || tex->mips.empty() || w <= 0 || h <= 0 || tex->mips[0].size() < size_t(w) * h * 4) { ++failedBlits; continue; }
+            if (!tex || tex->mips.empty() || w <= 0 || h <= 0 || tex->mips[0].size() < size_t(w) * h * 4) {
+                failedBlits.emplace(id, src.texture_failure(id));
+                continue;
+            }
             std::string err;
-            if (!pool->ensure(id, [&] { return encode_png_pixels(w, h, 4, tex->mips[0]); }, &err)) ++failedBlits;
+            if (!pool->ensure(id, [&] { return encode_png_pixels(w, h, 4, tex->mips[0]); }, &err))
+                failedBlits.emplace(id, extract::MissingTextureReason::WriteFailed);
         }
-        if (failedBlits)
-            warnings.push_back("props: " + std::to_string(failedBlits) + " of " + std::to_string(blits.size()) +
-                               " blit textures did not decode; their swaps keep the model's texture");
+        if (!failedBlits.empty()) {
+            // The importer uses these slot names to pick a material's swap target.
+            static constexpr const char* slots[] = {
+                "propmata", "propmatb", "propmatc", "propmatd", "proplod", "propmate", "propmatf"
+            };
+            for (const cw::PropInstance& p : scene.props) {
+                if (p.model >= outOf.size()) continue;
+                for (size_t i = 0; i < std::size(p.blit); ++i) {
+                    auto failure = failedBlits.find(p.blit[i]);
+                    if (failure == failedBlits.end()) continue;
+                    const uint32_t modelId = scene.models[p.model].fileId;
+                    const std::string slot = i < std::size(slots) ? slots[i] : "";
+                    const std::string role = slot.empty() ? "texture swap" : "texture swap " + slot;
+                    const ModelOut* model = outOf[p.model];
+                    if (model && model->blitMaterials.contains(slot)) {
+                        const auto [begin, end] = model->blitMaterials.equal_range(slot);
+                        for (auto it = begin; it != end; ++it)
+                            rep.missingTextures.push_back({modelId, it->second.first, it->second.second,
+                                                           p.blit[i], role, failure->second});
+                    } else {
+                        rep.missingTextures.push_back({modelId, {}, {}, p.blit[i], role, failure->second});
+                    }
+                }
+            }
+            warnings.push_back(failedBlits.size() == 1
+                                   ? std::string("1 texture swap file is missing. Those props keep their old textures.")
+                                   : std::to_string(failedBlits.size()) +
+                                         " texture swap files are missing. Those props keep their old textures.");
+        }
     }
 
     // 3. partition_cells from the measurements.
     cw::CellStats st;
     st.modelTriangles.assign(scene.models.size(), 0);
     st.modelTextures.assign(scene.models.size(), {});
-    std::vector<const ModelOut*> outOf(scene.models.size(), nullptr);
     for (const ModelOut& o : mouts) {
-        outOf[o.mm.index] = &o;
         if (!o.mm.ok) continue;
         st.modelTriangles[o.mm.index] = o.mm.triangles;
         st.modelTextures[o.mm.index] = o.textures;
@@ -1042,8 +1081,13 @@ WorldFolderReport export_world_folder_impl(const cw::WorldScene& scene, ModelSou
     lap("terrain-textures");
     if (fatal.stopped()) { rep.error = fatal.error; return rep; }
     std::unordered_map<uint32_t, const CappedTexture*> texById;
-    for (size_t k = 0; k < texIds.size(); ++k)
+    auto mapTextureIssue = [&](uint32_t id, const std::string& role, extract::MissingTextureReason reason) {
+        rep.missingTextures.push_back({0, {}, {}, id, role, reason});
+    };
+    for (size_t k = 0; k < texIds.size(); ++k) {
         if (terrainTex[k] && !terrainTex[k]->mips.empty()) texById.emplace(texIds[k], terrainTex[k].get());
+        else mapTextureIssue(texIds[k], "terrain", src.texture_failure(texIds[k]));
+    }
     const cw::TextureLookup lookup = [&texById](uint32_t id) -> const CappedTexture* {
         const auto it = texById.find(id);
         return it == texById.end() ? nullptr : it->second;
@@ -1072,7 +1116,9 @@ WorldFolderReport export_world_folder_impl(const cw::WorldScene& scene, ModelSou
                 const int w = tex ? tex->width : 0, h = tex ? tex->height : 0;
                 bool ok = tex && !tex->mips.empty() && w > 0 && h > 0 && tex->mips[0].size() >= size_t(w) * h * 4;
                 std::string err;
-                if (ok) ok = pool->ensure(f, [&] { return encode_png_pixels(w, h, 4, tex->mips[0]); }, &err);
+                if (!ok) mapTextureIssue(f, "decal", src.texture_failure(f));
+                else if (!(ok = pool->ensure(f, [&] { return encode_png_pixels(w, h, 4, tex->mips[0]); }, &err)))
+                    mapTextureIssue(f, "decal", extract::MissingTextureReason::WriteFailed);
                 decalTexOk[f] = ok;
             }
             size_t cell = SIZE_MAX;
@@ -1291,6 +1337,7 @@ WorldFolderReport export_world_folder_impl(const cw::WorldScene& scene, ModelSou
         const auto tex = src.texture(id, 4096);
         const int w = tex ? tex->width : 0, h = tex ? tex->height : 0;
         if (!tex || tex->mips.empty() || w <= 0 || h <= 0 || tex->mips[0].size() < size_t(w) * h * 4) {
+            mapTextureIssue(id, "colour lookup", src.texture_failure(id));
             warnings.push_back("environment: clut " + std::to_string(id) + " did not decode; effect.clut: null");
             return nullptr;
         }
@@ -1304,6 +1351,7 @@ WorldFolderReport export_world_folder_impl(const cw::WorldScene& scene, ModelSou
         make_dirs(dir / "environment", ec);
         const std::vector<uint8_t> png = encode_png_pixels(w, h, 4, flipped);
         if (ec || png.empty() || !write_bytes(dir / "environment" / name, png)) {
+            mapTextureIssue(id, "colour lookup", extract::MissingTextureReason::WriteFailed);
             clutError = "cannot write " + utf8(dir / "environment" / name);
             return nullptr;
         }
@@ -1346,6 +1394,7 @@ WorldFolderReport export_world_folder_impl(const cw::WorldScene& scene, ModelSou
         const auto tex = src.texture(f.texFile, 4096);
         const int w = tex ? tex->width : 0, h = tex ? tex->height : 0;
         if (!tex || tex->mips.empty() || w <= 0 || h <= 0 || tex->mips[0].size() < size_t(w) * h * 4) {
+            mapTextureIssue(f.texFile, "particle field", src.texture_failure(f.texFile));
             warnings.push_back("environment: particle field texture " + key + " did not decode; texture: null");
             continue;
         }
@@ -1354,6 +1403,7 @@ WorldFolderReport export_world_folder_impl(const cw::WorldScene& scene, ModelSou
         make_dirs(dir / "environment", ec);
         const std::vector<uint8_t> png = encode_png_pixels(w, h, 4, tex->mips[0]);
         if (ec || png.empty() || !write_bytes(dir / "environment" / name, png)) {
+            mapTextureIssue(f.texFile, "particle field", extract::MissingTextureReason::WriteFailed);
             rep.error = "cannot write " + utf8(dir / "environment" / name);
             return rep;
         }
@@ -1368,6 +1418,7 @@ WorldFolderReport export_world_folder_impl(const cw::WorldScene& scene, ModelSou
         const auto tex = src.texture(L.texture, 4096);
         const int w = tex ? tex->width : 0, h = tex ? tex->height : 0;
         if (!tex || tex->mips.empty() || w <= 0 || h <= 0 || tex->mips[0].size() < size_t(w) * h * 4) {
+            mapTextureIssue(L.texture, "cloud", src.texture_failure(L.texture));
             warnings.push_back("environment: cloud texture " + key + " did not decode; texture: null");
             continue;
         }
@@ -1376,6 +1427,7 @@ WorldFolderReport export_world_folder_impl(const cw::WorldScene& scene, ModelSou
         make_dirs(dir / "environment", ec);
         const std::vector<uint8_t> png = encode_png_pixels(w, h, 4, tex->mips[0]);
         if (ec || png.empty() || !write_bytes(dir / "environment" / name, png)) {
+            mapTextureIssue(L.texture, "cloud", extract::MissingTextureReason::WriteFailed);
             rep.error = "cannot write " + utf8(dir / "environment" / name);
             return rep;
         }
@@ -1392,6 +1444,7 @@ WorldFolderReport export_world_folder_impl(const cw::WorldScene& scene, ModelSou
             const auto tex = src.texture(id, 4096);
             const int w = tex ? tex->width : 0, h = tex ? tex->height : 0;
             if (!tex || tex->mips.empty() || w <= 0 || h <= 0 || tex->mips[0].size() < size_t(w) * h * 4) {
+                mapTextureIssue(id, "sky card", src.texture_failure(id));
                 warnings.push_back("environment: sky card texture " + key + " did not decode; texture: null");
                 continue;
             }
@@ -1400,6 +1453,7 @@ WorldFolderReport export_world_folder_impl(const cw::WorldScene& scene, ModelSou
             make_dirs(dir / "environment", ec);
             const std::vector<uint8_t> png = encode_png_pixels(w, h, 4, tex->mips[0]);
             if (ec || png.empty() || !write_bytes(dir / "environment" / name, png)) {
+                mapTextureIssue(id, "sky card", extract::MissingTextureReason::WriteFailed);
                 rep.error = "cannot write " + utf8(dir / "environment" / name);
                 return rep;
             }
@@ -1421,6 +1475,7 @@ WorldFolderReport export_world_folder_impl(const cw::WorldScene& scene, ModelSou
             const auto tex = src.texture(id, 2048);
             const int w = tex ? tex->width : 0, h = tex ? tex->height : 0;
             if (!tex || tex->mips.empty() || w <= 0 || h <= 0 || tex->mips[0].size() < size_t(w) * h * 4) {
+                mapTextureIssue(id, "water", src.texture_failure(id));
                 warnings.push_back("water: texture " + key + " did not decode; left out");
                 continue;
             }
@@ -1429,6 +1484,7 @@ WorldFolderReport export_world_folder_impl(const cw::WorldScene& scene, ModelSou
             make_dirs(dir / "environment", ec);
             const std::vector<uint8_t> png = encode_png_pixels(w, h, 4, tex->mips[0]);
             if (ec || png.empty() || !write_bytes(dir / "environment" / name, png)) {
+                mapTextureIssue(id, "water", extract::MissingTextureReason::WriteFailed);
                 rep.error = "cannot write " + utf8(dir / "environment" / name);
                 return rep;
             }
@@ -1632,6 +1688,8 @@ WorldFolderReport export_world_folder_impl(const cw::WorldScene& scene, ModelSou
         return it == clipOf.end() ? std::string() : it->second;
     };
     json man = world_manifest_json(in);
+    sort_texture_issues(rep.missingTextures);
+    add_texture_issues(man, rep.missingTextures);
     // WP13: the audio block, the decals block and each written cell's decals.
     if (!audioBlock.is_null()) man["audio"] = audioBlock;
     if (!decalsBlock.is_null()) man["decals"] = decalsBlock;
@@ -1823,6 +1881,7 @@ WorldFolderReport export_world_materials_impl(const cw::WorldScene& scene, Model
 
     json models = json::array();
     for (const ModelOut& o : mouts) {
+        rep.missingTextures.insert(rep.missingTextures.end(), o.missingTextures.begin(), o.missingTextures.end());
         for (const std::string& w : o.warnings) warnings.push_back(w);
         if (!o.mm.ok) {
             ++rep.modelsFailed;
@@ -1844,7 +1903,7 @@ WorldFolderReport export_world_materials_impl(const cw::WorldScene& scene, Model
     rep.materialsOnlyModels = rep.modelsWritten;
     rep.materialFacts = material_facts_json(mouts);
     if (!write_shader_facts(dir, *pools.facts)) { rep.error = "cannot write " + utf8(dir / "shader_facts.json"); return rep; }
-    const json man{{"format", "castlemist-world-materials"},
+    json man{{"format", "castlemist-world-materials"},
                    {"version", 1},
                    {"map", {{"fileId", scene.mapFileId}}},
                    {"target", targetDirUtf8},
@@ -1857,6 +1916,8 @@ WorldFolderReport export_world_materials_impl(const cw::WorldScene& scene, Model
                    {"counts", {{"models", rep.modelsWritten}, {"modelsFailed", rep.modelsFailed},
                                {"materialCountMismatches", rep.materialsOnlyCountMismatches}}},
                    {"warnings", warnings}};
+    sort_texture_issues(rep.missingTextures);
+    add_texture_issues(man, rep.missingTextures);
     {
         std::ofstream f(long_path(dir / "materials_manifest.json"), std::ios::binary);
         f << man.dump(2) << '\n';
@@ -1902,7 +1963,7 @@ bool is_world_export_folder(const std::string& dirUtf8) {
 }
 
 json report_json(const WorldFolderReport& r) {
-    return json{{"ok", r.ok},
+    json doc{{"ok", r.ok},
                 {"error", r.error.empty() ? json(nullptr) : json(r.error)},
                 {"dir", r.dir},
                 {"manifest", r.manifest.empty() ? json(nullptr) : json(r.manifest)},
@@ -1922,6 +1983,8 @@ json report_json(const WorldFolderReport& r) {
                 {"bytes", r.bytes},
                 {"warnings", r.warnings},
                 {"materialFacts", r.materialFacts}};
+    add_texture_issues(doc, r.missingTextures);
+    return doc;
 }
 
 } // namespace castlemist::exportgltf

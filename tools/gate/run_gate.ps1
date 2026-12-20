@@ -30,7 +30,10 @@
     tools/setup/fetch_externals.ps1 -Dest <dir> fetches a matching copy.
 
     The report records the SHA; this runner's own digest and whether it is the tested
-    revision's; the gcc, cmake, ninja, ctest, git and Python versions; the MSYS2 package set
+    revision's; the gcc, cmake, ninja, ctest, git, Python, rustc and cargo versions, the Slint
+    release the tested tree pins (cmake/Slint.cmake) and whether the Rust GNU target it needs
+    is installed; the CASTLEMIST_SLINT_SHELL it configured with (-SlintShell, ON by default);
+    the MSYS2 package set
     (pacman -Q); the compiler, flags and options CMake resolved; each external library's tree
     digest against the lock; the real-data inputs (Real Data gate only); the per-suite
     pass/fail/skip counts with every skip reason; the unique-case coverage of every test
@@ -63,6 +66,15 @@ param(
     [int]$Jobs = 8,
     # The MSYS2 ucrt64 bin folder (gcc, cmake, ninja, ctest, python), put first on PATH.
     [string]$Msys2Bin = 'C:\msys64\ucrt64\bin',
+    # The folder with cargo and rustc (rustup's), put last on PATH: the browser shell
+    # builds Slint's Rust core. Empty: %USERPROFILE%\.cargo\bin.
+    [string]$CargoBin = '',
+    # CASTLEMIST_SLINT_SHELL for the tested tree (AUTO, ON or OFF; trees with
+    # cmake/Slint.cmake only). ON by default, so the gate tests the shell that ships:
+    # without Rust the configure fails instead of AUTO quietly building the classic
+    # window only. Recorded in the report.
+    [ValidateSet('AUTO', 'ON', 'OFF')]
+    [string]$SlintShell = 'ON',
     # Accept "device" skips (no window or D3D11 device), for a runner without one. Recorded in the report.
     [switch]$AllowDeviceSkips,
     # Test the working tree in place rather than a `git archive` of the commit (a diagnostic run).
@@ -246,6 +258,11 @@ try {
     $buildDir = Join-Path $OutDir 'build'
 
     if (Test-Path -LiteralPath $Msys2Bin) { $env:PATH = "$Msys2Bin;$env:PATH" }
+    # Rust for the browser shell's Slint: after everything else, so no tool of the MSYS2 toolchain
+    # is shadowed. The first configure also downloads the Slint source archive (pinned by SHA-256
+    # in cmake/Slint.cmake) and, when cargo's cache lacks them, its crates (pinned by Slint's Cargo.lock).
+    if (-not $CargoBin) { $CargoBin = Join-Path $env:USERPROFILE '.cargo\bin' }
+    if (Test-Path -LiteralPath $CargoBin) { $env:PATH = "$env:PATH;$CargoBin" }
 
     # TMP/TEMP: a new child of the temp root that this run creates and owns. Some tests write fixed
     # names under the temp folder (cm_world_export_dat_spirit_vale), which two runs at once on one
@@ -317,6 +334,10 @@ try {
         ninja  = Get-ToolVersion 'ninja'
         git    = Get-ToolVersion 'git'
         python = Get-ToolVersion 'python'
+        rustc  = Get-ToolVersion 'rustc'
+        cargo  = Get-ToolVersion 'cargo'
+        rust_gnu_target = 'not checked'
+        slint  = 'not read'
         os     = [Environment]::OSVersion.VersionString
         powershell = $PSVersionTable.PSVersion.ToString()
         blender_env = [Environment]::GetEnvironmentVariable('BLENDER')
@@ -368,6 +389,22 @@ try {
         if ($c -ne 0) { $problems.Add("exporting $sha failed (export.log)") }
     }
 
+    # Slint (the browser shell's toolkit) is not in external/: the tested tree pins its release and
+    # archive digest in cmake/Slint.cmake, and CMake fetches it into the build tree.
+    $slintCmake = Join-Path $srcDir 'cmake\Slint.cmake'
+    if (Test-Path -LiteralPath $slintCmake -PathType Leaf) {
+        $sc = Get-Content -LiteralPath $slintCmake -Raw
+        $sv = if ($sc -match 'set\(CASTLEMIST_SLINT_VERSION\s+([^\s\)]+)') { $Matches[1] } else { '?' }
+        $sh = if ($sc -match 'set\(CASTLEMIST_SLINT_SHA256\s+([0-9a-fA-F]+)') { $Matches[1] } else { '?' }
+        $toolchain.slint = "$sv (archive sha256 $sh)"
+        $rustc = Get-Command rustc -ErrorAction SilentlyContinue
+        if ($rustc) {
+            $old = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
+            try { $libdir = & $rustc.Source --print target-libdir --target x86_64-pc-windows-gnu 2>$null | Select-Object -First 1 } finally { $ErrorActionPreference = $old }
+            $toolchain.rust_gnu_target = if ($libdir -and (Test-Path -LiteralPath "$libdir")) { 'installed' } else { 'missing (rustup target add x86_64-pc-windows-gnu)' }
+        } else { $toolchain.rust_gnu_target = 'no rustc on PATH' }
+    } else { $toolchain.slint = 'none (the tested tree has no cmake/Slint.cmake)' }
+
     # ---------------------------------------------------------- externals --
     # The tested revision's lock decides what external/ must hold; jpegcfg is the tested tree's own.
     if ($problems.Count -eq 0) {
@@ -399,6 +436,7 @@ try {
         $t = Get-Date
         $configureArgs = @('--preset', $Preset, '-S', $srcDir, '-B', $buildDir, "-DCASTLEMIST_EXTERNAL_DIR=$ExternalDir")
         if (-not $InPlace) { $configureArgs += "-DCASTLEMIST_ARCHIVE_COMMIT=$sha" }
+        if (Test-Path -LiteralPath (Join-Path $srcDir 'cmake\Slint.cmake') -PathType Leaf) { $configureArgs += "-DCASTLEMIST_SLINT_SHELL=$SlintShell" }
         $c = Invoke-Logged 'cmake' $configureArgs (Join-Path $OutDir 'configure.log') $srcDir
         $phase['configure'] = [ordered]@{ exit = $c; seconds = [math]::Round(((Get-Date) - $t).TotalSeconds, 1) }
         if ($c -ne 0) { $problems.Add('configure failed (configure.log)'); $canTest = $false }
@@ -626,6 +664,7 @@ $report = [ordered]@{
     started_utc = $started.ToString('yyyy-MM-ddTHH:mm:ssZ')
     finished_utc = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
     preset = $Preset
+    slint_shell = $SlintShell
     out_dir = $OutDir
     temp = $temp
     cleanup = $cleanup
@@ -664,6 +703,7 @@ L "| When (UTC) | $($report.started_utc) to $($report.finished_utc) |"
 L "| Toolchain | $($toolchain.gcc.version); $($toolchain.cmake.version); ninja $($toolchain.ninja.version) |"
 L "| MSYS2 | $(if ($msys2.packages) { "$($msys2.packages) packages (msys2-packages.txt, sha256 $($msys2.list_sha256.Substring(0, 16)))" } else { $msys2.pacman }) |"
 L "| Compiler (CMake) | $(if ($cmakeResolved) { "$($cmakeResolved.CMAKE_CXX_COMPILER) $($cmakeResolved.CMAKE_CXX_COMPILER_ID) $($cmakeResolved.CMAKE_CXX_COMPILER_VERSION), $($cmakeResolved.CMAKE_BUILD_TYPE)" }) |"
+L "| Rust / Slint | $($toolchain.rustc.version); $($toolchain.cargo.version); x86_64-pc-windows-gnu $($toolchain.rust_gnu_target); Slint $($toolchain.slint) |"
 L "| Python / Blender | $($toolchain.python.version) / $(if ($cfgInputs -and $cfgInputs.blender) { $cfgInputs.blender } else { 'not used' }) |"
 L "| Externals | ``$ExternalDir`` |"
 L "| TMP | ``$($temp.dir)`` ($($temp.cleanup)) |"

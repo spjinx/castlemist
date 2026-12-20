@@ -26,7 +26,8 @@
 //
 // Usage: gw2index --dat <path> --out <index.db> [--template <gw2_packfile.json>]
 //                 [--threads N] [--full] [--replace-damaged]
-//   --full             ignores fingerprints, re-reads every entry
+//        gw2index --help   (the same as JSON, from castlemist/core/cli_reference.h)
+//   --full            ignores fingerprints, re-reads every entry
 //   --replace-damaged  allows replacing an --out that SQLite reports as corrupt (never
 //                      a file that is not a SQLite database)
 //
@@ -34,6 +35,7 @@
 // index is in use: close it and run again), 4 cancelled (Ctrl+C; resumable), 5 the
 // index was replaced but could not be read back (run again to re-verify).
 
+#include "castlemist/core/cli_reference.h"
 #include "castlemist/db/index_builder.h"
 #include "castlemist/extract/name_guess.h"
 
@@ -97,6 +99,15 @@ int main(int argc, char** argv) {
         else if (a == "--threads") opt.threads = std::atoi(next().c_str());
         else if (a == "--full") opt.full = true;
         else if (a == "--replace-damaged") opt.replace_damaged = true;
+        else if (a == "--help" || a == "-h") {
+            // The command-line reference's entry for this program (castlemist/core/cli_reference.h),
+            // as JSON on stdout, the shape gw2dat_cli --help has.
+            const castlemist::cli::Command* c = castlemist::cli::find_command("gw2index", "");
+            std::printf("{\"ok\":true,\"usage\":\"gw2index %s\",\"commands\":%s}\n",
+                        c ? castlemist::cli::synopsis(*c).c_str() : "",
+                        castlemist::cli::commands_json("gw2index").c_str());
+            return 0;
+        }
         else {
             std::fprintf(stderr, "gw2index: unknown argument %s\n", a.c_str());
             return 2;

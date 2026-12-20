@@ -20,6 +20,11 @@
             "name": "com.unity.postprocessing",
             "expression": "3.0.0",
             "define": "CASTLEMIST_PPV2"
+        },
+        {
+            "name": "com.unity.ugui",
+            "expression": "1.0.0",
+            "define": "CASTLEMIST_UGUI"
         }
     ],
     "noEngineReferences": false

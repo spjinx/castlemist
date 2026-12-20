@@ -246,6 +246,46 @@ void append_model_info(std::wstring& text, const ExtractedEntry& entry) {
     }
 }
 
+// Bink cinematic: the stream facts, straight from its header.
+void append_video_info(std::wstring& text, const ExtractedEntry& entry) {
+    if (entry.kind == PreviewKind::Video && entry.video.ok) {
+        const VideoMeta& v = entry.video;
+        wchar_t vb[512];
+        std::wstring codec(v.codec.begin(), v.codec.end());
+        swprintf(vb, 512,
+                 L"\r\n--- Video ---\r\n"
+                 L"Codec: %ls\r\n"
+                 L"Resolution: %u x %u\r\n"
+                 L"Frames: %u\r\n"
+                 L"Frame rate: %.3f fps (%u/%u)\r\n"
+                 L"Duration: %.2f s\r\n"
+                 L"Audio tracks: %u\r\n"
+                 L"Alpha plane: %ls\r\n",
+                 codec.c_str(), v.width, v.height, v.frames,
+                 v.fps_den ? static_cast<double>(v.fps_num) / v.fps_den : 0.0, v.fps_num, v.fps_den,
+                 v.seconds, v.tracks, v.has_alpha ? L"yes" : L"no");
+        text += vb;
+    }
+}
+
+// The preview kind in the words the inspector uses.
+const wchar_t* detected_type(PreviewKind kind) {
+    switch (kind) {
+    case PreviewKind::Image: return L"Image";
+    case PreviewKind::Model: return L"Model";
+    case PreviewKind::Map: return L"Map (mapc/area)";
+    case PreviewKind::Text: return L"Text";
+    case PreviewKind::Strs: return L"String table (strs)";
+    case PreviewKind::Audio: return L"Audio";
+    case PreviewKind::Content: return L"Content datastore (cntc)";
+    case PreviewKind::Video: return L"Video (Bink)";
+    case PreviewKind::Cinematic: return L"Cinematic (CINP)";
+    case PreviewKind::StarField: return L"Star field (STAR)";
+    default: break;
+    }
+    return L"Binary";
+}
+
 } // namespace
 
 HWND create(HWND parent, HINSTANCE instance, int control_id) {
@@ -300,20 +340,7 @@ void show_entry_info(HWND panel, const Gw2Dat& data_gw2, uint32_t mft_index, con
     }
     const MftData& mft = data_gw2.mft_data_list[mft_index];
 
-    const wchar_t* kind_name = L"Binary";
-    switch (entry.kind) {
-    case PreviewKind::Image: kind_name = L"Image"; break;
-    case PreviewKind::Model: kind_name = L"Model"; break;
-    case PreviewKind::Map: kind_name = L"Map (mapc/area)"; break;
-    case PreviewKind::Text: kind_name = L"Text"; break;
-    case PreviewKind::Strs: kind_name = L"String table (strs)"; break;
-    case PreviewKind::Audio: kind_name = L"Audio"; break;
-    case PreviewKind::Content: kind_name = L"Content datastore (cntc)"; break;
-    case PreviewKind::Video: kind_name = L"Video (Bink)"; break;
-    case PreviewKind::Cinematic: kind_name = L"Cinematic (CINP)"; break;
-    case PreviewKind::StarField: kind_name = L"Star field (STAR)"; break;
-    default: break;
-    }
+    const wchar_t* kind_name = detected_type(entry.kind);
 
     wchar_t buf[1024];
     int written = swprintf(buf, 1024,
@@ -334,25 +361,7 @@ void show_entry_info(HWND panel, const Gw2Dat& data_gw2, uint32_t mft_index, con
 
     std::wstring text(buf, static_cast<size_t>(written > 0 ? written : 0));
 
-    // Bink cinematic: the stream facts, straight from its header.
-    if (entry.kind == PreviewKind::Video && entry.video.ok) {
-        const VideoMeta& v = entry.video;
-        wchar_t vb[512];
-        std::wstring codec(v.codec.begin(), v.codec.end());
-        swprintf(vb, 512,
-                 L"\r\n--- Video ---\r\n"
-                 L"Codec: %ls\r\n"
-                 L"Resolution: %u x %u\r\n"
-                 L"Frames: %u\r\n"
-                 L"Frame rate: %.3f fps (%u/%u)\r\n"
-                 L"Duration: %.2f s\r\n"
-                 L"Audio tracks: %u\r\n"
-                 L"Alpha plane: %ls\r\n",
-                 codec.c_str(), v.width, v.height, v.frames,
-                 v.fps_den ? static_cast<double>(v.fps_num) / v.fps_den : 0.0, v.fps_num, v.fps_den,
-                 v.seconds, v.tracks, v.has_alpha ? L"yes" : L"no");
-        text += vb;
-    }
+    append_video_info(text, entry);
 
     // Pre-computed truth from the gw2index DB (baseId == mft_index + 1), when an
     // index is open: the DECOMPRESSED size and verified compression state are known
@@ -412,6 +421,41 @@ void show_entry_info(HWND panel, const Gw2Dat& data_gw2, uint32_t mft_index, con
     }
     text += extra;
     set_panel_text(panel, text, texture);
+}
+
+void show_loose_info(HWND panel, const ExtractedEntry& entry, const std::wstring& path, uint64_t file_bytes) {
+    if (get_state(panel) == nullptr) return;
+    // Only what the file itself says: no archive header, MFT fields, index row or
+    // texture metadata, which belong to archive entries.
+    const size_t slash = path.find_last_of(L"\\/");
+    const std::wstring name = slash == std::wstring::npos ? path : path.substr(slash + 1);
+    std::wstring text = L"=== Loose file ===\r\n";
+    text += L"File: " + name + L"\r\n";
+    text += L"Path: " + path + L"\r\n";
+    text += L"Size: " + std::to_wstring(file_bytes) + L" bytes\r\n";
+    text += std::wstring(L"Detected type: ") + detected_type(entry.kind) + L"\r\n";
+    if (entry.decompressed.size() != file_bytes)
+        text += L"Decompressed bytes: " + std::to_wstring(entry.decompressed.size()) + L"\r\n";
+    // The format's facts go under the same heading: an archive entry's "--- Image ---"
+    // (and the blank line before it) would make a section of their own.
+    std::wstring facts;
+    append_video_info(facts, entry);
+    if (entry.kind == PreviewKind::Image) append_image_info(facts, entry);
+    else if (entry.kind == PreviewKind::Model) append_model_info(facts, entry);
+    size_t at = 0;
+    while (at < facts.size()) {
+        size_t nl = facts.find(L'\n', at);
+        if (nl == std::wstring::npos) nl = facts.size() - 1;
+        std::wstring line = facts.substr(at, nl + 1 - at);
+        at = nl + 1;
+        std::wstring bare = line;
+        while (!bare.empty() && (bare.back() == L'\n' || bare.back() == L'\r')) bare.pop_back();
+        const bool heading = bare.size() > 6 && bare.compare(0, 3, L"---") == 0 &&
+                             bare.compare(bare.size() - 3, 3, L"---") == 0;
+        if (bare.empty() || heading) continue;
+        text += line;
+    }
+    SetWindowTextW(panel, text.c_str());
 }
 
 } // namespace castlemist::info

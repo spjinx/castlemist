@@ -47,7 +47,7 @@ bool is_image(const uint8_t* d, size_t n);
 
 /// Decode to RGBA8888 using the priority chain above. std::nullopt when every
 /// applicable decoder declined the buffer.
-std::optional<Image> decode(const uint8_t* d, size_t n);
+std::optional<Image> decode(const uint8_t* d, size_t n, uint32_t max_dimension = UINT32_MAX);
 
 /// Human summary of the compiled-in decoders (shown in the info panel / about).
 std::string decoder_versions();

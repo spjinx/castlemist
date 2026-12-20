@@ -1,0 +1,188 @@
+# The public user-docs site (https://spjinx.github.io/castlemist/), built by
+# .github/workflows/docs.yml. Only the pages in `nav` go public: everything else
+# under docs/ is excluded below, so research notes, plans and the knowledge vault
+# never reach the site. The home page is docs/index.md; the repository README is
+# added as about.md (Help > About the project) by the hook.
+#
+# Local build: pip install -r tools/docs-site/requirements.txt
+#              mkdocs build --strict
+#              python tools/docs-site/scan_site.py build/site
+
+site_name: Castlemist
+site_url: https://spjinx.github.io/castlemist/
+site_description: User guide for Castlemist, the Guild Wars 2 archive explorer and Character Ripper.
+repo_url: https://github.com/spjinx/castlemist
+repo_name: spjinx/castlemist
+edit_uri: ""
+
+docs_dir: docs
+site_dir: build/site
+
+# Publish only the user-guide folders, the images they use, and nothing else.
+# Research notes, plans and the developer guides stay off the site.
+exclude_docs: |
+  /*
+  !/index.md
+  !/about.md
+  !/assets/
+  !/get-started/
+  !/using/
+  !/blender/
+  !/unity/
+  !/compatibility/
+  !/cli/
+  !/help/
+  !/release-notes/
+
+hooks:
+  - tools/docs-site/hooks.py
+
+nav:
+  - Home: index.md
+  - Get started:
+      - get-started/index.md
+      - Install: get-started/install.md
+      - First run: get-started/first-run.md
+      - Your files: get-started/files.md
+      - Build from source: get-started/build-from-source.md
+  - Using Castlemist:
+      - using/index.md
+      - The main window: using/main-window.md
+      - Search and commands: using/search.md
+      - Game names: using/names.md
+      - Exporting: using/exports.md
+      - Viewers:
+          - using/viewers/index.md
+          - Models: using/viewers/models.md
+          - Textures: using/viewers/textures.md
+          - Materials: using/viewers/materials.md
+          - Animation: using/viewers/animation.md
+          - Maps and skies: using/viewers/maps.md
+          - Sounds: using/viewers/audio.md
+          - Text and strings: using/viewers/text.md
+          - Game content: using/viewers/content.md
+          - Character parts: using/viewers/composite.md
+          - Cinematics: using/viewers/cinematics.md
+          - Web and other files: using/viewers/web.md
+      - Tools:
+          - using/tools/index.md
+          - Set up Castlemist: using/tools/setup.md
+          - Data status: using/tools/data-status.md
+          - API keys: using/tools/api-keys.md
+          - Character Ripper: using/tools/character-ripper.md
+          - NPC catalogue: using/tools/npc-catalogue.md
+          - Map Window: using/tools/map-window.md
+          - Particle Browser: using/tools/particle-browser.md
+          - Texture Gallery: using/tools/texture-gallery.md
+          - Chat links and tokens: using/tools/chat-links.md
+          - Themes and window: using/tools/settings.md
+  - Blender:
+      - blender/index.md
+      - Install Blender: blender/install.md
+      - Open exports in Blender: blender/import.md
+      - Scripts Castlemist runs: blender/scripts.md
+      - Fit GW2 gear to your avatar: blender/avatar-fit.md
+      - Research files: blender/research.md
+      - Troubleshooting: blender/troubleshooting.md
+  - Unity & VRChat:
+      - unity/README.md
+      - Set up the project: unity/setup.md
+      - Models and props: unity/models.md
+      - Maps and worlds: unity/worlds.md
+      - Refresh a world: unity/refresh.md
+      - GW2 shaders: unity/shaders.md
+      - Avatars: unity/avatars.md
+      - Animation: unity/animation.md
+      - Troubleshooting: unity/troubleshooting.md
+  - Compatibility:
+      - compatibility/index.md
+      - VRChat SDK and UdonSharp: compatibility/vrchat-sdk.md
+      - Sylan's GM Menu: compatibility/gm-menu.md
+      - VRC Light Volumes: compatibility/light-volumes.md
+      - Bakery: compatibility/bakery.md
+      - Poiyomi: compatibility/poiyomi.md
+      - VRCFury: compatibility/vrcfury.md
+      - Post Processing and Unity UI: compatibility/post-processing.md
+      - MicroSplat: compatibility/microsplat.md
+      - MicroSplat VRC: compatibility/microsplat-vrc.md
+      - Not used by Castlemist: compatibility/not-used.md
+      - The Compatibility and Guildstone folders: compatibility/owner-files.md
+  - Command line:
+      - cli/index.md
+      - Look things up: cli/lookup.md
+      - Models and textures: cli/models.md
+      - Maps and worlds: cli/maps.md
+      - Characters and NPCs: cli/characters.md
+      - Effects and skill FX: cli/effects.md
+      - Sound and text: cli/audio-text.md
+      - Template and index: cli/template-index.md
+      - Research and census: cli/research.md
+  - Help:
+      - help/index.md
+      - Troubleshooting: help/troubleshooting.md
+      - FAQ: help/faq.md
+      - Release notes:
+          - release-notes/index.md
+          - "0.6.0": release-notes/v0.6.0.md
+          - "0.5.3": release-notes/v0.5.3.md
+          - "0.5.2": release-notes/v0.5.2.md
+          - "0.5.1": release-notes/v0.5.1.md
+          - "0.5.0": release-notes/v0.5.0.md
+      - About the project: about.md
+
+theme:
+  name: material
+  logo: assets/logo.png
+  favicon: assets/logo.png
+  features:
+    - navigation.tabs
+    - navigation.tabs.sticky
+    - navigation.sections
+    - navigation.indexes
+    - navigation.path
+    - navigation.footer
+    - navigation.top
+    - toc.follow
+    - search.suggest
+    - search.highlight
+    - content.code.copy
+  palette:
+    - media: "(prefers-color-scheme: light)"
+      scheme: default
+      primary: indigo
+      toggle:
+        icon: material/weather-night
+        name: Dark mode
+    - media: "(prefers-color-scheme: dark)"
+      scheme: slate
+      primary: indigo
+      toggle:
+        icon: material/weather-sunny
+        name: Light mode
+
+plugins:
+  - search
+
+markdown_extensions:
+  - admonition
+  - attr_list
+  - md_in_html
+  - tables
+  - toc:
+      permalink: true
+  - pymdownx.details
+  - pymdownx.highlight
+  - pymdownx.superfences
+  - pymdownx.emoji:
+      emoji_index: !!python/name:material.extensions.emoji.twemoji
+      emoji_generator: !!python/name:material.extensions.emoji.to_svg
+
+validation:
+  nav:
+    omitted_files: warn
+    not_found: warn
+  links:
+    not_found: warn
+    absolute_links: warn
+    unrecognized_links: warn
+    anchors: warn

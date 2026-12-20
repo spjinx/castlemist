@@ -476,3 +476,72 @@ CM_TEST(composite, parses_race_variants) {
     CHECK_EQ(r->variants[1].token, 0x99ull);
     CHECK(r->variants[1].components.empty());
 }
+
+CM_TEST(composite, reads_the_root_config_version_colors_and_shared_bone_scales) {
+    CompositeBuilder c = one_race();
+    c.u16(28 + 48, 15);  // configVersion
+    const size_t colors = c.alloc(8);
+    c.u32(colors, 7);
+    c.u32(colors + 4, 1243);
+    c.arr(28 + 0, 2, colors);
+    const size_t shared = c.alloc(48);
+    c.arr(28 + 24, 2, shared);
+    const size_t group = c.alloc(24);
+    c.arr(shared + 24, 1, group);  // the second preset has one region
+    c.u64(group, 0x1412ull);
+    c.f32(group + 8, 0.5f);
+    auto comp = parse_composite(c.b);
+    CHECK(comp.has_value());
+    CHECK_EQ(comp->chunk_version, 19u);
+    CHECK_EQ(comp->config_version, 15u);
+    CHECK(comp->armor_color_ids == (std::vector<uint32_t>{7, 1243}));
+    CHECK_EQ(comp->bone_scales.size(), size_t{2});
+    CHECK(comp->bone_scales[0].groups.empty());
+    CHECK_EQ(comp->bone_scales[1].groups.at(0).token, 0x1412ull);
+
+    // A broken shared table or colour list is left empty; the races still read.
+    c.arr(28 + 24, 2, 1u << 20);
+    c.arr(28 + 0, 2, 1u << 20);
+    comp = parse_composite(c.b);
+    CHECK(comp.has_value());
+    CHECK(comp->bone_scales.empty());
+    CHECK(comp->armor_color_ids.empty());
+    CHECK_EQ(comp->races.size(), size_t{1});
+}
+
+CM_TEST(composite, live_root_versions_and_shared_bone_scales) {
+    const char* env = std::getenv("GW2_TEST_DAT");
+    if (!env || !*env) SKIP_NO_DATA("set GW2_TEST_DAT to run against a real Gw2.dat");
+    Gw2Dat dat;
+    load_dat_file(dat, env);
+    auto comp = parse_composite(castlemist::test::gw2::row_bytes(dat, FIXTURE_ROW(dat, kCompositeFile, "cmpc")));
+    CHECK(comp.has_value());
+    CHECK_EQ(comp->chunk_version, 19u);
+    std::printf("[composite] config version %u, %zu shared bone scales, %zu armor colour ids, %zu blit sets\n",
+                comp->config_version, comp->bone_scales.size(), comp->armor_color_ids.size(), comp->blit_sets.size());
+    CHECK(comp->config_version > 0);
+    CHECK(!comp->bone_scales.empty());
+    for (const BlitRectSet& s : comp->blit_sets) {
+        std::printf("[composite]   %s %ux%u: %zu rects, %zu rectIndex bytes:", s.name.c_str(), s.width, s.height,
+                    s.rects.size(), s.rect_index.size());
+        for (uint8_t v : s.rect_index) std::printf(" %u", unsigned{v});
+        std::printf("\n");
+    }
+}
+
+CM_TEST(composite, keeps_every_file_data_entry_when_a_name_repeats) {
+    CompositeBuilder c = one_race();
+    const size_t two = c.alloc(2 * 103);
+    c.u64(two, kWardenToken);
+    c.b[two + 8] = 9;
+    c.u64(two + 103, kWardenToken);
+    c.b[two + 103 + 8] = 12;
+    c.arr(2048 + 104, 2, two);
+    auto comp = parse_composite(c.b);
+    CHECK(comp.has_value());
+    const CompositeRace& r = comp->races.at(0);
+    CHECK_EQ(r.file_data.size(), size_t{1});
+    CHECK_EQ(int(r.file_data.at(kWardenToken).type), 9);  // the first entry
+    CHECK_EQ(r.file_data_entries.size(), size_t{2});
+    CHECK_EQ(int(r.file_data_entries[1].type), 12);
+}

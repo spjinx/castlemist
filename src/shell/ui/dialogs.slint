@@ -1,0 +1,1124 @@
+// The dialogs the browser shell draws itself: Set up castlemist (with its
+// Locations editor), Data status and Decode Chat Link.
+//
+// Each is a window of its own in the shell's look. None of them decides
+// anything: every element shows what C++ read off the classic dialog's control
+// it stands for (a DlgControl: its text, whether it is shown, enabled, checked,
+// its colour, its progress) and reports a click with that control's id
+// (src/shell/shell_dialogs.cpp over castlemist/ui/shell_dialogs.h, where
+// dialog_controls() names the element of this file that stands for each classic
+// control; tests/test_ui_shell_dialogs.cpp checks the names against this file).
+//
+// A question the classic dialog asked with a message box is a DlgPrompt drawn
+// over the window that asked.
+
+import { Theme, Glyph } from "theme.slint";
+import { ScrollThumb, ProgressBar } from "widgets.slint";
+
+// One control of a classic dialog, as read off it.
+export struct DlgControl {
+    id: int,            // its control id in the classic dialog: what a click reports
+    text: string,
+    shown: bool,        // the classic dialog shows it
+    enabled: bool,
+    checked: bool,      // a check box
+    tone: int,          // its text colour: 0 plain, 1 good, 2 stale, 3 bad, 4 running, 5 muted
+    progress: float,    // a progress bar: 0..1
+}
+
+// One step of the setup window.
+export struct DlgStep {
+    title: DlgControl,
+    state: DlgControl,
+    detail: DlgControl,
+    run: DlgControl,
+    progress: DlgControl,   // shown false where the step has none
+    extra: DlgControl,      // Browse..., Load JSON..., Use for videos; shown false where there is none
+    footnote: DlgControl,   // step 4's Videos line; text "" where there is none
+}
+
+// One row of the Locations editor.
+export struct DlgLocation {
+    label: DlgControl,
+    path: DlgControl,
+    browse: DlgControl,
+    reset: DlgControl,
+    automatic: bool,        // no path chosen: Castlemist's default
+}
+
+// One row of the Data status list.
+export struct DlgRow {
+    cells: [string],        // File, Status, Details, Used for, Location
+    tone: int,              // the Status cell's colour (as DlgControl.tone)
+}
+
+export struct DlgPromptButton {
+    text: string,
+    id: int,                // what the answer is: IDOK 1, IDCANCEL 2, IDYES 6, IDNO 7
+    primary: bool,          // the message box's default button
+}
+
+// A message box of the classic dialog.
+export struct DlgPrompt {
+    open: bool,
+    text: string,
+    icon: int,              // 0 none, 1 information, 2 warning, 3 question
+    buttons: [DlgPromptButton],
+    default-id: int,        // Enter
+    cancel-id: int,         // Escape, and the window's close button
+}
+
+global DlgLook {
+    // The colours the classic dialogs draw a state in (setup_wizard.cpp and
+    // data_status_ui.cpp: state_colour).
+    public pure function tone(tone: int) -> color {
+        if tone == 1 { return #3fb950; }
+        if tone == 2 { return #e39b22; }
+        if tone == 3 { return #e5534b; }
+        if tone == 4 { return Theme.accent; }
+        if tone == 5 { return Theme.muted; }
+        return Theme.text;
+    }
+    out property <string> copy: "\u{E8C8}";
+    out property <string> check: "\u{E73E}";
+    out property <string> warning: "\u{E7BA}";
+    out property <string> question: "\u{E897}";
+    out property <string> folder: "\u{E8B7}";
+    out property <string> reset: "\u{E777}";
+}
+
+// ---------------------------------------------------------------- controls --
+
+// A push button: the classic control's text, shown and enabled as it is.
+component DlgButton inherits Rectangle {
+    in property <DlgControl> ctl;
+    in property <bool> primary;
+    in property <string> glyph;
+    callback clicked(int);
+    property <bool> on: root.ctl.enabled;
+
+    height: 30px;
+    horizontal-stretch: 0;
+    min-width: max(76px, row.preferred-width);
+    preferred-width: max(76px, row.preferred-width);
+    border-radius: Theme.radius;
+    border-width: 1px;
+    border-color: !root.on ? Theme.hairline : root.primary ? Theme.accent : touch.has-hover ? Theme.hairline.brighter(45%) : Theme.hairline.brighter(12%);
+    background: !root.on ? transparent
+        : root.primary ? (touch.pressed ? Theme.accent.darker(18%) : touch.has-hover ? Theme.accent.brighter(10%) : Theme.accent)
+        : touch.pressed ? Theme.raised.brighter(22%) : touch.has-hover ? Theme.raised.brighter(10%) : Theme.raised;
+    animate background, border-color { duration: Theme.fade; }
+    accessible-role: button;
+    accessible-label: root.ctl.text;
+    accessible-enabled: root.on;
+    accessible-action-default => { if root.on { root.clicked(root.ctl.id); } }
+
+    row := HorizontalLayout {
+        padding-left: 14px;
+        padding-right: 14px;
+        spacing: 7px;
+        alignment: center;
+        if root.glyph != "" : Text {
+            text: root.glyph;
+            font-family: Theme.icons;
+            font-size: 12px;
+            color: label.color;
+            vertical-alignment: center;
+        }
+        label := Text {
+            text: root.ctl.text;
+            color: !root.on ? Theme.muted.with-alpha(0.55) : root.primary ? (Theme.dark ? #0c1220 : #ffffff) : Theme.text;
+            font-size: Theme.body;
+            font-weight: root.primary ? 600 : 400;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+    }
+    touch := TouchArea {
+        enabled: root.on;
+        clicked => { root.clicked(root.ctl.id); }
+    }
+}
+
+// A check box.
+component DlgCheck inherits Rectangle {
+    in property <DlgControl> ctl;
+    callback clicked(int);
+    height: 26px;
+    horizontal-stretch: 0;
+    preferred-width: row.preferred-width;
+    min-width: row.preferred-width;
+    opacity: root.ctl.enabled ? 1 : 0.5;
+    accessible-role: checkbox;
+    accessible-label: root.ctl.text;
+    accessible-checked: root.ctl.checked;
+    accessible-action-default => { if root.ctl.enabled { root.clicked(root.ctl.id); } }
+    row := HorizontalLayout {
+        spacing: 8px;
+        Rectangle {
+            y: (parent.height - self.height) / 2;
+            width: 16px;
+            height: 16px;
+            border-radius: 4px;
+            border-width: 1px;
+            border-color: root.ctl.checked ? Theme.accent : touch.has-hover ? Theme.muted : Theme.hairline.brighter(30%);
+            background: root.ctl.checked ? Theme.accent : touch.has-hover ? Theme.raised : transparent;
+            animate background, border-color { duration: Theme.fade; }
+            Text {
+                visible: root.ctl.checked;
+                text: DlgLook.check;
+                font-family: Theme.icons;
+                font-size: 10px;
+                font-weight: 700;
+                color: Theme.dark ? #0c1220 : #ffffff;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+            }
+        }
+        Text {
+            text: root.ctl.text;
+            color: Theme.text;
+            font-size: Theme.body;
+            vertical-alignment: center;
+        }
+    }
+    touch := TouchArea {
+        enabled: root.ctl.enabled;
+        clicked => { root.clicked(root.ctl.id); }
+    }
+}
+
+// A state word on its colour ("Done", "Out of date", "Missing").
+component DlgState inherits Rectangle {
+    in property <string> text;
+    in property <int> tone;
+    property <color> ink: DlgLook.tone(root.tone);
+    height: 20px;
+    horizontal-stretch: 0;
+    width: label.preferred-width + 16px;
+    border-radius: 10px;
+    background: root.ink.with-alpha(0.15);
+    animate background { duration: Theme.fade; }
+    label := Text {
+        text: root.text;
+        color: root.ink;
+        font-size: Theme.small;
+        font-weight: 600;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+}
+
+// A scrolling area with the shell's thin scroll bar: wheel, drag on the bar, and
+// the keys through scroll-by().
+component DlgScroll inherits Rectangle {
+    in property <length> content-height;
+    out property <length> view-width: flick.width - 12px;
+    out property <length> view-height: flick.height;
+    in-out property <length> scroll-y <=> flick.content-y;
+    public function scroll-by(dy: length) {
+        flick.content-y = clamp(flick.content-y - dy, min(0px, flick.height - flick.content-height), 0px);
+    }
+    public function reveal(top: length, bottom: length) {
+        if top < -flick.content-y {
+            flick.content-y = -top;
+        } else if bottom > -flick.content-y + flick.height {
+            flick.content-y = -(bottom - flick.height);
+        }
+    }
+    clip: true;
+    flick := Flickable {
+        width: parent.width;
+        height: parent.height;
+        content-width: self.width;
+        content-height: max(self.height, root.content-height);
+        interactive: false;
+        @children
+    }
+    ScrollThumb {
+        x: parent.width - self.width - 1px;
+        y: 2px;
+        height: parent.height - 4px;
+        content-y <=> flick.content-y;
+        content-height: flick.content-height;
+        visible-height: flick.height;
+    }
+}
+
+// A message box of the classic dialog, over the window that asked.
+component DlgPromptBox inherits Rectangle {
+    in property <DlgPrompt> prompt;
+    callback answer(int);
+    background: Theme.scrim;
+    init => { keys.focus(); }
+    // Nothing under the question can be clicked, as nothing under a message box can.
+    TouchArea { }
+    keys := FocusScope {
+        key-pressed(e) => {
+            if e.text == Key.Return {
+                root.answer(root.prompt.default-id);
+                return accept;
+            }
+            if e.text == Key.Escape {
+                root.answer(root.prompt.cancel-id);
+                return accept;
+            }
+            accept
+        }
+    }
+    card := Rectangle {
+        width: min(560px, parent.width - 48px);
+        height: box.preferred-height;
+        x: (parent.width - self.width) / 2;
+        y: max(16px, (parent.height - self.height) / 2 - 16px);
+        border-radius: Theme.radius;
+        background: Theme.raised;
+        border-width: 1px;
+        border-color: Theme.hairline.brighter(20%);
+        drop-shadow-blur: 24px;
+        drop-shadow-color: #0009;
+        box := VerticalLayout {
+            padding: 20px;
+            spacing: 20px;
+            HorizontalLayout {
+                spacing: 14px;
+                if root.prompt.icon != 0 : Text {
+                    width: 24px;
+                    text: root.prompt.icon == 2 ? DlgLook.warning : root.prompt.icon == 3 ? DlgLook.question : Glyph.info;
+                    font-family: Theme.icons;
+                    font-size: 20px;
+                    color: root.prompt.icon == 2 ? Theme.warning : Theme.accent;
+                    vertical-alignment: top;
+                }
+                prompt-text := Text {
+                    horizontal-stretch: 1;
+                    text: root.prompt.text;
+                    color: Theme.text;
+                    font-size: Theme.body;
+                    wrap: word-wrap;
+                }
+            }
+            HorizontalLayout {
+                spacing: 8px;
+                alignment: end;
+                for b in root.prompt.buttons : prompt-button := DlgButton {
+                    ctl: { id: b.id, text: b.text, shown: true, enabled: true };
+                    primary: b.primary;
+                    clicked(id) => { root.answer(id); }
+                }
+            }
+        }
+    }
+}
+
+// --------------------------------------------------------- Set up castlemist --
+
+component StepCard inherits Rectangle {
+    in property <DlgStep> step;
+    callback clicked(int);
+    border-radius: Theme.radius;
+    background: Theme.panel;
+    border-width: 1px;
+    border-color: Theme.hairline;
+    height: body.preferred-height;
+    body := HorizontalLayout {
+        padding: 12px;
+        padding-left: 14px;
+        spacing: 16px;
+        VerticalLayout {
+            horizontal-stretch: 1;
+            spacing: 6px;
+            alignment: start;
+            HorizontalLayout {
+                spacing: 10px;
+                alignment: start;
+                step-title := Text {
+                    text: root.step.title.text;
+                    color: Theme.text;
+                    font-size: Theme.body;
+                    font-weight: 600;
+                    vertical-alignment: center;
+                }
+                step-state := DlgState {
+                    text: root.step.state.text;
+                    tone: root.step.state.tone;
+                }
+            }
+            step-detail := Text {
+                text: root.step.detail.text;
+                color: Theme.muted;
+                font-size: Theme.small;
+                wrap: word-wrap;
+                min-height: 32px;
+            }
+            if root.step.progress.shown : Rectangle {
+                height: 4px;
+                step-progress := ProgressBar {
+                    width: parent.width;
+                    height: 4px;
+                    progress: root.step.progress.progress;
+                }
+            }
+            if root.step.footnote.text != "" : step-footnote := Text {
+                text: root.step.footnote.text;
+                color: Theme.muted;
+                font-size: Theme.small;
+                wrap: word-wrap;
+            }
+        }
+        VerticalLayout {
+            horizontal-stretch: 0;
+            width: 184px;
+            spacing: 8px;
+            alignment: start;
+            step-run := DlgButton {
+                ctl: root.step.run;
+                clicked(id) => { root.clicked(id); }
+            }
+            if root.step.extra.shown : step-extra := DlgButton {
+                ctl: root.step.extra;
+                clicked(id) => { root.clicked(id); }
+            }
+        }
+    }
+}
+
+// The Locations editor: a page of the setup window (a dialog box in the classic one).
+component LocationsPage inherits Rectangle {
+    in property <DlgControl> intro;
+    in property <[DlgLocation]> rows;
+    in property <DlgControl> save;
+    in property <DlgControl> cancel;
+    callback clicked(int);
+    background: Theme.bg;
+    // Nothing of the page under it can be clicked.
+    TouchArea { }
+    VerticalLayout {
+        padding: 16px;
+        spacing: 12px;
+        Text {
+            text: "Optional setup locations";
+            color: Theme.text;
+            font-size: Theme.title;
+            font-weight: 600;
+        }
+        loc-intro := Text {
+            text: root.intro.text;
+            color: Theme.muted;
+            font-size: Theme.body;
+            wrap: word-wrap;
+        }
+        for row in root.rows : Rectangle {
+            height: 56px;
+            border-radius: Theme.radius;
+            background: Theme.panel;
+            border-width: 1px;
+            border-color: Theme.hairline;
+            HorizontalLayout {
+                padding-left: 14px;
+                padding-right: 12px;
+                spacing: 12px;
+                loc-label := Text {
+                    width: 168px;
+                    text: row.label.text;
+                    color: Theme.text;
+                    font-size: Theme.body;
+                    font-weight: 600;
+                    vertical-alignment: center;
+                    overflow: elide;
+                }
+                Rectangle {
+                    horizontal-stretch: 1;
+                    y: (parent.height - self.height) / 2;
+                    height: 30px;
+                    border-radius: Theme.radius;
+                    background: Theme.bg;
+                    border-width: 1px;
+                    border-color: Theme.hairline;
+                    clip: true;
+                    // The path, selectable (the classic field is a read-only edit box).
+                    loc-path := TextInput {
+                        x: 10px;
+                        width: parent.width - 20px;
+                        height: parent.height;
+                        text: row.path.text;
+                        read-only: true;
+                        single-line: true;
+                        color: row.automatic ? Theme.muted : Theme.text;
+                        font-size: Theme.body;
+                        vertical-alignment: center;
+                        selection-background-color: Theme.accent.with-alpha(0.35);
+                        selection-foreground-color: Theme.text;
+                        accessible-role: text-input;
+                        accessible-label: row.label.text;
+                    }
+                }
+                loc-browse := DlgButton {
+                    y: (parent.height - self.height) / 2;
+                    ctl: row.browse;
+                    glyph: DlgLook.folder;
+                    clicked(id) => { root.clicked(id); }
+                }
+                loc-reset := DlgButton {
+                    y: (parent.height - self.height) / 2;
+                    ctl: row.reset;
+                    clicked(id) => { root.clicked(id); }
+                }
+            }
+        }
+        Rectangle { vertical-stretch: 1; }
+        HorizontalLayout {
+            spacing: 8px;
+            alignment: end;
+            loc-save := DlgButton {
+                ctl: root.save;
+                primary: true;
+                clicked(id) => { root.clicked(id); }
+            }
+            loc-cancel := DlgButton {
+                ctl: root.cancel;
+                clicked(id) => { root.clicked(id); }
+            }
+        }
+    }
+}
+
+export component SetupDialog inherits Window {
+    in property <DlgControl> intro;
+    in property <[DlgStep]> steps;
+    in property <DlgControl> note;
+    in property <DlgControl> no-startup;
+    in property <DlgControl> locations;
+    in property <DlgControl> all;
+    in property <DlgControl> status;
+    in property <DlgControl> close-btn;
+    // The Locations editor
+    in property <bool> locations-open;
+    in property <DlgControl> loc-intro;
+    in property <[DlgLocation]> loc-rows;
+    in property <DlgControl> loc-save;
+    in property <DlgControl> loc-cancel;
+    in property <DlgPrompt> prompt;
+    /// A click on the element of control @p id (of the setup window, or of the Locations editor).
+    callback clicked(int);
+    callback location-clicked(int);
+    callback answer(int);
+
+    title: "Set up castlemist";
+    background: Theme.bg;
+    default-font-family: Theme.font;
+    default-font-size: Theme.body;
+    preferred-width: 900px;
+    preferred-height: 660px;
+    min-width: 760px;
+    min-height: 480px;
+    forward-focus: keys;
+    changed prompt => { if !root.prompt.open { keys.focus(); } }
+
+    keys := FocusScope {
+        key-pressed(e) => {
+            if e.text == Key.Escape {
+                if root.locations-open {
+                    root.location-clicked(root.loc-cancel.id);
+                } else {
+                    root.clicked(root.close-btn.id);
+                }
+                return accept;
+            }
+            if e.text == Key.PageDown { body.scroll-by(body.view-height - 40px); return accept; }
+            if e.text == Key.PageUp { body.scroll-by(40px - body.view-height); return accept; }
+            if e.text == Key.DownArrow { body.scroll-by(40px); return accept; }
+            if e.text == Key.UpArrow { body.scroll-by(-40px); return accept; }
+            reject
+        }
+    }
+
+    VerticalLayout {
+        padding: 16px;
+        spacing: 12px;
+        setup-intro := Text {
+            text: root.intro.text;
+            color: Theme.muted;
+            font-size: Theme.body;
+            wrap: word-wrap;
+        }
+        body := DlgScroll {
+            vertical-stretch: 1;
+            content-height: cards.preferred-height;
+            cards := VerticalLayout {
+                width: body.view-width;
+                spacing: 8px;
+                alignment: start;
+                for step in root.steps : StepCard {
+                    step: step;
+                    clicked(id) => { root.clicked(id); }
+                }
+            }
+        }
+        setup-note := Text {
+            text: root.note.text;
+            color: Theme.text;
+            font-size: Theme.body;
+            wrap: word-wrap;
+            min-height: 34px;
+        }
+        Rectangle { height: 1px; background: Theme.hairline; }
+        HorizontalLayout {
+            spacing: 8px;
+            setup-no-startup := DlgCheck {
+                y: (parent.height - self.height) / 2;
+                ctl: root.no-startup;
+                clicked(id) => { root.clicked(id); }
+            }
+            Rectangle { width: 8px; }
+            setup-locations := DlgButton {
+                ctl: root.locations;
+                clicked(id) => { root.clicked(id); }
+            }
+            Rectangle { horizontal-stretch: 1; }
+            setup-all := DlgButton {
+                ctl: root.all;
+                primary: true;
+                min-width: 132px;
+                clicked(id) => { root.clicked(id); }
+            }
+            setup-status := DlgButton {
+                ctl: root.status;
+                clicked(id) => { root.clicked(id); }
+            }
+            setup-close := DlgButton {
+                ctl: root.close-btn;
+                clicked(id) => { root.clicked(id); }
+            }
+        }
+    }
+
+    if root.locations-open : LocationsPage {
+        width: parent.width;
+        height: parent.height;
+        intro: root.loc-intro;
+        rows: root.loc-rows;
+        save: root.loc-save;
+        cancel: root.loc-cancel;
+        clicked(id) => { root.location-clicked(id); }
+    }
+
+    if root.prompt.open : DlgPromptBox {
+        width: parent.width;
+        height: parent.height;
+        prompt: root.prompt;
+        answer(id) => { root.answer(id); }
+    }
+}
+
+// -------------------------------------------------------------- Data status --
+
+component DataCell inherits Text {
+    color: Theme.text;
+    font-size: Theme.small;
+    vertical-alignment: center;
+    overflow: elide;
+}
+
+export component DataStatusDialog inherits Window {
+    in property <DlgControl> intro;
+    in property <[string]> columns;        // File, Status, Details, Used for, Location
+    in property <[DlgRow]> rows;
+    in property <int> selected: -1;
+    in property <DlgControl> note;
+    in property <DlgControl> fix;
+    in property <DlgControl> keys;
+    in property <DlgControl> refresh;
+    in property <DlgControl> setup;
+    in property <DlgControl> close-btn;
+    in property <DlgPrompt> prompt;
+    callback clicked(int);
+    callback select(int);                  // a click on a row
+    callback activate(int);                // a double click, or Enter
+    callback copy(string);
+    callback answer(int);
+
+    property <length> row-h: 30px;
+    property <length> pad: 12px;
+    property <length> gap: 12px;
+    // The list's columns: File and Used for are as wide as the classic ones; Details
+    // and Location share what is left, and the selected row shows both in full below.
+    property <length> list-w: root.width - 32px;
+    property <length> w-file: 236px;
+    property <length> w-status: 104px;
+    property <length> w-role: 200px;
+    property <length> w-flex: max(120px, root.list-w - 2 * root.pad - root.w-file - root.w-status - root.w-role - 4 * root.gap - 12px);
+    property <length> w-detail: root.w-flex * 0.58;
+    property <length> w-path: root.w-flex * 0.42;
+    property <DlgRow> current: root.selected >= 0 && root.selected < root.rows.length ? root.rows[root.selected] : { cells: [], tone: 0 };
+    pure function col-w(i: int) -> length {
+        return i == 0 ? root.w-file : i == 1 ? root.w-status : i == 2 ? root.w-detail : i == 3 ? root.w-role : root.w-path;
+    }
+    pure function col-x(i: int) -> length {
+        return root.pad + (i >= 1 ? root.w-file + root.gap : 0px) + (i >= 2 ? root.w-status + root.gap : 0px)
+            + (i >= 3 ? root.w-detail + root.gap : 0px) + (i >= 4 ? root.w-role + root.gap : 0px);
+    }
+    function cell(row: DlgRow, i: int) -> string {
+        return i < row.cells.length ? row.cells[i] : "";
+    }
+    function move-to(row: int) {
+        if root.rows.length == 0 { return; }
+        root.select(clamp(row, 0, root.rows.length - 1));
+        list.reveal(clamp(row, 0, root.rows.length - 1) * root.row-h, (clamp(row, 0, root.rows.length - 1) + 1) * root.row-h);
+    }
+
+    title: "Data status";
+    background: Theme.bg;
+    default-font-family: Theme.font;
+    default-font-size: Theme.body;
+    preferred-width: 1120px;
+    preferred-height: 560px;
+    min-width: 820px;
+    min-height: 400px;
+    forward-focus: keyboard;
+    changed prompt => { if !root.prompt.open { keyboard.focus(); } }
+
+    keyboard := FocusScope {
+        key-pressed(e) => {
+            if e.text == Key.Escape { root.clicked(root.close-btn.id); return accept; }
+            if e.text == Key.DownArrow { root.move-to(root.selected + 1); return accept; }
+            if e.text == Key.UpArrow { root.move-to(max(0, root.selected - 1)); return accept; }
+            if e.text == Key.Home { root.move-to(0); return accept; }
+            if e.text == Key.End { root.move-to(root.rows.length - 1); return accept; }
+            if e.text == Key.PageDown { root.move-to(root.selected + max(1, floor(list.view-height / root.row-h) - 1)); return accept; }
+            if e.text == Key.PageUp { root.move-to(max(0, root.selected - max(1, floor(list.view-height / root.row-h) - 1))); return accept; }
+            if e.text == Key.Return && root.selected >= 0 { root.activate(root.selected); return accept; }
+            if e.text == Key.F5 { root.clicked(root.refresh.id); return accept; }
+            reject
+        }
+    }
+
+    VerticalLayout {
+        padding: 16px;
+        spacing: 12px;
+        data-intro := Text {
+            text: root.intro.text;
+            color: Theme.muted;
+            font-size: Theme.body;
+            wrap: word-wrap;
+        }
+        data-list := Rectangle {
+            vertical-stretch: 1;
+            min-height: 150px;
+            border-radius: Theme.radius;
+            background: Theme.panel;
+            border-width: 1px;
+            border-color: Theme.hairline;
+            clip: true;
+            VerticalLayout {
+                padding: 1px;
+                Rectangle {
+                    height: 30px;
+                    Rectangle { y: parent.height - 1px; height: 1px; background: Theme.hairline; }
+                    // Placed by hand: a layout here would make the window's width depend on
+                    // the columns, which depend on the window's width.
+                    for title[i] in root.columns : Text {
+                        x: root.col-x(i);
+                        width: root.col-w(i);
+                        height: parent.height;
+                        text: title;
+                        color: Theme.muted;
+                        font-size: Theme.small;
+                        font-weight: 600;
+                        vertical-alignment: center;
+                        overflow: elide;
+                    }
+                }
+                list := DlgScroll {
+                    vertical-stretch: 1;
+                    content-height: root.rows.length * root.row-h;
+                    for row[i] in root.rows : Rectangle {
+                        y: i * root.row-h;
+                        width: list.view-width + 12px;
+                        height: root.row-h;
+                        background: i == root.selected ? Theme.selected : touch.has-hover ? Theme.hover : transparent;
+                        accessible-role: list-item;
+                        accessible-label: root.cell(row, 0) + ": " + root.cell(row, 1);
+                        if i == root.selected : Rectangle { x: 0; width: 2px; background: Theme.accent; }
+                        HorizontalLayout {
+                            padding-left: root.pad;
+                            padding-right: root.pad + 12px;
+                            spacing: root.gap;
+                            DataCell { width: root.w-file; text: root.cell(row, 0); font-weight: 600; }
+                            Rectangle {
+                                width: root.w-status;
+                                DlgState {
+                                    x: 0;
+                                    y: (parent.height - self.height) / 2;
+                                    text: root.cell(row, 1);
+                                    tone: row.tone;
+                                }
+                            }
+                            DataCell { width: root.w-detail; text: root.cell(row, 2); }
+                            DataCell { width: root.w-role; text: root.cell(row, 3); color: Theme.muted; }
+                            DataCell { width: root.w-path; text: root.cell(row, 4); color: Theme.muted; }
+                        }
+                        touch := TouchArea {
+                            clicked => {
+                                keyboard.focus();
+                                root.select(i);
+                            }
+                            double-clicked => { root.activate(i); }
+                        }
+                    }
+                }
+            }
+        }
+        // The selected row in full: the classic list shows a cut-off cell in a tooltip.
+        Rectangle {
+            height: 86px;
+            border-radius: Theme.radius;
+            background: Theme.panel;
+            border-width: 1px;
+            border-color: Theme.hairline;
+            clip: true;
+            if root.selected < 0 : Text {
+                text: "Select a row to see it in full.";
+                color: Theme.muted;
+                font-size: Theme.small;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+            }
+            if root.selected >= 0 : VerticalLayout {
+                padding: 10px;
+                padding-left: 14px;
+                padding-right: 10px;
+                spacing: 4px;
+                alignment: start;
+                HorizontalLayout {
+                    spacing: 10px;
+                    Text {
+                        text: root.cell(root.current, 0);
+                        color: Theme.text;
+                        font-size: Theme.body;
+                        font-weight: 600;
+                        vertical-alignment: center;
+                    }
+                    DlgState {
+                        y: (parent.height - self.height) / 2;
+                        text: root.cell(root.current, 1);
+                        tone: root.current.tone;
+                    }
+                    Text {
+                        horizontal-stretch: 1;
+                        text: root.cell(root.current, 3);
+                        color: Theme.muted;
+                        font-size: Theme.small;
+                        vertical-alignment: center;
+                        overflow: elide;
+                    }
+                }
+                Text {
+                    text: root.cell(root.current, 2);
+                    color: Theme.text;
+                    font-size: Theme.small;
+                    wrap: word-wrap;
+                    overflow: elide;
+                    max-height: 32px;
+                }
+                HorizontalLayout {
+                    spacing: 6px;
+                    Text {
+                        horizontal-stretch: 1;
+                        text: root.cell(root.current, 4);
+                        color: Theme.muted;
+                        font-size: Theme.small;
+                        vertical-alignment: center;
+                        overflow: elide;
+                    }
+                    if root.cell(root.current, 4) != "" : Rectangle {
+                        width: 22px;
+                        height: 18px;
+                        border-radius: 4px;
+                        background: copy-touch.has-hover ? Theme.raised.brighter(10%) : transparent;
+                        accessible-role: button;
+                        accessible-label: "Copy the location";
+                        accessible-action-default => { root.copy(root.cell(root.current, 4)); }
+                        Text {
+                            text: DlgLook.copy;
+                            font-family: Theme.icons;
+                            font-size: 12px;
+                            color: copy-touch.has-hover ? Theme.text : Theme.muted;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                        }
+                        copy-touch := TouchArea {
+                            clicked => { root.copy(root.cell(root.current, 4)); }
+                        }
+                    }
+                }
+            }
+        }
+        data-note := Text {
+            text: root.note.text;
+            color: Theme.text;
+            font-size: Theme.body;
+            overflow: elide;
+        }
+        HorizontalLayout {
+            spacing: 8px;
+            data-fix := DlgButton {
+                ctl: root.fix;
+                primary: root.fix.enabled;
+                min-width: 150px;
+                clicked(id) => { root.clicked(id); }
+            }
+            data-keys := DlgButton {
+                ctl: root.keys;
+                clicked(id) => { root.clicked(id); }
+            }
+            data-refresh := DlgButton {
+                ctl: root.refresh;
+                clicked(id) => { root.clicked(id); }
+            }
+            data-setup := DlgButton {
+                ctl: root.setup;
+                clicked(id) => { root.clicked(id); }
+            }
+            Rectangle { horizontal-stretch: 1; }
+            data-close := DlgButton {
+                ctl: root.close-btn;
+                clicked(id) => { root.clicked(id); }
+            }
+        }
+    }
+
+    if root.prompt.open : DlgPromptBox {
+        width: parent.width;
+        height: parent.height;
+        prompt: root.prompt;
+        answer(id) => { root.answer(id); }
+    }
+}
+
+// --------------------------------------------------------- Decode Chat Link --
+
+export component ChatLinkDialog inherits Window {
+    in property <DlgControl> label;
+    in-out property <string> link <=> chat-input.text;   // the link box
+    in property <DlgControl> decode;
+    in property <DlgControl> output;
+    in property <DlgControl> resolve;
+    in property <DlgControl> rebuild;
+    in property <DlgControl> status;
+    in property <DlgControl> open-model;
+    in property <DlgControl> open-texture;
+    in property <DlgControl> search-base;
+    in property <DlgControl> search-file;
+    in property <DlgControl> close-btn;
+    in property <DlgPrompt> prompt;
+    in property <bool> copied;             // the readout was just copied
+    callback clicked(int);
+    callback link-edited(string);
+    callback copy(string);
+    callback answer(int);
+    public function focus-link() { chat-input.focus(); }
+
+    title: "Decode Chat Link";
+    background: Theme.bg;
+    default-font-family: Theme.font;
+    default-font-size: Theme.body;
+    preferred-width: 600px;
+    preferred-height: 540px;
+    min-width: 520px;
+    min-height: 380px;
+    forward-focus: chat-input;
+    changed prompt => { if !root.prompt.open { chat-input.focus(); } }
+
+    VerticalLayout {
+        padding: 16px;
+        spacing: 10px;
+        chat-label := Text {
+            text: root.label.text;
+            color: Theme.muted;
+            font-size: Theme.body;
+        }
+        HorizontalLayout {
+            spacing: 8px;
+            Rectangle {
+                horizontal-stretch: 1;
+                height: 32px;
+                border-radius: Theme.radius;
+                background: chat-input.has-focus ? Theme.bg : Theme.raised;
+                border-width: 1px;
+                border-color: chat-input.has-focus ? Theme.accent : (field-hover.has-hover ? Theme.hairline.brighter(25%) : Theme.hairline);
+                animate border-color, background { duration: Theme.fade; }
+                clip: true;
+                field-hover := TouchArea {
+                    mouse-cursor: MouseCursor.text;
+                    clicked => { chat-input.focus(); }
+                }
+                Text {
+                    x: 10px;
+                    width: parent.width - 20px;
+                    height: parent.height;
+                    visible: chat-input.text == "";
+                    text: "[&AgH1WQAA]";
+                    color: Theme.muted.with-alpha(0.6);
+                    font-size: Theme.body;
+                    vertical-alignment: center;
+                }
+                chat-input := TextInput {
+                    x: 10px;
+                    width: parent.width - 20px;
+                    height: parent.height;
+                    single-line: true;
+                    color: Theme.text;
+                    font-size: Theme.body;
+                    vertical-alignment: center;
+                    selection-background-color: Theme.accent.with-alpha(0.35);
+                    selection-foreground-color: Theme.text;
+                    accessible-role: text-input;
+                    accessible-label: "Chat link";
+                    edited => { root.link-edited(self.text); }
+                    // Enter decodes (Decode is the classic window's default button).
+                    accepted => { root.clicked(root.decode.id); }
+                    key-pressed(e) => {
+                        if e.text == Key.Escape {
+                            root.clicked(root.close-btn.id);
+                            return accept;
+                        }
+                        reject
+                    }
+                }
+            }
+            chat-decode := DlgButton {
+                y: 1px;
+                ctl: root.decode;
+                primary: true;
+                clicked(id) => { root.clicked(id); }
+            }
+        }
+        Rectangle {
+            vertical-stretch: 1;
+            min-height: 120px;
+            border-radius: Theme.radius;
+            background: Theme.panel;
+            border-width: 1px;
+            border-color: Theme.hairline;
+            clip: true;
+            readout := DlgScroll {
+                x: 1px;
+                y: 1px;
+                width: parent.width - 2px;
+                height: parent.height - 2px;
+                content-height: chat-output.preferred-height + 20px;
+                // The readout, selectable (the classic one is a read-only edit box).
+                chat-output := TextInput {
+                    x: 12px;
+                    y: 10px;
+                    width: readout.view-width - 44px;
+                    height: max(self.preferred-height, readout.view-height - 20px);
+                    text: root.output.text;
+                    read-only: true;
+                    single-line: false;
+                    wrap: word-wrap;
+                    color: Theme.text;
+                    font-family: "Consolas";
+                    font-size: Theme.small;
+                    selection-background-color: Theme.accent.with-alpha(0.35);
+                    selection-foreground-color: Theme.text;
+                    accessible-role: text-input;
+                    accessible-label: "Decoded link";
+                }
+            }
+            if root.output.text == "" : Text {
+                text: "The decoded link shows here.";
+                color: Theme.muted.with-alpha(0.7);
+                font-size: Theme.small;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+            }
+            if root.output.text != "" : Rectangle {
+                x: parent.width - self.width - 18px;
+                y: 8px;
+                width: copy-row.preferred-width;
+                height: 24px;
+                border-radius: Theme.radius;
+                background: copy-touch.pressed ? Theme.raised.brighter(22%) : copy-touch.has-hover ? Theme.raised.brighter(10%) : Theme.raised;
+                border-width: 1px;
+                border-color: Theme.hairline;
+                accessible-role: button;
+                accessible-label: "Copy the decoded link";
+                accessible-action-default => { root.copy(root.output.text); }
+                copy-row := HorizontalLayout {
+                    padding-left: 8px;
+                    padding-right: 8px;
+                    spacing: 6px;
+                    Text {
+                        text: root.copied ? DlgLook.check : DlgLook.copy;
+                        font-family: Theme.icons;
+                        font-size: 11px;
+                        color: root.copied ? Theme.accent : Theme.muted;
+                        vertical-alignment: center;
+                    }
+                    Text {
+                        text: root.copied ? "Copied" : "Copy";
+                        color: Theme.text;
+                        font-size: Theme.small;
+                        vertical-alignment: center;
+                    }
+                }
+                copy-touch := TouchArea {
+                    clicked => { root.copy(root.output.text); }
+                }
+            }
+        }
+        HorizontalLayout {
+            spacing: 8px;
+            chat-resolve := DlgButton {
+                ctl: root.resolve;
+                clicked(id) => { root.clicked(id); }
+            }
+            chat-rebuild := DlgButton {
+                ctl: root.rebuild;
+                clicked(id) => { root.clicked(id); }
+            }
+            Rectangle { horizontal-stretch: 1; }
+        }
+        chat-status := Text {
+            text: root.status.text;
+            color: Theme.text;
+            font-size: Theme.body;
+            min-height: 18px;
+            overflow: elide;
+        }
+        Rectangle { height: 1px; background: Theme.hairline; }
+        HorizontalLayout {
+            spacing: 8px;
+            chat-open-model := DlgButton {
+                ctl: root.open-model;
+                clicked(id) => { root.clicked(id); }
+            }
+            chat-open-texture := DlgButton {
+                ctl: root.open-texture;
+                clicked(id) => { root.clicked(id); }
+            }
+            chat-search-base := DlgButton {
+                ctl: root.search-base;
+                clicked(id) => { root.clicked(id); }
+            }
+            chat-search-file := DlgButton {
+                ctl: root.search-file;
+                clicked(id) => { root.clicked(id); }
+            }
+            Rectangle { horizontal-stretch: 1; }
+            chat-close := DlgButton {
+                ctl: root.close-btn;
+                clicked(id) => { root.clicked(id); }
+            }
+        }
+    }
+
+    if root.prompt.open : DlgPromptBox {
+        width: parent.width;
+        height: parent.height;
+        prompt: root.prompt;
+        answer(id) => { root.answer(id); }
+    }
+}

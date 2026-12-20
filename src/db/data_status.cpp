@@ -221,8 +221,11 @@ Verdict judge_index_clues(const std::map<std::string, std::string>& meta) {
         return {Freshness::Unknown, "Could not check when the name-guess clues were built."};
     if (*built > *current)
         return {Freshness::Unknown, "A newer version of castlemist built these clues."};
+    // Before revision 4 the index had no facts for the browser's category tree.
+    if (*built < static_cast<uint32_t>(kFactsClueRevision))
+        return {Freshness::Stale, "Rebuild the index to sort the category tree and refresh name guesses."};
     if (*built < *current)
-        return {Freshness::Stale, "Rebuild the index to refresh name guesses."};
+        return {Freshness::Stale, "Rebuild the index to update model animation and text categories and refresh name guesses."};
     return {Freshness::Ok, "Name-guess clues are up to date."};
 }
 

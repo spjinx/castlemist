@@ -13,6 +13,7 @@
 // World positions reach the map through the map's map_rect / continent_rect (WikiMaps.Maps). Rerunning
 // replaces the markers; HauntedDoors, Pumpkins and GatherNodes run it after placing theirs.
 
+#if CASTLEMIST_UGUI   // 2026-12-19: needs Unity UI (com.unity.ugui); without it this file is left out so the package still compiles
 using System;
 using System.Collections.Generic;
 using System.IO;
@@ -160,3 +161,12 @@ namespace Castlemist
         }
     }
 }
+#else
+namespace Castlemist
+{
+    public static class MapMarkers
+    {
+        public static string Setup() { return "map markers: skipped (install Unity UI from the Package Manager)"; }
+    }
+}
+#endif

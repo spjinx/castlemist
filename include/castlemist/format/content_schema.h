@@ -113,6 +113,8 @@ std::vector<std::string> content_type_warnings(std::span<const ContentTypeInfo> 
 struct IndexEntry {
     uint32_t type = 0;    // @+0
     uint32_t offset = 0;  // @+4 -- object's begin offset within ContentPack::content
+    uint32_t namespace_index = 0;  // @+8 -- row of the namespaces table (array 1)
+    uint32_t root_index = 0;       // @+12 -- as stored; 0xFFFFFFFF for most objects
 };
 
 struct ExternalOffsetFixup {
@@ -209,7 +211,8 @@ struct MapFields {
 };
 
 /// Field offsets: mapDataFileRefIndex@104, codename string index@176,
-/// region string index@272. `owning_pack` supplies the string table.
+/// region string index@272. `owning_pack` supplies the string table. A field
+/// past the object's end is absent: the index is UINT32_MAX, the string empty.
 MapFields decode_map_fields(const ContentObject& map, const ContentPack& owning_pack);
 
 // ------------------------------------------------- Cross-file: item->skin --

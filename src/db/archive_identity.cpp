@@ -91,6 +91,15 @@ std::optional<ArchiveIdentity> read_archive_identity(const std::string& dat_path
     return archive_identity_of(dat);
 }
 
+int clue_revision_of(const std::string& provenance) {
+    if (provenance.size() < 3 || provenance[0] != 'r') return 0;
+    int n = 0;
+    size_t i = 1;
+    for (; i < provenance.size() && provenance[i] >= '0' && provenance[i] <= '9' && n < 100000; ++i)
+        n = n * 10 + (provenance[i] - '0');
+    return i > 1 && i < provenance.size() && provenance[i] == ':' ? n : 0;
+}
+
 GenerationInfo classify_generation(const std::map<std::string, std::string>& meta) {
     auto get = [&](const char* k) -> std::string {
         auto it = meta.find(k);
@@ -109,6 +118,7 @@ GenerationInfo classify_generation(const std::map<std::string, std::string>& met
     g.clue_tables = g.state == IndexGeneration::Complete && get(kMetaClueTables) == "1" &&
                     !get(kMetaClueProvenance).empty();
     if (g.clue_tables) g.clue_provenance = get(kMetaClueProvenance);
+    g.fact_tables = g.clue_tables && clue_revision_of(g.clue_provenance) >= kFactsClueRevision;
     if (g.state == IndexGeneration::Complete) g.texture_tables = get(kMetaTextureTables);
     return g;
 }
@@ -116,7 +126,9 @@ GenerationInfo classify_generation(const std::map<std::string, std::string>& met
 RowReuse row_reuse(const std::string& from, const std::string& to) {
     if (from.empty()) return RowReuse::Validated;
     if (from == to) return RowReuse::Kept;
-    if (from == kSniffOnlyParserVersion && to == kSniffOnlyTargetVersion) return RowReuse::SniffOnly;
+    if ((from == kSniffOnlyParserVersion && to == kSniffOnlyTargetVersion) ||
+        (from == kVerticalTabParserFrom && to == kVerticalTabParserTo))
+        return RowReuse::SniffOnly;
     return RowReuse::None;
 }
 

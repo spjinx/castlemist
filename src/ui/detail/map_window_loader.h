@@ -172,6 +172,9 @@ struct MapWinShaderMsg {
     /// In-game: the terrain thread's positional AMAT traces (mapwin_start_terrain_game), in one post.
     std::vector<castlemist::render::WorldTerrainGameLoad> terrain;
     bool terrainDone = false;   ///< the terrain thread's post (it may carry no AMAT)
+    /// In-game: the water preset's game material, traced by the same thread
+    /// (empty when the map has no preset water; one entry, null when the trace failed).
+    std::vector<castlemist::render::WorldWaterGameLoad> water;
     std::vector<std::shared_ptr<const CappedTexture>> textures;
     bool workerDone = false;
 };
@@ -182,7 +185,9 @@ struct MapWinShaderMsg {
 ///        WM_APP_MAPWIN_SHADER (`terrain`, never `workerDone`), with the
 ///        world_terrain_game_texture_ids it claim()s from @p claims, decoded.
 ///        A failed trace is delivered null (counted, its chunks keep the
-///        Materials terrain).
+///        Materials terrain). The same post carries the water preset's game
+///        material (world_water_preset, trace_water_game_material; `water`)
+///        and the world_water_game_texture_ids it claims.
 void mapwin_start_terrain_game(HWND wnd, uint64_t gen, std::shared_ptr<Gw2Dat> dat,
                                std::shared_ptr<const castlemist::world::WorldScene> scene,
                                std::shared_ptr<MapWinTextureClaims> claims);

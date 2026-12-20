@@ -2,6 +2,7 @@
 /// @brief Opening a gw2index SQLite and wiring its type/container filters.
 
 #include "detail/app_state.h"
+#include "detail/popup_host.h"
 #include "detail/setup_locations.h"
 
 #include "castlemist/core/text.h"
@@ -29,6 +30,7 @@ void reject_open_index() {
     reset_asset_ages();  // the Era / First seen columns go blank, their filters hide
     on_index_changed_for_guesses();
     request_data_status_refresh();
+    shell::notify(shell::Event{shell::EventKind::IndexChanged});
 }
 
 std::wstring asset_path_text(uint32_t mft_index) {
@@ -45,10 +47,10 @@ void finish_open_index(HWND hwnd, bool silent) {
         std::wstring datp = castlemist::db::dat_path();
         if (datp.empty() || GetFileAttributesW(datp.c_str()) == INVALID_FILE_ATTRIBUTES) {
             if (!silent)
-                MessageBoxW(hwnd,
-                            L"Index opened, but its .dat was not found on disk.\n"
-                            L"Open the archive via File > Open .dat for previews; filtering still works.",
-                            L"castlemist", MB_ICONWARNING);
+                popup_notice(hwnd,
+                             L"Index opened, but its .dat was not found on disk.\n"
+                             L"Open the archive via File > Open .dat for previews; filtering still works.",
+                             L"castlemist", MB_ICONWARNING);
         } else {
             load_dat_path(hwnd, datp.c_str());
         }
@@ -177,12 +179,12 @@ void finish_open_index(HWND hwnd, bool silent) {
         SetWindowTextW(g_app->hwnd_status_label,
                        (L"Index not used: " + w + L" Rebuild it with File > Build Index DB.").c_str());
         if (!silent)
-            MessageBoxW(hwnd,
-                        (w + L"\n\nIts types, filters and lookups stay off until it is rebuilt: File > Build "
-                             L"Index DB from .dat, saved over the same file. The rebuild re-reads only the "
-                             L"entries that changed.")
-                            .c_str(),
-                        L"castlemist", MB_ICONWARNING | MB_OK);
+            popup_notice(hwnd,
+                         (w + L"\n\nIts types, filters and lookups stay off until it is rebuilt: File > Build "
+                              L"Index DB from .dat, saved over the same file. The rebuild re-reads only the "
+                              L"entries that changed.")
+                             .c_str(),
+                         L"castlemist", MB_ICONWARNING | MB_OK);
         SetCursor(oc);
         return;
     }
@@ -208,6 +210,7 @@ void finish_open_index(HWND hwnd, bool silent) {
     else
         reset_asset_ages(L"Release dating needs the Gw2.dat this index was built from: open it (File > Open .dat).");
     SetCursor(oc);
+    shell::notify(shell::Event{shell::EventKind::IndexChanged});
 }
 
 // File -> Open Index DB: pick a gw2index/gw2local SQLite, then finish_open_index.

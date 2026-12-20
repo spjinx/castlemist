@@ -30,6 +30,7 @@
 #include <nlohmann/json.hpp>
 
 #include "castlemist/core/tangent_frame.h"
+#include "castlemist/native/amat_shader_stage.h"
 #include "castlemist/native/dxbc_ir.hpp"
 
 namespace castlemist::model {
@@ -594,7 +595,7 @@ struct MetaSound {                           // MetaSoundData
     uint32_t loopCount = 1, flags = 0;
     uint8_t loopMode = 0, playbackMode = 0, fileIterateMode = 0;
 };
-struct SoundMarker { uint64_t cue = 0; float time = 0; uint8_t type = 0; };
+struct SoundMarker { uint64_t cue = 0; float time = 0; uint8_t type = 0; uint64_t end = 0; };   // end: TriggerMarkerData.end
 struct SoundTrigger { uint64_t name = 0; std::vector<SoundMarker> markers; };
 struct SoundScript {
     bool present = false;
@@ -619,6 +620,7 @@ struct AmatSamplerBind {
 };
 struct AmatShader {
     bool isPixel = false;
+    AmatShaderStage stage = AmatShaderStage::Unknown;
     std::vector<uint8_t> dxbc;  // bgfx VSH/FSH blob (contains DXBC)
     std::vector<AmatSamplerBind> samplers;
     // Ordered list of material-constant name tokens (AmatShaderConstant.token,
@@ -659,6 +661,12 @@ struct AmatSet {
     int transVsIndex = -1, transPsIndex = -1;
     uint64_t transRenderState = 0;
     uint32_t transPassFlags = 0;         // shaderPassFlags of the picked blended effect
+    /// The same effects' GPU-skinned vertex shader: the variant whose id is 1
+    /// (kVsSkinned, the one BgfxDraw_MeshDrawLoop @ 0x140AB2CA0 asks for when a
+    /// mesh carries weights and indices) when its shader reads `grbones`; -1
+    /// when the effect offers none (the client then draws variant 0, unskinned,
+    /// BgfxShader_FindVsVariant's fallback).
+    int skinVsIndex = -1, transSkinVsIndex = -1;
     std::vector<AmatShader> shaders;     // full shader list
     // Does this material's own deferred NORMAL PREPASS cut geometry away? True only
     // when the AMAT actually ships a prepass shader containing a `discard`. This is
@@ -740,6 +748,7 @@ struct AmatShaderBinaryRaw {
 /// client selects it on a platform flag that is clear on the D3D11 backend.
 struct AmatShaderRaw {
     bool isPixelShader = false;
+    uint32_t isPixelShaderRaw = 0;   ///< the dword as stored (the material viewer reports it)
     AmatShaderBinaryRaw dx11Shader;
     AmatShaderBinaryRaw osxShader;
 };
@@ -751,6 +760,37 @@ struct AmatTree {
     std::vector<AmatTechniqueRaw> techniques;
     std::string error;
     bool ok() const { return error.empty() && !shaders.empty(); }
+};
+
+/// @brief An AMAT's other chunks, as stored: the material header (`GRMT`,
+///        AmatGrV*), the tool parameters (`TOOL`, AmatToolParamsV*) and every
+///        chunk's fourcc and version. Read by template field name, so a field
+///        an older version lacks stays zero. The material viewer shows these
+///        beside ::AmatTree (castlemist/extract/material_view.h).
+struct AmatHeader {
+    struct Chunk { std::string fourcc; uint16_t version = 0; uint32_t size = 0; };
+    std::vector<Chunk> chunks;
+    bool hasGrmt = false;
+    uint8_t texArrayRange = 0, texCount = 0, sortOrder = 0, sortTri = 0, procAnim = 0;
+    uint32_t debugFlags = 0, flags = 0;
+    std::vector<uint64_t> texTokens;     ///< GRMT texTokens: one token64 per texture slot
+    bool hasTool = false;
+    std::string toolDescription;
+    uint32_t toolFlags = 0;
+    uint8_t texCoordCount = 0, texTransformCount = 0;
+    struct ToolTexture { std::string name, defaultFile; uint32_t flags = 0; };
+    std::vector<ToolTexture> toolTextures;
+    struct ToolConstant {
+        uint32_t token = 0;
+        std::string displayName;
+        float defaultValue[4] = {0, 0, 0, 0}, minValue[4] = {0, 0, 0, 0}, maxValue[4] = {0, 0, 0, 0};
+        uint32_t flags = 0;
+    };
+    std::vector<ToolConstant> toolConstants;
+    /// The second binary of each BGFX shader (`osxShader`, or `pbrShader` in
+    /// templates that name it so): which field the template has, and each size.
+    std::string secondBinaryField;
+    std::vector<uint32_t> secondBinarySizes;
 };
 
 // --- Geometry, undecoded ---------------------------------------------------
@@ -876,6 +916,110 @@ struct AnimMachineSet {
     std::vector<AnimMachineModelRef> models;
     std::string machineType;  ///< resolved struct name, e.g. "PackAnimMachinesV1"; empty if no mach chunk
     uint16_t chunkVersion = 0;
+};
+
+// --- Animation events: what a banked clip and an anic sequence key on a time ---
+//
+// Read for the animation viewer (2026-12-18). Everything here is stored data, by
+// template field name; what a field MEANS is stated only where it was checked, and
+// the rest is passed through as stored for the viewer to label UNPROVEN.
+
+/// @brief One `ModelAnimPropertyData*` of a banked clip: a named value keyed on a time.
+struct AnimClipProperty {
+    uint64_t id = 0;       ///< token64 name
+    uint32_t type = 0;     ///< as stored
+    float time = 0.0f;     ///< as stored
+    uint64_t val = 0;      ///< as stored
+    uint32_t strFile = 0;  ///< `strVal`, a file reference; 0 = none
+};
+
+/// @brief The fields of one `ModelAnimationData*` that Extractor::extract leaves out:
+///        the clip's triggers and properties, its variant and bounds fields, and how
+///        many entries its other per-clip tables hold.
+struct AnimClipExtras {
+    uint64_t token = 0;
+    std::vector<float> triggerTimes;      ///< as stored, one float per entry
+    std::vector<uint64_t> triggerTokens;  ///< as stored, one qword per entry
+    std::vector<AnimClipProperty> properties;
+    uint32_t isAdditive = 0;              ///< a token32; 0 = not additive
+    uint32_t variantCount = 0;
+    uint32_t variantIndices[3] = {0, 0, 0};
+    float center[3] = {0, 0, 0};
+    float radius = 0.0f;
+    std::vector<uint64_t> tokenMapLinks;  ///< `tokenMapAnims[].linkToken`
+    std::vector<uint64_t> constraintBones; ///< `bcAnim[].bone`
+    uint32_t morphTrackGroups = 0;        ///< entry counts of the tables not read further
+    uint32_t lightAnims = 0, cloudAnims = 0, streakAnims = 0, lightningAnims = 0, windAnims = 0;
+};
+
+/// @brief `ModelCompoundAnimationData*`: one name that plays three clips in a row.
+struct AnimCompound {
+    uint64_t token = 0, start = 0, loop = 0, end = 0;
+};
+
+/// @brief The ANIM bank's tables beside the clips' curves (Extractor::parseAnimBankExtras).
+struct AnimBankExtras {
+    bool hasBank = false;  ///< false for an animation-only file (one inline clip, no bank)
+    /// One per bank animation, in the order of AnimInfo::clips before imports resolve.
+    std::vector<AnimClipExtras> clips;
+    std::vector<AnimCompound> compounds;
+    std::vector<uint64_t> fallbacks;  ///< `fallbacks`: token64[], as stored
+};
+
+/// @brief `PackAnimSequenceStepV0`. `action` and `move` are optional sub-structs.
+struct AnimSequenceStep {
+    uint8_t type = 0;            ///< as stored
+    float animationSpeed = 0.0f;
+    uint32_t flags = 0;
+    bool hasAction = false, hasMove = false;
+    uint32_t actionDuration = 0; ///< `action.duration`
+    uint32_t moveDuration = 0;   ///< `move.duration`
+    float moveRotation[4] = {0, 0, 0, 0};
+    float facingRotation[4] = {0, 0, 0, 0};
+    float velocity[2] = {0, 0};
+};
+
+/// @brief `PackAnimSequenceTriggerV0`: a trigger number keyed on a time.
+struct AnimSequenceTrigger {
+    uint8_t trigger = 0;  ///< as stored
+    uint32_t time = 0;    ///< as stored (a dword)
+    uint32_t flags = 0;
+};
+
+struct AnimSequenceChargeStage {
+    uint16_t duration = 0;
+    uint8_t endingChargeLevel = 0;
+};
+
+/// @brief `PackAnimSequenceDataV0`: one clip of a sequence, with its steps and triggers.
+struct AnimSequenceData {
+    uint64_t token = 0;
+    uint32_t flags = 0;
+    float blendInTime = 0.0f, blendOutTime = 0.0f;
+    std::vector<AnimSequenceChargeStage> chargeStages;
+    std::vector<AnimSequenceStep> steps;
+    std::vector<AnimSequenceTrigger> triggers;
+};
+
+/// @brief `PackAnimSequenceV0`: the sequence id a machine's PlayAnimation names.
+struct AnimSequence {
+    uint64_t sequence = 0;
+    std::vector<AnimSequenceData> animationData;
+};
+
+/// @brief `PackAnimFallbackV0`: the clips to try when `source` is missing.
+struct AnimFallback {
+    uint64_t source = 0;
+    std::vector<uint64_t> targets;
+};
+
+/// @brief The anic file's chunks beside `mach` (Extractor::parseAnimGraphExtras).
+struct AnimGraphExtras {
+    bool hasSeqn = false, hasFall = false, hasCnfg = false;
+    std::vector<AnimSequence> sequences;  ///< chunk `seqn`
+    std::vector<AnimFallback> fallbacks;  ///< chunk `fall`
+    std::vector<uint64_t> aimIkConfigs;   ///< chunk `cnfg`: aimIKConfigs[].name
+    std::vector<uint64_t> ikChainGroups;  ///< chunk `cnfg`: chainGroups[].name
 };
 
 // shaderPassFlags decoded from the engine's own draw path (Gw2-64
@@ -1296,8 +1440,10 @@ public:
     SoundScript parseSoundScript() {
         SoundScript out;
         std::string root;
-        size_t s = findChunk("AMSP", &root);
+        size_t end = 0;
+        size_t s = findChunk("AMSP", &root, nullptr, &end);
         if (!s || root.empty()) return out;
+        ChunkScope scope(*this, s, end);
         out.present = true;
         size_t o; json f;
         auto f32 = [&](const std::string& t, const char* n, size_t b, float def) -> float {
@@ -1360,6 +1506,7 @@ public:
                 p.envelope.outputScale = f32(et, "outputScale", e, 1);
                 p.envelope.outputOffset = f32(et, "outputOffset", e, 0);
                 FieldArray pts = fieldArray(et, "envelopePoint", e);
+                if (!spend(pts)) pts.n = 0;
                 for (uint32_t k = 0; k < pts.n; ++k) {
                     size_t pe = pts.base + (size_t)k * pts.stride;
                     p.envelope.points.emplace_back(f32(pts.type, "offset", pe, 0), f32(pts.type, "value", pe, 0));
@@ -1377,6 +1524,7 @@ public:
                 m.name = u64(t, "name", e);
                 m.category = u64(t, "category", e);
                 FieldArray fa = fieldArray(t, "fileName", e);
+                if (!spend(fa)) fa.n = 0;
                 for (uint32_t k = 0; k < fa.n; ++k) {
                     size_t fe = fa.base + (size_t)k * fa.stride;
                     SoundFile sf;
@@ -1415,12 +1563,14 @@ public:
                 SoundTrigger tr;
                 tr.name = u64(tk.type, "name", e);
                 FieldArray mk = fieldArray(tk.type, "triggerMarker", e);
+                if (!spend(mk)) mk.n = 0;
                 for (uint32_t k = 0; k < mk.n; ++k) {
                     size_t me = mk.base + (size_t)k * mk.stride;
                     SoundMarker sm;
                     sm.cue = u64(mk.type, "cue", me);
                     sm.time = f32(mk.type, "time", me, 0);
                     sm.type = u8(mk.type, "type", me);
+                    sm.end = u64(mk.type, "end", me);
                     tr.markers.push_back(sm);
                 }
                 out.triggers.push_back(std::move(tr));
@@ -2693,8 +2843,10 @@ public:
     AudioSettings parseAudioSettings() {
         AudioSettings out;
         std::string root;
-        const size_t s = findChunk("AMSP", &root);
+        size_t end = 0;
+        const size_t s = findChunk("AMSP", &root, nullptr, &end);
         if (!s || root.empty()) return out;
+        ChunkScope scope(*this, s, end);
         size_t o; json fj;
         if (!fieldOffset(root, "audioSettings", o, fj) || fj.value("kind", std::string()) != "ptr") return out;
         const std::string at = (fj.contains("target") && fj["target"].is_object()) ? fj["target"].value("struct", std::string()) : std::string();
@@ -2718,8 +2870,10 @@ public:
             p.category = rdQword(t, "category", e);
             p.primary = rdQword(t, "primaryPlaylistId", e);
             p.secondary = rdQword(t, "secondaryPlaylistId", e);
-            const FieldArray fa = fieldArray(t, "fileName", e);
-            for (uint32_t k = 0; k < fa.n && k < 4096; ++k) {
+            FieldArray fa = fieldArray(t, "fileName", e);
+            if (fa.n > 4096) fa.n = 4096;
+            if (!spend(fa)) fa.n = 0;
+            for (uint32_t k = 0; k < fa.n; ++k) {
                 const size_t fe = fa.base + (size_t)k * fa.stride;
                 AudioSettings::Playlist::File f;
                 f.fileId = filenameField(fa.type, "fileName", fe);
@@ -2755,8 +2909,10 @@ public:
     ScriptLinks parseScriptLinks() {
         ScriptLinks out;
         std::string root;
-        const size_t s = findChunk("AMSP", &root);
+        size_t end = 0;
+        const size_t s = findChunk("AMSP", &root, nullptr, &end);
         if (!s || root.empty()) return out;
+        ChunkScope scope(*this, s, end);
         out.present = true;
         out.musicCue = rdQword(root, "musicCue", s);
         const FieldArray sr = fieldArray(root, "scriptRef", s);
@@ -2769,9 +2925,83 @@ public:
             const size_t e = hd.base + (size_t)i * hd.stride;
             const FieldArray bc = fieldArray(hd.type, "byteCode", e);
             std::vector<uint8_t> bytes;
-            if (bc.stride == 1 && bc.n) bytes.assign(d_ + bc.base, d_ + bc.base + bc.n);
+            // fieldArray checked the span against the chunk; spend() pays for the copy.
+            if (bc.stride == 1 && bc.n && spend(bc)) bytes.assign(d_ + bc.base, d_ + bc.base + bc.n);
             out.handlerCode.emplace_back(rdQword(hd.type, "name", e), std::move(bytes));
         }
+        return out;
+    }
+
+    /// @brief One field of a struct as stored, under the name the template gives it.
+    ///        `kind` is the template's ("qword", "float", "byte", ...), or "array" (an
+    ///        array_ptr: `bits` is its count), "ptr" (`bits` 1 when it points somewhere)
+    ///        or "filename" (`bits` is the fileId). A field of an embedded struct is
+    ///        named "outer.inner"; RangeData's second `min` (a byte after the float
+    ///        of the same name) comes out as "min#2".
+    struct ScriptField {
+        std::string name, kind;
+        uint64_t bits = 0;          ///< integer kinds, as stored
+        float number[4] = {};       ///< float, float2, float3, float4
+        int numbers = 0;            ///< how many of `number` are set
+    };
+    /// @brief Whether a script reader of this Extractor left a nested array out because
+    ///        the script budget ran out (many fields naming one shared array: each copy
+    ///        is paid for, see spend()).
+    bool scriptBudgetHit() const { return budgetHit_; }
+
+    /// @brief What the sound script viewer shows beyond parseSoundScript() and
+    ///        parseScriptLinks() (2026-12-18): every scalar field of the root and of each
+    ///        metaSound by its template name, the script's `property` array and each
+    ///        handler's flags. Nothing here is interpreted.
+    struct ScriptDetails {
+        bool present = false;
+        uint16_t version = 0;                           ///< the AMSP chunk's version
+        std::string rootType;                           ///< "ScriptFileDataV33"; empty: no layout for this version
+        std::vector<ScriptField> fields;                ///< the root's own fields
+        std::vector<std::vector<ScriptField>> sounds;   ///< per metaSound, parallel to SoundScript::sounds
+        struct Property { uint64_t name = 0, tokenValue = 0; float floatValue = 0; };
+        std::vector<Property> properties;
+        std::vector<uint32_t> handlerFlags;             ///< parallel to SoundScript::handlers
+        bool audioSettings = false;                     ///< the script carries the global audio settings
+        std::vector<ScriptField> settings;              ///< ... and their own fields (AudioSettingsData)
+    };
+
+    ScriptDetails parseScriptDetails() {
+        ScriptDetails out;
+        std::string root;
+        size_t end = 0;
+        const size_t s = findChunk("AMSP", &root, &out.version, &end);
+        if (!s) return out;
+        out.present = true;
+        out.rootType = root;
+        if (root.empty()) return out;
+        ChunkScope scope(*this, s, end);
+        scriptFields(root, s, std::string(), 0, out.fields);
+        {
+            size_t o; json fj;
+            if (fieldOffset(root, "audioSettings", o, fj) && fj.value("kind", std::string()) == "ptr") {
+                const size_t at = follow(s + o);
+                out.audioSettings = at != 0;
+                if (at && fj.contains("target") && fj["target"].is_object())
+                    scriptFields(fj["target"].value("struct", std::string()), at, std::string(), 0, out.settings);
+            }
+        }
+        const FieldArray ms = fieldArray(root, "metaSound", s);
+        for (uint32_t i = 0; i < ms.n && i < 100000; ++i) {
+            out.sounds.emplace_back();
+            scriptFields(ms.type, ms.base + (size_t)i * ms.stride, std::string(), 0, out.sounds.back());
+        }
+        const FieldArray pr = fieldArray(root, "property", s);
+        for (uint32_t i = 0; i < pr.n && i < 100000; ++i) {
+            const size_t e = pr.base + (size_t)i * pr.stride;
+            ScriptDetails::Property p;
+            p.name = rdQword(pr.type, "name", e);
+            p.tokenValue = rdQword(pr.type, "tokenValue", e);
+            p.floatValue = rdFloat1(pr.type, "floatValue", e);
+            out.properties.push_back(p);
+        }
+        const FieldArray hd = fieldArray(root, "handler", s);
+        for (uint32_t i = 0; i < hd.n && i < 100000; ++i) out.handlerFlags.push_back(rdDword(hd.type, "flags", hd.base + (size_t)i * hd.stride));
         return out;
     }
 
@@ -4670,7 +4900,7 @@ public:
                 size_t se = base + (size_t)i * shSize;
                 AmatShader sh;
                 size_t o; json f;
-                if (fieldOffset(shType, "isPixelShader", o, f)) sh.isPixel = rd32(se + o) != 0;
+                const uint32_t stageCode = fieldOffset(shType, "isPixelShader", o, f) ? rd32(se + o) : 0;
                 if (fieldOffset(shType, "dx11Shader", o, f)) {
                     std::string bin = f.value("type", std::string());
                     size_t bs = se + o, o2; json f2;
@@ -4707,6 +4937,8 @@ public:
                         }
                     }
                 }
+                sh.stage = amatShaderStage(sh.dxbc, stageCode);
+                sh.isPixel = sh.stage == AmatShaderStage::Pixel;
                 classifyShader(sh);
                 out.shaders.push_back(std::move(sh));
             }
@@ -4727,6 +4959,7 @@ public:
         // One plausible colour effect (see the tier selection after the walk).
         struct Cand {
             int ps, vs;
+            int skinVs;      // the effect's variant-1 vertex shader when it reads grbones, else -1
             uint64_t rstate;
             uint32_t pflags; // effect's shaderPassFlags (write mask / depth bits)
             int nsamp;   // texture bindings -> permutation richness
@@ -4772,6 +5005,7 @@ public:
                     // to the first one if every variant does.
                     size_t vb = iter(eT, ee, "vertexShaderVariants", vT, vS, vN);
                     size_t vsel = vb;
+                    int skinVs = -1;
                     if (vb && vN && fieldOffset(vT, "vertexShaderIndex", o, f)) {
                         vs = (int)rd32(vb + o);
                         for (uint32_t vi = 0; vi < vN; ++vi) {
@@ -4779,6 +5013,17 @@ public:
                             if (cand < 0 || cand >= (int)out.shaders.size()) continue;
                             if (!out.shaders[cand].usesBones) { vs = cand; vsel = vb + (size_t)vi * vS; break; }
                         }
+                        // The skinned feed: variant id 1 (GrVsVariant kVsSkinned), kept
+                        // only when its shader really reads the palette.
+                        size_t vo2; json vf2;
+                        if (fieldOffset(vT, "variant", vo2, vf2))
+                            for (uint32_t vi = 0; vi < vN; ++vi) {
+                                if (rd32(vb + (size_t)vi * vS + vo2) != 1) continue;
+                                int cand = (int)rd32(vb + (size_t)vi * vS + o);
+                                if (cand >= 0 && cand < (int)out.shaders.size() && out.shaders[cand].usesBones)
+                                    skinVs = cand;
+                                break;
+                            }
                     }
                     if (ps >= 0 && ps < (int)out.shaders.size() && vs >= 0) {
                         int ns = (int)out.shaders[ps].samplers.size();
@@ -4830,7 +5075,7 @@ public:
                         // paints only in pass 1; taking one of them drew it invisible.
                         if (spf & (kAmatPassNoColor | kAmatPassNoRGB)) { /* depth / stencil pass */ }
                         else if (psh.samplesSlot0 && (psh.hasShLighting || !psh.writesNormalEncode))
-                            cands.push_back({ps, vs, rstate, spf, ns, psh.hasShLighting, isBlendState(rstate), etok, qrank});
+                            cands.push_back({ps, vs, skinVs, rstate, spf, ns, psh.hasShLighting, isBlendState(rstate), etok, qrank});
                         if (getenv("AMATDBG")) std::fprintf(stderr,
                             "[amat] effT=%s ef=%d@%zu=0x%llx  varT=%s vf=%d@%zu=0x%llx blend=%d "
                             "cand=%d normalPrepass=%d sh=%d slot0=%d nsamp=%d passFlags=0x%x\n",
@@ -4912,19 +5157,19 @@ public:
         // The opaque/blended split comes from the effect's own bgfx renderState blend
         // bits, NOT from shaderPassFlags -- see the isBlendState note above.
         if (bestOpaque) {
-            out.psIndex = bestOpaque->ps; out.vsIndex = bestOpaque->vs;
+            out.psIndex = bestOpaque->ps; out.vsIndex = bestOpaque->vs; out.skinVsIndex = bestOpaque->skinVs;
             out.renderState = bestOpaque->rstate; out.passFlags = bestOpaque->pflags;
         }
         if (bestBlend) {
             out.hasTrans = true;
-            out.transPsIndex = bestBlend->ps; out.transVsIndex = bestBlend->vs;
+            out.transPsIndex = bestBlend->ps; out.transVsIndex = bestBlend->vs; out.transSkinVsIndex = bestBlend->skinVs;
             out.transRenderState = bestBlend->rstate; out.transPassFlags = bestBlend->pflags;
         }
         // Many AMATs define only one colour family. If it happens to be the blended
         // one, it is still this material's shader -- use it for the opaque path too
         // rather than leaving the material unrenderable.
         if (out.psIndex < 0 && out.hasTrans) {
-            out.psIndex = out.transPsIndex; out.vsIndex = out.transVsIndex;
+            out.psIndex = out.transPsIndex; out.vsIndex = out.transVsIndex; out.skinVsIndex = out.transSkinVsIndex;
             out.renderState = out.transRenderState; out.passFlags = out.transPassFlags;
         }
         return out;
@@ -4940,117 +5185,98 @@ public:
     // -----------------------------------------------------------------------
     AmatTree extractAmatTree() {
         AmatTree out;
-        std::string root; uint16_t ver = 0;
-        size_t bgfx = findChunk("BGFX", &root, &ver);
-        if (!bgfx || root.empty()) { out.error = "no BGFX chunk / schema"; return out; }
-        size_t off; json fj;
-
-        // Reads an array_ptr field: returns the element base, and fills the
-        // element type name, element stride and count. Zero base means empty.
-        auto arrayField = [&](const std::string& type, size_t start, const char* field,
-                              std::string& elemType, int& elemSize, uint32_t& count) -> size_t {
-            size_t o; json f; count = 0; elemSize = 0; elemType.clear();
-            if (!fieldOffset(type, field, o, f)) return 0;
-            size_t base = arrayAt(start + o, count);
-            if (f.contains("element") && f["element"].is_object())
-                elemType = f["element"].value("struct", std::string());
-            elemSize = elemType.empty() ? 0 : typeSize(elemType);
-            return base;
-        };
+        beginAmatBudget();
+        const AmatChunkSpan chunk = findAmatChunk("BGFX");
+        const std::string root = amatRootType(chunk);
+        if (root.empty()) { out.error = "no BGFX chunk / schema"; return out; }
+        const size_t bgfx = chunk.root;
+        ChunkScope scope(*this, bgfx, chunk.end);
 
         // --- shaders[] -----------------------------------------------------
         {
-            std::string shType; int shSize = 0; uint32_t n = 0;
-            size_t base = arrayField(root, bgfx, "shaders", shType, shSize, n);
+            const auto shaders = amatArray(root, "shaders", bgfx, sizeof(AmatShaderRaw));
 
             // One AmatShaderBinaryV* -> AmatShaderBinaryRaw.
             auto readBinary = [&](const std::string& binType, size_t bs, AmatShaderBinaryRaw& dst) {
-                size_t o; json f;
-                if (fieldOffset(binType, "data", o, f)) {
-                    uint32_t dn = 0; size_t db = arrayAt(bs + o, dn);
-                    if (db && dn && db + dn <= n_) dst.data.assign(d_ + db, d_ + db + dn);
-                }
+                const auto data = amatArray(binType, "data", bs, 1);
+                if (data.n && data.stride == 1)
+                    dst.data.assign(d_ + data.base, d_ + data.base + data.n);
                 {
-                    std::string cT; int cS = 0; uint32_t cn = 0;
-                    size_t cb = arrayField(binType, bs, "constants", cT, cS, cn);
+                    const auto constants = amatArray(binType, "constants", bs, sizeof(uint32_t));
                     size_t o3; json f3;
-                    for (uint32_t j = 0; cb && cS > 0 && j < cn; ++j)
-                        if (fieldOffset(cT, "token", o3, f3))
-                            dst.constants.push_back(rd32(cb + (size_t)j * cS + o3));
+                    if (fieldOffset(constants.type, "token", o3, f3))
+                        for (uint32_t j = 0; j < constants.n; ++j)
+                            dst.constants.push_back(rd32(constants.base + (size_t)j * constants.stride + o3));
                 }
                 {
-                    std::string sT; int sS = 0; uint32_t sn = 0;
-                    size_t sb = arrayField(binType, bs, "samplers", sT, sS, sn);
-                    for (uint32_t j = 0; sb && sS > 0 && j < sn; ++j) {
-                        size_t se = sb + (size_t)j * sS, o3; json f3;
+                    const auto samplers = amatArray(binType, "samplers", bs, sizeof(AmatSamplerBind));
+                    for (uint32_t j = 0; j < samplers.n; ++j) {
+                        size_t se = samplers.base + (size_t)j * samplers.stride, o3; json f3;
                         AmatSamplerBind b;
                         // token64 is a fixed 8 bytes regardless of the packfile's
                         // pointer width, so rd64 rather than rdPtr.
-                        if (fieldOffset(sT, "token", o3, f3))        b.token = rd64(se + o3);
-                        if (fieldOffset(sT, "stateIndex", o3, f3))   b.stateIndex = rd32(se + o3);
-                        if (fieldOffset(sT, "textureIndex", o3, f3)) b.textureIndex = rd32(se + o3);
-                        if (fieldOffset(sT, "textureSlot", o3, f3))  b.textureSlot = rd32(se + o3);
+                        if (fieldOffset(samplers.type, "token", o3, f3))        b.token = rd64(se + o3);
+                        if (fieldOffset(samplers.type, "stateIndex", o3, f3))   b.stateIndex = rd32(se + o3);
+                        if (fieldOffset(samplers.type, "textureIndex", o3, f3)) b.textureIndex = rd32(se + o3);
+                        if (fieldOffset(samplers.type, "textureSlot", o3, f3))  b.textureSlot = rd32(se + o3);
                         dst.samplers.push_back(b);
                     }
                 }
             };
 
-            for (uint32_t i = 0; base && shSize > 0 && i < n; ++i) {
-                size_t se = base + (size_t)i * shSize;
+            for (uint32_t i = 0; i < shaders.n; ++i) {
+                size_t se = shaders.base + (size_t)i * shaders.stride;
                 AmatShaderRaw sh;
                 size_t o; json f;
-                if (fieldOffset(shType, "isPixelShader", o, f)) sh.isPixelShader = rd32(se + o) != 0;
-                if (fieldOffset(shType, "dx11Shader", o, f))
+                if (fieldOffset(shaders.type, "isPixelShader", o, f))
+                    sh.isPixelShaderRaw = rd32(se + o);
+                if (fieldOffset(shaders.type, "dx11Shader", o, f))
                     readBinary(f.value("type", std::string()), se + o, sh.dx11Shader);
-                if (fieldOffset(shType, "osxShader", o, f))
+                if (fieldOffset(shaders.type, "osxShader", o, f))
                     readBinary(f.value("type", std::string()), se + o, sh.osxShader);
+                sh.isPixelShader = amatShaderStage(sh.dx11Shader.data, sh.isPixelShaderRaw) == AmatShaderStage::Pixel;
                 out.shaders.push_back(std::move(sh));
             }
         }
 
         // --- samplers[] (the shared sampler-state table) ---------------------
         {
-            std::string sT; int sS = 0; uint32_t n = 0;
-            size_t base = arrayField(root, bgfx, "samplers", sT, sS, n);
+            const auto states = amatArray(root, "samplers", bgfx, sizeof(uint32_t));
             size_t o; json f;
-            for (uint32_t i = 0; base && sS > 0 && i < n; ++i)
-                out.samplerStates.push_back(fieldOffset(sT, "state", o, f)
-                                                ? rd32(base + (size_t)i * sS + o) : 0);
+            const bool hasState = fieldOffset(states.type, "state", o, f);
+            for (uint32_t i = 0; i < states.n; ++i)
+                out.samplerStates.push_back(hasState ? rd32(states.base + (size_t)i * states.stride + o) : 0);
         }
 
         // --- techniques[] -> passes[] -> effects[] -> vertexShaderVariants[] --
         {
-            std::string tT; int tS = 0; uint32_t tN = 0;
-            size_t tb = arrayField(root, bgfx, "techniques", tT, tS, tN);
-            for (uint32_t ti = 0; tb && tS > 0 && ti < tN; ++ti) {
-                size_t te = tb + (size_t)ti * tS;
+            const auto techniques = amatArray(root, "techniques", bgfx, sizeof(AmatTechniqueRaw));
+            for (uint32_t ti = 0; ti < techniques.n; ++ti) {
+                size_t te = techniques.base + (size_t)ti * techniques.stride;
                 AmatTechniqueRaw tech;
                 size_t o; json f;
-                if (fieldOffset(tT, "quality", o, f)) tech.quality = rd32(te + o);
+                if (fieldOffset(techniques.type, "quality", o, f)) tech.quality = rd32(te + o);
 
-                std::string pT; int pS = 0; uint32_t pN = 0;
-                size_t pb = arrayField(tT, te, "passes", pT, pS, pN);
-                for (uint32_t pi = 0; pb && pS > 0 && pi < pN; ++pi) {
-                    size_t pe = pb + (size_t)pi * pS;
+                const auto passes = amatArray(techniques.type, "passes", te, sizeof(AmatPassRaw));
+                for (uint32_t pi = 0; pi < passes.n; ++pi) {
+                    size_t pe = passes.base + (size_t)pi * passes.stride;
                     AmatPassRaw pass;
 
-                    std::string eT; int eS = 0; uint32_t eN = 0;
-                    size_t eb = arrayField(pT, pe, "effects", eT, eS, eN);
-                    for (uint32_t ei = 0; eb && eS > 0 && ei < eN; ++ei) {
-                        size_t ee = eb + (size_t)ei * eS;
+                    const auto effects = amatArray(passes.type, "effects", pe, sizeof(AmatEffectRaw));
+                    for (uint32_t ei = 0; ei < effects.n; ++ei) {
+                        size_t ee = effects.base + (size_t)ei * effects.stride;
                         AmatEffectRaw eff;
-                        if (fieldOffset(eT, "token", o, f))            eff.token = rd64(ee + o);
-                        if (fieldOffset(eT, "renderState", o, f))      eff.renderState = rd64(ee + o);
-                        if (fieldOffset(eT, "shaderPassFlags", o, f))  eff.shaderPassFlags = rd32(ee + o);
-                        if (fieldOffset(eT, "pixelShaderIndex", o, f)) eff.pixelShaderIndex = rd32(ee + o);
+                        if (fieldOffset(effects.type, "token", o, f))            eff.token = rd64(ee + o);
+                        if (fieldOffset(effects.type, "renderState", o, f))      eff.renderState = rd64(ee + o);
+                        if (fieldOffset(effects.type, "shaderPassFlags", o, f))  eff.shaderPassFlags = rd32(ee + o);
+                        if (fieldOffset(effects.type, "pixelShaderIndex", o, f)) eff.pixelShaderIndex = rd32(ee + o);
 
-                        std::string vT; int vS = 0; uint32_t vN = 0;
-                        size_t vb = arrayField(eT, ee, "vertexShaderVariants", vT, vS, vN);
-                        for (uint32_t vi = 0; vb && vS > 0 && vi < vN; ++vi) {
-                            size_t ve = vb + (size_t)vi * vS;
+                        const auto variants = amatArray(effects.type, "vertexShaderVariants", ee, sizeof(AmatVsVariantRaw));
+                        for (uint32_t vi = 0; vi < variants.n; ++vi) {
+                            size_t ve = variants.base + (size_t)vi * variants.stride;
                             AmatVsVariantRaw v;
-                            if (fieldOffset(vT, "variant", o, f))           v.variant = rd32(ve + o);
-                            if (fieldOffset(vT, "vertexShaderIndex", o, f)) v.vertexShaderIndex = rd32(ve + o);
+                            if (fieldOffset(variants.type, "variant", o, f))           v.variant = rd32(ve + o);
+                            if (fieldOffset(variants.type, "vertexShaderIndex", o, f)) v.vertexShaderIndex = rd32(ve + o);
                             eff.vertexShaderVariants.push_back(v);
                         }
                         pass.effects.push_back(std::move(eff));
@@ -5062,6 +5288,98 @@ public:
         }
 
         if (out.shaders.empty()) out.error = "BGFX chunk carried no shaders";
+        return out;
+    }
+
+    // -----------------------------------------------------------------------
+    /// @brief The AMAT's chunk list, `GRMT` header and `TOOL` parameters (see
+    ///        ::AmatHeader). Missing chunks and fields are optional.
+    // -----------------------------------------------------------------------
+    AmatHeader extractAmatHeader() {
+        AmatHeader out;
+        beginAmatBudget();
+        size_t pos = amatChunkStart();
+        while (pos < n_) {
+            if (out.chunks.size() == 64) throw std::runtime_error("too many AMAT chunks");
+            out.chunks.push_back(nextAmatChunk(pos).header);
+        }
+        auto dword = [&](const std::string& t, const char* name, size_t base) -> uint32_t {
+            size_t o; json f;
+            return fieldOffset(t, name, o, f) ? rd32(base + o) : 0;
+        };
+        const auto grmt = findAmatChunk("GRMT");
+        if (const std::string root = amatRootType(grmt); !root.empty()) {
+            const size_t g = grmt.root;
+            ChunkScope scope(*this, g, grmt.end);
+            out.hasGrmt = true;
+            out.texArrayRange = rdByteField(root, "texArrayRange", g);
+            out.texCount = rdByteField(root, "texCount", g);
+            out.sortOrder = rdByteField(root, "sortOrder", g);
+            out.sortTri = rdByteField(root, "sortTri", g);
+            out.procAnim = rdByteField(root, "procAnim", g);
+            out.debugFlags = dword(root, "debugFlags", g);
+            out.flags = dword(root, "flags", g);
+            const auto tokens = amatArray(root, "texTokens", g, sizeof(uint64_t));
+            if (tokens.stride == 8)
+                for (uint32_t i = 0; i < tokens.n && i < 256; ++i)
+                    out.texTokens.push_back(rd64(tokens.base + 8ull * i));
+        }
+        const auto tool = findAmatChunk("TOOL");
+        if (const std::string root = amatRootType(tool); !root.empty()) {
+            const size_t t = tool.root;
+            ChunkScope scope(*this, t, tool.end);
+            auto name = [&](const std::string& type, const char* field, size_t at) {
+                auto str = rdWName(type, field, at);
+                spendAmat(2ull * str.size());
+                return str;
+            };
+            out.hasTool = true;
+            out.toolDescription = name(root, "description", t);
+            out.toolFlags = dword(root, "flags", t);
+            out.texCoordCount = rdByteField(root, "texCoordCount", t);
+            out.texTransformCount = rdByteField(root, "texTransformCount", t);
+            {
+                const auto a = amatArray(root, "textures", t, sizeof(AmatHeader::ToolTexture));
+                for (uint32_t i = 0; i < a.n && i < 256; ++i) {
+                    const size_t e = a.base + (size_t)i * a.stride;
+                    AmatHeader::ToolTexture x;
+                    x.name = name(a.type, "texName", e);
+                    x.defaultFile = name(a.type, "texDefaultFile", e);
+                    x.flags = dword(a.type, "flags", e);
+                    out.toolTextures.push_back(std::move(x));
+                }
+            }
+            {
+                const auto a = amatArray(root, "constants", t, sizeof(AmatHeader::ToolConstant));
+                for (uint32_t i = 0; i < a.n && i < 1024; ++i) {
+                    const size_t e = a.base + (size_t)i * a.stride;
+                    AmatHeader::ToolConstant x;
+                    x.token = dword(a.type, "token", e);
+                    x.displayName = name(a.type, "displayName", e);
+                    x.flags = dword(a.type, "flags", e);
+                    size_t fo; json ff;
+                    if (fieldOffset(a.type, "defaultValue", fo, ff)) for (int k = 0; k < 4; ++k) x.defaultValue[k] = rdf(e + fo + 4ull * k);
+                    if (fieldOffset(a.type, "minValue", fo, ff)) for (int k = 0; k < 4; ++k) x.minValue[k] = rdf(e + fo + 4ull * k);
+                    if (fieldOffset(a.type, "maxValue", fo, ff)) for (int k = 0; k < 4; ++k) x.maxValue[k] = rdf(e + fo + 4ull * k);
+                    out.toolConstants.push_back(std::move(x));
+                }
+            }
+        }
+        const auto bgfx = findAmatChunk("BGFX");
+        if (const std::string root = amatRootType(bgfx); !root.empty()) {
+            ChunkScope scope(*this, bgfx.root, bgfx.end);
+            const auto a = amatArray(root, "shaders", bgfx.root, sizeof(uint32_t));
+            size_t so; json sf;
+            for (const char* name : {"osxShader", "pbrShader"})
+                if (fieldOffset(a.type, name, so, sf)) { out.secondBinaryField = name; break; }
+            if (!out.secondBinaryField.empty()) {
+                const std::string bt = sf.value("type", std::string());
+                for (uint32_t i = 0; i < a.n; ++i) {
+                    const auto data = fieldArray(bt, "data", a.base + (size_t)i * a.stride + so);
+                    out.secondBinarySizes.push_back(data.stride == 1 ? data.n : 0);
+                }
+            }
+        }
         return out;
     }
 
@@ -5211,6 +5529,114 @@ public:
         return out;
     }
 
+    /// @brief The ANIM bank's per-clip triggers, properties and variant fields, its
+    ///        compound animations and its fallbacks (see ::AnimBankExtras). One clip
+    ///        entry per bank animation, in Extractor::extract's clip order; a clip
+    ///        whose tables fail to read keeps its token and the rest stays empty.
+    AnimBankExtras parseAnimBankExtras() {
+        AnimBankExtras out;
+        std::string root; uint16_t ver = 0;
+        const size_t anim = findChunk("ANIM", &root, &ver);
+        if (!anim || root.empty()) return out;
+        size_t off; json fj;
+        std::string listType = root;
+        size_t listStart = anim;
+        if (!fieldOffset(listType, "animations", off, fj)) {   // the same walk as parseAnim
+            if (!fieldOffset(root, "bank", off, fj)) return out;
+            const std::string bankType = ptrTargetStruct(fj);
+            const size_t bank = follow(anim + off);
+            if (!bank || bankType.empty()) return out;
+            listType = bankType; listStart = bank;
+            if (!fieldOffset(listType, "animations", off, fj)) return out;
+        }
+        out.hasBank = true;
+        const std::string clipType = fj.contains("element") ? fj["element"].value("struct", std::string()) : std::string();
+        uint32_t an = 0;
+        const size_t abase = arrayAt(listStart + off, an);
+        if (an > 8192) an = 8192;
+        for (uint32_t i = 0; abase && i < an; ++i) {
+            const size_t clip = follow(abase + (size_t)i * ptr_);
+            if (!clip) continue;
+            AnimClipExtras c;
+            try { if (!clipType.empty()) readClipExtras(clipType, clip, c); } catch (const std::exception&) {}
+            out.clips.push_back(std::move(c));
+        }
+        try {
+            const FieldArray ca = fieldArray(listType, "compoundAnimations", listStart);
+            for (uint32_t i = 0; i < ca.n && !ca.type.empty(); ++i) {
+                const size_t e = ca.base + (size_t)i * ca.stride;
+                AnimCompound k;
+                size_t o; json f;
+                if (fieldOffset(ca.type, "token", o, f)) k.token = rd64(e + o);
+                if (fieldOffset(ca.type, "start", o, f)) k.start = rd64(e + o);
+                if (fieldOffset(ca.type, "loop", o, f)) k.loop = rd64(e + o);
+                if (fieldOffset(ca.type, "end", o, f)) k.end = rd64(e + o);
+                out.compounds.push_back(k);
+            }
+            const FieldArray fb = fieldArray(listType, "fallbacks", listStart);
+            for (uint32_t i = 0; i < fb.n && fb.stride == 8; ++i) out.fallbacks.push_back(rd64(fb.base + 8ull * i));
+        } catch (const std::exception&) {}
+        return out;
+    }
+
+    /// @brief The anic file's `seqn`, `fall` and `cnfg` chunks (see ::AnimGraphExtras):
+    ///        the sequences a machine's PlayAnimation names, with their steps and
+    ///        triggers, the clip fallbacks, and the names of the IK setups.
+    AnimGraphExtras parseAnimGraphExtras() {
+        AnimGraphExtras out;
+        std::string root;
+        size_t s = findChunk("seqn", &root);
+        if (s && !root.empty()) {
+            out.hasSeqn = true;
+            try {
+                const FieldArray sa = fieldArray(root, "sequences", s);
+                for (uint32_t i = 0; i < sa.n && !sa.type.empty(); ++i) {
+                    const size_t e = sa.base + (size_t)i * sa.stride;
+                    AnimSequence q;
+                    size_t o; json f;
+                    if (fieldOffset(sa.type, "sequence", o, f)) q.sequence = rd64(e + o);
+                    const FieldArray da = fieldArray(sa.type, "animationData", e);
+                    for (uint32_t k = 0; k < da.n && !da.type.empty(); ++k)
+                        q.animationData.push_back(readSequenceData(da.type, da.base + (size_t)k * da.stride));
+                    out.sequences.push_back(std::move(q));
+                }
+            } catch (const std::exception&) {}
+        }
+        root.clear();
+        s = findChunk("fall", &root);
+        if (s && !root.empty()) {
+            out.hasFall = true;
+            try {
+                const FieldArray fa = fieldArray(root, "fallbacks", s);
+                for (uint32_t i = 0; i < fa.n && !fa.type.empty(); ++i) {
+                    const size_t e = fa.base + (size_t)i * fa.stride;
+                    AnimFallback b;
+                    size_t o; json f;
+                    if (fieldOffset(fa.type, "sourceAnim", o, f)) b.source = rd64(e + o);
+                    const FieldArray ta = fieldArray(fa.type, "targetAnims", e);
+                    for (uint32_t k = 0; k < ta.n && ta.stride == 8; ++k) b.targets.push_back(rd64(ta.base + 8ull * k));
+                    out.fallbacks.push_back(std::move(b));
+                }
+            } catch (const std::exception&) {}
+        }
+        root.clear();
+        s = findChunk("cnfg", &root);
+        if (s && !root.empty()) {
+            out.hasCnfg = true;
+            try {
+                const auto names = [&](const char* field, std::vector<uint64_t>& into) {
+                    const FieldArray a = fieldArray(root, field, s);
+                    size_t o; json f;
+                    if (a.type.empty() || !fieldOffset(a.type, "name", o, f)) return;
+                    for (uint32_t i = 0; i < a.n; ++i) into.push_back(rd64(a.base + (size_t)i * a.stride + o));
+                };
+                names("aimIKConfigs", out.aimIkConfigs);
+                names("chainGroups", out.ikChainGroups);
+            } catch (const std::exception&) {}
+        }
+        return out;
+    }
+
     // TEMPORARY debug aid for the character-model/race-gender browsing
     // investigation, to be removed once the layout is confirmed.
     struct DebugCompFileData { std::string name_hex; int type=0; uint32_t meshBase=0; };
@@ -5333,9 +5759,38 @@ private:
     int ptr_ = 8;
     std::string container_;
 
+    // The window every read and every pointer must stay in: the whole file, or one
+    // chunk while a reader that must not leave it runs (ChunkScope, the AMSP readers).
+    bool win_ = false;
+    size_t winLo_ = 0, winHi_ = 0;
+    // Copy budget for readers that may encounter multiple references to the same data.
+    bool budgetSet_ = false, budgetHit_ = false;
+    uint64_t budget_ = 0;
+
     // ---- low-level reads (bounds-checked) ----
+    size_t lim() const { return win_ ? winHi_ : n_; }
+    // Never `pos + k > n_`: a wild pos (a pointer that wrapped) makes the sum wrap
+    // back into range and the read go through.
     void chk(size_t pos, size_t k) const {
-        if (pos + k > n_) throw std::runtime_error("read out of bounds");
+        const size_t lo = win_ ? winLo_ : 0, hi = lim();
+        if (pos < lo || pos > hi || k > hi - pos) throw std::runtime_error("read out of bounds");
+    }
+    /// The target of the self-relative pointer value @p s stored at @p p, when it lands
+    /// inside the window; false otherwise. Signed arithmetic, checked: a backward
+    /// pointer past the start, or one so large it wraps, never resolves.
+    bool resolve(size_t p, uint64_t s, size_t& out) const {
+        const size_t lo = win_ ? winLo_ : 0, hi = lim();
+        int64_t t = 0;
+        if (p > static_cast<size_t>(INT64_MAX) || __builtin_add_overflow(static_cast<int64_t>(p), static_cast<int64_t>(s), &t))
+            return false;
+        if (t < static_cast<int64_t>(lo) || static_cast<uint64_t>(t) >= hi) return false;
+        out = static_cast<size_t>(t);
+        return true;
+    }
+    /// Whether @p len bytes from @p base lie inside the window.
+    bool span(size_t base, uint64_t len) const {
+        const size_t lo = win_ ? winLo_ : 0, hi = lim();
+        return base >= lo && base <= hi && len <= hi - base;
     }
     uint8_t  rd8(size_t p)  const { chk(p, 1); return d_[p]; }
     uint16_t rd16(size_t p) const { chk(p, 2); return d_[p] | (d_[p + 1] << 8); }
@@ -5361,26 +5816,38 @@ private:
         float f; std::memcpy(&f, &out, 4); return f;
     }
 
-    // self-relative pointer at field position p -> absolute target (0 if null)
-    size_t follow(size_t p) const { uint64_t s = rdPtr(p); return s ? p + (size_t)s : 0; }
+    // self-relative pointer at field position p -> absolute target (0 if null, or if it
+    // leads outside the window)
+    size_t follow(size_t p) const {
+        const uint64_t s = rdPtr(p);
+        size_t t = 0;
+        return s && resolve(p, s, t) ? t : 0;
+    }
 
     /// @brief Reads a null-terminated C string starting at absolute offset `p`
     ///        (already resolved via follow() -- a raw char_ptr field). Bounds
     ///        the scan to the packfile's own size and caps the length so a
     ///        corrupt/non-null-terminated field can't run away.
     std::string readCString(size_t p) const {
-        if (!p || p >= n_) return {};
+        if (!p || p >= lim()) return {};
         size_t end = p;
-        size_t cap = std::min(n_, p + 4096);
+        size_t cap = std::min(lim(), p + 4096);
         while (end < cap && d_[end] != 0) ++end;
         return std::string(reinterpret_cast<const char*>(d_ + p), end - p);
     }
-    // array_ptr header at p: out count + base offset of elements (0 if empty)
+    // array_ptr header at p: out count + base offset of elements (0 if empty; 0 with
+    // count 0 when the pointer leads outside the window)
     size_t arrayAt(size_t p, uint32_t& count) const {
         count = rd32(p);
         size_t pp = p + 4;
         uint64_t s = rdPtr(pp);
-        return (s && count) ? pp + (size_t)s : 0;
+        if (!s || !count) return 0;
+        size_t t = 0;
+        if (!resolve(pp, s, t)) {
+            count = 0;
+            return 0;
+        }
+        return t;
     }
 
     // ---- template-driven type geometry ----
@@ -5451,8 +5918,158 @@ private:
         if (el.is_object()) { a.type = el.value("struct", std::string()); a.stride = typeSize(a.type); }
         else if (el.is_string()) a.stride = scalarSize(el.get<std::string>());
         a.base = arrayAt(at + o, a.n);
-        if (!a.base || a.stride <= 0 || a.base + (uint64_t)a.n * a.stride > n_) { a.n = 0; a.base = 0; }
+        if (!a.base || a.stride <= 0 || !span(a.base, static_cast<uint64_t>(a.n) * static_cast<uint64_t>(a.stride))) {
+            a.n = 0;
+            a.base = 0;
+        }
         return a;
+    }
+
+    /// While it lives, every read and every pointer stays inside [from, to): a reader
+    /// that must not leave its chunk. The first one also sets the script budget, four
+    /// times the chunk's size and 64 KiB: what the readers together may copy out of
+    /// nested arrays (spend()). A script that shares nothing copies each array once.
+    struct ChunkScope {
+        Extractor& e;
+        bool win;
+        size_t lo, hi;
+        ChunkScope(Extractor& x, size_t from, size_t to) : e(x), win(x.win_), lo(x.winLo_), hi(x.winHi_) {
+            e.win_ = true;
+            e.winLo_ = from;
+            e.winHi_ = std::min(to, e.n_);
+            if (!e.budgetSet_) {
+                e.budgetSet_ = true;
+                e.budget_ = 4ull * (e.winHi_ > e.winLo_ ? e.winHi_ - e.winLo_ : 0) + 65536;
+            }
+        }
+        ~ChunkScope() {
+            e.win_ = win;
+            e.winLo_ = lo;
+            e.winHi_ = hi;
+        }
+        ChunkScope(const ChunkScope&) = delete;
+        ChunkScope& operator=(const ChunkScope&) = delete;
+    };
+    /// Takes nested array @p a out of the script budget before anything of it is copied:
+    /// false, with nothing taken, when it would pass what is left. Many sounds may name
+    /// one shared array; each copy is paid for. No budget set: always true.
+    bool spend(const FieldArray& a) {
+        return spend(static_cast<uint64_t>(a.n) * static_cast<uint64_t>(a.stride));
+    }
+    bool spend(uint64_t cost) {
+        if (!budgetSet_) return true;
+        if (cost > budget_) {
+            budgetHit_ = true;
+            return false;
+        }
+        budget_ -= cost;
+        return true;
+    }
+
+    void beginAmatBudget() {
+        if (budgetSet_) return;
+        // Shared by the header and tree. Charge for each visit to aliased data and
+        // bound the total even if the file itself is large.
+        budget_ = 65536 + 4ull * std::min<uint64_t>(n_, 16ull * 1024 * 1024);
+        budgetSet_ = true;
+    }
+
+    void spendAmat(uint64_t cost) {
+        if (!spend(cost)) throw std::runtime_error("AMAT work budget exceeded");
+    }
+
+    FieldArray amatArray(const std::string& type, const char* name, size_t at, size_t bytesPerItem) {
+        FieldArray a = fieldArray(type, name, at);
+        if (a.n) spendAmat(a.n * std::max<uint64_t>(bytesPerItem, a.stride));
+        return a;
+    }
+
+    struct AmatChunkSpan {
+        AmatHeader::Chunk header;
+        size_t root = 0, end = 0;
+    };
+
+    size_t amatChunkStart() const {
+        const size_t pos = rd16(6);
+        if (pos < 12 || pos > n_) throw std::runtime_error("invalid AMAT packfile header size");
+        return pos;
+    }
+
+    AmatChunkSpan nextAmatChunk(size_t& pos) const {
+        if (n_ - pos < 16) throw std::runtime_error("truncated AMAT chunk header");
+        const uint32_t size = rd32(pos + 4);
+        const uint16_t headerSize = rd16(pos + 10);
+        if (size < 8 || size > n_ - pos - 8 || headerSize < 16 || headerSize - 8u > size)
+            throw std::runtime_error("invalid AMAT chunk extent or root offset");
+        const std::string fourcc(reinterpret_cast<const char*>(d_ + pos), 4);
+        AmatChunkSpan chunk{{fourcc, rd16(pos + 8), size}, pos + headerSize, pos + 8 + size};
+        pos = chunk.end;
+        return chunk;
+    }
+
+    AmatChunkSpan findAmatChunk(const char* fourcc) const {
+        size_t pos = amatChunkStart();
+        for (int i = 0; pos < n_ && i < 64; ++i) {
+            auto chunk = nextAmatChunk(pos);
+            if (chunk.header.fourcc == fourcc) return chunk;
+        }
+        return {};
+    }
+
+    std::string amatRootType(const AmatChunkSpan& chunk) const {
+        if (!chunk.root) return {};
+        std::string type = chunkType(chunk.header.fourcc, chunk.header.version);
+        const int bytes = typeSize(type);
+        if (!bytes) return {};
+        if (bytes < 0 || static_cast<size_t>(bytes) > chunk.end - chunk.root)
+            throw std::runtime_error("truncated AMAT " + chunk.header.fourcc + " root");
+        return type;
+    }
+
+    /// Every field of struct `typeName` at `at` into `out`, as parseScriptDetails()
+    /// describes them: scalars as stored, embedded structs flattened ("outer.inner",
+    /// three levels at most), arrays by their count, pointers by whether they are set.
+    void scriptFields(const std::string& typeName, size_t at, const std::string& prefix, int depth,
+                      std::vector<ScriptField>& out) {
+        if (!types_->contains(typeName)) return;
+        size_t o = 0;
+        std::vector<std::string> seen;
+        for (const auto& f : (*types_)[typeName]["fields"]) {
+            const std::string kind = f.value("kind", std::string("dword"));
+            std::string name = f.value("name", std::string());
+            const int same = (int)std::count(seen.begin(), seen.end(), name);
+            seen.push_back(name);
+            if (same) name += "#" + std::to_string(same + 1);
+            const int size = fieldSize(f);
+            const size_t p = at + o;
+            o += (size_t)size;
+            ScriptField sf;
+            sf.name = prefix + name;
+            sf.kind = kind;
+            if (kind == "struct") {
+                if (depth < 3) scriptFields(f.value("type", std::string()), p, sf.name + ".", depth + 1, out);
+                continue;
+            }
+            if (kind == "array_ptr" || kind == "ptr_array_ptr") {
+                sf.kind = "array";
+                sf.bits = rd32(p);
+            } else if (kind == "ptr" || kind == "char_ptr" || kind == "wchar_ptr") {
+                sf.kind = "ptr";
+                sf.bits = rdPtr(p) ? 1 : 0;
+            } else if (kind == "filename" || kind == "fileref") {
+                sf.kind = "filename";
+                sf.bits = decodeFilenameAt(p);
+            } else if (kind == "float" || kind == "float2" || kind == "float3" || kind == "float4") {
+                sf.numbers = size / 4;
+                for (int k = 0; k < sf.numbers; ++k) sf.number[k] = rdf(p + 4ull * k);
+            } else if (kind == "byte" || kind == "word" || kind == "dword" || kind == "qword" || kind == "token32" ||
+                       kind == "token64") {
+                for (int k = 0; k < size; ++k) sf.bits |= (uint64_t)rd8(p + k) << (8 * k);
+            } else {
+                continue;   // a kind with no single value (byte3, dword4, variant, ...): not listed
+            }
+            out.push_back(std::move(sf));
+        }
     }
 
     // Resolve a versioned struct name (`base` + "V<n>") to the exact variant for
@@ -5551,7 +6168,9 @@ private:
     }
 
     // walk chunks; return the data-start offset of the first matching fourcc (0 if none)
-    size_t findChunk(const std::string& want, std::string* typeKeyOut = nullptr, uint16_t* verOut = nullptr) const {
+    // endOut: where the chunk ends (its declared size, cut to the file)
+    size_t findChunk(const std::string& want, std::string* typeKeyOut = nullptr, uint16_t* verOut = nullptr,
+                     size_t* endOut = nullptr) const {
         size_t pos = rd16(6); // headerSize
         while (pos + 16 <= n_) {
             char fourcc[5] = {0};
@@ -5562,6 +6181,7 @@ private:
             if (want == fourcc) {
                 if (typeKeyOut) *typeKeyOut = chunkType(fourcc, version);
                 if (verOut) *verOut = version;
+                if (endOut) *endOut = std::min<uint64_t>(n_, static_cast<uint64_t>(pos) + 8 + chunkSize);
                 return pos + chunkHdr;
             }
             size_t next = pos + 8 + chunkSize;
@@ -6595,8 +7215,8 @@ private:
         size_t t = follow(p);
         if (!t) return 0;
         uint16_t lo = rd16(t), hi = rd16(t + 2);
-        uint16_t third = (t + 6 <= n_) ? rd16(t + 4) : 0;
-        uint16_t fourth = (t + 8 <= n_) ? rd16(t + 6) : 0;
+        uint16_t third = (t + 6 <= lim()) ? rd16(t + 4) : 0;
+        uint16_t fourth = (t + 8 <= lim()) ? rd16(t + 6) : 0;
         if (lo < 0x100 || hi < 0x100 || (third != 0 && (third < 0x100 || fourth != 0))) return 0;
         return (uint32_t)(0xFF00L * hi + lo - 0xFF00FF);
     }
@@ -6937,16 +7557,112 @@ private:
         }
     }
 
+    // ---- animation events, see ::parseAnimBankExtras and ::parseAnimGraphExtras ----
+
+    // One ModelAnimationData* at `clip` -> the fields parseAnim leaves out.
+    void readClipExtras(const std::string& clipType, size_t clip, AnimClipExtras& c) {
+        size_t o; json f;
+        if (fieldOffset(clipType, "token", o, f)) c.token = rd64(clip + o);
+        const FieldArray tt = fieldArray(clipType, "triggerTimes", clip);
+        for (uint32_t k = 0; k < tt.n && tt.stride == 4 && k < 4096; ++k) c.triggerTimes.push_back(rdf(tt.base + 4ull * k));
+        const FieldArray tk = fieldArray(clipType, "triggerTokens", clip);
+        for (uint32_t k = 0; k < tk.n && tk.stride == 8 && k < 4096; ++k) c.triggerTokens.push_back(rd64(tk.base + 8ull * k));
+        const FieldArray pr = fieldArray(clipType, "properties", clip);
+        for (uint32_t k = 0; k < pr.n && !pr.type.empty() && k < 4096; ++k) {
+            const size_t e = pr.base + (size_t)k * pr.stride;
+            AnimClipProperty p;
+            if (fieldOffset(pr.type, "id", o, f)) p.id = rd64(e + o);
+            p.type = rdDword(pr.type, "type", e);
+            p.time = rdFloat1(pr.type, "time", e);
+            if (fieldOffset(pr.type, "val", o, f)) p.val = rd64(e + o);
+            if (fieldOffset(pr.type, "strVal", o, f)) p.strFile = decodeFilenameAt(e + o);
+            c.properties.push_back(p);
+        }
+        c.isAdditive = rdDword(clipType, "isAdditive", clip);
+        c.variantCount = rdDword(clipType, "variantCount", clip);
+        if (fieldOffset(clipType, "variantIndices", o, f) && f.value("count", 0) >= 3)
+            for (int q = 0; q < 3; ++q) c.variantIndices[q] = rd32(clip + o + 4 * q);
+        if (fieldOffset(clipType, "center", o, f))
+            for (int q = 0; q < 3; ++q) c.center[q] = rdf(clip + o + 4 * q);
+        c.radius = rdFloat1(clipType, "radius", clip);
+        const FieldArray tm = fieldArray(clipType, "tokenMapAnims", clip);
+        if (!tm.type.empty() && fieldOffset(tm.type, "linkToken", o, f))
+            for (uint32_t k = 0; k < tm.n && k < 4096; ++k) c.tokenMapLinks.push_back(rd64(tm.base + (size_t)k * tm.stride + o));
+        const FieldArray bc = fieldArray(clipType, "bcAnim", clip);
+        if (!bc.type.empty() && fieldOffset(bc.type, "bone", o, f))
+            for (uint32_t k = 0; k < bc.n && k < 4096; ++k) c.constraintBones.push_back(rd64(bc.base + (size_t)k * bc.stride + o));
+        c.morphTrackGroups = fieldArray(clipType, "morphTrackGroups", clip).n;
+        c.lightAnims = fieldArray(clipType, "lightAnimData", clip).n;
+        c.cloudAnims = fieldArray(clipType, "cloudAnim", clip).n;
+        c.streakAnims = fieldArray(clipType, "streakAnim", clip).n;
+        c.lightningAnims = fieldArray(clipType, "lightningAnim", clip).n;
+        c.windAnims = fieldArray(clipType, "windAnimData", clip).n;
+    }
+
+    // One PackAnimSequenceData* at `s`.
+    AnimSequenceData readSequenceData(const std::string& t, size_t s) {
+        AnimSequenceData d;
+        size_t o; json f;
+        if (fieldOffset(t, "token", o, f)) d.token = rd64(s + o);
+        d.flags = rdDword(t, "flags", s);
+        d.blendInTime = rdFloat1(t, "blendInTime", s);
+        d.blendOutTime = rdFloat1(t, "blendOutTime", s);
+        const FieldArray cs = fieldArray(t, "chargeStages", s);
+        for (uint32_t k = 0; k < cs.n && !cs.type.empty() && k < 256; ++k) {
+            const size_t e = cs.base + (size_t)k * cs.stride;
+            AnimSequenceChargeStage c;
+            if (fieldOffset(cs.type, "duration", o, f)) c.duration = rd16(e + o);
+            if (fieldOffset(cs.type, "endingChargeLevel", o, f)) c.endingChargeLevel = rd8(e + o);
+            d.chargeStages.push_back(c);
+        }
+        const FieldArray st = fieldArray(t, "steps", s);
+        for (uint32_t k = 0; k < st.n && !st.type.empty() && k < 1024; ++k) {
+            const size_t e = st.base + (size_t)k * st.stride;
+            AnimSequenceStep p;
+            if (fieldOffset(st.type, "type", o, f)) p.type = rd8(e + o);
+            p.animationSpeed = rdFloat1(st.type, "animationSpeed", e);
+            p.flags = rdDword(st.type, "flags", e);
+            if (fieldOffset(st.type, "action", o, f)) {
+                const size_t a = follow(e + o);
+                const std::string at = ptrTargetStruct(f);
+                if (a && !at.empty()) { p.hasAction = true; p.actionDuration = rdDword(at, "duration", a); }
+            }
+            if (fieldOffset(st.type, "move", o, f)) {
+                const size_t m = follow(e + o);
+                const std::string mt = ptrTargetStruct(f);
+                if (m && !mt.empty()) {
+                    p.hasMove = true;
+                    p.moveDuration = rdDword(mt, "duration", m);
+                    size_t a; json ff;
+                    if (fOff(mt, "moveRotation", m, a, ff)) for (int q = 0; q < 4; ++q) p.moveRotation[q] = rdf(a + 4 * q);
+                    if (fOff(mt, "facingRotation", m, a, ff)) for (int q = 0; q < 4; ++q) p.facingRotation[q] = rdf(a + 4 * q);
+                    rdFloat2(mt, "velocity", m, p.velocity);
+                }
+            }
+            d.steps.push_back(p);
+        }
+        const FieldArray tr = fieldArray(t, "triggers", s);
+        for (uint32_t k = 0; k < tr.n && !tr.type.empty() && k < 1024; ++k) {
+            const size_t e = tr.base + (size_t)k * tr.stride;
+            AnimSequenceTrigger g;
+            if (fieldOffset(tr.type, "trigger", o, f)) g.trigger = rd8(e + o);
+            g.time = rdDword(tr.type, "time", e);
+            g.flags = rdDword(tr.type, "flags", e);
+            d.triggers.push_back(g);
+        }
+        return d;
+    }
+
     // ---- animation machine ("mach") walk, see ::parseAnimMachines ----
 
     // UTF-16LE wchar_ptr string read at an already-resolved absolute offset
     // (see follow()). Non-ASCII code units become '?', matching
     // BinaryParser::gwString's generic wchar_ptr handling.
     std::string readWString(size_t p) const {
-        if (!p || p >= n_) return {};
+        if (!p || !span(p, 2)) return {};
         std::string s;
         size_t q = p;
-        size_t cap = std::min(n_, p + 8192); // state/transition names are short
+        const size_t cap = p + std::min<size_t>(lim() - p, 8192);
         while (q + 1 < cap) {
             uint16_t c = rd16(q);
             q += 2;

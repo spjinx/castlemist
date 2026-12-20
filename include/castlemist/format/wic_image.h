@@ -18,7 +18,7 @@ struct WicImage {
 /// Decodes an in-memory PNG/JPEG/BMP/GIF/TIFF buffer via the Windows Imaging
 /// Component (wincodec.h) -- ships with Windows, no third-party library.
 /// Returns std::nullopt if WIC can't decode this buffer.
-std::optional<WicImage> decode(const uint8_t* data, size_t size);
+std::optional<WicImage> decode(const uint8_t* data, size_t size, uint32_t max_dimension = UINT32_MAX);
 
 } // namespace castlemist::wic
 

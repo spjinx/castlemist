@@ -5,6 +5,7 @@
 
 #include <cstdint>
 #include <cstddef>
+#include <vector>
 
 namespace castlemist::snd {
 
@@ -23,6 +24,42 @@ ClipInfo probe(const uint8_t* data, size_t size);
 /// Decode `data` (an MP3/… audio file) and start playing it. Stops any current
 /// playback first. Returns false if the audio could not be decoded.
 bool play(const uint8_t* data, size_t size);
+
+/// @brief A clip decoded to interleaved 16-bit PCM.
+struct Pcm {
+    std::vector<int16_t> samples;  ///< interleaved, `channels` per frame
+    unsigned channels = 0;
+    unsigned sampleRate = 0;
+    double seconds() const {
+        return channels && sampleRate ? static_cast<double>(samples.size() / channels) / sampleRate : 0.0;
+    }
+};
+
+/// The most samples a decode keeps (512 MiB of 16-bit PCM, about 46 minutes of
+/// 48 kHz stereo): a longer stream is cut there, not decoded whole into memory.
+constexpr size_t kMaxDecodedSamples = size_t(1) << 28;
+
+/// Decodes `data` as play() does, without touching the player: safe on any thread,
+/// so a long clip can be decoded off the UI thread. Keeps at most `maxSamples`
+/// (whole frames), and never more than kMaxDecodedSamples whatever is asked. False
+/// if it could not be decoded.
+bool decode(const uint8_t* data, size_t size, Pcm& out, size_t maxSamples = kMaxDecodedSamples);
+
+namespace detail {
+/// decode() under a ceiling of @p ceiling samples in place of kMaxDecodedSamples (never
+/// above it): the tests' way to see the ceiling hold without a 512 MiB clip.
+bool decode_with_ceiling(const uint8_t* data, size_t size, Pcm& out, size_t maxSamples, size_t ceiling);
+} // namespace detail
+
+/// Makes `pcm` fit for waveOut: drops a trailing partial frame; false when nothing is
+/// left or its format is not one the device takes (1 to 8 channels, 1 Hz to 384 kHz,
+/// at most kMaxDecodedSamples). play_decoded() asks it first.
+bool fit_for_playback(Pcm& pcm);
+
+/// Starts playing an already decoded clip (stops any current playback first), on
+/// the thread that owns the player, as play() does. False if `pcm` is empty or the
+/// device did not open.
+bool play_decoded(Pcm&& pcm);
 
 /// Stop playback and release the audio device.
 void stop();

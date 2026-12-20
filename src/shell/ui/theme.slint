@@ -1,0 +1,77 @@
+// The browser shell's look: one palette, one type scale and one spacing grid.
+//
+// The colours are the classic window's own (castlemist/ui/theme.h, kCol*): the
+// shell sets them from C++ (shell_app.cpp, apply_palette) at start and whenever
+// View > Theme changes them, so the Slint parts and the embedded classic panes
+// always match. The defaults below are the dark palette, for the first frame.
+
+export global Theme {
+    // Surfaces
+    in-out property <bool> dark: true;
+    in-out property <color> bg: #15171c;
+    in-out property <color> panel: #1c1f26;
+    in-out property <color> raised: #232733;
+    in-out property <color> hairline: #2c313d;
+    // Text
+    in-out property <color> text: #e6e8ee;
+    in-out property <color> muted: #9aa1b2;
+    // One accent, one warning
+    in-out property <color> accent: #6ea8fe;
+    in-out property <color> warning: #f0b45a;
+    out property <color> hover: root.dark ? #ffffff0d : #0000000d;   // a 5 % wash over any surface
+    out property <color> selected: root.accent.with-alpha(0.18);
+    out property <color> thumb: root.dark ? #3a4050 : #c4c8d0;
+    out property <color> thumb-hover: root.dark ? #5a6275 : #a0a6b2;
+    out property <color> scrim: root.dark ? #00000088 : #00000044;
+
+    // Type
+    in-out property <string> font: "Segoe UI";
+    in-out property <string> icons: "Segoe Fluent Icons";   // Segoe MDL2 Assets on Windows 10 (set from C++)
+    out property <length> body: 13px;
+    out property <length> small: 12px;
+    out property <length> title: 15px;
+
+    // Grid
+    out property <length> unit: 8px;
+    out property <length> row-h: 26px;
+    out property <length> tree-row-h: 26px;
+    out property <length> radius: 6px;
+    out property <length> badge-radius: 4px;
+
+    // Motion
+    out property <duration> fade: 120ms;
+    out property <duration> expand: 150ms;
+
+    // Category colours for the type badges (the `cat` of a row or node), as
+    // castlemist/ui/shell_catalog.h numbers them (Tone):
+    // 0 other, 1 models, 2 textures, 3 audio, 4 maps, 5 cinematics, 6 text, 7 materials.
+    public pure function cat-color(cat: int) -> color {
+        if cat == 1 { return #4fc1b5; }   // teal
+        if cat == 2 { return #a98bf5; }   // violet
+        if cat == 3 { return #e9a94b; }   // amber
+        if cat == 4 { return #6cc57f; }   // green
+        if cat == 5 { return #ee7f9e; }   // rose
+        if cat == 6 { return #8d9ab0; }   // slate
+        if cat == 7 { return #5fb0e0; }   // sky
+        return #7d8597;                    // neutral
+    }
+}
+
+// Segoe Fluent Icons code points (Windows 11; Windows 10 has the same points in
+// Segoe MDL2 Assets).
+export global Glyph {
+    out property <string> search: "\u{E721}";
+    out property <string> back: "\u{E72B}";
+    out property <string> forward: "\u{E72A}";
+    out property <string> chevron-right: "\u{E76C}";
+    out property <string> chevron-down: "\u{E70D}";
+    out property <string> sort-up: "\u{E70E}";
+    out property <string> sort-down: "\u{E70D}";
+    out property <string> dismiss: "\u{E711}";
+    out property <string> info: "\u{E946}";
+    out property <string> filter: "\u{E71C}";
+    out property <string> command: "\u{E756}";
+    out property <string> map: "\u{E707}";
+    out property <string> export: "\u{EDE1}";
+    out property <string> keyboard: "\u{E765}";
+}

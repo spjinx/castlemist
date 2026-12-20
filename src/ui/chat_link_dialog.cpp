@@ -2,6 +2,7 @@
 /// @brief The &[base64] chat-link decoder popup.
 
 #include "detail/app_state.h"
+#include "detail/dialog_host.h"
 
 #include "castlemist/core/text.h"
 
@@ -22,6 +23,9 @@ namespace castlemist::ui {
 // ---- Chat-link decoder popup ----------------------------------------------
 // A modeless tool window: paste a "[&...]" link, see the typed breakdown, and
 // push the extracted id into the main base-id / file-id search.
+// In the browser shell the window is never shown: the shell's own decoder reads and
+// drives its controls (castlemist/ui/shell_dialogs.h), so each has an id, the window
+// shows itself through present_dialog(), and its messages go through dialog_ask().
 HWND g_cl_wnd = nullptr;
 HWND g_cl_input = nullptr;
 HWND g_cl_output = nullptr;
@@ -39,7 +43,9 @@ void cl_do_decode() {
     SetWindowTextW(g_cl_output, castlemist::core::from_ascii(castlemist::chat::to_report(g_cl_last)).c_str());
     if (g_cl_last.ok && g_cl_last.primary_id) {
         wchar_t st[160];
-        swprintf(st, 160, L"Search-ready: %s = %u", castlemist::core::from_ascii(g_cl_last.primary_label).c_str(),
+        // %ls: with this toolchain %s in a wide format takes a narrow string, and the label
+        // came out as its first letter ("Search-ready: I = 23029").
+        swprintf(st, 160, L"Search-ready: %ls = %u", castlemist::core::from_ascii(g_cl_last.primary_label).c_str(),
                  g_cl_last.primary_id);
         SetWindowTextW(g_cl_status, st);
     } else {
@@ -200,9 +206,10 @@ PendingNavigation g_nav_pending;
 void navigate_to_file_id(uint32_t fid) {
     if (g_app == nullptr) return;
     // Whatever happens next shows in the main window: the list, the preview, the status.
-    if (g_app->hwnd_main) {
-        if (IsIconic(g_app->hwnd_main)) ShowWindow(g_app->hwnd_main, SW_RESTORE);
-        SetForegroundWindow(g_app->hwnd_main);
+    // (In the browser shell the classic window is a child of the shell's.)
+    if (HWND top = g_app->hwnd_main ? GetAncestor(g_app->hwnd_main, GA_ROOT) : nullptr) {
+        if (IsIconic(top)) ShowWindow(top, SW_RESTORE);
+        SetForegroundWindow(top);
     }
     auto report = [&](NavigateResult r, uint32_t base) {
         if (g_app->hwnd_status_label) SetWindowTextW(g_app->hwnd_status_label, navigate_status(r, fid, base).c_str());
@@ -215,6 +222,23 @@ void navigate_to_file_id(uint32_t fid) {
     // The mapping keeps a fileId whose baseId is past the last MFT row ("found, not valid",
     // gw2dat.cpp): there is no row to show or extract, so say so rather than "Opened".
     if (base > g_app->data_gw2.mft_data_list.size()) { report(NavigateResult::PastArchive, base); return; }
+    if (g_app->embedded) {
+        // The browser shell has its own list and search; the classic ones are not on show,
+        // and a classic search here would narrow the shell's list (FilterResult) with
+        // nothing on show to say why. The entry opens as a click in the shell's list
+        // opens it, and EntryOpened tells the shell which.
+        on_entry_selected(base - 1);
+        const PreviewRequest& req = g_app->preview_request;
+        if (req.in_flight && req.mft_index + 1 == base) {
+            g_nav_pending = {true, req.generation, fid, base};
+            report(NavigateResult::Opening, base);
+        } else if (g_app->has_loaded_entry && g_app->current_mft_index + 1 == base) {
+            report(NavigateResult::Opened, base);
+        } else {
+            report(NavigateResult::Failed, base);
+        }
+        return;
+    }
     // The id as a file-id search, with no other filter that could hide it.
     for (HWND combo : {g_app->hwnd_filter_type, g_app->hwnd_filter_container, g_app->hwnd_filter_content})
         if (combo) SendMessageW(combo, CB_SETCURSEL, 0, 0);
@@ -276,14 +300,14 @@ void cl_resolve_asset() {
     case CmapEnsure::Ready: cl_show_resolved(); return;
     case CmapEnsure::Building: SetWindowTextW(g_cl_status, L"Still building content map..."); return;
     case CmapEnsure::NeedDat:
-        MessageBoxW(g_cl_wnd, L"Open the .dat first (previews + asset resolve read from it).",
-                    L"castlemist", MB_ICONINFORMATION);
+        dialog_ask(shell::Dialog::ChatLink, g_cl_wnd, L"Open the .dat first (previews + asset resolve read from it).",
+                   L"castlemist", MB_ICONINFORMATION);
         return;
     case CmapEnsure::NeedIndex:
-        MessageBoxW(g_cl_wnd,
-                    L"No cntc entries available.\nLoad the main Gw2.dat index DB "
-                    L"(File > Open Index DB) so the content packs can be enumerated.",
-                    L"castlemist", MB_ICONINFORMATION);
+        dialog_ask(shell::Dialog::ChatLink, g_cl_wnd,
+                   L"No cntc entries available.\nLoad the main Gw2.dat index DB "
+                   L"(File > Open Index DB) so the content packs can be enumerated.",
+                   L"castlemist", MB_ICONINFORMATION);
         return;
     case CmapEnsure::Started:
         SetWindowTextW(g_cl_status, L"Building content map from the cntc packs... (one-time)");
@@ -314,12 +338,15 @@ void cl_rebuild_map() {
 void cl_search(bool by_file_id) {
     if (!g_cl_last.ok || g_cl_last.primary_id == 0) { MessageBeep(MB_ICONWARNING); return; }
     if (!g_app->dat_loaded && !g_app->index_loaded) {
-        MessageBoxW(g_cl_wnd, L"Open a .dat or an index DB first, then search.", L"castlemist",
-                    MB_ICONINFORMATION);
+        dialog_ask(shell::Dialog::ChatLink, g_cl_wnd, L"Open a .dat or an index DB first, then search.", L"castlemist",
+                   MB_ICONINFORMATION);
         return;
     }
     wchar_t num[16];
     swprintf(num, 16, L"%u", g_cl_last.primary_id);
+    // The browser shell's search box takes the number as a base id and as a file id at
+    // once; it brings its own window forward.
+    if (dialog_search(num)) return;
     SetWindowTextW(g_app->hwnd_search_edit, num);
     SendMessageW(g_app->hwnd_search_fileid_check, BM_SETCHECK,
                  by_file_id ? BST_CHECKED : BST_UNCHECKED, 0);
@@ -348,6 +375,7 @@ LRESULT CALLBACK ChatLinkWndProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lpar
     case WM_CLOSE: DestroyWindow(hwnd); return 0;
     case WM_DESTROY:
         g_cl_wnd = g_cl_input = g_cl_output = g_cl_status = nullptr;
+        dialog_destroyed(shell::Dialog::ChatLink);
         return 0;
     }
     return DefWindowProcW(hwnd, msg, wparam, lparam);
@@ -355,7 +383,7 @@ LRESULT CALLBACK ChatLinkWndProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lpar
 
 void open_chat_link_decoder(HWND owner) {
     if (g_cl_wnd) {  // already open -> just bring it forward
-        SetForegroundWindow(g_cl_wnd);
+        present_dialog(shell::Dialog::ChatLink, g_cl_wnd);
         return;
     }
     static bool registered = false;
@@ -387,7 +415,7 @@ void open_chat_link_decoder(HWND owner) {
         return c;
     };
 
-    mk(L"STATIC", L"Paste a chat link ( [&AgH1WQAA] ):", SS_LEFT, 10, 10, 400, 18, 0);
+    mk(L"STATIC", L"Paste a chat link ( [&AgH1WQAA] ):", SS_LEFT, 10, 10, 400, 18, ID_CL_LABEL);
     g_cl_input = mk(L"EDIT", L"", WS_BORDER | ES_AUTOHSCROLL, 10, 30, W - 130, 24, ID_CL_INPUT);
     mk(L"BUTTON", L"Decode", BS_DEFPUSHBUTTON, W - 110, 29, 90, 26, ID_CL_DECODE);
 
@@ -398,15 +426,15 @@ void open_chat_link_decoder(HWND owner) {
     mk(L"BUTTON", L"Resolve assets via cntc (Item/Skin/Outfit)", BS_PUSHBUTTON, 10, H - 128, 290, 26,
        ID_CL_RESOLVE);
     mk(L"BUTTON", L"Rebuild map", BS_PUSHBUTTON, 305, H - 128, 100, 26, ID_CL_REBUILD);
-    g_cl_status = mk(L"STATIC", L"", SS_LEFT, 10, H - 98, W - 24, 18, 0);
+    g_cl_status = mk(L"STATIC", L"", SS_LEFT, 10, H - 98, W - 24, 18, ID_CL_STATUS);
     mk(L"BUTTON", L"Open model", BS_PUSHBUTTON, 10, H - 76, 100, 28, ID_CL_OPEN_MODEL);
     mk(L"BUTTON", L"Open texture", BS_PUSHBUTTON, 115, H - 76, 100, 28, ID_CL_OPEN_ICON);
     mk(L"BUTTON", L"id->base", BS_PUSHBUTTON, 220, H - 76, 75, 28, ID_CL_SEARCH_BASE);
     mk(L"BUTTON", L"id->file", BS_PUSHBUTTON, 300, H - 76, 75, 28, ID_CL_SEARCH_FILE);
     mk(L"BUTTON", L"Close", BS_PUSHBUTTON, W - 90, H - 76, 80, 28, ID_CL_CLOSE);
 
-    ShowWindow(g_cl_wnd, SW_SHOW);
-    SetFocus(g_cl_input);
+    present_dialog(shell::Dialog::ChatLink, g_cl_wnd);
+    if (!shell::dialogs_hosted()) SetFocus(g_cl_input);
 }
 
 // Shared post-open logic: an index DB has already been opened via castlemist::db::open().

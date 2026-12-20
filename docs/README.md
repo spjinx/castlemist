@@ -4,10 +4,14 @@
 
 | document | covers |
 | -------- | ------ |
-| [getting-started.md](getting-started.md) | install, build, open your Gw2.dat, the struct template, the index, game names and search, the Character Ripper, top to bottom |
+| [get-started/](get-started/index.md) | install, first run, your files, building from source |
 | [struct-template.md](struct-template.md) | making `gw2_packfile.json` from `Gw2-64.exe` with `gw2dat_cli gen-template`; Ghidra + PyGhidra or IDA as fallbacks |
-| [using-castlemist.md](using-castlemist.md) | every panel, menu and exporter, and the command line |
-| [troubleshooting.md](troubleshooting.md) | what goes wrong and how to fix it |
+| [using/](using/index.md) | the main window, viewers, tools and exports |
+| [cli/](cli/index.md) | the command line, by task |
+| [blender/](blender/index.md) | Blender: install, opening exports, the scripts |
+| [compatibility/](compatibility/index.md) | third-party Unity tools: what Castlemist uses |
+| [help/](help/index.md) | troubleshooting and FAQ |
+| [unity/](unity/README.md) | models, maps and characters in Unity and VRChat |
 
 ## Research knowledge vault
 

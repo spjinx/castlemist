@@ -5,28 +5,30 @@
 #include <wincodec.h>
 #include <wrl/client.h>
 
+#include <limits>
+
 namespace castlemist::wic {
 
 namespace {
 
 using Microsoft::WRL::ComPtr;
 
-void ensure_com_initialized() {
-    static bool initialized = false;
-    if (!initialized) {
-        CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
-        initialized = true;
+struct ComApartment {
+    HRESULT result = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+    ~ComApartment() {
+        if (SUCCEEDED(result)) CoUninitialize();
     }
-}
+};
 
 } // namespace
 
-std::optional<WicImage> decode(const uint8_t* data, size_t size) {
-    if (data == nullptr || size == 0) {
+std::optional<WicImage> decode(const uint8_t* data, size_t size, uint32_t max_dimension) {
+    if (data == nullptr || size == 0 || size > std::numeric_limits<DWORD>::max()) {
         return std::nullopt;
     }
 
-    ensure_com_initialized();
+    thread_local ComApartment apartment;
+    if (FAILED(apartment.result) && apartment.result != RPC_E_CHANGED_MODE) return std::nullopt;
 
     ComPtr<IWICImagingFactory> factory;
     if (FAILED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&factory)))) {
@@ -42,12 +44,20 @@ std::optional<WicImage> decode(const uint8_t* data, size_t size) {
     }
 
     ComPtr<IWICBitmapDecoder> decoder;
-    if (FAILED(factory->CreateDecoderFromStream(stream.Get(), nullptr, WICDecodeMetadataCacheOnLoad, &decoder))) {
+    if (FAILED(factory->CreateDecoderFromStream(stream.Get(), nullptr, WICDecodeMetadataCacheOnDemand, &decoder))) {
         return std::nullopt;
     }
 
     ComPtr<IWICBitmapFrameDecode> frame;
     if (FAILED(decoder->GetFrame(0, &frame))) {
+        return std::nullopt;
+    }
+
+    UINT width = 0;
+    UINT height = 0;
+    if (FAILED(frame->GetSize(&width, &height)) || width == 0 || height == 0 ||
+        width > max_dimension || height > max_dimension ||
+        uint64_t(width) * height > std::numeric_limits<UINT>::max() / 4) {
         return std::nullopt;
     }
 
@@ -57,12 +67,6 @@ std::optional<WicImage> decode(const uint8_t* data, size_t size) {
     }
     if (FAILED(converter->Initialize(frame.Get(), GUID_WICPixelFormat32bppRGBA, WICBitmapDitherTypeNone, nullptr, 0.0,
                                       WICBitmapPaletteTypeCustom))) {
-        return std::nullopt;
-    }
-
-    UINT width = 0;
-    UINT height = 0;
-    if (FAILED(converter->GetSize(&width, &height)) || width == 0 || height == 0) {
         return std::nullopt;
     }
 

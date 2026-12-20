@@ -207,6 +207,20 @@ CM_TEST(mft_list, asset_path_tooltip_and_leaf_edges) {
     }
 }
 
+// The embedded classic window binds a new archive without opening its first row; the
+// classic window opens it.
+CM_TEST(mft_list, a_new_source_opens_its_first_row_unless_told_not_to) {
+    List list(5);
+    CHECK(list.opened == std::vector<uint32_t>({0}));
+    CHECK_EQ(list.selected(), 0);
+    mft::set_source(g_list, list.dat, false);
+    CHECK(list.opened == std::vector<uint32_t>({0}));
+    CHECK_EQ(list.selected(), -1);
+    mft::set_source(g_list, list.dat);
+    CHECK(list.opened == std::vector<uint32_t>({0, 0}));
+    CHECK_EQ(list.selected(), 0);
+}
+
 CM_TEST(mft_list, display_row_of) {
     const std::vector<size_t> order = {7, 3, 9, 0};
     CHECK_EQ(mft::display_row_of(order, 7), 0);
@@ -556,4 +570,91 @@ CM_TEST(mft_list, arriving_names_redraw_only_their_rows_on_screen) {
     CHECK_EQ(ListView_GetItemCount(g_list), 0);
     CHECK_EQ(mft::redraw_rows_showing(g_list, {7}), size_t{0});
     mft::redraw_visible_rows(g_list);
+}
+
+// ------------------------------------------- the selection follows its entry --
+//
+// The owner: "when it starts to load in entries, it becomes impossible to catch up with
+// the entries that you selected or it pushes them away". A filter (a search, a combo, the
+// refilter once the asset ages load, an index load) and a sort move the rows: the selected
+// entry stays selected at its new row, the view stays on it, and nothing is opened again.
+
+namespace {
+
+int row_px() {
+    RECT r{};
+    ListView_GetItemRect(g_list, 0, &r, LVIR_BOUNDS);
+    return r.bottom - r.top;
+}
+
+/// Scrolls so @p row is the top row.
+void scroll_top_to(int row) {
+    ListView_Scroll(g_list, 0, (row - ListView_GetTopIndex(g_list)) * row_px());
+}
+
+/// The selected row's place on screen, in rows from the top row.
+int screen_row(const List& l) { return l.selected() - ListView_GetTopIndex(g_list); }
+
+} // namespace
+
+CM_TEST(mft_list, a_filter_keeps_the_selected_entry_where_it_is_on_screen) {
+    List l(400);
+    MoveWindow(g_list, 0, 0, 400, 300, FALSE);
+    CHECK(ListView_GetCountPerPage(g_list) > 6);
+    mft::select_row(g_list, 200);                  // base 201, opened by the click
+    scroll_top_to(195);
+    CHECK_EQ(screen_row(l), 5);
+    l.opened.clear();
+
+    // Rows go before it (every third entry below 201 is filtered out), then come back.
+    std::vector<uint32_t> fewer;
+    for (uint32_t b = 1; b <= 400; ++b)
+        if (b >= 201 || b % 3 != 0) fewer.push_back(b);
+    mft::set_filter(g_list, fewer);
+    CHECK_EQ(l.selected(), 200 - 66);              // the same entry at its new row
+    CHECK_EQ(screen_row(l), 5);                    // at the same place on screen
+    mft::set_filter(g_list, {});
+    CHECK_EQ(l.selected(), 200);
+    CHECK_EQ(screen_row(l), 5);
+    CHECK_EQ(l.focused(), 200);                    // the keys go on from it
+    CHECK(l.opened.empty());                       // it was open already: nothing reloads
+}
+
+CM_TEST(mft_list, a_sort_keeps_the_selected_entry_where_it_is_on_screen) {
+    List l(400);
+    MoveWindow(g_list, 0, 0, 400, 300, FALSE);
+    mft::select_row(g_list, 200);
+    scroll_top_to(197);
+    l.opened.clear();
+    auto sort_by_base_id = [] {
+        NMLISTVIEW click{};
+        click.hdr.code = LVN_COLUMNCLICK;
+        click.iSubItem = 1;
+        mft::handle_notify(g_list, &click.hdr);
+    };
+    sort_by_base_id();   // ascending: the same order
+    CHECK_EQ(l.selected(), 200);
+    CHECK_EQ(screen_row(l), 3);
+    sort_by_base_id();   // descending: base 201 goes to row 199
+    CHECK_EQ(l.selected(), 199);
+    CHECK_EQ(screen_row(l), 3);
+    CHECK(l.opened.empty());
+}
+
+// Scrolled away from the selection: the view stays where the user put it (on its top
+// entry), and is not sent back to the selection.
+CM_TEST(mft_list, a_filter_keeps_the_view_the_user_scrolled_to) {
+    List l(400);
+    MoveWindow(g_list, 0, 0, 400, 300, FALSE);
+    mft::select_row(g_list, 10);
+    scroll_top_to(300);                            // base 301 at the top
+    l.opened.clear();
+    std::vector<uint32_t> fewer;
+    for (uint32_t b = 1; b <= 400; ++b)
+        if (b % 2 == 0 || b > 250) fewer.push_back(b);   // 125 rows go, all above the view
+    mft::set_filter(g_list, fewer);
+    CHECK_EQ(ListView_GetTopIndex(g_list), 300 - 125);   // base 301 still at the top
+    CHECK_EQ(l.selected(), -1);                    // base 11 was filtered out: nothing else selected
+    CHECK_EQ(l.focused(), 300 - 125);              // the keys go on from the top row on screen
+    CHECK(l.opened.empty());                       // and nothing opened
 }

@@ -1605,6 +1605,7 @@ CM_TEST(world_folder, synthetic_export_complete) {
     CHECK_FALSE(fs::exists(dir / "manifest.json.tmp"));
     const json man = read_json(dir / "manifest.json");
     check_valid(man, "synthetic export");
+    CHECK(!man.contains("missingTextures"));
     CHECK_EQ(man["counts"]["props"].get<int>(), 4);
     CHECK_EQ(man["counts"]["propsWritten"].get<int>(), 4);
     CHECK_EQ(man["counts"]["models"].get<int>(), 3);   // 101, 102 and the zone-only 103
@@ -1656,6 +1657,38 @@ CM_TEST(world_folder, synthetic_export_complete) {
     CHECK(r.bytes.count("geometry") && r.bytes.at("geometry") > 0);
     CHECK(r.seconds.count("models") && r.seconds.count("manifest"));
     CHECK(report_json(r)["ok"] == json(true));
+}
+
+CM_TEST(world_folder, missing_texture_swap_names_the_material) {
+    struct SwapSource : tw::SyntheticModelSource {
+        std::shared_ptr<ModelPreview> load(uint32_t index, uint32_t fileId) override {
+            auto model = tw::SyntheticModelSource::load(index, fileId);
+            if (fileId == 101 && model) {
+                model->materials[0].materialName = "Rock";
+                model->materials[0].blitSlots.push_back({42, "propmata"});
+            }
+            return model;
+        }
+
+        std::shared_ptr<const CappedTexture> texture(uint32_t id, int cap) override {
+            return id == 500 ? nullptr : tw::SyntheticModelSource::texture(id, cap);
+        }
+
+        castlemist::extract::MissingTextureReason texture_failure(uint32_t) override {
+            return castlemist::extract::MissingTextureReason::NotInDat;
+        }
+    } src;
+    cw::WorldScene s = tw::synthetic_world();
+    s.props[0].blit[0] = 500;
+    s.props[0].blitCount = 1;
+    const fs::path dir = fresh_dir("folder_missing_swap");
+    const WorldFolderReport r = export_world_folder(s, src, nullptr, dir.string(), synthetic_opts());
+    CHECK(r.ok);
+    const json doc = read_json(dir / "manifest.json");
+    const json issue{{"modelFileId", 101u}, {"materialIndex", 0u}, {"material", "Rock"},
+                     {"role", "texture swap propmata"}, {"fileId", 500u}, {"reason", "not_in_dat"}};
+    CHECK(doc["missingTextures"] == json::array({issue}));
+    CHECK(report_json(r)["missingTextures"] == doc["missingTextures"]);
 }
 
 CM_TEST(world_folder, failed_model_counted_and_skipped) {

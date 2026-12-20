@@ -126,6 +126,23 @@ std::vector<std::pair<uint32_t, size_t>> world_terrain_amats(const castlemist::w
     return {amats.begin(), amats.end()};
 }
 
+const castlemist::model::Extractor::MapEnvWater* world_water_preset(const castlemist::world::WorldScene& s) {
+    const int pi = s.environment.light.presetIndex;
+    if (!s.water.hasPlane || !std::isfinite(s.water.planeZ) || pi < 0 ||
+        static_cast<size_t>(pi) >= s.environment.water.size())
+        return nullptr;
+    const auto& w = s.environment.water[static_cast<size_t>(pi)];
+    return w.materialFileId ? &w : nullptr;
+}
+
+std::vector<uint32_t> world_water_game_texture_ids(const castlemist::world::WorldScene& s) {
+    std::vector<uint32_t> out;
+    if (const auto* w = world_water_preset(s))
+        for (uint32_t id : w->textureFileIds)
+            if (id && std::find(out.begin(), out.end(), id) == out.end()) out.push_back(id);
+    return out;
+}
+
 std::vector<std::string> material_setting_warnings(const WorldMaterialSettings& s) {
     std::vector<std::string> out;
     char b[320];

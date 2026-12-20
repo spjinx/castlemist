@@ -187,3 +187,55 @@ CM_TEST(material_edit, a_zotile_uniform_takes_the_constant_decoded_as_xotile) {
     CHECK_EQ(out[0].byteOff, 48);
     CHECK_NEAR(out[0].value[0], 4.0f, 1e-6f);
 }
+
+namespace {
+// The token32 a lowercase name packs to (the inverse of the base-23 decode).
+uint32_t token23(const std::string& name) {
+    static const std::string kAlpha = "abcdefghiklmnopvrstuwxy";
+    uint32_t v = 0;
+    for (size_t i = name.size(); i-- > 0;) v = v * 23u + static_cast<uint32_t>(kAlpha.find(name[i]));
+    return v + 0x30000000u;
+}
+castlemist::model::MatConstant constant(const char* name, float x) {
+    castlemist::model::MatConstant c;
+    c.name = token23(name);
+    c.value[0] = x;
+    return c;
+}
+} // namespace
+
+// AMAT 187551 PS 3 (the env water shader): its uniforms in table order and the
+// shader's own constant tokens, one per non-sampler uniform. The water preset's
+// `spclr` and `shrclr` cannot meet `SpecularCp` and `ShoreColor` by name; they
+// pair by position in the token list. An engine uniform (`ScreenDims`) is never
+// written, a constant already bound by name keeps its value, and a token list
+// whose length differs from the uniforms binds nothing.
+CM_TEST(material_edit, water_constants_pair_with_their_uniforms_through_the_shader_tokens) {
+    const std::vector<GameShaderUniform> ps = {
+        {"FogColorNearMinusFar", 2, 1, 0, 1}, {"FogColorFar", 2, 1, 16, 1}, {"FogColorHeight", 2, 1, 32, 1},
+        {"ScreenDims", 2, 1, 48, 1},          {"WorldToShadowD", 2, 1, 64, 1}, {"shSunColor", 2, 1, 80, 1},
+        {"shSunData", 2, 1, 96, 1},           {"BlurryWater", 2, 1, 112, 1}, {"SpecularCp", 2, 1, 144, 1},
+        {"ShoreColor", 2, 1, 160, 1},         {"wtrprmp", 2, 1, 240, 1},     {"ssBump", 0, 2, 0, 1}};
+    std::vector<uint32_t> tokens;
+    for (const char* n : {"grhaxc", "grhaxcb", "grhaxcc", "grscrnd", "grsmvpd", "shsuncl", "shsundi", "blurwat", "spclr",
+                          "shrclr", "wtrprmp"})
+        tokens.push_back(token23(n));
+    const std::vector<castlemist::model::MatConstant> c = {constant("spclr", 0.871f), constant("shrclr", 0.659f),
+                                                           constant("wtrprmp", 7.0f), constant("grscrnd", 9.0f)};
+    std::vector<GameConstOverride> out;
+    castlemist::extract::bind_material_constants(c, ps, 0, out);   // by name: only wtrprmp
+    CHECK_EQ(out.size(), size_t{1});
+    castlemist::extract::bind_constants_by_shader_tokens(c, ps, tokens, out);
+    CHECK_EQ(out.size(), size_t{3});
+    if (out.size() != 3) return;
+    CHECK_EQ(out[0].byteOff, 240);   // wtrprmp, by name, kept once
+    CHECK_NEAR(out[0].value[0], 7.0f, 1e-6f);
+    CHECK_EQ(out[1].byteOff, 144);   // SpecularCp <- spclr
+    CHECK_NEAR(out[1].value[0], 0.871f, 1e-6f);
+    CHECK_EQ(out[2].byteOff, 160);   // ShoreColor <- shrclr
+    // ScreenDims (engine-filled) took nothing from `grscrnd`.
+    tokens.pop_back();
+    std::vector<GameConstOverride> none;
+    castlemist::extract::bind_constants_by_shader_tokens(c, ps, tokens, none);
+    CHECK(none.empty());
+}

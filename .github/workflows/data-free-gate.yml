@@ -1,0 +1,92 @@
+# The Data-free gate (docs/testing.md) on a hosted Windows runner with MSYS2 ucrt64.
+#
+# UNVALIDATED: written without a push, so it has never run on GitHub. Keep the device
+# prerequisite strict on the first run and read the JUnit, manifest and per-suite reports
+# before making this a required check.
+#
+# Inputs from outside git, and how each is pinned or recorded:
+#   * Actions: each is pinned to a full commit SHA (the release tag is in the comment).
+#   * external/ is not tracked (.gitignore; external/README.md), apart from external/jpegcfg,
+#     which the build always takes from the checkout. tools/setup/fetch_externals.ps1
+#     downloads each library from a commit URL and checks the archive's SHA-256 and the
+#     unpacked tree's digest against tools/setup/externals.lock.json before using it; the
+#     gate runner checks the tree digests again before configuring.
+#   * MSYS2 packages are not pinned: setup-msys2 installs what the MSYS2 repository serves
+#     that day. The gate report records the exact installed set (pacman -Q, in
+#     msys2-packages.txt and gate-report.json), every name and version of which can be
+#     fetched again from the MSYS2 repository archive, plus the compiler CMake resolved.
+#   * bgfx, bx and bimg are not fetched (-WithBgfx), so gw2bgfx_selftest and the Game 1:1
+#     surface are omitted; the report lists that under "omitted at configure time".
+#   * Blender is not installed, so the Blender tests (label blender) are omitted; recorded too.
+#
+# The Real Data and Unity/VRChat Acceptance gates need the owner's Gw2.dat, dumps and Unity
+# projects and do not run here.
+#
+# If the runner turns out to have no window station or D3D11 device (not even WARP), the
+# device skips fail this gate. Add -AllowDeviceSkips to the gate step only after deciding
+# that a hosted result without the render tests is acceptable; the report records it, and
+# a renderer that fails after its device was created still fails.
+
+name: Data-free gate
+
+on:
+  push:
+    branches: [master, cm/integration]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  data-free:
+    runs-on: windows-2022
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - uses: msys2/setup-msys2@3c51bf698df1e37b2261f53cb67797b97761185c # v2.34.0
+        id: msys2
+        with:
+          msystem: UCRT64
+          update: false
+          install: >-
+            mingw-w64-ucrt-x86_64-gcc
+            mingw-w64-ucrt-x86_64-cmake
+            mingw-w64-ucrt-x86_64-ninja
+            mingw-w64-ucrt-x86_64-python
+
+      - name: Fetch external/ (not in git; checked against tools/setup/externals.lock.json)
+        shell: pwsh
+        run: ./tools/setup/fetch_externals.ps1 -Dest "${{ github.workspace }}/external"
+
+      - name: Data-free gate
+        shell: pwsh
+        run: >-
+          ./tools/gate/run_gate.ps1 -Mode datafree
+          -ExternalDir "${{ github.workspace }}/external"
+          -Msys2Bin "${{ steps.msys2.outputs.msys2-location }}\ucrt64\bin"
+          -OutDir "${{ runner.temp }}/gate"
+          -TempDir "${{ runner.temp }}"
+          -Jobs 4
+
+      - name: Summary
+        if: always()
+        shell: pwsh
+        run: |
+          $md = Join-Path "${{ runner.temp }}" 'gate/gate-report.md'
+          if (Test-Path -LiteralPath $md) { Get-Content -LiteralPath $md -Raw | Add-Content $env:GITHUB_STEP_SUMMARY }
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: always()
+        with:
+          name: data-free-gate-${{ github.sha }}
+          path: |
+            ${{ runner.temp }}/gate/gate-report.json
+            ${{ runner.temp }}/gate/gate-report.md
+            ${{ runner.temp }}/gate/gate_config.json
+            ${{ runner.temp }}/gate/msys2-packages.txt
+            ${{ runner.temp }}/gate/reports/
+            ${{ runner.temp }}/gate/*.log
+            ${{ runner.temp }}/gate/list-*.txt
+            ${{ runner.temp }}/gate/ctest-junit.xml

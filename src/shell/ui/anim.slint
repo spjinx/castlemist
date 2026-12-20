@@ -1,0 +1,831 @@
+// The animation viewers: the clips of an animation file, and the animation graph
+// (anic). Both play a clip in the classic 3D view on a model, with a timeline that
+// marks what the clip keys on its time (triggers, properties, sounds, the graph's
+// sequence steps) and lists each with its payload.
+//
+// Everything shown comes from the AnimView global, which C++ fills
+// (src/shell/shell_anim.cpp over castlemist/ui/shell_anim.h); every click goes
+// back through its callbacks. Nothing here is drawn over the native 3D surface:
+// the list sits beside it, the timeline under it, and the choice lists (model,
+// stance, speed) open as native popup menus.
+
+import { ListView } from "std-widgets.slint";
+import { Theme, Glyph } from "theme.slint";
+import { ScrollThumb, SearchBox } from "widgets.slint";
+import { ControlItem, Ctl, VGlyph, ToolButton, ToolSep, ChoiceButton } from "viewer.slint";
+
+export struct AnimClipItem {
+    name: string,
+    length: string,     // "1.53 s", "" when the file does not say
+    facts: string,      // "46 frames · 149 bones · streamed · 3 events"
+    tip: string,
+}
+
+export struct AnimMarkerItem {
+    pos: float,         // 0..1 along the clip
+    span: float,        // 0..1 length (steps, charge stages), else 0
+    kind: int,          // extract::AnimEventKind
+    proven: bool,
+    outside: bool,      // its time lies outside the clip
+}
+
+export struct AnimEventItem {
+    time: string,
+    kind: string,
+    name: string,
+    payload: string,    // ends in UNPROVEN when the meaning is not established
+    kind-id: int,
+    proven: bool,
+}
+
+export struct AnimNodeItem {
+    text: string,
+    detail: string,
+    depth: int,
+    kind: int,          // ui::shell::AnimNodeKind: 0 machine, 1 state, 2 action, 3 transition, 4 note, 5 sequence, 6 variant
+    expandable: bool,
+    expanded: bool,
+    playable: bool,
+    jump: bool,         // a transition whose target state is in this machine
+}
+
+export global AnimView {
+    // What is open: 1 an animation file, 2 the graph.
+    in property <int> kind;
+    in property <string> summary;
+    in property <string> status;
+    in property <bool> status-is-error;
+    in property <bool> busy;
+    in-out property <int> side-tab: 0;      // 0 the list, 1 Inspect, 2 Details
+
+    // The model the clips play on.
+    in property <bool> has-host;
+    in property <bool> host-self;           // the entry's own rig: Game 1:1 can show it too
+    in property <string> host-label;
+    in property <string> fit-label;
+    in property <bool> fit-poor;
+    in property <bool> can-load-all;
+    in-out property <bool> pick-open;       // the "model by id" field is on show
+    in property <string> pick-placeholder;
+    in-out property <string> pick-text;
+    in property <string> stance;
+    in property <bool> has-stances;
+
+    // The clip list.
+    in property <[AnimClipItem]> clips;
+    in-out property <string> clip-filter;
+    in-out property <int> current-clip: -1;
+
+    // The graph.
+    in property <[AnimNodeItem]> nodes;
+    in property <int> graph-mode;           // 0 machines, 1 sequences
+    in-out property <string> graph-filter;
+    in-out property <int> current-node: -1;
+    in-out property <length> graph-scroll-y;
+
+    // The transport and the timeline.
+    in property <bool> has-clip;
+    in property <string> clip-name;
+    in property <bool> playing;
+    in property <bool> loop: true;
+    in property <string> speed-label: "1\u{00D7}";
+    in property <float> position;           // 0..1
+    in property <string> time-label;
+    in property <[AnimMarkerItem]> markers;
+    in property <[AnimEventItem]> events;
+    in property <int> current-event: -1;    // the last event at or before the playhead
+
+    callback clip-clicked(int);             // row of `clips`
+    callback clip-moved(int);               // by the keys: plays once they rest
+    callback clip-filter-edited(string);
+    callback node-clicked(int);
+    callback node-toggled(int);
+    callback graph-mode-selected(int);
+    callback graph-filter-edited(string);
+    callback host-open(length, length);
+    callback stance-open(length, length);
+    callback pick-accepted(string);
+    callback load-all();
+    callback play-toggled();
+    callback rest-pose();
+    callback loop-toggled();
+    callback speed-open(length, length);
+    callback seek(float, bool);             // position 0..1, let go
+    callback event-clicked(int);
+
+    public pure function kind-color(k: int) -> color {
+        if k == 0 { return Theme.accent; }  // trigger
+        if k == 1 { return #a98bf5; }        // property
+        if k == 2 { return #8d9ab0; }        // visibility
+        if k == 3 { return #e9a94b; }        // sound
+        if k == 4 { return #4fc1b5; }        // sequence step
+        if k == 5 { return #6cc57f; }        // sequence trigger
+        return #ee7f9e;                      // charge stage
+    }
+}
+
+// ------------------------------------------------------------- primitives --
+
+// A one-line input for a number (a file id or a base id): Enter accepts, Escape closes.
+component IdInput inherits Rectangle {
+    in-out property <string> text <=> input.text;
+    in property <string> placeholder;
+    callback accepted(string);
+    callback cancelled();
+    public function focus-input() { input.focus(); }
+    height: 28px;
+    border-radius: Theme.radius;
+    background: Theme.bg;
+    border-width: 1px;
+    border-color: input.has-focus ? Theme.accent : Theme.hairline;
+    animate border-color { duration: Theme.fade; }
+    TouchArea {
+        mouse-cursor: MouseCursor.text;
+        clicked => { input.focus(); }
+    }
+    Text {
+        x: 9px;
+        width: parent.width - 18px;
+        height: parent.height;
+        visible: input.text == "";
+        text: root.placeholder;
+        color: Theme.muted;
+        font-size: Theme.small;
+        vertical-alignment: center;
+        overflow: elide;
+    }
+    input := TextInput {
+        x: 9px;
+        width: parent.width - 18px;
+        height: parent.height;
+        color: Theme.text;
+        font-size: Theme.small;
+        vertical-alignment: center;
+        input-type: number;
+        selection-background-color: Theme.accent.with-alpha(0.35);
+        selection-foreground-color: Theme.text;
+        accessible-role: text-input;
+        accessible-label: root.placeholder;
+        accepted => { root.accepted(self.text); }
+        key-pressed(e) => {
+            if e.text == Key.Escape {
+                root.cancelled();
+                return accept;
+            }
+            reject
+        }
+    }
+}
+
+// Two or more choices side by side, one lit.
+component Segments inherits Rectangle {
+    in property <[string]> labels;
+    in property <int> current;
+    callback selected(int);
+    height: 28px;
+    width: row.preferred-width;
+    border-radius: Theme.radius;
+    border-width: 1px;
+    border-color: Theme.hairline;
+    row := HorizontalLayout {
+        for label[i] in root.labels : ToolButton {
+            text: label;
+            checked: i == root.current;
+            clicked => { root.selected(i); }
+        }
+    }
+}
+
+// ----------------------------------------------------------------- toolbar --
+
+// The model toolbar for a clip's host: the display modes, grid, skeleton and the
+// camera reset. "Game 1:1" loads an entry by its own archive row, so it is offered
+// only when the model on show is the entry's own rig.
+export component AnimToolbar inherits Rectangle {
+    in property <[ControlItem]> controls;
+    in property <bool> compact;
+    callback click(int);
+    height: 40px;
+    min-width: 0px;
+    clip: true;
+    background: Theme.panel;
+    Rectangle { y: parent.height - 1px; height: 1px; background: Theme.hairline; }
+    HorizontalLayout {
+        padding-left: 10px;
+        padding-right: 10px;
+        padding-top: 6px;
+        padding-bottom: 6px;
+        spacing: 2px;
+        Rectangle {
+            border-radius: Theme.radius;
+            border-width: 1px;
+            border-color: Theme.hairline;
+            width: modes.preferred-width;
+            modes := HorizontalLayout {
+                padding: 0;
+                for id in [Ctl.mode-full, Ctl.mode-plain, Ctl.mode-wire, Ctl.mode-shader, Ctl.mode-game] : ToolButton {
+                    visible: root.controls[id].applies && (id != Ctl.mode-game || AnimView.host-self);
+                    width: self.visible ? self.preferred-width : 0;
+                    text: root.controls[id].label;
+                    checked: root.controls[id].checked;
+                    enabled: root.controls[id].enabled;
+                    tip: "Display mode: " + root.controls[id].label;
+                    clicked => { root.click(id); }
+                }
+            }
+        }
+        ToolSep { }
+        ToolButton {
+            glyph: VGlyph.grid;
+            text: root.compact ? "" : "Grid";
+            tip: "Grid";
+            visible: root.controls[Ctl.grid].applies;
+            checked: root.controls[Ctl.grid].checked;
+            clicked => { root.click(Ctl.grid); }
+        }
+        ToolButton {
+            glyph: VGlyph.skeleton;
+            text: root.compact ? "" : "Skeleton";
+            tip: "Skeleton";
+            visible: root.controls[Ctl.skeleton].applies;
+            checked: root.controls[Ctl.skeleton].checked;
+            enabled: root.controls[Ctl.skeleton].enabled;
+            clicked => { root.click(Ctl.skeleton); }
+        }
+        Rectangle { horizontal-stretch: 1; }
+        ToolButton {
+            glyph: VGlyph.reset;
+            text: root.compact ? "" : "Reset view";
+            tip: "Reset the camera (double-click the view does the same)";
+            clicked => { root.click(Ctl.view-reset); }
+        }
+    }
+}
+
+// ---------------------------------------------------------------- timeline --
+
+// The scrub track: the playhead, a tick for every event (tall and filled when its
+// meaning is established, short and hollow when it is UNPROVEN) and a bar under
+// the line for what lasts (sequence steps, charge stages).
+component Track inherits Rectangle {
+    property <float> drag;
+    property <float> shown: touch.pressed ? root.drag : AnimView.position;
+    property <length> mid: 17px;
+    height: 30px;
+    min-width: 80px;
+    opacity: AnimView.has-clip ? 1 : 0.45;
+    accessible-role: slider;
+    accessible-label: "Playhead";
+    accessible-value: round(AnimView.position * 1000);
+    accessible-value-minimum: 0;
+    accessible-value-maximum: 1000;
+    Rectangle {
+        y: root.mid - 2px;
+        height: 4px;
+        border-radius: 2px;
+        background: Theme.hairline;
+        Rectangle {
+            x: 0;
+            width: parent.width * root.shown;
+            border-radius: 2px;
+            background: Theme.accent.with-alpha(0.6);
+        }
+    }
+    for m in AnimView.markers : Rectangle {
+        visible: m.span > 0;
+        x: m.pos * root.width;
+        y: root.mid + 5px;
+        width: max(3px, m.span * root.width - 1px);
+        height: 4px;
+        border-radius: 2px;
+        background: AnimView.kind-color(m.kind).with-alpha(0.55);
+    }
+    for m in AnimView.markers : Rectangle {
+        property <color> tone: AnimView.kind-color(m.kind);
+        visible: m.span == 0;
+        x: m.pos * (root.width - 7px);
+        y: m.proven ? 1px : 6px;
+        width: 7px;
+        height: root.mid - self.y + 2px;
+        opacity: m.outside ? 0.4 : 1;
+        Rectangle {
+            x: 3px;
+            y: 6px;
+            width: 1px;
+            height: parent.height - 6px;
+            background: parent.tone;
+        }
+        Rectangle {
+            y: 0;
+            width: 7px;
+            height: 7px;
+            border-radius: 3.5px;
+            border-width: 1px;
+            border-color: parent.tone;
+            background: m.proven ? parent.tone : Theme.panel;
+        }
+    }
+    Rectangle {
+        x: (root.width - 2px) * root.shown;
+        y: 2px;
+        width: 2px;
+        height: root.height - 4px;
+        border-radius: 1px;
+        background: Theme.text;
+    }
+    touch := TouchArea {
+        enabled: AnimView.has-clip;
+        pointer-event(e) => {
+            if e.kind == PointerEventKind.down {
+                root.drag = clamp(self.mouse-x / Math.max(1px, root.width), 0, 1);
+                AnimView.seek(root.drag, false);
+            }
+            if e.kind == PointerEventKind.up {
+                AnimView.seek(root.drag, true);
+            }
+        }
+        moved => {
+            root.drag = clamp(self.mouse-x / Math.max(1px, root.width), 0, 1);
+            AnimView.seek(root.drag, false);
+        }
+    }
+}
+
+// Under the 3D view: the transport, the track, and the events with their payloads.
+export component AnimTimeline inherits Rectangle {
+    property <int> shown-rows: min(AnimView.events.length, 5);
+    height: 46px + (AnimView.events.length > 0 ? 27px + root.shown-rows * 22px + 4px : 0px);
+    min-width: 0px;
+    clip: true;
+    background: Theme.panel;
+    Rectangle { y: 0; height: 1px; background: Theme.hairline; }
+    VerticalLayout {
+        HorizontalLayout {
+            height: 46px;
+            padding-left: 10px;
+            padding-right: 12px;
+            padding-top: 8px;
+            padding-bottom: 8px;
+            spacing: 4px;
+            ToolButton {
+                y: 1px;
+                glyph: AnimView.playing ? VGlyph.pause : VGlyph.play;
+                tip: AnimView.playing ? "Pause" : "Play";
+                checked: AnimView.playing;
+                enabled: AnimView.has-clip;
+                clicked => { AnimView.play-toggled(); }
+            }
+            ToolButton {
+                y: 1px;
+                glyph: VGlyph.stop;
+                tip: "Rest pose: no clip";
+                enabled: AnimView.has-clip;
+                clicked => { AnimView.rest-pose(); }
+            }
+            ToolButton {
+                y: 1px;
+                glyph: VGlyph.loop;
+                tip: "Loop";
+                checked: AnimView.loop;
+                clicked => { AnimView.loop-toggled(); }
+            }
+            ChoiceButton {
+                y: 1px;
+                width: 66px;
+                text: AnimView.speed-label;
+                tip: "Playback speed";
+                open(x, y) => { AnimView.speed-open(x, y); }
+            }
+            Rectangle { width: 6px; }
+            Track { horizontal-stretch: 1; }
+            Text {
+                width: 104px;
+                text: AnimView.time-label;
+                color: Theme.muted;
+                font-size: Theme.small;
+                font-family: "Consolas";
+                horizontal-alignment: right;
+                vertical-alignment: center;
+            }
+        }
+        if AnimView.events.length > 0 : Rectangle {
+            Rectangle { y: 0; height: 1px; background: Theme.hairline; }
+            VerticalLayout {
+                padding-top: 1px;
+                HorizontalLayout {
+                    height: 26px;
+                    padding-left: 12px;
+                    padding-right: 12px;
+                    spacing: 8px;
+                    Text {
+                        text: "Events  " + AnimView.events.length;
+                        color: Theme.text;
+                        font-size: Theme.small;
+                        font-weight: 600;
+                        vertical-alignment: center;
+                    }
+                    Text {
+                        horizontal-stretch: 1;
+                        text: AnimView.clip-name;
+                        color: Theme.muted;
+                        font-size: Theme.small;
+                        vertical-alignment: center;
+                        overflow: elide;
+                    }
+                    Text {
+                        text: "\u{25CF} read from the file     \u{25CB} meaning UNPROVEN";
+                        color: Theme.muted;
+                        font-size: 11px;
+                        vertical-alignment: center;
+                    }
+                }
+                Rectangle {
+                    height: root.shown-rows * 22px;
+                    flick := Flickable {
+                        content-height: AnimView.events.length * 22px;
+                        for e[i] in AnimView.events : Rectangle {
+                            y: i * 22px;
+                            height: 22px;
+                            background: i == AnimView.current-event ? Theme.selected : et.has-hover ? Theme.hover : transparent;
+                            accessible-role: list-item;
+                            accessible-label: e.time + ", " + e.kind + ", " + e.name + ", " + e.payload;
+                            accessible-action-default => { AnimView.event-clicked(i); }
+                            et := TouchArea { clicked => { AnimView.event-clicked(i); } }
+                            HorizontalLayout {
+                                padding-left: 12px;
+                                padding-right: 14px;
+                                spacing: 8px;
+                                Rectangle {
+                                    width: 7px;
+                                    Rectangle {
+                                        y: (parent.height - 7px) / 2;
+                                        width: 7px;
+                                        height: 7px;
+                                        border-radius: 3.5px;
+                                        border-width: 1px;
+                                        border-color: AnimView.kind-color(e.kind-id);
+                                        background: e.proven ? AnimView.kind-color(e.kind-id) : transparent;
+                                    }
+                                }
+                                Text { width: 58px; text: e.time; color: Theme.text; font-size: Theme.small; font-family: "Consolas"; horizontal-alignment: right; vertical-alignment: center; }
+                                Text { width: 96px; text: e.kind; color: Theme.muted; font-size: Theme.small; vertical-alignment: center; overflow: elide; }
+                                Text { width: 110px; text: e.name; color: Theme.text; font-size: Theme.small; vertical-alignment: center; overflow: elide; }
+                                Text { horizontal-stretch: 1; text: e.payload; color: Theme.muted; font-size: Theme.small; vertical-alignment: center; overflow: elide; }
+                            }
+                        }
+                    }
+                    ScrollThumb {
+                        x: parent.width - self.width - 1px;
+                        height: parent.height;
+                        content-y <=> flick.content-y;
+                        content-height: flick.content-height;
+                        visible-height: flick.height;
+                    }
+                }
+            }
+        }
+    }
+}
+
+// In place of the 3D view while there is no model to show the clip on.
+export component AnimCard inherits Rectangle {
+    background: Theme.bg;
+    VerticalLayout {
+        alignment: center;
+        spacing: 12px;
+        padding: 24px;
+        Text {
+            text: AnimView.busy ? "Loading" : "No model to play on";
+            color: Theme.text;
+            font-size: Theme.title;
+            font-weight: 600;
+            horizontal-alignment: center;
+        }
+        Text {
+            text: AnimView.status;
+            color: AnimView.status-is-error ? Theme.warning : Theme.muted;
+            font-size: Theme.body;
+            horizontal-alignment: center;
+            wrap: word-wrap;
+        }
+        HorizontalLayout {
+            alignment: center;
+            Rectangle {
+                visible: !AnimView.busy;
+                height: 30px;
+                width: pick.preferred-width + 24px;
+                border-radius: Theme.radius;
+                background: pt.has-hover ? Theme.accent.brighter(10%) : Theme.accent;
+                accessible-role: button;
+                accessible-label: "Pick a model";
+                accessible-action-default => { AnimView.host-open(self.absolute-position.x, self.absolute-position.y + self.height); }
+                pick := Text { text: "Pick a model\u{2026}"; color: #0b1020; font-size: Theme.body; font-weight: 600; horizontal-alignment: center; vertical-alignment: center; }
+                pt := TouchArea { clicked => { AnimView.host-open(parent.absolute-position.x, parent.absolute-position.y + parent.height); } }
+            }
+        }
+    }
+}
+
+// --------------------------------------------------------------- the lists --
+
+component ClipList inherits Rectangle {
+    property <length> row-h: 42px;
+    property <int> page: max(1, floor(list.visible-height / root.row-h) - 1);
+    function move-to(row: int) {
+        if AnimView.clips.length == 0 { return; }
+        AnimView.current-clip = clamp(row, 0, AnimView.clips.length - 1);
+        if AnimView.current-clip * root.row-h < -list.content-y {
+            list.content-y = -AnimView.current-clip * root.row-h;
+        } else if (AnimView.current-clip + 1) * root.row-h > -list.content-y + list.visible-height {
+            list.content-y = -((AnimView.current-clip + 1) * root.row-h - list.visible-height);
+        }
+        AnimView.clip-moved(AnimView.current-clip);
+    }
+    keys := FocusScope {
+        key-pressed(e) => {
+            if e.text == Key.UpArrow { root.move-to(AnimView.current-clip - 1); return accept; }
+            if e.text == Key.DownArrow { root.move-to(AnimView.current-clip + 1); return accept; }
+            if e.text == Key.PageUp { root.move-to(AnimView.current-clip - root.page); return accept; }
+            if e.text == Key.PageDown { root.move-to(AnimView.current-clip + root.page); return accept; }
+            if e.text == Key.Home { root.move-to(0); return accept; }
+            if e.text == Key.End { root.move-to(AnimView.clips.length - 1); return accept; }
+            if e.text == Key.Return { if AnimView.current-clip >= 0 { AnimView.clip-clicked(AnimView.current-clip); } return accept; }
+            if e.text == " " { AnimView.play-toggled(); return accept; }
+            reject
+        }
+        list := ListView {
+            vertical-scrollbar-policy: always-off;
+            horizontal-scrollbar-policy: always-off;
+            accessible-label: "Clips";
+            for clip[i] in AnimView.clips : Rectangle {
+                height: root.row-h;
+                background: i == AnimView.current-clip ? Theme.selected : touch.has-hover ? Theme.hover : transparent;
+                accessible-role: list-item;
+                accessible-label: clip.name + ", " + clip.length + ", " + clip.facts + ". " + clip.tip;
+                accessible-item-selected: i == AnimView.current-clip;
+                accessible-item-index: i;
+                accessible-action-default => { touch.clicked(); }
+                touch := TouchArea {
+                    clicked => {
+                        keys.focus();
+                        AnimView.current-clip = i;
+                        AnimView.clip-clicked(i);
+                    }
+                }
+                Rectangle {
+                    x: 0;
+                    width: 2px;
+                    background: i == AnimView.current-clip ? Theme.accent : transparent;
+                }
+                VerticalLayout {
+                    padding-left: 12px;
+                    padding-right: 14px;
+                    padding-top: 5px;
+                    padding-bottom: 5px;
+                    spacing: 1px;
+                    HorizontalLayout {
+                        spacing: 8px;
+                        Text {
+                            horizontal-stretch: 1;
+                            text: clip.name;
+                            color: Theme.text;
+                            font-size: Theme.body;
+                            vertical-alignment: center;
+                            overflow: elide;
+                        }
+                        Text {
+                            text: clip.length;
+                            color: i == AnimView.current-clip ? Theme.accent : Theme.muted;
+                            font-size: Theme.small;
+                            font-family: "Consolas";
+                            vertical-alignment: center;
+                        }
+                    }
+                    Text {
+                        text: clip.facts;
+                        color: Theme.muted;
+                        font-size: 11px;
+                        vertical-alignment: center;
+                        overflow: elide;
+                    }
+                }
+            }
+        }
+    }
+    Text {
+        visible: AnimView.clips.length == 0;
+        x: 16px;
+        width: parent.width - 32px;
+        text: AnimView.busy ? "Reading the file\u{2026}" : AnimView.clip-filter != "" ? "No clip matches the filter." : "No clips in this file.";
+        color: Theme.muted;
+        font-size: Theme.small;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+        wrap: word-wrap;
+    }
+    ScrollThumb {
+        x: parent.width - self.width - 1px;
+        height: parent.height;
+        content-y <=> list.content-y;
+        content-height: list.content-height;
+        visible-height: list.visible-height;
+    }
+}
+
+component GraphTree inherits Rectangle {
+    list := ListView {
+        vertical-scrollbar-policy: always-off;
+        horizontal-scrollbar-policy: always-off;
+        accessible-label: "Animation graph";
+        content-y <=> AnimView.graph-scroll-y;
+        for node[i] in AnimView.nodes : Rectangle {
+            height: Theme.row-h;
+            background: i == AnimView.current-node ? Theme.selected : touch.has-hover ? Theme.hover : transparent;
+            accessible-role: list-item;
+            accessible-label: node.text + ", " + node.detail;
+            accessible-item-selected: i == AnimView.current-node;
+            accessible-expandable: node.expandable;
+            accessible-expanded: node.expanded;
+            accessible-action-default => { AnimView.node-clicked(i); }
+            touch := TouchArea {
+                clicked => { AnimView.node-clicked(i); }
+                double-clicked => { if node.expandable && node.playable { AnimView.node-toggled(i); } }
+            }
+            Rectangle {
+                x: 0;
+                width: 2px;
+                background: i == AnimView.current-node ? Theme.accent : transparent;
+            }
+            HorizontalLayout {
+                padding-left: 6px + node.depth * 14px;
+                padding-right: 14px;
+                spacing: 4px;
+                Rectangle {
+                    width: 16px;
+                    Text {
+                        visible: node.expandable;
+                        text: node.expanded ? Glyph.chevron-down : Glyph.chevron-right;
+                        font-family: Theme.icons;
+                        font-size: 9px;
+                        color: chev.has-hover ? Theme.text : Theme.muted;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+                    chev := TouchArea {
+                        enabled: node.expandable;
+                        clicked => { AnimView.node-toggled(i); }
+                    }
+                }
+                Rectangle {
+                    width: 14px;
+                    Text {
+                        visible: node.playable;
+                        text: VGlyph.play;
+                        font-family: Theme.icons;
+                        font-size: 10px;
+                        color: i == AnimView.current-node ? Theme.accent : touch.has-hover ? Theme.text : Theme.muted;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+                }
+                Text {
+                    text: node.text;
+                    color: node.kind == 4 ? Theme.muted : node.jump ? Theme.accent : Theme.text;
+                    font-size: Theme.body;
+                    font-weight: node.kind == 0 || node.kind == 5 ? 600 : 400;
+                    vertical-alignment: center;
+                    overflow: elide;
+                }
+                Text {
+                    horizontal-stretch: 1;
+                    text: node.detail;
+                    color: Theme.muted;
+                    font-size: 11px;
+                    horizontal-alignment: right;
+                    vertical-alignment: center;
+                    overflow: elide;
+                }
+            }
+        }
+    }
+    Text {
+        visible: AnimView.nodes.length == 0;
+        x: 16px;
+        width: parent.width - 32px;
+        text: AnimView.busy ? "Reading the graph\u{2026}" : AnimView.graph-filter != "" ? "Nothing matches the filter." : "No machines in this file.";
+        color: Theme.muted;
+        font-size: Theme.small;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+        wrap: word-wrap;
+    }
+    ScrollThumb {
+        x: parent.width - self.width - 1px;
+        height: parent.height;
+        content-y <=> list.content-y;
+        content-height: list.content-height;
+        visible-height: list.visible-height;
+    }
+}
+
+// Beside the 3D view: which model plays, the filter, and the clips or the graph.
+export component AnimSide inherits Rectangle {
+    VerticalLayout {
+        VerticalLayout {
+            padding-left: 10px;
+            padding-right: 10px;
+            padding-top: 8px;
+            padding-bottom: 6px;
+            spacing: 6px;
+            HorizontalLayout {
+                spacing: 6px;
+                ChoiceButton {
+                    horizontal-stretch: 1;
+                    text: AnimView.host-label;
+                    placeholder: "No model";
+                    tip: "The model the clips play on";
+                    open(x, y) => { AnimView.host-open(x, y); }
+                }
+                if AnimView.kind == 2 : ChoiceButton {
+                    width: 104px;
+                    text: AnimView.stance;
+                    placeholder: "Stance";
+                    enabled: AnimView.has-stances;
+                    tip: "The stance the sequences are filled with";
+                    open(x, y) => { AnimView.stance-open(x, y); }
+                }
+            }
+            if AnimView.pick-open : HorizontalLayout {
+                spacing: 6px;
+                pick := IdInput {
+                    horizontal-stretch: 1;
+                    text <=> AnimView.pick-text;
+                    placeholder: AnimView.pick-placeholder;
+                    accepted(t) => { AnimView.pick-accepted(t); }
+                    cancelled => { AnimView.pick-open = false; }
+                    init => { self.focus-input(); }
+                }
+                ToolButton { text: "Use"; tip: "Show the clips on this model"; clicked => { AnimView.pick-accepted(AnimView.pick-text); } }
+                ToolButton { glyph: Glyph.dismiss; tip: "Close"; clicked => { AnimView.pick-open = false; } }
+            }
+            if AnimView.fit-label != "" : Text {
+                text: AnimView.fit-label;
+                color: AnimView.fit-poor ? Theme.warning : Theme.muted;
+                font-size: 11px;
+                overflow: elide;
+            }
+            if AnimView.kind == 2 : HorizontalLayout {
+                alignment: start;
+                Segments {
+                    labels: ["Machines", "Sequences"];
+                    current: AnimView.graph-mode;
+                    selected(i) => { AnimView.graph-mode-selected(i); }
+                }
+            }
+            if AnimView.kind == 1 : SearchBox {
+                height: 30px;
+                text <=> AnimView.clip-filter;
+                placeholder: "Filter clips";
+                edited(t) => { AnimView.clip-filter-edited(t); }
+            }
+            if AnimView.kind == 2 : SearchBox {
+                height: 30px;
+                text <=> AnimView.graph-filter;
+                placeholder: AnimView.graph-mode == 0 ? "Filter states" : "Filter sequences";
+                edited(t) => { AnimView.graph-filter-edited(t); }
+            }
+            Text {
+                text: AnimView.summary;
+                color: Theme.muted;
+                font-size: 11px;
+                overflow: elide;
+            }
+        }
+        Rectangle { height: 1px; background: Theme.hairline; }
+        if AnimView.kind == 1 : ClipList { vertical-stretch: 1; }
+        if AnimView.kind == 2 : GraphTree { vertical-stretch: 1; }
+        if AnimView.kind != 1 && AnimView.kind != 2 : Rectangle { vertical-stretch: 1; }
+        Rectangle { height: 1px; background: Theme.hairline; }
+        HorizontalLayout {
+            height: 34px;
+            padding-left: 12px;
+            padding-right: 8px;
+            spacing: 8px;
+            Text {
+                horizontal-stretch: 1;
+                text: AnimView.status;
+                color: AnimView.status-is-error ? Theme.warning : Theme.muted;
+                font-size: 11px;
+                vertical-alignment: center;
+                overflow: elide;
+            }
+            if AnimView.can-load-all : ToolButton {
+                y: 3px;
+                text: "Load every clip";
+                tip: "Load the whole model with every imported clip, as the classic window does (for the exports); takes seconds";
+                enabled: !AnimView.busy;
+                clicked => { AnimView.load-all(); }
+            }
+        }
+    }
+}

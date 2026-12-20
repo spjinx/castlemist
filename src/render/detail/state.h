@@ -7,6 +7,12 @@
 /// variables: one definition across the whole layer, declared next to the
 /// comments that explain it, with no separate definitions file to keep in sync.
 ///
+/// A second model view (castlemist/render/model_view.h) is the same renderer with
+/// another copy of this state swapped in. Every variable here that is not
+/// `constexpr` must therefore be named in detail/view_state.h, or two views would
+/// share it; tests/test_render_model_view.cpp reads this file and fails on one
+/// that is missing.
+///
 /// @warning Not a public header -- internal to `src/render/`. Anything outside
 ///          the layer must go through `castlemist/render/model_renderer.h`.
 
@@ -404,6 +410,9 @@ inline UINT g_giz_vert_cap = 0;
 
 inline GizmoMode g_gizmo_mode = GizmoMode::Translate;
 inline bool g_show_grid = true;
+// The grid as the floor of a model stood upright (model_view.h, set_grid_under_feet): the
+// XY plane at the model's largest z, instead of the XZ plane a radius under its centre.
+inline bool g_grid_under_feet = false;
 inline int  g_gizmo_hover = -1;     // hovered axis for highlight (-1 none)
 inline int  g_gizmo_axis = -1;      // axis being dragged (-1 idle)
 inline bool g_gizmo_dragging = false;
@@ -541,6 +550,12 @@ inline Vec3                            g_fxWindDir{0.94f, 0.33f, 0.10f}; // GW2_
 inline float                           g_fxWindGust = 1.0f;   // GW2_WIND; likewise
 inline LARGE_INTEGER                   g_fx_qpc_last{};
 inline bool                            g_fx_qpc_init = false;
+// The effects' playback state (particles.cpp; the Particle Browser drives it).
+inline uint64_t                        g_fxGeneration = 0;   // +1 per capture_effects (the browser keys its inspector on it)
+inline uint32_t                        g_fxSeed = 1;
+inline float                           g_fxSpeed = 1.0f;
+inline bool                            g_fxPaused = false;
+inline std::vector<bool>               g_fxSolo;   // per SimInput emitter; empty or mismatched = all drawn
 
 inline ComPtr<ID3D11VertexShader>      g_partVs;
 inline ComPtr<ID3D11PixelShader>       g_partPs;

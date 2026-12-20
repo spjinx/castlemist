@@ -46,6 +46,7 @@
 #include "castlemist/ui/hexview.h"
 #include "castlemist/ui/info_panel.h"
 #include "castlemist/ui/mft_listview.h"
+#include "castlemist/ui/shell_bridge.h"
 #include "castlemist/ui/splitter.h"
 #include "castlemist/ui/struct_tree.h"
 #include "castlemist/ui/texture_panel.h"
@@ -56,6 +57,8 @@ struct GroundOptions;
 } // namespace castlemist::exportgltf::sky
 
 namespace castlemist::ui {
+
+namespace shell { enum class WebDoc : int; }
 
 constexpr wchar_t kMainClassName[] = L"Gw2BrowserMain";
 constexpr wchar_t kPreviewClassName[] = L"Gw2PreviewSurface";
@@ -161,6 +164,8 @@ constexpr UINT_PTR ID_FILE_EXPORT_WORLD_MAP = 1017;  // Export World (Map)... (c
 constexpr UINT_PTR ID_FILE_EXPORT_GLTF_MODEL_ATLAS = 1018; // Export glTF... (single model, baked to a fresh UV atlas)
 constexpr UINT_PTR ID_FILE_EXPORT_VRCHAT_MODEL = 2185;     // Export for VRChat (Model)... (folder: glb, fbx, blend, Textures, materials.json)
 constexpr UINT_PTR ID_FILE_EXPORT_SKYBOX_MAP = 2186;       // Export Skybox (Map)... (folder: sky.json, <mode>/baked, <mode>/skybox)
+constexpr UINT_PTR ID_FILE_EXPORT_UNITY = 2187;            // Export to Unity project... (model or map, unity_export.h)
+constexpr UINT_PTR ID_FILE_UNITY_PROJECT = 2188;           // Choose Unity project...
 // Chat-link decoder popup controls.
 constexpr int ID_CL_INPUT = 2070;
 constexpr UINT_PTR ID_CL_DECODE = 2071;
@@ -172,6 +177,8 @@ constexpr UINT_PTR ID_CL_RESOLVE = 2076;
 constexpr UINT_PTR ID_CL_OPEN_ICON = 2077;
 constexpr UINT_PTR ID_CL_OPEN_MODEL = 2078;
 constexpr UINT_PTR ID_CL_REBUILD = 2080;
+constexpr int ID_CL_LABEL = 2068;   // "Paste a chat link" caption
+constexpr int ID_CL_STATUS = 2069;  // the status line under the readout
 
 // Character Ripper dialog (character_dialog.cpp) and its key manager (character_keys_dialog.cpp).
 constexpr UINT_PTR ID_CH_KEY_COMBO = 2150;
@@ -204,6 +211,7 @@ constexpr UINT_PTR ID_CH_HAIR_COLOR2 = 2175;
 constexpr UINT_PTR ID_CH_SAVE_LOOK = 2176;
 constexpr UINT_PTR ID_CH_EDIT_LOOK = 2177;  // opens the Look dialog
 constexpr UINT_PTR ID_CH_VRCHAT = 2178;     // Export for VRChat...
+constexpr UINT_PTR ID_CH_UNITY = 2179;      // Export to Unity...
 constexpr int ID_LISTVIEW = 2001;
 constexpr int ID_HEX_BEFORE = 2002;
 constexpr int ID_HEX_AFTER = 2003;
@@ -389,6 +397,8 @@ constexpr UINT_PTR ID_DS_KEYS = 2203;
 constexpr UINT_PTR ID_DS_REFRESH = 2204;
 constexpr UINT_PTR ID_DS_CLOSE = 2205;
 constexpr UINT_PTR ID_DS_SETUP = 2206;  // "Set up castlemist..."
+constexpr UINT_PTR ID_DS_INTRO = 2207;  // the line above the list
+constexpr UINT_PTR ID_DS_NOTE = 2208;   // the summary under it
 // The Set up castlemist window (setup_wizard.cpp): one run button per step, then the rest.
 constexpr UINT_PTR ID_SW_RUN_FIRST = 2250;  // 2250..2253: step 1..4's run / cancel button
 constexpr UINT_PTR ID_SW_BROWSE = 2254;     // step 1: pick the game folder
@@ -399,6 +409,15 @@ constexpr UINT_PTR ID_SW_NO_STARTUP = 2258; // "Don't open this at startup"
 constexpr UINT_PTR ID_SW_STATUS = 2259;     // Data status...
 constexpr UINT_PTR ID_SW_CLOSE = 2260;
 constexpr UINT_PTR ID_SW_LOCATIONS = 2261;
+// Its texts and progress bars. They take no clicks; the ids are how the browser shell's
+// window finds each one (castlemist/ui/shell_dialogs.h).
+constexpr UINT_PTR ID_SW_INTRO = 2262;
+constexpr UINT_PTR ID_SW_NOTE = 2263;            // what the last action did
+constexpr UINT_PTR ID_SW_BINK_NOTE = 2264;       // step 4: the Bink line
+constexpr UINT_PTR ID_SW_TITLE_FIRST = 2266;     // 2266..2269: step 1..4's title
+constexpr UINT_PTR ID_SW_STATE_FIRST = 2270;     // 2270..2273: its state (Done, Missing, ...)
+constexpr UINT_PTR ID_SW_DETAIL_FIRST = 2274;    // 2274..2277: what it found
+constexpr UINT_PTR ID_SW_PROGRESS_FIRST = 2278;  // 2279, 2280: step 2's and step 3's progress bar
 constexpr UINT_PTR TIMER_SW_REFRESH = 8;    // on the setup window: re-reads every step's state
 // Map window (map_window.cpp): its toolbar, surface, status line and warnings panel.
 constexpr UINT_PTR ID_MW_WALK = 2210;
@@ -424,6 +443,8 @@ constexpr UINT_PTR ID_MW_FOLIAGE_ALL = 2227;
 constexpr UINT_PTR ID_MW_SKY_APPROX = 2228;
 /// The Map window's In-game shading toggle (docs/research/map-game-look-plan.md).
 constexpr UINT_PTR ID_MW_INGAME = 2229;
+/// The Map window's Fog toggle (WorldMaterialSettings::fog; kept in HKCU as MapWindowFog).
+constexpr UINT_PTR ID_MW_FOG = 2230;
 /// Map window timers (on the map window, not the main one): the 16 ms frame
 /// pump and the ~4 Hz status line.
 constexpr UINT_PTR TIMER_MW_FRAME = 6;
@@ -566,7 +587,17 @@ inline ExtractDone settle_extract_result(PreviewRequest& request, uint64_t gener
 
 struct AppState {
     Gw2Dat data_gw2;
-    ExtractedEntry current_entry;
+    std::shared_ptr<ExtractedEntry> current_entry_owner = std::make_shared<ExtractedEntry>();
+    std::optional<shell::WebDoc> current_web_kind;
+
+    ExtractedEntry& current_entry() { return *current_entry_owner; }
+    const ExtractedEntry& current_entry() const { return *current_entry_owner; }
+
+    void set_current_entry(ExtractedEntry&& entry) {
+        if (current_entry_owner.use_count() == 1) *current_entry_owner = std::move(entry);
+        else current_entry_owner = std::make_shared<ExtractedEntry>(std::move(entry));
+        current_web_kind.reset();
+    }
     uint32_t current_mft_index = 0;
     /// Armor dye channels the viewer bakes into armor's rebuilt atlas. Kept
     /// across models, like a wardrobe's dye pick.
@@ -600,6 +631,7 @@ struct AppState {
     std::vector<uint64_t> index_usize;
     std::unordered_map<uint32_t, std::wstring> index_asset_paths;  // model baseId -> developer path
     bool has_loaded_entry = false; // current_entry reflects a *completed* extraction, safe to export
+    std::wstring loose_path;       // the file current_entry came from, when it is not an archive entry
 
     // Its generation is bumped on every new selection (and on opening a new archive);
     // a background result is only applied if its snapshot still matches it when it
@@ -780,6 +812,12 @@ struct AppState {
     int  gizmo_hover_axis = -1;        // last hovered handle (for highlight)
 
     // Layout ratios (0..1) of available space; scale sanely on window resize.
+    /// The window is the browser shell's embedded preview pane (shell_bridge.h): a child
+    /// of the shell's window, laid out without its list column and status strip.
+    bool embedded = false;
+    /// Embedded and bare (shell_controls.h, set_bare): no viewer toolbars and no info
+    /// column either; the viewer surface fills the window. The shell draws the controls.
+    bool bare = false;
     double list_width_ratio = 0.22;
     double info_width_ratio = 0.18;
     // cntc content-browser sizing (resizable via its own splitters): total width of
@@ -820,6 +858,9 @@ struct AppState {
 };
 
 inline AppState* g_app = nullptr;
+/// Set by shell::start_core around the classic window's creation: WM_CREATE copies it
+/// into AppState::embedded.
+inline bool g_start_embedded = false;
 
 inline HFONT g_ui_font = nullptr;   // Segoe UI, applied to every control
 inline HFONT g_ui_font_bold = nullptr;
@@ -1084,6 +1125,8 @@ void do_export(HWND hwnd, bool export_compressed);
 void do_export_gltf_model(HWND hwnd);
 void do_export_gltf_model_atlas(HWND hwnd);
 void do_export_world_map(HWND hwnd);
+/// Export to Unity project... on a map (unity_export.h): the world export into the project.
+void do_export_unity_world(HWND hwnd);
 void on_gltf_export_done(HWND hwnd);
 void on_world_export_done(HWND hwnd, LPARAM lparam);
 bool world_export_running();
@@ -1105,12 +1148,17 @@ bool wait_skybox_export(int ms);
 /// Modal preview of the bake's below-horizon fill; false when cancelled.
 bool run_sky_ground_preview(HWND owner, const castlemist::exportgltf::sky::SkyInputs& in,
                             castlemist::exportgltf::sky::GroundOptions& ground);
+/// The same preview in the browser shell's own popup: returns at once, and @p then
+/// runs with (accepted, ground) once it is answered. @p in must outlive this call only.
+void begin_sky_ground_preview(HWND owner, const castlemist::exportgltf::sky::SkyInputs& in,
+                              std::function<void(bool, const castlemist::exportgltf::sky::GroundOptions&)> then);
 void do_save_model_texture(HWND hwnd, uint32_t fileId);
 std::string combo_sel(HWND combo);
 /// Refilters the list from the search box and the Type / Container / Content / Era / Seen
 /// combos. Selects no row and opens nothing (mft::set_filter): only a click loads an entry.
 void apply_filters();
 void do_open_loose_file(HWND hwnd);
+bool open_loose_file_path(HWND hwnd, const wchar_t* path);
 void do_build_index(HWND hwnd);
 /// do_build_index without its dialogs: indexes @p dat_path into @p out_path on a worker.
 /// @p open_when_done opens the new index without asking. False when a build already runs.
@@ -1447,6 +1495,9 @@ struct BakeSelectResult {
     std::set<uint32_t> selected;    ///< ModelMaterialCPU::index values to bake; the rest export plain.
 };
 BakeSelectResult show_bake_select_dialog(HWND owner, const ModelPreview& model);
+/// The same question in the browser shell's own popup: returns at once, and
+/// @p then runs with the answer once it is given (castlemist/ui/shell_popups.h).
+void begin_bake_select(HWND owner, const ModelPreview& model, std::function<void(BakeSelectResult)> then);
 
 // ---- texture_gallery.cpp -- View > Texture Gallery
 /// Opens (or raises) the gallery; needs the index and the dat. @p preset
@@ -1545,6 +1596,18 @@ HWND star_view_create(HWND parent);
 void star_view_set_entry(const StarFieldPreview* sf);
 
 // ---- window_proc.cpp -- the menu and the three window procedures
+// application.cpp: the classic startup, in parts the browser shell shares (shell_bridge.cpp).
+/// Theme, fonts, the Bink DLL, setup paths, common controls, OLE and the window classes.
+void prepare_process(HINSTANCE instance);
+/// `castlemist.exe [<Gw2.dat>] [<baseId>]`.
+void apply_command_line(HWND hwnd);
+/// The index autoload, the data-status check, the setup offer and the gallery and
+/// particle hooks, once the window shows.
+void startup_autoload(HWND hwnd, bool mapwin_hook);
+/// After the message loop: joins the workers, then returns @p exit_code (or ends the
+/// process when one cannot be joined).
+int shutdown_tail(int exit_code);
+
 HMENU build_menu();
 LRESULT CALLBACK PreviewWndProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam);
 LRESULT CALLBACK ModelWndProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam);

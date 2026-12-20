@@ -395,7 +395,7 @@ Also add tools/world/profile_audit_report.py, which writes per-field agreement b
 
 ### WP06: Terrain-project transfer framework (MapTransfer) with contributor interface; props, merged meshes and colliders as the first contributor
 
-**Goal:** One way to carry a GW2Porting map into C:/UnityProjects/2019WorldUDON-Migrated with no Castlemist Editor scripts installed there. The pieces are: an inventory, a target profile, an automatic keep test, nested prefabs, GUID closure, a copier with a manifest, a bridge-run placement snippet, verification, and a transfer report. It replaces xfer2.cs, xextra.cs, deps.cs, kit_copy3.py, place.cs and kit_sync.py.
+**Goal:** One way to carry a GW2Porting map into the owner's VRChat world project with no Castlemist Editor scripts installed there. The pieces are: an inventory, a target profile, an automatic keep test, nested prefabs, GUID closure, a copier with a manifest, a bridge-run placement snippet, verification, and a transfer report. It replaces xfer2.cs, xextra.cs, deps.cs, kit_copy3.py, place.cs and kit_sync.py.
 
 **Depends on:** WP03. Re-export: False. Game-data research: False.
 

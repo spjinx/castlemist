@@ -4,6 +4,7 @@
 
 #pragma once
 
+#include <array>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -69,7 +70,7 @@ struct ExtractedEntry {
     /// Callers do not need to know the source format:
     /// @code
     /// castlemist::gfx::set_texture(e.preview_dxgi_format, e.preview_width, e.preview_height,
-    ///                     e.preview_pitch, e.preview_pixels.data());
+    ///                     e.preview_pitch, e.preview_pixels.data(), e.preview_pixels.size());
     /// @endcode
     /// ATEX-family textures and PNG/JPEG/BMP/WebP are fully decoded to RGBA8888
     /// (`preview_dxgi_format == DXGI_FORMAT_R8G8B8A8_UNORM`); a passthrough
@@ -265,6 +266,10 @@ bool decode_texture_full(Gw2Dat& dat, uint32_t file_id, ModelTextureCPU& out, in
 ///        unrelated texture next door. SIZE_MAX for an unknown fileId.
 size_t texture_entry(Gw2Dat& dat, uint32_t file_id, bool full);
 
+/// Classify a failed texture read. A valid archive entry that could not be read
+/// or decoded has reason DecodeFailed.
+castlemist::extract::MissingTextureReason missing_texture_reason(Gw2Dat& dat, uint32_t fileId);
+
 /// @brief Decode a texture once for a capped cache.
 ///
 /// Takes the reduced member of the full/reduced pair (independent of
@@ -293,6 +298,11 @@ struct ModelLoadOptions {
     ///        mipCount is exact for single-mip entries and otherwise the full chain
     ///        count for the size (the mip table is not read).
     bool decodeTextures = true;
+    /// @brief false = the file's own clips only: its animation imports are listed
+    ///        (ModelPreview::animationImports) and not opened. The animation viewer
+    ///        loads a host this way and fetches single clips (anim_view.h); a
+    ///        skeleton file with 70 imports otherwise costs seconds to open.
+    bool resolveAnimImports = true;
 };
 
 /// @brief As the bool overload, with explicit options.
@@ -311,6 +321,25 @@ std::shared_ptr<ModelPreview> load_model_by_fileid(Gw2Dat& dat, uint32_t file_id
 /// none: `constArray` is empty on the test maps). Null when the AMAT does not
 /// load or has no usable colour effect. Thread-safe like load_model_by_fileid.
 std::shared_ptr<const GameMaterial> trace_terrain_game_material(Gw2Dat& dat, uint32_t amatFileId, size_t positions);
+
+/// @brief An env water preset's game shaders (PackMapEnvDataWater
+///        `materialFilename`, e.g. AMAT 187551), traced positionally like
+///        trace_terrain_game_material: a material sampler's `gameTex` is the
+///        position in the preset's `textureFilenames` (0 .. @p positions - 1);
+///        the engine targets (reflection role 46, scene depth 35, scene colour
+///        36, env cube 33, shadow map 37) keep `gameTex` -1, their stand-in
+///        `global` and their `engineRole`.
+///
+/// The preset's constants (@p constantTokens with @p constantValues, as stored)
+/// bind by uniform name, then by the picked shaders' own constant tokens (the
+/// shore and specular constants `spclr`, `shrclr`, `wtrshr`, ... pair with
+/// `SpecularCp`, `ShoreColor`, `ShoreDepth`, ... only that way). The
+/// `wtrprm*` / `wtrclr*` constants are stored zero and filled by the client
+/// per frame; the renderer writes them. Null when the AMAT does not load or has
+/// no usable colour effect. Thread-safe like load_model_by_fileid.
+std::shared_ptr<const GameMaterial> trace_water_game_material(Gw2Dat& dat, uint32_t amatFileId, size_t positions,
+                                                              const std::vector<uint32_t>& constantTokens,
+                                                              const std::vector<std::array<float, 4>>& constantValues);
 bool texture_full_res();              ///< Current preference.
 /// @}
 

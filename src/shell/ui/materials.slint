@@ -1,0 +1,1420 @@
+// The shell's Materials window. The classic one is Dear ImGui in a D3D11 window
+// of its own and has no controls to read, so this window draws from a snapshot of
+// the same session (castlemist/ui/shell_materials.h, MaterialsView) that C++
+// copies in ten times a second and after every action, and each element calls
+// the function that does what the classic control of the same name does.
+//
+// The layout is the classic window's: a toolbar, the model's material slots and
+// the inspector of the selected one on the left, the browser of every material
+// and texture seen this session on the right, a status line below. A material or
+// a texture is assigned as there: pick a slot and double-click a cell, or drag
+// the cell onto the slot.
+//
+// materials_controls() names the element that stands for each classic control
+// (mt-save, mt-slot, ...); tests/test_ui_shell_popups.cpp checks every one is here.
+
+import { Theme, Glyph } from "theme.slint";
+import { Slider } from "viewer.slint";
+import { PButton, PField, PCombo, PScroll } from "popup_widgets.slint";
+
+export struct MtSlot {
+    index: int,          // GameMaterial::index
+    label: string,
+    ok: bool,            // it has a usable game shader
+    selected: bool,
+    edited: bool,
+    targeted: bool,      // the browser assigns to it
+    has-thumb: bool,
+    thumb: image,
+}
+
+export struct MtShader {
+    kind: int,           // 0 a caption, 1 Default effect, 2 Blended effect, 3 an AMAT
+    label: string,
+    amat: int,
+    checked: bool,
+    enabled: bool,
+}
+
+export struct MtTexture {
+    slot: int,
+    role: string,
+    detail: string,
+    kind: int,           // 0 a texture, 1 the armor atlas, 2 none
+    edited: bool,
+    targeted: bool,
+    has-thumb: bool,
+    thumb: image,
+}
+
+export struct MtProperty {
+    key: string,
+    name: string,
+    tip: string,
+    x: float,
+    y: float,
+    z: float,
+    w: float,
+    colour: bool,        // shown as a colour
+    edited: bool,
+}
+
+export struct MtCell {
+    id: int,             // materials: the library row; textures: the file id
+    label: string,
+    tip: string,
+    picked: bool,
+    has-thumb: bool,
+    thumb: image,
+}
+
+// A thumbnail, or its empty frame while it is not drawn yet.
+component MtThumb inherits Rectangle {
+    in property <image> source;
+    in property <bool> has;
+    border-radius: 4px;
+    clip: true;
+    background: root.has ? transparent : Theme.raised;
+    if root.has : Image {
+        width: parent.width;
+        height: parent.height;
+        source: root.source;
+        image-fit: contain;
+    }
+}
+
+// A section header: a click folds the section.
+component MtHead inherits Rectangle {
+    in property <string> title;
+    in property <string> note;
+    in-out property <bool> open: true;
+    height: 30px;
+    border-radius: 4px;
+    background: touch.has-hover ? Theme.hover : transparent;
+    accessible-role: button;
+    accessible-label: root.title;
+    accessible-expanded: root.open;
+    accessible-action-default => { root.open = !root.open; }
+    HorizontalLayout {
+        padding-left: 6px;
+        padding-right: 8px;
+        spacing: 7px;
+        Text {
+            text: root.open ? Glyph.chevron-down : Glyph.chevron-right;
+            font-family: Theme.icons;
+            font-size: 8px;
+            color: Theme.muted;
+            vertical-alignment: center;
+        }
+        Text {
+            horizontal-stretch: 1;
+            text: root.title;
+            color: Theme.text;
+            font-size: Theme.body;
+            font-weight: 600;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+        Text {
+            text: root.note;
+            color: Theme.muted;
+            font-size: Theme.small;
+            vertical-alignment: center;
+        }
+    }
+    touch := TouchArea {
+        clicked => { root.open = !root.open; }
+    }
+}
+
+// One number of a constant: drag it sideways to scrub, double-click to type.
+component MtNumber inherits Rectangle {
+    in property <float> value;
+    in property <float> speed: 0.005;
+    in property <string> label;
+    callback changed(float, bool);     // the value, and whether the edit is over
+    callback context(length, length);  // a right click, in the window
+    property <bool> typing;
+    property <float> start;
+    property <float> live;
+    property <length> press-x;
+    property <bool> scrubbing;
+    height: 24px;
+    min-width: 30px;
+    horizontal-stretch: 1;
+    border-radius: 4px;
+    border-width: 1px;
+    border-color: root.typing ? Theme.accent : touch.has-hover ? Theme.hairline.brighter(30%) : Theme.hairline;
+    background: root.typing ? Theme.bg : Theme.raised;
+    clip: true;
+    accessible-role: spinbox;
+    accessible-label: root.label;
+    accessible-value: root.value;
+    function commit() {
+        if root.typing {
+            root.typing = false;
+            if input.text.is-float() {
+                root.changed(input.text.to-float(), true);
+            }
+        }
+    }
+    Text {
+        visible: !root.typing;
+        text: round(root.value * 1000) / 1000;
+        color: Theme.text;
+        font-size: Theme.small;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+        overflow: elide;
+    }
+    touch := TouchArea {
+        enabled: !root.typing;
+        mouse-cursor: MouseCursor.ew-resize;
+        pointer-event(e) => {
+            if e.kind == PointerEventKind.down && e.button == PointerEventButton.left {
+                root.start = root.value;
+                root.live = root.value;
+                root.press-x = self.mouse-x;
+                root.scrubbing = false;
+            }
+            if e.kind == PointerEventKind.up && e.button == PointerEventButton.left && root.scrubbing {
+                root.scrubbing = false;
+                root.changed(root.live, true);
+            }
+            if e.kind == PointerEventKind.down && e.button == PointerEventButton.right {
+                root.context(root.absolute-position.x + self.mouse-x, root.absolute-position.y + self.mouse-y);
+            }
+        }
+        moved => {
+            if self.pressed {
+                if abs((self.mouse-x - root.press-x) / 1px) > 2 {
+                    root.scrubbing = true;
+                }
+                if root.scrubbing {
+                    root.live = root.start + (self.mouse-x - root.press-x) / 1px * root.speed;
+                    root.changed(root.live, false);
+                }
+            }
+        }
+        double-clicked => {
+            root.typing = true;
+            input.text = round(root.value * 100000) / 100000;
+            input.focus();
+            input.select-all();
+        }
+    }
+    input := TextInput {
+        accessible-role: none;
+        x: 4px;
+        width: parent.width - 8px;
+        visible: root.typing;
+        enabled: root.typing;
+        color: Theme.text;
+        font-size: Theme.small;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+        selection-background-color: Theme.accent.with-alpha(0.35);
+        selection-foreground-color: Theme.text;
+        accepted => { root.commit(); }
+        key-pressed(e) => {
+            if e.text == Key.Escape {
+                root.typing = false;
+                return accept;
+            }
+            return reject;
+        }
+        changed has-focus => {
+            if !self.has-focus {
+                root.commit();
+            }
+        }
+    }
+}
+
+// A line of a menu or of the Shader list.
+component MtMenuItem inherits Rectangle {
+    in property <string> text;
+    in property <bool> checked;
+    in property <bool> enabled: true;
+    callback picked;
+    height: 26px;
+    border-radius: 4px;
+    background: touch.has-hover && root.enabled ? Theme.selected : transparent;
+    opacity: root.enabled ? 1 : 0.45;
+    accessible-role: list-item;
+    accessible-label: root.text;
+    accessible-action-default => { if root.enabled { root.picked(); } }
+    Text {
+        x: 8px;
+        width: 14px;
+        text: root.checked ? "\u{E73E}" : "";
+        font-family: Theme.icons;
+        font-size: 10px;
+        color: Theme.accent;
+        vertical-alignment: center;
+    }
+    Text {
+        x: 28px;
+        width: parent.width - 36px;
+        text: root.text;
+        color: Theme.text;
+        font-size: Theme.body;
+        vertical-alignment: center;
+        overflow: elide;
+    }
+    touch := TouchArea {
+        enabled: root.enabled;
+        clicked => { root.picked(); }
+    }
+}
+
+// The colour of a constant: saturation and value in the square, hue and alpha below.
+component MtColourEditor inherits Rectangle {
+    in-out property <float> hue;       // 0..360
+    in-out property <float> sat;
+    in-out property <float> val;
+    in-out property <float> alpha;
+    callback changed(bool);            // the edit is over
+    width: 216px;
+    height: 190px;
+    sv := Rectangle {
+        x: 12px;
+        y: 12px;
+        width: 192px;
+        height: 116px;
+        border-radius: 3px;
+        clip: true;
+        Rectangle { background: hsv(root.hue, 1, 1); }
+        Rectangle { background: @linear-gradient(90deg, #ffffffff 0%, #ffffff00 100%); }
+        Rectangle { background: @linear-gradient(180deg, #00000000 0%, #000000ff 100%); }
+        Rectangle {
+            x: root.sat * parent.width - 6px;
+            y: (1 - root.val) * parent.height - 6px;
+            width: 12px;
+            height: 12px;
+            border-radius: 6px;
+            border-width: 2px;
+            border-color: white;
+        }
+        TouchArea {
+            pointer-event(e) => {
+                if e.kind == PointerEventKind.down && e.button == PointerEventButton.left {
+                    root.sat = clamp(self.mouse-x / self.width, 0, 1);
+                    root.val = 1 - clamp(self.mouse-y / self.height, 0, 1);
+                    root.changed(false);
+                }
+                if e.kind == PointerEventKind.up && e.button == PointerEventButton.left {
+                    root.changed(true);
+                }
+            }
+            moved => {
+                if self.pressed {
+                    root.sat = clamp(self.mouse-x / self.width, 0, 1);
+                    root.val = 1 - clamp(self.mouse-y / self.height, 0, 1);
+                    root.changed(false);
+                }
+            }
+        }
+    }
+    Rectangle {
+        x: 12px;
+        y: 138px;
+        width: 192px;
+        height: 14px;
+        border-radius: 3px;
+        background: @linear-gradient(90deg, #ff0000 0%, #ffff00 16.67%, #00ff00 33.33%, #00ffff 50%, #0000ff 66.67%, #ff00ff 83.33%, #ff0000 100%);
+        accessible-role: slider;
+        accessible-label: "Hue";
+        accessible-value: root.hue;
+        Rectangle {
+            x: root.hue / 360 * parent.width - 2px;
+            y: -2px;
+            width: 4px;
+            height: 18px;
+            border-radius: 2px;
+            background: white;
+            border-width: 1px;
+            border-color: #00000088;
+        }
+        TouchArea {
+            pointer-event(e) => {
+                if e.kind == PointerEventKind.down && e.button == PointerEventButton.left {
+                    root.hue = clamp(self.mouse-x / self.width, 0, 1) * 360;
+                    root.changed(false);
+                }
+                if e.kind == PointerEventKind.up && e.button == PointerEventButton.left {
+                    root.changed(true);
+                }
+            }
+            moved => {
+                if self.pressed {
+                    root.hue = clamp(self.mouse-x / self.width, 0, 1) * 360;
+                    root.changed(false);
+                }
+            }
+        }
+    }
+    Rectangle {
+        x: 12px;
+        y: 162px;
+        width: 192px;
+        height: 14px;
+        border-radius: 3px;
+        border-width: 1px;
+        border-color: Theme.hairline;
+        background: @linear-gradient(90deg, #00000000 0%, hsv(root.hue, root.sat, max(root.val, 0.3)) 100%);
+        accessible-role: slider;
+        accessible-label: "Alpha";
+        accessible-value: root.alpha;
+        Rectangle {
+            x: clamp(root.alpha, 0, 1) * parent.width - 2px;
+            y: -2px;
+            width: 4px;
+            height: 18px;
+            border-radius: 2px;
+            background: white;
+            border-width: 1px;
+            border-color: #00000088;
+        }
+        TouchArea {
+            pointer-event(e) => {
+                if e.kind == PointerEventKind.down && e.button == PointerEventButton.left {
+                    root.alpha = clamp(self.mouse-x / self.width, 0, 1);
+                    root.changed(false);
+                }
+                if e.kind == PointerEventKind.up && e.button == PointerEventButton.left {
+                    root.changed(true);
+                }
+            }
+            moved => {
+                if self.pressed {
+                    root.alpha = clamp(self.mouse-x / self.width, 0, 1);
+                    root.changed(false);
+                }
+            }
+        }
+    }
+}
+
+export component MaterialsPopup inherits Window {
+    in property <string> caption: "Materials";
+    // Toolbar
+    in property <string> model;
+    in property <bool> offer-shader-mode;
+    // Mesh Renderer
+    in property <string> slots-note;
+    in property <string> slots-note2;
+    in property <[MtSlot]> slots;
+    // Inspector
+    in property <bool> inspector;
+    in property <string> inspector-title;
+    in property <bool> has-preview;
+    in property <image> preview;
+    in property <string> shader;
+    in property <[MtShader]> shaders;
+    in property <string> origin;
+    in property <bool> no-shader;
+    in property <bool> can-revert-shader;
+    in property <bool> can-reset;
+    in property <[MtTexture]> textures;
+    in property <[MtProperty]> properties;
+    in property <[string]> engine-inputs;
+    // Browser
+    in property <string> banner;
+    in property <int> tab;             // 0 materials, 1 textures
+    in property <int> scope;
+    in property <int> thumb: 76;
+    in property <[MtCell]> cells;
+    in property <string> cells-note;
+    // Status line
+    in property <string> status;
+    in property <bool> status-warning;
+    // The cells on show (their previews are drawn first).
+    out property <int> first-visible: max(0, floor(-grid-scroll.content-y / mt-grid.cell-h)) * mt-grid.cols;
+    out property <int> visible-count: (ceil(grid-scroll.height / mt-grid.cell-h) + 1) * mt-grid.cols;
+
+    callback tool(int);                // 0 Show in Shader mode, 1 Save, 2 Load, 3 Reset all
+    callback slot-clicked(int);        // GameMaterial::index
+    callback slot-pick(int);
+    callback shader-picked(int, int);  // kind, amat
+    callback amat-use(string);
+    callback revert-shader;
+    callback reset-material;
+    callback texture-clicked(int);     // slot
+    callback texture-revert(int);
+    callback value-changed(string, float, float, float, float, bool);
+    callback value-revert(string);
+    callback value-show-as(string, bool);   // the uniform's name; as a colour
+    callback banner-cancel;
+    callback tab-picked(int);
+    callback search-edited(string);
+    callback size-moved(int);
+    callback scope-picked(int);
+    callback add-model(string);
+    callback add-texture(string);
+    callback cell-clicked(int);
+    callback cell-activated(int);
+    callback dropped(int, int, int, int);   // tab, cell id, GameMaterial::index, texture slot
+    callback close-popup;
+    public function load() {
+        mt-search.text = "";
+        grid-scroll.content-y = 0;
+    }
+
+    // A cell on its way to a slot.
+    property <bool> dragging;
+    property <int> drag-id;
+    property <string> drag-label;
+    property <image> drag-thumb;
+    property <bool> drag-has-thumb;
+    property <length> drag-x;
+    property <length> drag-y;
+    property <bool> drag-over-left: root.dragging
+        && root.drag-x >= mt-left.absolute-position.x && root.drag-x < mt-left.absolute-position.x + mt-left.width
+        && root.drag-y >= mt-left.absolute-position.y && root.drag-y < mt-left.absolute-position.y + mt-left.height;
+    // The slot row, or the texture row, under it: rows are one height, so the place says which.
+    property <bool> slots-shown: mt-slots-head.open;
+    property <bool> inspector-shown: root.inspector && mt-inspector-head.open;
+    property <bool> textures-shown: root.inspector-shown && mt-textures-head.open;
+    property <int> drop-slot: root.drag-over-left && root.tab == 0 && root.slots-shown
+        && root.drag-y >= slots-col.absolute-position.y
+        && floor((root.drag-y - slots-col.absolute-position.y) / 40px) < root.slots.length
+        ? floor((root.drag-y - slots-col.absolute-position.y) / 40px) : -1;
+    property <int> drop-texture: root.drag-over-left && root.tab == 1 && root.textures-shown
+        && root.drag-y >= tex-col.absolute-position.y
+        && floor((root.drag-y - tex-col.absolute-position.y) / 64px) < root.textures.length
+        ? floor((root.drag-y - tex-col.absolute-position.y) / 64px) : -1;
+    function finish-drag() {
+        if root.dragging {
+            root.dragging = false;
+            if root.drop-slot >= 0 {
+                root.dropped(0, root.drag-id, root.slots[root.drop-slot].index, -1);
+            } else if root.drop-texture >= 0 {
+                root.dropped(1, root.drag-id, 0, root.textures[root.drop-texture].slot);
+            }
+        }
+    }
+
+    // What the pointer is on, said in the status line (the classic window's tooltips).
+    property <string> hint;
+    // The constant its menu or its colour editor is open for.
+    property <MtProperty> menu-for;
+    property <length> menu-x;
+    property <length> menu-y;
+    property <string> colour-key;
+    property <length> colour-x;
+    property <length> colour-y;
+    property <float> ed-hue;
+    property <float> ed-sat;
+    property <float> ed-val;
+    property <float> ed-alpha;
+    pure function channel(n: float, h: float, s: float, v: float) -> float {
+        v - v * s * max(0, min(min(mod(n + h / 60, 6), 4 - mod(n + h / 60, 6)), 1))
+    }
+    function open-colour(p: MtProperty, x: length, y: length) {
+        root.colour-key = p.key;
+        root.ed-hue = rgb(clamp(p.x, 0, 1) * 255, clamp(p.y, 0, 1) * 255, clamp(p.z, 0, 1) * 255).to-hsv().hue;
+        root.ed-sat = rgb(clamp(p.x, 0, 1) * 255, clamp(p.y, 0, 1) * 255, clamp(p.z, 0, 1) * 255).to-hsv().saturation;
+        root.ed-val = rgb(clamp(p.x, 0, 1) * 255, clamp(p.y, 0, 1) * 255, clamp(p.z, 0, 1) * 255).to-hsv().value;
+        root.ed-alpha = p.w;
+        root.colour-x = min(x, root.width - 228px);
+        root.colour-y = min(y, root.height - 204px);
+        colour-popup.show();
+    }
+    function open-menu(p: MtProperty, x: length, y: length) {
+        root.menu-for = p;
+        root.menu-x = min(x, root.width - 196px);
+        root.menu-y = min(y, root.height - 96px);
+        mt-value-menu.show();
+    }
+
+    title: root.caption;
+    preferred-width: 1180px;
+    preferred-height: 780px;
+    min-width: 860px;
+    min-height: 480px;
+    background: Theme.bg;
+    default-font-family: Theme.font;
+    default-font-size: Theme.body;
+    forward-focus: keys;
+
+    keys := FocusScope {
+        key-pressed(e) => {
+            if e.text == Key.Escape {
+                root.banner-cancel();
+                return accept;
+            }
+            return reject;
+        }
+        VerticalLayout {
+            // Toolbar
+            Rectangle {
+                height: 46px;
+                background: Theme.panel;
+                HorizontalLayout {
+                    padding-left: 16px;
+                    padding-right: 14px;
+                    padding-top: 8px;
+                    padding-bottom: 8px;
+                    spacing: 8px;
+                    Text {
+                        text: "Materials";
+                        color: Theme.text;
+                        font-size: Theme.title;
+                        font-weight: 600;
+                        vertical-alignment: center;
+                    }
+                    Text {
+                        text: root.model;
+                        color: Theme.muted;
+                        font-size: Theme.body;
+                        vertical-alignment: center;
+                    }
+                    if root.offer-shader-mode : mt-shader-mode := PButton {
+                        text: "Show in Shader mode";
+                        clicked => { root.tool(0); }
+                    }
+                    Rectangle { horizontal-stretch: 1; }
+                    mt-save := PButton {
+                        text: "Save...";
+                        clicked => { root.tool(1); }
+                    }
+                    mt-load := PButton {
+                        text: "Load...";
+                        clicked => { root.tool(2); }
+                    }
+                    mt-reset-all := PButton {
+                        text: "Reset all";
+                        clicked => { root.tool(3); }
+                    }
+                }
+                Rectangle { y: parent.height - 1px; height: 1px; background: Theme.hairline; }
+            }
+
+            HorizontalLayout {
+                vertical-stretch: 1;
+                // The slots and the inspector
+                mt-left := Rectangle {
+                    // 47 % of the window, as the classic one, and never under 400 px.
+                    horizontal-stretch: 47;
+                    min-width: 400px;
+                    preferred-width: 470px;
+                    background: Theme.bg;
+                    left-scroll := PScroll {
+                        width: parent.width;
+                        height: parent.height;
+                        content-height: left-col.preferred-height + 12px;
+                        left-col := VerticalLayout {
+                            width: parent.width - 12px;
+                            padding-left: 10px;
+                            padding-right: 4px;
+                            padding-top: 8px;
+                            alignment: start;
+                            spacing: 2px;
+                            mt-slots-head := MtHead {
+                                title: "Mesh Renderer";
+                                note: root.slots.length > 0 ? "Materials   Size  " + root.slots.length : "";
+                            }
+                            if mt-slots-head.open && root.slots.length == 0 : VerticalLayout {
+                                padding-left: 22px;
+                                padding-bottom: 8px;
+                                spacing: 4px;
+                                Text { text: root.slots-note; color: Theme.muted; wrap: word-wrap; }
+                                if root.slots-note2 != "" : Text { text: root.slots-note2; color: Theme.muted; font-size: Theme.small; wrap: word-wrap; }
+                            }
+                            slots-col := VerticalLayout {
+                                for s[i] in root.slots : mt-slot := Rectangle {
+                                    height: root.slots-shown ? 40px : 0px;
+                                    visible: root.slots-shown;
+                                    clip: true;
+                                    HorizontalLayout {
+                                        height: 40px;
+                                        spacing: 4px;
+                                        Rectangle {
+                                            horizontal-stretch: 1;
+                                            border-radius: 5px;
+                                            background: s.selected ? Theme.selected : slot-touch.has-hover ? Theme.hover : transparent;
+                                            accessible-role: list-item;
+                                            accessible-label: s.label;
+                                            accessible-item-selected: s.selected;
+                                            accessible-action-default => { root.slot-clicked(s.index); }
+                                            slot-touch := TouchArea {
+                                                clicked => { root.slot-clicked(s.index); }
+                                            }
+                                            // The bar that marks an edited material.
+                                            if s.edited : Rectangle {
+                                                x: 0;
+                                                y: 6px;
+                                                width: 3px;
+                                                height: parent.height - 12px;
+                                                border-radius: 1.5px;
+                                                background: Theme.accent;
+                                            }
+                                            Text {
+                                                x: 10px;
+                                                width: 22px;
+                                                text: i;
+                                                color: Theme.muted;
+                                                font-size: Theme.small;
+                                                vertical-alignment: center;
+                                            }
+                                            MtThumb {
+                                                x: 34px;
+                                                y: 4px;
+                                                width: 32px;
+                                                height: 32px;
+                                                source: s.thumb;
+                                                has: s.has-thumb;
+                                            }
+                                            Text {
+                                                x: 76px;
+                                                width: parent.width - 84px;
+                                                text: s.label;
+                                                color: s.ok ? Theme.text : Theme.muted;
+                                                vertical-alignment: center;
+                                                overflow: elide;
+                                            }
+                                            // A material dragged from the browser lands here.
+                                            mt-slot-drop := Rectangle {
+                                                visible: root.drop-slot == i;
+                                                border-radius: 5px;
+                                                border-width: 2px;
+                                                border-color: Theme.accent;
+                                                background: Theme.selected;
+                                            }
+                                        }
+                                        Rectangle {
+                                            width: 30px;
+                                        mt-slot-pick := Rectangle {
+                                            y: 5px;
+                                            height: 30px;
+                                            border-radius: 15px;
+                                            border-width: 1px;
+                                            border-color: s.targeted ? Theme.accent : Theme.hairline;
+                                            background: s.targeted ? Theme.accent.with-alpha(0.6) : pick-touch.has-hover ? Theme.raised.brighter(10%) : Theme.raised;
+                                            accessible-role: button;
+                                            accessible-label: "Pick a material for this slot in the browser";
+                                            accessible-action-default => { root.slot-pick(s.index); }
+                                            // The object picker's mark: a ring and its centre.
+                                            Rectangle {
+                                                x: (parent.width - 12px) / 2;
+                                                y: (parent.height - 12px) / 2;
+                                                width: 12px;
+                                                height: 12px;
+                                                border-radius: 6px;
+                                                border-width: 1.5px;
+                                                border-color: s.targeted ? Theme.bg : Theme.muted;
+                                                Rectangle {
+                                                    x: 4px;
+                                                    y: 4px;
+                                                    width: 4px;
+                                                    height: 4px;
+                                                    border-radius: 2px;
+                                                    background: s.targeted ? Theme.bg : Theme.muted;
+                                                }
+                                            }
+                                            pick-touch := TouchArea {
+                                                clicked => { root.slot-pick(s.index); }
+                                                changed has-hover => {
+                                                    root.hint = self.has-hover ? "Pick a material for this slot in the browser" : "";
+                                                }
+                                            }
+                                        }
+                                        }
+                                    }
+                                }
+                            }
+
+                            // The inspector of the selected slot
+                            if root.inspector : Rectangle { height: 8px; }
+                            mt-inspector-head := MtHead {
+                                visible: root.inspector;
+                                height: root.inspector ? 30px : 0px;
+                                title: root.inspector-title;
+                            }
+                            if root.inspector && mt-inspector-head.open : HorizontalLayout {
+                                padding-left: 8px;
+                                padding-top: 4px;
+                                padding-bottom: 6px;
+                                spacing: 12px;
+                                MtThumb {
+                                    width: 72px;
+                                    height: 72px;
+                                    source: root.preview;
+                                    has: root.has-preview;
+                                }
+                                VerticalLayout {
+                                    horizontal-stretch: 1;
+                                    alignment: start;
+                                    spacing: 6px;
+                                    HorizontalLayout {
+                                        spacing: 8px;
+                                        height: 30px;
+                                        Text { width: 52px; text: "Shader"; color: Theme.muted; vertical-alignment: center; }
+                                        mt-shader := Rectangle {
+                                            horizontal-stretch: 1;
+                                            border-radius: Theme.radius;
+                                            border-width: 1px;
+                                            border-color: shader-touch.has-hover ? Theme.hairline.brighter(25%) : Theme.hairline;
+                                            background: Theme.raised;
+                                            accessible-role: combobox;
+                                            accessible-label: "Shader";
+                                            accessible-value: root.shader;
+                                            accessible-action-default => { shader-popup.show(); }
+                                            HorizontalLayout {
+                                                padding-left: 9px;
+                                                padding-right: 8px;
+                                                spacing: 6px;
+                                                Text {
+                                                    horizontal-stretch: 1;
+                                                    text: root.shader;
+                                                    color: Theme.text;
+                                                    vertical-alignment: center;
+                                                    overflow: elide;
+                                                }
+                                                Text { text: Glyph.chevron-down; font-family: Theme.icons; font-size: 8px; color: Theme.muted; vertical-alignment: center; }
+                                            }
+                                            shader-touch := TouchArea {
+                                                clicked => { shader-popup.show(); }
+                                            }
+                                            shader-popup := PopupWindow {
+                                                x: 0;
+                                                y: parent.height + 2px;
+                                                width: max(parent.width, 260px);
+                                                close-policy: PopupClosePolicy.close-on-click-outside;
+                                                Rectangle {
+                                                    background: Theme.panel;
+                                                    border-radius: Theme.radius;
+                                                    border-width: 1px;
+                                                    border-color: Theme.hairline.brighter(30%);
+                                                    drop-shadow-blur: 12px;
+                                                    drop-shadow-color: #00000066;
+                                                    VerticalLayout {
+                                                        padding: 5px;
+                                                        spacing: 1px;
+                                                        PScroll {
+                                                            height: min(300px, root.shaders.length * 27px);
+                                                            content-height: root.shaders.length * 27px;
+                                                            for sh[i] in root.shaders : Rectangle {
+                                                                y: i * 27px;
+                                                                width: parent.width - 12px;
+                                                                height: 26px;
+                                                                if sh.kind == 0 : Text {
+                                                                    x: 8px;
+                                                                    text: sh.label;
+                                                                    color: Theme.muted;
+                                                                    font-size: Theme.small;
+                                                                    vertical-alignment: center;
+                                                                }
+                                                                if sh.kind != 0 : mt-shader-item := MtMenuItem {
+                                                                    text: sh.label;
+                                                                    checked: sh.checked;
+                                                                    enabled: sh.enabled;
+                                                                    picked => {
+                                                                        shader-popup.close();
+                                                                        root.shader-picked(sh.kind, sh.amat);
+                                                                    }
+                                                                }
+                                                            }
+                                                        }
+                                                        Rectangle { height: 9px; Rectangle { y: 4px; height: 1px; background: Theme.hairline; } }
+                                                        HorizontalLayout {
+                                                            spacing: 6px;
+                                                            mt-amat := PField {
+                                                                horizontal-stretch: 1;
+                                                                placeholder: "AMAT file id";
+                                                                numeric: true;
+                                                                accepted(t) => {
+                                                                    shader-popup.close();
+                                                                    root.amat-use(t);
+                                                                }
+                                                            }
+                                                            mt-amat-use := PButton {
+                                                                text: "Use";
+                                                                clicked => {
+                                                                    shader-popup.close();
+                                                                    root.amat-use(mt-amat.text);
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                    Text { text: root.origin; color: Theme.muted; font-size: Theme.small; }
+                                    if root.no-shader : Text {
+                                        text: "No usable game shader: drawn with the reconstruction.";
+                                        color: Theme.warning;
+                                        font-size: Theme.small;
+                                        wrap: word-wrap;
+                                    }
+                                    HorizontalLayout {
+                                        alignment: start;
+                                        spacing: 6px;
+                                        if root.can-revert-shader : mt-revert-shader := PButton {
+                                            height: 26px;
+                                            text: "Revert shader";
+                                            clicked => { root.revert-shader(); }
+                                        }
+                                        if !root.can-revert-shader && root.can-reset : mt-reset-material := PButton {
+                                            height: 26px;
+                                            text: "Reset material";
+                                            clicked => { root.reset-material(); }
+                                        }
+                                    }
+                                }
+                            }
+
+                            // Textures
+                            mt-textures-head := MtHead {
+                                visible: root.inspector && mt-inspector-head.open;
+                                height: self.visible ? 30px : 0px;
+                                title: "Textures";
+                            }
+                            tex-col := VerticalLayout {
+                                padding-left: 8px;
+                                for t[i] in root.textures : Rectangle {
+                                    height: root.textures-shown ? 64px : 0px;
+                                    visible: root.textures-shown;
+                                    if t.edited : Rectangle {
+                                        x: -6px;
+                                        y: 4px;
+                                        width: 3px;
+                                        height: 56px;
+                                        border-radius: 1.5px;
+                                        background: Theme.accent;
+                                    }
+                                    // The slot: a click makes it what the browser assigns to.
+                                    mt-texture := Rectangle {
+                                        x: 0;
+                                        y: 4px;
+                                        width: 56px;
+                                        height: 56px;
+                                        border-radius: 5px;
+                                        border-width: t.targeted ? 2px : 1px;
+                                        border-color: t.targeted ? Theme.accent : tex-touch.has-hover ? Theme.muted : Theme.hairline;
+                                        background: Theme.raised;
+                                        clip: true;
+                                        accessible-role: button;
+                                        accessible-label: t.role + ", slot " + t.slot;
+                                        accessible-action-default => { root.texture-clicked(t.slot); }
+                                        if t.kind == 0 : MtThumb {
+                                            x: 2px;
+                                            y: 2px;
+                                            width: 52px;
+                                            height: 52px;
+                                            source: t.thumb;
+                                            has: t.has-thumb;
+                                        }
+                                        if t.kind != 0 : Text {
+                                            text: t.kind == 1 ? "atlas" : "none";
+                                            color: Theme.muted;
+                                            font-size: Theme.small;
+                                            horizontal-alignment: center;
+                                            vertical-alignment: center;
+                                        }
+                                        tex-touch := TouchArea {
+                                            clicked => { root.texture-clicked(t.slot); }
+                                            changed has-hover => {
+                                                root.hint = self.has-hover
+                                                    ? "Slot " + t.slot + ": click, then double-click a texture in the browser, or drop one here" : "";
+                                            }
+                                        }
+                                    }
+                                    Text {
+                                        x: 68px;
+                                        y: 8px;
+                                        width: parent.width - 76px;
+                                        text: t.role;
+                                        color: Theme.text;
+                                        font-weight: t.edited ? 600 : 400;
+                                        overflow: elide;
+                                    }
+                                    Text {
+                                        x: 68px;
+                                        y: 28px;
+                                        width: parent.width - (t.edited ? 150px : 76px);
+                                        text: t.detail;
+                                        color: Theme.muted;
+                                        font-size: Theme.small;
+                                        overflow: elide;
+                                    }
+                                    if t.edited : mt-revert := PButton {
+                                        x: parent.width - 74px;
+                                        y: 22px;
+                                        width: 66px;
+                                        height: 24px;
+                                        text: "Revert";
+                                        clicked => { root.texture-revert(t.slot); }
+                                    }
+                                    // A texture dragged from the browser lands here.
+                                    mt-texture-drop := Rectangle {
+                                        visible: root.drop-texture == i;
+                                        y: 2px;
+                                        height: 60px;
+                                        border-radius: 5px;
+                                        border-width: 2px;
+                                        border-color: Theme.accent;
+                                        background: Theme.selected;
+                                    }
+                                }
+                            }
+                            if root.textures-shown && root.textures.length == 0 : HorizontalLayout {
+                                padding-left: 22px;
+                                Text { text: "This shader samples no material textures."; color: Theme.muted; }
+                            }
+
+                            // Properties
+                            mt-properties-head := MtHead {
+                                visible: root.inspector && mt-inspector-head.open;
+                                height: self.visible ? 30px : 0px;
+                                title: "Properties";
+                            }
+                            if root.inspector && mt-inspector-head.open && mt-properties-head.open : mt-properties := VerticalLayout {
+                                padding-left: 8px;
+                                spacing: 3px;
+                                if root.properties.length == 0 : Text {
+                                    text: "This shader has no material constants.";
+                                    color: Theme.muted;
+                                }
+                                for p in root.properties : prow := Rectangle {
+                                    height: 26px;
+                                    property <float> drag-speed: 0.005 * max(1, max(max(abs(p.x), abs(p.y)), max(abs(p.z), abs(p.w))));
+                                    if p.edited : Rectangle {
+                                        x: -6px;
+                                        y: 2px;
+                                        width: 3px;
+                                        height: 22px;
+                                        border-radius: 1.5px;
+                                        background: Theme.accent;
+                                    }
+                                    Rectangle {
+                                        x: 0;
+                                        width: 120px;
+                                        Text {
+                                            width: parent.width;
+                                            text: p.key;
+                                            color: Theme.text;
+                                            font-size: Theme.small;
+                                            font-weight: p.edited ? 600 : 400;
+                                            vertical-alignment: center;
+                                            overflow: elide;
+                                        }
+                                        name-touch := TouchArea {
+                                            changed has-hover => { root.hint = self.has-hover ? p.tip : ""; }
+                                            pointer-event(e) => {
+                                                if e.kind == PointerEventKind.down && e.button == PointerEventButton.right {
+                                                    root.open-menu(p, self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y);
+                                                }
+                                            }
+                                        }
+                                    }
+                                    mt-value := HorizontalLayout {
+                                        x: 124px;
+                                        width: parent.width - 124px;
+                                        spacing: 4px;
+                                        padding-top: 1px;
+                                        padding-bottom: 1px;
+                                        if p.colour : Rectangle {
+                                            width: 40px;
+                                            border-radius: 4px;
+                                            border-width: 1px;
+                                            border-color: swatch-touch.has-hover ? Theme.muted : Theme.hairline;
+                                            background: rgb(clamp(p.x, 0, 1) * 255, clamp(p.y, 0, 1) * 255, clamp(p.z, 0, 1) * 255);
+                                            accessible-role: button;
+                                            accessible-label: p.key + " colour";
+                                            swatch-touch := TouchArea {
+                                                pointer-event(e) => {
+                                                    if e.kind == PointerEventKind.up && e.button == PointerEventButton.left {
+                                                        root.open-colour(p, self.absolute-position.x, self.absolute-position.y + self.height + 4px);
+                                                    }
+                                                    if e.kind == PointerEventKind.down && e.button == PointerEventButton.right {
+                                                        root.open-menu(p, self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y);
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        MtNumber {
+                                            value: p.x;
+                                            speed: prow.drag-speed;
+                                            label: p.key + (p.colour ? " red" : " x");
+                                            changed(v, done) => { root.value-changed(p.key, v, p.y, p.z, p.w, done); }
+                                            context(x, y) => { root.open-menu(p, x, y); }
+                                        }
+                                        MtNumber {
+                                            value: p.y;
+                                            speed: prow.drag-speed;
+                                            label: p.key + (p.colour ? " green" : " y");
+                                            changed(v, done) => { root.value-changed(p.key, p.x, v, p.z, p.w, done); }
+                                            context(x, y) => { root.open-menu(p, x, y); }
+                                        }
+                                        MtNumber {
+                                            value: p.z;
+                                            speed: prow.drag-speed;
+                                            label: p.key + (p.colour ? " blue" : " z");
+                                            changed(v, done) => { root.value-changed(p.key, p.x, p.y, v, p.w, done); }
+                                            context(x, y) => { root.open-menu(p, x, y); }
+                                        }
+                                        MtNumber {
+                                            value: p.w;
+                                            speed: prow.drag-speed;
+                                            label: p.key + (p.colour ? " alpha" : " w");
+                                            changed(v, done) => { root.value-changed(p.key, p.x, p.y, p.z, v, done); }
+                                            context(x, y) => { root.open-menu(p, x, y); }
+                                        }
+                                    }
+                                }
+                                Text {
+                                    text: "Drag a value to scrub it, double-click to type; right-click for more.";
+                                    color: Theme.muted;
+                                    font-size: Theme.small;
+                                    wrap: word-wrap;
+                                }
+                            }
+
+                            // Engine inputs
+                            mt-engine-head := MtHead {
+                                visible: root.inspector && mt-inspector-head.open && root.engine-inputs.length > 0;
+                                height: self.visible ? 30px : 0px;
+                                title: "Engine inputs";
+                                open: false;
+                            }
+                            if mt-engine-head.visible && mt-engine-head.open : VerticalLayout {
+                                padding-left: 22px;
+                                spacing: 3px;
+                                for line in root.engine-inputs : Text { text: line; color: Theme.muted; font-size: Theme.small; }
+                                Text { text: "Filled by the engine; the viewer binds stand-ins."; color: Theme.muted; font-size: Theme.small; }
+                            }
+                        }
+                    }
+                }
+                Rectangle { width: 1px; background: Theme.hairline; }
+
+                // The browser
+                mt-right := Rectangle {
+                    horizontal-stretch: 53;
+                    min-width: 320px;
+                    preferred-width: 530px;
+                    background: Theme.panel;
+                    VerticalLayout {
+                        padding: 10px;
+                        spacing: 8px;
+                        if root.banner != "" : mt-banner := Rectangle {
+                            height: 38px;
+                            border-radius: Theme.radius;
+                            border-width: 1px;
+                            border-color: Theme.accent.with-alpha(0.5);
+                            background: Theme.accent.with-alpha(0.22);
+                            HorizontalLayout {
+                                padding-left: 10px;
+                                padding-right: 5px;
+                                padding-top: 5px;
+                                padding-bottom: 5px;
+                                spacing: 8px;
+                                Text {
+                                    horizontal-stretch: 1;
+                                    text: root.banner;
+                                    color: Theme.text;
+                                    vertical-alignment: center;
+                                    overflow: elide;
+                                }
+                                mt-banner-cancel := PButton {
+                                    height: 26px;
+                                    text: "Cancel";
+                                    clicked => { root.banner-cancel(); }
+                                }
+                            }
+                        }
+                        mt-tabs := HorizontalLayout {
+                            height: 30px;
+                            alignment: start;
+                            spacing: 4px;
+                            for name[i] in ["Materials", "Textures"] : mt-tab := Rectangle {
+                                width: tab-text.preferred-width + 28px;
+                                border-radius: Theme.radius;
+                                background: root.tab == i ? Theme.selected : tab-touch.has-hover ? Theme.hover : transparent;
+                                accessible-role: AccessibleRole.tab;
+                                accessible-label: name;
+                                accessible-action-default => { root.tab-picked(i); }
+                                tab-text := Text {
+                                    text: name;
+                                    color: root.tab == i ? Theme.accent : Theme.text;
+                                    font-weight: root.tab == i ? 600 : 400;
+                                    horizontal-alignment: center;
+                                    vertical-alignment: center;
+                                }
+                                Rectangle {
+                                    visible: root.tab == i;
+                                    x: 10px;
+                                    y: parent.height - 2px;
+                                    width: parent.width - 20px;
+                                    height: 2px;
+                                    border-radius: 1px;
+                                    background: Theme.accent;
+                                }
+                                tab-touch := TouchArea {
+                                    clicked => { root.tab-picked(i); }
+                                }
+                            }
+                        }
+                        HorizontalLayout {
+                            height: 30px;
+                            spacing: 10px;
+                            mt-search := PField {
+                                horizontal-stretch: 1;
+                                placeholder: root.tab == 0 ? "Search name, model or AMAT" : "Search file id or format";
+                                label: "Search";
+                                edited(t) => { root.search-edited(t); }
+                            }
+                            Rectangle {
+                                width: 96px;
+                                mt-size := Slider {
+                                    y: 4px;
+                                    width: parent.width;
+                                    value: root.thumb - 48;
+                                    max: 92;
+                                    tip: "Thumbnail size";
+                                    moved(v, done) => { root.size-moved(v + 48); }
+                                }
+                            }
+                        }
+                        HorizontalLayout {
+                            height: 30px;
+                            spacing: 8px;
+                            alignment: start;
+                            if root.tab == 0 : HorizontalLayout {
+                                spacing: 8px;
+                                mt-scope := PCombo {
+                                    width: 150px;
+                                    items: ["All materials", "This model", "Other models"];
+                                    current: root.scope;
+                                    label: "Which materials";
+                                    selected(n) => { root.scope-picked(n); }
+                                }
+                                mt-model-id := PField {
+                                    width: 130px;
+                                    placeholder: "model file id";
+                                    numeric: true;
+                                    accepted(t) => { root.add-model(t); }
+                                }
+                                mt-add-model := PButton {
+                                    text: "Add model";
+                                    clicked => { root.add-model(mt-model-id.text); }
+                                }
+                            }
+                            if root.tab == 1 : HorizontalLayout {
+                                spacing: 8px;
+                                mt-texture-id := PField {
+                                    width: 130px;
+                                    placeholder: "texture file id";
+                                    numeric: true;
+                                    accepted(t) => { root.add-texture(t); }
+                                }
+                                mt-add-texture := PButton {
+                                    text: "Add texture";
+                                    clicked => { root.add-texture(mt-texture-id.text); }
+                                }
+                            }
+                        }
+                        mt-grid := Rectangle {
+                            vertical-stretch: 1;
+                            border-radius: Theme.radius;
+                            border-width: 1px;
+                            border-color: Theme.hairline;
+                            background: Theme.bg;
+                            clip: true;
+                            property <length> cell-w: root.thumb * 1px + 10px;
+                            property <length> cell-h: root.thumb * 1px + 30px;
+                            property <int> cols: max(1, floor((self.width - 18px) / self.cell-w));
+                            grid-scroll := PScroll {
+                                x: 1px;
+                                y: 1px;
+                                width: parent.width - 2px;
+                                height: parent.height - 2px;
+                                content-height: ceil(root.cells.length / mt-grid.cols) * mt-grid.cell-h + 8px;
+                                for c[i] in root.cells : mt-cell := Rectangle {
+                                    x: 4px + mod(i, mt-grid.cols) * mt-grid.cell-w;
+                                    y: 4px + floor(i / mt-grid.cols) * mt-grid.cell-h;
+                                    width: mt-grid.cell-w - 2px;
+                                    height: mt-grid.cell-h - 2px;
+                                    border-radius: 5px;
+                                    border-width: c.picked ? 1px : 0px;
+                                    border-color: Theme.accent;
+                                    background: c.picked ? Theme.selected : cell-touch.has-hover ? Theme.hover : transparent;
+                                    property <length> press-x;
+                                    property <length> press-y;
+                                    accessible-role: list-item;
+                                    accessible-label: c.tip;
+                                    accessible-item-selected: c.picked;
+                                    accessible-action-default => { root.cell-activated(c.id); }
+                                    MtThumb {
+                                        x: 4px;
+                                        y: 4px;
+                                        width: root.thumb * 1px;
+                                        height: root.thumb * 1px;
+                                        source: c.thumb;
+                                        has: c.has-thumb;
+                                    }
+                                    Text {
+                                        y: root.thumb * 1px + 6px;
+                                        width: parent.width;
+                                        height: 18px;
+                                        text: c.label;
+                                        color: Theme.text;
+                                        font-size: Theme.small;
+                                        horizontal-alignment: center;
+                                        overflow: elide;
+                                    }
+                                    cell-touch := TouchArea {
+                                        pointer-event(e) => {
+                                            if e.kind == PointerEventKind.down && e.button == PointerEventButton.left {
+                                                mt-cell.press-x = self.mouse-x;
+                                                mt-cell.press-y = self.mouse-y;
+                                                root.cell-clicked(c.id);
+                                            }
+                                            if e.kind == PointerEventKind.up && e.button == PointerEventButton.left {
+                                                root.finish-drag();
+                                            }
+                                        }
+                                        moved => {
+                                            if self.pressed && !root.dragging
+                                                && (abs((self.mouse-x - mt-cell.press-x) / 1px) > 5 || abs((self.mouse-y - mt-cell.press-y) / 1px) > 5) {
+                                                root.drag-id = c.id;
+                                                root.drag-label = c.label;
+                                                root.drag-thumb = c.thumb;
+                                                root.drag-has-thumb = c.has-thumb;
+                                                root.dragging = true;
+                                            }
+                                            if root.dragging {
+                                                root.drag-x = self.absolute-position.x + self.mouse-x;
+                                                root.drag-y = self.absolute-position.y + self.mouse-y;
+                                            }
+                                        }
+                                        double-clicked => { root.cell-activated(c.id); }
+                                        changed has-hover => {
+                                            root.hint = self.has-hover && !root.dragging ? c.tip : "";
+                                        }
+                                    }
+                                }
+                            }
+                            if root.cells.length == 0 : Text {
+                                text: root.cells-note;
+                                color: Theme.muted;
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Status line
+            Rectangle {
+                height: 32px;
+                background: Theme.panel;
+                Rectangle { y: 0; height: 1px; background: Theme.hairline; }
+                Text {
+                    x: 14px;
+                    width: parent.width - 28px;
+                    text: root.status-warning ? root.status : root.hint != "" ? root.hint : root.status;
+                    color: root.status-warning ? Theme.warning : Theme.muted;
+                    font-size: Theme.small;
+                    vertical-alignment: center;
+                    overflow: elide;
+                }
+            }
+        }
+    }
+
+    // A constant's context menu.
+    mt-value-menu := PopupWindow {
+        x: root.menu-x;
+        y: root.menu-y;
+        width: 184px;
+        Rectangle {
+            background: Theme.panel;
+            border-radius: Theme.radius;
+            border-width: 1px;
+            border-color: Theme.hairline.brighter(30%);
+            drop-shadow-blur: 12px;
+            drop-shadow-color: #00000066;
+            VerticalLayout {
+                padding: 4px;
+                mt-revert-item := MtMenuItem {
+                    text: "Revert";
+                    enabled: root.menu-for.edited;
+                    picked => { root.value-revert(root.menu-for.key); }
+                }
+                mt-show-colour := MtMenuItem {
+                    text: "Show as colour";
+                    checked: root.menu-for.colour;
+                    picked => { root.value-show-as(root.menu-for.name, true); }
+                }
+                mt-show-numbers := MtMenuItem {
+                    text: "Show as numbers";
+                    checked: !root.menu-for.colour;
+                    picked => { root.value-show-as(root.menu-for.name, false); }
+                }
+            }
+        }
+    }
+
+    // A colour constant's editor.
+    colour-popup := PopupWindow {
+        x: root.colour-x;
+        y: root.colour-y;
+        width: 216px;
+        height: 190px;
+        close-policy: PopupClosePolicy.close-on-click-outside;
+        Rectangle {
+            background: Theme.panel;
+            border-radius: Theme.radius;
+            border-width: 1px;
+            border-color: Theme.hairline.brighter(30%);
+            drop-shadow-blur: 12px;
+            drop-shadow-color: #00000066;
+            colour-editor := MtColourEditor {
+                hue <=> root.ed-hue;
+                sat <=> root.ed-sat;
+                val <=> root.ed-val;
+                alpha <=> root.ed-alpha;
+                changed(done) => {
+                    root.value-changed(root.colour-key,
+                        root.channel(5, self.hue, self.sat, self.val),
+                        root.channel(3, self.hue, self.sat, self.val),
+                        root.channel(1, self.hue, self.sat, self.val),
+                        self.alpha, done);
+                }
+            }
+        }
+    }
+
+    // The cell being dragged, under the pointer.
+    if root.dragging : Rectangle {
+        x: root.drag-x + 12px;
+        y: root.drag-y + 10px;
+        width: max(64px, drag-text.preferred-width + 16px);
+        height: 76px;
+        border-radius: Theme.radius;
+        border-width: 1px;
+        border-color: Theme.accent;
+        background: Theme.panel;
+        drop-shadow-blur: 10px;
+        drop-shadow-color: #00000066;
+        MtThumb {
+            x: (parent.width - 48px) / 2;
+            y: 6px;
+            width: 48px;
+            height: 48px;
+            source: root.drag-thumb;
+            has: root.drag-has-thumb;
+        }
+        drag-text := Text {
+            y: 56px;
+            width: parent.width;
+            text: root.drag-label;
+            color: Theme.text;
+            font-size: Theme.small;
+            horizontal-alignment: center;
+        }
+    }
+}

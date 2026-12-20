@@ -38,7 +38,15 @@ namespace Castlemist.Avatar
         // already drops the sub-millimetre position jitter, so the defaults are small enough)
         const float RotError = 0.5f, PosError = 0.5f, ScaleError = 0.5f, AudioQuality = 0.4f;
         static readonly string[] DetailHints = { "Normal", "Packed", "GlowColor", "BaseColor" };
+#if CASTLEMIST_VRCFURY
+        // The owner's warclaw clips and sounds (GW2Mount, which needs VRCFury). Skipped when those files are not there.
         static readonly string[] AnimFbx = { GW2Mount.MountFbx, GW2Mount.RiderFbx };
+        const string MountFbx = GW2Mount.MountFbx, MountSoundDir = GW2Mount.SoundDir;
+#else
+        // 2026-12-19: without VRCFury GW2Mount does not compile, so there are no mount files to compress.
+        static readonly string[] AnimFbx = new string[0];
+        const string MountFbx = null, MountSoundDir = null;
+#endif
 
         [MenuItem("Castlemist/Avatar/Compress Selected Avatar for Upload")]
         static void CompressSelected()
@@ -169,7 +177,7 @@ namespace Castlemist.Avatar
                     if (mi.animationScaleError != ScaleError) { mi.animationScaleError = ScaleError; changed = true; }
                     // the project's DreadScripts post-processor turns any reimported FBX with Armature bones Humanoid; the mount
                     // must stay GENERIC (its clips are bone clips -- Humanoid turned them into 134 muscle curves, 2026-11-09)
-                    bool generic = fbx == GW2Mount.MountFbx;
+                    bool generic = fbx == MountFbx;
                     if (generic && mi.animationType != ModelImporterAnimationType.Generic) { mi.animationType = ModelImporterAnimationType.Generic; changed = true; }
                     if (changed) { mi.SaveAndReimport(); anim++; }
                     if (generic && mi.animationType != ModelImporterAnimationType.Generic) { mi.animationType = ModelImporterAnimationType.Generic; mi.SaveAndReimport(); notes.Add("mount FBX set back to Generic after the reimport"); }
@@ -179,8 +187,8 @@ namespace Castlemist.Avatar
                 // ---- audio
                 var clips = new HashSet<string>();
                 foreach (var au in avatar.GetComponentsInChildren<AudioSource>(true)) if (au.clip) clips.Add(AssetDatabase.GetAssetPath(au.clip));
-                if (AssetDatabase.IsValidFolder(GW2Mount.SoundDir))
-                    foreach (var g in AssetDatabase.FindAssets("t:AudioClip", new[] { GW2Mount.SoundDir })) clips.Add(AssetDatabase.GUIDToAssetPath(g));
+                if (MountSoundDir != null && AssetDatabase.IsValidFolder(MountSoundDir))
+                    foreach (var g in AssetDatabase.FindAssets("t:AudioClip", new[] { MountSoundDir })) clips.Add(AssetDatabase.GUIDToAssetPath(g));
                 foreach (var path in clips.Where(p => !string.IsNullOrEmpty(p)))
                 {
                     if (!(AssetImporter.GetAtPath(path) is AudioImporter ai)) continue;

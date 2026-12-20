@@ -48,10 +48,7 @@ namespace pb = castlemist::ui::particles;
 constexpr UINT WM_APP_PB_EFFECTS = WM_APP + 45;   // lparam: EffectsDone* (owned by the receiver)
 constexpr UINT WM_APP_PB_STATS = WM_APP + 47;     // lparam: StatsDone* (owned by the receiver)
 constexpr UINT_PTR TIMER_PB_POLL = 1, TIMER_PB_EDIT = 2, TIMER_PB_SEEK = 3;
-constexpr UINT_PTR ID_PB_TAB = 100, ID_PB_LIST = 101, ID_PB_SEARCH = 102, ID_PB_TREE = 103, ID_PB_INFO = 104,
-                   ID_PB_STREAK = 110, ID_PB_LIGHTNING = 111, ID_PB_MESH = 112, ID_PB_BURST = 113, ID_PB_TRACKS = 114,
-                   ID_PB_ALIGN = 115, ID_PB_CLASS = 116, ID_PB_PLAY = 120, ID_PB_RESTART = 121, ID_PB_TIME = 122,
-                   ID_PB_SEED = 123, ID_PB_SPEED = 124, ID_PB_EXPORT = 130, ID_PB_COPY = 131, ID_PB_STATS = 132;
+using namespace pb::ids;   // ID_PB_*: detail/particle_browser.h
 constexpr wchar_t kWndClass[] = L"CastlemistParticleBrowser";
 constexpr int kTopH = 64, kBottomH = 64;
 constexpr float kStep = 1.0f / 60.0f;
@@ -152,6 +149,48 @@ std::filesystem::path index_file() {
     return std::filesystem::path(castlemist::db::path()).parent_path() / L"gw2_fx_index.bin";
 }
 
+// The Effects tab's read, for a worker: every content pack of the dat, parsed.
+std::function<std::shared_ptr<cntc::PackSet>()> effect_packs_job() {
+    if (!g_app || !g_app->dat_loaded || !castlemist::db::is_open()) return {};
+    std::vector<MftData> entries;
+    std::vector<uint32_t> fileIds;
+    for (uint32_t b : castlemist::db::query_base_ids("", "cntc", 0, false, false, 100000)) {
+        if (b == 0 || b - 1 >= g_app->data_gw2.mft_data_list.size()) continue;
+        entries.push_back(g_app->data_gw2.mft_data_list[b - 1]);
+        std::vector<uint32_t> f = get_by_file_id(g_app->data_gw2, b);
+        fileIds.push_back(f.empty() ? 0 : *std::min_element(f.begin(), f.end()));
+    }
+    const std::string datPath = g_app->data_gw2.file_info.file_path;
+    return [datPath, entries = std::move(entries), fileIds = std::move(fileIds)]() {
+        auto set = std::make_shared<cntc::PackSet>();
+        for (size_t i = 0; i < entries.size(); ++i) {
+            std::vector<uint8_t> raw = read_entry_bytes(datPath, entries[i]);
+            std::vector<uint8_t> bytes = cntc::decompress_cntc(raw, entries[i].compression_flag != 0);
+            const uint32_t base = static_cast<uint32_t>(entries[i].original_index) + 1;
+            std::optional<cntc::Pack> p = bytes.empty() ? std::nullopt : cntc::parse_pack(bytes, base, fileIds[i]);
+            if (!p) {
+                if (!fileIds[i]) continue;
+                cntc::Pack placeholder;   // keep the slot: external refs count packs in fileId order
+                placeholder.base_id = base;
+                placeholder.file_id = fileIds[i];
+                p = std::move(placeholder);
+            }
+            set->packs.push_back(std::move(*p));
+        }
+        set->finish();
+        return set;
+    };
+}
+
+// Files are classified on the UI thread: the index DB belongs to it.
+std::vector<skillfx::EffectRow> classified_effect_rows(const cntc::PackSet& set) {
+    auto container_of = [](uint32_t fid) {
+        const uint32_t b = get_by_base_id(g_app->data_gw2, fid);
+        return b ? castlemist::db::lookup(b).container : std::string();
+    };
+    return skillfx::effect_rows(set, container_of);
+}
+
 void start_model_scan() {
     pb::ScanSource src = model_source();
     if (!src.count) { set_status(L"Load a dat and its index first."); return; }
@@ -164,38 +203,14 @@ void start_model_scan() {
 
 void start_effects_load() {
     if (g_pb->effectsLoading || !g_pb->effects.empty()) return;
-    if (!g_app || !g_app->dat_loaded || !castlemist::db::is_open()) return;
-    std::vector<MftData> entries;
-    std::vector<uint32_t> fileIds;
-    for (uint32_t b : castlemist::db::query_base_ids("", "cntc", 0, false, false, 100000)) {
-        if (b == 0 || b - 1 >= g_app->data_gw2.mft_data_list.size()) continue;
-        entries.push_back(g_app->data_gw2.mft_data_list[b - 1]);
-        std::vector<uint32_t> f = get_by_file_id(g_app->data_gw2, b);
-        fileIds.push_back(f.empty() ? 0 : *std::min_element(f.begin(), f.end()));
-    }
+    auto job = effect_packs_job();
+    if (!job) return;
     g_pb->effectsLoading = true;
-    const std::string datPath = g_app->data_gw2.file_info.file_path;
     HWND wnd = g_pb->wnd;
-    std::thread([wnd, datPath, entries = std::move(entries), fileIds = std::move(fileIds)]() {
+    std::thread([wnd, job = std::move(job)]() {
         auto* done = new EffectsDone;
         try {
-            auto set = std::make_shared<cntc::PackSet>();
-            for (size_t i = 0; i < entries.size(); ++i) {
-                std::vector<uint8_t> raw = read_entry_bytes(datPath, entries[i]);
-                std::vector<uint8_t> bytes = cntc::decompress_cntc(raw, entries[i].compression_flag != 0);
-                const uint32_t base = static_cast<uint32_t>(entries[i].original_index) + 1;
-                std::optional<cntc::Pack> p = bytes.empty() ? std::nullopt : cntc::parse_pack(bytes, base, fileIds[i]);
-                if (!p) {
-                    if (!fileIds[i]) continue;
-                    cntc::Pack placeholder;   // keep the slot: external refs count packs in fileId order
-                    placeholder.base_id = base;
-                    placeholder.file_id = fileIds[i];
-                    p = std::move(placeholder);
-                }
-                set->packs.push_back(std::move(*p));
-            }
-            set->finish();
-            done->set = std::move(set);
+            done->set = job();
         } catch (const std::exception& e) {
             done->error = e.what();
         }
@@ -207,12 +222,7 @@ void on_effects(EffectsDone* raw) {
     std::unique_ptr<EffectsDone> done(raw);
     g_pb->effectsLoading = false;
     if (!done->set) { g_pb->effectsError = done->error.empty() ? "content packs unreadable" : done->error; return; }
-    // Files are classified here: the index DB belongs to the UI thread.
-    auto container_of = [](uint32_t fid) {
-        const uint32_t b = get_by_base_id(g_app->data_gw2, fid);
-        return b ? castlemist::db::lookup(b).container : std::string();
-    };
-    g_pb->effects = skillfx::effect_rows(*done->set, container_of);
+    g_pb->effects = classified_effect_rows(*done->set);
 }
 
 // ---- the list --------------------------------------------------------------------
@@ -309,13 +319,13 @@ void show_model(uint32_t fileId) {
 
 // ---- the inspector ---------------------------------------------------------------
 
-std::wstring stats_text() {
+std::wstring stats_text(const std::vector<std::string>& approximations, uint32_t seed, const fxsim::Stats& stats) {
     std::wstring t;
-    for (const std::string& a : g_pb->approximations) t += L"approx.: " + widen(a) + L"\r\n";
-    t += L"\r\n4 s run, seed " + std::to_wstring(g_pb->seedValue) + L" (live at the end, spread 5/50/95 %, speed)\r\n";
+    for (const std::string& a : approximations) t += L"approx.: " + widen(a) + L"\r\n";
+    t += L"\r\n4 s run, seed " + std::to_wstring(seed) + L" (live at the end, spread 5/50/95 %, speed)\r\n";
     char line[256];
-    for (size_t i = 0; i < g_pb->stats.emitters.size(); ++i) {
-        const fxsim::EmitterStats& e = g_pb->stats.emitters[i];
+    for (size_t i = 0; i < stats.emitters.size(); ++i) {
+        const fxsim::EmitterStats& e = stats.emitters[i];
         std::snprintf(line, sizeof line, "e%zu: live %u, spawned %zu, spread %.0f / %.0f / %.0f, speed %.1f, alpha@0..1 %.2f %.2f %.2f %.2f %.2f\r\n",
                       i, e.live.empty() ? 0u : e.live.back(), e.spawned, e.spread[0], e.spread[1], e.spread[2], e.meanSpeed,
                       e.alphaAt[0], e.alphaAt[1], e.alphaAt[2], e.alphaAt[3], e.alphaAt[4]);
@@ -348,7 +358,7 @@ void on_stats(StatsDone* raw) {
     if (done->generation != g_pb->inspectedGeneration || done->seed != g_pb->seedValue) return;   // stale
     g_pb->stats = std::move(done->stats);
     g_pb->approximations = std::move(done->approximations);
-    SetWindowTextW(g_pb->info, stats_text().c_str());
+    SetWindowTextW(g_pb->info, stats_text(g_pb->approximations, g_pb->seedValue, g_pb->stats).c_str());
 }
 
 void rebuild_inspector() {
@@ -427,10 +437,7 @@ void save_stats() {
     of.nMaxFile = MAX_PATH;
     of.Flags = OFN_OVERWRITEPROMPT;
     if (!GetSaveFileNameW(&of)) return;
-    nlohmann::json j = fxsim::stats_json(g_pb->stats);
-    j["seed"] = g_pb->seedValue;
-    j["approximations"] = g_pb->approximations;
-    std::ofstream(std::filesystem::path(file)) << j.dump(2);
+    pb::write_stats_json(std::filesystem::path(file), g_pb->stats, g_pb->seedValue, g_pb->approximations);
 }
 
 void set_time_from_slider() {
@@ -651,8 +658,35 @@ LRESULT CALLBACK BrowserWndProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lpara
 
 }  // namespace
 
+namespace particles {
+
+ScanSource dat_model_source() { return model_source(); }
+std::filesystem::path fx_index_file() { return index_file(); }
+std::function<std::shared_ptr<castlemist::cntc::PackSet>()> effect_packs_job() { return ui::effect_packs_job(); }
+std::vector<castlemist::skillfx::EffectRow> classified_effect_rows(const castlemist::cntc::PackSet& set) {
+    return ui::classified_effect_rows(set);
+}
+void show_model_in_preview(uint32_t fileId) { show_model(fileId); }
+std::wstring stats_text(const std::vector<std::string>& approximations, uint32_t seed, const castlemist::fxsim::Stats& stats) {
+    return ui::stats_text(approximations, seed, stats);
+}
+void write_stats_json(const std::filesystem::path& file, const castlemist::fxsim::Stats& stats, uint32_t seed,
+                      const std::vector<std::string>& approximations) {
+    nlohmann::json j = fxsim::stats_json(stats);
+    j["seed"] = seed;
+    j["approximations"] = approximations;
+    std::ofstream(file) << j.dump(2);
+}
+HostHooks& host_hooks() {
+    static HostHooks hooks;
+    return hooks;
+}
+
+}  // namespace particles
+
 void close_particle_browser() {
     if (g_pb) DestroyWindow(g_pb->wnd);
+    if (pb::host_hooks().close) pb::host_hooks().close();
 }
 
 void open_particle_browser(HWND owner) {
@@ -669,6 +703,12 @@ void open_particle_browser(HWND owner) {
     if (!castlemist::tpl::get()) {
         MessageBoxW(owner, L"The struct template (dumps/packfile/gw2_packfile.json) is not loaded.", L"Particle Browser",
                     MB_ICONINFORMATION);
+        return;
+    }
+    // The browser shell shows its own Particle viewer (castlemist/ui/shell_particles.h). A
+    // GW2_PARTICLES run is the classic window's: its shots are of this window.
+    if (pb::host_hooks().open && !castlemist::core::env::is_set("GW2_PARTICLES")) {
+        pb::host_hooks().open();
         return;
     }
     static bool registered = false;

@@ -22,6 +22,11 @@ void show_dat_info(HWND panel, const Gw2Dat& data_gw2);
 void show_entry_info(HWND panel, const Gw2Dat& data_gw2, uint32_t mft_index, const ExtractedEntry& entry,
                      const std::wstring& extra = {});
 
+/// A file opened from disk (File > Open file): its name, path, size and detected type,
+/// plus what an image or model reports. Nothing from the archive is shown, so no
+/// field of the last archive entry stays behind.
+void show_loose_info(HWND panel, const ExtractedEntry& entry, const std::wstring& path, uint64_t file_bytes);
+
 } // namespace castlemist::info
 
 #endif // GW2_INFO_PANEL_H

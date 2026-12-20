@@ -8,6 +8,7 @@
 ///        start as authored and set the shader's hsmnt* uniforms instead.
 
 #include "detail/app_state.h"
+#include "detail/popup_host.h"
 
 #include <algorithm>
 #include <array>
@@ -33,6 +34,11 @@ constexpr UINT_PTR ID_DY_SEARCH = 2420;
 constexpr UINT_PTR ID_DY_GRID = 2421;
 constexpr UINT_PTR ID_DY_RESET = 2422;
 constexpr int kCell = 17, kCols = 24, kRowH = 32;
+// The shell reads and drives these controls by id (castlemist/ui/shell_popups.h).
+static_assert(shell::dy_ctl::kSwatch0 == ID_DY_SWATCH0 && shell::dy_ctl::kMat0 == ID_DY_MAT0 &&
+              shell::dy_ctl::kSearch == ID_DY_SEARCH && shell::dy_ctl::kGrid == ID_DY_GRID &&
+              shell::dy_ctl::kReset == ID_DY_RESET);
+uint64_t g_dy_stamp = 0;  // bumped whenever the grid or a swatch repaints: the shell's window follows
 const wchar_t* const kMaterialNames[4] = {L"Cloth", L"Leather", L"Metal", L"Fur"};
 
 struct DyeUi {
@@ -104,6 +110,7 @@ void filter_dyes() {
     g_dy->shown.clear();
     for (const cm::PaletteColor* c : g_dy->all)
         if (q.empty() || lower(dye_name(c->id)).find(q) != std::wstring::npos) g_dy->shown.push_back(c);
+    ++g_dy_stamp;
     InvalidateRect(g_dy->grid, nullptr, TRUE);
 }
 
@@ -119,6 +126,7 @@ void refresh_channels() {
         InvalidateRect(g_dy->swatch[i], nullptr, TRUE);
     }
     SetWindowTextW(g_dy->reset, g_app->dye_in_shader ? L"Reset to as authored" : L"Reset to Dye Remover");
+    ++g_dy_stamp;
     InvalidateRect(g_dy->grid, nullptr, TRUE);
 }
 
@@ -278,6 +286,7 @@ LRESULT CALLBACK DyeWndProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) {
         g_app->hwnd_dye_wnd = nullptr;
         delete g_dy;
         g_dy = nullptr;
+        popup_gone(shell::Popup::Dyes);
         return 0;
     }
     return DefWindowProcW(hwnd, msg, wparam, lparam);
@@ -291,7 +300,7 @@ void dye_dialog_model_changed() {
 
 void open_dye_dialog(HWND owner) {
     if (g_dy) {
-        SetForegroundWindow(g_dy->wnd);
+        if (!present_in_shell(shell::Popup::Dyes, g_dy->wnd)) SetForegroundWindow(g_dy->wnd);
         return;
     }
     static bool registered = false;
@@ -349,7 +358,58 @@ void open_dye_dialog(HWND owner) {
     g_dy->reset = mk(L"BUTTON", L"Reset to Dye Remover", WS_TABSTOP, pad, gridY + gridH + 8, 140, 26, ID_DY_RESET);
     g_dy->status = mk(L"STATIC", L"", SS_LEFT | SS_ENDELLIPSIS, pad, gridY + gridH + 42, gridW, 18, 0);
     load_dye_list();
+    // The browser shell draws this popup itself; this window then stays hidden, its model.
+    if (present_in_shell(shell::Popup::Dyes, g_dy->wnd)) return;
     ShowWindow(g_dy->wnd, SW_SHOW);
 }
+
+namespace shell {
+
+uint64_t dye_stamp() { return g_dy_stamp; }
+
+DyeState dye_state() {
+    DyeState s;
+    s.columns = kCols;
+    if (!g_dy) return s;
+    const auto pack = [](const std::array<uint8_t, 3>& c) {
+        return (static_cast<uint32_t>(c[0]) << 16) | (static_cast<uint32_t>(c[1]) << 8) | c[2];
+    };
+    // The four swatches, as draw_swatch paints them.
+    for (int i = 0; i < 4; ++i) {
+        DyeChannel& ch = s.channels[static_cast<size_t>(i)];
+        const rp::DyeChoice& d = current_dyes()[static_cast<size_t>(i)];
+        ch.has = g_app->armor_channels[static_cast<size_t>(i)];
+        ch.picked = i == g_dy->channel;
+        if (const cm::PaletteColor* c = find_dye(d.color_id); c && ch.has) {
+            ch.swatch = true;
+            ch.rgb = pack(swatch_of(*c, d.material));
+        }
+    }
+    // The grid, as GridProc paints it.
+    const rp::DyeChoice& cur = current_dyes()[static_cast<size_t>(g_dy->channel)];
+    s.cells.reserve(g_dy->shown.size());
+    for (const cm::PaletteColor* c : g_dy->shown) {
+        DyeCell cell;
+        cell.id = c->id;
+        cell.rgb = pack(swatch_of(*c, cur.material));
+        cell.current = c->id == cur.color_id;
+        s.cells.push_back(cell);
+    }
+    if (g_dy->shown.empty()) s.empty_note = rp::dye_palette() ? L"No dye matches." : L"The dye list isn't loaded.";
+    return s;
+}
+
+// A click or the pointer on cell @p i, as the grid's own mouse messages.
+void dye_cell_click(int i) {
+    if (!g_dy || i < 0 || i >= static_cast<int>(g_dy->shown.size())) return;
+    SendMessageW(g_dy->grid, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(i % kCols * kCell + 1, i / kCols * kCell + 1));
+}
+
+void dye_cell_hover(int i) {
+    if (!g_dy || i < 0 || i >= static_cast<int>(g_dy->shown.size())) return;
+    SendMessageW(g_dy->grid, WM_MOUSEMOVE, 0, MAKELPARAM(i % kCols * kCell + 1, i / kCols * kCell + 1));
+}
+
+} // namespace shell
 
 } // namespace castlemist::ui

@@ -89,53 +89,53 @@ CM_TEST(data_status, a_corrupt_stamp_file_loads_empty) {
 CM_TEST(data_status, index_with_a_fingerprint_is_judged_by_it) {
     // A legacy stamp (no generation): a match is only "unverified" (N10), a mismatch is stale.
     std::map<std::string, std::string> meta{
-        {"dat_path", "E:\\Games\\Gw2.dat"}, {"dat_size", "1"}, {"mft_entries", "1"},
+        {"dat_path", "G:\\Games\\Gw2.dat"}, {"dat_size", "1"}, {"mft_entries", "1"},
         {"dat_fingerprint", kOld.to_string()}};
-    CHECK(judge_index(meta, kOld, 818506, "E:/Games/Gw2.dat").state == Freshness::Unknown);
-    CHECK(judge_index(meta, kNew, 818506, "E:/Games/Gw2.dat").state == Freshness::Stale);
+    CHECK(judge_index(meta, kOld, 818506, "G:/Games/Gw2.dat").state == Freshness::Unknown);
+    CHECK(judge_index(meta, kNew, 818506, "G:/Games/Gw2.dat").state == Freshness::Stale);
 }
 
 CM_TEST(data_status, an_older_index_falls_back_to_size_and_entry_count) {
     std::map<std::string, std::string> meta{
-        {"dat_path", "E:\\Games\\Gw2.dat"}, {"dat_size", std::to_string(kOld.file_size)}, {"mft_entries", "818506"}};
-    CHECK(judge_index(meta, kOld, 818506, "E:\\Games\\Gw2.dat").state == Freshness::Unknown);
-    CHECK(judge_index(meta, kOld, 818507, "E:\\Games\\Gw2.dat").state == Freshness::Stale);
-    CHECK(judge_index(meta, kNew, 818506, "E:\\Games\\Gw2.dat").state == Freshness::Stale);
+        {"dat_path", "G:\\Games\\Gw2.dat"}, {"dat_size", std::to_string(kOld.file_size)}, {"mft_entries", "818506"}};
+    CHECK(judge_index(meta, kOld, 818506, "G:\\Games\\Gw2.dat").state == Freshness::Unknown);
+    CHECK(judge_index(meta, kOld, 818507, "G:\\Games\\Gw2.dat").state == Freshness::Stale);
+    CHECK(judge_index(meta, kNew, 818506, "G:\\Games\\Gw2.dat").state == Freshness::Stale);
 }
 
 CM_TEST(data_status, an_index_of_another_archive_is_stale) {
     std::map<std::string, std::string> meta{
         {"dat_path", "C:\\Users\\me\\AppData\\Roaming\\Guild Wars 2\\Local.dat"},
         {"dat_fingerprint", kOld.to_string()}};
-    CHECK(judge_index(meta, kOld, 1, "E:\\Games\\Gw2.dat").state == Freshness::Stale);
+    CHECK(judge_index(meta, kOld, 1, "G:\\Games\\Gw2.dat").state == Freshness::Stale);
 }
 
 CM_TEST(data_status, an_unfinished_index_is_stale) {
-    CHECK(judge_index({}, kOld, 1, "E:\\Games\\Gw2.dat").state == Freshness::Stale);
+    CHECK(judge_index({}, kOld, 1, "G:\\Games\\Gw2.dat").state == Freshness::Stale);
     // A working generation, even one carrying a matching weak fingerprint.
     std::map<std::string, std::string> working{{"schema_version", "2"}, {"generation_state", "working"},
-                                               {"dat_path", "E:\\Games\\Gw2.dat"},
+                                               {"dat_path", "G:\\Games\\Gw2.dat"},
                                                {"dat_fingerprint", kOld.to_string()}};
-    CHECK(judge_index(working, kOld, 1, "E:\\Games\\Gw2.dat").state == Freshness::Stale);
+    CHECK(judge_index(working, kOld, 1, "G:\\Games\\Gw2.dat").state == Freshness::Stale);
 }
 
 CM_TEST(data_status, a_complete_generation_is_judged_by_its_archive_revision) {
     const std::string rev_a = "cmrev1:5:6:" + std::string(64, 'a');
     const std::string rev_b = "cmrev1:5:6:" + std::string(64, 'b');
     std::map<std::string, std::string> meta{{"schema_version", "2"}, {"generation_state", "complete"},
-                                            {"archive_revision", rev_a}, {"dat_path", "E:\\Games\\Gw2.dat"},
+                                            {"archive_revision", rev_a}, {"dat_path", "G:\\Games\\Gw2.dat"},
                                             {"dat_fingerprint", kOld.to_string()}};
-    CHECK(judge_index(meta, kOld, 5, "E:\\Games\\Gw2.dat", rev_a).state == Freshness::Ok);
+    CHECK(judge_index(meta, kOld, 5, "G:\\Games\\Gw2.dat", rev_a).state == Freshness::Ok);
     // Same weak fingerprint, different revision: the revision decides.
-    CHECK(judge_index(meta, kOld, 5, "E:\\Games\\Gw2.dat", rev_b).state == Freshness::Stale);
+    CHECK(judge_index(meta, kOld, 5, "G:\\Games\\Gw2.dat", rev_b).state == Freshness::Stale);
     // Revision not computed: the weak fingerprint still works for a verified generation.
-    CHECK(judge_index(meta, kOld, 5, "E:\\Games\\Gw2.dat").state == Freshness::Ok);
-    CHECK(judge_index(meta, kNew, 5, "E:\\Games\\Gw2.dat").state == Freshness::Stale);
+    CHECK(judge_index(meta, kOld, 5, "G:\\Games\\Gw2.dat").state == Freshness::Ok);
+    CHECK(judge_index(meta, kNew, 5, "G:\\Games\\Gw2.dat").state == Freshness::Stale);
 }
 
 CM_TEST(data_status, stale_clues_do_not_change_the_index_verdict) {
     const std::string rev = "cmrev1:5:6:" + std::string(64, 'a');
-    const std::string path = "E:\\Games\\Gw2.dat";
+    const std::string path = "G:\\Games\\Gw2.dat";
     std::map<std::string, std::string> meta{{kMetaSchemaVersion, kIndexSchemaVersion},
                                             {kMetaGenerationState, "complete"},
                                             {kMetaArchiveRevision, rev}, {"dat_path", path},
@@ -147,7 +147,14 @@ CM_TEST(data_status, stale_clues_do_not_change_the_index_verdict) {
     meta[kMetaClueProvenance] = "r2:f3e1ee3657c417f2";
     const Verdict stale = judge_index_clues(meta);  // independent of whether Gw2.dat is open
     CHECK(stale.state == Freshness::Stale);
-    CHECK(stale.detail == "Rebuild the index to refresh name guesses.");
+    CHECK(stale.detail == "Rebuild the index to sort the category tree and refresh name guesses.");
+    meta[kMetaClueProvenance] = std::string("r") + kIndexClueRevision + ":f3e1ee3657c417f2";
+    CHECK(judge_index_clues(meta).state == Freshness::Ok);
+    meta[kMetaClueProvenance] = "r4:f3e1ee3657c417f2";
+    const Verdict old_facts = judge_index_clues(meta);
+    CHECK(old_facts.state == Freshness::Stale);
+    CHECK(old_facts.detail.find("model animation and text categories") != std::string::npos);
+    meta[kMetaClueProvenance] = "r2:f3e1ee3657c417f2";
     CHECK(judge_index(meta, kOld, 5, path, rev).state == Freshness::Ok);
     CHECK(judge_index(meta, kOld, 5, path).state == Freshness::Ok);
     CHECK(judge_index(meta, {}, 0, "").state == Freshness::Unknown);

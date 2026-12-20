@@ -77,8 +77,34 @@ GltfExportResult export_model_gltf(const ModelPreview& model, const std::string&
     if (opts.generatedImages) w.set_generated_pool(opts.generatedImages.get(), opts.generatedImageUriPrefix);
 
     std::vector<int> texIndices;
+    using extract::MissingTextureReason;
+    std::vector<std::optional<MissingTextureReason>> failures;
     write_model_textures(w, model.textures, texIndices, opts.imageDirUtf8, opts.imageUriPrefix,
-                         opts.sharedImages.get(), opts.sharedImageUriPrefix);
+                         opts.sharedImages.get(), opts.sharedImageUriPrefix, &failures);
+    const uint32_t sourceId = opts.modelFileId ? opts.modelFileId : model.sourceFileId;
+    for (const ModelMaterialCPU& mat : model.materials) {
+        auto add = [&](uint32_t fileId, const std::string& role, MissingTextureReason reason) {
+            result.missingTextures.push_back({sourceId, mat.index, material_name(mat), fileId,
+                                              role.empty() ? "texture" : role, reason});
+        };
+        for (const auto& slot : mat.missingTextureSlots) {
+            // A character atlas or a bake can fill an empty slot before export.
+            if (slot.reason == MissingTextureReason::NoSource &&
+                ((slot.role == "diffuse" && mat.diffuseTex >= 0) ||
+                 (slot.role == "normal" && mat.normalTex >= 0))) continue;
+            add(slot.fileId, slot.role, slot.reason);
+        }
+        auto check = [&](int i, const std::string& role) {
+            if (i >= 0 && static_cast<size_t>(i) < failures.size() && failures[i])
+                add(model.textures[i].fileId, role, *failures[i]);
+        };
+        check(mat.diffuseTex, "diffuse");
+        check(mat.normalTex, "normal");
+        check(mat.emissiveTex, "emissive");
+        check(mat.metalRoughTex, "metallicRoughness");
+        for (const auto& extra : mat.extraTextures) check(extra.texIndex, extra.role);
+    }
+    sort_texture_issues(result.missingTextures);
     std::vector<int> materialIndices = write_materials(w, model, texIndices, &result.materialSlotMaps);
     if (!opts.materialKeyInputs.empty() && opts.materialKeyInputs.size() == materialIndices.size())
         result.materialKeys = write_material_keys(w, materialIndices, opts.materialKeyInputs);
@@ -170,11 +196,21 @@ GltfExportResult export_model_gltf(const ModelPreview& model, const std::string&
         return result;
     }
     out.write(reinterpret_cast<const char*>(glb.data()), static_cast<std::streamsize>(glb.size()));
+    out.close();
     if (!out) {
         result.error = "Failed writing '" + glbPath + "'.";
         return result;
     }
 
+    if (opts.writeTextureLog && !result.missingTextures.empty()) {
+        fs::path log = outPath;
+        log.replace_extension();
+        log += L"_export.log";
+        if (write_texture_issue_log(log, result.missingTextures)) {
+            const auto u8 = log.u8string();
+            result.textureLogPath.assign(u8.begin(), u8.end());
+        }
+    }
     result.ok = true;
     return result;
 }

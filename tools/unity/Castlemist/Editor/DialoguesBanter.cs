@@ -20,6 +20,7 @@
 // full volume close by, falling to about a third at the farthest corner, silent VoiceMargin past it; a
 // VRCSpatialAudioSource on each says so (VRChat's own, added when there is none, cuts off at 40 m).
 
+#if CASTLEMIST_UGUI   // 2026-12-19: needs Unity UI (com.unity.ugui); without it this file is left out so the package still compiles
 using System;
 using System.Collections.Generic;
 using System.Linq;
@@ -567,3 +568,4 @@ namespace Castlemist
         }
     }
 }
+#endif

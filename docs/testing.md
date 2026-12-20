@@ -224,7 +224,18 @@ Three more hooks steer the capture:
   instead of the whole map, and `animRect` is that placement's screen rectangle
   `x0,y0,x1,y1` (conservative when a corner is behind the camera). Two runs
   with different `GW2_MAPWIN_TIME` and the same focus can be compared inside
-  that rectangle to prove that something moved.
+  that rectangle to prove that something moved. `animatedclear` frames the
+  same placement from the same distance, but looking 15 degrees down from one
+  of eight headings whose sight line to it hits no collision (as `zonetree`
+  chooses). The steep whole-map direction `animated` steps back along often
+  puts a roof or a hill in front of the prop.
+- `GW2_MAPWIN_FOG=on|off` sets the map window's Fog toggle (default on). It
+  turns off every look's fog: In-game's game-shader fog (`GameFog` zeroed,
+  so `VSCalculateFog` weighs nothing) and the Materials and Geometry distance
+  fog. A headless run never reads or writes the saved `MapWindowFog`
+  preference. The stats line adds `fog=0|1`, and for the animated props on
+  their skinned game shaders `shaderSkinned`, `shaderSkinModelsFailed` and
+  `shaderSkinModelsUnskinned`.
 - `GW2_MAPWIN_FOLIAGE=off|colliders|all` sets the Foliage layer (spec
   `2026-10-16-world-foliage-design.md` D6): off, or on with that sub-mode. The
   default, as in the window, is on with `colliders`.
@@ -244,6 +255,16 @@ Three more hooks steer the capture:
   the budgets), looking 8 degrees down along the densest of eight headings
   (`foliage_focus_view`). `foliagemax` takes the densest tile, and `forest`
   the densest tile of Collider instances (a ground-level view into the trees).
+- `GW2_MAPWIN_FOCUS=water` stands 2500 units out over the water, 500 above
+  it, looking back 15 degrees down at the shore of the 8000-unit height-grid
+  cell nearest half under the water plane (more props break ties;
+  `WorldView::focus_water`). `GW2_MAPWIN_WATER=materials` keeps In-game on the
+  Materials preset water (the before shot of map-game-look-plan.md §7). The
+  stats line adds `waterGame` (last frame drew the water on its game
+  material), `waterGameState` (0 none asked, 1 waiting for textures, 2 ready,
+  3 failed), `waterReflDraws`, `waterMB` (mesh and targets) and
+  `bench_nowater_cpu_ms` / `bench_nowater_gpu_ms` (the bench frames with the
+  Water layer off).
 - `GW2_MAPWIN_FOLIAGE_SCALE=<x>` sets `foliageDistanceScale`. The cull also
   multiplies every fade range by the client's factor at graphics quality 2
   (1.5, `foliageFadeQuality`), so 0.6667 reproduces the stored ranges.
@@ -418,6 +439,27 @@ dotnet run --project tools/unity/Tests~ -- <export dir>   # Unity-free planner a
   `POIYOMI_MATERIALS` lines; `BatchEntry.LockProbe` locks and unlocks a few
   materials with ThryEditor. Items 14 to 18 and the VRChat upload need the
   editor and have not been run.
+- **Unity Start Here window** (2022.3.22f1, batchmode):
+  `-executeMethod Castlemist.SetupCheck.Batch` prints one `SETUP <id> <state>`
+  line per setup row and `SETUP ready=<bool>`;
+  `Castlemist.SetupCheck.BatchUseLightProbes` runs the light probe fix;
+  `Castlemist.ModelSetup.Batch -castlemistModel Assets/<folder>/<name>.fbx`
+  sets up one exported model and ends with `MODEL_SETUP OK` (exit 0) or
+  `FAIL` (`slotsMissed` counts .fbx material slots the GW2 materials did not
+  reach). The package must compile in a fresh project with nothing else
+  installed (copy `Castlemist` into `Assets` first, then add Unity UI and Post
+  Processing): Unity UI code needs `CASTLEMIST_UGUI`, Post Processing code
+  `CASTLEMIST_PPV2`, both asmdef version defines.
+- **Unity package tarballs:** `cmake --build --preset release --target
+  unity_packages` writes `build/release/unity/com.castlemist.unity-<version>.tgz`
+  and `com.castlemist.avatar-<version>.tgz` (`cmake/UnityPackage.cmake`; each
+  file gets a `.meta` with a fixed GUID). The release zip carries them in
+  `tools/unity/`. Check one with Package Manager's **Add package from
+  tarball...** in a fresh project. The avatar package depends on
+  `com.castlemist.unity` (same version), so add the Castlemist tarball first;
+  added alone, Package Manager refuses it. Install orders to check: core only;
+  core + avatar; both with the VRChat Avatars SDK and no VRCFury; core with the
+  VRChat Worlds SDK.
 - **Blender.** `castlemist_world.py --import <dir> --verify [--foliage
   off|colliders|trees|all] [--foliage-density f]` prints `FOLIAGE_OBJECTS`,
   `FOLIAGE_INSTANCES`, `FOLIAGE_KEPT` and `FOLIAGE_MATRIX_MAX_ERR`. Parallel

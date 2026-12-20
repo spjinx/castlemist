@@ -1,5 +1,8 @@
 #include "castlemist/ui/hexview.h"
 
+#include "castlemist/ui/theme.h"
+#include "detail/thin_scroll.h"
+
 #include <algorithm>
 #include <cstdio>
 #include <cwchar>
@@ -77,10 +80,13 @@ void paint(HWND hwnd, State& state) {
 
     RECT rc;
     GetClientRect(hwnd, &rc);
-    FillRect(hdc, &rc, reinterpret_cast<HBRUSH>(COLOR_WINDOW + 1));
+    // The palette's panel and text colours, as the lists and the text preview beside it
+    // (it used to stay white under the dark theme).
+    FillRect(hdc, &rc, castlemist::ui::theme_brush(castlemist::ui::kColPanel));
 
     HFONT old_font = static_cast<HFONT>(SelectObject(hdc, state.font));
     SetBkMode(hdc, TRANSPARENT);
+    SetTextColor(hdc, castlemist::ui::kColText);
 
     size_t total_rows = row_count(state);
     int rows_on_screen = visible_rows(hwnd, state) + 1;
@@ -145,9 +151,19 @@ LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) {
         return DefWindowProcW(hwnd, msg, wparam, lparam);
     }
 
+    // The shell's thin scroll bar dragged to a row (detail/thin_scroll.h).
+    if (msg == castlemist::ui::thin_scroll_set_pos_message()) {
+        if (wparam == 0) return 0;  // no horizontal bar
+        scroll_by(hwnd, *state, static_cast<int>(lparam) - state->scroll_pos);
+        return 1;
+    }
+
     switch (msg) {
     case WM_SIZE:
         update_scrollbar(hwnd, *state);
+        return 0;
+    case WM_LBUTTONDOWN:
+        SetFocus(hwnd);  // so the arrow and page keys scroll it
         return 0;
     case WM_PAINT:
         paint(hwnd, *state);

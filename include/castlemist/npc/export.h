@@ -5,6 +5,7 @@
 #pragma once
 
 #include "castlemist/npc/catalogue.h"
+#include "castlemist/exportgltf/texture_issues.h"
 
 #include <nlohmann/json.hpp>
 
@@ -63,6 +64,7 @@ struct ExportResult {
     std::filesystem::path folder;      ///< out_dir / export_folder_name(record).
     std::vector<std::string> files;    ///< File names written, manifest.json last.
     std::vector<std::string> notes;    ///< base_notes followed by failures in the order they happened.
+    std::vector<exportgltf::TextureIssue> missingTextures;
 };
 
 /// Options for export_npc.

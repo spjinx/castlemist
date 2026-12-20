@@ -169,6 +169,16 @@ void build_skeleton(const ModelPreview& model) {
 // scales it. Mapping is calibrated so a real ~1.0-1.3 intensity sun lands near
 // ~0.8 (moody, no white clip) rather than blowing out to a "lamp".
 
+void set_model_clips(const ModelPreview& model) {
+    g_clips = model.animClips;
+    g_clip_uvs = model.animClipUvs;
+    g_clip_consts = model.animClipConsts;
+    g_clip_index = -1;
+    g_anim_time = 0.0f;
+    g_anim_playing = false;
+    rebuild_skel_lines();
+}
+
 int animation_count() { return static_cast<int>(g_clips.size()); }
 const char* animation_name(int i) {
     return (i >= 0 && i < static_cast<int>(g_clips.size())) ? g_clips[i].name.c_str() : "";

@@ -73,6 +73,17 @@ struct ManifestModelClue {
     std::string asset_path;  ///< UTF-8.
 };
 
+/// The MODL link tag is outside the txtm language range (1 through 32).
+inline constexpr uint32_t kModelRigLinkTag = 33;
+
+/// @brief A file an entry lists (entry_links), with what it is to the entry.
+struct ClueLink {
+    uint32_t file_id = 0;
+uint32_t tag = 0;  ///< 0: AFNT glyph page; 1 + language: txtm string table; 33: MODL rig
+    bool operator<(const ClueLink& o) const { return file_id != o.file_id ? file_id < o.file_id : tag < o.tag; }
+    bool operator==(const ClueLink& o) const { return file_id == o.file_id && tag == o.tag; }
+};
+
 /// @brief One entry's rows in the clue tables.
 struct EntryClues {
     ClueRead status = ClueRead::Failed;
@@ -82,29 +93,56 @@ struct EntryClues {
     std::vector<std::pair<uint32_t, uint32_t>> placements;
     /// cmaC: model fileId, collision fileId and original asset path, in manifest order.
     std::vector<ManifestModelClue> manifest_models;
+    /// What the browser files the entry by (entry_facts; all empty: no row). @p kind:
+    ///   - MODL: which parts the model has, a subset of "gbacifrsxm" in that order:
+    ///     g meshes, b a mesh bound to several bones, a animations (its own, compound or
+    ///     imported), c a non-zeropose clip in this bank, i an imports-only bank, f fallback tokens,
+    ///     r Granny animation data of its own, s skeleton bones of its own, x a rig
+    ///     reference instead of bones, m materials; "-" for none of them
+    ///     (castlemist::extract::ModelParts);
+    ///   - ASND: the codec of the whole audio file it holds and the struct's format
+    ///     byte, "mp3:1" / "ogg:2"; "?:<format>" when the data is not a whole file;
+    ///   - text: its kind (catalog_facts.h text_kind()).
+    /// @p width x @p height: a dds, png, jpeg or webp entry's header size.
+    std::string kind;
+    uint32_t width = 0, height = 0;
+    /// The files the entry lists (entry_links): an AFNT's glyph pages (tag 0), and a
+    /// text-pack manifest's string tables (txtm; tag 1 + the GameLanguage it lists them
+    /// under, core/packfile.h language_name()).
+    std::vector<ClueLink> links;
 };
 
 /// @brief Reads the clue rows of one decompressed packfile.
 ///
 /// The clue tables store archive data for name guesses, asset paths and collision links:
-///   - clue_reads(base_id, status, fingerprint, provenance): which MODL, mapc and cmaC entries
-///     the reader has seen, the entry fingerprint (offset|size|crc|flag of its MFT row)
+///   - clue_reads(base_id, status, fingerprint, provenance): which clue entries
+///     (is_clue_entry()) the reader has seen, the entry fingerprint (offset|size|crc|flag of its MFT row)
 ///     its bytes had then, and the reader revision and template digest that read them;
 ///   - model_textures(base_id, texture_file_id): the textures each model's materials use;
 ///   - map_models(base_id, model_file_id, placements): the models each map places;
 ///   - manifest_models(base_id, ordinal, model_file_id, collision_file_id, asset_path):
-///     the paths and collision links from each manifest.
+///     the paths and collision links from each manifest;
+///   - entry_facts(base_id, kind, width, height): what the browser's category tree files
+///     an entry by (EntryClues::kind), for the entries is_clue_entry() names;
+///   - entry_links(base_id, file_id, tag): the files an entry lists (EntryClues::links):
+///     AFNT glyph pages, txtm string tables, and MODL external rigs.
 /// The reader lives above this layer (castlemist::extract::read_index_clues, which the
 /// app and gw2index pass in), so db stays free of the packfile parsers.
 ///
-/// Called from the build's worker threads, concurrently, with @p container "MODL", "mapc"
-/// or "cmaC" and the entry's decompressed bytes. It must be pure. An exception it throws
-/// counts as ClueRead::Failed for that entry, never as a failed build.
-using ClueReader = std::function<void(const std::string& container, const std::vector<uint8_t>& bytes,
-                                      const nlohmann::json& tpl, EntryClues& out)>;
+/// Called from the build's worker threads, concurrently, with the @p type and @p container
+/// the sniffer gave an entry is_clue_entry() names, and the entry's decompressed bytes. It
+/// must be pure. An exception it throws counts as ClueRead::Failed for that entry, never as
+/// a failed build.
+using ClueReader = std::function<void(const std::string& type, const std::string& container,
+                                      const std::vector<uint8_t>& bytes, const nlohmann::json& tpl,
+                                      EntryClues& out)>;
 
-/// The containers whose entries get clue rows.
+/// The packfile containers whose entries get clue rows: MODL, mapc, cmaC, and (from clue
+/// revision 4) ASND and AFNT.
 bool is_clue_container(const std::string& container);
+/// The entries that get clue rows: a packfile of a clue container, and (from clue
+/// revision 4) every strs, text, dds, png, jpeg and webp entry.
+bool is_clue_entry(const std::string& type, const std::string& container);
 
 /// Per-entry caps on clue rows: an entry over one gets ClueRead::Failed and no rows.
 /// (castlemist::extract::index_clue_limits() stops the read as soon as one is passed.)
@@ -112,6 +150,8 @@ inline constexpr size_t kMaxClueTextures = 4096;
 inline constexpr size_t kMaxCluePlacements = 65536;
 inline constexpr size_t kMaxClueManifestModels = 32768;
 inline constexpr size_t kMaxClueManifestPathBytes = 4u << 20;
+inline constexpr size_t kMaxClueLinks = 65536;
+inline constexpr size_t kMaxClueKindBytes = 32;
 
 /// @brief What to index and how hard to work at it.
 struct BuildOptions {

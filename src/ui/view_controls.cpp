@@ -22,9 +22,9 @@ void set_export_enabled(bool enabled) {
     EnableMenuItem(g_file_menu, ID_FILE_EXPORT_DECOMPRESSED, flags);
 
     bool modelReady = enabled && g_app != nullptr &&
-                      g_app->current_entry.kind == PreviewKind::Model && g_app->current_entry.model;
+                      g_app->current_entry().kind == PreviewKind::Model && g_app->current_entry().model;
     bool mapReady = enabled && g_app != nullptr &&
-                    g_app->current_entry.kind == PreviewKind::Map && !g_app->current_entry.decompressed.empty();
+                    g_app->current_entry().kind == PreviewKind::Map && !g_app->current_entry().decompressed.empty();
     EnableMenuItem(g_file_menu, ID_FILE_EXPORT_GLTF_MODEL, modelReady ? MF_ENABLED : (MF_GRAYED | MF_DISABLED));
     EnableMenuItem(g_file_menu, ID_FILE_EXPORT_GLTF_MODEL_ATLAS,
                    modelReady ? MF_ENABLED : (MF_GRAYED | MF_DISABLED));
@@ -33,6 +33,8 @@ void set_export_enabled(bool enabled) {
     EnableMenuItem(g_file_menu, ID_FILE_EXPORT_WORLD_MAP,
                    mapReady && !world_export_running() ? MF_ENABLED : (MF_GRAYED | MF_DISABLED));
     EnableMenuItem(g_file_menu, ID_FILE_EXPORT_SKYBOX_MAP, mapReady ? MF_ENABLED : (MF_GRAYED | MF_DISABLED));
+    EnableMenuItem(g_file_menu, ID_FILE_EXPORT_UNITY,
+                   modelReady || (mapReady && !world_export_running()) ? MF_ENABLED : (MF_GRAYED | MF_DISABLED));
 }
 
 void show_loading(bool loading, uint32_t mft_index) {

@@ -150,6 +150,22 @@ void bind_material_constants(const std::vector<castlemist::model::MatConstant>& 
                              const std::vector<GameShaderUniform>& uniforms, uint32_t matIndex,
                              std::vector<GameConstOverride>& out);
 
+/// @brief Append to @p out a cbuffer write for each of @p constants that
+///        bind_material_constants left unbound (no write at its uniform's
+///        offset in @p out yet) and whose token is one of the shader's own
+///        constant tokens.
+///
+/// An AMAT shader lists one token per bgfx uniform, in the uniform table's
+/// order with the samplers left out (AmatShader::constantTokens): AMAT 187551
+/// VS 0 has 16 uniforms and 16 tokens, PS 3 18 and 18, and its `spclr`,
+/// `shrclr`, `wtrshr` ... sit where `SpecularCp`, `ShoreColor`, `ShoreDepth`
+/// ... sit. A constant whose token is @p tokens[i] binds to the i-th
+/// non-sampler uniform. Nothing binds when the two counts differ, and an
+/// engine-filled uniform (is_engine_uniform) is never written.
+void bind_constants_by_shader_tokens(const std::vector<castlemist::model::MatConstant>& constants,
+                                     const std::vector<GameShaderUniform>& uniforms,
+                                     const std::vector<uint32_t>& tokens, std::vector<GameConstOverride>& out);
+
 /// @brief Trace a material to its AMAT package and extract the game's own VS+PS.
 ///
 /// The AMAT sits at `baseId - 1` of the material's `materialFile` texture. This
@@ -191,6 +207,12 @@ std::shared_ptr<ModelPreview> build_model_preview(const std::vector<uint8_t>& mo
 /// @brief As above, with full load options (decodeTextures=false keeps textures header-only).
 std::shared_ptr<ModelPreview> build_model_preview(const std::vector<uint8_t>& modl_bytes, Gw2Dat& dat,
                                                   const nlohmann::json& tpl, const ModelLoadOptions& opts);
+
+/// @brief An animation entry's model (a MODL without geometry) for the single-entry
+///        preview: the game shaders traced as for any entry, and its imported banks
+///        opened unless animation_entries_light() (anim_view.h) is on.
+std::shared_ptr<ModelPreview> build_anim_entry_preview(const std::vector<uint8_t>& modl_bytes, const std::string& dat_path,
+                                                       const nlohmann::json& tpl);
 
 /// @brief Record `clips` on `out`: animationTokens gets every clip; animClips,
 ///        animClipBank and animClipTokens get the ones `decode` returns valid;

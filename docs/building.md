@@ -11,7 +11,7 @@ pacman -S --needed mingw-w64-ucrt-x86_64-gcc mingw-w64-ucrt-x86_64-cmake mingw-w
 
 with `C:\msys64\ucrt64\bin` on `PATH`. Without it g++ cannot find its own
 helper DLLs and fails with no message at all. Any other MinGW-w64 GCC of the
-same flavour works too. [getting-started.md](getting-started.md) has the full
+same flavour works too. [get-started/build-from-source.md](get-started/build-from-source.md) has the full
 first-time setup.
 
 MSVC is not supported. The build has never been configured for it, and the

@@ -7,6 +7,8 @@
 #include "castlemist/format/struct_template.h"
 
 #include <algorithm>
+#include <filesystem>
+#include <fstream>
 #include <string>
 #include <vector>
 
@@ -41,4 +43,23 @@ CM_TEST(struct_template, preferred_location_is_first_and_can_be_reset) {
 
     set_preferred_path({});
     CHECK(auto_load_candidates() == automatic);
+}
+
+CM_TEST(struct_template, available_finds_the_file_without_parsing_it) {
+    using namespace castlemist::tpl;
+    if (get()) return;  // another test in this binary already loaded one
+    struct Restore {
+        std::filesystem::path file;
+        ~Restore() {
+            set_preferred_path({});
+            std::error_code ec;
+            std::filesystem::remove(file, ec);
+        }
+    } restore;
+    restore.file = std::filesystem::temp_directory_path() / "cm_tpl_available_test.json";
+    { std::ofstream(restore.file) << "{ not json"; }
+    set_preferred_path(restore.file.string());
+    CHECK(available());
+    // Nothing was parsed (the file would not have parsed anyway).
+    CHECK(get() == nullptr);
 }

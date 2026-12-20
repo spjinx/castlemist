@@ -8,6 +8,7 @@
 #include "detail/app_state.h"
 #include "detail/character_state.h"
 #include "detail/posted_result.h"
+#include "detail/unity_export.h"
 
 #include <algorithm>
 #include <array>
@@ -34,6 +35,7 @@
 #include "castlemist/ripper/character_export.h"
 #include "castlemist/ripper/look.h"
 #include "castlemist/ripper/vrchat.h"
+#include "castlemist/ui/shell_tools.h"
 
 #include <shlobj.h>
 #include <windowsx.h>
@@ -487,6 +489,23 @@ struct VrchatDone {
     castlemist::ripper::VrchatReport report;
 };
 
+// The VRChat avatar's options: no weapons, the saved look.
+castlemist::ripper::AssemblyOptions vrchat_options(const ch::CharacterManifest& manifest) {
+    castlemist::ripper::AssemblyOptions opt;
+    opt.weapons = castlemist::ripper::WeaponPlacement::None;  // an avatar, not a loadout
+    ch::LookStore store;
+    std::string err;
+    ch::CharacterLook look;
+    if (store.load(ch::default_look_file(), &err)) look = store.get(manifest.name).value_or(ch::CharacterLook{});
+    if (!content_map_building() && content_map_current())
+        castlemist::ripper::apply_look(opt, look, manifest.race, manifest.gender);
+    else {
+        opt.face = look.face, opt.hair = look.hair, opt.ears = look.ears, opt.pattern = look.pattern;
+        opt.beard = look.beard;
+    }
+    return opt;
+}
+
 // The character as a VRChat avatar (.glb, .fbx via Blender, setup notes) in a
 // folder the user picks, with the saved look.
 void export_vrchat() {
@@ -514,20 +533,7 @@ void export_vrchat() {
     const std::string out = wide_to_utf8(std::wstring(folder) + L"\\" + name + L" (VRChat)");
     const std::string dat_path = g_app->data_gw2.file_info.file_path;
     const ch::CharacterManifest manifest = g_ch.current->manifest;
-    castlemist::ripper::AssemblyOptions opt;
-    opt.weapons = castlemist::ripper::WeaponPlacement::None;  // an avatar, not a loadout
-    {
-        ch::LookStore store;
-        std::string err;
-        ch::CharacterLook look;
-        if (store.load(ch::default_look_file(), &err)) look = store.get(manifest.name).value_or(ch::CharacterLook{});
-        if (!content_map_building() && content_map_current())
-            castlemist::ripper::apply_look(opt, look, manifest.race, manifest.gender);
-        else {
-            opt.face = look.face, opt.hair = look.hair, opt.ears = look.ears, opt.pattern = look.pattern;
-            opt.beard = look.beard;
-        }
-    }
+    const castlemist::ripper::AssemblyOptions opt = vrchat_options(manifest);
     ++g_ch_request;
     set_busy(true);
     set_status(L"Building the VRChat avatar of " + name + L" (Blender runs in the background)...");
@@ -540,6 +546,25 @@ void export_vrchat() {
         }
         post_result(WM_APP_CHAR_VRCHAT_DONE, r);
     }).detach();
+}
+
+// Export to Unity...: the avatar with its GW2 moves in the Unity project (unity_export.h).
+void export_unity() {
+    if (!g_ch.current) {
+        set_status(L"Fetch a character first.");
+        return;
+    }
+    if (!g_app->dat_loaded) {
+        set_status(L"Open Gw2.dat first (File > Open) - the models and textures come from it.");
+        return;
+    }
+    const ch::CharacterManifest manifest = g_ch.current->manifest;
+    export_unity_avatar(g_ch_wnd, manifest, vrchat_options(manifest), g_app->data_gw2.file_info.file_path,
+                        [](bool busy, const std::string& status) {
+                            if (!g_ch_wnd) return;
+                            set_busy(busy);
+                            set_status(utf8_to_wide(status));
+                        });
 }
 
 void on_vrchat_done(std::unique_ptr<VrchatDone> r) {
@@ -652,6 +677,7 @@ LRESULT CALLBACK CharacterWndProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lpa
         case ID_CH_EXPORT: export_pieces(); return 0;
         case ID_CH_ASSEMBLE: assemble_character_glb(); return 0;
         case ID_CH_VRCHAT: export_vrchat(); return 0;
+        case ID_CH_UNITY: export_unity(); return 0;
         case ID_CH_EDIT_LOOK:
             if (g_ch.current) open_look_dialog(hwnd, g_ch.current->manifest);
             else set_status(L"Fetch a character first.");
@@ -702,6 +728,7 @@ LRESULT CALLBACK CharacterWndProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lpa
 } // namespace
 
 void open_character_dialog(HWND owner) {
+    if (const auto& open = shell::tool_openers().character) return open(owner);   // the shell draws its own
     if (g_ch_wnd) {
         SetForegroundWindow(g_ch_wnd);
         return;
@@ -754,8 +781,9 @@ void open_character_dialog(HWND owner) {
     // What the API doesn't say -- face, hair, colours -- picked in its own dialog.
     g_ch_look_btn = mk(L"BUTTON", L"Edit look...", BS_PUSHBUTTON, 10, H - 150, 110, 28, ID_CH_EDIT_LOOK);
     g_ch_vrchat_btn = mk(L"BUTTON", L"Export for VRChat...", BS_PUSHBUTTON, 126, H - 150, 140, 28, ID_CH_VRCHAT);
+    mk(L"BUTTON", L"Export to Unity...", BS_PUSHBUTTON, 272, H - 150, 130, 28, ID_CH_UNITY);
     mk(L"STATIC", L"Look from the game's character creator; the exports use the saved look. VRChat: .fbx via Blender + setup notes.",
-       SS_LEFT | SS_ENDELLIPSIS, 274, H - 144, W - 300, 18, 0);
+       SS_LEFT | SS_ENDELLIPSIS, 410, H - 144, W - 436, 18, 0);
 
     g_ch_status = mk(L"STATIC", L"", SS_LEFT | SS_ENDELLIPSIS, 10, H - 112, W - 36, 18, 0);
     mk(L"BUTTON", L"Open model", BS_PUSHBUTTON, 10, H - 84, 100, 28, ID_CH_OPEN_MODEL);

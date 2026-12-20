@@ -15,6 +15,8 @@
 #include <vector>
 
 #include "castlemist/extract/model_types.h"
+#include "castlemist/format/cntc_pack.h"
+#include "castlemist/fxsim/stats.h"
 #include "castlemist/skillfx/effects.h"
 
 namespace castlemist::ui::particles {
@@ -91,5 +93,47 @@ struct FieldLine {
 /// @brief Every field of an emitter, grouped (spawn, motion, colour, size, sprite, flipbook,
 ///        wind, flags), with the meanings the research note proves.
 std::vector<FieldLine> describe_emitter(const ParticleEmitterCPU& e);
+
+// ---- the window's parts the shell's Particle viewer shares (particle_browser.cpp) ----
+
+/// @brief The classic window's control ids. castlemist/ui/shell_particles.h maps each to the
+///        shell control that stands for it.
+namespace ids {
+inline constexpr unsigned ID_PB_TAB = 100, ID_PB_LIST = 101, ID_PB_SEARCH = 102, ID_PB_TREE = 103, ID_PB_INFO = 104,
+                          ID_PB_STREAK = 110, ID_PB_LIGHTNING = 111, ID_PB_MESH = 112, ID_PB_BURST = 113,
+                          ID_PB_TRACKS = 114, ID_PB_ALIGN = 115, ID_PB_CLASS = 116, ID_PB_PLAY = 120,
+                          ID_PB_RESTART = 121, ID_PB_TIME = 122, ID_PB_SEED = 123, ID_PB_SPEED = 124,
+                          ID_PB_EXPORT = 130, ID_PB_COPY = 131, ID_PB_STATS = 132;
+}  // namespace ids
+
+/// @brief The open dat's MODL entries as a scan source (UI thread: it reads the index and the
+///        MFT). count 0 without a dat or an index.
+ScanSource dat_model_source();
+/// @brief dumps/index/gw2_fx_index.bin, beside the index DB.
+std::filesystem::path fx_index_file();
+/// @brief The Effects tab's read, as a job for a worker: every content pack of the open dat,
+///        parsed (it throws when one cannot be read). Empty without a dat or an index. Made on
+///        the UI thread.
+std::function<std::shared_ptr<castlemist::cntc::PackSet>()> effect_packs_job();
+/// @brief The effect rows of @p set, their files classified through the index DB (UI thread:
+///        the DB is its own).
+std::vector<castlemist::skillfx::EffectRow> classified_effect_rows(const castlemist::cntc::PackSet& set);
+/// @brief Shows the model @p fileId in the main preview, as selecting its row does.
+void show_model_in_preview(uint32_t fileId);
+/// @brief The inspector's text for a 4 s statistics run: the approximations, then one line per
+///        emitter.
+std::wstring stats_text(const std::vector<std::string>& approximations, uint32_t seed,
+                        const castlemist::fxsim::Stats& stats);
+/// @brief Save stats...: the run as JSON, with its seed and approximations.
+void write_stats_json(const std::filesystem::path& file, const castlemist::fxsim::Stats& stats, uint32_t seed,
+                      const std::vector<std::string>& approximations);
+
+/// @brief What shows instead of the classic window when the browser shell hosts the Particle
+///        viewer (castlemist/ui/shell_particles.h). Empty: the classic window.
+struct HostHooks {
+    std::function<void()> open;    ///< View > Particle Browser..., once the archive, index and template are in
+    std::function<void()> close;   ///< the application is closing
+};
+HostHooks& host_hooks();
 
 }  // namespace castlemist::ui::particles

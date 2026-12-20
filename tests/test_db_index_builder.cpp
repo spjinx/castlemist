@@ -1121,12 +1121,13 @@ CM_TEST(index_generation, a_rebuild_from_parser_version_two_re_reads_only_what_t
     if (selective) CHECK_EQ(entry_text(s.db, 1, "size_stripped"), std::string("123"));  // reused, not re-read
 }
 
-// The one transition that keeps rows across parser versions is 2 to 3 itself, not 2 to
-// whatever kParserVersion is (review R45 L7); unstamped rows are validated.
-CM_TEST(index_generation, only_parser_two_to_three_reuses_rows_across_versions) {
+// Only the two sniff-only transitions keep rows across stamped parser versions.
+CM_TEST(index_generation, only_the_known_sniff_upgrades_reuse_rows_across_versions) {
     CHECK(row_reuse("2", "3") == RowReuse::SniffOnly);
     CHECK(row_reuse("2", "4") == RowReuse::None);
-    CHECK(row_reuse("3", "4") == RowReuse::None);
+    CHECK(row_reuse("3", "4") == RowReuse::SniffOnly);
+    CHECK(row_reuse("4", "5") == RowReuse::None);
+    CHECK(row_reuse("4", "3") == RowReuse::None);
     CHECK(row_reuse("1", "3") == RowReuse::None);
     CHECK(row_reuse("3", "2") == RowReuse::None);
     CHECK(row_reuse("3", "3") == RowReuse::Kept);
@@ -1664,12 +1665,12 @@ std::string tagged_packfile(const char* container, uint8_t tag) {
 }
 
 /// baseIds 1..9: texture, table, model (tag 1), texture, texture, model (tag 2), map
-/// (tag 1), model (tag 3), strs. Texture entry 1 has two fileIds (7001, 7101).
+/// (tag 1), model (tag 3), cinematic (no clues). Texture entry 1 has two fileIds (7001, 7101).
 Archive clue_archive() {
     Archive a;
     const std::string tex = "ATEXDXT5" + std::string(24, '\0');
     a.rows = {{tex}, {""}, {tagged_packfile("MODL", 1)}, {tex}, {tex}, {tagged_packfile("MODL", 2)},
-              {tagged_packfile("mapc", 1)}, {tagged_packfile("MODL", 3)}, {"strs" + std::string(28, '\0')}};
+              {tagged_packfile("mapc", 1)}, {tagged_packfile("MODL", 3)}, {tagged_packfile("CINP", 0)}};
     a.table = {{7001, 1}, {7101, 1}, {7004, 4}, {7005, 5}, {8003, 3}, {8006, 6}, {8007, 7}, {8008, 8}};
     return a;
 }
@@ -1698,8 +1699,8 @@ struct FakeClues {
         const auto table = answers;
         const auto n = calls;
         const uint32_t own = shift;
-        return [table, n, own](const std::string& container, const std::vector<uint8_t>& b, const nlohmann::json& tpl,
-                               EntryClues& out) {
+        return [table, n, own](const std::string&, const std::string& container, const std::vector<uint8_t>& b,
+                               const nlohmann::json& tpl, EntryClues& out) {
             ++*n;
             const uint8_t tag = b.size() > 20 ? b[20] : 0;
             if (tag == 0xEE) throw std::runtime_error("fake reader failure");
@@ -1813,8 +1814,19 @@ CM_TEST(index_clues, only_containers_with_clues_are_read_for_them) {
     CHECK(is_clue_container("cmaC"));
     CHECK_FALSE(is_clue_container("modl"));
     CHECK_FALSE(is_clue_container("MODL "));
-    CHECK_FALSE(is_clue_container("ASND"));
+    CHECK(is_clue_container("ASND"));
+    CHECK(is_clue_container("AFNT"));
+    CHECK(is_clue_container("txtm"));
+    CHECK_FALSE(is_clue_container("CINP"));
     CHECK_FALSE(is_clue_container(""));
+    // Beyond packfiles: the entries the catalogue's byte readers file.
+    for (const char* type : {"text", "dds", "png", "jpeg", "webp"}) CHECK(is_clue_entry(type, ""));
+    CHECK_FALSE(is_clue_entry("strs", ""));  // its language comes from the text manifest
+    CHECK(is_clue_entry("packfile", "MODL"));
+    CHECK_FALSE(is_clue_entry("packfile", "CINP"));
+    CHECK_FALSE(is_clue_entry("texture", ""));
+    CHECK_FALSE(is_clue_entry("binary", ""));
+    CHECK_FALSE(is_clue_entry("text", "MODL") && !is_clue_entry("text", ""));
 }
 
 CM_TEST(index_clues, manifest_paths_and_links_survive_index_upgrade_and_replacement) {
@@ -1827,7 +1839,7 @@ CM_TEST(index_clues, manifest_paths_and_links_survive_index_upgrade_and_replacem
     archive.table.emplace_back(8203, 3);
     write_archive(s.dat, archive);
     const fs::path tpl = write_template(s, "tpl.json", R"({"chunks": {}})");
-    const ClueReader reader = [](const std::string& container, const std::vector<uint8_t>&,
+    const ClueReader reader = [](const std::string&, const std::string& container, const std::vector<uint8_t>&,
                                  const nlohmann::json&, EntryClues& out) {
         out.status = ClueRead::Ok;
         if (container == "cmaC")
@@ -2182,7 +2194,7 @@ CM_TEST(index_clues, clue_rows_follow_their_entries) {
     const fs::path tpl = write_template(s, "tpl.json", R"({"chunks": {}})");
     CHECK_EQ(clue_build(s, fake.reader(), tpl.string()), size_t{9});
 
-    // Model 8 removed (with the strs row after it). The file-id table keeps its size, so
+    // Model 8 removed (with the cinematic row after it). The file-id table keeps its size, so
     // the other payloads stay where they were; 8008 now maps past the last entry.
     Archive b = a;
     b.rows.resize(7);
@@ -2299,6 +2311,253 @@ CM_TEST(index_clues, rows_carry_the_reader_and_template_that_read_them) {
 // digest but leaves the clue rows of the old template behind, unstamped. The next build
 // with clues and that template must read them all again -- the old code re-read only
 // Unsupported rows when the digest differed, and here it no longer does.
+namespace {
+
+/// entry_facts and entry_links, as (base_id, kind, width, height) and (base_id, file_id, tag).
+struct FactDump {
+    std::set<std::tuple<long long, std::string, long long, long long>> facts;
+    std::set<std::tuple<long long, long long, long long>> links;
+};
+
+FactDump fact_dump(const fs::path& p) {
+    FactDump d;
+    sqlite3* db = nullptr;
+    if (sqlite3_open_v2(utf8(p).c_str(), &db, SQLITE_OPEN_READONLY, nullptr) == SQLITE_OK) {
+        sqlite3_stmt* st = nullptr;
+        if (sqlite3_prepare_v2(db, "SELECT base_id, kind, width, height FROM entry_facts", -1, &st, nullptr) ==
+            SQLITE_OK)
+            while (sqlite3_step(st) == SQLITE_ROW) {
+                const unsigned char* k = sqlite3_column_text(st, 1);
+                d.facts.emplace(sqlite3_column_int64(st, 0), k ? reinterpret_cast<const char*>(k) : "",
+                                sqlite3_column_int64(st, 2), sqlite3_column_int64(st, 3));
+            }
+        sqlite3_finalize(st);
+        st = nullptr;
+        if (sqlite3_prepare_v2(db, "SELECT base_id, file_id, tag FROM entry_links", -1, &st, nullptr) == SQLITE_OK)
+            while (sqlite3_step(st) == SQLITE_ROW)
+                d.links.emplace(sqlite3_column_int64(st, 0), sqlite3_column_int64(st, 1), sqlite3_column_int64(st, 2));
+        sqlite3_finalize(st);
+    }
+    sqlite3_close(db);
+    return d;
+}
+
+/// The links of @p d, for a failure message.
+std::string links_text(const FactDump& d) {
+    std::string t = "links";
+    for (const auto& [b, f, tag] : d.links)
+        t += " " + std::to_string(b) + ":" + std::to_string(f) + ":" + std::to_string(tag);
+    return t;
+}
+
+/// The catalogue's facts, as a reader that knows only them: a model's parts, the files a
+/// text manifest lists by language and a font table's glyph pages, and an image's size.
+ClueReader fact_reader() {
+    return [](const std::string& type, const std::string& container, const std::vector<uint8_t>&,
+              const nlohmann::json&, EntryClues& out) {
+        out.status = ClueRead::Ok;
+        if (container == "MODL") out.kind = "gsm";
+        else if (container == "txtm") out.links = {{8001, 1}, {8002, 3}, {8001, 2}};  // 8001 twice: kept once
+        else if (container == "AFNT") out.links = {{8003, 0}};
+        else if (type == "png") out.width = 8, out.height = 4;
+        else out.status = ClueRead::Unsupported;
+    };
+}
+
+} // namespace
+
+/// baseIds 1..6: model, the file-id table, text manifest, font table, image, cinematic;
+/// fileIds 8001..8003 name the cinematic, 9001 the model, 9003 the manifest.
+Archive fact_archive() {
+    Archive a;
+    std::string png = "\x89PNG\r\n\x1a\n";
+    png += std::string(24, '\0');
+    a.rows = {{tagged_packfile("MODL", 1)}, {""}, {tagged_packfile("txtm", 0)}, {tagged_packfile("AFNT", 0)}, {png},
+              {tagged_packfile("CINP", 0)}};
+    a.table = {{8001, 6}, {8002, 6}, {8003, 6}, {9001, 1}, {9003, 3}};
+    return a;
+}
+
+// The fact tables (clue revision 4) are written with the other clue rows, kept by a
+// build that changes nothing (its reconcile step included), and leave with their entry.
+CM_TEST(index_clues, the_catalogue_facts_follow_their_entries) {
+    Sandbox s("clue_facts");
+    Archive a = fact_archive();
+    write_archive(s.dat, a);
+    const fs::path tpl = write_template(s, "tpl.json", R"({"chunks": {}})");
+    CHECK_EQ(clue_build(s, fact_reader(), tpl.string(), false, nullptr, "4"), size_t{6});
+    const FactDump want{{{1, "gsm", 0, 0}, {5, "", 8, 4}}, {{3, 8001, 1}, {3, 8002, 3}, {4, 8003, 0}}};
+    FactDump d = fact_dump(s.db);
+    CHECK(d.facts == want.facts);
+    CHECK_MSG(d.links == want.links, links_text(d));
+
+    // Nothing changed: nothing read, every row kept.
+    CHECK_EQ(clue_build(s, fact_reader(), tpl.string(), false, nullptr, "4"), size_t{0});
+    d = fact_dump(s.db);
+    CHECK(d.facts == want.facts);
+    CHECK(d.links == want.links);
+
+    // The manifest becomes a cinematic: its links go, the font table's stay.
+    a.rows[2] = {tagged_packfile("CINP", 1)};
+    ++a.rows[2].crc;  // the MFT says it changed
+    write_archive(s.dat, a);
+    CHECK_EQ(clue_build(s, fact_reader(), tpl.string(), false, nullptr, "4"), size_t{1});
+    d = fact_dump(s.db);
+    CHECK(d.links == (std::set<std::tuple<long long, long long, long long>>{{4, 8003, 0}}));
+    CHECK(d.facts == want.facts);
+
+    // A full build gives the same rows.
+    CHECK_EQ(clue_build(s, fact_reader(), tpl.string(), true, nullptr, "4"), size_t{6});
+    CHECK(fact_dump(s.db).links == (std::set<std::tuple<long long, long long, long long>>{{4, 8003, 0}}));
+}
+
+CM_TEST(index_clues, model_rig_links_survive_publication_and_leave_with_the_model) {
+    Sandbox s("clue_model_rig");
+    Archive a = fact_archive();
+    write_archive(s.dat, a);
+    const auto tpl = write_template(s, "tpl.json", R"({"chunks": {}})");
+    const ClueReader read = [](const std::string&, const std::string& container,
+                               const std::vector<uint8_t>&, const nlohmann::json&, EntryClues& out) {
+        out.status = ClueRead::Ok;
+        if (container == "MODL") {
+            out.kind = "gacx";
+            out.links = {{3141, kModelRigLinkTag}};
+        }
+    };
+    clue_build(s, read, tpl.string(), false, nullptr, kIndexClueRevision);
+    const std::vector<std::pair<uint32_t, uint32_t>> want{{1, 3141}};
+    std::vector<std::pair<uint32_t, uint32_t>> links;
+    std::string error;
+    CHECK(castlemist::db::open(s.db.wstring(), error));
+    castlemist::db::bind_archive(identity_of(s.dat).to_string());
+    CHECK(load_model_rig_links([&](uint32_t base, uint32_t file) { links.emplace_back(base, file); }));
+    CHECK(links == want);
+    castlemist::db::bind_archive("");
+    castlemist::db::close();
+
+    CHECK_EQ(clue_build(s, read, tpl.string(), false, nullptr, kIndexClueRevision), size_t{0});
+    CHECK_EQ(fact_dump(s.db).links.size(), size_t{1});
+    a.rows[0] = {tagged_packfile("CINP", 1)};
+    ++a.rows[0].crc;
+    write_archive(s.dat, a);
+    clue_build(s, read, tpl.string(), false, nullptr, kIndexClueRevision);
+    CHECK(fact_dump(s.db).links.empty());
+}
+
+// An index of clue revision 3 (from before the fact tables, which it lacks) updated to
+// revision 4 one row per batch, the update failing at the last fact or link insert,
+// after earlier batches committed, then run again: it reads only what was not
+// committed, and ends with the same facts and links as a clean revision 4 build.
+CM_TEST(index_clues, an_update_from_revision_3_resumes_to_the_same_facts) {
+    Sandbox f("clue_facts_clean");
+    write_archive(f.dat, fact_archive());
+    const fs::path ftpl = write_template(f, "tpl.json", R"({"chunks": {}})");
+    clue_build(f, fact_reader(), ftpl.string(), false, nullptr, "4");
+    const FactDump want = fact_dump(f.db);
+    CHECK(!want.facts.empty() && !want.links.empty());
+    // A revision 3 index without the fact tables, as an older builder left it.
+    auto seed = [](const std::string& name) {
+        auto s = std::make_unique<Sandbox>(name);
+        write_archive(s->dat, fact_archive());
+        const fs::path tpl = write_template(*s, "tpl.json", R"({"chunks": {}})");
+        clue_build(*s, fact_reader(), tpl.string(), false, nullptr, "3");
+        CHECK(exec_on(s->db, "DROP TABLE entry_facts; DROP TABLE entry_links;"));
+        CHECK(fact_dump(s->db).facts.empty());
+        return std::make_pair(std::move(s), tpl);
+    };
+    for (const char* site : {"insert_clue_fact", "insert_clue_link"}) {
+        // The update undisturbed: how many entries it reads, how often it reaches the site.
+        int total = 0;
+        size_t read_all = 0;
+        {
+            auto [c, tpl] = seed(std::string("clue_facts_count_") + site);
+            BuildTestHooks count;
+            count.batch_rows = 1;
+            count.fail = [&](const char* at) { return std::strcmp(at, site) == 0 && (++total, false); };
+            read_all = clue_build(*c, fact_reader(), tpl.string(), false, &count, "4");
+            CHECK(fact_dump(c->db).facts == want.facts);
+        }
+        CHECK_MSG(total >= 2, std::string(site) + " reached fewer than twice");
+        // The same update failing at the site's last call: the batches before it commit.
+        auto [s, tpl] = seed(std::string("clue_facts_r3_") + site);
+        int calls = 0;
+        BuildTestHooks fail_last;
+        fail_last.batch_rows = 1;
+        fail_last.fail = [&](const char* at) { return std::strcmp(at, site) == 0 && ++calls == total; };
+        BuildOptions o = s->options(&fail_last);
+        o.template_path = tpl.string();
+        o.clues = fact_reader();
+        o.clue_revision = "4";
+        CHECK_FALSE(build_index(o, nullptr, nullptr).ok());
+        CHECK_EQ(calls, total);
+        CHECK(fs::exists(s->working()));
+        // The retry reuses the committed rows: it reads fewer entries than the whole update.
+        const size_t read_again = clue_build(*s, fact_reader(), tpl.string(), false, nullptr, "4");
+        CHECK_MSG(read_again < read_all,
+                  std::string(site) + ": read " + std::to_string(read_again) + " of " + std::to_string(read_all));
+        const FactDump d = fact_dump(s->db);
+        CHECK_MSG(d.facts == want.facts, site);
+        CHECK_MSG(d.links == want.links, std::string(site) + " " + links_text(d));
+    }
+}
+
+// The category tree's loaders (index_db.h): base-id order, no statement left open by a
+// callback that throws (a connection with one lingers after close and holds the file),
+// and an SQLite failure reported instead of a part taken for the whole.
+CM_TEST(index_clues, the_catalogue_loaders_release_their_statements_and_report_failures) {
+    Sandbox s("clue_facts_load");
+    write_archive(s.dat, fact_archive());
+    const fs::path tpl = write_template(s, "tpl.json", R"({"chunks": {}})");
+    clue_build(s, fact_reader(), tpl.string(), false, nullptr, "4");
+    const fs::path moved = fs::path(utf8(s.db) + ".moved");
+    auto movable = [&] {
+        std::error_code ec;
+        fs::rename(s.db, moved, ec);
+        if (ec) return false;
+        fs::rename(moved, s.db, ec);
+        return !ec;
+    };
+    std::string err;
+    CHECK(castlemist::db::open(s.db.wstring(), err));
+    castlemist::db::bind_archive(identity_of(s.dat).to_string());
+    CHECK(castlemist::db::status().fact_tables);
+    CHECK_FALSE(movable());  // open: the file is held (what the checks below rely on)
+    std::vector<uint32_t> bases, facts;
+    CHECK(load_catalog_entries([&](const CatalogEntryRow& r) { bases.push_back(r.base_id); }));
+    CHECK_EQ(bases.size(), size_t{6});
+    CHECK(std::is_sorted(bases.begin(), bases.end()));
+    CHECK(load_entry_facts([&](uint32_t b, const char*, uint32_t, uint32_t) { facts.push_back(b); }));
+    CHECK(facts == (std::vector<uint32_t>{1, 5}));
+    int thrown = 0;
+    try {
+        load_entry_facts([](uint32_t, const char*, uint32_t, uint32_t) { throw std::runtime_error("stop"); });
+    } catch (const std::runtime_error&) {
+        ++thrown;
+    }
+    try {
+        load_catalog_entries([](const CatalogEntryRow&) { throw std::runtime_error("stop"); });
+    } catch (const std::runtime_error&) {
+        ++thrown;
+    }
+    CHECK_EQ(thrown, 2);
+    castlemist::db::bind_archive("");
+    castlemist::db::close();
+    CHECK(movable());  // closed for good: no statement kept the connection alive
+
+    // A fact table the stamp promises but SQLite cannot read: false, not an empty answer.
+    CHECK(exec_on(s.db, "ALTER TABLE entry_facts RENAME TO entry_facts_gone;"));
+    CHECK(castlemist::db::open(s.db.wstring(), err));
+    castlemist::db::bind_archive(identity_of(s.dat).to_string());
+    CHECK(castlemist::db::status().fact_tables);
+    CHECK_FALSE(load_entry_facts([](uint32_t, const char*, uint32_t, uint32_t) {}));
+    CHECK(load_font_glyph_files([](uint32_t) {}));
+    CHECK(load_catalog_entries([](const CatalogEntryRow&) {}));
+    castlemist::db::bind_archive("");
+    castlemist::db::close();
+    // No index that may answer: no entries is no catalogue.
+    CHECK_FALSE(load_catalog_entries([](const CatalogEntryRow&) {}));
+}
+
 CM_TEST(index_clues, a_build_without_clues_in_between_cannot_stamp_stale_rows) {
     Sandbox s("clue_between");
     write_archive(s.dat, clue_archive());
@@ -2569,8 +2828,8 @@ CM_TEST(index_clues, many_alias_hits_stay_within_the_query_limits) {
     // The reader keys on the entry's fileId-free bytes, so it answers by the order it is
     // called in: one thread, baseIds in order.
     auto next_model = std::make_shared<std::atomic<uint32_t>>(4);
-    const ClueReader reader = [next_model](const std::string& container, const std::vector<uint8_t>&,
-                                           const nlohmann::json&, EntryClues& out) {
+    const ClueReader reader = [next_model](const std::string&, const std::string& container,
+                                           const std::vector<uint8_t>&, const nlohmann::json&, EntryClues& out) {
         out.status = ClueRead::Ok;
         if (container == "mapc") {
             out.placements = {{10004, 2}};

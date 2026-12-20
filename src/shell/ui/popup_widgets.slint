@@ -1,0 +1,346 @@
+// What the shell's popups (popups.slint, gallery.slint, materials.slint) are built
+// from: buttons, check boxes, radio buttons, text boxes, choice lists and a
+// scrolling pane, all drawn from base elements in the Theme palette. Nothing here
+// is a std-widgets control, so no stock look shows in any popup.
+
+import { Theme, Glyph } from "theme.slint";
+import { ScrollThumb } from "widgets.slint";
+
+// One control of a popup's classic window, as C++ reads it off that window ten
+// times a second (castlemist/ui/shell_popups.h, PopupControlState).
+export struct PCtl {
+    key: int,           // what a click on its element sends back
+    text: string,
+    shown: bool,
+    enabled: bool,
+    checked: bool,
+    value: int,
+    max: int,
+}
+
+// A push button. `primary` marks the popup's default action.
+export component PButton inherits Rectangle {
+    in property <string> text;
+    in property <string> glyph;
+    in property <bool> enabled: true;
+    in property <bool> primary;
+    in property <bool> active;
+    callback clicked;
+    height: 30px;
+    width: max(root.text == "" ? 30px : 76px, row.preferred-width);
+    border-radius: Theme.radius;
+    border-width: 1px;
+    border-color: root.primary && root.enabled ? Theme.accent : root.active ? Theme.accent : Theme.hairline;
+    background: !root.enabled ? transparent
+        : root.primary ? (touch.pressed ? Theme.accent.darker(20%) : touch.has-hover ? Theme.accent.brighter(8%) : Theme.accent)
+        : root.active ? Theme.selected
+        : touch.pressed ? Theme.raised.brighter(14%) : touch.has-hover ? Theme.raised.brighter(6%) : Theme.raised;
+    opacity: root.enabled ? 1 : 0.5;
+    animate background { duration: Theme.fade; }
+    accessible-role: button;
+    accessible-label: root.text;
+    accessible-enabled: root.enabled;
+    accessible-action-default => { if root.enabled { root.clicked(); } }
+    row := HorizontalLayout {
+        padding-left: root.text == "" ? 8px : 14px;
+        padding-right: root.text == "" ? 8px : 14px;
+        spacing: 6px;
+        alignment: center;
+        if root.glyph != "" : Text {
+            text: root.glyph;
+            font-family: Theme.icons;
+            font-size: 12px;
+            color: root.primary && root.enabled ? Theme.bg : Theme.muted;
+            vertical-alignment: center;
+        }
+        if root.text != "" : Text {
+            text: root.text;
+            font-size: Theme.body;
+            font-weight: root.primary ? 600 : 400;
+            color: root.primary && root.enabled ? Theme.bg : root.active ? Theme.accent : Theme.text;
+            vertical-alignment: center;
+        }
+    }
+    touch := TouchArea {
+        enabled: root.enabled;
+        clicked => { root.clicked(); }
+    }
+}
+
+// A check box with its label.
+export component PCheck inherits Rectangle {
+    in property <string> text;
+    in property <bool> checked;
+    in property <bool> enabled: true;
+    callback toggled;
+    height: 30px;
+    width: row.preferred-width;
+    opacity: root.enabled ? 1 : 0.5;
+    accessible-role: checkbox;
+    accessible-label: root.text;
+    accessible-checked: root.checked;
+    accessible-enabled: root.enabled;
+    accessible-action-default => { if root.enabled { root.toggled(); } }
+    row := HorizontalLayout {
+        spacing: 7px;
+        Rectangle {
+            width: 16px;
+            Rectangle {
+                y: (parent.height - self.height) / 2;
+                height: 16px;
+                border-radius: 4px;
+                border-width: 1px;
+                border-color: root.checked ? Theme.accent : touch.has-hover ? Theme.muted : Theme.hairline.brighter(40%);
+                background: root.checked ? Theme.accent : Theme.bg;
+                animate background, border-color { duration: Theme.fade; }
+                if root.checked : Text {
+                    text: "\u{E73E}";
+                    font-family: Theme.icons;
+                    font-size: 10px;
+                    color: Theme.bg;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+            }
+        }
+        if root.text != "" : Text {
+            text: root.text;
+            color: Theme.text;
+            font-size: Theme.body;
+            vertical-alignment: center;
+        }
+    }
+    touch := TouchArea {
+        enabled: root.enabled;
+        clicked => { root.toggled(); }
+    }
+}
+
+// A radio button with its label.
+export component PRadio inherits Rectangle {
+    in property <string> text;
+    in property <bool> checked;
+    in property <bool> enabled: true;
+    callback picked;
+    height: 30px;
+    width: row.preferred-width;
+    opacity: root.enabled ? 1 : 0.5;
+    accessible-role: radio-button;
+    accessible-label: root.text;
+    accessible-checked: root.checked;
+    accessible-action-default => { if root.enabled { root.picked(); } }
+    row := HorizontalLayout {
+        spacing: 7px;
+        Rectangle {
+            width: 16px;
+            Rectangle {
+                y: (parent.height - self.height) / 2;
+                height: 16px;
+                border-radius: 8px;
+                border-width: 1px;
+                border-color: root.checked ? Theme.accent : touch.has-hover ? Theme.muted : Theme.hairline.brighter(40%);
+                background: Theme.bg;
+                Rectangle {
+                    x: 4px;
+                    y: 4px;
+                    width: 8px;
+                    height: 8px;
+                    border-radius: 4px;
+                    background: root.checked ? Theme.accent : transparent;
+                    animate background { duration: Theme.fade; }
+                }
+            }
+        }
+        Text {
+            text: root.text;
+            color: Theme.text;
+            font-size: Theme.body;
+            vertical-alignment: center;
+        }
+    }
+    touch := TouchArea {
+        enabled: root.enabled;
+        clicked => { root.picked(); }
+    }
+}
+
+// A one-line text box. `edited` fires on every change, `accepted` on Enter.
+export component PField inherits Rectangle {
+    in-out property <string> text <=> input.text;
+    in property <string> placeholder;
+    in property <bool> enabled: true;
+    in property <bool> mono;
+    in property <bool> numeric;
+    in property <string> label;      // for screen readers
+    callback edited(string);
+    callback accepted(string);
+    public function focus-input() { input.focus(); }
+    height: 30px;
+    min-width: 40px;
+    border-radius: Theme.radius;
+    border-width: 1px;
+    border-color: input.has-focus ? Theme.accent : hover.has-hover ? Theme.hairline.brighter(25%) : Theme.hairline;
+    background: input.has-focus ? Theme.bg : Theme.raised;
+    opacity: root.enabled ? 1 : 0.5;
+    animate border-color, background { duration: Theme.fade; }
+    hover := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: MouseCursor.text;
+        clicked => { input.focus(); }
+    }
+    Rectangle {
+        x: 9px;
+        width: parent.width - 18px;
+        clip: true;
+        Text {
+            width: parent.width;
+            height: parent.height;
+            text: root.placeholder;
+            visible: input.text == "";
+            color: Theme.muted;
+            font-size: Theme.body;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+        input := TextInput {
+            width: parent.width;
+            height: parent.height;
+            enabled: root.enabled;
+            color: Theme.text;
+            font-size: Theme.body;
+            font-family: root.mono ? "Consolas" : Theme.font;
+            input-type: root.numeric ? InputType.number : InputType.text;
+            vertical-alignment: center;
+            selection-background-color: Theme.accent.with-alpha(0.35);
+            selection-foreground-color: Theme.text;
+            accessible-role: text-input;
+            accessible-label: root.label != "" ? root.label : root.placeholder;
+            edited => { root.edited(self.text); }
+            accepted => { root.accepted(self.text); }
+        }
+    }
+}
+
+// A choice: the current item, and a list of every item that opens under it.
+export component PCombo inherits Rectangle {
+    in property <[string]> items;
+    in property <int> current: -1;
+    in property <bool> enabled: true;
+    in property <string> label;
+    callback selected(int);
+    height: 30px;
+    min-width: 72px;
+    border-radius: Theme.radius;
+    border-width: 1px;
+    border-color: touch.has-hover && root.enabled ? Theme.hairline.brighter(25%) : Theme.hairline;
+    background: Theme.raised;
+    opacity: root.enabled ? 1 : 0.5;
+    accessible-role: combobox;
+    accessible-label: root.label;
+    accessible-value: root.current >= 0 && root.current < root.items.length ? root.items[root.current] : "";
+    accessible-action-default => { if root.enabled { list.show(); } }
+    HorizontalLayout {
+        padding-left: 9px;
+        padding-right: 8px;
+        spacing: 6px;
+        Text {
+            horizontal-stretch: 1;
+            text: root.current >= 0 && root.current < root.items.length ? root.items[root.current] : "";
+            color: Theme.text;
+            font-size: Theme.body;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+        Text { text: Glyph.chevron-down; font-family: Theme.icons; font-size: 8px; color: Theme.muted; vertical-alignment: center; }
+    }
+    touch := TouchArea {
+        enabled: root.enabled;
+        clicked => { list.show(); }
+    }
+    list := PopupWindow {
+        x: 0;
+        y: root.height + 2px;
+        width: max(root.width, 120px);
+        Rectangle {
+            background: Theme.panel;
+            border-radius: Theme.radius;
+            border-width: 1px;
+            border-color: Theme.hairline.brighter(30%);
+            drop-shadow-blur: 12px;
+            drop-shadow-color: #00000066;
+            VerticalLayout {
+                padding: 4px;
+                for item[i] in root.items : Rectangle {
+                    height: 26px;
+                    border-radius: 4px;
+                    background: it.has-hover ? Theme.selected : transparent;
+                    Text {
+                        x: 8px;
+                        width: parent.width - 16px;
+                        text: item;
+                        color: i == root.current ? Theme.accent : Theme.text;
+                        font-size: Theme.body;
+                        vertical-alignment: center;
+                        overflow: elide;
+                    }
+                    it := TouchArea { clicked => { root.selected(i); } }
+                }
+            }
+        }
+    }
+}
+
+// A pane that scrolls its content vertically, with the shell's thin scroll bar.
+// The content says how tall it is (content-height), as the shell's own panes do.
+export component PScroll inherits Rectangle {
+    in property <length> content-height;
+    in-out property <length> content-y <=> fl.content-y;
+    clip: true;
+    fl := Flickable {
+        width: parent.width;
+        height: parent.height;
+        content-height: root.content-height;
+        interactive: false;   // the wheel and the thumb scroll it; a drag belongs to what is under it
+        @children
+    }
+    ScrollThumb {
+        x: parent.width - self.width - 1px;
+        height: parent.height;
+        content-y <=> fl.content-y;
+        content-height: fl.content-height;
+        visible-height: fl.height;
+    }
+}
+
+// A caption above a control, or beside it.
+export component PLabel inherits Text {
+    color: Theme.muted;
+    font-size: Theme.small;
+    vertical-alignment: center;
+    wrap: word-wrap;
+}
+
+// The bottom strip of a popup: a status text on the left, its buttons on the right.
+export component PFooter inherits Rectangle {
+    in property <string> status;
+    in property <bool> warning;
+    height: 50px;
+    background: Theme.panel;
+    Rectangle { y: 0; height: 1px; background: Theme.hairline; }
+    HorizontalLayout {
+        padding-left: 14px;
+        padding-right: 14px;
+        padding-top: 10px;
+        padding-bottom: 10px;
+        spacing: 8px;
+        Text {
+            horizontal-stretch: 1;
+            text: root.status;
+            color: root.warning ? Theme.warning : Theme.muted;
+            font-size: Theme.small;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+        @children
+    }
+}

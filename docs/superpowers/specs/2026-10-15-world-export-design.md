@@ -940,7 +940,7 @@ throws and never yields a silently empty export.
   client's ground query as measured by the zone scatter (4535 / 4535 collider z); the 32 rays still agree
   because the mesh and `CollisionIndex` changed together.
 - **Poiyomi (Task 12).** Poiyomi 10 is untested: none exists on this machine. Poiyomi Pro 9.0.alpha18 was copied
-  read-only from `C:/UnityProjects/2019WorldUDON-Migrated/Assets/_PoiyomiShaders` into a scratch project, and the
+  read-only from the owner's world project (`Assets/_PoiyomiShaders`) into a scratch project, and the
   importer built Poiyomi materials from it (shader found; `_Mode`, queue, `RenderType`, `_MochieBRDF`, `MOCHIE_PBR`
   and the multipliers set). The preset table follows the research note for 10; the property names for 10 are
   unchecked.
@@ -997,7 +997,7 @@ throws and never yields a silently empty export.
 - **Unity manual checklist (Task 12, 2026-10-15).** Done: items 1 to 3 in batchmode on both editors; the results are
   in `tools/unity/CHECKLIST.md`. Not tried: items 4 to 11 (terrain against props, animated props in Play mode,
   colliders, water, sky and sun, the Poiyomi look, draw calls and import time in the Frame Debugger, a VRChat build).
-  No VRChat 2022.3 project with Poiyomi 10 was used, and the user's projects in `C:/UnityProjects` were not opened.
+  No VRChat 2022.3 project with Poiyomi 10 was used, and the owner's own Unity projects were not opened.
 - **Task 15 (done).** See the D8 note above.
 - **Fix wave after the final review (2026-10-16).** Behaviour changes:
   - **I1, region.** `--region` snaps outward to whole blocks (`CellPlan::region`), so split cells are never cut; the

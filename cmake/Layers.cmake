@@ -27,7 +27,7 @@ else()
 endif()
 
 # -----------------------------------------------------------------------------
-# castlemist_add_layer(<name> [DEPS <targets...>])
+# castlemist_add_layer(<name> [STATIC] [DEPS <targets...>])
 #
 # Declares src/<name>/*.c(pp) as the layer `castlemist::<name>`.
 #   PUBLIC  include/        -- so dependents can include castlemist/<name>/*.h
@@ -35,7 +35,7 @@ endif()
 #                              "detail/state.h" without leaking them upward
 # -----------------------------------------------------------------------------
 function(castlemist_add_layer name)
-    cmake_parse_arguments(ARG "" "" "DEPS" ${ARGN})
+    cmake_parse_arguments(ARG "STATIC" "" "DEPS" ${ARGN})
 
     file(GLOB_RECURSE _srcs CONFIGURE_DEPENDS
         "${PROJECT_SOURCE_DIR}/src/${name}/*.cpp"
@@ -44,7 +44,13 @@ function(castlemist_add_layer name)
         message(FATAL_ERROR "layer '${name}' has no sources under src/${name}")
     endif()
 
-    add_library(castlemist_${name} ${CASTLEMIST_LAYER_KIND} ${_srcs})
+    # STATIC: a layer only the exe links, whose symbols would pass a DLL's 65535-export
+    # limit under WINDOWS_EXPORT_ALL_SYMBOLS (the Slint shell's generated code does).
+    set(_kind ${CASTLEMIST_LAYER_KIND})
+    if (ARG_STATIC)
+        set(_kind STATIC)
+    endif()
+    add_library(castlemist_${name} ${_kind} ${_srcs})
     target_include_directories(castlemist_${name}
         PUBLIC  "${PROJECT_SOURCE_DIR}/include"
         PRIVATE "${PROJECT_SOURCE_DIR}/src/${name}")

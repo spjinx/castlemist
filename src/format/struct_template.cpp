@@ -133,4 +133,15 @@ std::shared_ptr<const nlohmann::json> get_or_auto_load() {
     return get();
 }
 
+bool available() {
+    {
+        std::lock_guard<std::mutex> lock(g_mutex);
+        if (g_template) return true;
+        if (g_auto_load_attempted) return false;
+    }
+    for (const std::string& path : auto_load_candidates())
+        if (file_exists(path)) return true;
+    return false;
+}
+
 } // namespace castlemist::tpl

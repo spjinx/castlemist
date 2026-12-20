@@ -17,6 +17,7 @@
 
 #include "detail/app_state.h"
 #include "detail/material_session.h"
+#include "detail/popup_host.h"
 
 #include <algorithm>
 #include <cctype>
@@ -965,6 +966,7 @@ bool save_frame_bmp(const std::string& path) {
 } // namespace
 
 void material_window_model_changed() {
+    materials_view_model_changed();  // the browser shell's window, when that is the one open
     if (!g_host) return;
     g_host->images.clear();  // the thumbnails they point at are gone with the old model
     g_host->target = Target::None;
@@ -974,6 +976,8 @@ void material_window_model_changed() {
 }
 
 void open_material_dialog(HWND owner) {
+    // The browser shell draws this window itself, over the same session (shell_materials.cpp).
+    if (!g_host && open_materials_in_shell()) return;
     if (g_host) {
         ShowWindow(g_host->wnd, SW_RESTORE);
         SetForegroundWindow(g_host->wnd);

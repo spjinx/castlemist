@@ -3,6 +3,8 @@
 
 #include "world_ingame.h"
 
+#include "world_camera.h"
+
 #include <algorithm>
 #include <cmath>
 
@@ -89,6 +91,20 @@ bool game_fog_linear_ramp(const GameFog& f, float& start, float& end) {
     return true;
 }
 
+GameFog game_fog_for_frame(const GameFog* f, bool fogOn) {
+    return f && fogOn ? *f : GameFog{};
+}
+
+float world_fog_factor(float dist, float start, float end) {
+    return std::clamp((dist - start) / std::max(1.0f, end - start), 0.0f, 1.0f);
+}
+
+void world_fog_ramp_off(float& start, float& end) {
+    // Past any far plane and still exact in float (the shaders subtract them).
+    start = 1e30f;
+    end = 2e30f;
+}
+
 int game_lod(float radiusW, float d2, int lodCount) {
     if (lodCount <= 1 || !std::isfinite(d2) || !std::isfinite(radiusW)) return 0;
     const float sr = radiusW / std::sqrt(std::max(d2, 1e-4f));   // ~ tan(angular radius)
@@ -96,29 +112,209 @@ int game_lod(float radiusW, float d2, int lodCount) {
     return std::min(lod, lodCount - 1);
 }
 
-void GameDrawBudget::update(float frameMs, int used, int wanted) {
-    if (!(targetMs > 0)) {
-        allowance = INT_MAX;
-        return;
+GameSkinKind game_mesh_skin_kind(bool hasSkin, uint32_t fvf) {
+    if (!hasSkin) return GameSkinKind::Static;
+    const uint32_t both = kGameFvfWeights | kGameFvfGroup;
+    return (fvf & both) == both ? GameSkinKind::Smooth : GameSkinKind::Rigid;
+}
+
+namespace {
+
+Mat4 mat_at(const std::vector<float>& pose, size_t b) {
+    Mat4 m;
+    std::copy(pose.begin() + static_cast<std::ptrdiff_t>(b * 16), pose.begin() + static_cast<std::ptrdiff_t>(b * 16 + 16),
+              m.m);
+    return m;
+}
+
+} // namespace
+
+bool game_bone_palette(const std::vector<float>& pose, const Mat4& world, int maxBones, std::vector<float>& out) {
+    out.clear();
+    if (pose.empty() || pose.size() % 16 != 0 || maxBones <= 0) return false;
+    const size_t n = std::min(pose.size() / 16, static_cast<size_t>(maxBones));
+    out.resize(n * 16);
+    for (size_t b = 0; b < n; ++b) {
+        const Mat4 c = mul(mat_at(pose, b), world);
+        float* o = &out[b * 16];
+        for (int i = 0; i < 4; ++i)
+            for (int j = 0; j < 4; ++j) o[i * 4 + j] = c.m[j * 4 + i];   // transposed: the bgfx layout
     }
-    if (!std::isfinite(frameMs) || frameMs <= 0) return;
-    const int fl = std::max(1, floorDraws);
-    if (frameMs > targetMs * 1.1f) {
-        // Over the target: the draws that would have fit, never below the floor.
-        if (used > fl) {
-            const double fit = static_cast<double>(used) * (targetMs / frameMs);
-            allowance = std::max(fl, static_cast<int>(fit));
+    return true;
+}
+
+void game_skin_point(const std::vector<float>& palette, size_t count, const uint32_t idx[4], const float wt[4],
+                     const float p[3], float out[3]) {
+    out[0] = out[1] = out[2] = 0;
+    const float v[4] = {p[0], p[1], p[2], 1.0f};
+    for (int k = 0; k < 4; ++k) {
+        if (idx[k] >= count || static_cast<size_t>(idx[k]) * 16 + 16 > palette.size()) continue;
+        const float* e = &palette[static_cast<size_t>(idx[k]) * 16];
+        for (int r = 0; r < 3; ++r)
+            out[r] += wt[k] * (e[r * 4] * v[0] + e[r * 4 + 1] * v[1] + e[r * 4 + 2] * v[2] + e[r * 4 + 3] * v[3]);
+    }
+}
+
+Mat4 game_rigid_world(const std::vector<float>& pose, int bone, const Mat4& world) {
+    if (bone < 0 || static_cast<size_t>(bone) * 16 + 16 > pose.size()) return world;
+    return mul(mat_at(pose, static_cast<size_t>(bone)), world);
+}
+
+uint8_t game_water_depth_alpha(float depth, float depthAttenuation) {
+    if (!(depthAttenuation > 0) || !std::isfinite(depthAttenuation)) return 255;
+    const float t = depth / depthAttenuation;
+    if (!(t > 0)) return 0;   // also NaN
+    return static_cast<uint8_t>(std::lround(std::min(t, 1.0f) * 255.0f));
+}
+
+GameWaterMesh game_water_mesh(const std::vector<float>& z, int w, int h, const float origin[2], const float step[2],
+                              float planeZ, float depthAttenuation, int maxCells, const float* bounds) {
+    GameWaterMesh m;
+    if (w < 2 || h < 2 || z.size() < static_cast<size_t>(w) * static_cast<size_t>(h) || maxCells < 1 ||
+        !std::isfinite(planeZ))
+        return m;
+    // k fine samples per coarse cell, so ceil((side - 1) / k) <= maxCells.
+    const int k = std::max({1, (w - 2) / maxCells + 1, (h - 2) / maxCells + 1});
+    const int nx = (w - 2) / k + 1, ny = (h - 2) / k + 1;   // coarse cells per side
+    auto fine = [&](int i, int j) { return z[static_cast<size_t>(j) * w + i]; };
+    auto col = [&](int ci) { return std::min(ci * k, w - 1); };
+    auto row = [&](int cj) { return std::min(cj * k, h - 1); };
+    std::vector<int32_t> vid(static_cast<size_t>(nx + 1) * (ny + 1), -1);
+    auto vertex = [&](int ci, int cj) -> uint32_t {
+        int32_t& id = vid[static_cast<size_t>(cj) * (nx + 1) + ci];
+        if (id < 0) {
+            const int i = col(ci), j = row(cj);
+            GameWaterVtx v{};
+            v.px = origin[0] + static_cast<float>(i) * step[0];
+            v.py = origin[1] - static_cast<float>(j) * step[1];
+            v.pz = planeZ;
+            v.nz = -1;
+            const float g = fine(i, j);
+            v.rgba[0] = v.rgba[1] = v.rgba[2] = 255;
+            v.rgba[3] = std::isfinite(g) ? game_water_depth_alpha(g - planeZ, depthAttenuation) : 255;   // no terrain: deep
+            id = static_cast<int32_t>(m.verts.size());
+            m.verts.push_back(v);
         }
-        return;
+        return static_cast<uint32_t>(id);
+    };
+    for (int cj = 0; cj < ny; ++cj)
+        for (int ci = 0; ci < nx; ++ci) {
+            bool wet = false;
+            for (int j = row(cj); j <= row(cj + 1) && !wet; ++j)
+                for (int i = col(ci); i <= col(ci + 1) && !wet; ++i) {
+                    const float g = fine(i, j);
+                    wet = !std::isfinite(g) || g > planeZ;
+                }
+            if (!wet) continue;
+            const uint32_t a = vertex(ci, cj), b = vertex(ci + 1, cj), c = vertex(ci, cj + 1), d = vertex(ci + 1, cj + 1);
+            m.indices.insert(m.indices.end(), {a, b, c, b, d, c});
+            ++m.cells;
+        }
+    if (bounds && !m.verts.empty()) {
+        // The bounds outside the grid's rectangle [gx0, gx1] x [gy0, gy1]:
+        // bands north and south of it, then west and east between them.
+        const float bx0 = std::min(bounds[0], bounds[2]), bx1 = std::max(bounds[0], bounds[2]);
+        const float by0 = std::min(bounds[1], bounds[3]), by1 = std::max(bounds[1], bounds[3]);
+        const float gx0 = origin[0], gx1 = origin[0] + static_cast<float>(w - 1) * step[0];
+        const float gy1 = origin[1], gy0 = origin[1] - static_cast<float>(h - 1) * step[1];
+        auto quad = [&](float x0, float y0, float x1, float y1) {
+            if (!(x1 > x0) || !(y1 > y0)) return;
+            const uint32_t base = static_cast<uint32_t>(m.verts.size());
+            const float xs[4] = {x0, x1, x0, x1}, ys[4] = {y1, y1, y0, y0};   // as a grid cell: rows run to -y
+            for (int k = 0; k < 4; ++k) {
+                GameWaterVtx v{};
+                v.px = xs[k];
+                v.py = ys[k];
+                v.pz = planeZ;
+                v.nz = -1;
+                v.rgba[0] = v.rgba[1] = v.rgba[2] = v.rgba[3] = 255;
+                m.verts.push_back(v);
+            }
+            m.indices.insert(m.indices.end(), {base, base + 1, base + 2, base + 1, base + 3, base + 2});
+            ++m.cells;
+        };
+        quad(bx0, std::max(gy1, by0), bx1, by1);                       // past the north edge (+y)
+        quad(bx0, by0, bx1, std::min(gy0, by1));                       // past the south edge
+        const float y0 = std::max(gy0, by0), y1 = std::min(gy1, by1);
+        quad(bx0, y0, std::min(gx0, bx1), y1);                         // west
+        quad(std::max(gx1, bx0), y0, bx1, y1);                         // east
     }
-    if (unlimited() || frameMs > targetMs * 0.8f) return;
-    // Well under the target.
-    if (used >= wanted) {   // every candidate fitted: nothing to hold back
-        allowance = INT_MAX;
-        return;
+    return m;
+}
+
+void game_water_colour(const uint8_t stored[4], float out[4]) {
+    for (int k = 0; k < 3; ++k) out[k] = static_cast<float>(stored[2 - k]) / 255.0f;
+    out[3] = static_cast<float>(stored[3]) / 255.0f;
+}
+
+GameWaterUniforms game_water_uniforms(const castlemist::model::Extractor::MapEnvWater& w, double seconds,
+                                      float tileUnit, bool angleDegrees) {
+    GameWaterUniforms u;
+    const double inv = tileUnit > 0 ? 1.0 / static_cast<double>(tileUnit) : 0.0;
+    auto scroll = [&](float speed, float angle, float out[2]) {
+        const double a = angleDegrees ? static_cast<double>(angle) * 3.14159265358979323846 / 180.0 : angle;
+        const double d = static_cast<double>(speed) * (std::isfinite(seconds) ? seconds : 0.0);
+        const double x = d * std::cos(a), y = d * std::sin(a);
+        out[0] = static_cast<float>(x - std::floor(x));   // the textures wrap: frac keeps the UVs precise
+        out[1] = static_cast<float>(y - std::floor(y));
+    };
+    u.prmv[0] = static_cast<float>(static_cast<double>(w.bumpTile[0]) * inv);
+    u.prmv[1] = static_cast<float>(static_cast<double>(w.bumpTile[1]) * inv);
+    scroll(w.patternSpeed, w.patternAngle, &u.prmv[2]);
+    scroll(w.bumpSpeed[0], w.bumpAngle[0], &u.prmd[0]);
+    scroll(w.bumpSpeed[1], w.bumpAngle[1], &u.prmd[2]);
+    u.prme[0] = static_cast<float>(static_cast<double>(w.patternTile) * inv);
+    u.prmp[0] = w.bumpScale[0];
+    u.prmp[1] = w.bumpScale[1];
+    u.prmp[2] = w.distortAmount;
+    u.prmp[3] = w.surfaceFresnel;
+    game_water_colour(w.surfaceShallowColor, u.clrs);
+    game_water_colour(w.surfaceDeepColor, u.clrd);
+    game_water_colour(w.patternColor, u.clrp);
+    return u;
+}
+
+WorldCamera game_water_mirror(const WorldCamera& c, float planeZ) {
+    WorldCamera m = c;
+    m.pos[2] = 2.0f * planeZ - c.pos[2];
+    m.fwd[2] = -c.fwd[2];
+    m.up[0] = -c.up[0];
+    m.up[1] = -c.up[1];
+    return m;
+}
+
+bool game_water_oblique(Mat4& vp, const WorldCamera& mirror, float aspect, float planeZ, float bias) {
+    Vec3 f, r, u;
+    world_camera_basis(mirror, f, r, u);
+    const float farD = std::max(mirror.farDist, 1.0f);
+    const float hh = farD * std::tan(mirror.fovY * 0.5f), hw = hh * aspect;
+    const float lim = planeZ + bias;   // keep z < lim (up is -Z)
+    float s = INFINITY;
+    for (int k = 0; k < 4; ++k) {
+        const float sx = (k & 1) ? 1.0f : -1.0f, sy = (k & 2) ? 1.0f : -1.0f;
+        const float qz = mirror.pos[2] + f.z * farD + r.z * hw * sx + u.z * hh * sy;
+        const float above = lim - qz;   // the plane (0, 0, -1, lim) at the corner
+        if (above > 0) s = std::min(s, farD / above);   // the corner's clip w is its view depth, farD
     }
-    const long long grown = static_cast<long long>(allowance) * 5 / 4 + 64;
-    allowance = grown >= INT_MAX ? INT_MAX : static_cast<int>(grown);
+    if (!std::isfinite(s)) return false;
+    vp.m[2] = 0;
+    vp.m[6] = 0;
+    vp.m[10] = -s;
+    vp.m[14] = s * lim;
+    return true;
+}
+
+void game_water_screen_dims(int width, int height, float farDist, float out[4]) {
+    const float farZ = std::max(farDist, 1.0f);
+    out[0] = 1.0f / static_cast<float>(std::max(1, width));
+    out[1] = 1.0f / static_cast<float>(std::max(1, height));
+    out[2] = world_camera_near(farZ);
+    out[3] = farZ;
+}
+
+float game_water_linear_depth(float d, float nearZ, float farZ) {
+    const float den = farZ - d * (farZ - nearZ);
+    return den > 0 ? nearZ / den : 1.0f;
 }
 
 } // namespace castlemist::render

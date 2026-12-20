@@ -1,0 +1,21 @@
+---
+id: release-notes-index
+type: guide
+title: "Castlemist release notes"
+topics:
+  - tooling
+---
+
+# Release notes
+
+What changed in each version, newest first.
+
+| Version | Released | Highlights |
+| --- | --- | --- |
+| [0.6.0](v0.6.0.md) | 19 Dec 2026 | new main window, new viewers, Unity Start Here, this guide |
+| [0.5.3](v0.5.3.md) | 15 Dec 2026 | faster archive reading, texture fixes |
+| [0.5.2](v0.5.2.md) | 8 Dec 2026 | scrolling materials, Era and First seen |
+| [0.5.1](v0.5.1.md) | 7 Dec 2026 | safer index builds, the setup window |
+| [0.5.0](v0.5.0.md) | 6 Dec 2026 | the first prebuilt release |
+
+Downloads: <https://github.com/spjinx/castlemist/releases>

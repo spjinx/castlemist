@@ -18,6 +18,8 @@
 #include "castlemist/native/gw2_audio.hpp"
 
 #include "castlemist/core/packfile.h"
+#include "castlemist/extract/anim_view.h"
+#include "castlemist/extract/audio_view.h"
 #include "castlemist/core/text.h"
 #include "castlemist/db/index_db.h"
 #include "castlemist/format/sdk_image.h"
@@ -69,7 +71,9 @@ bool build_anim_machine_preview(ExtractedEntry& result, const std::vector<uint8_
         }
     }
 
-    if (!dat_path.empty()) {
+    // With the animation viewer on, the graph's host shows the clips on the model the
+    // user picks a state of; loading the first bound model here would be thrown away.
+    if (!dat_path.empty() && !animation_entries_light()) {
         Gw2Dat dat;
         bool dat_ok = true;
         try { load_dat_file(dat, dat_path); } catch (const std::exception&) { dat_ok = false; }
@@ -170,7 +174,7 @@ ExtractedEntry decompress_raw_entry(std::vector<uint8_t> raw_bytes, uint16_t com
                 if (ie.container == "MODL" && (db_has_chunk("SKEL") || db_has_chunk("ANIM"))) {
                     auto tpl = castlemist::tpl::get_or_auto_load();
                     if (tpl && !dat_path.empty()) {
-                        result.model = build_model_preview(result.decompressed, dat_path, *tpl, /*want_game=*/true);
+                        result.model = build_anim_entry_preview(result.decompressed, dat_path, *tpl);
                     }
                     if (result.model) {
                         result.kind = PreviewKind::Model;
@@ -353,6 +357,14 @@ ExtractedEntry decompress_raw_entry(std::vector<uint8_t> raw_bytes, uint16_t com
         bool isAmsp = result.decompressed.size() >= 12 &&
                       std::memcmp(result.decompressed.data() + 8, "AMSP", 4) == 0;
         if (isAmsp) {
+            // The shell's script viewer lists the script itself and loads a sound when it
+            // is played (castlemist/extract/audio_view.h): nothing more to read here.
+            if (sound_scripts_light() && castlemist::tpl::get_or_auto_load()) {
+                result.kind = PreviewKind::Text;
+                result.text_preview = L"AMSP sound script. The browser's script viewer lists its sounds, triggers, "
+                                      L"handlers, script references and properties.";
+                return result;
+            }
             // AMSP sound bank: the audio lives in external ASND entries it references.
             std::string why;
             if (build_amsp_audio(result.decompressed, dat_path, result, &why)) {
@@ -500,7 +512,7 @@ ExtractedEntry decompress_raw_entry(std::vector<uint8_t> raw_bytes, uint16_t com
          castlemist::core::has_chunk(result.decompressed, "ANIM"))) {
         auto tpl = castlemist::tpl::get_or_auto_load();
         if (tpl && !dat_path.empty()) {
-            result.model = build_model_preview(result.decompressed, dat_path, *tpl, /*want_game=*/true);
+            result.model = build_anim_entry_preview(result.decompressed, dat_path, *tpl);
         }
         if (result.model) {
             result.kind = PreviewKind::Model;

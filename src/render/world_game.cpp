@@ -6,10 +6,12 @@
 
 #include "detail/shaders.h"   // kNormalGBuffer, kLightAccum (the main window's light pre-pass)
 #include "detail/state.h"     // kFarSceneDepth, CB
+#include "world_view_shaders.h"   // kNormalGBufferSkin
 
 #include <d3dcompiler.h>
 
 #include <algorithm>
+#include <cstddef>
 #include <cstring>
 
 namespace castlemist::render {
@@ -91,6 +93,10 @@ bool WorldGamePass::create(ID3D11Device* dev) {
     sm.ComparisonFunc = D3D11_COMPARISON_NEVER;
     sm.MaxLOD = D3D11_FLOAT32_MAX;
     if (FAILED(dev->CreateSamplerState(&sm, &sampler_))) return false;
+    // The water's screen-space targets: clamped, so a distorted lookup at the
+    // edge does not wrap to the far side.
+    sm.AddressU = sm.AddressV = sm.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
+    if (FAILED(dev->CreateSamplerState(&sm, &clamp_))) return false;
     return grey_ && envCube_ && white_ && farDepth_;
 }
 
@@ -100,8 +106,11 @@ void WorldGamePass::reset(size_t models, size_t terrainSlots) {
     terrainBase_ = models;
     built_ = failed_ = lightStandIns_ = 0;
     terrainBuilt_ = terrainFailed_ = 0;
+    skinFailed_ = skinUnskinned_ = 0;
     gpuBytes_ = 0;
     scrolls_ = false;
+    water_ = GameModelWorld{};
+    waterBytes_ = 0;
 }
 
 bool WorldGamePass::add(uint32_t m, std::shared_ptr<const ModelPreview> game) {
@@ -288,12 +297,66 @@ bool WorldGamePass::build_mat(ID3D11Device* dev, const GameMaterial& c, const Mo
     plan(c.psUniforms, c.psConstBuf, c.psConsts, g.psBase, g.psDyn);
     g.vsScroll.clear();
     g.psScroll.clear();
+    const ModelMaterialCPU* src = nullptr;
     for (const auto& m : game.materials)
         if (m.index == c.index) {
+            src = &m;
             game_uv_scrolls(c.vsUniforms, m.texTransforms, g.vsScroll);
             game_uv_scrolls(c.psUniforms, m.texTransforms, g.psScroll);
             break;
         }
+    // The skinned feed (variant 1) for animated instances, map-game-look-plan.md
+    // §8. Optional: a failure here leaves vsSkin null with skinWanted set, and
+    // only the animated instances of the model fall back.
+    g.skinWanted = !c.vsSkinDXBC.empty();
+    if (g.skinWanted) {
+        int off = -1, max = 0;
+        for (const GameShaderUniform& u : c.vsSkinUniforms)
+            if (u.name == "grbones" && u.type == 4) {   // mat4 grbones[255], regCount 1020
+                off = u.byteOff;
+                max = u.vec4s / 4;
+            }
+        const uint64_t hs = hash_bytes(c.vsSkinDXBC);
+        bool skinOk = off >= 0 && max > 0;
+        ID3D11VertexShader* sv = nullptr;
+        ID3D11InputLayout* sil = nullptr;
+        if (skinOk) {
+            ComPtr<ID3D11VertexShader>& v = vs_[hs];
+            if (!v && FAILED(dev->CreateVertexShader(c.vsSkinDXBC.data(), c.vsSkinDXBC.size(), nullptr, &v))) {
+                vs_.erase(hs);
+                skinOk = false;
+            } else {
+                sv = v.Get();
+            }
+        }
+        if (skinOk) {
+            ComPtr<ID3D11InputLayout>& l = il_[hs];
+            std::vector<std::string> names;
+            std::vector<D3D11_INPUT_ELEMENT_DESC> el;
+            if (!l && (!game_input_layout(c.vsSkinDXBC, names, el) ||
+                       FAILED(dev->CreateInputLayout(el.data(), static_cast<UINT>(el.size()), c.vsSkinDXBC.data(),
+                                                     c.vsSkinDXBC.size(), &l)))) {
+                il_.erase(hs);
+                skinOk = false;
+            } else {
+                sil = l.Get();
+            }
+        }
+        if (skinOk) {
+            plan(c.vsSkinUniforms, c.vsSkinConstBuf, c.vsSkinConsts, g.vsSkinBase, g.vsSkinDyn);
+            if (static_cast<size_t>(off) + static_cast<size_t>(max) * 64 <= g.vsSkinBase.size()) {
+                g.vsSkin = sv;
+                g.ilSkin = sil;
+                g.bonesOff = off;
+                g.bonesMax = max;
+                g.vsSkinScroll.clear();
+                if (src) game_uv_scrolls(c.vsSkinUniforms, src->texTransforms, g.vsSkinScroll);
+            } else {
+                g.vsSkinBase.clear();
+                g.vsSkinDyn.clear();
+            }
+        }
+    }
     g.ok = true;
     return true;
 }
@@ -338,6 +401,8 @@ void WorldGamePass::build(ID3D11Device* dev, uint32_t m, const ModelPreview& pre
             GameModelWorld::Sub sub;
             sub.first = static_cast<uint32_t>(idx.size());
             sub.mat = mesh.materialIndex;
+            sub.kind = game_mesh_skin_kind(mesh.hasSkin, mesh.fvf);
+            if (sub.kind == GameSkinKind::Rigid) sub.bone = static_cast<int>(mesh.vertices[0].bidx[0]);
             for (uint32_t i : *src)
                 if (i < mesh.vertices.size()) idx.push_back(base[mi] + i);
             sub.count = static_cast<uint32_t>(idx.size()) - sub.first;
@@ -371,6 +436,24 @@ void WorldGamePass::build(ID3D11Device* dev, uint32_t m, const ModelPreview& pre
         return;
     }
     gpuBytes_ += verts.size() * sizeof(GVertex) + idx.size() * sizeof(uint32_t);
+    // Animated instances: the bones the Smooth meshes index (all four
+    // components: the VS reads each, weight 0 or not) and their palettes.
+    for (size_t mi = 0; mi < preview.meshes.size(); ++mi) {
+        const ModelMeshCPU& mesh = preview.meshes[mi];
+        if (mesh.indices.empty() || game_mesh_skin_kind(mesh.hasSkin, mesh.fvf) != GameSkinKind::Smooth) continue;
+        if (mesh.materialIndex >= gm.mats.size()) continue;
+        const GameMatWorld& x = gm.mats[mesh.materialIndex];
+        if (!x.vsSkin) {
+            if (x.skinWanted) gm.skinFailed = true;      // castlemist could not build it
+            else gm.skinUnskinned = true;                // the AMAT has no variant 1: the client's fallback
+            continue;
+        }
+        gm.bonesMax = gm.bonesMax ? std::min(gm.bonesMax, x.bonesMax) : x.bonesMax;
+        for (const GVertex& v : mesh.vertices)
+            for (uint32_t b : v.bidx) gm.maxBone = std::max(gm.maxBone, static_cast<int>(std::min<uint32_t>(b, 1u << 20)));
+    }
+    skinFailed_ += gm.skinFailed ? 1 : 0;
+    skinUnskinned_ += gm.skinUnskinned ? 1 : 0;
     for (const GameMatWorld& x : gm.mats) gm.lightStandIn = gm.lightStandIn || (x.ok && x.lightStandIn);
     for (const GameModelWorld::Sub& s : gm.lodSubs[0]) lightStandIns_ += gm.mats[s.mat].lightStandIn ? 1 : 0;
     // Only a prop that will draw with its game shaders asks WorldView for frames
@@ -405,6 +488,25 @@ bool WorldGamePass::create_prepass(ID3D11Device* dev) {
     if (FAILED(dev->CreateBuffer(&bd, nullptr, &nrmCb_))) return false;
     bd.ByteWidth = 24 * sizeof(float);   // shRed, shGreen, shBlue, shSun, shSunColor, encParams
     if (FAILED(dev->CreateBuffer(&bd, nullptr, &lightCb_))) return false;
+    // Animated props (kNormalGBufferSkin): optional; without it their Smooth
+    // submeshes lay their normals in bind pose through VSNrm.
+    ComPtr<ID3DBlob> sv;
+    const D3D11_INPUT_ELEMENT_DESC sel[] = {
+        {"POSITION", 0, DXGI_FORMAT_R32G32B32_FLOAT, 0, 0, D3D11_INPUT_PER_VERTEX_DATA, 0},
+        {"NORMAL", 0, DXGI_FORMAT_R32G32B32_FLOAT, 0, 12, D3D11_INPUT_PER_VERTEX_DATA, 0},
+        {"TEXCOORD", 0, DXGI_FORMAT_R32G32_FLOAT, 0, 48, D3D11_INPUT_PER_VERTEX_DATA, 0},
+        {"BLENDINDICES", 0, DXGI_FORMAT_R32G32B32A32_UINT, 0, offsetof(GVertex, bidx), D3D11_INPUT_PER_VERTEX_DATA, 0},
+        {"BLENDWEIGHT", 0, DXGI_FORMAT_R32G32B32A32_FLOAT, 0, offsetof(GVertex, bwt), D3D11_INPUT_PER_VERTEX_DATA, 0},
+    };
+    bd.ByteWidth = 255 * 64;
+    if (!blob(world_shaders::kNormalGBufferSkin, "VSNrmSkin", "vs_5_0", sv) ||
+        FAILED(dev->CreateVertexShader(sv->GetBufferPointer(), sv->GetBufferSize(), nullptr, &nrmSkinVs_)) ||
+        FAILED(dev->CreateInputLayout(sel, 5, sv->GetBufferPointer(), sv->GetBufferSize(), &nrmSkinIl_)) ||
+        FAILED(dev->CreateBuffer(&bd, nullptr, &bonesCb_))) {
+        nrmSkinVs_.Reset();
+        nrmSkinIl_.Reset();
+        bonesCb_.Reset();
+    }
     return SUCCEEDED(dev->CreateVertexShader(nv->GetBufferPointer(), nv->GetBufferSize(), nullptr, &nrmVs_)) &&
            SUCCEEDED(dev->CreatePixelShader(np->GetBufferPointer(), np->GetBufferSize(), nullptr, &nrmPs_)) &&
            SUCCEEDED(dev->CreateVertexShader(lv->GetBufferPointer(), lv->GetBufferSize(), nullptr, &lightVs_)) &&
@@ -463,19 +565,55 @@ void WorldGamePass::light_prepass(ID3D11DeviceContext* ctx, const std::vector<Pr
     ctx->PSSetConstantBuffers(0, 1, nrmCb_.GetAddressOf());
     ctx->PSSetSamplers(0, 1, sampler_.GetAddressOf());
     const UINT offset = 0;
+    bool skinBound = false;   // kNormalGBufferSkin is bound (else VSNrm)
+    auto bindVs = [&](bool skin) {
+        if (skin == skinBound) return;
+        skinBound = skin;
+        ctx->IASetInputLayout(skin ? nrmSkinIl_.Get() : nrmIl_.Get());
+        ctx->VSSetShader(skin ? nrmSkinVs_.Get() : nrmVs_.Get(), nullptr, 0);
+    };
     for (const PrepassInst& in : insts) {
         const std::vector<GameModelWorld::Sub>* subs = subs_at(in.m, in.lod);
         if (!subs || !in.world) continue;
         const GameModelWorld& gm = models_[in.m];
         const UINT stride = gm.stride;
-        CB cb{};
-        cb.mvp = mul(*in.world, frame_.viewProj);
-        cb.model = *in.world;
         ctx->IASetVertexBuffers(0, 1, gm.vb.GetAddressOf(), &stride, &offset);
         ctx->IASetIndexBuffer(gm.ib.Get(), DXGI_FORMAT_R32_UINT, 0);
+        // An animated instance's Smooth submeshes: the pose * World palette,
+        // row-vector, as kNormalGBufferSkin reads it (b1).
+        bool palOk = false;
+        if (in.pose && !in.pose->empty() && nrmSkinVs_ && bonesCb_) {
+            const size_t n = std::min<size_t>(in.pose->size() / 16, 255);
+            palRow_.resize(n * 16);
+            for (size_t b = 0; b < n; ++b) {
+                Mat4 pb;
+                std::memcpy(pb.m, in.pose->data() + b * 16, sizeof pb.m);
+                const Mat4 c = mul(pb, *in.world);
+                std::memcpy(&palRow_[b * 16], c.m, sizeof c.m);
+            }
+            D3D11_MAPPED_SUBRESOURCE bm;
+            if (n > 0 && SUCCEEDED(ctx->Map(bonesCb_.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &bm))) {
+                std::memset(bm.pData, 0, 255 * 64);
+                std::memcpy(bm.pData, palRow_.data(), palRow_.size() * sizeof(float));
+                ctx->Unmap(bonesCb_.Get(), 0);
+                ctx->VSSetConstantBuffers(1, 1, bonesCb_.GetAddressOf());
+                palOk = true;
+            }
+        }
         for (const GameModelWorld::Sub& s : *subs) {
             const GameMatWorld& g = gm.mats[s.mat];
             if (g.blend) continue;   // translucent surfaces read the buffer, they do not write it
+            // The pose this submesh follows (draw_animated's rule).
+            Mat4 w = *in.world;
+            bool skin = false;
+            if (in.pose) {
+                if (s.kind == GameSkinKind::Rigid) w = game_rigid_world(*in.pose, s.bone, *in.world);
+                else if (s.kind == GameSkinKind::Smooth && g.vsSkin && palOk) skin = true;
+            }
+            bindVs(skin);
+            CB cb{};
+            cb.mvp = skin ? frame_.viewProj : mul(w, frame_.viewProj);
+            cb.model = w;
             ID3D11ShaderResourceView* dif = g.texFile[0] ? tex.srv(g.texFile[0], false) : nullptr;
             cb.hasTex = (dif && g.cutout) ? 1.0f : 0.0f;
             cb.cutout = g.cutout ? 1.0f : 0.0f;
@@ -487,6 +625,7 @@ void WorldGamePass::light_prepass(ID3D11DeviceContext* ctx, const std::vector<Pr
             ctx->DrawIndexed(s.count, s.first, 0);
         }
     }
+    bindVs(false);
     ID3D11ShaderResourceView* none = nullptr;
     ctx->PSSetShaderResources(0, 1, &none);
 
@@ -518,6 +657,15 @@ void WorldGamePass::light_prepass(ID3D11DeviceContext* ctx, const std::vector<Pr
     ctx->PSSetShaderResources(0, 1, &none);
     ctx->OMSetRenderTargets(0, nullptr, nullptr);
     lightValid_ = true;
+}
+
+bool WorldGamePass::can_animate(uint32_t m, size_t bones) const {
+    if (m >= models_.size() || models_[m].state != GameModelWorld::State::Ready) return false;
+    const GameModelWorld& gm = models_[m];
+    if (gm.skinFailed) return false;
+    if (gm.maxBone < 0) return true;   // no Smooth submesh on a skinned VS
+    const size_t usable = std::min(bones, static_cast<size_t>(std::max(gm.bonesMax, 0)));
+    return static_cast<size_t>(gm.maxBone) < usable;
 }
 
 bool WorldGamePass::has_blended(uint32_t m) const {
@@ -592,10 +740,34 @@ void WorldGamePass::set_instance(const Mat4& world) {
     put_matrix(inst_[2], mul(world, frame_.view));
 }
 
+void WorldGamePass::write_skin_cb(ID3D11DeviceContext* ctx, ID3D11Buffer* b, const GameMatWorld& g,
+                                  const std::vector<float>& palette) {
+    D3D11_MAPPED_SUBRESOURCE ms;
+    if (FAILED(ctx->Map(b, 0, D3D11_MAP_WRITE_DISCARD, 0, &ms))) return;
+    uint8_t* p = static_cast<uint8_t*>(ms.pData);
+    // The whole base: entries past the pose stay zero (never NaN from a
+    // discarded buffer, should a weight-0 index point there).
+    std::memcpy(p, g.vsSkinBase.data(), g.vsSkinBase.size());
+    for (const GameMatWorld::Dyn& d : g.vsSkinDyn) {
+        const int v = static_cast<int>(d.var);
+        const float* src = v <= static_cast<int>(GameDyn::WorldView) ? inst_[v] : frame_.v[v];
+        std::memcpy(p + d.off, src, static_cast<size_t>(d.vec4s) * 16);
+    }
+    for (const GameUvScroll& s : g.vsSkinScroll) {
+        if (static_cast<size_t>(s.byteOff) + 16 > g.vsSkinBase.size()) continue;
+        const float off = game_uv_scroll_offset(s.rate, frame_.seconds, frame_.scrollUnitSeconds);
+        std::memcpy(p + s.byteOff + 8, &off, sizeof off);
+    }
+    const size_t bytes = std::min(palette.size() * sizeof(float), static_cast<size_t>(g.bonesMax) * 64);
+    if (g.bonesOff >= 0 && static_cast<size_t>(g.bonesOff) + bytes <= g.vsSkinBase.size())
+        std::memcpy(p + g.bonesOff, palette.data(), bytes);
+    ctx->Unmap(b, 0);
+}
+
 void WorldGamePass::bind_material(ID3D11DeviceContext* ctx, const GameMatWorld& g, ID3D11Buffer* vcb,
-                                  ID3D11Buffer* pcb, const TextureCache& tex) {
-    ctx->IASetInputLayout(g.il);
-    ctx->VSSetShader(g.vs, nullptr, 0);
+                                  ID3D11Buffer* pcb, const TextureCache& tex, bool skinned) {
+    ctx->IASetInputLayout(skinned ? g.ilSkin : g.il);
+    ctx->VSSetShader(skinned ? g.vsSkin : g.vs, nullptr, 0);
     ctx->PSSetShader(g.ps, nullptr, 0);
     ctx->VSSetConstantBuffers(0, 1, &vcb);
     ctx->PSSetConstantBuffers(0, 1, &pcb);
@@ -610,6 +782,9 @@ void WorldGamePass::bind_material(ID3D11DeviceContext* ctx, const GameMatWorld& 
             case 2: srv[k] = envCube_.Get(); break;
             case 3: srv[k] = white_.Get(); break;
             case 4: srv[k] = farDepth_.Get(); break;
+            case 5: srv[k] = engine_[0] ? engine_[0] : farDepth_.Get(); break;
+            case 6: srv[k] = engine_[1] ? engine_[1] : grey_.Get(); break;
+            case 7: srv[k] = engine_[2] ? engine_[2] : grey_.Get(); break;
             default: break;
             }
         }
@@ -688,6 +863,183 @@ int WorldGamePass::draw_instance(ID3D11Device* dev, ID3D11DeviceContext* ctx, ui
         ++draws;
     }
     return draws;
+}
+
+int WorldGamePass::draw_animated(ID3D11Device* dev, ID3D11DeviceContext* ctx, uint32_t m, const Mat4& world,
+                                 const std::vector<float>& pose, bool blendedPass, const TextureCache& tex,
+                                 ID3D11DepthStencilState* dss, ID3D11DepthStencilState* dssNoWrite, size_t& tris,
+                                 int lod) {
+    const std::vector<GameModelWorld::Sub>* subs = subs_at(m, lod);
+    if (!subs) return 0;
+    GameModelWorld& gm = models_[m];
+    const UINT stride = gm.stride, offset = 0;
+    ctx->IASetVertexBuffers(0, 1, gm.vb.GetAddressOf(), &stride, &offset);
+    ctx->IASetIndexBuffer(gm.ib.Get(), DXGI_FORMAT_R32_UINT, 0);
+    bool palReady = false;
+    int draws = 0;
+    for (const GameModelWorld::Sub& s : *subs) {
+        const GameMatWorld& g = gm.mats[s.mat];
+        if ((g.blend != nullptr) != blendedPass) continue;
+        const bool skinned = s.kind == GameSkinKind::Smooth && g.vsSkin;
+        if (skinned && !palReady) palReady = game_bone_palette(pose, world, gm.bonesMax, pal_);
+        if (skinned && !palReady) continue;
+        set_instance(s.kind == GameSkinKind::Rigid ? game_rigid_world(pose, s.bone, world) : world);
+        ID3D11Buffer* vcb = cbuffer(dev, skinned ? g.vsSkinBase.size() : g.vsBase.size(), true);
+        ID3D11Buffer* pcb = cbuffer(dev, g.psBase.size(), false);
+        if (!vcb || !pcb) continue;
+        if (skinned) write_skin_cb(ctx, vcb, g, pal_);
+        else write_cb(ctx, vcb, g.vsBase, g.vsDyn, g.vsScroll);
+        write_cb(ctx, pcb, g.psBase, g.psDyn, g.psScroll);
+        bind_material(ctx, g, vcb, pcb, tex, skinned);
+        if (blendedPass) {
+            ctx->OMSetBlendState(g.blend, nullptr, 0xffffffff);
+            ctx->OMSetDepthStencilState(g.depthWrite ? dss : dssNoWrite, 0);
+        } else {
+            ctx->OMSetBlendState(g.opaqueBlend, nullptr, 0xffffffff);
+            ctx->OMSetDepthStencilState(dss, 0);
+        }
+        ctx->DrawIndexed(s.count, s.first, 0);
+        tris += s.count / 3;
+        ++draws;
+    }
+    return draws;
+}
+
+void WorldGamePass::build_water(ID3D11Device* dev, const GameMaterial& c, const std::vector<uint32_t>& texFileIds,
+                                const GameWaterMesh& mesh, const GameVals& vals) {
+    GameModelWorld& gm = water_;
+    if (gm.built) return;
+    gm.built = true;
+    gm.state = GameModelWorld::State::NoShader;
+    gm.stride = sizeof(GameWaterVtx);
+    auto fail = [&]() {
+        gm.mats.clear();
+        gm.lodSubs.clear();
+        gm.vb.Reset();
+        gm.ib.Reset();
+        waterIl_.Reset();
+    };
+    if (mesh.verts.empty() || mesh.indices.empty()) return fail();
+    // The water VS reads POSITION, NORMAL and COLOR (only COLOR.w); the
+    // generic game layout has no byte COLOR, so the water has its own.
+    std::vector<std::string> names;
+    std::vector<D3D11_INPUT_ELEMENT_DESC> el;
+    if (!game_input_layout(c.vsDXBC, names, el)) return fail();
+    std::vector<D3D11_INPUT_ELEMENT_DESC> wl;
+    for (const D3D11_INPUT_ELEMENT_DESC& e : el) {
+        D3D11_INPUT_ELEMENT_DESC d = e;
+        d.InputSlot = 0;
+        d.InputSlotClass = D3D11_INPUT_PER_VERTEX_DATA;
+        d.InstanceDataStepRate = 0;
+        const std::string sem = e.SemanticName ? e.SemanticName : "";
+        if (sem == "POSITION" && e.SemanticIndex == 0) {
+            d.Format = DXGI_FORMAT_R32G32B32_FLOAT;
+            d.AlignedByteOffset = offsetof(GameWaterVtx, px);
+        } else if (sem == "NORMAL" && e.SemanticIndex == 0) {
+            d.Format = DXGI_FORMAT_R32G32B32_FLOAT;
+            d.AlignedByteOffset = offsetof(GameWaterVtx, nx);
+        } else if (sem == "COLOR" && e.SemanticIndex == 0) {
+            d.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+            d.AlignedByteOffset = offsetof(GameWaterVtx, rgba);
+        } else {
+            return fail();
+        }
+        wl.push_back(d);
+    }
+    if (wl.empty() || FAILED(dev->CreateInputLayout(wl.data(), static_cast<UINT>(wl.size()), c.vsDXBC.data(),
+                                                    c.vsDXBC.size(), &waterIl_)))
+        return fail();
+    ModelPreview texList;
+    texList.textures.resize(texFileIds.size());
+    for (size_t j = 0; j < texFileIds.size(); ++j) texList.textures[j].fileId = texFileIds[j];
+    GameMaterial one = c;
+    one.index = 0;
+    gm.mats.assign(1, GameMatWorld{});
+    GameMatWorld& g = gm.mats[0];
+    if (!build_mat(dev, one, texList, vals, g)) return fail();
+    g.il = waterIl_.Get();
+    for (const GameSamplerCPU& s : c.samplers) {
+        if (s.slot < 0 || s.slot >= 16) continue;
+        const int8_t role = s.engineRole == 35 ? 5 : s.engineRole == 36 ? 6 : s.engineRole == 46 ? 7 : 0;
+        if (!role) continue;
+        g.texFile[s.slot] = 0;
+        g.global[s.slot] = role;
+    }
+    auto find = [](const std::vector<GameShaderUniform>& us, const char* n, size_t size) {
+        for (const GameShaderUniform& x : us)
+            if (x.type != 0 && x.name == n && x.byteOff >= 0 && static_cast<size_t>(x.byteOff) + 16 <= size)
+                return x.byteOff;
+        return -1;
+    };
+    const char* vsNames[3] = {"wtrprmv", "wtrprmd", "wtrprme"};
+    const char* psNames[5] = {"wtrprmp", "wtrclrs", "wtrclrd", "wtrclrp", "BlurryWater"};
+    for (int k = 0; k < 3; ++k) waterVsOff_[k] = find(c.vsUniforms, vsNames[k], g.vsBase.size());
+    for (int k = 0; k < 5; ++k) waterPsOff_[k] = find(c.psUniforms, psNames[k], g.psBase.size());
+
+    D3D11_BUFFER_DESC bd{};
+    bd.Usage = D3D11_USAGE_IMMUTABLE;
+    bd.ByteWidth = static_cast<UINT>(mesh.verts.size() * sizeof(GameWaterVtx));
+    bd.BindFlags = D3D11_BIND_VERTEX_BUFFER;
+    D3D11_SUBRESOURCE_DATA sd{mesh.verts.data(), 0, 0};
+    if (FAILED(dev->CreateBuffer(&bd, &sd, &gm.vb))) return fail();
+    bd.ByteWidth = static_cast<UINT>(mesh.indices.size() * sizeof(uint32_t));
+    bd.BindFlags = D3D11_BIND_INDEX_BUFFER;
+    sd.pSysMem = mesh.indices.data();
+    if (FAILED(dev->CreateBuffer(&bd, &sd, &gm.ib))) return fail();
+    gm.lodSubs.assign(1, {GameModelWorld::Sub{0, static_cast<uint32_t>(mesh.indices.size()), 0}});
+    waterBytes_ = mesh.verts.size() * sizeof(GameWaterVtx) + mesh.indices.size() * sizeof(uint32_t);
+    gm.state = GameModelWorld::State::Waiting;
+}
+
+GameModelWorld::State WorldGamePass::water_state(const TextureCache& tex) {
+    if (!water_.built) return GameModelWorld::State::NoData;
+    if (water_.state == GameModelWorld::State::NoShader) return water_.state;
+    return settle(water_, tex);
+}
+
+int WorldGamePass::draw_water(ID3D11Device* dev, ID3D11DeviceContext* ctx, const GameFrame& f,
+                              const GameWaterUniforms& u, ID3D11ShaderResourceView* sceneDepth,
+                              ID3D11ShaderResourceView* sceneColour, ID3D11ShaderResourceView* reflection,
+                              const TextureCache& tex, ID3D11DepthStencilState* dss,
+                              ID3D11DepthStencilState* dssNoWrite, size_t& tris) {
+    if (water_.state != GameModelWorld::State::Ready || water_.mats.empty() || water_.lodSubs.empty()) return 0;
+    const GameMatWorld& g = water_.mats[0];
+    ID3D11Buffer* vcb = cbuffer(dev, g.vsBase.size(), true);
+    ID3D11Buffer* pcb = cbuffer(dev, g.psBase.size(), false);
+    if (!vcb || !pcb) return 0;
+    const GameFrame keep = frame_;
+    frame_ = f;
+    set_instance(identity());
+    std::vector<uint8_t> vb = g.vsBase, pb = g.psBase;
+    const float* vsv[3] = {u.prmv, u.prmd, u.prme};
+    const float* psv[5] = {u.prmp, u.clrs, u.clrd, u.clrp, u.blurry};
+    for (int k = 0; k < 3; ++k)
+        if (waterVsOff_[k] >= 0) std::memcpy(vb.data() + waterVsOff_[k], vsv[k], 16);
+    for (int k = 0; k < 5; ++k)
+        if (waterPsOff_[k] >= 0) std::memcpy(pb.data() + waterPsOff_[k], psv[k], 16);
+    write_cb(ctx, vcb, vb, g.vsDyn, g.vsScroll);
+    write_cb(ctx, pcb, pb, g.psDyn, g.psScroll);
+    engine_[0] = sceneDepth;
+    engine_[1] = sceneColour;
+    engine_[2] = reflection;
+    bind_common(ctx);
+    bind_material(ctx, g, vcb, pcb, tex);
+    for (int k = 0; k < 16; ++k)
+        if (g.global[k] >= 5 && g.global[k] <= 7) ctx->PSSetSamplers(static_cast<UINT>(k), 1, clamp_.GetAddressOf());
+    const UINT stride = water_.stride, offset = 0;
+    ctx->IASetVertexBuffers(0, 1, water_.vb.GetAddressOf(), &stride, &offset);
+    ctx->IASetIndexBuffer(water_.ib.Get(), DXGI_FORMAT_R32_UINT, 0);
+    ctx->OMSetBlendState(g.blend ? g.blend : g.opaqueBlend, nullptr, 0xffffffff);
+    ctx->OMSetDepthStencilState(g.depthWrite ? dss : dssNoWrite, 0);
+    const GameModelWorld::Sub& s = water_.lodSubs[0][0];
+    ctx->DrawIndexed(s.count, s.first, 0);
+    tris += s.count / 3;
+    engine_[0] = engine_[1] = engine_[2] = nullptr;
+    ID3D11ShaderResourceView* none[16] = {};
+    ctx->PSSetShaderResources(0, 16, none);
+    bind_common(ctx);   // the shared sampler back on every slot
+    frame_ = keep;
+    return 1;
 }
 
 } // namespace castlemist::render

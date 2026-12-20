@@ -30,7 +30,7 @@
 //                    (light.ambient is fill x min(intensity, 1) of the same fill, so
 //                    the two are not added)
 //   post             Post Processing Stack v2 (com.unity.postprocessing; compiled
-//                    only with UNITY_POST_PROCESSING_STACK_V2 and the asmdef's
+//                    only with the asmdef's
 //                    CASTLEMIST_PPV2 version define): a global PostProcessVolume on
 //                    the "PostProcessing" layer (created in the first free user layer,
 //                    22.. first: VRChat's own are 0-21) with the profile
@@ -86,7 +86,7 @@ using UnityEditor;
 using UnityEditor.SceneManagement;
 using UnityEngine;
 using UnityEngine.Rendering;
-#if UNITY_POST_PROCESSING_STACK_V2 && CASTLEMIST_PPV2
+#if CASTLEMIST_PPV2
 using UnityEngine.Rendering.PostProcessing;
 #endif
 using Object = UnityEngine.Object;
@@ -816,7 +816,7 @@ namespace Castlemist
 
         static string Post(Context c, WorldManifest.EnvironmentEntry env, GameObject envRoot, Bounds map)
         {
-#if UNITY_POST_PROCESSING_STACK_V2 && CASTLEMIST_PPV2
+#if CASTLEMIST_PPV2
             WorldManifest.EffectEntry fx = env != null ? env.Effect : null;
             string path = c.Root + "/GW2_" + c.M.MapFileId + "_PostProcess.asset";
             var profile = AssetDatabase.LoadAssetAtPath<PostProcessProfile>(path);
@@ -909,7 +909,7 @@ namespace Castlemist
 #endif
         }
 
-#if UNITY_POST_PROCESSING_STACK_V2 && CASTLEMIST_PPV2
+#if CASTLEMIST_PPV2
         /// A zone's / preset's own post profile at @p path (2026-11-10): @p fx's bloom, saturation and clut as Post reads
         /// them, a colour filter + exposure for its light rig against the map's key (UNPROVEN, by eye), no AO / DOF, then
         /// the custom tonemap like the global profile.
@@ -958,8 +958,10 @@ namespace Castlemist
             desc = "sat " + F(sat) + (lut != null ? ", lut" : "") + ", tint " + ColorUtility.ToHtmlStringRGB(tint) + ", exposure " + F(exposure);
             return profile;
         }
+#endif
 
-
+        // 2026-12-19: ConvexPieces and its helpers need no Post Processing (GW2Water uses them), so they sit outside
+        // the guard and the package compiles without it.
         /// @p poly (any winding, simple) as convex pieces: ear-clipped triangles, merged greedily across shared edges
         /// while the merged polygon stays convex (Hertel-Mehlhorn).
         internal static List<List<Vector2>> ConvexPieces(List<Vector2> poly)
@@ -1040,6 +1042,10 @@ namespace Castlemist
             return null;
         }
 
+        /// The homestead atmospheres' root and switch names (BuildAtmospheres, below).
+        public const string AtmosphereRoot = "GW2 Atmospheres", AtmosphereSwitch = "GW2 Atmosphere Switch";
+
+#if CASTLEMIST_PPV2
         /// A closed prism over the convex polygon @p poly (x, z) from @p y0 to @p y1.
         static Mesh Prism(List<Vector2> poly, float y0, float y1)
         {
@@ -1064,7 +1070,7 @@ namespace Castlemist
         // the zones' 10+, so the cave keeps its own) with its own profile (ZoneProfile); a synced GW2Festival
         // ("GW2 Atmosphere Switch": Default + the presets, one GW2MapLayer each) picks one for everyone, and the
         // GMMenu gets an Atmosphere row (GW2MenuLook). The presets' haze, sky and clouds are not applied.
-        public const string AtmosphereRoot = "GW2 Atmospheres", AtmosphereSwitch = "GW2 Atmosphere Switch";
+        // (AtmosphereRoot and AtmosphereSwitch are above the guard: GW2MenuLook needs them without Post Processing.)
 
         [MenuItem("Castlemist/GW2 Atmospheres (homestead presets, GM switch)")]
         public static void AtmospheresMenu() { Debug.Log("CASTLEMIST " + BuildAtmospheres()); }
@@ -1158,7 +1164,7 @@ namespace Castlemist
 
         public static string BuildZoneVolumes()
         {
-#if UNITY_POST_PROCESSING_STACK_V2 && CASTLEMIST_PPV2
+#if CASTLEMIST_PPV2
             var scene = UnityEditor.SceneManagement.EditorSceneManager.GetActiveScene();
             string root = System.IO.Path.GetDirectoryName(scene.path).Replace('\\', '/');
             string manPath = root + "/manifest.json";
@@ -1231,7 +1237,7 @@ namespace Castlemist
 #endif
         }
 
-#if UNITY_POST_PROCESSING_STACK_V2 && CASTLEMIST_PPV2
+#if CASTLEMIST_PPV2
         static T Effect<T>(PostProcessProfile p) where T : PostProcessEffectSettings
         {
             T s;

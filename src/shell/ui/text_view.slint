@@ -1,0 +1,535 @@
+// The shell's text viewer: one component for every text Castlemist shows in a Slint
+// surface (a text file, an exported XML or JSON view, a summary).
+//
+//   TextViewer { slot: 0; }
+//
+// shows the text C++ put in that slot (src/shell/text_view.h, TextHub): monospaced,
+// with line numbers, syntax colours for CSS, HTML / XML, JavaScript, JSON,
+// ActionScript and PHP, and its own toolbar: "Wrap lines", "Highlight <language>",
+// the notes for a very large text, and Copy. Only the rows on screen exist (the list
+// is virtual), so a text of millions of lines scrolls like a short one.
+//
+// Select with the mouse (a double click takes a word), Ctrl+A selects everything,
+// Ctrl+C copies. Wrap and Highlight are shared by every viewer and stay as the user
+// left them (TextViews.wrap, TextViews.highlight).
+//
+// A row that C++ marks as a heading (a line starting with U+001E, see
+// castlemist/ui/shell_text.h) is drawn as a ruled title: records that follow one
+// another stay visibly apart.
+
+import { ListView } from "std-widgets.slint";
+import { Theme, Glyph } from "theme.slint";
+import { ScrollThumb } from "widgets.slint";
+import { ToolButton, ToolSep, VGlyph } from "viewer.slint";
+
+// A run of one colour at a column (castlemist/ui/shell_text.h TextRun).
+export struct TextRun {
+    col: int,
+    text: string,
+    tone: int,          // TextTone: 0 plain, 1 comment, 2 string, 3 number, 4 keyword,
+                        // 5 name, 6 attribute, 7 punctuation, 8 meta, 9 variable
+}
+
+export struct TextRow {
+    number: string,     // the line number; "" on a continued row and on a heading
+    runs: [TextRun],
+    cols: int,          // the row's width in columns
+    heading: bool,
+}
+
+// What one slot shows. Filled by TextHub.
+export struct TextState {
+    rows: [TextRow],    // a lazy model: only the rows on screen are made
+    max-cols: int,      // the widest row (sets the horizontal scroll)
+    number-cols: int,   // digits of the last line number; 0: no line numbers
+    language: string,   // "CSS", "HTML / XML", ...; "" for plain text
+    can-highlight: bool,// a language, and small enough to colour
+    too-large: bool,    // a language, but past the highlight limit
+    note: string,       // "Showing the first 5,000,000 of 10,912,345 characters"
+    status: string,     // why there is no text; "" when there is
+    busy: bool,
+    serial: int,        // grows with every new text: the view goes back to the top
+    layout-serial: int, // grows with every layout that lands (Wrap, a new width)
+}
+
+export global TextViews {
+    in property <[TextState]> states;           // by slot
+    in-out property <bool> wrap: false;
+    in-out property <bool> highlight: true;
+    // Wrap is on and the slot's width is now this many columns (0 when wrap is off).
+    callback layout(int, int);
+    // Highlight was switched.
+    callback highlight-changed();
+    // Copy the text between two byte offsets of a slot (either order); all of it
+    // with -1. Offsets, not columns: a zero-width character has no column of its own.
+    callback copy(int, int, int);
+    // The columns of a slot on screen: the first and how many (the rows carry runs
+    // for a window around them).
+    callback view-cols(int, int, int);
+    // The word at (row, col) of a slot: its first column * 65536 + its end column.
+    pure callback word-at(int, int, int) -> int;
+    // A selection is kept as byte offsets as well as rows and columns, so it stays on
+    // the same text when the rows change: (row, col) of a slot to its offset, and an
+    // offset back to its row and its column in the layout on show.
+    pure callback offset-at(int, int, int) -> int;
+    pure callback row-of(int, int) -> int;
+    pure callback col-of(int, int) -> int;
+}
+
+// A horizontal scroll bar in the shell's style (ScrollThumb, turned).
+component HThumb inherits Rectangle {
+    in-out property <length> offset;            // >= 0
+    in property <length> content-width;
+    in property <length> visible-width;
+    property <length> range: max(0px, self.content-width - self.visible-width);
+    property <float> ratio: self.content-width > 0 ? min(1, self.visible-width / self.content-width) : 1;
+    property <length> thumb-w: max(24px, self.width * self.ratio);
+    property <length> track: self.width - self.thumb-w;
+    property <length> drag-x;
+    property <length> drag-offset;
+    height: 10px;
+    visible: self.range > 0;
+    thumb := Rectangle {
+        y: (parent.height - self.height) / 2;
+        height: area.has-hover || area.pressed ? 8px : 5px;
+        width: root.thumb-w;
+        x: root.range > 0 ? root.track * (root.offset / root.range) : 0;
+        border-radius: self.height / 2;
+        background: area.pressed ? Theme.accent : area.has-hover ? Theme.thumb-hover : Theme.thumb;
+        animate height, background { duration: Theme.fade; easing: ease-out; }
+    }
+    area := TouchArea {
+        pointer-event(e) => {
+            if e.kind == PointerEventKind.down && e.button == PointerEventButton.left {
+                if self.mouse-x < thumb.x || self.mouse-x > thumb.x + thumb.width {
+                    root.offset = clamp((self.mouse-x - root.thumb-w / 2) / max(1px, root.track), 0, 1) * root.range;
+                }
+                root.drag-x = self.mouse-x;
+                root.drag-offset = root.offset;
+            }
+        }
+        moved => {
+            if self.pressed && root.track > 0 {
+                root.offset = clamp(root.drag-offset + (self.mouse-x - root.drag-x) / root.track * root.range, 0px, root.range);
+            }
+        }
+    }
+}
+
+// A labelled check box for the toolbar.
+component ToolCheck inherits Rectangle {
+    in property <string> text;
+    in property <bool> checked;
+    in property <bool> enabled: true;
+    in property <string> tip;
+    callback toggled;
+    height: 28px;
+    width: row.preferred-width;
+    border-radius: Theme.radius;
+    background: root.enabled && touch.has-hover ? Theme.raised : transparent;
+    accessible-role: checkbox;
+    accessible-label: root.text;
+    accessible-description: root.tip;
+    accessible-checkable: true;
+    accessible-checked: root.checked;
+    accessible-enabled: root.enabled;
+    accessible-action-default => { if root.enabled { root.toggled(); } }
+    row := HorizontalLayout {
+        padding-left: 7px;
+        padding-right: 9px;
+        spacing: 7px;
+        alignment: start;
+        Rectangle {
+            y: (parent.height - 14px) / 2;
+            width: 14px;
+            height: 14px;
+            border-radius: 3px;
+            border-width: root.checked && root.enabled ? 0px : 1px;
+            border-color: root.enabled ? Theme.muted : Theme.hairline;
+            background: root.checked && root.enabled ? Theme.accent : transparent;
+            if root.checked : Text {
+                text: "\u{E73E}";   // check mark
+                font-family: Theme.icons;
+                font-size: 10px;
+                color: root.enabled ? #ffffff : Theme.muted;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+            }
+        }
+        Text {
+            text: root.text;
+            font-size: Theme.small;
+            color: root.enabled ? Theme.text : Theme.muted;
+            vertical-alignment: center;
+        }
+    }
+    touch := TouchArea {
+        enabled: root.enabled;
+        clicked => { root.toggled(); }
+    }
+}
+
+export component TextViewer inherits Rectangle {
+    // Which text: a TextHub slot.
+    in property <int> slot;
+    // No toolbar (an embedded text that brings its own controls).
+    in property <bool> bare;
+    out property <bool> has-selection: root.sel-on && root.sel-a-off != root.sel-b-off;
+
+    property <TextState> state: TextViews.states[root.slot];
+    property <int> state-serial: root.state.serial;
+    property <length> row-h: 18px;
+    property <length> char-w: max(1px, probe.preferred-width / 20);
+    property <length> gutter-w: root.state.number-cols > 0 ? (root.state.number-cols + 2) * root.char-w : 4px;
+    property <length> pad: 8px;
+    property <length> text-x: root.gutter-w + root.pad;   // column 0, before scrolling
+    property <length> text-w: max(0px, list.visible-width - root.text-x - root.pad);
+    property <int> wrap-cols: TextViews.wrap ? max(16, floor(root.text-w / root.char-w)) : 0;
+    property <length> content-w: root.state.max-cols * root.char-w + root.pad;
+    property <length> scroll-x;
+    property <bool> colours: TextViews.highlight && root.state.can-highlight;
+
+    // Selection: anchor (a) and moving end (b), in rows and columns.
+    property <bool> sel-on;
+    property <int> sel-a-row;
+    property <int> sel-a-col;
+    property <int> sel-b-row;
+    property <int> sel-b-col;
+    // The same two ends as byte offsets: what the rows and columns are rebuilt from
+    // when a new layout lands.
+    property <int> sel-a-off;
+    property <int> sel-b-off;
+    property <int> layout-serial: root.state.layout-serial;
+    property <int> sel-r0: min(root.sel-a-row, root.sel-b-row);
+    property <int> sel-r1: max(root.sel-a-row, root.sel-b-row);
+    property <int> sel-c0: root.sel-a-row < root.sel-b-row ? root.sel-a-col : root.sel-a-row > root.sel-b-row ? root.sel-b-col : min(root.sel-a-col, root.sel-b-col);
+    property <int> sel-c1: root.sel-a-row < root.sel-b-row ? root.sel-b-col : root.sel-a-row > root.sel-b-row ? root.sel-a-col : max(root.sel-a-col, root.sel-b-col);
+
+    // A new text starts at the top, unselected.
+    changed state-serial => {
+        list.content-y = 0px;
+        root.scroll-x = 0px;
+        root.sel-on = false;
+    }
+    // Wrap toggled or the pane resized: the selection back onto the same text, and the
+    // sideways scroll inside the new width.
+    changed layout-serial => {
+        if root.sel-on {
+            root.sel-a-row = TextViews.row-of(root.slot, root.sel-a-off);
+            root.sel-a-col = TextViews.col-of(root.slot, root.sel-a-off);
+            root.sel-b-row = TextViews.row-of(root.slot, root.sel-b-off);
+            root.sel-b-col = TextViews.col-of(root.slot, root.sel-b-off);
+        }
+        root.scroll-to-x(root.scroll-x);
+    }
+    // After an end moves by row and column (the mouse): its offset. Only the end that
+    // moved: the other keeps the offset it has, whatever column it is drawn at.
+    function mark-a() { root.sel-a-off = TextViews.offset-at(root.slot, root.sel-a-row, root.sel-a-col); }
+    function mark-b() { root.sel-b-off = TextViews.offset-at(root.slot, root.sel-b-row, root.sel-b-col); }
+    function mark() {
+        root.mark-a();
+        root.mark-b();
+    }
+    // A wider pane, or a text that changed width, moves the end of the sideways scroll
+    // without a new layout: keep the scroll inside it.
+    property <length> scroll-range: max(0px, root.content-w - root.text-w);
+    changed scroll-range => { root.scroll-to-x(root.scroll-x); }
+    property <int> first-col: floor(root.scroll-x / root.char-w);
+    property <int> view-count: ceil(root.text-w / root.char-w) + 1;
+    changed wrap-cols => { TextViews.layout(root.slot, root.wrap-cols); }
+    changed first-col => { TextViews.view-cols(root.slot, root.first-col, root.view-count); }
+    changed view-count => { TextViews.view-cols(root.slot, root.first-col, root.view-count); }
+    init => {
+        TextViews.layout(root.slot, root.wrap-cols);
+        TextViews.view-cols(root.slot, root.first-col, root.view-count);
+    }
+
+    pure function tone-colour(tone: int) -> color {
+        if !root.colours { return Theme.text; }
+        if Theme.dark {
+            return tone == 1 ? #7f8b9c : tone == 2 ? #a8d58a : tone == 3 ? #e5b86e : tone == 4 ? #c79bf2
+                 : tone == 5 ? #74bdf7 : tone == 6 ? #ef9f6a : tone == 7 ? #9aa1b2 : tone == 8 ? #66c7c0
+                 : tone == 9 ? #f28b8b : Theme.text;
+        }
+        return tone == 1 ? #6a7380 : tone == 2 ? #23803a : tone == 3 ? #a6590a : tone == 4 ? #7d3fc8
+             : tone == 5 ? #0b5fbf : tone == 6 ? #a84f00 : tone == 7 ? #57606a : tone == 8 ? #0b7a77
+             : tone == 9 ? #c0302c : Theme.text;
+    }
+    function col-at(x: length) -> int {
+        max(0, round((x - root.text-x + root.scroll-x) / root.char-w))
+    }
+    function scroll-to-x(x: length) {
+        root.scroll-x = clamp(x, 0px, max(0px, root.content-w - root.text-w));
+    }
+    public function select-all() {
+        root.sel-on = true;
+        root.sel-a-row = 0;
+        root.sel-a-col = 0;
+        root.sel-b-row = max(0, root.state.rows.length - 1);
+        root.sel-b-col = 1000000;
+        root.mark();
+    }
+    public function copy-selection() {
+        if root.has-selection {
+            TextViews.copy(root.slot, root.sel-a-off, root.sel-b-off);
+        } else {
+            TextViews.copy(root.slot, -1, 0);
+        }
+    }
+    public function focus-view() { keys.focus(); }
+
+    background: Theme.bg;
+
+    // Measures the font's cell: 20 characters of a monospaced font.
+    probe := Text {
+        visible: false;
+        text: "00000000000000000000";
+        font-family: "Consolas";
+        font-size: 12px;
+    }
+
+    VerticalLayout {
+        if !root.bare : Rectangle {
+            height: 40px;
+            min-width: 0px;
+            clip: true;
+            background: Theme.panel;
+            Rectangle { y: parent.height - 1px; height: 1px; background: Theme.hairline; }
+            HorizontalLayout {
+                padding-left: 10px;
+                padding-right: 10px;
+                padding-top: 6px;
+                padding-bottom: 6px;
+                spacing: 4px;
+                ToolCheck {
+                    text: "Wrap lines";
+                    tip: "Break long lines at the pane's edge";
+                    checked: TextViews.wrap;
+                    toggled => { TextViews.wrap = !TextViews.wrap; }
+                }
+                ToolCheck {
+                    text: root.state.language == "" ? "Highlight" : "Highlight " + root.state.language;
+                    tip: root.state.too-large ? "Too large to highlight" : root.state.language == "" ? "Plain text: nothing to highlight" : "Syntax colours";
+                    enabled: root.state.can-highlight;
+                    checked: TextViews.highlight && root.state.can-highlight;
+                    toggled => {
+                        TextViews.highlight = !TextViews.highlight;
+                        TextViews.highlight-changed();
+                    }
+                }
+                if root.state.note != "" || root.state.too-large : ToolSep { }
+                if root.state.note != "" : Text {
+                    text: root.state.note;
+                    color: Theme.warning;
+                    font-size: Theme.small;
+                    vertical-alignment: center;
+                    overflow: elide;
+                    min-width: 40px;
+                }
+                if root.state.too-large : Text {
+                    text: root.state.note != "" ? "\u{00B7}  Too large to highlight" : "Too large to highlight";
+                    color: Theme.warning;
+                    font-size: Theme.small;
+                    vertical-alignment: center;
+                    overflow: elide;
+                    min-width: 40px;
+                }
+                Rectangle { horizontal-stretch: 1; min-width: 4px; }
+                if root.state.busy : Text {
+                    text: "\u{2026}";
+                    color: Theme.muted;
+                    font-size: Theme.small;
+                    vertical-alignment: center;
+                }
+                ToolButton {
+                    glyph: VGlyph.copy;
+                    text: root.has-selection ? "Copy selection" : "Copy all";
+                    tip: root.has-selection ? "Copy the selected text (Ctrl+C)" : "Copy the whole text";
+                    enabled: root.state.rows.length > 0;
+                    clicked => { root.copy-selection(); }
+                }
+            }
+        }
+
+        Rectangle {
+            vertical-stretch: 1;
+            clip: true;
+
+            // The line-number gutter, under the rows so it stays put while they scroll
+            // sideways.
+            if root.state.number-cols > 0 : Rectangle {
+                x: 0px;
+                width: root.gutter-w;
+                background: Theme.panel;
+                Rectangle { x: parent.width - 1px; width: 1px; background: Theme.hairline; }
+            }
+
+            list := ListView {
+                vertical-scrollbar-policy: always-off;
+                horizontal-scrollbar-policy: always-off;
+                accessible-label: "Text";
+
+                for row[i] in root.state.rows : Rectangle {
+                    height: root.row-h;
+                    // The selected part of this row.
+                    property <bool> in-sel: root.sel-on && i >= root.sel-r0 && i <= root.sel-r1;
+                    property <int> c0: i == root.sel-r0 ? root.sel-c0 : 0;
+                    property <int> c1: i == root.sel-r1 ? min(root.sel-c1, row.cols) : row.cols + 1;
+
+                    if row.heading : Rectangle {
+                        x: root.gutter-w;
+                        width: parent.width - root.gutter-w;
+                        background: Theme.accent.with-alpha(0.08);
+                        // The rule runs on from the end of the title.
+                        Rectangle {
+                            x: max(0px, root.pad + (row.cols + 1) * root.char-w - root.scroll-x);
+                            width: max(0px, parent.width - self.x);
+                            y: parent.height / 2;
+                            height: 1px;
+                            background: Theme.accent.with-alpha(0.45);
+                        }
+                    }
+                    if in-sel && c1 > c0 : Rectangle {
+                        x: root.text-x + c0 * root.char-w - root.scroll-x;
+                        width: (c1 - c0) * root.char-w;
+                        background: Theme.selected;
+                    }
+                    if row.number != "" : Text {
+                        x: 0px;
+                        width: root.gutter-w - root.char-w;
+                        height: parent.height;
+                        text: row.number;
+                        color: Theme.muted;
+                        font-family: "Consolas";
+                        font-size: 12px;
+                        horizontal-alignment: right;
+                        vertical-alignment: center;
+                    }
+                    Rectangle {
+                        x: root.gutter-w;
+                        width: max(0px, parent.width - root.gutter-w);
+                        clip: true;
+                        // One element per run, sized by the font: a row of a minified
+                        // script holds hundreds (C++ sends only the columns near the view).
+                        for run in row.runs : Text {
+                            x: root.pad + run.col * root.char-w - root.scroll-x;
+                            y: 0px;
+                            height: root.row-h;
+                            text: run.text;
+                            color: row.heading ? Theme.accent : root.tone-colour(run.tone);
+                            font-family: "Consolas";
+                            font-size: 12px;
+                            font-weight: row.heading ? 700 : 400;
+                            font-italic: root.colours && run.tone == 1;
+                            vertical-alignment: center;
+                        }
+                    }
+
+                    TouchArea {
+                        mouse-cursor: MouseCursor.text;
+                        pointer-event(e) => {
+                            if e.kind == PointerEventKind.down && e.button == PointerEventButton.left {
+                                keys.focus();
+                                if e.modifiers.shift && root.sel-on {
+                                    root.sel-b-row = i;
+                                    root.sel-b-col = root.col-at(self.mouse-x);
+                                    root.mark-b();
+                                } else {
+                                    root.sel-on = true;
+                                    root.sel-a-row = i;
+                                    root.sel-a-col = root.col-at(self.mouse-x);
+                                    root.sel-b-row = i;
+                                    root.sel-b-col = root.sel-a-col;
+                                    root.mark();
+                                }
+                            }
+                        }
+                        moved => {
+                            if self.pressed {
+                                root.sel-b-row = clamp(i + floor(self.mouse-y / root.row-h), 0, root.state.rows.length - 1);
+                                root.sel-b-col = root.col-at(self.mouse-x);
+                                root.mark-b();
+                            }
+                        }
+                        double-clicked => {
+                            let w = TextViews.word-at(root.slot, i, root.col-at(self.mouse-x));
+                            if Math.mod(w, 65536) > floor(w / 65536) {
+                                root.sel-on = true;
+                                root.sel-a-row = i;
+                                root.sel-b-row = i;
+                                root.sel-a-col = floor(w / 65536);
+                                root.sel-b-col = Math.mod(w, 65536);
+                                root.mark();
+                            }
+                        }
+                        scroll-event(e) => {
+                            // Sideways: a tilt wheel, a touchpad, or Shift with the wheel.
+                            if e.delta-x != 0 || e.modifiers.shift {
+                                root.scroll-to-x(root.scroll-x - (e.delta-x != 0 ? e.delta-x : e.delta-y));
+                                return accept;
+                            }
+                            reject
+                        }
+                    }
+                }
+            }
+
+            keys := FocusScope {
+                width: 0px;
+                height: 0px;
+                key-pressed(e) => {
+                    if e.modifiers.control && (e.text == "c" || e.text == "C" || e.text == Key.Insert) {
+                        root.copy-selection();
+                        return accept;
+                    }
+                    if e.modifiers.control && (e.text == "a" || e.text == "A") {
+                        root.select-all();
+                        return accept;
+                    }
+                    if e.text == Key.Escape && root.sel-on {
+                        root.sel-on = false;
+                        return accept;
+                    }
+                    let most = -max(0px, list.content-height - list.visible-height);
+                    if e.text == Key.DownArrow { list.content-y = max(most, list.content-y - root.row-h); return accept; }
+                    if e.text == Key.UpArrow { list.content-y = min(0px, list.content-y + root.row-h); return accept; }
+                    if e.text == Key.PageDown { list.content-y = max(most, list.content-y - list.visible-height + root.row-h); return accept; }
+                    if e.text == Key.PageUp { list.content-y = min(0px, list.content-y + list.visible-height - root.row-h); return accept; }
+                    if e.text == Key.Home && e.modifiers.control { list.content-y = 0px; return accept; }
+                    if e.text == Key.End && e.modifiers.control { list.content-y = most; return accept; }
+                    if e.text == Key.Home { root.scroll-x = 0px; return accept; }
+                    if e.text == Key.RightArrow { root.scroll-to-x(root.scroll-x + 4 * root.char-w); return accept; }
+                    if e.text == Key.LeftArrow { root.scroll-to-x(root.scroll-x - 4 * root.char-w); return accept; }
+                    reject
+                }
+            }
+
+            ScrollThumb {
+                x: parent.width - self.width - 1px;
+                height: parent.height - (hthumb.visible ? hthumb.height : 0px);
+                content-y <=> list.content-y;
+                content-height: list.content-height;
+                visible-height: list.visible-height;
+            }
+            hthumb := HThumb {
+                x: root.text-x - root.pad;
+                y: parent.height - self.height - 1px;
+                width: parent.width - self.x - 12px;
+                offset <=> root.scroll-x;
+                content-width: TextViews.wrap ? 0px : root.content-w;
+                visible-width: root.text-w;
+            }
+
+            if root.state.status != "" : Text {
+                x: 24px;
+                width: parent.width - 48px;
+                text: root.state.status;
+                color: Theme.muted;
+                font-size: Theme.body;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+                wrap: word-wrap;
+            }
+        }
+    }
+}

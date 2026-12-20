@@ -1,0 +1,155 @@
+/// @file
+/// @brief The shell's audio viewers (ui/audio.slint): a voice bank index (ABIX) and a
+///        sound script (AMSP), with the player of the classic window.
+///
+/// One AudioViewer per App. It owns the loading session (castlemist/ui/shell_audio.h,
+/// AudioSession: one worker thread), turns its state into the rows the AudioView
+/// global shows, and drives the transport. The bank list is a model of its own that
+/// builds a row only when the list draws it (an index names some 38,000 banks).
+///
+/// UI thread throughout; the session's results arrive on it through
+/// slint::invoke_from_event_loop.
+
+#pragma once
+
+#include <map>
+#include <memory>
+#include <set>
+#include <string>
+#include <vector>
+
+#include "shell.h"  // generated from ui/shell.slint (AudioView and its structs)
+
+#include "castlemist/ui/shell_audio.h"
+
+namespace castlemist::shell {
+
+namespace cm = castlemist::ui::shell;
+class App;
+class AudioBankModel;
+
+class AudioViewer {
+public:
+    explicit AudioViewer(App& app);
+    ~AudioViewer();
+
+    /// Another entry started loading: let go of the one on show.
+    void entry_opened();
+    /// The classic pane applied an entry: open it here if it is a bank index or a script.
+    void entry_applied(uint32_t base);
+    /// The loop is ending: stop the timers, the sound and the worker.
+    void shutdown();
+
+    // ---- what the AudioView callbacks do (also driven by the tour) ----
+    void select_language(int tab);
+    void set_bank_filter(const std::string& text);
+    void click_bank(int row);
+    void toggle_hide_encrypted();
+    void play_sound(int row);
+    void export_sound(int row);
+    void select_script_tab(int tab);
+    void set_script_filter(const std::string& text);
+    void click_row(int row);
+    void toggle_row(int row);
+    void play_row(int row);
+    void export_row(int row);
+    void open_row(int row);
+    void toggle_play();
+    void stop();
+    void seek(float position, bool final);
+    /// The tune bar: the selected sound's volume and pitch sliders (positions), and
+    /// back to what the script sets. Let go while that sound plays: it plays on with
+    /// the new values from the same place.
+    void tune_volume(int position, bool final);
+    void tune_pitch(int position, bool final);
+    void tune_reset(bool volume);
+    /// The sound the tune bar is for (-1 none) and what it plays with.
+    int tune_sound() const;
+    cm::AudioTuning tuning_of(int sound) const;
+    /// Silences what the viewer plays (the screenshot tour; nothing is heard).
+    void set_muted(bool muted);
+
+    // ---- state, for the tour ----
+    const cm::AudioState* state() const;
+    /// Nothing is loading and the worker has nothing in hand.
+    bool settled() const;
+    const std::vector<cm::BankLanguageTab>& language_tabs() const { return tabs_; }
+    const std::vector<uint32_t>& banks() const { return banks_; }
+    const std::vector<cm::BankSoundRow>& sound_rows() const { return sound_rows_; }
+    const std::vector<cm::ScriptRow>& script_rows() const { return rows_; }
+    const std::vector<cm::ScriptTabInfo>& script_tabs() const { return script_tabs_; }
+
+private:
+    void wire();
+    void ensure_session(const std::string& dat_path);
+    void close();
+    void sync();
+    void rebuild_index();
+    void rebuild_banks();
+    void rebuild_sounds();
+    void rebuild_rows();
+    void push_transport();
+    void run_clock(bool on);
+    void play_script_sound(int sound);
+    void push_tune();
+    void retune(int sound);
+    /// What file @p fileId of sound @p sound plays with: the sliders, the file's and
+    /// the script's own volume.
+    cm::AudioTuning file_tuning(int sound, uint32_t fileId) const;
+    void open_file_entry(uint32_t fileId);
+    std::string file_label(uint32_t fileId) const;
+
+    App& app_;
+    std::unique_ptr<cm::AudioSession> session_;
+    std::string dat_path_;
+    std::shared_ptr<bool> alive_ = std::make_shared<bool>(true);
+    bool muted_ = false;
+
+    std::shared_ptr<slint::VectorModel<AudioTabItem>> languages_ = std::make_shared<slint::VectorModel<AudioTabItem>>();
+    std::shared_ptr<AudioBankModel> bank_model_;
+    std::shared_ptr<slint::VectorModel<AudioSoundItem>> sounds_ = std::make_shared<slint::VectorModel<AudioSoundItem>>();
+    std::shared_ptr<slint::VectorModel<AudioTabItem>> script_tab_items_ = std::make_shared<slint::VectorModel<AudioTabItem>>();
+    std::shared_ptr<slint::VectorModel<AudioRowItem>> row_items_ = std::make_shared<slint::VectorModel<AudioRowItem>>();
+
+    // What was last pushed, so a state change only redoes what it touched.
+    const void* index_seen_ = nullptr;
+    const void* presence_seen_ = nullptr;
+    const void* script_seen_ = nullptr;
+    uint64_t bank_seen_ = 0, facts_seen_ = 0, playback_seen_ = 0;
+    int kind_seen_ = -1;
+    bool loading_seen_ = false;
+
+    // The bank index.
+    std::vector<cm::BankLanguageTab> tabs_;
+    std::vector<uint32_t> banks_;          ///< the bank numbers the list shows
+    std::string bank_filter_;
+    int language_ = 0;                     ///< the tab
+    int bank_row_ = -1;
+    bool hide_encrypted_ = false;
+    std::vector<cm::BankSoundRow> sound_rows_;
+    slint::Timer bank_rest_;
+    int64_t pending_bank_ = -1;   ///< the bank number the rest timer opens; -1 none
+
+    // The sound script.
+    std::vector<cm::ScriptTabInfo> script_tabs_;
+    int script_tab_ = 0;
+    std::string script_filter_;
+    std::set<uint64_t> expanded_;
+    std::vector<cm::ScriptRow> rows_;
+    int row_ = -1;
+    std::map<int, size_t> variant_;        ///< sound -> the file its next Play plays
+    int playing_sound_ = -1;               ///< the script's sound on show in the transport
+    uint64_t playing_owner_ = 0;           ///< its sound or playlist (cm::script_file_owner), 0 none
+    std::map<int, cm::AudioTuning> tunes_; ///< sound -> its sliders, once moved
+
+    slint::Timer clock_timer_;
+    bool scrubbing_ = false;               ///< the playhead is being dragged
+};
+
+/// CASTLEMIST_SHELL_TOUR_AUDIO=<dir>: opens a voice bank index and picks a bank, then
+/// a sound script with a sound opened, plays a sound of each with the samples
+/// silenced, writes a PNG of each into <dir> with tour.txt, and closes the
+/// application (shell_audio_tour.cpp).
+std::shared_ptr<void> make_audio_tour(App& app, const std::string& dir);
+
+} // namespace castlemist::shell

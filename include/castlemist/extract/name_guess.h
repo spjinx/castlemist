@@ -363,11 +363,75 @@ GuessRead read_map_models(std::span<const uint8_t> mapc, const nlohmann::json& t
 /// caps (db::kMaxClueTextures, db::kMaxCluePlacements) enforced while reading.
 GuessReadLimits index_clue_limits();
 
-/// The clue reader the index builder runs (castlemist::db::ClueReader): textures of a
-/// "MODL", placements of a "mapc", and paths and links from a "cmaC". The result is
-/// Ok, Unsupported (the template lacks the layout), or Failed (the bytes are invalid).
-void read_index_clues(const std::string& container, const std::vector<uint8_t>& bytes, const nlohmann::json& tpl,
-                      castlemist::db::EntryClues& out);
+/// Which parts a MODL has, for the browser's category tree (db::EntryClues::kind).
+struct ModelParts {
+    bool meshes = false;      ///< GEOM lists at least one mesh.
+    bool bound = false;       ///< A mesh binds more than one bone (ModelMeshDataV66.boneBindings).
+    bool animations = false;  ///< ANIM's bank lists an animation, a compound animation or an import.
+    bool own_clip = false;    ///< ANIM's bank lists a clip other than zeropose.
+    bool imports_only = false; ///< ANIM's bank has imports, with no local or compound clips.
+    bool fallbacks = false;   ///< ANIM's bank lists fallback tokens.
+    bool granny = false;      ///< ANIM's own Granny animation data (anim.animation) is not empty.
+    bool skeleton = false;    ///< SKEL holds bones of its own.
+    uint32_t rig_file_id = 0; ///< SKEL's external rig file, if any.
+    bool materials = false;   ///< MODL permutation 0 lists a material.
+    /// "gbacifrsxm" less the absent parts (g meshes, b a mesh bound to several bones, a
+    /// animations, c a non-zeropose clip, i an imports-only bank, f fallbacks, r Granny data, s bones,
+    /// x an external rig instead of bones, m materials);
+    /// "-" for none.
+    std::string kind() const;
+};
+
+/// The parts of a decompressed MODL, each read from its own chunk's root struct. A
+/// chunk that is absent, or whose array is empty, is a part the model does not have.
+/// A part whose bytes are malformed counts as absent too (the model extractor shows
+/// nothing for it either); a template that cannot name a chunk the file carries is
+/// Unsupported, as read_model_textures().
+GuessRead read_model_parts(std::span<const uint8_t> modl, const nlohmann::json& tpl, ModelParts& out,
+                           const GuessReadLimits& limits = {});
+
+/// The fileIds a bitmap font table (a decompressed AFNT packfile) references, distinct
+/// and ascending: every 16-bit-aligned filename reference in its chunk ({low word, high
+/// word, 0}, both words at least 0x100, as a packfile "filename" field points to).
+///
+/// UNPROVEN as a struct: the template has no AFNT layout, so the references are found
+/// by their encoding, not by walking fields. In the 2026-12-17 archive they are the
+/// 346 headerless glyph files the sniffer calls binary (tests/test_catalog_facts_dat.cpp);
+/// a value that only looks like one resolves to no such file and is ignored by readers.
+///
+/// Only each chunk's own data is scanned (a chunk that runs past the payload, up to its
+/// end). Chunk data of more than kMaxFontScanWords whole 16-bit words (counted before the
+/// scan, from each chunk's first even offset), more than kMaxFontChunks chunks, or more
+/// than @p max_links distinct references, sets @p failed and returns nothing, as does a
+/// payload that is not an AFNT.
+std::vector<uint32_t> read_font_links(std::span<const uint8_t> afnt, size_t max_links, bool* failed = nullptr);
+/// The 16-bit words of chunk data read_font_links() takes at most: 8 MiB, many times
+/// the font table of the 2026-12 archive.
+inline constexpr size_t kMaxFontScanWords = size_t(1) << 22;
+/// The chunks read_font_links() walks at most (core::chunks()' own cap).
+inline constexpr size_t kMaxFontChunks = 4096;
+
+/// The string tables a text-pack manifest (a decompressed "txtm" packfile) lists, as
+/// (fileId, language) pairs: TextPackManifest.languages[i].filenames, where i is the
+/// GameLanguage (core/packfile.h language_name()), as `gw2dat_cli text-base` reads it.
+/// Every array and the reference each filename points to lies inside the txtm chunk;
+/// a null or outside filename is skipped. Fails (@p failed set, nothing returned) when
+/// the chunk does not open, an array is malformed (a count with a null pointer, a span
+/// leaving the chunk), there are more than kMaxTextPackLanguages languages, or the
+/// filename slots walked, counted across every language (two may share one array),
+/// exceed @p max_files.
+std::vector<std::pair<uint32_t, uint32_t>> read_text_manifest_files(const std::vector<uint8_t>& txtm,
+                                                                     size_t max_files, bool* failed = nullptr);
+/// The languages read_text_manifest_files() accepts: GameLanguage has six.
+inline constexpr uint32_t kMaxTextPackLanguages = 16;
+
+/// The clue reader the index builder runs (castlemist::db::ClueReader): textures and
+/// parts of a "MODL", placements of a "mapc", paths and links from a "cmaC", the codec
+/// of an "ASND", the files of an "AFNT", and what the catalogue's byte readers
+/// (db/catalog_facts.h) say of a strs, text or image entry. The result is Ok,
+/// Unsupported (the template lacks the layout), or Failed (the bytes are invalid).
+void read_index_clues(const std::string& type, const std::string& container, const std::vector<uint8_t>& bytes,
+                      const nlohmann::json& tpl, castlemist::db::EntryClues& out);
 
 /// An archive entry's stored bytes -> its decompressed bytes, refusing a declared
 /// size over @p limits before allocating it. @p compressed is the entry's

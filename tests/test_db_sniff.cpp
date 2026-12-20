@@ -150,6 +150,12 @@ CM_TEST(sniff_payload, the_original_types_are_unchanged) {
     CHECK_EQ(type_of(std::string("\x01\x02\x03\x04\x00", 5)), std::string("binary"));
 }
 
+CM_TEST(sniff_payload, vertical_tab_is_utf8_whitespace) {
+    CHECK_EQ(type_of("var x = \"a\vb\";"), std::string("text"));
+    CHECK_EQ(type_of("var x = \"a\x1b" "b\";"), std::string("binary"));
+    CHECK_EQ(type_of("\r\n"), std::string("empty"));
+}
+
 CM_TEST(sniff_payload, webp_inside_riff) {
     CHECK_EQ(type_of(std::string("RIFF\x10\0\0\0WEBPVP8 ", 16)), std::string("webp"));
 }

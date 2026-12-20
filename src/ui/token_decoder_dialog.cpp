@@ -20,6 +20,7 @@
 /// honest convenience truncation/extension.
 
 #include "detail/app_state.h"
+#include "detail/popup_host.h"
 
 #include "castlemist/core/text.h"
 
@@ -53,6 +54,13 @@ HWND g_td_label_log = nullptr;
 HFONT g_td_font = nullptr;
 
 namespace {
+
+// The shell reads and drives these controls by id (castlemist/ui/shell_popups.h).
+static_assert(shell::td_ctl::kShaderIn == ID_TD_SHADER_IN && shell::td_ctl::kShaderDecode == ID_TD_SHADER_DECODE &&
+              shell::td_ctl::kShaderEncode == ID_TD_SHADER_ENCODE && shell::td_ctl::kBoneIn == ID_TD_BONE_IN &&
+              shell::td_ctl::kBoneEncode == ID_TD_BONE_ENCODE && shell::td_ctl::kFidIn == ID_TD_FID_IN &&
+              shell::td_ctl::kFidDecode == ID_TD_FID_DECODE && shell::td_ctl::kOutput == ID_TD_OUTPUT &&
+              shell::td_ctl::kClose == ID_TD_CLOSE);
 
 std::wstring g_td_log;  // appended to, newest entry on top, shown read-only
 
@@ -370,6 +378,7 @@ LRESULT CALLBACK TokenDecoderWndProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM 
         g_td_fid_decode_btn = g_td_close_btn = nullptr;
         g_td_label_shader = g_td_label_bone = g_td_label_fid = g_td_label_log = nullptr;
         g_td_log.clear();
+        popup_gone(shell::Popup::TokenDecoder);
         return 0;
     }
     return DefWindowProcW(hwnd, msg, wparam, lparam);
@@ -377,7 +386,7 @@ LRESULT CALLBACK TokenDecoderWndProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM 
 
 void open_token_decoder(HWND owner) {
     if (g_td_wnd) {  // already open -> just bring it forward
-        SetForegroundWindow(g_td_wnd);
+        if (!present_in_shell(shell::Popup::TokenDecoder, g_td_wnd)) SetForegroundWindow(g_td_wnd);
         return;
     }
     static bool registered = false;
@@ -440,6 +449,8 @@ void open_token_decoder(HWND owner) {
     g_td_close_btn = mk(L"BUTTON", L"Close", BS_PUSHBUTTON, ID_TD_CLOSE);
 
     td_relayout(g_td_wnd);
+    // The browser shell draws this popup itself; this window then stays hidden, its model.
+    if (present_in_shell(shell::Popup::TokenDecoder, g_td_wnd)) return;
     ShowWindow(g_td_wnd, SW_SHOW);
     SetFocus(g_td_shader_in);
 }

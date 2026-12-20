@@ -1416,6 +1416,8 @@ CM_TEST(vrchat, folder_layout) {
     CHECK_EQ(r.clips, size_t{1});
     CHECK(fs::path(r.glb) == dir / "Dagger.glb");
     json doc = read_json(dir / "materials.json");
+    CHECK(!doc.contains("missingTextures"));
+    CHECK(!fs::exists(dir / "export.log"));
     const json& maps = doc["materials"][0]["maps"];
     CHECK(maps["baseColor"]["file"] == "Textures/Blade - BaseColor.png");
     CHECK(maps["normal"]["file"] == "Textures/Blade - Normal.png");
@@ -1423,6 +1425,23 @@ CM_TEST(vrchat, folder_layout) {
     CHECK(maps["emissionMap"]["file"] == "Textures/Blade - EmissionMap.png");
     for (const char* key : {"baseColor", "normal", "packed", "emissionMap"})
         CHECK(fs::exists(dir / fs::path(maps[key]["file"].get<std::string>())));
+}
+
+CM_TEST(vrchat, failed_texture_write_names_model_material_role_and_file) {
+    ModelPreview model = glow_quad();
+    const fs::path dir = fresh_dir("missing_textures");
+    const fs::path blocked = dir / "Textures" / "Blade - BaseColor.png";
+    fs::create_directories(blocked);
+    const auto r = write_vrchat_folder(model, dir.string(), "Dagger", 1766522);
+    CHECK(r.ok);
+    CHECK(fs::is_directory(blocked));
+    CHECK_EQ(r.missingTextures.size(), size_t{1});
+    CHECK(fs::is_regular_file(dir / "export.log"));
+    const json doc = read_json(dir / "materials.json");
+    CHECK(doc["materials"][0]["maps"]["baseColor"].is_null());
+    const json expected{{"modelFileId", 1766522u}, {"materialIndex", 0u}, {"material", "Blade"},
+                        {"role", "BaseColor"}, {"fileId", model.textures[0].fileId}, {"reason", "write_failed"}};
+    CHECK(doc["missingTextures"] == json::array({expected}));
 }
 
 CM_TEST(vrchat, materials_json_fields) {

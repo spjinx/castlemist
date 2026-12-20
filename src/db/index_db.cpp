@@ -1,5 +1,7 @@
 #include "castlemist/db/index_db.h"
 
+#include "castlemist/db/index_builder.h"
+
 #include "sqlite3.h"
 
 #include <windows.h>
@@ -277,6 +279,7 @@ IndexStatus status() {
     st.matched = st.generation == IndexGeneration::Complete && !bound.empty() && st.revision == bound;
     st.clue_tables = c->gen.clue_tables;
     st.clue_provenance = c->gen.clue_provenance;
+    st.fact_tables = c->gen.fact_tables;
     st.texture_tables = !c->gen.texture_tables.empty();
     return st;
 }
@@ -457,6 +460,101 @@ std::vector<uint32_t> packfiles_with_chunk(const std::string& fourcc, uint16_t v
     }
     sqlite3_finalize(st);
     return out;
+}
+
+namespace {
+
+/// A prepared statement that is finalized on every way out of its scope, a row callback
+/// that throws included, so no statement (and no read transaction) outlives its loader.
+class Statement {
+public:
+    Statement(sqlite3* db, const std::string& sql) { ok_ = sqlite3_prepare_v2(db, sql.c_str(), -1, &st_, nullptr) == SQLITE_OK; }
+    Statement(const Statement&) = delete;
+    Statement& operator=(const Statement&) = delete;
+    ~Statement() { sqlite3_finalize(st_); }
+    sqlite3_stmt* get() const { return st_; }
+    /// Calls @p row for each row; true only when the statement prepared and ran to its end.
+    template <class Row>
+    bool each(Row&& row) {
+        if (!ok_) return false;
+        int rc = SQLITE_ROW;
+        while ((rc = sqlite3_step(st_)) == SQLITE_ROW) row(st_);
+        return rc == SQLITE_DONE;
+    }
+
+private:
+    sqlite3_stmt* st_ = nullptr;
+    bool ok_ = false;
+};
+
+uint32_t col_u32(sqlite3_stmt* st, int i) { return static_cast<uint32_t>(sqlite3_column_int64(st, i)); }
+
+} // namespace
+
+bool load_catalog_entries(const std::function<void(const CatalogEntryRow&)>& cb) {
+    const auto c = answering();
+    if (!c) return false;  // no entries is no catalogue
+    // One pass over entries in rowid (base id) order: its type, container, magic and real
+    // size, and whether a model has a GEOM chunk (ix_chunks_base finds a file's chunks).
+    // CASE runs the chunk lookup for MODL rows only, as SQLite documents CASE to evaluate
+    // just the branch taken (on the 2026-12 archive: 0.25 s against 0.27 s with AND).
+    const std::string sql = std::string("SELECT e.base_id, e.type, e.container, e.magic, e.") + usize_col(*c.c) +
+                            ", CASE WHEN e.type = 'packfile' AND e.container = 'MODL' THEN EXISTS (SELECT 1 FROM "
+                            "chunks k WHERE k.base_id = e.base_id AND k.fourcc = 'GEOM') ELSE 0 END FROM entries e "
+                            "WHERE " + c.guard() + " ORDER BY e.base_id";
+    Statement st(c->db, sql);
+    CatalogEntryRow r;
+    return st.each([&](sqlite3_stmt* s) {
+        r.base_id = col_u32(s, 0);
+        r.type = col_text(s, 1);
+        r.container = col_text(s, 2);
+        r.magic = col_text(s, 3);
+        r.size = sqlite3_column_int64(s, 4);
+        r.geom = sqlite3_column_int(s, 5) != 0;
+        cb(r);
+    });
+}
+
+bool load_entry_facts(const std::function<void(uint32_t, const char*, uint32_t, uint32_t)>& cb) {
+    const auto c = answering();
+    if (!c || !c->gen.fact_tables) return true;
+    Statement st(c->db, "SELECT base_id,kind,width,height FROM entry_facts WHERE " + c.guard() + " ORDER BY base_id");
+    return st.each([&](sqlite3_stmt* s) { cb(col_u32(s, 0), col_text(s, 1), col_u32(s, 2), col_u32(s, 3)); });
+}
+
+bool load_font_glyph_files(const std::function<void(uint32_t)>& cb) {
+    const auto c = answering();
+    if (!c || !c->gen.fact_tables) return true;
+    Statement st(c->db, "SELECT DISTINCT f.base_id FROM entry_links l JOIN file_ids f ON f.file_id = l.file_id "
+                        "JOIN entries e ON e.base_id = l.base_id "
+                        "WHERE e.type = 'packfile' AND e.container = 'AFNT' AND l.tag = 0 AND " + c.guard() +
+                        " ORDER BY f.base_id");
+    return st.each([&](sqlite3_stmt* s) { cb(col_u32(s, 0)); });
+}
+
+bool load_string_languages(const std::function<void(uint32_t, int)>& cb) {
+    const auto c = answering();
+    if (!c || !c->gen.fact_tables) return true;
+    Statement st(c->db, "SELECT f.base_id, MIN(l.tag) - 1 FROM entry_links l JOIN file_ids f ON f.file_id = l.file_id "
+                        "JOIN entries e ON e.base_id = l.base_id "
+                        "WHERE e.type = 'packfile' AND e.container = 'txtm' AND l.tag > 0 AND " + c.guard() +
+                        " GROUP BY f.base_id ORDER BY f.base_id");
+    return st.each([&](sqlite3_stmt* s) { cb(col_u32(s, 0), static_cast<int>(sqlite3_column_int64(s, 1))); });
+}
+
+bool load_model_rig_links(const std::function<void(uint32_t, uint32_t)>& cb) {
+    const auto c = answering();
+    if (!c || !c->gen.fact_tables) return true;
+    Statement st(c->db, "SELECT base_id,file_id FROM entry_links WHERE tag = " +
+                        std::to_string(kModelRigLinkTag) + " AND " + c.guard() + " ORDER BY base_id");
+    return st.each([&](sqlite3_stmt* s) { cb(col_u32(s, 0), col_u32(s, 1)); });
+}
+
+bool load_texture_sizes(const std::function<void(uint32_t, uint32_t, uint32_t)>& cb) {
+    const auto c = answering();
+    if (!c || c->gen.texture_tables.empty()) return true;
+    Statement st(c->db, "SELECT base_id,width,height FROM texture_metadata WHERE " + c.guard() + " ORDER BY base_id");
+    return st.each([&](sqlite3_stmt* s) { cb(col_u32(s, 0), col_u32(s, 1), col_u32(s, 2)); });
 }
 
 void load_model_asset_paths(const std::function<void(uint32_t, const char*)>& cb) {

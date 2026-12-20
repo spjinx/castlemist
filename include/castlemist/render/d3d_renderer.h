@@ -1,6 +1,7 @@
 #ifndef GW2_D3D_RENDERER_H
 #define GW2_D3D_RENDERER_H
 
+#include <cstddef>
 #include <cstdint>
 #include <windows.h>
 
@@ -23,7 +24,10 @@ bool on_resize(int width, int height);
 /// the texture's true dimensions (need not be a multiple of 4 -- D3D11 pads
 /// the block grid internally for the base mip level); sys_mem_pitch is the
 /// block-row byte pitch, e.g. from castlemist::dds::DdsInfo::sys_mem_pitch.
-void set_texture(uint32_t dxgi_format, uint32_t width, uint32_t height, uint32_t sys_mem_pitch, const uint8_t* data);
+/// data_size is the length of data: a payload shorter than the top mip it
+/// describes (texture_span.h texture_span_fits) is refused, and the view cleared.
+void set_texture(uint32_t dxgi_format, uint32_t width, uint32_t height, uint32_t sys_mem_pitch, const uint8_t* data,
+                 size_t data_size);
 
 /// Drops the current texture; render() will just clear to the background color.
 void clear_texture();

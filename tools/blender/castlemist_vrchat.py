@@ -1,7 +1,7 @@
 """castlemist -> VRChat: turn a castlemist VRChat export (.glb) into the .fbx Unity takes.
 
 Headless (castlemist runs this itself when it finds Blender):
-    blender -b --factory-startup -P castlemist_vrchat.py -- <in.glb> <out.fbx> [--mode model|character]
+    blender -b --factory-startup -P castlemist_vrchat.py -- <in.glb> <out.fbx> [--mode model|character] [--no-blend]
 Or interactively: Scripting tab > open this file > set GLB / FBX / MODE below > Run Script.
 
 What it does
@@ -108,7 +108,7 @@ def eye_bones_up(arm):
     bpy.ops.object.mode_set(mode='OBJECT')
 
 
-def convert(src, out, mode="character"):
+def convert(src, out, mode="character", save_blend=True):
     if mode not in ("character", "model"):
         raise SystemExit("unknown --mode " + mode + " (character or model)")
     bpy.ops.wm.read_factory_settings(use_empty=True)
@@ -182,7 +182,8 @@ def convert(src, out, mode="character"):
                 saved[img.name] = loaded
             node.image = saved[img.name]
 
-    bpy.ops.wm.save_as_mainfile(filepath=os.path.splitext(out)[0] + ".blend")
+    if save_blend:   # --no-blend: a Unity project would import the .blend again as a second model
+        bpy.ops.wm.save_as_mainfile(filepath=os.path.splitext(out)[0] + ".blend")
     bpy.ops.export_scene.fbx(
         filepath=out,
         use_selection=False,
@@ -214,6 +215,8 @@ def convert(src, out, mode="character"):
 if __name__ == "__main__":
     args = sys.argv[sys.argv.index("--") + 1:] if "--" in sys.argv else []
     mode = MODE
+    save_blend = "--no-blend" not in args
+    args = [a for a in args if a != "--no-blend"]
     if "--mode" in args:
         i = args.index("--mode")
         if i + 1 >= len(args):
@@ -224,4 +227,4 @@ if __name__ == "__main__":
     out = args[1] if len(args) > 1 else (FBX or os.path.splitext(src)[0] + ".fbx")
     if not src:
         raise SystemExit("usage: blender -b -P castlemist_vrchat.py -- <in.glb> [out.fbx] [--mode model|character]")
-    convert(src, out, mode)
+    convert(src, out, mode, save_blend)

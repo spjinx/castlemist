@@ -4,6 +4,7 @@
 #include "detail/app_state.h"
 
 #include "castlemist/core/text.h"
+#include "castlemist/ui/shell_controls.h"
 #include "castlemist/render/gw2bgfx_view.h"
 
 #include <algorithm>
@@ -53,17 +54,39 @@ void layout_children(int client_w, int client_h) {
         return;
     }
 
+    // Embedded in the browser shell (shell_bridge.h), the window is the shell's preview
+    // pane: the shell draws the list, the search, the filters, the tabs and the status
+    // bar, so those get no room here (the controls stay, zero-sized, for the code that
+    // reads and writes them). Only the preview and info columns are laid out.
+    const bool embedded = g_app->embedded;
+    // Bare (the shell draws every viewer control and the info inspector,
+    // shell_controls.h): no viewer toolbars and no info column; the surface fills the
+    // window. The classic controls stay, zero-sized, and keep their show/hide logic,
+    // which tells the shell which of them apply.
+    const bool bare = embedded && g_app->bare;
+
     // Reserve the bottom status strip (loading label + progress bar) out of
     // the height every other pane gets to use.
-    const int usable_h = std::max(0, client_h - kStatusBarHeight);
+    const int usable_h = embedded ? client_h : std::max(0, client_h - kStatusBarHeight);
 
-    int list_w = std::clamp(static_cast<int>(client_w * g_app->list_width_ratio), kMinPaneSize,
-                             std::max(kMinPaneSize, client_w - 2 * kMinPaneSize - 2 * kSplitterThickness));
-    int info_w = std::clamp(static_cast<int>(client_w * g_app->info_width_ratio), kMinPaneSize,
-                             std::max(kMinPaneSize, client_w - list_w - kMinPaneSize - 2 * kSplitterThickness));
-    int middle_w = std::max(kMinPaneSize, client_w - list_w - info_w - 2 * kSplitterThickness);
+    int list_w = embedded ? 0
+                          : std::clamp(static_cast<int>(client_w * g_app->list_width_ratio), kMinPaneSize,
+                                       std::max(kMinPaneSize, client_w - 2 * kMinPaneSize - 2 * kSplitterThickness));
+    int info_w = bare ? 0
+                      : std::clamp(static_cast<int>(client_w * g_app->info_width_ratio), kMinPaneSize,
+                                   std::max(kMinPaneSize, client_w - list_w - kMinPaneSize - 2 * kSplitterThickness));
+    const int list_split = embedded ? 0 : kSplitterThickness;
+    const int info_split = bare ? 0 : kSplitterThickness;
+    int middle_w = bare ? client_w : std::max(kMinPaneSize, client_w - list_w - info_w - list_split - info_split);
 
     // Left column: search bar + list.
+    if (embedded) {
+        for (HWND h : {g_app->hwnd_search_edit, g_app->hwnd_search_fileid_check, g_app->hwnd_search_button,
+                       g_app->hwnd_clear_button, g_app->hwnd_filter_type, g_app->hwnd_filter_container,
+                       g_app->hwnd_filter_content, g_app->hwnd_filter_era, g_app->hwnd_filter_seen, g_app->hwnd_list,
+                       g_app->hwnd_split_list_middle})
+            place(h, 0, 0, 0, 0, FALSE);
+    } else {
     place(g_app->hwnd_search_edit, 6, 6, std::max(0, list_w - 12), 22, TRUE);
     place(g_app->hwnd_search_fileid_check, 6, 32, std::max(0, list_w - 12 - 130), 22, TRUE);
     place(g_app->hwnd_search_button, std::max(6, list_w - 122), 32, 55, 22, TRUE);
@@ -84,15 +107,17 @@ void layout_children(int client_w, int client_h) {
             if (combo) SendMessageW(combo, CB_SETDROPPEDWIDTH, static_cast<WPARAM>(std::max(cw, 240)), 0);
     }
     place(g_app->hwnd_list, 0, kSearchBarHeight, list_w, std::max(0, usable_h - kSearchBarHeight), TRUE);
+    }
 
     int x = list_w;
-    place(g_app->hwnd_split_list_middle, x, 0, kSplitterThickness, usable_h, TRUE);
-    x += kSplitterThickness;
+    if (!embedded) place(g_app->hwnd_split_list_middle, x, 0, kSplitterThickness, usable_h, TRUE);
+    x += list_split;
 
     const int middle_x = x;
-    place(g_app->hwnd_tab, middle_x, 0, middle_w, kTabHeight, TRUE);
+    // Embedded, the shell's own tab strip drives the tab control (shell::set_preview_tab).
+    place(g_app->hwnd_tab, middle_x, 0, embedded ? 0 : middle_w, embedded ? 0 : kTabHeight, TRUE);
 
-    const int content_y = kTabHeight;
+    const int content_y = embedded ? 0 : kTabHeight;
     const int content_h = std::max(0, usable_h - content_y);
     int sel = TabCtrl_GetCurSel(g_app->hwnd_tab);
     MiddleTab tab = (sel == 0)   ? MiddleTab::Compressed
@@ -116,12 +141,12 @@ void layout_children(int client_w, int client_h) {
     // selected entry's detected type: image (gw2gfx), model (gw2m3d), or a
     // read-only text control (text/strs, and the fallback for anything else).
     bool show_preview = tab == MiddleTab::Preview;
-    PreviewKind pk = g_app->has_loaded_entry ? g_app->current_entry.kind : PreviewKind::None;
+    PreviewKind pk = g_app->has_loaded_entry ? g_app->current_entry().kind : PreviewKind::None;
     // cntc content browser: types list | entries list; the right pane shows the
     // clicked entry's asset, so its type ("ek") drives which surface is shown.
     bool content_mode = show_preview && pk == PreviewKind::Content;
     PreviewKind ek = content_mode ? (g_app->content_sub_loaded ? g_app->content_sub.kind : PreviewKind::None) : pk;
-    const ExtractedEntry& se = content_mode ? g_app->content_sub : g_app->current_entry;
+    const ExtractedEntry& se = content_mode ? g_app->content_sub : g_app->current_entry();
     // A Bink cinematic streams into the very same gw2gfx surface as a still
     // image (its frames are just a texture that changes 30 times a second), so
     // "show_image" covers the D3D pane for both; only the toolbar differs.
@@ -186,7 +211,7 @@ void layout_children(int client_w, int client_h) {
     bool video_multi_track = show_video && castlemist::vid::track_count() > 1;
     ShowWindow(g_app->hwnd_video_track, video_multi_track ? SW_SHOW : SW_HIDE);
     ShowWindow(g_app->hwnd_video_subs, show_video ? SW_SHOW : SW_HIDE);
-    bool video_multi_clip = show_video && g_app->current_entry.cinp_video_ids.size() > 1;
+    bool video_multi_clip = show_video && g_app->current_entry().cinp_video_ids.size() > 1;
     ShowWindow(g_app->hwnd_video_clip, video_multi_clip ? SW_SHOW : SW_HIDE);
     if (!show_video) ShowWindow(g_app->hwnd_video_subtitle, SW_HIDE);
     ShowWindow(g_app->hwnd_mode_full, show_model ? SW_SHOW : SW_HIDE);
@@ -299,6 +324,9 @@ void layout_children(int client_w, int client_h) {
             // Vertical splitter between the browser block and the preview surface.
             place(g_app->hwnd_split_content, middle_x + clist_col_w, content_y, kSplitterThickness, content_h, TRUE);
         }
+        if (bare)
+            for (const castlemist::ui::shell::ClassicControl& k : castlemist::ui::shell::classic_controls())
+                if (HWND h = k.get(*g_app)) place(h, 0, 0, 0, 0, FALSE);
         int clist_w = content_mode ? (clist_col_w + kSplitterThickness) : 0;
         int pane_x = middle_x + (content_mode ? clist_w + kGap : 0);
         int pane_w = middle_w - (content_mode ? clist_w + kGap : 0);
@@ -309,7 +337,9 @@ void layout_children(int client_w, int client_h) {
         int surface_h = std::max(0, content_h - kToolbarHeight);
         if (show_image) {
             int image_toolbar_h = kToolbarHeight;
-            if (show_video) {
+            if (bare) {
+                image_toolbar_h = 0;
+            } else if (show_video) {
                 // Transport row: Play/Pause  Stop  Loop  Mute | volume | seek | m:ss
                 place_button(g_app->hwnd_video_play, 0);
                 place_button(g_app->hwnd_video_stop, 1);
@@ -328,7 +358,7 @@ void layout_children(int client_w, int client_h) {
                 }
                 place(g_app->hwnd_video_subs, vx, content_y + 3, 52, kButtonH, TRUE);
                 vx += 52 + kGap;
-                if (g_app->current_entry.cinp_video_ids.size() > 1) {
+                if (g_app->current_entry().cinp_video_ids.size() > 1) {
                     place(g_app->hwnd_video_clip, vx, content_y + 3, 150, 300, TRUE);
                     vx += 150 + kGap;
                 }
@@ -422,17 +452,30 @@ void layout_children(int client_w, int client_h) {
                 tb.push_back({g_app->hwnd_gizmo_grid, 44, kButtonH, 0});
                 tb.push_back({g_app->hwnd_gizmo_reset, 68, kButtonH, 0});
             }
-            int rowLeft = pane_x + kGap;
-            int right = pane_x + pane_w - kGap;
-            int fx = rowLeft, fy = content_y + 3, rows = 1;
-            for (const auto& it : tb) {
-                if (toolbar_wraps(fx, it.w, rowLeft, right)) { fx = rowLeft; fy += kToolbarHeight; rows++; }
-                place(it.h, fx, fy + it.yPad, it.w, it.ch, TRUE);
-                fx += it.w + kGap;
+            int rows = 1;
+            if (bare) {
+                rows = 0;
+            } else {
+                int rowLeft = pane_x + kGap;
+                int right = pane_x + pane_w - kGap;
+                int fx = rowLeft, fy = content_y + 3;
+                for (const auto& it : tb) {
+                    if (toolbar_wraps(fx, it.w, rowLeft, right)) { fx = rowLeft; fy += kToolbarHeight; rows++; }
+                    place(it.h, fx, fy + it.yPad, it.w, it.ch, TRUE);
+                    fx += it.w + kGap;
+                }
             }
             int toolbar_h = rows * kToolbarHeight;
             int surf_y = content_y + toolbar_h;
             int surf_h = std::max(0, content_h - toolbar_h);
+            // Bare, the per-submesh texture list (the Textures toggle) is a strip under
+            // the surface, inside the same window, since the info column is gone.
+            if (bare && gizmo_ui && g_app->show_tex_panel && castlemist::texpanel::row_count(g_app->hwnd_tex_info) > 0) {
+                const int tex_h = std::clamp(surf_h * 35 / 100, std::min(surf_h, 120), std::max(0, surf_h - 120));
+                surf_h = std::max(0, surf_h - tex_h - kSplitterThickness);
+                ShowWindow(g_app->hwnd_tex_info, SW_SHOW);
+                place(g_app->hwnd_tex_info, pane_x, surf_y + surf_h + kSplitterThickness, pane_w, tex_h, TRUE);
+            }
             if (use_bgfx) {
                 place(g_app->hwnd_model_bgfx, pane_x, surf_y, pane_w, surf_h, TRUE);
                 // As the image surface above: a frame only after a real resize.
@@ -451,10 +494,15 @@ void layout_children(int client_w, int client_h) {
             const bool multi = se.audio_clips.size() > 1;
             const bool voices = std::any_of(se.audio_clips.begin(), se.audio_clips.end(),
                                             [](const AudioClipCPU& c) { return c.voice_id != 0; });
-            const AudioRowLayout row = audio_row_layout(pane_w, multi, voices);
+            // Bare: laid out for the widest pane, so every control the entry has is shown
+            // (zero-sized) and the shell offers it.
+            const AudioRowLayout row = audio_row_layout(bare ? 100000 : pane_w, multi, voices);
             auto place_slot = [&](HWND h, const AudioRowSlot& s, int height) {
                 ShowWindow(h, s.shown() ? SW_SHOW : SW_HIDE);
-                if (s.shown()) place(h, pane_x + s.x, content_y + 3, s.w, height, TRUE);
+                if (s.shown()) {
+                    if (bare) place(h, 0, 0, 0, 0, FALSE);
+                    else place(h, pane_x + s.x, content_y + 3, s.w, height, TRUE);
+                }
             };
             place_slot(g_app->hwnd_audio_play, row.play, kButtonH);
             place_slot(g_app->hwnd_audio_stop, row.stop, kButtonH);
@@ -463,7 +511,8 @@ void layout_children(int client_w, int client_h) {
                 SendMessageW(g_app->hwnd_audio_combo, CB_SETDROPPEDWIDTH, static_cast<WPARAM>(voices ? 300 : 160), 0);
             place_slot(g_app->hwnd_audio_seek, row.seek, kButtonH);
             place_slot(g_app->hwnd_audio_time, row.time, kButtonH);
-            place(g_app->hwnd_text_preview, pane_x, surface_y, pane_w, surface_h, TRUE);
+            if (bare) place(g_app->hwnd_text_preview, pane_x, content_y, pane_w, content_h, TRUE);
+            else place(g_app->hwnd_text_preview, pane_x, surface_y, pane_w, surface_h, TRUE);
         } else if (show_strs) {
             // strs: the record table fills the whole pane (no toolbar of its own).
             place(g_app->hwnd_strs_list, pane_x, content_y, pane_w, content_h, TRUE);
@@ -478,6 +527,16 @@ void layout_children(int client_w, int client_h) {
     }
 
     x = middle_x + middle_w;
+    if (bare) {
+        // The shell's inspector stands in for the info column (shell_controls.h,
+        // info_text); the texture list, when on, was placed under the model above.
+        for (HWND h : {g_app->hwnd_split_middle_info, g_app->hwnd_info, g_app->hwnd_split_info_tex}) place(h, 0, 0, 0, 0, FALSE);
+        const bool tex_strip = show_model && !show_map && g_app->show_tex_panel &&
+                               castlemist::texpanel::row_count(g_app->hwnd_tex_info) > 0;
+        if (!tex_strip) ShowWindow(g_app->hwnd_tex_info, SW_HIDE);
+        for (HWND h : {g_app->hwnd_data_badge, g_app->hwnd_progress, g_app->hwnd_status_label}) place(h, 0, 0, 0, 0, FALSE);
+        return;
+    }
     place(g_app->hwnd_split_middle_info, x, 0, kSplitterThickness, usable_h, TRUE);
     x += kSplitterThickness;
     int right_w = std::max(0, client_w - x);
@@ -502,7 +561,12 @@ void layout_children(int client_w, int client_h) {
         place(g_app->hwnd_info, x, 0, right_w, usable_h, TRUE);
     }
 
-    // Bottom status strip: label on the left, progress bar on the right.
+    // Bottom status strip: label on the left, progress bar on the right. Embedded, the
+    // shell's status bar shows what is written to them (shell_bridge.cpp mirrors them).
+    if (embedded) {
+        for (HWND h : {g_app->hwnd_data_badge, g_app->hwnd_progress, g_app->hwnd_status_label}) place(h, 0, 0, 0, 0, FALSE);
+        return;
+    }
     const int status_y = usable_h;
     const int progress_w = 200;
     const int inner_h = kStatusBarHeight - 6;

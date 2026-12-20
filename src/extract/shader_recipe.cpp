@@ -3,6 +3,7 @@
 ///        shaders (see shader_recipe.h and docs/research/gw2-shader-facts.md).
 
 #include "castlemist/extract/shader_recipe.h"
+#include "castlemist/native/amat_texture_role.h"
 
 #include "castlemist/native/dxbc_ir.hpp"
 #include "castlemist/native/dxbc_slice.hpp"
@@ -60,15 +61,7 @@ const char* uk_name(UK k) {
 }
 
 // engine-global texture roles (AMAT sampler textureIndex >= 33; game_shader.cpp)
-std::string global_role_name(uint32_t ti) {
-    switch (ti) {
-    case 33: return "envCube";
-    case 34: return "lightBuffer";
-    case 35: return "sceneDepth";
-    case 37: return "shadow";
-    default: return "global" + std::to_string(ti);
-    }
-}
+std::string global_role_name(uint32_t ti) { return castlemist::model::amatGlobalRoleName(ti); }
 
 std::string dim_name(uint32_t d) {
     switch (d) {
@@ -217,7 +210,7 @@ struct PsAnalysis {
     }
     std::string global_of(uint32_t slot) const {
         const int ti = texture_index(slot);
-        if (ti >= 33) return global_role_name(uint32_t(ti));
+        if (ti >= int(castlemist::model::kAmatGlobalRoleBase)) return global_role_name(uint32_t(ti));
         return std::string();
     }
     std::string role_of(uint32_t slot) const {
@@ -501,7 +494,7 @@ std::shared_ptr<const ShaderRecipe> build_uncached(const castlemist::model::Amat
         auto roleFn = [&](uint32_t slot) -> std::string {
             const int ti = A.texture_index(slot);
             if (ti < 0) return "t" + std::to_string(slot);
-            if (ti >= 33) return "g" + std::to_string(ti);
+            if (ti >= int(castlemist::model::kAmatGlobalRoleBase)) return "g" + std::to_string(ti);
             return "m" + std::to_string(ti);
         };
         r.psNormHash = dxbc::fnv1a64(dxbc::normalizedListing(ps.prog, ps.blob.uniforms, roleFn));

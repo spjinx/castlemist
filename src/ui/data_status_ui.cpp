@@ -10,6 +10,7 @@
 /// requests runs once.
 
 #include "detail/app_state.h"
+#include "detail/dialog_host.h"
 
 #include <atomic>
 #include <ctime>
@@ -225,9 +226,10 @@ std::vector<DataRow> evaluate(const Inputs& in) {
         rows.back().item = DataItem::Index;
 
         Verdict clues = castlemist::db::judge_index_clues(meta);
-        if (clues.state == Freshness::Stale && !in.dat_loaded)
-            clues.detail = "Choose Gw2.dat and rebuild the index to refresh name guesses.";
-        rows.push_back(row(L"Name-guess clues", L"Name guesses and related models", in.index_path, clues,
+        if (clues.state == Freshness::Stale && !in.dat_loaded && clues.detail.rfind("Rebuild ", 0) == 0)
+            clues.detail = "Choose Gw2.dat and rebuild " + clues.detail.substr(8);
+        rows.push_back(row(L"Name-guess clues", L"Name guesses, related models and the category tree", in.index_path,
+                           clues,
                            clues.state == Freshness::Stale ? DataFix::BuildIndex : DataFix::None));
         rows.back().item = DataItem::NameGuessClues;
     }
@@ -504,7 +506,11 @@ void run_fix(HWND owner) {
     case DataFix::LoadTemplate: SendMessageW(main, WM_COMMAND, ID_FILE_LOAD_TEMPLATE, 0); break;
     case DataFix::LoadStringKeys: SendMessageW(main, WM_COMMAND, ID_FILE_LOAD_KEYS, 0); break;
     case DataFix::DownloadNames: SendMessageW(main, WM_COMMAND, ID_TOOLS_DOWNLOAD_NAMES, 0); break;
-    case DataFix::ManageKeys: open_character_keys_dialog(owner, [] { request_data_status_refresh(); }); break;
+    case DataFix::ManageKeys:
+        // Owned by the window on show: this one, or the shell's for it.
+        open_character_keys_dialog(dialog_owner(shell::Dialog::DataStatus, owner),
+                                   [] { request_data_status_refresh(); });
+        break;
     case DataFix::CheckKeys: request_data_status_refresh(true); break;
     case DataFix::BuildContentMap:
     case DataFix::RebuildContentMap: {
@@ -517,7 +523,7 @@ void run_fix(HWND owner) {
         case CmapEnsure::InUse: msg = L"An export is reading the content map. Try again when it finishes."; break;
         default: break;
         }
-        if (msg) MessageBoxW(owner, msg, L"castlemist", MB_ICONINFORMATION);
+        if (msg) dialog_ask(shell::Dialog::DataStatus, owner, msg, L"castlemist", MB_ICONINFORMATION);
         request_data_status_refresh();
         break;
     }
@@ -572,7 +578,10 @@ LRESULT CALLBACK DataStatusWndProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lp
         return reinterpret_cast<LRESULT>(theme_brush(kColBg));
     }
     case WM_CLOSE: DestroyWindow(hwnd); return 0;
-    case WM_DESTROY: g_ds_wnd = g_ds_list = g_ds_fix = g_ds_note = nullptr; return 0;
+    case WM_DESTROY:
+        g_ds_wnd = g_ds_list = g_ds_fix = g_ds_note = nullptr;
+        dialog_destroyed(shell::Dialog::DataStatus);
+        return 0;
     }
     return DefWindowProcW(hwnd, msg, wparam, lparam);
 }
@@ -671,9 +680,24 @@ void stamp_data_file(const char* key, const castlemist::db::DatFingerprint& fp) 
     s.save(stamps_path());
 }
 
+int data_status_row_tone(int row) {
+    if (row < 0 || row >= static_cast<int>(g_rows.size())) return 5;
+    switch (g_rows[static_cast<size_t>(row)].state) {  // as state_colour()
+    case Freshness::Ok: return 1;
+    case Freshness::Stale: return 2;
+    case Freshness::Missing: return 3;
+    case Freshness::Unknown:
+    case Freshness::Optional: break;
+    }
+    return 5;
+}
+
+// In the browser shell this window is never shown: the shell's own Data status window
+// reads and drives its controls (castlemist/ui/shell_dialogs.h), which is why each has
+// an id and the window shows itself through present_dialog().
 void open_data_status_dialog(HWND owner) {
     if (g_ds_wnd) {
-        SetForegroundWindow(g_ds_wnd);
+        present_dialog(shell::Dialog::DataStatus, g_ds_wnd);
         request_data_status_refresh();
         return;
     }
@@ -704,7 +728,7 @@ void open_data_status_dialog(HWND owner) {
 
     mk(L"STATIC",
        L"Checks data against the open Gw2.dat and this version of castlemist. Select a row for available fixes.",
-       SS_LEFT, 10, 10, W - 40, 20, 0);
+       SS_LEFT, 10, 10, W - 40, 20, ID_DS_INTRO);
     g_ds_list = mk(WC_LISTVIEWW, L"", WS_BORDER | LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS, 10, 36, W - 36,
                    H - 140, ID_DS_LIST);
     SendMessageW(g_ds_list, LVM_SETEXTENDEDLISTVIEWSTYLE, 0, LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER | LVS_EX_LABELTIP);
@@ -721,7 +745,7 @@ void open_data_status_dialog(HWND owner) {
         c.iSubItem = i;
         SendMessageW(g_ds_list, LVM_INSERTCOLUMNW, i, reinterpret_cast<LPARAM>(&c));
     }
-    g_ds_note = mk(L"STATIC", L"Checking...", SS_LEFT | SS_ENDELLIPSIS, 10, H - 98, W - 40, 18, 0);
+    g_ds_note = mk(L"STATIC", L"Checking...", SS_LEFT | SS_ENDELLIPSIS, 10, H - 98, W - 40, 18, ID_DS_NOTE);
     g_ds_fix = mk(L"BUTTON", L"Nothing to fix", BS_PUSHBUTTON, 10, H - 72, 160, 28, ID_DS_FIX);
     mk(L"BUTTON", L"Check API keys online", BS_PUSHBUTTON, 176, H - 72, 160, 28, ID_DS_KEYS);
     mk(L"BUTTON", L"Refresh", BS_PUSHBUTTON, 342, H - 72, 90, 28, ID_DS_REFRESH);
@@ -731,7 +755,7 @@ void open_data_status_dialog(HWND owner) {
 
     fill_list();
     if (!g_rows.empty()) SetWindowTextW(g_ds_note, data_status_summary().c_str());
-    ShowWindow(g_ds_wnd, SW_SHOW);
+    present_dialog(shell::Dialog::DataStatus, g_ds_wnd);
     request_data_status_refresh();
 }
 

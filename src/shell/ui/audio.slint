@@ -1,0 +1,1303 @@
+// The audio viewers: a voice bank index (ABIX) and a sound script (AMSP).
+//
+// The index: every bank number some language names, filtered by number or file id,
+// with one dot per language (filled: the bank file is in this archive; hollow: the
+// index names a file the archive does not have; small: named, not known whether the
+// archive has it, while the lookup runs or after it failed); the selected bank's sounds per
+// language, each with Play and Export. The script: its sounds, triggers, handlers,
+// script references and properties as tabs with counts, every sound playable with
+// its files. Both share one transport bar at the bottom.
+//
+// Everything shown comes from the AudioView global, which C++ fills
+// (src/shell/shell_audio.cpp over castlemist/ui/shell_audio.h); every click goes
+// back through its callbacks. The card takes the whole preview body: the native
+// pane is hidden for these viewers, so nothing here is drawn over a native surface.
+
+import { ListView } from "std-widgets.slint";
+import { Theme, Glyph } from "theme.slint";
+import { ScrollThumb, SearchBox } from "widgets.slint";
+import { VGlyph, ToolButton, Slider } from "viewer.slint";
+
+export struct AudioTabItem {
+    label: string,
+    count: string,      // "31", "" for none
+}
+
+export struct AudioBankItem {
+    bank: int,          // the bank number
+    label: string,      // "#120"
+    files: string,      // "file 157442", the first language's
+    dots: int,          // one base-4 digit per language tab: 0 none, 1 named but not here, 2 here, 3 named, not known
+}
+
+export struct AudioSoundItem {
+    slot: string,
+    voice: string,
+    format: string,
+    length: string,
+    size: string,
+    note: string,       // the spoken line, or why it does not play
+    playable: bool,
+    exportable: bool,
+    muted: bool,        // grey: encrypted, unreadable
+    playing: bool,
+}
+
+export struct AudioRowItem {
+    kind: int,          // ui::shell::ScriptRowKind
+    depth: int,
+    name: string,
+    chip: string,
+    a: string,
+    b: string,
+    c: string,
+    tip: string,
+    expandable: bool,
+    expanded: bool,
+    playable: bool,
+    exportable: bool,
+    link: bool,
+    unproven: bool,
+    playing: bool,
+}
+
+export global AudioView {
+    // What is open: 1 a voice bank index, 2 a sound script.
+    in property <int> kind;
+    in property <bool> loading;
+    in property <string> error;
+    in property <string> summary;
+
+    // ---- the bank index ----
+    in property <[AudioTabItem]> languages;
+    in-out property <int> language: 0;          // the tab
+    in property <[AudioBankItem]> banks;
+    in-out property <string> bank-filter;
+    in property <string> bank-count;            // "38,130 banks"
+    in property <string> presence-note;         // "checking the archive…", "archive not checked: …"
+    in property <string> presence-legend: "\u{25CF} in this archive   \u{25CB} named, not in it";
+    in-out property <int> current-bank: -1;     // row of `banks`
+    in-out property <length> bank-scroll-y;
+    in property <string> bank-title;            // "Bank #0"
+    in property <string> bank-file;             // "file 157442"
+    in property <bool> bank-file-link;
+    in property <string> bank-status;           // "1 of 1 sounds playable"
+    in property <string> bank-error;
+    in property <bool> bank-loading;
+    in-out property <bool> hide-encrypted;
+    in property <[AudioSoundItem]> sounds;
+    in-out property <length> sound-scroll-y;
+
+    // ---- the sound script ----
+    in property <[AudioTabItem]> script-tabs;
+    in-out property <int> script-tab: 0;
+    in-out property <string> script-filter;
+    in property <[AudioRowItem]> rows;
+    in-out property <int> current-row: -1;
+    in-out property <length> row-scroll-y;
+    in property <string> row-note;              // what the selected row says in full
+
+    // ---- the transport ----
+    in property <bool> has-clip;
+    in property <bool> clip-loading;
+    in property <bool> playing;
+    in property <string> clip-label;
+    in property <string> clip-facts;            // "MP3 · 6.34 s · stereo · 48 kHz"
+    in property <string> clip-error;
+    in property <string> notice;
+    in property <bool> notice-is-error;
+    in property <float> position;               // 0..1
+    in property <string> time-label;
+
+    // ---- the script sound's volume and pitch (the row selected, or the sound playing) ----
+    in property <bool> tune-shown;
+    in property <string> tune-title;            // "death"
+    in property <int> tune-volume;              // slider position, 0 .. tune-volume-max
+    in property <int> tune-volume-max: 200;
+    in property <string> tune-volume-label;     // "0.80"
+    in property <string> tune-volume-note;      // what the script says, and what the slider started at
+    in property <bool> tune-volume-changed;     // moved off the file's value
+    in property <int> tune-pitch;
+    in property <int> tune-pitch-max: 400;
+    in property <string> tune-pitch-label;      // "x1.10"
+    in property <string> tune-pitch-note;
+    in property <bool> tune-pitch-changed;
+    in property <string> tune-note;             // how the units are read (UNPROVEN)
+
+    callback language-selected(int);
+    callback bank-filter-edited(string);
+    callback bank-clicked(int);
+    callback bank-moved(int);                   // by the keys: loads once it rests
+    callback bank-file-open();
+    callback hide-encrypted-toggled();
+    callback sound-play(int);
+    callback sound-export(int);
+    callback script-tab-selected(int);
+    callback script-filter-edited(string);
+    callback row-clicked(int);
+    callback row-toggled(int);
+    callback row-play(int);
+    callback row-export(int);
+    callback row-open(int);
+    callback play-toggled();
+    callback stop();
+    callback seek(float, bool);                 // position 0..1, let go
+    callback tune-volume-moved(int, bool);      // slider position, let go
+    callback tune-pitch-moved(int, bool);
+    callback tune-volume-reset();
+    callback tune-pitch-reset();
+
+    public pure function dot(code: int, i: int) -> int {
+        return mod(floor(code / pow(4, i)), 4);
+    }
+}
+
+// ------------------------------------------------------------- primitives --
+
+component AudioTab inherits Rectangle {
+    in property <string> label;
+    in property <string> count;
+    in property <bool> current;
+    in property <bool> compact;     // narrow: the count as plain text, less padding
+    callback clicked();
+    height: 32px;
+    width: row.preferred-width + (root.compact ? 12px : 20px);
+    accessible-role: tab;
+    accessible-label: root.label + (root.count == "" ? "" : ", " + root.count);
+    accessible-item-selected: root.current;
+    accessible-action-default => { root.clicked(); }
+    row := HorizontalLayout {
+        x: root.compact ? 6px : 10px;
+        spacing: root.compact ? 4px : 6px;
+        alignment: center;
+        Text {
+            text: root.label;
+            color: root.current || touch.has-hover ? Theme.text : Theme.muted;
+            font-size: Theme.body;
+            font-weight: root.current ? 600 : 400;
+            vertical-alignment: center;
+        }
+        if root.count != "" && root.compact : Text {
+            text: root.count;
+            color: root.current ? Theme.accent : Theme.muted;
+            font-size: 11px;
+            vertical-alignment: center;
+        }
+        if root.count != "" && !root.compact : Rectangle {
+            y: (parent.height - 18px) / 2;
+            height: 18px;
+            width: c.preferred-width + 12px;
+            border-radius: 9px;
+            background: root.current ? Theme.accent.with-alpha(0.22) : Theme.raised;
+            c := Text {
+                text: root.count;
+                color: root.current ? Theme.accent : Theme.muted;
+                font-size: 11px;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+            }
+        }
+    }
+    Rectangle {
+        y: parent.height - 2px;
+        height: 2px;
+        x: 6px;
+        width: parent.width - 12px;
+        border-radius: 1px;
+        background: root.current ? Theme.accent : transparent;
+        animate background { duration: Theme.fade; }
+    }
+    touch := TouchArea { clicked => { root.clicked(); } }
+}
+
+// A small glyph that does one thing on a row (play, export, open).
+// A row of tabs that scrolls when they do not fit: dragged, or stepped by the two
+// buttons that then appear at its right end.
+component TabStrip inherits Rectangle {
+    in property <[AudioTabItem]> tabs;
+    in property <int> current;
+    in property <bool> compact;
+    in property <bool> counts: true;
+    in property <length> lead: 8px;
+    in property <string> what: "tabs";
+    callback selected(int);
+    height: 34px;
+    clip: true;
+    property <bool> overflow: row.preferred-width > root.width;
+    flick := Flickable {
+        x: 0;
+        y: 0;
+        width: root.width - (root.overflow ? 60px : 0px);
+        height: root.height;
+        content-width: max(self.width, row.preferred-width);
+        content-height: root.height;
+        row := HorizontalLayout {
+            padding-left: root.lead;
+            alignment: start;
+            for tab[i] in root.tabs : AudioTab {
+                // Compact: "References" for "Script references".
+                label: root.compact && tab.label == "Script references" ? "References" : tab.label;
+                count: root.counts ? tab.count : "";
+                compact: root.compact;
+                current: i == root.current;
+                clicked => { root.selected(i); }
+            }
+        }
+    }
+    if root.overflow : HorizontalLayout {
+        x: root.width - 60px;
+        width: 60px;
+        height: root.height;
+        padding-right: 2px;
+        spacing: 2px;
+        alignment: end;
+        ToolButton {
+            y: 3px;
+            glyph: "\u{E76B}";   // Segoe MDL2 ChevronLeft
+            tip: "Earlier " + root.what;
+            enabled: flick.content-x < 0;
+            clicked => { flick.content-x = min(0px, flick.content-x + 120px); }
+        }
+        ToolButton {
+            y: 3px;
+            glyph: Glyph.chevron-right;
+            tip: "More " + root.what;
+            enabled: flick.content-x > flick.width - flick.content-width;
+            clicked => { flick.content-x = max(flick.width - flick.content-width, flick.content-x - 120px); }
+        }
+    }
+}
+
+component RowGlyph inherits Rectangle {
+    in property <string> glyph;
+    in property <bool> lit;
+    in property <string> tip;
+    callback clicked;
+    width: 24px;
+    height: 22px;
+    border-radius: 4px;
+    background: touch.has-hover ? Theme.raised : transparent;
+    accessible-role: button;
+    accessible-label: root.tip;
+    accessible-action-default => { root.clicked(); }
+    Text {
+        text: root.glyph;
+        font-family: Theme.icons;
+        font-size: 11px;
+        color: root.lit ? Theme.accent : touch.has-hover ? Theme.text : Theme.muted;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+    touch := TouchArea { clicked => { root.clicked(); } }
+}
+
+component Chip inherits Rectangle {
+    in property <string> text;
+    in property <color> tone: #e9a94b;
+    height: 18px;
+    width: t.preferred-width + 12px;
+    border-radius: 4px;
+    background: root.tone.with-alpha(0.16);
+    t := Text {
+        text: root.text;
+        color: root.tone;
+        font-size: 11px;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+}
+
+// A check box drawn by the shell: the box, a tick and the label.
+component CheckLine inherits Rectangle {
+    in property <string> text;
+    in property <bool> checked;
+    callback toggled;
+    height: 24px;
+    width: row.preferred-width;
+    accessible-role: checkbox;
+    accessible-label: root.text;
+    accessible-checked: root.checked;
+    accessible-action-default => { root.toggled(); }
+    row := HorizontalLayout {
+        spacing: 7px;
+        Rectangle {
+            y: (parent.height - 14px) / 2;
+            width: 14px;
+            height: 14px;
+            border-radius: 3px;
+            border-width: 1px;
+            border-color: root.checked ? Theme.accent : touch.has-hover ? Theme.muted : Theme.hairline.brighter(30%);
+            background: root.checked ? Theme.accent : transparent;
+            Text {
+                visible: root.checked;
+                text: "\u{E73E}";
+                font-family: Theme.icons;
+                font-size: 10px;
+                color: #0b1020;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+            }
+        }
+        Text {
+            text: root.text;
+            color: Theme.text;
+            font-size: Theme.small;
+            vertical-alignment: center;
+        }
+    }
+    touch := TouchArea { clicked => { root.toggled(); } }
+}
+
+component Track inherits Rectangle {
+    property <bool> dragging;
+    height: 22px;
+    Rectangle {
+        y: (parent.height - 4px) / 2;
+        height: 4px;
+        border-radius: 2px;
+        background: Theme.raised;
+        Rectangle {
+            x: 0;
+            width: parent.width * clamp(AudioView.position, 0, 1);
+            border-radius: 2px;
+            background: Theme.accent;
+        }
+    }
+    Rectangle {
+        visible: AudioView.has-clip;
+        x: parent.width * clamp(AudioView.position, 0, 1) - self.width / 2;
+        y: (parent.height - self.height) / 2;
+        width: touch.has-hover || touch.pressed ? 12px : 10px;
+        height: self.width;
+        border-radius: self.width / 2;
+        background: Theme.text;
+    }
+    touch := TouchArea {
+        enabled: AudioView.has-clip;
+        pointer-event(e) => {
+            if e.kind == PointerEventKind.down && e.button == PointerEventButton.left {
+                root.dragging = true;
+                AudioView.seek(clamp(self.mouse-x / max(1px, root.width), 0, 1), false);
+            } else if e.kind == PointerEventKind.up && root.dragging {
+                root.dragging = false;
+                AudioView.seek(clamp(self.mouse-x / max(1px, root.width), 0, 1), true);
+            }
+        }
+        moved => {
+            if self.pressed { AudioView.seek(clamp(self.mouse-x / max(1px, root.width), 0, 1), false); }
+        }
+    }
+}
+
+// The one transport of both viewers: what plays, play / pause, stop, the track.
+component Transport inherits Rectangle {
+    height: 52px;
+    background: Theme.panel;
+    Rectangle { y: 0; height: 1px; background: Theme.hairline; }
+    HorizontalLayout {
+        // Placed, not sized from its content: its widths follow the card's.
+        x: 0;
+        y: 0;
+        width: parent.width;
+        height: parent.height;
+        padding-left: 10px;
+        padding-right: 14px;
+        padding-top: 8px;
+        padding-bottom: 8px;
+        spacing: 6px;
+        ToolButton {
+            y: 4px;
+            glyph: AudioView.playing ? VGlyph.pause : VGlyph.play;
+            tip: AudioView.playing ? "Pause" : "Play";
+            checked: AudioView.playing;
+            enabled: AudioView.has-clip;
+            clicked => { AudioView.play-toggled(); }
+        }
+        ToolButton {
+            y: 4px;
+            glyph: VGlyph.stop;
+            tip: "Stop";
+            enabled: AudioView.has-clip || AudioView.clip-loading;
+            clicked => { AudioView.stop(); }
+        }
+        VerticalLayout {
+            width: clamp(root.width - 330px, 110px, 280px);
+            padding-left: 6px;
+            alignment: center;
+            Text {
+                text: AudioView.clip-loading ? "Loading " + AudioView.clip-label + "\u{2026}"
+                    : AudioView.clip-label != "" ? AudioView.clip-label : "Nothing playing";
+                color: AudioView.clip-label != "" ? Theme.text : Theme.muted;
+                font-size: Theme.small;
+                overflow: elide;
+            }
+            Text {
+                text: AudioView.clip-error != "" ? AudioView.clip-error : AudioView.notice != "" ? AudioView.notice : AudioView.clip-facts;
+                color: AudioView.clip-error != "" || (AudioView.notice != "" && AudioView.notice-is-error) ? Theme.warning : Theme.muted;
+                font-size: 11px;
+                overflow: elide;
+            }
+        }
+        Track { horizontal-stretch: 1; y: 7px; }
+        Text {
+            width: 120px;
+            text: AudioView.time-label;
+            color: Theme.muted;
+            font-size: Theme.small;
+            font-family: "Consolas";
+            horizontal-alignment: right;
+            vertical-alignment: center;
+        }
+    }
+}
+
+// What the card says while the file reads, or why it did not.
+component Notice inherits Rectangle {
+    in property <string> title;
+    in property <string> text;
+    in property <bool> error;
+    VerticalLayout {
+        alignment: center;
+        spacing: 10px;
+        padding: 24px;
+        Text {
+            text: root.title;
+            color: Theme.text;
+            font-size: Theme.title;
+            font-weight: 600;
+            horizontal-alignment: center;
+        }
+        Text {
+            text: root.text;
+            color: root.error ? Theme.warning : Theme.muted;
+            font-size: Theme.body;
+            horizontal-alignment: center;
+            wrap: word-wrap;
+        }
+    }
+}
+
+// --------------------------------------------------------- the bank index --
+
+component BankList inherits Rectangle {
+    in property <bool> narrow;      // the file ids give way to the dots
+    property <length> row-h: 30px;
+    property <int> page: max(1, floor(list.visible-height / root.row-h) - 1);
+    function move-to(row: int) {
+        if AudioView.banks.length == 0 { return; }
+        AudioView.current-bank = clamp(row, 0, AudioView.banks.length - 1);
+        if AudioView.current-bank * root.row-h < -list.content-y {
+            list.content-y = -AudioView.current-bank * root.row-h;
+        } else if (AudioView.current-bank + 1) * root.row-h > -list.content-y + list.visible-height {
+            list.content-y = -((AudioView.current-bank + 1) * root.row-h - list.visible-height);
+        }
+        AudioView.bank-moved(AudioView.current-bank);
+    }
+    keys := FocusScope {
+        key-pressed(e) => {
+            if e.text == Key.UpArrow { root.move-to(AudioView.current-bank - 1); return accept; }
+            if e.text == Key.DownArrow { root.move-to(AudioView.current-bank + 1); return accept; }
+            if e.text == Key.PageUp { root.move-to(AudioView.current-bank - root.page); return accept; }
+            if e.text == Key.PageDown { root.move-to(AudioView.current-bank + root.page); return accept; }
+            if e.text == Key.Home { root.move-to(0); return accept; }
+            if e.text == Key.End { root.move-to(AudioView.banks.length - 1); return accept; }
+            reject
+        }
+        list := ListView {
+            vertical-scrollbar-policy: always-off;
+            horizontal-scrollbar-policy: always-off;
+            accessible-label: "Banks";
+            content-y <=> AudioView.bank-scroll-y;
+            for bank[i] in AudioView.banks : Rectangle {
+                height: root.row-h;
+                background: i == AudioView.current-bank ? Theme.selected : touch.has-hover ? Theme.hover : transparent;
+                accessible-role: list-item;
+                accessible-label: "Bank " + bank.label + ", " + bank.files;
+                accessible-item-selected: i == AudioView.current-bank;
+                accessible-item-index: i;
+                accessible-action-default => { touch.clicked(); }
+                touch := TouchArea {
+                    clicked => {
+                        keys.focus();
+                        AudioView.current-bank = i;
+                        AudioView.bank-clicked(i);
+                    }
+                }
+                Rectangle {
+                    x: 0;
+                    width: 2px;
+                    background: i == AudioView.current-bank ? Theme.accent : transparent;
+                }
+                HorizontalLayout {
+                    padding-left: 12px;
+                    padding-right: 18px;   // clear of the scroll thumb
+                    spacing: 8px;
+                    Text {
+                        width: root.narrow ? 58px : 64px;
+                        text: bank.label;
+                        color: Theme.text;
+                        font-size: Theme.body;
+                        font-family: "Consolas";
+                        vertical-alignment: center;
+                    }
+                    Text {
+                        horizontal-stretch: 1;
+                        text: root.narrow ? "" : bank.files;
+                        color: Theme.muted;
+                        font-size: 11px;
+                        vertical-alignment: center;
+                        overflow: elide;
+                    }
+                    HorizontalLayout {
+                        spacing: 4px;
+                        alignment: end;
+                        for tab[t] in AudioView.languages : Rectangle {
+                            width: 8px;
+                            Rectangle {
+                                // 3, not known: a small dot, neither filled nor a ring.
+                                property <bool> unknown: AudioView.dot(bank.dots, t) == 3;
+                                x: unknown ? 2px : 0px;
+                                y: (parent.height - self.height) / 2;
+                                width: unknown ? 4px : 8px;
+                                height: self.width;
+                                border-radius: self.width / 2;
+                                border-width: AudioView.dot(bank.dots, t) == 0 || unknown ? 0px : 1px;
+                                border-color: t == AudioView.language ? Theme.accent : Theme.muted;
+                                background: AudioView.dot(bank.dots, t) >= 2 ? (t == AudioView.language ? Theme.accent : Theme.muted)
+                                    : AudioView.dot(bank.dots, t) == 0 ? Theme.raised : transparent;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Text {
+        visible: AudioView.banks.length == 0;
+        x: 16px;
+        width: parent.width - 32px;
+        text: AudioView.loading ? "Reading the index\u{2026}" : AudioView.bank-filter != "" ? "No bank matches the filter." : "This index names no bank.";
+        color: Theme.muted;
+        font-size: Theme.small;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+        wrap: word-wrap;
+    }
+    ScrollThumb {
+        x: parent.width - self.width - 1px;
+        height: parent.height;
+        content-y <=> list.content-y;
+        content-height: list.content-height;
+        visible-height: list.visible-height;
+    }
+}
+
+component SoundHeader inherits Rectangle {
+    in property <bool> narrow;
+    in property <bool> tight;       // the format goes to the row's second line too
+    height: 28px;
+    background: Theme.panel;
+    Rectangle { y: parent.height - 1px; height: 1px; background: Theme.hairline; }
+    HorizontalLayout {
+        padding-left: root.narrow ? 10px : 14px;
+        padding-right: root.narrow ? 10px : 14px;
+        spacing: root.narrow ? 6px : 10px;
+        Text { width: root.narrow ? 26px : 34px; text: "#"; color: Theme.muted; font-size: 11px; font-weight: 600; vertical-alignment: center; }
+        Text { width: root.narrow ? 58px : 82px; text: "VOICE ID"; color: Theme.muted; font-size: 11px; font-weight: 600; vertical-alignment: center; overflow: elide; }
+        if !root.tight : Text { width: root.narrow ? 64px : 86px; text: "FORMAT"; color: Theme.muted; font-size: 11px; font-weight: 600; vertical-alignment: center; }
+        Text { width: root.narrow ? 52px : 64px; text: "LENGTH"; color: Theme.muted; font-size: 11px; font-weight: 600; vertical-alignment: center; }
+        if !root.narrow : Text { width: 72px; text: "SIZE"; color: Theme.muted; font-size: 11px; font-weight: 600; vertical-alignment: center; }
+        Text { horizontal-stretch: 1; text: root.narrow ? "" : "LINE"; color: Theme.muted; font-size: 11px; font-weight: 600; vertical-alignment: center; }
+        Rectangle { width: 52px; }
+    }
+}
+
+component SoundTable inherits Rectangle {
+    in property <bool> narrow;
+    in property <bool> tight;       // the format goes to the row's second line too
+    list := ListView {
+        vertical-scrollbar-policy: always-off;
+        horizontal-scrollbar-policy: always-off;
+        accessible-label: "Sounds of the bank";
+        content-y <=> AudioView.sound-scroll-y;
+        for s[i] in AudioView.sounds : Rectangle {
+            // Narrow: the size and the line go under the row.
+            height: root.narrow ? 44px : 30px;
+            background: s.playing ? Theme.selected : touch.has-hover ? Theme.hover : transparent;
+            accessible-role: list-item;
+            accessible-label: "Slot " + s.slot + ", voice " + s.voice + ", " + s.format + ", " + s.length + ", " + s.size + ". " + s.note;
+            accessible-action-default => { if s.playable { AudioView.sound-play(i); } }
+            touch := TouchArea { double-clicked => { if s.playable { AudioView.sound-play(i); } } }
+            VerticalLayout {
+              padding-top: root.narrow ? 3px : 0px;
+              padding-bottom: root.narrow ? 4px : 0px;
+              HorizontalLayout {
+                padding-left: root.narrow ? 10px : 14px;
+                padding-right: root.narrow ? 10px : 14px;
+                spacing: root.narrow ? 6px : 10px;
+                height: root.narrow ? 22px : 30px;
+                Text { width: root.narrow ? 26px : 34px; text: s.slot; color: Theme.muted; font-size: Theme.small; font-family: "Consolas"; vertical-alignment: center; }
+                Text { width: root.narrow ? 58px : 82px; text: s.voice; color: s.muted ? Theme.muted : Theme.text; font-size: Theme.small; font-family: "Consolas"; vertical-alignment: center; overflow: elide; }
+                if !root.tight : Text { width: root.narrow ? 64px : 86px; text: s.format; color: s.muted ? Theme.warning : Theme.text; font-size: Theme.small; vertical-alignment: center; overflow: elide; }
+                Text { width: root.narrow ? 52px : 64px; text: s.length; color: Theme.muted; font-size: Theme.small; font-family: "Consolas"; vertical-alignment: center; }
+                if !root.narrow : Text { width: 72px; text: s.size; color: Theme.muted; font-size: Theme.small; font-family: "Consolas"; vertical-alignment: center; }
+                Text { horizontal-stretch: 1; text: root.narrow ? "" : s.note; color: s.muted ? Theme.muted : Theme.text; font-size: Theme.small; vertical-alignment: center; overflow: elide; }
+                HorizontalLayout {
+                    width: 52px;
+                    spacing: 4px;
+                    alignment: end;
+                    if s.playable : RowGlyph {
+                        y: root.narrow ? 0px : 4px;
+                        glyph: s.playing ? VGlyph.pause : VGlyph.play;
+                        lit: s.playing;
+                        tip: "Play voice " + s.voice;
+                        clicked => { AudioView.sound-play(i); }
+                    }
+                    if s.exportable : RowGlyph {
+                        y: root.narrow ? 0px : 4px;
+                        glyph: Glyph.export;
+                        tip: "Export voice " + s.voice;
+                        clicked => { AudioView.sound-export(i); }
+                    }
+                }
+              }
+              if root.narrow : Text {
+                x: 10px + 26px + 6px;
+                width: parent.width - 52px;
+                text: (root.tight ? s.format + "  \u{00B7}  " : "") + s.size + (s.note == "" ? "" : "  \u{00B7}  " + s.note);
+                color: Theme.muted;
+                font-size: 11px;
+                vertical-alignment: center;
+                overflow: elide;
+              }
+            }
+        }
+    }
+    Text {
+        visible: AudioView.sounds.length == 0;
+        x: 16px;
+        width: parent.width - 32px;
+        text: AudioView.bank-loading ? "Reading the bank\u{2026}"
+            : AudioView.bank-error != "" ? AudioView.bank-error
+            : AudioView.bank-title == "" ? "Pick a bank on the left." : "No sound to show.";
+        color: AudioView.bank-error != "" ? Theme.warning : Theme.muted;
+        font-size: Theme.small;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+        wrap: word-wrap;
+    }
+    ScrollThumb {
+        x: parent.width - self.width - 1px;
+        height: parent.height;
+        content-y <=> list.content-y;
+        content-height: list.content-height;
+        visible-height: list.visible-height;
+    }
+}
+
+component IndexView inherits Rectangle {
+    // Narrow: the bank's table puts the size and the spoken line on a second line.
+    property <bool> narrow: root.width < 900px;
+    property <length> bank-w: root.narrow ? clamp(root.width * 0.34, 150px, 240px) : 260px;
+    // Tight (a ~420 px preview leaves the table ~270): the format joins the second line.
+    property <bool> tight: root.width - root.bank-w < 330px;
+    HorizontalLayout {
+        // Placed, not sized from its content: its widths follow the card's.
+        x: 0;
+        y: 0;
+        width: parent.width;
+        height: parent.height;
+        // The banks.
+        Rectangle {
+            width: root.bank-w;
+            background: Theme.panel;
+            Rectangle { x: parent.width - 1px; width: 1px; background: Theme.hairline; }
+            VerticalLayout {
+                padding-right: 1px;
+                VerticalLayout {
+                    padding: 10px;
+                    padding-bottom: 6px;
+                    spacing: 6px;
+                    SearchBox {
+                        placeholder: "Bank number or file ID";
+                        text <=> AudioView.bank-filter;
+                        edited(t) => { AudioView.bank-filter-edited(t); }
+                    }
+                    HorizontalLayout {
+                        spacing: 8px;
+                        Text {
+                            horizontal-stretch: 1;
+                            text: AudioView.bank-count;
+                            color: Theme.muted;
+                            font-size: 11px;
+                            vertical-alignment: center;
+                        }
+                        Text {
+                            text: AudioView.presence-note;
+                            color: Theme.muted;
+                            font-size: 11px;
+                            vertical-alignment: center;
+                            overflow: elide;
+                        }
+                    }
+                }
+                BankList { vertical-stretch: 1; narrow: root.bank-w < 210px; }
+                Rectangle {
+                    height: 26px;
+                    Rectangle { y: 0; height: 1px; background: Theme.hairline; }
+                    Text {
+                        x: 12px;
+                        width: parent.width - 24px;
+                        text: AudioView.presence-legend;
+                        color: Theme.muted;
+                        font-size: 11px;
+                        vertical-alignment: center;
+                        overflow: elide;
+                    }
+                }
+            }
+        }
+        // The bank picked.
+        VerticalLayout {
+            horizontal-stretch: 1;
+            TabStrip {
+                tabs: AudioView.languages;
+                current: AudioView.language;
+                compact: root.narrow;
+                counts: !root.narrow;
+                lead: root.narrow ? 4px : 8px;
+                what: "languages";
+                selected(i) => { AudioView.language-selected(i); }
+            }
+            Rectangle { height: 1px; background: Theme.hairline; }
+            VerticalLayout {
+              padding-left: 14px;
+              padding-right: 14px;
+              padding-top: 10px;
+              padding-bottom: 6px;
+              spacing: 4px;
+              HorizontalLayout {
+                spacing: 10px;
+                Text {
+                    text: AudioView.bank-title;
+                    color: Theme.text;
+                    font-size: Theme.title;
+                    font-weight: 600;
+                    vertical-alignment: center;
+                }
+                if AudioView.bank-file != "" : Rectangle {
+                    width: bf.preferred-width;
+                    bf := Text {
+                        text: "\u{00B7}  " + AudioView.bank-file;
+                        color: AudioView.bank-file-link && bft.has-hover ? Theme.accent : Theme.muted;
+                        font-size: Theme.body;
+                        vertical-alignment: center;
+                    }
+                    bft := TouchArea {
+                        enabled: AudioView.bank-file-link;
+                        mouse-cursor: AudioView.bank-file-link ? MouseCursor.pointer : MouseCursor.default;
+                        clicked => { AudioView.bank-file-open(); }
+                    }
+                }
+                Rectangle { horizontal-stretch: 1; }
+              }
+              HorizontalLayout {
+                spacing: 14px;
+                Text {
+                    text: AudioView.bank-status;
+                    color: Theme.muted;
+                    font-size: Theme.small;
+                    vertical-alignment: center;
+                    overflow: elide;
+                }
+                CheckLine {
+                    text: "Hide encrypted";
+                    checked: AudioView.hide-encrypted;
+                    toggled => { AudioView.hide-encrypted-toggled(); }
+                }
+                Rectangle { horizontal-stretch: 1; }
+              }
+            }
+            SoundHeader { narrow: root.narrow; tight: root.tight; }
+            SoundTable { vertical-stretch: 1; narrow: root.narrow; tight: root.tight; }
+        }
+    }
+}
+
+// --------------------------------------------------------- the sound script --
+
+component RowList inherits Rectangle {
+    in property <bool> narrow;      // the facts go on a second line
+    property <length> row-h: root.narrow ? 42px : 28px;
+    property <int> page: max(1, floor(list.visible-height / root.row-h) - 1);
+    function move-to(row: int) {
+        if AudioView.rows.length == 0 { return; }
+        AudioView.current-row = clamp(row, 0, AudioView.rows.length - 1);
+        if AudioView.current-row * root.row-h < -list.content-y {
+            list.content-y = -AudioView.current-row * root.row-h;
+        } else if (AudioView.current-row + 1) * root.row-h > -list.content-y + list.visible-height {
+            list.content-y = -((AudioView.current-row + 1) * root.row-h - list.visible-height);
+        }
+        AudioView.row-clicked(AudioView.current-row);
+    }
+    keys := FocusScope {
+        key-pressed(e) => {
+            if e.text == Key.UpArrow { root.move-to(AudioView.current-row - 1); return accept; }
+            if e.text == Key.DownArrow { root.move-to(AudioView.current-row + 1); return accept; }
+            if e.text == Key.PageUp { root.move-to(AudioView.current-row - root.page); return accept; }
+            if e.text == Key.PageDown { root.move-to(AudioView.current-row + root.page); return accept; }
+            if e.text == Key.Home { root.move-to(0); return accept; }
+            if e.text == Key.End { root.move-to(AudioView.rows.length - 1); return accept; }
+            if e.text == Key.RightArrow || e.text == Key.LeftArrow {
+                if AudioView.current-row >= 0 { AudioView.row-toggled(AudioView.current-row); }
+                return accept;
+            }
+            if e.text == Key.Return || e.text == " " {
+                if AudioView.current-row >= 0 { AudioView.row-play(AudioView.current-row); }
+                return accept;
+            }
+            reject
+        }
+        list := ListView {
+            vertical-scrollbar-policy: always-off;
+            horizontal-scrollbar-policy: always-off;
+            accessible-label: "Script";
+            content-y <=> AudioView.row-scroll-y;
+            for r[i] in AudioView.rows : Rectangle {
+                height: root.row-h;
+                background: i == AudioView.current-row ? Theme.selected : r.playing ? Theme.accent.with-alpha(0.08) : touch.has-hover ? Theme.hover : transparent;
+                accessible-role: list-item;
+                accessible-label: r.name + ", " + r.chip + ", " + r.a + ", " + r.b + ", " + r.c + ". " + r.tip;
+                accessible-item-selected: i == AudioView.current-row;
+                accessible-expandable: r.expandable;
+                accessible-expanded: r.expanded;
+                accessible-action-default => { touch.clicked(); }
+                touch := TouchArea {
+                    clicked => {
+                        keys.focus();
+                        AudioView.current-row = i;
+                        AudioView.row-clicked(i);
+                    }
+                    double-clicked => {
+                        if r.expandable { AudioView.row-toggled(i); }
+                        else if r.playable { AudioView.row-play(i); }
+                        else if r.link { AudioView.row-open(i); }
+                    }
+                }
+                Rectangle {
+                    x: 0;
+                    width: 2px;
+                    background: i == AudioView.current-row ? Theme.accent : transparent;
+                }
+                // A heading of the Properties tab: one line across.
+                if r.kind == 10 : HorizontalLayout {
+                    padding-left: 14px;
+                    padding-right: 14px;
+                    padding-top: 6px;
+                    spacing: 10px;
+                    Text { text: r.name; color: Theme.text; font-size: Theme.small; font-weight: 600; vertical-alignment: center; }
+                    Text { horizontal-stretch: 1; text: r.a; color: Theme.muted; font-size: 11px; vertical-alignment: center; overflow: elide; }
+                }
+                if r.kind != 10 && root.narrow : VerticalLayout {
+                    padding-left: 6px + r.depth * 14px;
+                    padding-right: 10px;
+                    padding-top: 2px;
+                    padding-bottom: 3px;
+                    HorizontalLayout {
+                        height: 22px;
+                        spacing: 4px;
+                        Rectangle {
+                            width: 16px;
+                            Text {
+                                visible: r.expandable;
+                                text: r.expanded ? Glyph.chevron-down : Glyph.chevron-right;
+                                font-family: Theme.icons;
+                                font-size: 9px;
+                                color: nchev.has-hover ? Theme.text : Theme.muted;
+                                horizontal-alignment: center;
+                                vertical-alignment: center;
+                            }
+                            nchev := TouchArea {
+                                enabled: r.expandable;
+                                clicked => { AudioView.row-toggled(i); }
+                            }
+                        }
+                        Rectangle {
+                            width: 24px;
+                            if r.playable : RowGlyph {
+                                glyph: r.playing ? VGlyph.pause : VGlyph.play;
+                                lit: r.playing;
+                                tip: "Play " + r.name;
+                                clicked => { AudioView.row-play(i); }
+                            }
+                        }
+                        Text {
+                            horizontal-stretch: 1;
+                            text: r.name;
+                            color: r.kind == 7 ? Theme.muted : Theme.text;
+                            font-size: Theme.body;
+                            font-family: r.kind == 7 ? "Consolas" : Theme.font;
+                            font-weight: r.depth == 0 && r.kind != 9 && r.kind != 3 ? 600 : 400;
+                            vertical-alignment: center;
+                            overflow: elide;
+                        }
+                        if r.chip != "" : Chip {
+                            y: 2px;
+                            text: r.chip;
+                            tone: r.kind == 1 ? #8d9ab0 : #e9a94b;
+                        }
+                        if r.unproven : Text {
+                            text: "UNPROVEN";
+                            color: Theme.warning;
+                            font-size: 9px;
+                            font-weight: 600;
+                            vertical-alignment: center;
+                        }
+                        if r.exportable : RowGlyph {
+                            glyph: Glyph.export;
+                            tip: "Export " + r.name;
+                            clicked => { AudioView.row-export(i); }
+                        }
+                        if r.link && !r.exportable : RowGlyph {
+                            glyph: VGlyph.open;
+                            tip: "Open " + r.name;
+                            clicked => { AudioView.row-open(i); }
+                        }
+                    }
+                    Text {
+                        x: 44px;
+                        width: parent.width - 54px - r.depth * 14px;
+                        text: r.a + (r.b == "" ? "" : "  \u{00B7}  " + r.b) + (r.c == "" ? "" : "  \u{00B7}  " + r.c);
+                        color: r.unproven ? Theme.accent : Theme.muted;
+                        font-size: 11px;
+                        font-family: r.kind == 7 ? "Consolas" : Theme.font;
+                        vertical-alignment: center;
+                        overflow: elide;
+                    }
+                }
+                if r.kind != 10 && !root.narrow : HorizontalLayout {
+                    padding-left: 6px + r.depth * 18px;
+                    padding-right: 12px;
+                    spacing: 6px;
+                    Rectangle {
+                        width: 16px;
+                        Text {
+                            visible: r.expandable;
+                            text: r.expanded ? Glyph.chevron-down : Glyph.chevron-right;
+                            font-family: Theme.icons;
+                            font-size: 9px;
+                            color: chev.has-hover ? Theme.text : Theme.muted;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                        }
+                        chev := TouchArea {
+                            enabled: r.expandable;
+                            clicked => { AudioView.row-toggled(i); }
+                        }
+                    }
+                    Rectangle {
+                        width: 24px;
+                        if r.playable : RowGlyph {
+                            y: 3px;
+                            glyph: r.playing ? VGlyph.pause : VGlyph.play;
+                            lit: r.playing;
+                            tip: "Play " + r.name;
+                            clicked => { AudioView.row-play(i); }
+                        }
+                    }
+                    Rectangle {
+                        width: r.kind == 7 ? 52px : 190px - r.depth * 18px;
+                        Text {
+                            width: parent.width;
+                            height: parent.height;
+                            text: r.name;
+                            color: r.link && nt.has-hover ? Theme.accent : r.kind == 7 ? Theme.muted : Theme.text;
+                            font-size: Theme.body;
+                            font-family: r.kind == 7 ? "Consolas" : Theme.font;
+                            font-weight: r.depth == 0 && r.kind != 9 && r.kind != 3 ? 600 : 400;
+                            vertical-alignment: center;
+                            overflow: elide;
+                        }
+                        nt := TouchArea {
+                            enabled: r.link;
+                            mouse-cursor: r.link ? MouseCursor.pointer : MouseCursor.default;
+                            clicked => { AudioView.row-open(i); }
+                        }
+                    }
+                    Rectangle {
+                        width: r.chip == "" ? 0px : 96px;
+                        if r.chip != "" : Chip {
+                            y: (parent.height - self.height) / 2;
+                            text: r.chip;
+                            tone: r.kind == 1 ? #8d9ab0 : #e9a94b;
+                        }
+                    }
+                    Text {
+                        width: r.kind == 7 ? 330px : 150px;
+                        text: r.a;
+                        color: r.kind == 7 ? Theme.text : Theme.muted;
+                        font-size: Theme.small;
+                        font-family: r.kind == 7 ? "Consolas" : Theme.font;
+                        vertical-alignment: center;
+                        overflow: elide;
+                    }
+                    Text {
+                        horizontal-stretch: 1;
+                        text: r.b;
+                        color: r.unproven ? Theme.accent : Theme.muted;
+                        font-size: Theme.small;
+                        font-family: r.kind == 7 ? "Consolas" : Theme.font;
+                        vertical-alignment: center;
+                        overflow: elide;
+                    }
+                    Text {
+                        width: 120px;
+                        text: r.c;
+                        color: Theme.muted;
+                        font-size: Theme.small;
+                        horizontal-alignment: right;
+                        vertical-alignment: center;
+                        overflow: elide;
+                    }
+                    Rectangle {
+                        width: 62px;
+                        HorizontalLayout {
+                            alignment: end;
+                            spacing: 2px;
+                            if r.unproven : Text {
+                                text: "UNPROVEN";
+                                color: Theme.warning;
+                                font-size: 9px;
+                                font-weight: 600;
+                                vertical-alignment: center;
+                            }
+                            if r.exportable : RowGlyph {
+                                y: 3px;
+                                glyph: Glyph.export;
+                                tip: "Export " + r.name;
+                                clicked => { AudioView.row-export(i); }
+                            }
+                            if r.link && !r.exportable : RowGlyph {
+                                y: 3px;
+                                glyph: VGlyph.open;
+                                tip: "Open " + r.name;
+                                clicked => { AudioView.row-open(i); }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Text {
+        visible: AudioView.rows.length == 0;
+        x: 16px;
+        width: parent.width - 32px;
+        text: AudioView.script-filter != "" ? "Nothing on this tab matches the filter." : "Nothing on this tab.";
+        color: Theme.muted;
+        font-size: Theme.small;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+        wrap: word-wrap;
+    }
+    ScrollThumb {
+        x: parent.width - self.width - 1px;
+        height: parent.height;
+        content-y <=> list.content-y;
+        content-height: list.content-height;
+        visible-height: list.visible-height;
+    }
+}
+
+// One of the tune bar's sliders: its name, the slider, the value, a reset and what the script says.
+component TuneLine inherits HorizontalLayout {
+    in property <string> label;
+    in property <int> value;
+    in property <int> max;
+    in property <string> shown;
+    in property <string> note;
+    in property <bool> changed;
+    in property <bool> narrow;
+    callback moved(int, bool);
+    callback reset();
+    spacing: 8px;
+    height: 28px;
+    Text {
+        width: 52px;
+        text: root.label;
+        color: Theme.muted;
+        font-size: Theme.small;
+        vertical-alignment: center;
+    }
+    Slider {
+        y: 3px;
+        width: root.narrow ? 120px : 180px;
+        value: root.value;
+        max: root.max;
+        tip: root.label;
+        moved(v, final) => { root.moved(v, final); }
+    }
+    Text {
+        width: 48px;
+        text: root.shown;
+        color: root.changed ? Theme.accent : Theme.text;
+        font-size: Theme.small;
+        font-family: "Consolas";
+        horizontal-alignment: right;
+        vertical-alignment: center;
+    }
+    ToolButton {
+        glyph: VGlyph.reset;
+        tip: "Back to the value the script sets";
+        enabled: root.changed;
+        clicked => { root.reset(); }
+    }
+    Text {
+        horizontal-stretch: 1;
+        text: root.note;
+        color: Theme.muted;
+        font-size: 11px;
+        vertical-alignment: center;
+        wrap: word-wrap;    // two lines fit the row
+        overflow: elide;
+    }
+}
+
+// The selected sound's volume and pitch, applied when it plays.
+component TuneBar inherits Rectangle {
+    in property <bool> narrow;
+    height: AudioView.tune-shown ? 98px : 0px;
+    clip: true;
+    background: Theme.panel;
+    Rectangle { y: 0; height: 1px; background: Theme.hairline; }
+    VerticalLayout {
+        // Placed, not sized from its content: its widths follow the card's.
+        x: 0;
+        y: 0;
+        width: parent.width;
+        height: parent.height;
+        padding-left: 14px;
+        padding-right: 14px;
+        padding-top: 6px;
+        padding-bottom: 6px;
+        spacing: 2px;
+        HorizontalLayout {
+            spacing: 8px;
+            height: 18px;
+            Text {
+                text: "Plays as \u{201C}" + AudioView.tune-title + "\u{201D}";
+                color: Theme.text;
+                font-size: Theme.small;
+                font-weight: 600;
+                vertical-alignment: center;
+                overflow: elide;
+            }
+            Text {
+                horizontal-stretch: 1;
+                text: AudioView.tune-note;
+                color: Theme.muted;
+                font-size: 11px;
+                horizontal-alignment: right;
+                vertical-alignment: center;
+                overflow: elide;
+            }
+        }
+        TuneLine {
+            label: "Volume";
+            narrow: root.narrow;
+            value: AudioView.tune-volume;
+            max: AudioView.tune-volume-max;
+            shown: AudioView.tune-volume-label;
+            note: AudioView.tune-volume-note;
+            changed: AudioView.tune-volume-changed;
+            moved(v, final) => { AudioView.tune-volume-moved(v, final); }
+            reset => { AudioView.tune-volume-reset(); }
+        }
+        TuneLine {
+            label: "Pitch";
+            narrow: root.narrow;
+            value: AudioView.tune-pitch;
+            max: AudioView.tune-pitch-max;
+            shown: AudioView.tune-pitch-label;
+            note: AudioView.tune-pitch-note;
+            changed: AudioView.tune-pitch-changed;
+            moved(v, final) => { AudioView.tune-pitch-moved(v, final); }
+            reset => { AudioView.tune-pitch-reset(); }
+        }
+    }
+}
+
+component ScriptView inherits Rectangle {
+    property <bool> narrow: root.width < 820px;
+    VerticalLayout {
+        // Placed, not sized from its content: its widths follow the card's.
+        x: 0;
+        y: 0;
+        width: parent.width;
+        height: parent.height;
+        TabStrip {
+            tabs: AudioView.script-tabs;
+            current: AudioView.script-tab;
+            compact: root.narrow;
+            lead: root.narrow ? 4px : 8px;
+            selected(i) => { AudioView.script-tab-selected(i); }
+        }
+        Rectangle { height: 1px; background: Theme.hairline; }
+        HorizontalLayout {
+            padding: 10px;
+            padding-bottom: 6px;
+            spacing: 10px;
+            SearchBox {
+                width: root.narrow ? root.width - 20px : 300px;
+                placeholder: "Filter by name or category";
+                text <=> AudioView.script-filter;
+                edited(t) => { AudioView.script-filter-edited(t); }
+            }
+            if !root.narrow : Text {
+                horizontal-stretch: 1;
+                text: AudioView.summary;
+                color: Theme.muted;
+                font-size: Theme.small;
+                horizontal-alignment: right;
+                vertical-alignment: center;
+                overflow: elide;
+            }
+        }
+        RowList { vertical-stretch: 1; narrow: root.narrow; }
+        TuneBar { narrow: root.narrow; }
+        Rectangle {
+            height: AudioView.row-note == "" ? 0px : 40px;
+            clip: true;
+            Rectangle { y: 0; height: 1px; background: Theme.hairline; }
+            Text {
+                x: 14px;
+                width: parent.width - 28px;
+                text: AudioView.row-note;
+                color: Theme.muted;
+                font-size: 11px;
+                vertical-alignment: center;
+                wrap: word-wrap;
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------- the card --
+
+// The whole preview body for the audio documents.
+export component AudioDocCard inherits Rectangle {
+    background: Theme.bg;
+    VerticalLayout {
+        Rectangle {
+            vertical-stretch: 1;
+            if AudioView.loading || AudioView.error != "" : Notice {
+                title: AudioView.loading ? "Reading" : AudioView.kind == 1 ? "The bank index did not read" : "The sound script did not read";
+                text: AudioView.loading ? "" : AudioView.error;
+                error: !AudioView.loading;
+            }
+            if !AudioView.loading && AudioView.error == "" && AudioView.kind == 1 : IndexView { }
+            if !AudioView.loading && AudioView.error == "" && AudioView.kind == 2 : ScriptView { }
+        }
+        Transport { }
+    }
+}

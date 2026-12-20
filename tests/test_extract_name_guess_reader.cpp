@@ -741,22 +741,27 @@ CM_TEST(name_guess_reader, truncated_clue_streams_never_read_past_the_end) {
 // The builder's entry point: statuses as ClueRead, garbage as Failed, never a throw.
 CM_TEST(name_guess_reader, index_clue_reader_maps_statuses) {
     castlemist::db::EntryClues e;
-    ex::read_index_clues("MODL", textured_model({{{5, 4}}}), clue_template(), e);
+    ex::read_index_clues("packfile", "MODL", textured_model({{{5, 4}}}), clue_template(), e);
     CHECK(e.status == castlemist::db::ClueRead::Ok);
     CHECK(e.textures == (std::vector<uint32_t>{4, 5}));
-    ex::read_index_clues("mapc", prop_map({9, 9}, {}, {}, {}, {}), clue_template(), e);
+    ex::read_index_clues("packfile", "mapc", prop_map({9, 9}, {}, {}, {}, {}), clue_template(), e);
     CHECK(e.status == castlemist::db::ClueRead::Ok);
     CHECK(e.placements == (std::vector<std::pair<uint32_t, uint32_t>>{{9, 2}}));
     CHECK(e.textures.empty());
-    ex::read_index_clues("MODL", textured_model({{{5}}}), nlohmann::json::object(), e);
+    ex::read_index_clues("packfile", "MODL", textured_model({{{5}}}), nlohmann::json::object(), e);
     CHECK(e.status == castlemist::db::ClueRead::Unsupported);
     for (const std::vector<uint8_t>& junk : {std::vector<uint8_t>{}, std::vector<uint8_t>(3, 0xFF),
                                              std::vector<uint8_t>(4096, 0xAB)}) {
-        ex::read_index_clues("MODL", junk, clue_template(), e);
+        ex::read_index_clues("packfile", "MODL", junk, clue_template(), e);
         CHECK(e.status == castlemist::db::ClueRead::Failed);
         CHECK(e.textures.empty());
     }
-    ex::read_index_clues("ASND", textured_model({{{5}}}), clue_template(), e);
+    // A MODL's bytes are no ASND, and a type with no clues is not read at all.
+    ex::read_index_clues("packfile", "ASND", textured_model({{{5}}}), clue_template(), e);
+    CHECK(e.status == castlemist::db::ClueRead::Failed);
+    ex::read_index_clues("packfile", "CINP", textured_model({{{5}}}), clue_template(), e);
+    CHECK(e.status == castlemist::db::ClueRead::Failed);
+    ex::read_index_clues("binary", "", textured_model({{{5}}}), clue_template(), e);
     CHECK(e.status == castlemist::db::ClueRead::Failed);
 }
 
@@ -846,4 +851,442 @@ CM_TEST(name_guess_reader, distinct_clue_rows_are_capped_while_reading) {
     CHECK(placements(prop_map({1, 2, 1}, {2}, {}, {}, {}), m, l) == ex::GuessRead::Ok);
     CHECK(placements(prop_map({1, 2}, {}, {{3, 0}}, {}, {}), m, l) == ex::GuessRead::OverBudget);
     CHECK(m.empty());
+}
+
+// ---- the catalogue's facts (read_index_clues beyond the name-guess clues)
+
+namespace {
+
+/// A text-pack manifest (txtm, 8-byte pointers): stringsPerFile, then languages {count,
+/// ptr} of TextPackLanguage { filenames {count, ptr} }, a filename being a pointer to its
+/// reference; 0 is a null filename.
+std::vector<uint8_t> text_manifest(const std::vector<std::vector<uint32_t>>& languages) {
+    ModlBuilder w;
+    pf_header(w, "txtm");
+    const size_t c = w.begin_chunk("txtm", 0);
+    const size_t root = w.zeros(16);  // stringsPerFile, languages {count, ptr}
+    w.put32(root, 1024);
+    w.put32(root + 4, static_cast<uint32_t>(languages.size()));
+    const size_t larr = w.zeros(12 * std::max<size_t>(languages.size(), 1));
+    if (!languages.empty()) w.ptr(root + 8, larr);
+    for (size_t l = 0; l < languages.size(); ++l) {
+        const auto& files = languages[l];
+        w.put32(larr + 12 * l, static_cast<uint32_t>(files.size()));
+        if (files.empty()) continue;
+        const size_t farr = w.zeros(8 * files.size());
+        w.ptr(larr + 12 * l + 4, farr);
+        for (size_t j = 0; j < files.size(); ++j)
+            if (files[j]) w.ptr(farr + 8 * j, filename(w, files[j]));
+    }
+    w.end_chunk(c);
+    return w.b;
+}
+
+} // namespace
+
+CM_TEST(name_guess_reader, a_text_manifest_lists_its_string_tables_by_language) {
+    using Files = std::vector<std::pair<uint32_t, uint32_t>>;
+    const std::vector<uint8_t> txtm = text_manifest({{7001, 7002}, {}, {7101, 0, 7102}});
+    bool failed = true;
+    CHECK(ex::read_text_manifest_files(txtm, 100, &failed) == (Files{{7001, 0}, {7002, 0}, {7101, 2}, {7102, 2}}));
+    CHECK_FALSE(failed);
+    // Five filename slots (the null one counts): a budget of five reads them, four fails.
+    CHECK_EQ(ex::read_text_manifest_files(txtm, 5).size(), size_t{4});
+    CHECK(ex::read_text_manifest_files(txtm, 4, &failed).empty());
+    CHECK(failed);
+    // Not a manifest, or cut short: nothing, or only what is whole.
+    CHECK(ex::read_text_manifest_files(textured_model({{{7001}}}), 100).empty());
+    CHECK(ex::read_text_manifest_files({}, 100).empty());
+    std::vector<uint8_t> cut = txtm;
+    cut.resize(cut.size() / 2);
+    CHECK(ex::read_text_manifest_files(cut, 100).size() < 4);
+
+    // The index stores them as links tagged 1 + language; an empty manifest fails.
+    castlemist::db::EntryClues c;
+    ex::read_index_clues("packfile", "txtm", txtm, nlohmann::json::object(), c);
+    CHECK(c.status == castlemist::db::ClueRead::Ok);
+    CHECK_EQ(c.links.size(), size_t{4});
+    CHECK(c.links[2].file_id == 7101 && c.links[2].tag == 3);
+    ex::read_index_clues("packfile", "txtm", text_manifest({{}, {}}), nlohmann::json::object(), c);
+    CHECK(c.status == castlemist::db::ClueRead::Failed);
+    CHECK(c.links.empty());
+}
+
+namespace {
+
+/// Offsets in text_manifest()'s layout (12-byte packfile header, 16-byte chunk header):
+/// the root, the languages array (12 bytes a language), and language @p l's array_ptr.
+constexpr size_t kTxtmRoot = 12 + 16;
+constexpr size_t kTxtmLanguages = kTxtmRoot + 16;
+constexpr size_t txtm_language(size_t l) { return kTxtmLanguages + 12 * l; }
+
+void put_ptr(std::vector<uint8_t>& b, size_t at, int64_t rel) {
+    for (int i = 0; i < 8; ++i) b[at + i] = static_cast<uint8_t>(static_cast<uint64_t>(rel) >> (8 * i));
+}
+int64_t get_ptr(const std::vector<uint8_t>& b, size_t at) {
+    uint64_t v = 0;
+    for (int i = 0; i < 8; ++i) v |= static_cast<uint64_t>(b[at + i]) << (8 * i);
+    return static_cast<int64_t>(v);
+}
+void put_u32(std::vector<uint8_t>& b, size_t at, uint32_t v) {
+    for (int i = 0; i < 4; ++i) b[at + i] = static_cast<uint8_t>(v >> (8 * i));
+}
+
+} // namespace
+
+// Every array a manifest names lies inside its chunk, and the slots walked share one
+// budget: languages that point at one array cannot multiply the work.
+CM_TEST(name_guess_reader, a_text_manifest_is_read_inside_its_chunk_and_budget) {
+    using Files = std::vector<std::pair<uint32_t, uint32_t>>;
+    bool failed = false;
+    // Six languages sharing language 0's array of 3 slots: 18 slots walked.
+    std::vector<uint8_t> shared = text_manifest({{7001, 0, 7002}, {}, {}, {}, {}, {}});
+    const int64_t first = static_cast<int64_t>(txtm_language(0) + 4) + get_ptr(shared, txtm_language(0) + 4);
+    for (size_t l = 1; l < 6; ++l) {
+        put_u32(shared, txtm_language(l), 3);
+        put_ptr(shared, txtm_language(l) + 4, first - static_cast<int64_t>(txtm_language(l) + 4));
+    }
+    CHECK_EQ(ex::read_text_manifest_files(shared, 18, &failed).size(), size_t{12});
+    CHECK_FALSE(failed);
+    CHECK(ex::read_text_manifest_files(shared, 17, &failed).empty());
+    CHECK(failed);
+
+    const std::vector<uint8_t> good = text_manifest({{7001, 7002}, {7101}});
+    CHECK(ex::read_text_manifest_files(good, 100) == (Files{{7001, 0}, {7002, 0}, {7101, 1}}));
+    // A count with a null pointer.
+    std::vector<uint8_t> b = good;
+    put_ptr(b, txtm_language(1) + 4, 0);
+    CHECK(ex::read_text_manifest_files(b, 100, &failed).empty());
+    CHECK(failed);
+    // A count the chunk cannot hold, though the payload goes on past the chunk.
+    b = good;
+    put_u32(b, txtm_language(0), 64);
+    b.resize(b.size() + 64 * 8 + 64, 0);
+    CHECK(ex::read_text_manifest_files(b, 100, &failed).empty());
+    CHECK(failed);
+    // An array that starts outside the chunk: before it, or in bytes after its end.
+    b = good;
+    put_ptr(b, txtm_language(0) + 4, -static_cast<int64_t>(txtm_language(0)));
+    CHECK(ex::read_text_manifest_files(b, 100, &failed).empty());
+    b = good;
+    b.resize(b.size() + 32, 0);
+    put_ptr(b, txtm_language(0) + 4, static_cast<int64_t>(good.size() + 8) - static_cast<int64_t>(txtm_language(0) + 4));
+    CHECK(ex::read_text_manifest_files(b, 100, &failed).empty());
+    CHECK(failed);
+    // A filename pointing outside the chunk is skipped, the rest still read.
+    b = good;
+    const size_t slot0 = static_cast<size_t>(static_cast<int64_t>(txtm_language(0) + 4) + get_ptr(b, txtm_language(0) + 4));
+    put_ptr(b, slot0, 1 << 20);
+    CHECK(ex::read_text_manifest_files(b, 100, &failed) == (Files{{7002, 0}, {7101, 1}}));
+    CHECK_FALSE(failed);
+    // Pointers whose delta would overflow the address arithmetic: refused, in the
+    // languages array, a filename array and a filename.
+    for (int64_t wild : {INT64_MAX, INT64_MIN, INT64_MAX - 3, INT64_MIN + 1}) {
+        b = good;
+        put_ptr(b, kTxtmRoot + 8, wild);
+        CHECK(ex::read_text_manifest_files(b, 100, &failed).empty());
+        CHECK(failed);
+        b = good;
+        put_ptr(b, txtm_language(1) + 4, wild);
+        CHECK(ex::read_text_manifest_files(b, 100, &failed).empty());
+        CHECK(failed);
+        b = good;
+        put_ptr(b, slot0, wild);
+        CHECK(ex::read_text_manifest_files(b, 100, &failed) == (Files{{7002, 0}, {7101, 1}}));
+        CHECK_FALSE(failed);
+    }
+    // More languages than GameLanguage could ever have.
+    std::vector<std::vector<uint32_t>> many(ex::kMaxTextPackLanguages + 1);
+    many[0] = {7001};
+    CHECK(ex::read_text_manifest_files(text_manifest(many), 100, &failed).empty());
+    CHECK(failed);
+    // The clue reader reports each failure as Failed, with no links.
+    castlemist::db::EntryClues c;
+    ex::read_index_clues("packfile", "txtm", shared, nlohmann::json::object(), c);
+    CHECK(c.status == castlemist::db::ClueRead::Ok);
+    ex::read_index_clues("packfile", "txtm", text_manifest(many), nlohmann::json::object(), c);
+    CHECK(c.status == castlemist::db::ClueRead::Failed);
+    CHECK(c.links.empty());
+}
+
+namespace {
+
+/// An AFNT packfile: one chunk of @p words 16-bit words (the reference scan's input),
+/// then @p after more words past the chunk's declared end.
+std::vector<uint8_t> font_table(const std::vector<uint16_t>& words, const std::vector<uint16_t>& after = {}) {
+    std::vector<uint8_t> b = {'P', 'F', 4, 0, 0, 0, 12, 0, 'A', 'F', 'N', 'T'};
+    const uint32_t size = static_cast<uint32_t>(8 + 2 * words.size());
+    for (uint8_t x : {'F', 'O', 'N', 'T'}) b.push_back(x);
+    for (int i = 0; i < 4; ++i) b.push_back(static_cast<uint8_t>(size >> (8 * i)));
+    b.resize(b.size() + 8, 0);  // version, header size, descriptor offset
+    for (const auto* list : {&words, &after})
+        for (uint16_t w : *list) {
+            b.push_back(static_cast<uint8_t>(w));
+            b.push_back(static_cast<uint8_t>(w >> 8));
+        }
+    return b;
+}
+
+/// The words of the reference to @p file_id (GuessReader::filename_at()'s inverse).
+std::vector<uint16_t> font_ref(uint32_t file_id) {
+    const uint32_t v = file_id + 0xFF00FFu;
+    return {static_cast<uint16_t>(v % 0xFF00u), static_cast<uint16_t>(v / 0xFF00u), 0};
+}
+
+} // namespace
+
+CM_TEST(name_guess_reader, font_links_are_scanned_in_chunks_with_a_bounded_set) {
+    std::vector<uint16_t> words;
+    for (uint32_t f : {9002u, 9001u, 9002u, 9003u, 9001u}) {
+        const auto r = font_ref(f);
+        words.insert(words.end(), r.begin(), r.end());
+        words.push_back(7);
+    }
+    bool failed = true;
+    CHECK(ex::read_font_links(font_table(words), 100, &failed) == (std::vector<uint32_t>{9001, 9002, 9003}));
+    CHECK_FALSE(failed);
+    // A reference after the chunk's declared end is not the table's.
+    CHECK(ex::read_font_links(font_table(words, font_ref(9500)), 100) == (std::vector<uint32_t>{9001, 9002, 9003}));
+    // One reference repeated a hundred thousand times is one link.
+    std::vector<uint16_t> repeated;
+    for (int i = 0; i < 100000; ++i) {
+        const auto r = font_ref(9001);
+        repeated.insert(repeated.end(), r.begin(), r.end());
+    }
+    CHECK(ex::read_font_links(font_table(repeated), 100, &failed) == (std::vector<uint32_t>{9001}));
+    CHECK_FALSE(failed);
+    // More distinct ones than a clue holds: Failed, and nothing kept.
+    CHECK(ex::read_font_links(font_table(words), 2, &failed).empty());
+    CHECK(failed);
+    // More words than any font table: Failed before the scan ends.
+    CHECK(ex::read_font_links(font_table(std::vector<uint16_t>(ex::kMaxFontScanWords + 8, 1)), 100, &failed).empty());
+    CHECK(failed);
+    // A reference counts its three words: one repeated past a third of the cap fails.
+    std::vector<uint16_t> refs;
+    refs.reserve(ex::kMaxFontScanWords + 3);
+    while (refs.size() <= ex::kMaxFontScanWords) {
+        const auto r = font_ref(9001);
+        refs.insert(refs.end(), r.begin(), r.end());
+    }
+    CHECK(ex::read_font_links(font_table(refs), 100, &failed).empty());
+    CHECK(failed);
+    refs.resize(ex::kMaxFontScanWords - ex::kMaxFontScanWords % 3);
+    CHECK(ex::read_font_links(font_table(refs), 100, &failed) == (std::vector<uint32_t>{9001}));
+    CHECK_FALSE(failed);
+    // The budget is whole words of chunk data, lookahead included: exactly the cap
+    // passes (a reference in its last three words found), one word more fails, also
+    // when the words past the cap only look like the start of a reference.
+    std::vector<uint16_t> exact(ex::kMaxFontScanWords, 1);
+    const auto last = font_ref(9002);
+    std::copy(last.begin(), last.end(), exact.end() - 3);
+    CHECK(ex::read_font_links(font_table(exact), 100, &failed) == (std::vector<uint32_t>{9002}));
+    CHECK_FALSE(failed);
+    exact.insert(exact.begin(), 1);
+    CHECK(ex::read_font_links(font_table(exact), 100, &failed).empty());
+    CHECK(failed);
+    std::vector<uint16_t> looks(ex::kMaxFontScanWords - 1, 1);
+    for (uint16_t w : {uint16_t(0x200), uint16_t(0x200)}) looks.push_back(w);  // cap + 1, third word missing
+    CHECK(ex::read_font_links(font_table(looks), 100, &failed).empty());
+    CHECK(failed);
+    looks.pop_back();
+    CHECK(ex::read_font_links(font_table(looks), 100, &failed).empty());
+    CHECK_FALSE(failed);
+    // The cap is over all chunks together: split in two, the same holds.
+    auto two_chunks = [](size_t first, size_t second) {
+        std::vector<uint8_t> t = font_table(std::vector<uint16_t>(first, 1));
+        const std::vector<uint8_t> more = font_table(std::vector<uint16_t>(second, 1));
+        t.insert(t.end(), more.begin() + 12, more.end());
+        return t;
+    };
+    const size_t half = ex::kMaxFontScanWords / 2;
+    CHECK(ex::read_font_links(two_chunks(half, ex::kMaxFontScanWords - half), 100, &failed).empty());
+    CHECK_FALSE(failed);
+    CHECK(ex::read_font_links(two_chunks(half, ex::kMaxFontScanWords - half + 1), 100, &failed).empty());
+    CHECK(failed);
+    // More chunks than the walk takes: Failed, not the links of the first ones.
+    std::vector<uint8_t> chunky = {'P', 'F', 4, 0, 0, 0, 12, 0, 'A', 'F', 'N', 'T'};
+    for (size_t c = 0; c <= ex::kMaxFontChunks; ++c) {
+        std::vector<uint16_t> one = font_ref(9001);
+        one.push_back(7);
+        const std::vector<uint8_t> t = font_table(one);
+        chunky.insert(chunky.end(), t.begin() + 12, t.end());
+    }
+    CHECK(ex::read_font_links(chunky, 100, &failed).empty());
+    CHECK(failed);
+    chunky.resize(12 + (chunky.size() - 12) / (ex::kMaxFontChunks + 1) * ex::kMaxFontChunks);
+    CHECK(ex::read_font_links(chunky, 100, &failed) == (std::vector<uint32_t>{9001}));
+    CHECK_FALSE(failed);
+    // Not an AFNT, or no chunk at all.
+    CHECK(ex::read_font_links(text_manifest({{7001}}), 100, &failed).empty());
+    CHECK(failed);
+    const std::vector<uint8_t> bare = {'P', 'F', 4, 0, 0, 0, 12, 0, 'A', 'F', 'N', 'T'};
+    CHECK(ex::read_font_links(bare, 100, &failed).empty());
+    CHECK_FALSE(failed);  // a table without chunks references nothing
+    // The clue reader passes the failure on.
+    castlemist::db::EntryClues c;
+    ex::read_index_clues("packfile", "AFNT", font_table(words), nlohmann::json::object(), c);
+    CHECK(c.status == castlemist::db::ClueRead::Ok);
+    CHECK_EQ(c.links.size(), size_t{3});
+    std::vector<uint16_t> many;
+    for (uint32_t f = 0; f < castlemist::db::kMaxClueLinks + 1000; ++f) {  // some encode no reference
+        const auto r = font_ref(10000 + f);
+        many.insert(many.end(), r.begin(), r.end());
+    }
+    ex::read_index_clues("packfile", "AFNT", font_table(many), nlohmann::json::object(), c);
+    CHECK(c.status == castlemist::db::ClueRead::Failed);
+    CHECK(c.links.empty());
+}
+
+// A mesh count is not a mesh: a GEOM whose mesh array is null or cut has no meshes.
+CM_TEST(name_guess_reader, model_parts_need_a_readable_mesh) {
+    ex::ModelParts p;
+    const std::vector<uint8_t> good = ModlBuilder::build(tombstone());
+    CHECK(ex::read_model_parts(good, mini_template(), p) == ex::GuessRead::Ok);
+    CHECK(p.meshes);
+    // The mesh array pointer nulled, the count left at two.
+    ModlBuilder w;
+    w.b = good;
+    const size_t geom_root = 12 + 20 + 16;  // header, the 20-byte MODL chunk, GEOM's chunk header
+    w.put64(geom_root + 4, 0);
+    CHECK(ex::read_model_parts(w.b, mini_template(), p) == ex::GuessRead::Ok);
+    CHECK_FALSE(p.meshes);
+    CHECK_EQ(p.kind().find('g'), std::string::npos);
+    // A count whose pointer array would run past the data.
+    ModelSpec m = tombstone();
+    m.declared_meshes = 1000;
+    CHECK(ex::read_model_parts(ModlBuilder::build(m), mini_template(), p) == ex::GuessRead::Ok);
+    CHECK_FALSE(p.meshes);
+    // Each mesh pointer aimed at the last 4 bytes: set, inside the data, but no record.
+    w.b = good;
+    const size_t meshes = static_cast<size_t>(static_cast<int64_t>(geom_root + 4) + get_ptr(good, geom_root + 4));
+    for (size_t i = 0; i < 2; ++i) w.ptr(meshes + 8 * i, good.size() - 4);
+    CHECK(ex::read_model_parts(w.b, mini_template(), p) == ex::GuessRead::Ok);
+    CHECK_FALSE(p.meshes);
+    // A null slot contributes nothing; the other mesh still counts.
+    w.b = good;
+    w.put64(meshes, 0);
+    CHECK(ex::read_model_parts(w.b, mini_template(), p) == ex::GuessRead::Ok);
+    CHECK(p.meshes);
+    w.put64(meshes + 8, 0);
+    CHECK(ex::read_model_parts(w.b, mini_template(), p) == ex::GuessRead::Ok);
+    CHECK_FALSE(p.meshes);
+}
+
+// Each mesh record is read on its own, as the preview extractor skips a bad mesh and
+// keeps going: a bad record first, between or last leaves the whole ones counted, and
+// the bound one is found past a bad one.
+CM_TEST(name_guess_reader, model_parts_skip_a_bad_mesh_record) {
+    ModelSpec m;
+    m.meshes = {mesh("one", "", 0, 1), mesh("two", "", 0, 1), mesh("three", "", 0, 1)};
+    const std::vector<uint8_t> good = ModlBuilder::build(m);
+    const size_t geom_root = 12 + 20 + 16;  // header, the 20-byte MODL chunk, GEOM's chunk header
+    const size_t slots = static_cast<size_t>(static_cast<int64_t>(geom_root + 4) + get_ptr(good, geom_root + 4));
+    auto record = [&](size_t i) {
+        return static_cast<size_t>(static_cast<int64_t>(slots + 8 * i) + get_ptr(good, slots + 8 * i));
+    };
+    const size_t kBindings = 68;  // TMesh.boneBindings' count (name_guess_fixture.h)
+    ex::ModelParts p;
+    CHECK(ex::read_model_parts(good, mini_template(), p) == ex::GuessRead::Ok);
+    CHECK(p.meshes);
+    CHECK_FALSE(p.bound);
+    for (size_t bad = 0; bad < 3; ++bad) {
+        // A record cut by the payload's end, and a pointer past it: skipped, either way.
+        for (size_t target : {good.size() - 4, good.size() + 64}) {
+            ModlBuilder w;
+            w.b = good;
+            w.ptr(slots + 8 * bad, target);
+            CHECK(ex::read_model_parts(w.b, mini_template(), p) == ex::GuessRead::Ok);
+            CHECK_MSG(p.meshes, "bad record " + std::to_string(bad));
+            CHECK_FALSE(p.bound);
+            // The last whole record bound: found past the bad one.
+            const size_t bound = bad == 2 ? 1 : 2;
+            w.put32(record(bound) + kBindings, 2);
+            CHECK(ex::read_model_parts(w.b, mini_template(), p) == ex::GuessRead::Ok);
+            CHECK_MSG(p.meshes && p.bound, "bound after bad record " + std::to_string(bad));
+        }
+    }
+    // Every record bad: no meshes.
+    ModlBuilder w;
+    w.b = good;
+    for (size_t i = 0; i < 3; ++i) w.ptr(slots + 8 * i, good.size() - 4);
+    CHECK(ex::read_model_parts(w.b, mini_template(), p) == ex::GuessRead::Ok);
+    CHECK_FALSE(p.meshes);
+    CHECK_FALSE(p.bound);
+}
+
+CM_TEST(name_guess_reader, model_parts_spell_their_kind) {
+    ex::ModelParts p;
+    CHECK_EQ(p.kind(), std::string("-"));
+    p.meshes = p.animations = p.materials = true;
+    CHECK_EQ(p.kind(), std::string("gam"));
+    p.bound = p.own_clip = p.fallbacks = p.granny = true;
+    p.rig_file_id = 123;
+    CHECK_EQ(p.kind(), std::string("gbacfrxm"));
+    p.skeleton = true;
+    CHECK_EQ(p.kind(), std::string("gbacfrsm"));  // the order db::EntryClues::kind documents
+}
+
+CM_TEST(name_guess_reader, model_parts_distinguish_zeropose_from_own_clips_and_index_the_rig) {
+    namespace db = castlemist::db;
+    const auto anim = nlohmann::json::parse(R"({
+      "TRoot": {"fields": [
+        {"name": "bank", "kind": "ptr", "target": {"struct": "TBank"}},
+        {"name": "anim", "kind": "struct", "type": "TGranny"}]},
+      "TBank": {"fields": [
+        {"name": "animations", "kind": "ptr_array_ptr", "element": {"struct": "TClip"}},
+        {"name": "fallbacks", "kind": "array_ptr", "element": "token64"},
+        {"name": "imports", "kind": "array_ptr", "element": "dword"}]},
+      "TClip": {"fields": [{"name": "token", "kind": "token64"}]},
+      "TGranny": {"fields": [{"name": "animation", "kind": "array_ptr", "element": "byte"}]}
+    })");
+    auto tpl = mini_template();
+    tpl["chunks"]["ANIM"]["25"] = "TRoot";
+    tpl["types"].update(anim);
+
+    ModelSpec m;
+    m.meshes = {mesh("body", "", 0, 1)};
+    m.skel = true;
+    m.external_rig = 48971;
+    ModlBuilder w;
+    w.b = ModlBuilder::build(m);
+    const size_t chunk = w.begin_chunk("ANIM", 25);
+    const size_t root = w.zeros(20);
+    const size_t bank = w.zeros(36);
+    w.ptr(root, bank);
+    const size_t clips = w.zeros(16);
+    w.put32(bank, 1);
+    w.ptr(bank + 4, clips);
+    const size_t rest = w.zeros(8);
+    w.put64(rest, 0x2cdf07c8baULL);
+    w.ptr(clips, rest);
+    const size_t walk = w.zeros(8);
+    w.put64(walk, 0x80000029dd5604f7ULL);
+    w.ptr(clips + 8, walk);
+    w.end_chunk(chunk);
+
+    db::EntryClues clues;
+    ex::read_index_clues("packfile", "MODL", w.b, tpl, clues);
+    CHECK(clues.status == db::ClueRead::Ok);
+    CHECK_EQ(clues.kind, std::string("gax"));
+    const std::vector<db::ClueLink> links{{m.external_rig, db::kModelRigLinkTag}};
+    CHECK(clues.links == links);
+
+    w.put32(bank, 2);
+    ex::read_index_clues("packfile", "MODL", w.b, tpl, clues);
+    CHECK_EQ(clues.kind, std::string("gacx"));
+
+    // Fallback and imported tokens alone do not count as own clips.
+    w.put32(bank, 0);
+    w.put32(bank + 12, 1);
+    w.ptr(bank + 16, rest);
+    w.put32(bank + 24, 1);
+    w.ptr(bank + 28, walk);
+    ex::read_index_clues("packfile", "MODL", w.b, tpl, clues);
+    CHECK_EQ(clues.kind, std::string("gaifx"));
+
+    w.put64(root, 0);
+    w.put32(root + 8, 8);
+    w.ptr(root + 12, walk);
+    ex::read_index_clues("packfile", "MODL", w.b, tpl, clues);
+    CHECK_EQ(clues.kind, std::string("grx"));
 }

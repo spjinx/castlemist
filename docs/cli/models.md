@@ -1,0 +1,69 @@
+# Models and textures
+
+The examples use `$dat` and `$tpl` from [the basics](index.md#the-basics).
+
+## Raw files
+
+```powershell
+.\gw2dat_cli.exe extract --dat $dat --base-id 477426 --out model.bin
+```
+
+`extract` writes one file's bytes, unpacked.
+
+## Textures
+
+```powershell
+.\gw2dat_cli.exe texture  --dat $dat --base-id 46403 --out icon.png
+.\gw2dat_cli.exe texbatch --dat $dat --base-ids ids.txt --mode png --out textures
+```
+
+- `texture` saves one texture as a PNG.
+- `texbatch` does many at once. `ids.txt` has one base ID per line.
+
+## Models
+
+```powershell
+.\gw2dat_cli.exe model --dat $dat --file-id 1766522 --template $tpl --glb dagger.glb
+.\gw2dat_cli.exe model --dat $dat --file-id 1766522 --template $tpl --vrchat out
+```
+
+| Option | Writes |
+| --- | --- |
+| `--glb <file>` | a `.glb`, like **Export glTF (Model)** |
+| `--vrchat <folder>` | a VRChat folder `<folder>\model_<fileId>`, with `.fbx` (needs [Blender](../blender/install.md)) |
+| `--obj <file>` | an `.obj` |
+| `--blender <blender.exe>` | the Blender to use |
+
+Without an output option, `model` prints a summary: meshes, materials,
+textures, skeleton.
+
+### A model for a world or Unity
+
+```powershell
+.\gw2dat_cli.exe model-export --dat $dat --file-id 1766522 --out-dir out
+.\gw2dat_cli.exe model-export --dat $dat --file-id 1766522 --unity-project "D:\MyUnityProject"
+```
+
+`model-export` writes a world-style model folder. `--unity-project` writes it
+into the project's `Assets/Castlemist_Exports`, like
+[Export to Unity Project](../using/exports.md#export-to-unity-project).
+
+## Animation
+
+| Command | Shows |
+| --- | --- |
+| `clips --file-id N` | a model's rig and clips |
+| `skel` | a model's skeleton and clips, with checks |
+| `animmach` | an animation graph: states and transitions |
+
+## Materials
+
+| Command | Shows |
+| --- | --- |
+| `amat` | a material file's shaders |
+| `amat-recipe` | a material's shader facts |
+| `modelscan` | finds models by mesh or material names, or textures |
+| `amatscan` | finds models that use given material files |
+
+**See also:** [Models viewer](../using/viewers/models.md),
+[Exporting](../using/exports.md).

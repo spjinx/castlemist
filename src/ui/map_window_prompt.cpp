@@ -14,7 +14,7 @@ namespace {
 /// The selected entry's fileId when it is a map (lowest fileId of its baseId), else 0.
 uint32_t selected_map_file_id() {
     if (!g_app || !g_app->dat_loaded || !g_app->has_loaded_entry) return 0;
-    if (g_app->current_entry.kind != PreviewKind::Map) return 0;
+    if (g_app->current_entry().kind != PreviewKind::Map) return 0;
     const uint32_t base = g_app->current_mft_index + 1;   // baseId = MFT index + 1
     uint32_t best = 0;
     for (const MftFileIdData& e : g_app->data_gw2.mft_file_id_data_list)
@@ -136,12 +136,19 @@ bool ask_file_id(HWND owner, uint32_t& io) {
 
 } // namespace
 
+uint32_t mapwin_selected_map_file_id() { return selected_map_file_id(); }
+
 void prompt_map_window(HWND owner) {
     if (!g_app || !g_app->dat_loaded) {
         MessageBoxW(owner, L"Open the .dat first (File > Open .dat...).", L"Map Window", MB_ICONINFORMATION);
         return;
     }
     uint32_t id = selected_map_file_id();
+    // In the browser shell the prompt is the shell's own dialog (shell_map_window.h).
+    if (mapwin_host_hooks().prompt) {
+        mapwin_host_hooks().prompt(id);
+        return;
+    }
     if (!ask_file_id(owner, id)) return;
     open_map_window(owner, id);
 }

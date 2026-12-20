@@ -9,6 +9,7 @@
 // The palette is shared, not copied: a duplicated constant does not follow a
 // theme switch, and this strip stayed light inside a dark window.
 #include "castlemist/ui/theme.h"
+#include "detail/thin_scroll.h"
 
 #include <windowsx.h>   // GET_Y_LPARAM
 
@@ -43,6 +44,7 @@ constexpr int kPad         = 8;
 constexpr int kTexRowH     = kThumbPx + 2 * kPad;   // 80
 constexpr int kHeaderRowH  = 26;
 constexpr int kChipH       = 15;
+constexpr wchar_t kCutoutLabel[] = L"alpha cutout";
 
 // One decoded texture, scaled once into a GDI bitmap. Shared by every row that
 // references it -- a material set commonly repeats the same texture across
@@ -493,15 +495,29 @@ void paint(HWND panel, State& st) {
                 else
                     chipW = 0;
 
+                // "alpha cutout" sits under it, right-aligned on the second line, which stops
+                // short of it likewise. (It used to be drawn at the foot of the row, across
+                // the ids line, in the palette's text colour: white on amber when dark.)
+                int cutW = 0;
+                if (r.cutout) {
+                    HFONT of = static_cast<HFONT>(SelectObject(dc, st.fontSmall));
+                    SIZE sz{};
+                    GetTextExtentPoint32W(dc, kCutoutLabel, static_cast<int>(wcslen(kCutoutLabel)), &sz);
+                    SelectObject(dc, of);
+                    cutW = sz.cx + 10;
+                    if (lw > cutW + 40)
+                        draw_chip(dc, W - kPad - cutW, ty + 21, kCutoutLabel, RGB(0x4A, 0x35, 0x08),
+                                  RGB(0xFF, 0xE7, 0xB8), st.fontSmall);
+                    else
+                        cutW = 0;
+                }
+
                 RECT l1{lx, ty, lx + lw - (chipW ? chipW + 6 : 0), ty + 18};
-                RECT l2{lx, ty + 20, lx + lw, ty + 38};
+                RECT l2{lx, ty + 20, lx + lw - (cutW ? cutW + 6 : 0), ty + 38};
                 RECT l3{lx, ty + 40, lx + lw, ty + 58};
                 draw_text(dc, l1, r.role, kColText, st.fontBold);
                 draw_text(dc, l2, r.detail, kColSubtle, st.font);
                 draw_text(dc, l3, r.ids, kColSubtle, st.font);
-                if (r.cutout)
-                    draw_chip(dc, lx, ty + kThumbPx - kChipH + 2, L"alpha cutout", kColText,
-                              RGB(0xFF, 0xE7, 0xB8), st.fontSmall);
 
                 RECT sep{0, top + h - 1, W, top + h};
                 HBRUSH sb = CreateSolidBrush(kColBorder);
@@ -535,6 +551,12 @@ void scroll_by(HWND panel, State& st, int delta) {
 
 LRESULT CALLBACK WndProc(HWND panel, UINT msg, WPARAM wp, LPARAM lp) {
     State* st = get_state(panel);
+    // The shell's thin scroll bar dragged to an offset (detail/thin_scroll.h).
+    if (msg == castlemist::ui::thin_scroll_set_pos_message()) {
+        if (st == nullptr || wp == 0) return 0;  // no horizontal bar
+        scroll_by(panel, *st, static_cast<int>(lp) - st->scroll);
+        return 1;
+    }
     switch (msg) {
     case WM_CREATE: {
         State* s = new State();
@@ -572,6 +594,27 @@ LRESULT CALLBACK WndProc(HWND panel, UINT msg, WPARAM wp, LPARAM lp) {
         if (st != nullptr) {
             int d = GET_WHEEL_DELTA_WPARAM(wp);
             scroll_by(panel, *st, -d * kTexRowH / (WHEEL_DELTA * 2));
+        }
+        return 0;
+    case WM_LBUTTONDOWN:
+        SetFocus(panel);  // so the keys below scroll it
+        break;
+    case WM_GETDLGCODE:
+        return DLGC_WANTARROWS;
+    case WM_KEYDOWN:
+        if (st != nullptr) {
+            RECT rc;
+            GetClientRect(panel, &rc);
+            const int page = std::max(kTexRowH, static_cast<int>(rc.bottom - rc.top) - kTexRowH / 2);
+            switch (wp) {
+            case VK_UP:    scroll_by(panel, *st, -kTexRowH / 2); break;
+            case VK_DOWN:  scroll_by(panel, *st, kTexRowH / 2); break;
+            case VK_PRIOR: scroll_by(panel, *st, -page); break;
+            case VK_NEXT:  scroll_by(panel, *st, page); break;
+            case VK_HOME:  scroll_by(panel, *st, -st->contentH); break;
+            case VK_END:   scroll_by(panel, *st, st->contentH); break;
+            default: break;
+            }
         }
         return 0;
     case WM_VSCROLL:

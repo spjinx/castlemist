@@ -253,6 +253,23 @@ void mapwin_start_terrain_game(HWND wnd, uint64_t gen, std::shared_ptr<Gw2Dat> d
                 }
                 r->terrain.push_back(std::move(l));
             }
+            // The water preset's game material (In-game water, map-game-look-plan.md §7).
+            if (const auto* w = castlemist::render::world_water_preset(*scene)) {
+                castlemist::render::WorldWaterGameLoad l;
+                l.amatFileId = w->materialFileId;
+                try {
+                    l.game = trace_water_game_material(*dat, w->materialFileId, w->textureFileIds.size(),
+                                                       w->constantTokens, w->constantValues);
+                } catch (...) {
+                    l.game.reset();   // the water keeps the Materials preset water
+                }
+                r->water.push_back(std::move(l));
+                for (uint32_t id : castlemist::render::world_water_game_texture_ids(*scene)) {
+                    if (cancelled(gen)) return;
+                    if (!claims || !claims->claim(id)) continue;
+                    r->textures.push_back(decode_for_cache(*dat, id));
+                }
+            }
             // The positional textures the Materials terrain did not decode
             // (posted with the traces: the chunks build once both are in).
             for (uint32_t id : castlemist::render::world_terrain_game_texture_ids(*scene)) {

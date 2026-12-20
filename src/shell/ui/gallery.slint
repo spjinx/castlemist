@@ -1,0 +1,304 @@
+// The shell's Texture Gallery: a window over the classic gallery, which is
+// created but never shown and stays the model (castlemist/ui/shell_popups.h): its
+// filter controls, its filtered list, its selection, its decode workers and its
+// thumbnail cache are the classic ones. `ctl` holds the classic controls in
+// popup_controls(Gallery) order, as in popups.slint.
+//
+// The grid shows whole rows, as the classic one does, and only the cells on show
+// exist here: C++ fills `cells` for the rows from `top-row` (it reads `cols`,
+// `rows-visible` and `top-row`, and view-changed tells it they moved).
+
+import { Theme, Glyph } from "theme.slint";
+import { ScrollThumb } from "widgets.slint";
+import { PCtl, PButton, PCheck, PField, PCombo, PFooter } from "popup_widgets.slint";
+
+export struct TgCell {
+    pos: int,           // its place in the filtered list
+    id: string,
+    size: string,       // "512x256", empty until its header is read
+    format: string,
+    selected: bool,
+    anchor: bool,       // where Shift extends from
+    state: int,         // 0 not decoded yet, 1 ready, 2 over 256 MiB, 3 damaged, 4 no preview
+    thumb: image,
+    tw: int,            // the thumbnail's own size
+    th: int,
+}
+
+component TgLabel inherits Text {
+    color: Theme.muted;
+    font-size: Theme.small;
+    vertical-alignment: center;
+}
+
+export component GalleryPopup inherits Window {
+    in property <string> caption: "Texture Gallery";
+    in property <[PCtl]> ctl;          // popup_controls(Gallery)
+    in property <[string]> sizes;      // the thumbnail size list's items
+    in property <int> count;           // entries the filter leaves
+    in property <[TgCell]> cells;      // those on show
+    in property <string> empty-note;
+    out property <int> cols: tg-grid.cols;
+    out property <int> rows-visible: tg-grid.shown-rows;
+    out property <int> top-row: tg-grid.top;
+    callback clicked(int);
+    callback edited(int, string);
+    callback chosen(int, int);
+    callback cell-clicked(int, bool, bool);   // position, Ctrl, Shift
+    callback key(int);                 // 0 select all, 1 copy ids, 2 export, 3 clear the selection
+    callback view-changed;
+    callback close-popup;
+    public function load() {
+        tg-min.text = root.ctl[6].text;
+        tg-max.text = root.ctl[8].text;
+        tg-search.text = root.ctl[12].text;
+        tg-grid.scroll-y = 0;
+        keys.focus();
+    }
+    public function scroll-to-row(row: int) { tg-grid.scroll-to(row); }
+    changed cols => { root.view-changed(); }
+    changed rows-visible => { root.view-changed(); }
+    changed top-row => { root.view-changed(); }
+    title: root.caption;
+    preferred-width: 1120px;
+    preferred-height: 740px;
+    min-width: 640px;
+    min-height: 360px;
+    background: Theme.bg;
+    default-font-family: Theme.font;
+    default-font-size: Theme.body;
+    forward-focus: keys;
+
+    VerticalLayout {
+        // The filter
+        Rectangle {
+            background: Theme.panel;
+            VerticalLayout {
+                padding-left: 14px;
+                padding-right: 14px;
+                padding-top: 10px;
+                padding-bottom: 10px;
+                spacing: 8px;
+                HorizontalLayout {
+                    spacing: 14px;
+                    height: 30px;
+                    tg-kinds-label := TgLabel { text: root.ctl[0].text; }
+                    for k in 4 : tg-kind := PCheck {
+                        text: root.ctl[1 + k].text;
+                        checked: root.ctl[1 + k].checked;
+                        toggled => { root.clicked(root.ctl[1 + k].key); }
+                    }
+                    Rectangle { width: 1px; background: Theme.hairline; }
+                    tg-side-label := TgLabel { text: root.ctl[5].text; }
+                    tg-min := PField {
+                        width: 64px;
+                        numeric: true;
+                        label: "Longest side, at least";
+                        edited(t) => { root.edited(root.ctl[6].key, t); }
+                    }
+                    tg-to-label := TgLabel { text: root.ctl[7].text; }
+                    tg-max := PField {
+                        width: 64px;
+                        numeric: true;
+                        label: "Longest side, at most";
+                        edited(t) => { root.edited(root.ctl[8].key, t); }
+                    }
+                    Rectangle { width: 1px; background: Theme.hairline; }
+                    tg-icons := PCheck {
+                        text: root.ctl[9].text;
+                        checked: root.ctl[9].checked;
+                        toggled => { root.clicked(root.ctl[9].key); }
+                    }
+                    tg-alpha := PCheck {
+                        text: root.ctl[10].text;
+                        checked: root.ctl[10].checked;
+                        toggled => { root.clicked(root.ctl[10].key); }
+                    }
+                    Rectangle { horizontal-stretch: 1; }
+                }
+                HorizontalLayout {
+                    spacing: 8px;
+                    height: 30px;
+                    tg-search := PField {
+                        horizontal-stretch: 1;
+                        max-width: 520px;
+                        placeholder: "IDs: an id, a range (21900-22100) or a pasted list";
+                        label: "IDs";
+                        edited(t) => { root.edited(root.ctl[12].key, t); }
+                    }
+                    Rectangle { horizontal-stretch: 1; }
+                    tg-size := PCombo {
+                        width: 92px;
+                        items: root.sizes;
+                        current: root.ctl[13].value;
+                        label: "Thumbnail size";
+                        selected(n) => { root.chosen(root.ctl[13].key, n); }
+                    }
+                    tg-export := PButton {
+                        text: root.ctl[14].text;
+                        glyph: Glyph.export;
+                        enabled: root.ctl[14].enabled;
+                        clicked => { root.clicked(root.ctl[14].key); }
+                    }
+                    tg-copy := PButton {
+                        text: root.ctl[15].text;
+                        enabled: root.ctl[15].enabled;
+                        clicked => { root.clicked(root.ctl[15].key); }
+                    }
+                }
+            }
+            Rectangle { y: parent.height - 1px; height: 1px; background: Theme.hairline; }
+        }
+
+        // The thumbnails
+        tg-grid := Rectangle {
+            vertical-stretch: 1;
+            background: Theme.bg;
+            clip: true;
+            property <length> box: root.ctl[13].value == 0 ? 64px : root.ctl[13].value == 1 ? 96px : 128px;
+            property <length> cell-w: self.box + 14px;
+            property <length> cell-h: self.box + 58px;
+            property <length> x0: max(0px, (self.width - 12px - self.cols * self.cell-w) / 2);
+            property <length> scroll-y;      // <= 0; the grid shows whole rows from `top`
+            property <length> wheel;
+            property <int> cols: max(1, floor((self.width - 12px) / self.cell-w));
+            property <int> total-rows: ceil(root.count / self.cols);
+            property <int> full-rows: max(1, floor(self.height / self.cell-h));
+            property <int> shown-rows: max(1, ceil(self.height / self.cell-h));
+            property <int> max-top: max(0, self.total-rows - self.full-rows);
+            property <int> top: clamp(round(-self.scroll-y / self.cell-h), 0, self.max-top);
+            property <int> hover: touch.has-hover && touch.mouse-x >= self.x0 && touch.mouse-x < self.x0 + self.cols * self.cell-w
+                ? (self.top + floor(touch.mouse-y / self.cell-h)) * self.cols + floor((touch.mouse-x - self.x0) / self.cell-w) : -1;
+            function scroll-to(row: int) { self.scroll-y = -clamp(row, 0, self.max-top) * self.cell-h; }
+
+            keys := FocusScope {
+                key-pressed(e) => {
+                    if e.modifiers.control {
+                        if e.text == "a" || e.text == "A" || e.text == "\u{1}" { root.key(0); return accept; }
+                        if e.text == "c" || e.text == "C" || e.text == "\u{3}" { root.key(1); return accept; }
+                        if e.text == "e" || e.text == "E" || e.text == "\u{5}" { root.key(2); return accept; }
+                        return reject;
+                    }
+                    if e.text == Key.Escape { root.key(3); return accept; }
+                    if e.text == Key.Home { tg-grid.scroll-to(0); return accept; }
+                    if e.text == Key.End { tg-grid.scroll-to(tg-grid.max-top); return accept; }
+                    if e.text == Key.PageUp { tg-grid.scroll-to(tg-grid.top - tg-grid.full-rows); return accept; }
+                    if e.text == Key.PageDown { tg-grid.scroll-to(tg-grid.top + tg-grid.full-rows); return accept; }
+                    if e.text == Key.UpArrow { tg-grid.scroll-to(tg-grid.top - 1); return accept; }
+                    if e.text == Key.DownArrow { tg-grid.scroll-to(tg-grid.top + 1); return accept; }
+                    return reject;
+                }
+            }
+
+            for c in root.cells : cell := Rectangle {
+                x: tg-grid.x0 + mod(c.pos, tg-grid.cols) * tg-grid.cell-w + 2px;
+                y: (floor(c.pos / tg-grid.cols) - tg-grid.top) * tg-grid.cell-h + 2px;
+                width: tg-grid.cell-w - 4px;
+                height: tg-grid.cell-h - 4px;
+                border-radius: 5px;
+                border-width: c.selected || c.anchor ? 1px : 0px;
+                border-color: c.selected ? Theme.accent : Theme.hairline.brighter(60%);
+                background: c.selected ? Theme.selected : c.pos == tg-grid.hover ? Theme.hover : transparent;
+                property <float> fit: min(tg-grid.box / (max(1, c.tw) * 1px), tg-grid.box / (max(1, c.th) * 1px));
+                // Downscaled smoothly; small art scales up by a whole factor, unblurred.
+                property <float> zoom: self.fit > 1 ? floor(self.fit) : self.fit;
+                Rectangle {
+                    x: (parent.width - tg-grid.box) / 2;
+                    y: 5px;
+                    width: tg-grid.box;
+                    height: tg-grid.box;
+                    border-radius: 3px;
+                    border-width: c.state == 1 ? 0px : 1px;
+                    border-color: Theme.hairline;
+                    if c.state == 1 : Image {
+                        x: (parent.width - self.width) / 2;
+                        y: (parent.height - self.height) / 2;
+                        width: max(1px, c.tw * 1px * cell.zoom);
+                        height: max(1px, c.th * 1px * cell.zoom);
+                        source: c.thumb;
+                        image-fit: fill;
+                        image-rendering: cell.zoom > 1 ? pixelated : smooth;
+                    }
+                    if c.state != 1 : Text {
+                        width: parent.width - 4px;
+                        text: c.state == 0 ? "\u{2026}" : c.state == 2 ? "(over 256 MiB)" : c.state == 3 ? "(damaged texture)" : "(no preview)";
+                        color: Theme.muted;
+                        font-size: 11px;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                        wrap: word-wrap;
+                    }
+                }
+                Text {
+                    y: tg-grid.box + 8px;
+                    width: parent.width;
+                    height: 15px;
+                    text: c.id;
+                    color: Theme.text;
+                    font-size: Theme.small;
+                    horizontal-alignment: center;
+                    overflow: elide;
+                }
+                Text {
+                    y: tg-grid.box + 23px;
+                    width: parent.width;
+                    height: 14px;
+                    text: c.size;
+                    color: c.selected ? Theme.text : Theme.muted;
+                    font-size: 11px;
+                    horizontal-alignment: center;
+                    overflow: elide;
+                }
+                Text {
+                    y: tg-grid.box + 37px;
+                    width: parent.width;
+                    height: 14px;
+                    text: c.format;
+                    color: c.selected ? Theme.text : Theme.muted;
+                    font-size: 11px;
+                    horizontal-alignment: center;
+                    overflow: elide;
+                }
+            }
+
+            touch := TouchArea {
+                width: parent.width - 12px;
+                pointer-event(e) => {
+                    if e.kind == PointerEventKind.down && e.button == PointerEventButton.left {
+                        keys.focus();
+                        if tg-grid.hover >= 0 && tg-grid.hover < root.count {
+                            root.cell-clicked(tg-grid.hover, e.modifiers.control, e.modifiers.shift);
+                        }
+                    }
+                }
+                scroll-event(e) => {
+                    // Two rows a notch, as the classic grid; a touchpad's small steps add up.
+                    tg-grid.wheel += e.delta-y;
+                    if abs(tg-grid.wheel / 1px) >= 30 {
+                        tg-grid.scroll-to(tg-grid.top - round(tg-grid.wheel / 30px));
+                        tg-grid.wheel = 0;
+                    }
+                    return accept;
+                }
+            }
+
+            if root.count == 0 : Text {
+                text: root.empty-note;
+                color: Theme.muted;
+            }
+
+            ScrollThumb {
+                x: parent.width - self.width - 1px;
+                height: parent.height;
+                content-y <=> tg-grid.scroll-y;
+                content-height: tg-grid.total-rows * tg-grid.cell-h;
+                visible-height: tg-grid.full-rows * tg-grid.cell-h;
+            }
+        }
+
+        tg-status := PFooter {
+            height: 34px;
+            status: root.ctl[17].text;
+        }
+    }
+}

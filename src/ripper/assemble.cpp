@@ -1472,7 +1472,9 @@ void finish_combined_character(ModelPreview model, const std::string& glb_path, 
     }
     if (std::string w = clip_bind_warning(clip_bind_changes); !w.empty()) rep.warnings.push_back(std::move(w));
     exportgltf::GltfExportResult written;
-    if (!write_glb(model, glb_path, opt, rep, &written)) return;
+    const bool glbOk = write_glb(model, glb_path, opt, rep, &written);
+    rep.missingTextures = std::move(written.missingTextures);
+    if (!glbOk) return;
     if (opt.vrchat) {  // the avatar manifest describes what the .glb carries
         std::vector<AvatarClip> clips;
         for (const AssemblyClip& c : rep.clips) clips.push_back({c.name, c.duration, c.token});

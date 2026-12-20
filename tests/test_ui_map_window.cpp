@@ -230,6 +230,22 @@ CM_TEST(map_window, shading_names) {
     CHECK(!castlemist::render::world_shading_uses_game(WorldShading::Geometry));
 }
 
+// The Fog toggle's hook and saved preference (map_window.cpp): on unless told off.
+CM_TEST(map_window, fog_hook_and_preference) {
+    CHECK_EQ(mapwin_fog_from_text("off"), 0);
+    CHECK_EQ(mapwin_fog_from_text("OFF"), 0);
+    CHECK_EQ(mapwin_fog_from_text("0"), 0);
+    CHECK_EQ(mapwin_fog_from_text("on"), 1);
+    CHECK_EQ(mapwin_fog_from_text("1"), 1);
+    CHECK_EQ(mapwin_fog_from_text(""), -1);      // unset: the window's default
+    CHECK_EQ(mapwin_fog_from_text("maybe"), -1);
+    CHECK(mapwin_fog_from_pref(std::nullopt));   // never saved: on
+    CHECK(mapwin_fog_from_pref(1u));
+    CHECK(!mapwin_fog_from_pref(0u));
+    CHECK(castlemist::render::WorldMaterialSettings{}.fog);
+    CHECK(MapWinHeadless{}.fog < 0);
+}
+
 CM_TEST(map_window, ingame_status_text) {
     using castlemist::render::WorldShading;
     castlemist::render::WorldViewStats st;
@@ -237,13 +253,14 @@ CM_TEST(map_window, ingame_status_text) {
     st.shaderDraws = 2564;
     st.shaderMB = 270.6f;
     CHECK(mapwin_shader_status(WorldShading::InGame, st) == L"in-game 1134 inst, 2564 draws, game 271 MB");
-    st.shaderBudget = 2564;
-    st.shaderOverBudget = 838;
+    // No draw budget: everything in view draws; animated props on their skinned
+    // game shader are counted, and only missing shaders send props back to Materials.
+    st.shaderSkinned = 226;
     st.shaderNoShader = 41;
     st.shaderAnimated = 54;
     CHECK(mapwin_shader_status(WorldShading::InGame, st) ==
-          L"in-game 1134 inst, 2564 draws, budget 2564 (933 to Materials: 0 pending, 41 no shader, 54 animated, "
-          L"838 over budget), game 271 MB");
+          L"in-game 1134 inst, 2564 draws, 226 animated (95 to Materials: 0 pending, 41 no shader, 54 animated), "
+          L"game 271 MB");
     // Terrain: the chunks in view on their game material, then failed AMATs.
     castlemist::render::WorldViewStats t;
     t.shaderMB = 12.0f;
@@ -257,6 +274,21 @@ CM_TEST(map_window, ingame_status_text) {
     t.terrainAmatsFailed = 1;
     CHECK(mapwin_shader_status(WorldShading::InGame, t) ==
           L"in-game 0 inst, 0 draws, terrain 40/42 chunks (1 terrain AMAT failed), game 12 MB");
+    // Water: on its game material, waiting for it, or failed (the Materials preset water stands in).
+    t.terrainAmatsFailed = 0;
+    t.waterGame = 1;
+    t.waterGameState = 2;
+    CHECK(mapwin_shader_status(WorldShading::InGame, t) ==
+          L"in-game 0 inst, 0 draws, terrain 40/42 chunks, water game, game 12 MB");
+    t.waterGame = 0;
+    CHECK(mapwin_shader_status(WorldShading::InGame, t) == L"in-game 0 inst, 0 draws, terrain 40/42 chunks, game 12 MB");
+    t.waterGameState = 1;
+    CHECK(mapwin_shader_status(WorldShading::InGame, t) ==
+          L"in-game 0 inst, 0 draws, terrain 40/42 chunks, water pending, game 12 MB");
+    t.waterGameState = 3;
+    CHECK(mapwin_shader_status(WorldShading::InGame, t) ==
+          L"in-game 0 inst, 0 draws, terrain 40/42 chunks, water to Materials (failed), game 12 MB");
+    t.waterGameState = 0;
     // The Shader text is unchanged by the In-game counts.
     st.shaderPending = st.shaderNoShader = st.shaderAnimated = 0;
     CHECK(mapwin_shader_status(WorldShading::Shader, st) == L"shader 1134 inst");
@@ -416,4 +448,51 @@ CM_TEST(map_window, level_roll_keeps_heading_and_pitch) {
     CHECK_NEAR(len3(d.up), 1.0f, 1e-4);
     CHECK_NEAR(dot3(d.fwd, d.up), 0.0f, 1e-4);
     CHECK(d.fwd[2] < 0.999f);
+}
+
+// A Game Content Portal start point belongs to the one open it was asked for: a window
+// closed before its world loaded takes it along, so a later open of the same map does
+// not fly to it; another map's or another archive's window drops it.
+CM_TEST(map_window, look_at_belongs_to_one_open) {
+    const float p[3] = {100, -200, -30};
+    MapLookAt a;
+    MapLookAt out;
+    CHECK(a.ask(500, p, 150, 7));
+    a.opened(500, 7, 41);   // the open it was asked for
+    CHECK(!a.take(500, 40, out));   // another window
+    a.closed(41);   // closed before its world loaded
+    CHECK(a.file == 0u);
+    a.opened(500, 7, 42);   // the same map opened by hand
+    CHECK(!a.take(500, 42, out));
+
+    // Claimed, then loaded: taken once.
+    CHECK(a.ask(500, p, 150, 7));
+    a.opened(500, 7, 43);
+    a.closed(12);   // some older window closing changes nothing
+    CHECK(a.take(500, 43, out));
+    CHECK_EQ(out.pos[1], -200.0f);
+    CHECK_EQ(out.radius, 150.0f);
+    CHECK(!a.take(500, 43, out));
+
+    // An open of another map, or of the same map in another archive, drops it.
+    CHECK(a.ask(500, p, 150, 7));
+    a.opened(501, 7, 44);
+    CHECK(a.file == 0u);
+    CHECK(a.ask(500, p, 150, 7));
+    a.opened(500, 8, 45);
+    CHECK(a.file == 0u);
+    // A claimed request is not claimed again by a second window.
+    CHECK(a.ask(500, p, 150, 7));
+    a.opened(500, 7, 46);
+    a.opened(500, 7, 47);
+    CHECK(a.file == 0u);
+
+    // Points that are not finite, and no map, are refused outright.
+    const float nan3[3] = {std::nanf(""), 0, 0};
+    const float inf3[3] = {0, INFINITY, 0};
+    CHECK(!a.ask(500, nan3, 150, 7));
+    CHECK(!a.ask(500, inf3, 150, 7));
+    CHECK(!a.ask(500, p, std::nanf(""), 7));
+    CHECK(!a.ask(0, p, 150, 7));
+    CHECK(a.file == 0u);
 }

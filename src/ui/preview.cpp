@@ -8,6 +8,7 @@
 #include "castlemist/world/load_world.h"
 
 #include "castlemist/core/text.h"
+#include "castlemist/extract/audio_view.h"
 
 #include <algorithm>
 #include <cwchar>
@@ -19,18 +20,25 @@
 #include "castlemist/render/gw2bgfx_view.h"
 #include "castlemist/ripper/armor_preview.h"
 #include "castlemist/ripper/shader_dye.h"
+#include "castlemist/ui/shell_image.h"
 
 namespace castlemist::ui {
 
 void update_preview_texture() {
-    if (!g_app->current_entry.is_image || g_app->current_entry.preview_pixels.empty()) {
+    if (!g_app->current_entry().is_image || g_app->current_entry().preview_pixels.empty()) {
+        castlemist::gfx::clear_texture();
+        return;
+    }
+    // In the browser shell its own image viewer (kind 20) draws every image it
+    // decodes, on its worker: a Direct3D copy would be a second, unseen upload.
+    if (g_app->embedded && castlemist::ui::shell::image_entry_decodable()) {
         castlemist::gfx::clear_texture();
         return;
     }
 
-    castlemist::gfx::set_texture(g_app->current_entry.preview_dxgi_format, g_app->current_entry.preview_width,
-                         g_app->current_entry.preview_height, g_app->current_entry.preview_pitch,
-                         g_app->current_entry.preview_pixels.data());
+    castlemist::gfx::set_texture(g_app->current_entry().preview_dxgi_format, g_app->current_entry().preview_width,
+                         g_app->current_entry().preview_height, g_app->current_entry().preview_pitch,
+                         g_app->current_entry().preview_pixels.data(), g_app->current_entry().preview_pixels.size());
     g_app->preview_zoom = 1.0f;
     g_app->preview_pan_x = 0.0f;
     g_app->preview_pan_y = 0.0f;
@@ -154,7 +162,7 @@ void populate_struct_tree() {
         return;
     }
     g_app->struct_tree_dirty = false;
-    if (g_app->current_entry.decompressed.empty()) {
+    if (g_app->current_entry().decompressed.empty()) {
         castlemist::structtree::clear(g_app->hwnd_struct_tree);
         g_app->struct_root.reset();
         populate_struct_container_combo();
@@ -175,7 +183,7 @@ void populate_struct_tree() {
     BinaryParser parser;
     ParsedNodePtr root;
     std::string error;
-    bool ok = parser.parse(g_app->current_entry.decompressed, *tpl, root, error);
+    bool ok = parser.parse(g_app->current_entry().decompressed, *tpl, root, error);
     if (!ok || !root) {
         std::wstring werror(error.begin(), error.end());
         castlemist::structtree::set_message(g_app->hwnd_struct_tree,
@@ -236,7 +244,7 @@ castlemist::ripper::ShaderUniforms shader_dye_uniforms_now() {
 bool apply_shader_dyes() {
     namespace rp = castlemist::ripper;
     const rp::ShaderUniforms u = shader_dye_uniforms_now();
-    ModelPreview& model = *g_app->current_entry.model;
+    ModelPreview& model = *g_app->current_entry().model;
     rp::set_shader_dyes(model, *g_app->armor_pristine, u);
     apply_material_edits(model, &u);
     castlemist::render::refresh_model_materials(model);
@@ -250,7 +258,7 @@ bool apply_shader_dyes() {
 } // namespace
 
 bool rebake_armor_dyes() {
-    if (!g_app || !g_app->armor_pristine || !g_app->current_entry.model || !g_app->dat_loaded) return false;
+    if (!g_app || !g_app->armor_pristine || !g_app->current_entry().model || !g_app->dat_loaded) return false;
     if (g_app->dye_in_shader) return apply_shader_dyes();
     try {
         const ModelPreview& pristine = *g_app->armor_pristine;
@@ -259,7 +267,7 @@ bool rebake_armor_dyes() {
         if (!atlas) return false;
         // In place: the texture panel and the animation UI hold pointers to this
         // model. Only what apply_armor_preview changes is put back first.
-        ModelPreview& model = *g_app->current_entry.model;
+        ModelPreview& model = *g_app->current_entry().model;
         model.textures = pristine.textures;
         model.materials = pristine.materials;
         model.gameMaterials = pristine.gameMaterials;
@@ -281,6 +289,7 @@ void apply_extracted_entry(uint32_t mft_index, ExtractedEntry&& entry) {
         return;
     }
 
+    g_app->loose_path.clear(); // open_loose_file_path() sets it again after this
     castlemist::snd::stop(); // stop any audio from the previously selected entry
     KillTimer(g_app->hwnd_main, TIMER_AUDIO);
     g_app->audio_seek_dragging = false;
@@ -290,13 +299,13 @@ void apply_extracted_entry(uint32_t mft_index, ExtractedEntry&& entry) {
     stop_video();
     g_app->current_mft_index = mft_index;  // already so for a list click; GW2_AUTOLOAD comes straight here
 
-    g_app->current_entry = std::move(entry);
+    g_app->set_current_entry(std::move(entry));
     g_app->has_loaded_entry = true;
 
-    castlemist::hex::set_data(g_app->hwnd_hex_before, g_app->current_entry.compressed.data(),
-                      g_app->current_entry.compressed.size());
-    castlemist::hex::set_data(g_app->hwnd_hex_after, g_app->current_entry.decompressed.data(),
-                      g_app->current_entry.decompressed.size());
+    castlemist::hex::set_data(g_app->hwnd_hex_before, g_app->current_entry().compressed.data(),
+                      g_app->current_entry().compressed.size());
+    castlemist::hex::set_data(g_app->hwnd_hex_after, g_app->current_entry().decompressed.data(),
+                      g_app->current_entry().decompressed.size());
     // Lazy: mark the struct tree stale for this entry, but only actually parse
     // it (template load + binary walk) if the Structure tab happens to be the
     // one showing right now. If the user is looking at another tab, the parse
@@ -311,7 +320,7 @@ void apply_extracted_entry(uint32_t mft_index, ExtractedEntry&& entry) {
     castlemist::texpanel::set_model(g_app->hwnd_tex_info, nullptr);
 
     // Route the decoded payload to whichever preview surface fits its type.
-    switch (g_app->current_entry.kind) {
+    switch (g_app->current_entry().kind) {
     case PreviewKind::Image:
         castlemist::render::clear_model();
         update_preview_texture();
@@ -328,12 +337,12 @@ void apply_extracted_entry(uint32_t mft_index, ExtractedEntry&& entry) {
         g_app->armor_pristine.reset();
         g_app->armor_channels = {};
         g_app->dye_in_shader = false;
-        if (g_app->current_entry.model) {
+        if (g_app->current_entry().model) {
             // Character armor samples an atlas the game composites at runtime;
             // without a stand-in it previews flat white in every mode.
             if (g_app->dat_loaded && mft_index != UINT32_MAX) {
                 try {
-                    ModelPreview& model = *g_app->current_entry.model;
+                    ModelPreview& model = *g_app->current_entry().model;
                     if (auto atlas = castlemist::ripper::build_armor_preview(
                             g_app->data_gw2, mft_index, model, castlemist::ripper::preview_dyes(g_app->armor_dyes))) {
                         g_app->armor_pristine = std::make_shared<ModelPreview>(model);
@@ -346,15 +355,15 @@ void apply_extracted_entry(uint32_t mft_index, ExtractedEntry&& entry) {
             }
             // A mount dyes in its shader: shows as authored until a dye is
             // picked, so only its channels are noted here.
-            if (!g_app->armor_pristine && castlemist::ripper::has_shader_dyes(*g_app->current_entry.model)) {
-                g_app->armor_pristine = std::make_shared<ModelPreview>(*g_app->current_entry.model);
-                g_app->armor_channels = castlemist::ripper::shader_dye_channels(*g_app->current_entry.model);
+            if (!g_app->armor_pristine && castlemist::ripper::has_shader_dyes(*g_app->current_entry().model)) {
+                g_app->armor_pristine = std::make_shared<ModelPreview>(*g_app->current_entry().model);
+                g_app->armor_channels = castlemist::ripper::shader_dye_channels(*g_app->current_entry().model);
                 g_app->dye_in_shader = true;
                 // Dyes picked on an earlier mount carry over, as armor's do.
                 if (std::any_of(g_app->shader_dyes.begin(), g_app->shader_dyes.end(),
                                 [](const castlemist::ripper::DyeChoice& d) { return d.color_id != 0; })) {
                     const auto u = shader_dye_uniforms_now();
-                    castlemist::ripper::set_shader_dyes(*g_app->current_entry.model, *g_app->armor_pristine, u);
+                    castlemist::ripper::set_shader_dyes(*g_app->current_entry().model, *g_app->armor_pristine, u);
                     castlemist::gw2bgfxview::set_uniform_overrides(u);
                 }
             }
@@ -363,7 +372,7 @@ void apply_extracted_entry(uint32_t mft_index, ExtractedEntry&& entry) {
                 const auto u = g_app->dye_in_shader ? shader_dye_uniforms_now() : castlemist::ripper::ShaderUniforms{};
                 material_edits_model_loaded(mft_index, g_app->dye_in_shader ? &u : nullptr);
             }
-            castlemist::render::set_model(*g_app->current_entry.model);
+            castlemist::render::set_model(*g_app->current_entry().model);
             // set_model hands the surface to the model but leaves any loaded
             // scene standing behind it; the "Map" toggle brings it back.
             SendMessageW(g_app->hwnd_show_map, BM_SETCHECK, BST_UNCHECKED, 0);
@@ -382,7 +391,7 @@ void apply_extracted_entry(uint32_t mft_index, ExtractedEntry&& entry) {
             // bindings and the submesh list all live here -- the GPU side only ever
             // sees the two textures it binds. The toggle persists across models, but
             // a model whose textures didn't resolve has nothing to show.
-            castlemist::texpanel::set_model(g_app->hwnd_tex_info, g_app->current_entry.model.get());
+            castlemist::texpanel::set_model(g_app->hwnd_tex_info, g_app->current_entry().model.get());
             bool texOn = castlemist::texpanel::row_count(g_app->hwnd_tex_info) > 0 && g_app->show_tex_panel;
             SendMessageW(g_app->hwnd_tex_panel, BM_SETCHECK, texOn ? BST_CHECKED : BST_UNCHECKED, 0);
 
@@ -449,15 +458,15 @@ void apply_extracted_entry(uint32_t mft_index, ExtractedEntry&& entry) {
         castlemist::gfx::clear_texture();
         castlemist::render::clear_model();
         SetWindowTextW(g_app->hwnd_text_preview,
-                       g_app->current_entry.text_preview.empty()
+                       g_app->current_entry().text_preview.empty()
                            ? L"This is a map (mapc/area).\r\n\r\nOpen it with Tools > Map Window..., or export it with "
                              L"File > Export World (Map)..."
-                           : g_app->current_entry.text_preview.c_str());
+                           : g_app->current_entry().text_preview.c_str());
         break;
     case PreviewKind::Text:
         castlemist::gfx::clear_texture();
         castlemist::render::clear_model();
-        SetWindowTextW(g_app->hwnd_text_preview, g_app->current_entry.text_preview.c_str());
+        SetWindowTextW(g_app->hwnd_text_preview, g_app->current_entry().text_preview.c_str());
         break;
     case PreviewKind::Strs: {
         castlemist::gfx::clear_texture();
@@ -467,13 +476,13 @@ void apply_extracted_entry(uint32_t mft_index, ExtractedEntry&& entry) {
         // rows carry real global textIds and packed records can be RC4-decrypted.
         std::vector<uint32_t> fids = get_by_file_id(g_app->data_gw2, mft_index + 1);
         long long base = castlemist::skeys::base_for_fileids(fids);
-        populate_strs_table(g_app->current_entry.decompressed, base);
+        populate_strs_table(g_app->current_entry().decompressed, base);
         break;
     }
     case PreviewKind::Audio: {
         castlemist::gfx::clear_texture();
         castlemist::render::clear_model();
-        const auto& clips = g_app->current_entry.audio_clips;
+        const auto& clips = g_app->current_entry().audio_clips;
         fill_audio_combo(clips);
         update_audio_info(0);
         update_audio_seek_ui(true);
@@ -484,8 +493,8 @@ void apply_extracted_entry(uint32_t mft_index, ExtractedEntry&& entry) {
         castlemist::gfx::clear_texture();
         // The stream plays directly out of current_entry.decompressed -- no copy,
         // no temp file, which matters when a cinematic is ~100 MB.
-        std::wstring err = start_video(g_app->current_entry);
-        SetWindowTextW(g_app->hwnd_text_preview, video_info_text(g_app->current_entry.video, err).c_str());
+        std::wstring err = start_video(g_app->current_entry());
+        SetWindowTextW(g_app->hwnd_text_preview, video_info_text(g_app->current_entry().video, err).c_str());
         break;
     }
     case PreviewKind::Cinematic: {
@@ -494,18 +503,18 @@ void apply_extracted_entry(uint32_t mft_index, ExtractedEntry&& entry) {
         // The CINP already handed us the dialogue; only the movie has to be
         // fetched. Subtitles are therefore ON from the start here -- unlike the
         // bare-.bik path, nothing has to be searched for.
-        g_app->video_subs = g_app->current_entry.subtitles;
+        g_app->video_subs = g_app->current_entry().subtitles;
         g_app->video_subs_searched = true;
         g_app->video_subs_cinp = mft_index + 1;
         g_app->video_subs_on = !g_app->video_subs.empty();
         SendMessageW(g_app->hwnd_video_subs, BM_SETCHECK,
                      g_app->video_subs_on ? BST_CHECKED : BST_UNCHECKED, 0);
         populate_video_clips();
-        std::wstring err = g_app->current_entry.cinp_video_ids.empty()
+        std::wstring err = g_app->current_entry().cinp_video_ids.empty()
                                ? L"this cinematic references no movie"
                                : start_cinp_video(0);
         SetWindowTextW(g_app->hwnd_text_preview,
-                       cinematic_info_text(g_app->current_entry, err).c_str());
+                       cinematic_info_text(g_app->current_entry(), err).c_str());
         break;
     }
     case PreviewKind::StarField:
@@ -513,8 +522,8 @@ void apply_extracted_entry(uint32_t mft_index, ExtractedEntry&& entry) {
         // the text surface carries the summary, or the error of a file that did not read.
         castlemist::gfx::clear_texture();
         castlemist::render::clear_model();
-        star_view_set_entry(&g_app->current_entry.star_field);
-        SetWindowTextW(g_app->hwnd_text_preview, g_app->current_entry.text_preview.c_str());
+        star_view_set_entry(&g_app->current_entry().star_field);
+        SetWindowTextW(g_app->hwnd_text_preview, g_app->current_entry().text_preview.c_str());
         break;
     case PreviewKind::Content: {
         castlemist::gfx::clear_texture();
@@ -523,7 +532,7 @@ void apply_extracted_entry(uint32_t mft_index, ExtractedEntry&& entry) {
         g_app->content_sub_loaded = false;
         // Master = content types; child (entries) + detail (preview) fill on click.
         populate_content_master();
-        SetWindowTextW(g_app->hwnd_text_preview, g_app->current_entry.text_preview.c_str());
+        SetWindowTextW(g_app->hwnd_text_preview, g_app->current_entry().text_preview.c_str());
         break;
     }
     default:
@@ -533,7 +542,7 @@ void apply_extracted_entry(uint32_t mft_index, ExtractedEntry&& entry) {
         break;
     }
 
-    castlemist::info::show_entry_info(g_app->hwnd_info, g_app->data_gw2, mft_index, g_app->current_entry,
+    castlemist::info::show_entry_info(g_app->hwnd_info, g_app->data_gw2, mft_index, g_app->current_entry(),
                                       content_links_text(mft_index) + asset_path_text(mft_index) +
                                       name_guess_text(mft_index) + submesh_names_text() +
                                           asset_age_text(mft_index));
@@ -587,7 +596,7 @@ void on_entry_selected(uint32_t mft_index) {
     // so nothing stale lingers while the new entry decodes in the background;
     // the WM_APP_EXTRACT_DONE handler refills them once it's ready.
     stop_video(); // the Bink stream reads out of the buffer we're about to free
-    g_app->current_entry = ExtractedEntry{};
+    g_app->set_current_entry({});
     g_app->has_loaded_entry = false;
     set_export_enabled(false);
     castlemist::hex::set_data(g_app->hwnd_hex_before, nullptr, 0);
@@ -602,6 +611,17 @@ void on_entry_selected(uint32_t mft_index) {
     InvalidateRect(g_app->hwnd_preview, nullptr, FALSE);
     InvalidateRect(g_app->hwnd_model, nullptr, FALSE);
     show_loading(true, mft_index);
+    if (!g_app->loose_path.empty()) {
+        // Leaving a loose file: its details go now, not at the apply (which a failed
+        // extraction never reaches). The archive's own header stays.
+        g_app->loose_path.clear();
+        castlemist::info::show_dat_info(g_app->hwnd_info, g_app->data_gw2);
+    }
+    {
+        shell::Event opened{shell::EventKind::EntryOpened};
+        opened.mft_index = mft_index;
+        shell::notify(opened);
+    }
 
     std::string file_path = g_app->data_gw2.file_info.file_path;
     MftData entry_copy = g_app->data_gw2.mft_data_list[mft_index];
@@ -629,6 +649,8 @@ void on_entry_selected(uint32_t mft_index) {
             // Indexed overload: lets decompress_raw_entry() consult the
             // gw2index DB (base_id = mft_index + 1) for this entry's real
             // type/container/chunks before falling back to byte-sniffing.
+            // The shell's script viewer loads an AMSP's sounds itself (extract/audio_view.h).
+            const castlemist::extract::LightSoundScripts light_scripts;
             std::optional<ExtractedEntry> entry =
                 extract_entry_indexed(file_path, entry_copy, mft_index, [&token] { return token.superseded(); });
             if (!entry || token.superseded()) return;

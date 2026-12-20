@@ -14,7 +14,10 @@
 
 #include <windows.h>
 
+#include <cmath>
 #include <cstdint>
+#include <functional>
+#include <optional>
 #include <string>
 
 #include "castlemist/render/world_view.h"
@@ -80,9 +83,9 @@ struct MapWinHeadless {
     bool geometry = false;        ///< GW2_MAPWIN_SHADING=geometry
     bool shader = false;          ///< GW2_MAPWIN_SHADING=shader or ingame (waits for the shader pool too)
     bool inGame = false;          ///< GW2_MAPWIN_SHADING=ingame: In-game shading
-    /// GW2_MAPWIN_INGAME_TARGET_MS: WorldMaterialSettings::inGameTargetMs
-    /// (0 = no draw budget); < 0 keeps the default.
-    float inGameTargetMs = -1;
+    /// GW2_MAPWIN_FOG=on|off (mapwin_fog_from_text): the Fog toggle; -1 unset
+    /// (on: a headless run never reads or writes the saved preference).
+    int fog = -1;
     /// GW2_MAPWIN_SKY=day|night|off and/or approx|proven (comma separated,
     /// parse_world_sky): the sky's time of day (Day when unset) and which bake
     /// it shows (the approximate sky when unset).
@@ -123,6 +126,15 @@ struct MapWinHeadless {
 ///        "all" -> 2; anything else -> -1 (unset).
 int mapwin_foliage_from_text(const std::string& text);
 
+/// @brief GW2_MAPWIN_FOG's value (any case): "off" or "0" -> 0, "on" or "1"
+///        -> 1; anything else -> -1 (unset).
+int mapwin_fog_from_text(const std::string& text);
+
+/// @brief The Fog toggle a new Map window starts with from the saved
+///        MapWindowFog preference (HKCU, ui_prefs.cpp): on when unset, off
+///        only for a stored 0.
+bool mapwin_fog_from_pref(std::optional<DWORD> stored);
+
 /// @brief Status-line text: L"fol %d/%d" (foliageVisible / foliagePlaced).
 std::wstring mapwin_foliage_status(const castlemist::render::WorldViewStats& st);
 
@@ -136,13 +148,15 @@ const char* mapwin_shading_name(castlemist::render::WorldShading s);
 
 /// @brief Status-line text for Shader shading: L"shader %d inst" and, when
 ///        any fell back, L" (%d to Materials: %d pending, %d no shader, %d
-///        animated, %d over cap)". For InGame: L"in-game %d inst, %d draws"
-///        plus L", budget %d" while the draw budget holds some back, then
-///        the fallbacks L" (%d to Materials: %d pending, %d no shader, %d
-///        animated, %d over budget)", then L", foliage %d" (game-drawn
+///        animated, %d over cap)". For InGame: L"in-game %d inst, %d draws",
+///        L", %d animated" when animated placements draw on their game
+///        skinned shaders, the fallbacks L" (%d to Materials: %d pending, %d
+///        no shader, %d animated)" (animated: playing placements whose model
+///        cannot skin on its game shaders), then L", foliage %d" (game-drawn
 ///        foliage), L", terrain %d/%d chunks" and L" (%d terrain AMAT failed)"
-///        when there are any, then L", game %.0f MB". Empty for
-///        Geometry and Materials.
+///        when there are any, the water, then L", game %.0f MB". No draw
+///        budget: every candidate in view draws. Empty for Geometry and
+///        Materials.
 std::wstring mapwin_shader_status(castlemist::render::WorldShading shading, const castlemist::render::WorldViewStats& st);
 
 /// @brief Levels @p c: forward loses its vertical (z) part and up becomes
@@ -168,6 +182,111 @@ double mapwin_clock_step(double clock, float dt, bool motionOn);
 ///        copy from the same path, which the model pool then shares.
 ///        @p headless is copied.
 void open_map_window(HWND owner, uint32_t mapFileId, const MapWinHeadless* headless = nullptr);
+/// @brief open_map_window that keeps the start point mapwin_look_at() just stored for
+///        this map, for the window it makes (open_map_window drops it).
+void open_map_window_at(HWND owner, uint32_t mapFileId, const MapWinHeadless* headless = nullptr);
+
+/// @brief What the browser shell registered to draw the Map window's chrome
+///        (castlemist/ui/shell_map_window.h, set_map_host). All empty in the
+///        classic window (--classic, CASTLEMIST_SLINT_SHELL=OFF): nothing changes.
+struct MapWinHostHooks {
+    /// open_map_window, not headless: the shell shows its Map window and calls
+    /// open_map_window_hosted with it.
+    std::function<void(uint32_t mapFileId)> open;
+    /// prompt_map_window: the shell asks for the fileId (@p initial: the selected
+    /// map's, or 0) and opens the window itself.
+    std::function<void(uint32_t initial)> prompt;
+    /// The hosted window was destroyed (closed, replaced, device lost).
+    std::function<void()> closed;
+};
+MapWinHostHooks& mapwin_host_hooks();
+
+/// @brief Opens the Map window on @p mapFileId as a child of @p host (the
+///        shell's Map window), bare: only the world view shows, hidden until
+///        the shell places it. Every control still exists and works as in the
+///        classic window. False when the window or its device could not be made.
+bool open_map_window_hosted(HWND host, uint32_t mapFileId);
+
+/// @brief The open Map window's controls and what its status shows, for the
+///        shell's chrome (shell_map_window.cpp).
+struct MapWinParts {
+    HWND wnd = nullptr, surface = nullptr, status = nullptr, warnEdit = nullptr, help = nullptr;
+    HWND walk = nullptr, fly = nullptr, terrain = nullptr, props = nullptr, collision = nullptr, water = nullptr,
+         foliage = nullptr, materials = nullptr, shader = nullptr, inGame = nullptr, fog = nullptr, motion = nullptr,
+         sky = nullptr, skyApprox = nullptr, reset = nullptr, warnings = nullptr;
+    bool bare = false;
+    uint32_t mapFileId = 0;
+    bool walking = false;
+    bool foliageOn = false, foliageAll = false;
+    bool foliageAllAllowed = false;   ///< the Foliage menu's All is not greyed
+    std::wstring stage;               ///< the status line's first part
+    bool failed = false;              ///< the world did not load
+    bool worldLoaded = false, modelsFinished = false, collisionDone = false;
+    size_t modelsDone = 0, modelsTotal = 0;   ///< loaded or failed, of the scene's models
+};
+/// @brief False when no Map window is open.
+bool mapwin_parts(MapWinParts& out);
+
+/// Frames the open Map window on its props, as GW2_MAPWIN_FOCUS=props frames the
+/// headless capture (WorldView::focus_props from the whole-map camera). False
+/// without a loaded world or with nothing to frame.
+bool mapwin_frame_props();
+
+/// Looks at map-space point @p pos (+X east, +Y north, up = -Z) from above and to the
+/// south, a little farther than @p radius. True when the open window shows map
+/// @p file of the open archive: it looks there now, or once its world has loaded.
+/// Otherwise (false) the point waits for the next open_map_window_at(), which
+/// claims it for the window it makes; open_map_window() and any open of another map
+/// drop it, and so does closing that window before its world loads. A point not
+/// finite is refused (false, nothing kept); one outside the map's rect is not
+/// flown to (the window says so).
+bool mapwin_look_at(uint32_t file, const float pos[3], float radius);
+
+/// The start point mapwin_look_at() keeps for a Map window, and the rules of which
+/// window may use it: kept apart from the window so they are tested without one.
+struct MapLookAt {
+    uint32_t file = 0;      ///< 0: none
+    float pos[3] = {0, 0, 0};
+    float radius = 0;
+    uint64_t archive = 0;   ///< archive_generation() when it was asked for
+    uint64_t gen = 0;       ///< the window that claimed it; 0 until an open makes one
+
+    static bool finite(const float p[3], float r) {
+        return std::isfinite(p[0]) && std::isfinite(p[1]) && std::isfinite(p[2]) && std::isfinite(r);
+    }
+    /// A new request, replacing any: false (nothing kept) for no file or a point not finite.
+    bool ask(uint32_t f, const float p[3], float r, uint64_t arch) {
+        *this = {};
+        if (!f || !finite(p, r)) return false;
+        file = f;
+        for (int k = 0; k < 3; ++k) pos[k] = p[k];
+        radius = r;
+        archive = arch;
+        return true;
+    }
+    /// Window @p g of map @p f, archive @p arch, was made: it claims a request waiting
+    /// for that map and archive; any other request is dropped.
+    void opened(uint32_t f, uint64_t arch, uint64_t g) {
+        if (!file) return;
+        if (!gen && file == f && archive == arch) gen = g;
+        else *this = {};
+    }
+    /// Window @p g closed: its request goes with it.
+    void closed(uint64_t g) {
+        if (file && gen == g) *this = {};
+    }
+    /// Window @p g loaded the world of map @p f: true, and the request is taken into
+    /// @p out, when it is that window's.
+    bool take(uint32_t f, uint64_t g, MapLookAt& out) {
+        if (!file || !gen || gen != g || file != f) return false;
+        out = *this;
+        *this = {};
+        return true;
+    }
+};
+
+/// @brief The selected entry's fileId when it is a map (the prompt's default), else 0.
+uint32_t mapwin_selected_map_file_id();
 
 /// @brief Tools > Map Window...: asks for a map fileId (default: the selected
 ///        entry's fileId when it is a map) and opens the window on it.
@@ -178,5 +297,11 @@ void prompt_map_window(HWND owner);
 ///        WM_DESTROY: the Map window is not owned, so it is not destroyed
 ///        with the main window.
 void close_map_window();
+
+/// @brief Draws the open Map window's view once more and writes it to @p bmpPath
+///        (a 24-bit BMP), with the view's place on the screen in @p screenRect.
+///        False when no Map window is open or its view has no device. For the
+///        browser shell's screenshot tour (PrintWindow cannot read a D3D surface).
+bool save_map_window_view(const char* bmpPath, RECT* screenRect);
 
 } // namespace castlemist::ui

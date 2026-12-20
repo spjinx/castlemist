@@ -258,6 +258,15 @@ StepView extras_step(const Inputs& in) {
     const bool ready = !in.dat_open_path.empty() && in.index_row == Freshness::Ok;
     v.can_run = ready;
     const std::wstring needs = ready ? L"" : L" Needs Gw2.dat and a current index (steps 1 and 3).";
+    // Names only fill the Name column (and fill in while browsing); no export reads
+    // them. With the map current, missing names are not a failure (user report, v0.5.2).
+    const std::wstring names_optional = L" Names are optional. They fill in while you browse. Exports don't need them.";
+    if (!in.extras_error.empty() && cmap_ok) {
+        v.state = State::Optional;
+        v.detail = in.extras_error + names_optional + needs;
+        v.action = L"Download names";
+        return v;
+    }
     if (!in.extras_error.empty()) {
         v.state = State::Failed;
         v.detail = in.extras_error + L" Run it again to resume." + needs;
@@ -284,10 +293,10 @@ StepView extras_step(const Inputs& in) {
         return v;
     }
     if (cmap_ok) {
-        v.state = in.names_row == Freshness::Stale ? State::Stale : State::Missing;
-        v.detail = (in.names_row == Freshness::Stale ? L"Content map current; game names predate the last patch."
-                                                     : L"Content map current; game names not all downloaded.") +
-                   std::wstring(L" Names come from api.guildwars2.com (online).") + needs;
+        v.state = State::Optional;
+        v.detail = (in.names_row == Freshness::Stale ? L"Content map is ready. Game names are from before the last patch."
+                                                     : L"Content map is ready. Some game names are not downloaded.") +
+                   names_optional + needs;
         v.action = L"Download names";
         return v;
     }
@@ -582,6 +591,7 @@ const wchar_t* state_label(State s) {
     case State::Done: return L"Done";
     case State::Missing: return L"Missing";
     case State::Stale: return L"Stale";
+    case State::Optional: return L"Optional";
     case State::Running: return L"Running...";
     case State::Failed: return L"Failed";
     }
@@ -603,6 +613,10 @@ AutoNext next_auto_step(const std::array<StepView, kStepCount>& views, const std
         case State::Checking:
         case State::Running: return {AutoKind::Wait, step};
         case State::Failed: return {AutoKind::Stopped, step};
+        case State::Optional:
+            // Tried once if it can run; never stops the run.
+            if (tried[static_cast<size_t>(i)] || !v.can_run) continue;
+            return {AutoKind::Run, step};
         case State::Missing:
         case State::Stale:
             if (tried[static_cast<size_t>(i)] || !v.can_run) return {AutoKind::Stopped, step};

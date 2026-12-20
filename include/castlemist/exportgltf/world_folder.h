@@ -36,6 +36,7 @@
 #pragma once
 
 #include "castlemist/exportgltf/sky_export.h"
+#include "castlemist/exportgltf/texture_issues.h"
 #include "castlemist/exportgltf/world_manifest.h"
 #include "castlemist/extract/model_types.h"
 #include "castlemist/world/world_scene.h"
@@ -59,6 +60,9 @@ public:
     virtual std::shared_ptr<ModelPreview> load(uint32_t index, uint32_t fileId) = 0;
     /// decode_texture_capped result; null or empty mips = failed. Thread-safe.
     virtual std::shared_ptr<const CappedTexture> texture(uint32_t fileId, int maxSize) = 0;
+    virtual extract::MissingTextureReason texture_failure(uint32_t) {
+        return extract::MissingTextureReason::DecodeFailed;
+    }
     /// Drops every cached texture (ruling W9: called after the model stage and
     /// after the terrain textures are fetched, so peak memory does not grow
     /// with the map). Callers keep the shared_ptrs they hold. Not concurrent
@@ -82,6 +86,7 @@ struct WorldFolderReport {
     std::map<std::string, double> seconds;    ///< world-cells, models, terrain-textures, cells, unity-terrain, sky, manifest
     std::map<std::string, uint64_t> bytes;    ///< prop-textures, terrain, geometry, sky, foliage, unity-terrain
     std::vector<std::string> warnings;        ///< the manifest's warnings
+    std::vector<TextureIssue> missingTextures;
     /// WP04: the manifest's `materialFacts` rollup (shader facts per material: counts by source, by
     /// how the profile was chosen and by tier, and the default-profile AMATs with their unhandled
     /// lists and the fields their derived profile would change); null when no model was written.

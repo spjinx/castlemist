@@ -1,0 +1,102 @@
+// A Flickable for the preview pane's Slint panels (the model's Inspect controls, the
+// Details inspector, the map's summary): the same view as before, plus the shell's thin
+// scroll bars over its right and bottom edges, and the keyboard.
+//
+// The wheel is the Flickable's own. The keys work once the panel, or a value in it, was
+// clicked: Page Up and Page Down by a page and Ctrl+Home / Ctrl+End to an end, wherever
+// the focus is inside it; Up, Down, Home and End when no text in it has the caret.
+
+import { Theme } from "theme.slint";
+import { ScrollThumb } from "widgets.slint";
+
+export component PanelScroll inherits Rectangle {
+    in property <length> content-height;
+    // Leave unset for a panel that is as wide as its view.
+    in property <length> content-width;
+    out property <length> scroll-y: -flick.content-y;
+    property <length> max-y: max(0px, flick.content-height - flick.height);
+    property <length> max-x: max(0px, flick.content-width - flick.width);
+    // The bottom bar's thumb, as ScrollThumb places the side one.
+    property <length> h-thumb: max(24px, hbar-track.width * min(1, flick.width / max(1px, flick.content-width)));
+    property <length> h-travel: hbar-track.width - self.h-thumb;
+    property <length> drag-start-x;
+    property <length> drag-start-content;
+
+    function to-y(y: length) {
+        flick.content-y = -clamp(y, 0px, root.max-y);
+    }
+    function to-x(x: length) {
+        flick.content-x = -clamp(x, 0px, root.max-x);
+    }
+    public function scroll-by(dy: length) {
+        to-y(-flick.content-y + dy);
+    }
+
+    clip: true;
+
+    keys := FocusScope {
+        capture-key-pressed(e) => {
+            if e.text == Key.PageDown { root.scroll-by(max(24px, flick.height - 32px)); return accept; }
+            if e.text == Key.PageUp { root.scroll-by(-max(24px, flick.height - 32px)); return accept; }
+            if e.modifiers.control && e.text == Key.Home { root.to-y(0px); return accept; }
+            if e.modifiers.control && e.text == Key.End { root.to-y(root.max-y); return accept; }
+            reject
+        }
+        key-pressed(e) => {
+            if e.text == Key.DownArrow { root.scroll-by(32px); return accept; }
+            if e.text == Key.UpArrow { root.scroll-by(-32px); return accept; }
+            if e.text == Key.Home { root.to-y(0px); return accept; }
+            if e.text == Key.End { root.to-y(root.max-y); return accept; }
+            reject
+        }
+        flick := Flickable {
+            content-width: max(self.width, root.content-width);
+            content-height: root.content-height;
+            @children
+        }
+    }
+
+    ScrollThumb {
+        x: parent.width - self.width - 1px;
+        y: 2px;
+        height: parent.height - 4px - (root.max-x > 0 ? 10px : 0px);
+        content-y <=> flick.content-y;
+        content-height: flick.content-height;
+        visible-height: flick.height;
+    }
+
+    hbar-track := Rectangle {
+        x: 2px;
+        y: parent.height - self.height - 1px;
+        width: parent.width - 4px - (root.max-y > 0 ? 10px : 0px);
+        height: 10px;
+        visible: root.max-x > 0;
+        Rectangle {
+            x: root.max-x > 0 ? root.h-travel * (-flick.content-x / root.max-x) : 0px;
+            y: (parent.height - self.height) / 2;
+            width: root.h-thumb;
+            height: h-area.has-hover || h-area.pressed ? 8px : 5px;
+            border-radius: self.height / 2;
+            background: h-area.pressed ? Theme.accent : h-area.has-hover ? Theme.thumb-hover : Theme.thumb;
+            animate height, background { duration: Theme.fade; easing: ease-out; }
+        }
+        h-area := TouchArea {
+            pointer-event(e) => {
+                if e.kind == PointerEventKind.down && e.button == PointerEventButton.left {
+                    // A press off the thumb jumps there first, then drags from it.
+                    if root.max-x > 0 && (self.mouse-x < root.h-travel * (-flick.content-x / root.max-x)
+                        || self.mouse-x > root.h-travel * (-flick.content-x / root.max-x) + root.h-thumb) {
+                        root.to-x(clamp((self.mouse-x - root.h-thumb / 2) / max(1px, root.h-travel), 0, 1) * root.max-x);
+                    }
+                    root.drag-start-x = self.mouse-x;
+                    root.drag-start-content = flick.content-x;
+                }
+            }
+            moved => {
+                if self.pressed && root.h-travel > 0 {
+                    root.to-x(-root.drag-start-content + (self.mouse-x - root.drag-start-x) / root.h-travel * root.max-x);
+                }
+            }
+        }
+    }
+}

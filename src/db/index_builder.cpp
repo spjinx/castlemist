@@ -90,6 +90,9 @@ struct EntryResult {
     std::vector<uint32_t> textures;
     std::vector<std::pair<uint32_t, uint32_t>> placements;
     std::vector<ManifestModelClue> manifest_models;
+    std::string fact_kind;                  // entry_facts (EntryClues::kind, width, height)
+    uint32_t fact_width = 0, fact_height = 0;
+    std::vector<ClueLink> links;            // entry_links (EntryClues::links)
     TextureInfo texture;  // type "texture": its decoded surface (texture_metadata, texture_mips)
 };
 
@@ -298,20 +301,26 @@ private:
 
 enum class ReadFailure { None, Io, Crc };
 
-/// The clue reader on one packfile (index_builder.h). Nothing it does can fail the build:
+/// The clue reader on one clue entry (index_builder.h). Nothing it does can fail the build:
 /// an exception, or rows over a cap, is ClueRead::Failed with no rows.
 void read_clues(const ClueReader& reader, const std::vector<uint8_t>& bytes, const json& tpl, EntryResult& r) {
     r.clue_read = true;
     try {
         EntryClues c;
-        reader(r.container, bytes, tpl, c);
+        reader(r.type, r.container, bytes, tpl, c);
         r.clue_status = c.status;
         if (c.status == ClueRead::Ok) {
             std::sort(c.textures.begin(), c.textures.end());
             c.textures.erase(std::unique(c.textures.begin(), c.textures.end()), c.textures.end());
             std::sort(c.placements.begin(), c.placements.end());
+            // One row per file (the table's key): the first tag a file is listed with.
+            std::sort(c.links.begin(), c.links.end());
+            c.links.erase(std::unique(c.links.begin(), c.links.end(),
+                                      [](const ClueLink& a, const ClueLink& b) { return a.file_id == b.file_id; }),
+                          c.links.end());
             if (c.textures.size() > kMaxClueTextures || c.placements.size() > kMaxCluePlacements ||
-                c.manifest_models.size() > kMaxClueManifestModels) {
+                c.manifest_models.size() > kMaxClueManifestModels || c.links.size() > kMaxClueLinks ||
+                c.kind.size() > kMaxClueKindBytes) {
                 r.clue_status = ClueRead::Failed;
                 return;
             }
@@ -326,12 +335,19 @@ void read_clues(const ClueReader& reader, const std::vector<uint8_t>& bytes, con
             r.textures = std::move(c.textures);
             r.placements = std::move(c.placements);
             r.manifest_models = std::move(c.manifest_models);
+            r.fact_kind = std::move(c.kind);
+            r.fact_width = c.width;
+            r.fact_height = c.height;
+            r.links = std::move(c.links);
         }
     } catch (...) {
         r.clue_status = ClueRead::Failed;
         r.textures.clear();
         r.placements.clear();
         r.manifest_models.clear();
+        r.fact_kind.clear();
+        r.fact_width = r.fact_height = 0;
+        r.links.clear();
     }
 }
 
@@ -387,7 +403,7 @@ ReadFailure process_entry(ArchiveReader& rd, const MftData& e, bool framed, uint
     classify(final_bytes, r);
     if (r.type == "texture") inspect_texture(final_bytes, r.texture);
     if (r.type == "packfile") parse_chunks(final_bytes, tpl, r);
-    if (clues && r.type == "packfile" && is_clue_container(r.container)) read_clues(*clues, final_bytes, tpl, r);
+    if (clues && is_clue_entry(r.type, r.container)) read_clues(*clues, final_bytes, tpl, r);
     return ReadFailure::None;
 }
 
@@ -1229,13 +1245,37 @@ bool verify_file_ids(Db& d, const Gw2Dat& dat) {
     return i == pairs.size() || d.fail(site, "the file ID mapping is incomplete", SQLITE_CORRUPT);
 }
 
+/// Which entries a clue reader covers.
+enum class ClueSet {
+    Models,    ///< MODL and mapc: clue revisions 1 and 2, before cmaC.
+    Manifest,  ///< ... and cmaC: revision 3.
+    Facts,     ///< Every is_clue_entry(): revision 4 on, and what this builder reads.
+};
+
+/// The clue entries of @p set as a condition on the entries row `e`. The Facts term is
+/// is_clue_entry() in SQL: keep the two the same.
+std::string clue_entries_sql(ClueSet set) {
+    switch (set) {
+    case ClueSet::Models: return "(e.type = 'packfile' AND e.container IN ('MODL','mapc'))";
+    case ClueSet::Manifest: return "(e.type = 'packfile' AND e.container IN ('MODL','mapc','cmaC'))";
+    case ClueSet::Facts: break;
+    }
+    return "((e.type = 'packfile' AND e.container IN ('MODL','mapc','cmaC','ASND','AFNT','txtm'))"
+           " OR e.type IN ('text','dds','png','jpeg','webp'))";
+}
+
+/// The set an index stamped with @p provenance answers for.
+ClueSet clue_set_of(const std::string& provenance, bool has_manifest_table) {
+    if (clue_revision_of(provenance) >= kFactsClueRevision) return ClueSet::Facts;
+    return has_manifest_table ? ClueSet::Manifest : ClueSet::Models;
+}
+
 bool count_uncovered_clues(Db& d, const std::string& provenance, int64_t& uncovered,
-                            bool has_manifest_table = true) {
+                            ClueSet set = ClueSet::Facts) {
     Stmt st;
     Binds b;
-    const std::string containers = has_manifest_table ? "('MODL','mapc','cmaC')" : "('MODL','mapc')";
-    if (!d.prepare(("SELECT COUNT(*) FROM entries e WHERE e.type = 'packfile' AND e.container IN " +
-                   containers + " AND NOT EXISTS (SELECT 1 FROM clue_reads r WHERE r.base_id = e.base_id "
+    if (!d.prepare(("SELECT COUNT(*) FROM entries e WHERE " + clue_entries_sql(set) +
+                   " AND NOT EXISTS (SELECT 1 FROM clue_reads r WHERE r.base_id = e.base_id "
                    "AND r.fingerprint = e.fingerprint AND r.provenance = ?)").c_str(),
                    st, "verify_clues"))
         return false;
@@ -1272,7 +1312,8 @@ bool count_uncovered_textures(Db& d, const std::string& revision, int64_t& uncov
     return true;
 }
 
-bool verify_candidate_schema(Db& d, bool clue_tables, bool has_manifest_table, bool texture_tables) {
+bool verify_candidate_schema(Db& d, bool clue_tables, bool has_manifest_table, bool texture_tables,
+                             bool fact_tables) {
     struct Table {
         const char* name;
         const char* columns;
@@ -1309,8 +1350,12 @@ bool verify_candidate_schema(Db& d, bool clue_tables, bool has_manifest_table, b
                              "fingerprint,provenance FROM texture_metadata LIMIT 0"},
         {"texture_mips", "SELECT base_id,level,width,height,flags,surface_bytes FROM texture_mips LIMIT 0"},
     };
+    static constexpr Table facts[] = {
+        {"entry_facts", "SELECT base_id,kind,width,height FROM entry_facts LIMIT 0"},
+        {"entry_links", "SELECT base_id,file_id,tag FROM entry_links LIMIT 0"},
+    };
     return verify(core) && (!clue_tables || verify(clues)) && (!has_manifest_table || verify(manifest)) &&
-           (!texture_tables || verify(textures));
+           (!texture_tables || verify(textures)) && (!fact_tables || verify(facts));
 }
 
 ProbeResult validate_candidate(const fs::path& p, const BuildTestHooks* hooks, const std::atomic<bool>* cancel,
@@ -1365,8 +1410,20 @@ ProbeResult validate_candidate(const fs::path& p, const BuildTestHooks* hooks, c
         out.why = "the index is missing manifest_models for its clue revision";
         return out;
     }
+    // Likewise the fact tables, from the clue revision that fills them.
+    const bool fact_tables = g.fact_tables;
+    int64_t has_fact_tables = 0;
+    if (fact_tables && !d.scalar_int("SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name IN "
+                                     "('entry_facts','entry_links')",
+                                     has_fact_tables, "candidate_schema"))
+        return failure();
+    if (fact_tables && has_fact_tables != 2) {
+        out.kind = Probe::Damaged;
+        out.why = "the index is missing entry_facts or entry_links for its clue revision";
+        return out;
+    }
     const bool texture_tables = !g.texture_tables.empty();
-    if (!verify_candidate_schema(d, g.clue_tables, has_manifest_table != 0, texture_tables) ||
+    if (!verify_candidate_schema(d, g.clue_tables, has_manifest_table != 0, texture_tables, fact_tables) ||
         !d.scalar(verify_rows ? "PRAGMA integrity_check(1)" : "PRAGMA quick_check(1)", integrity,
                   "candidate_integrity"))
         return failure();
@@ -1393,7 +1450,8 @@ ProbeResult validate_candidate(const fs::path& p, const BuildTestHooks* hooks, c
         };
         if (!verify_entries(d, dat, "verify_candidate", stopped, [] {}) || !verify_file_ids(d, dat)) return failure();
         int64_t uncovered = 0;
-        if (g.clue_tables && !count_uncovered_clues(d, g.clue_provenance, uncovered, has_manifest_table != 0))
+        if (g.clue_tables && !count_uncovered_clues(d, g.clue_provenance, uncovered,
+                                                    clue_set_of(g.clue_provenance, has_manifest_table != 0)))
             return failure();
         if (uncovered) {
             out.kind = Probe::Damaged;
@@ -1677,6 +1735,8 @@ BuildResult publish_working(const Paths& P, const std::string& dat_path, const B
 // creating the table on resume, or in the same transaction as copying the record.
 constexpr const char* kForgetManifestReads =
     "DELETE FROM main.clue_reads WHERE base_id IN (SELECT base_id FROM main.entries WHERE container='cmaC');";
+/// The same for the fact tables: without them no clue read stands, whatever it claims.
+constexpr const char* kForgetFactReads = "DELETE FROM main.clue_reads;";
 
 bool init_schema(Db& w) {
     if (!w.exec("CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT);"
@@ -1703,6 +1763,21 @@ bool init_schema(Db& w) {
                 " provenance TEXT);"
                 "CREATE TABLE IF NOT EXISTS model_textures(base_id INTEGER, texture_file_id INTEGER);"
                 "CREATE TABLE IF NOT EXISTS map_models(base_id INTEGER, model_file_id INTEGER, placements INTEGER);",
+                "schema"))
+        return false;
+    // The fact tables (index_builder.h, EntryClues::kind and links), clue rows like the
+    // rest. A working file from before them holds no clue_reads row of a revision that
+    // fills them unless the tables were lost: such rows cannot stand in for them.
+    int64_t fact_tables = 0;
+    if (!w.scalar_int("SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name IN "
+                      "('entry_facts','entry_links')",
+                      fact_tables, "schema") ||
+        (fact_tables != 2 && !w.exec(kForgetFactReads, "schema")) ||
+        !w.exec("CREATE TABLE IF NOT EXISTS entry_facts(base_id INTEGER PRIMARY KEY, kind TEXT, width INTEGER,"
+                " height INTEGER);"
+                "CREATE TABLE IF NOT EXISTS entry_links(base_id INTEGER, file_id INTEGER, tag INTEGER,"
+                " PRIMARY KEY(base_id, file_id)) WITHOUT ROWID;"
+                "CREATE INDEX IF NOT EXISTS ix_entry_links_file ON entry_links(file_id);",
                 "schema"))
         return false;
     int64_t manifest_table = 0;
@@ -1875,6 +1950,24 @@ void seed_working(Db& w, const fs::path& out) {
                             "seed");
         else if (ok)
             ok = probe.exec(kForgetManifestReads, "seed");
+        // The fact tables, when the published index has them. One that does not was
+        // read by a clue revision from before them, so its rows are all read again
+        // anyway (adopt_working()); if it claims otherwise its reads are forgotten.
+        int64_t fact_tables = 0;
+        if (ok && clue_tables == 3 && clue_fp == 2)
+            ok = probe.scalar_int("SELECT COUNT(*) FROM src.sqlite_master WHERE type='table' AND name IN "
+                                  "('entry_facts','entry_links')",
+                                  fact_tables, "seed");
+        if (ok && fact_tables == 2)
+            ok = probe.exec("INSERT INTO main.entry_facts(base_id,kind,width,height) "
+                            "SELECT base_id,kind,width,height FROM src.entry_facts;"
+                            "INSERT INTO main.entry_links(base_id,file_id,tag) "
+                            "SELECT base_id,file_id,tag FROM src.entry_links;",
+                            "seed");
+        else if (ok)
+            ok = probe.exec("DELETE FROM main.clue_reads WHERE provenance NOT LIKE 'r1:%' AND provenance NOT LIKE"
+                            " 'r2:%' AND provenance NOT LIKE 'r3:%';",
+                            "seed");
         // The texture tables, when the published index has them with their per-row
         // provenance (one from before, or from the first texture indexer, has not: its
         // texture entries are then read again, adopt_working()).
@@ -1973,7 +2066,7 @@ struct Adopted {
 std::string delete_rows_in(const char* temp_table) {
     std::string out;
     for (const char* t : {"entries", "chunks", "clue_reads", "model_textures", "map_models", "manifest_models",
-                          "texture_metadata", "texture_mips"})
+                          "entry_facts", "entry_links", "texture_metadata", "texture_mips"})
         out += std::string("DELETE FROM ") + t + " WHERE base_id IN (SELECT base_id FROM temp." + temp_table + ");";
     return out;
 }
@@ -1985,6 +2078,10 @@ std::string delete_rows_in(const char* temp_table) {
 constexpr const char* kSniffChangedRows =
     "INSERT OR IGNORE INTO temp.suspect SELECT base_id FROM entries "
     "WHERE error LIKE 'read:%' OR type IN ('binary','riff','exe','asnd')";
+
+constexpr const char* kVerticalTabChangedRows =
+    "INSERT OR IGNORE INTO temp.suspect SELECT base_id FROM entries "
+    "WHERE error LIKE 'read:%' OR type = 'binary'";
 
 /// Makes the working file's rows trustworthy for this build, then stamps it working --
 /// one transaction (review R20 #6, #12). Rows are reused only under a provenance that
@@ -2005,8 +2102,8 @@ bool adopt_working(Db& w, const ArchiveIdentity& id, const std::string& dat_path
         const RowReuse reuse = row_reuse(g.parser_version, want.parser);
         if (reuse == RowReuse::None) {
             if (!w.exec("DELETE FROM entries; DELETE FROM chunks; DELETE FROM clue_reads; DELETE FROM model_textures;"
-                        "DELETE FROM map_models; DELETE FROM manifest_models; DELETE FROM texture_metadata;"
-                        "DELETE FROM texture_mips;",
+                        "DELETE FROM map_models; DELETE FROM manifest_models; DELETE FROM entry_facts;"
+                        "DELETE FROM entry_links; DELETE FROM texture_metadata; DELETE FROM texture_mips;",
                         "adopt"))
                 return false;
             a.wiped = true;
@@ -2018,7 +2115,7 @@ bool adopt_working(Db& w, const ArchiveIdentity& id, const std::string& dat_path
             const std::string find =
                 reuse == RowReuse::Validated ? std::string(kSuspectRows) + kSniffChangedRows
                 : reuse == RowReuse::SniffOnly
-                    ? std::string(kSniffChangedRows)
+                    ? (g.parser_version == kVerticalTabParserFrom ? kVerticalTabChangedRows : kSniffChangedRows)
                     : std::string("INSERT OR IGNORE INTO temp.suspect SELECT base_id FROM entries WHERE error LIKE 'read:%'");
             if (!w.exec(find.c_str(), "adopt") || !w.exec(delete_rows_in("suspect").c_str(), "adopt") ||
                 !w.scalar_int("SELECT COUNT(*) FROM temp.suspect", n, "adopt") ||
@@ -2027,7 +2124,7 @@ bool adopt_working(Db& w, const ArchiveIdentity& id, const std::string& dat_path
             a.suspect = static_cast<size_t>(n);
             if (g.template_digest != want.tpl && !reresolve_variants(w, tpl, a.variants_changed)) return false;
         }
-        // Clue rows (index_builder.h): a MODL, mapc or cmaC entry this build can read clues
+        // Clue rows (index_builder.h): a clue entry (is_clue_entry()) this build can read clues
         // from but that has none (an index from before the tables, or rows written
         // without a reader or a template), whose clues were read from other bytes (a
         // builder that predates the tables re-read the entry), or whose clues another
@@ -2041,10 +2138,11 @@ bool adopt_working(Db& w, const ArchiveIdentity& id, const std::string& dat_path
             if (!w.exec("CREATE TEMP TABLE IF NOT EXISTS clue_redo(base_id INTEGER PRIMARY KEY);"
                         "DELETE FROM temp.clue_redo;",
                         "adopt") ||
-                !w.prepare("INSERT INTO temp.clue_redo SELECT e.base_id FROM entries e "
-                           "LEFT JOIN clue_reads r ON r.base_id = e.base_id "
-                           "WHERE e.type = 'packfile' AND e.container IN ('MODL','mapc','cmaC') AND (r.base_id IS NULL "
-                           "OR r.fingerprint IS NOT e.fingerprint OR r.provenance IS NOT ?)",
+                !w.prepare(("INSERT INTO temp.clue_redo SELECT e.base_id FROM entries e "
+                            "LEFT JOIN clue_reads r ON r.base_id = e.base_id WHERE " +
+                            clue_entries_sql(ClueSet::Facts) +
+                            " AND (r.base_id IS NULL OR r.fingerprint IS NOT e.fingerprint OR r.provenance IS NOT ?)")
+                               .c_str(),
                            find, "adopt"))
                 return false;
             b(sqlite3_bind_text(find.st, 1, want.clue.c_str(), -1, SQLITE_TRANSIENT));
@@ -2129,14 +2227,19 @@ bool complete_generation(Db& w, const Gw2Dat& dat, const ArchiveIdentity& id, co
         }
         // Clue rows past the end, orphaned, or of an entry that
         // a patch turned into something else.
-        if (!w.exec("DELETE FROM clue_reads WHERE base_id NOT IN (SELECT base_id FROM entries"
-                    " WHERE type = 'packfile' AND container IN ('MODL','mapc','cmaC'));"
-                    "DELETE FROM model_textures WHERE base_id NOT IN (SELECT base_id FROM entries"
-                    " WHERE type = 'packfile' AND container = 'MODL');"
-                    "DELETE FROM map_models WHERE base_id NOT IN (SELECT base_id FROM entries"
-                    " WHERE type = 'packfile' AND container = 'mapc');"
-                    "DELETE FROM manifest_models WHERE base_id NOT IN (SELECT base_id FROM entries"
-                    " WHERE type = 'packfile' AND container = 'cmaC');",
+        const std::string clue_entries = "(SELECT e.base_id FROM entries e WHERE " +
+                                         clue_entries_sql(ClueSet::Facts) + ")";
+        if (!w.exec(("DELETE FROM clue_reads WHERE base_id NOT IN " + clue_entries +
+                     ";DELETE FROM entry_facts WHERE base_id NOT IN " + clue_entries +
+                     ";DELETE FROM entry_links WHERE base_id NOT IN (SELECT base_id FROM entries"
+                     " WHERE type = 'packfile' AND container IN ('AFNT','txtm','MODL'));"
+                     "DELETE FROM model_textures WHERE base_id NOT IN (SELECT base_id FROM entries"
+                     " WHERE type = 'packfile' AND container = 'MODL');"
+                     "DELETE FROM map_models WHERE base_id NOT IN (SELECT base_id FROM entries"
+                     " WHERE type = 'packfile' AND container = 'mapc');"
+                     "DELETE FROM manifest_models WHERE base_id NOT IN (SELECT base_id FROM entries"
+                     " WHERE type = 'packfile' AND container = 'cmaC');")
+                        .c_str(),
                     "reconcile_clues"))
             return false;
         // Texture rows likewise: past the end, orphaned, or of an entry that is no
@@ -2241,7 +2344,8 @@ constexpr size_t kQueueBytes = 64u << 20;
 size_t payload_bytes(const EntryResult& r) {
     size_t n = sizeof(EntryResult) + r.magic.size() + r.type.size() + r.container.size() + r.error.size() +
                r.fingerprint.size() + r.file_ids.size() * sizeof(uint32_t) + r.textures.size() * sizeof(uint32_t) +
-               r.placements.size() * sizeof(r.placements[0]);
+               r.placements.size() * sizeof(r.placements[0]) + r.fact_kind.size() +
+               r.links.size() * sizeof(ClueLink);
     for (const ChunkInfo& c : r.chunks) n += sizeof(ChunkInfo) + c.fourcc.size() + c.variant.size();
     for (const auto& model : r.manifest_models) n += sizeof(model) + model.asset_path.size();
     n += r.texture.fourcc.size() + r.texture.error.size() + r.texture.mips.size() * sizeof(MipInfo);
@@ -2301,8 +2405,8 @@ struct RowWriter {
     const std::string clue_prov;     // Provenance::clue
     const std::string texture_prov;  // Provenance::texture
     Stmt ins_entry, del_chunks, ins_chunk;
-    Stmt del_clue_read, del_textures, del_placements, del_manifest_models;
-    Stmt ins_clue_read, ins_texture, ins_placement, ins_manifest_model;
+    Stmt del_clue_read, del_textures, del_placements, del_manifest_models, del_fact, del_links;
+    Stmt ins_clue_read, ins_texture, ins_placement, ins_manifest_model, ins_fact, ins_link;
     Stmt del_texture_meta, del_texture_mips, ins_texture_meta, ins_texture_mip;
     RowWriter(Db& db, std::string prov, std::string tex_prov)
         : w(db), clue_prov(std::move(prov)), texture_prov(std::move(tex_prov)) {}
@@ -2319,6 +2423,11 @@ struct RowWriter {
                w.prepare("DELETE FROM model_textures WHERE base_id=?", del_textures, "prepare") &&
                w.prepare("DELETE FROM map_models WHERE base_id=?", del_placements, "prepare") &&
                w.prepare("DELETE FROM manifest_models WHERE base_id=?", del_manifest_models, "prepare") &&
+               w.prepare("DELETE FROM entry_facts WHERE base_id=?", del_fact, "prepare") &&
+               w.prepare("DELETE FROM entry_links WHERE base_id=?", del_links, "prepare") &&
+               w.prepare("INSERT INTO entry_facts(base_id,kind,width,height) VALUES(?,?,?,?)", ins_fact,
+                         "prepare") &&
+               w.prepare("INSERT INTO entry_links(base_id,file_id,tag) VALUES(?,?,?)", ins_link, "prepare") &&
                w.prepare("INSERT INTO clue_reads(base_id,status,fingerprint,provenance) VALUES(?,?,?,?)",
                          ins_clue_read, "prepare") &&
                w.prepare("INSERT INTO model_textures(base_id,texture_file_id) VALUES(?,?)", ins_texture, "prepare") &&
@@ -2385,11 +2494,12 @@ struct RowWriter {
     /// (reconcile_clues). The clue_reads row (with
     /// its fingerprint and provenance) and the payload rows are written in one batch
     /// transaction; each insert is its own checked site ("insert_clue_read",
-    /// "insert_clue_texture", "insert_clue_placement", "insert_clue_manifest_model")
-    /// so the tests can fail between them.
+    /// "insert_clue_texture", "insert_clue_placement", "insert_clue_manifest_model",
+    /// "insert_clue_fact", "insert_clue_link") so the tests can fail between them.
     bool write_clues(const EntryResult& r) {
-        if (r.type != "packfile" || !is_clue_container(r.container)) return true;
-        for (Stmt* del : {&del_clue_read, &del_textures, &del_placements, &del_manifest_models}) {
+        if (!is_clue_entry(r.type, r.container)) return true;
+        for (Stmt* del : {&del_clue_read, &del_textures, &del_placements, &del_manifest_models, &del_fact,
+                          &del_links}) {
             sqlite3_reset(del->st);
             Binds d;
             d(sqlite3_bind_int64(del->st, 1, r.base_id));
@@ -2433,6 +2543,23 @@ struct RowWriter {
             b(sqlite3_bind_text(st, 5, model.asset_path.c_str(), -1, SQLITE_TRANSIENT));
             if (!w.bound(b, "bind_clues") || !w.done(ins_manifest_model, "insert_clue_manifest_model"))
                 return false;
+        }
+        if (!r.fact_kind.empty() || r.fact_width || r.fact_height) {
+            sqlite3_reset(ins_fact.st);
+            Binds b;
+            b(sqlite3_bind_int64(ins_fact.st, 1, r.base_id));
+            b(sqlite3_bind_text(ins_fact.st, 2, r.fact_kind.c_str(), -1, SQLITE_TRANSIENT));
+            b(sqlite3_bind_int64(ins_fact.st, 3, r.fact_width));
+            b(sqlite3_bind_int64(ins_fact.st, 4, r.fact_height));
+            if (!w.bound(b, "bind_clues") || !w.done(ins_fact, "insert_clue_fact")) return false;
+        }
+        for (const ClueLink& l : r.links) {
+            sqlite3_reset(ins_link.st);
+            Binds b;
+            b(sqlite3_bind_int64(ins_link.st, 1, r.base_id));
+            b(sqlite3_bind_int64(ins_link.st, 2, l.file_id));
+            b(sqlite3_bind_int64(ins_link.st, 3, l.tag));
+            if (!w.bound(b, "bind_clues") || !w.done(ins_link, "insert_clue_link")) return false;
         }
         return true;
     }
@@ -2560,7 +2687,14 @@ std::optional<std::string> index_destination_identity(const std::string& db_path
 }
 
 bool is_clue_container(const std::string& container) {
-    return container == "MODL" || container == "mapc" || container == "cmaC";
+    return container == "MODL" || container == "mapc" || container == "cmaC" || container == "ASND" ||
+           container == "AFNT" || container == "txtm";
+}
+
+// clue_entries_sql(ClueSet::Facts) is this in SQL: keep the two the same.
+bool is_clue_entry(const std::string& type, const std::string& container) {
+    if (type == "packfile") return is_clue_container(container);
+    return type == "text" || type == "dds" || type == "png" || type == "jpeg" || type == "webp";
 }
 
 BuildResult publish_index(const std::string& db_path, const std::string& dat_path, const std::string& generation_id,

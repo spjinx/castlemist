@@ -536,6 +536,36 @@ float4 PSMain(VSOut i) : SV_Target {
 }
 )";
 
+/// @brief In-game water's frame helpers (map-game-look-plan.md §7): one
+///        full-screen triangle (VSMain, no input layout). PSZeroAlpha (drawn
+///        with an alpha-only write mask) clears the frame's alpha before it is
+///        copied for the water shader's scene colour (role 36), whose alpha
+///        PS 3 reads as a stencil id: frac(a * 63.83) <= 0.5 lets the shore
+///        churn draw there (what the game writes into it is UNPROVEN; 0 lets
+///        it draw everywhere). PSLinearDepth resolves the D3D depth buffer to
+///        view depth / far (role 35), the quantity PS 3's refraction test and
+///        shore fade read (world_ingame.h game_water_linear_depth).
+inline constexpr const char* kWaterResolve = R"(
+cbuffer ResolveCB : register(b0) {
+    float uNear; float uFar; float2 _pad;
+};
+Texture2D<float> tDepth : register(t0);
+
+float4 VSMain(uint id : SV_VertexID) : SV_POSITION {
+    float2 t = float2((id << 1) & 2, id & 2);   // (0,0) (2,0) (0,2): covers the screen
+    return float4(t * float2(2.0, -2.0) + float2(-1.0, 1.0), 0.0, 1.0);
+}
+
+float4 PSZeroAlpha(float4 pos : SV_POSITION) : SV_Target {
+    return float4(0.0, 0.0, 0.0, 0.0);
+}
+
+float PSLinearDepth(float4 pos : SV_POSITION) : SV_Target {
+    float d = tDepth.Load(int3(int2(pos.xy), 0));
+    return uNear / (uFar - d * (uFar - uNear));
+}
+)";
+
 /// @brief The sky background (spec amendment "Shader view and sky"): one
 ///        full-screen triangle drawn first, no depth. Each pixel's NDC point
 ///        on the far plane goes through the camera's inverse view-projection
@@ -672,6 +702,39 @@ inline std::string foliage_source(bool textured) {
     body.insert(brace + 1, "\n    if (i.fade < bayer4x4(i.pos.xy)) discard;");
     return std::string(textured ? "#define FOLIAGE_TEXTURED 1\n" : "") + kFoliageHead + body;
 }
+
+/// @brief In-game animated props in the light pre-pass (map-game-look-plan.md
+///        §8): the main window's kNormalGBuffer VS (detail/shaders.h) with the
+///        game skinned VS's blend (four uint indices, four weights, not
+///        renormalised) over a palette of row-vector matrices pose * World,
+///        so a smooth-skinned submesh lays the normals its colour pass is lit
+///        by. Same CB at b0 (uMVP = ViewProjection here; uModel unused) and
+///        the same output as VSNrm, so kNormalGBuffer's PSNrm follows it.
+inline constexpr const char* kNormalGBufferSkin = R"(
+cbuffer CB : register(b0) {
+    row_major float4x4 uMVP; row_major float4x4 uModel;
+    float3 uLightDir; float uHasTex;
+    float4 _cbTint;
+    float4 _cbFlags;
+    float  _cbExposure; float _cbLightMode; float uCutout; float _cbPad;
+};
+cbuffer Bones : register(b1) { row_major float4x4 uBones[255]; };
+struct VIn  { float3 pos:POSITION; float3 nrm:NORMAL; float2 uv:TEXCOORD0; uint4 bi:BLENDINDICES; float4 bw:BLENDWEIGHT; };
+struct VOut { float4 pos:SV_POSITION; float3 wn:TEXCOORD0; float2 uv:TEXCOORD1; };
+VOut VSNrmSkin(VIn i){
+    VOut o;
+    float3 wp = 0, wn = 0;
+    [unroll] for (int k = 0; k < 4; ++k) {
+        float4x4 M = uBones[min(i.bi[k], 254u)];
+        wp += i.bw[k] * mul(float4(i.pos, 1.0), M).xyz;
+        wn += i.bw[k] * mul(float4(i.nrm, 0.0), M).xyz;
+    }
+    o.pos = mul(float4(wp, 1.0), uMVP);
+    o.wn  = normalize(wn + float3(0, 0, 1e-6));
+    o.uv  = i.uv;
+    return o;
+}
+)";
 
 /// @brief kPropSkinned's whole source: its VS, then kPropMat's PSMain
 ///        (textured) and kInstanced's PSMain as PSAo (the AO look), each

@@ -4,7 +4,10 @@
 #include "detail/app_state.h"
 #include "detail/index_build.h"
 #include "detail/map_window.h"
+#include "detail/model_view_input.h"
+#include "detail/shell_pane_theme.h"
 #include "detail/submesh_names.h"
+#include "detail/unity_export.h"
 
 #include "castlemist/core/text.h"
 
@@ -37,6 +40,8 @@ HMENU build_menu() {
     AppendMenuW(g_file_menu, MF_STRING, ID_FILE_EXPORT_VRCHAT_MODEL, L"Export for &VRChat (Model)...");
     AppendMenuW(g_file_menu, MF_STRING, ID_FILE_EXPORT_WORLD_MAP, L"Export &World (Map)...");
     AppendMenuW(g_file_menu, MF_STRING, ID_FILE_EXPORT_SKYBOX_MAP, L"Export S&kybox (Map)...");
+    AppendMenuW(g_file_menu, MF_STRING, ID_FILE_EXPORT_UNITY, L"Export to &Unity Project...");
+    AppendMenuW(g_file_menu, MF_STRING, ID_FILE_UNITY_PROJECT, L"Choose Unity Pro&ject...");
     AppendMenuW(g_file_menu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(g_file_menu, MF_STRING, ID_FILE_EXIT, L"E&xit");
     EnableMenuItem(g_file_menu, ID_FILE_EXPORT_COMPRESSED, MF_GRAYED | MF_DISABLED);
@@ -46,6 +51,7 @@ HMENU build_menu() {
     EnableMenuItem(g_file_menu, ID_FILE_EXPORT_VRCHAT_MODEL, MF_GRAYED | MF_DISABLED);
     EnableMenuItem(g_file_menu, ID_FILE_EXPORT_WORLD_MAP, MF_GRAYED | MF_DISABLED);
     EnableMenuItem(g_file_menu, ID_FILE_EXPORT_SKYBOX_MAP, MF_GRAYED | MF_DISABLED);
+    EnableMenuItem(g_file_menu, ID_FILE_EXPORT_UNITY, MF_GRAYED | MF_DISABLED);
 
     HMENU tools_menu = CreatePopupMenu();
     AppendMenuW(tools_menu, MF_STRING, ID_TOOLS_DECODE_LINK, L"&Decode Chat Link... ([&...])");
@@ -96,6 +102,7 @@ static void set_theme(HWND hwnd, ThemeMode mode, COLORREF accent = 0) {
     apply_theme(mode, accent);
     sync_theme_menu();
     refresh_theme(hwnd);
+    if (g_app && g_app->embedded) theme_embedded_pane(hwnd);
     save_theme_preference();
 }
 
@@ -342,7 +349,7 @@ LRESULT CALLBACK ModelWndProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam)
             break;
         }
         int notches = GET_WHEEL_DELTA_WPARAM(wparam) / WHEEL_DELTA;
-        castlemist::render::zoom(std::pow(0.9f, static_cast<float>(notches))); // wheel up -> closer
+        zoom_by_wheel(notches); // wheel up -> closer
         InvalidateRect(hwnd, nullptr, FALSE);
         return 0;
     }
@@ -370,10 +377,8 @@ LRESULT CALLBACK ModelWndProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam)
             InvalidateRect(hwnd, nullptr, FALSE);
         } else if (g_app != nullptr && g_app->model_dragging) {
             POINT cur{GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam)};
-            // Negate both deltas so the model follows the cursor (drag right ->
-            // spins right, drag down -> tilts down) instead of the inverted default.
-            castlemist::render::orbit(static_cast<float>(g_app->model_drag_last.x - cur.x) * 0.01f,
-                          static_cast<float>(g_app->model_drag_last.y - cur.y) * 0.01f);
+            // The model follows the cursor (model_view_input.h, shared with the tool previews).
+            orbit_by_drag(g_app->model_drag_last, cur);
             g_app->model_drag_last = cur;
             InvalidateRect(hwnd, nullptr, FALSE);
         } else if (g_app != nullptr && castlemist::render::gizmo_mode() != castlemist::render::GizmoMode::None) {
@@ -431,6 +436,10 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) 
     case WM_CREATE: {
         g_app = new AppState();
         g_app->hwnd_main = hwnd;
+        g_app->embedded = g_start_embedded;
+        // Embedded, the client is the preview pane alone: the info column takes a larger
+        // share of it than of the whole classic window.
+        if (g_app->embedded) g_app->info_width_ratio = 0.3;
 
         g_app->hwnd_search_edit =
             CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"", WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL, 0, 0, 0, 0, hwnd,
@@ -1280,12 +1289,18 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) 
             set_precomputed_name_guess(result->mft_index, std::move(result->name_guess),
                                        std::move(result->name_guess_tpl));
             apply_extracted_entry(result->mft_index, std::move(result->entry));
+            shell::Event applied{shell::EventKind::EntryApplied};
+            applied.mft_index = result->mft_index;
+            shell::notify(applied);
         } else {
             // No longer in flight (finish above), so opening this row again retries it.
             stop_video();
-            g_app->current_entry = ExtractedEntry{};
+            g_app->set_current_entry({});
             g_app->has_loaded_entry = false;
             set_export_enabled(false);
+            shell::Event applied{shell::EventKind::EntryApplied};
+            applied.mft_index = result->mft_index;
+            shell::notify(applied);
             MessageBoxA(hwnd, result->error_message.c_str(), "Extraction failed", MB_ICONWARNING);
         }
         return 0;
@@ -1376,6 +1391,12 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) 
         case ID_FILE_EXPORT_SKYBOX_MAP:
             do_export_skybox_map(hwnd);
             return 0;
+        case ID_FILE_EXPORT_UNITY:
+            do_export_unity(hwnd);
+            return 0;
+        case ID_FILE_UNITY_PROJECT:
+            choose_unity_project(hwnd);
+            return 0;
         case ID_FILE_EXIT:
             PostMessageW(hwnd, WM_CLOSE, 0, 0);
             return 0;
@@ -1405,10 +1426,10 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) 
             set_pimg_full_atlas(SendMessageW(g_app->hwnd_pimg_full, BM_GETCHECK, 0, 0) == BST_CHECKED);
             // Re-composite the atlas on screen: a cntc browser's selected asset, or the entry.
             if (g_app->dat_loaded && g_app->has_loaded_entry) {
-                if (g_app->current_entry.kind == PreviewKind::Content) {
+                if (g_app->current_entry().kind == PreviewKind::Content) {
                     if (g_app->content_sub_loaded && g_app->content_sub.is_pimg_atlas)
                         load_content_asset_fid(g_app->content_sub_fid);
-                } else if (g_app->current_entry.is_pimg_atlas) {
+                } else if (g_app->current_entry().is_pimg_atlas) {
                     on_entry_selected(g_app->current_mft_index);
                 }
             }
@@ -1678,7 +1699,7 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) 
                 if (sel >= 0 && sel != g_app->cinp_video_sel) {
                     std::wstring err = start_cinp_video(sel);
                     SetWindowTextW(g_app->hwnd_text_preview,
-                                   cinematic_info_text(g_app->current_entry, err).c_str());
+                                   cinematic_info_text(g_app->current_entry(), err).c_str());
                     relayout();
                 }
             }
@@ -1712,7 +1733,7 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) 
             set_texture_full_res(full);
             // Reload the current model so materials re-decode at the chosen resolution.
             if (g_app->dat_loaded && g_app->has_loaded_entry &&
-                g_app->current_entry.kind == PreviewKind::Model) {
+                g_app->current_entry().kind == PreviewKind::Model) {
                 on_entry_selected(g_app->current_mft_index);
             }
             return 0;
@@ -1845,9 +1866,15 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) 
         // The release-dating job reads the index and posts here: cancel it, wait briefly,
         // and free a result still queued (one still in a step is joined after the loop).
         stop_asset_ages();
-        delete g_app;
-        g_app = nullptr;
-        PostQuitMessage(0);
+        {
+            // Embedded in the browser shell, the shell's loop is the one to end: it does,
+            // then runs the same tail as the classic loop (shell_bridge.h, shutdown_core).
+            const bool embedded = g_app->embedded;
+            delete g_app;
+            g_app = nullptr;
+            if (embedded) shell::notify(shell::Event{shell::EventKind::CoreClosed});
+            else PostQuitMessage(0);
+        }
         return 0;
     default:
         break;

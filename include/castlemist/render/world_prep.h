@@ -46,6 +46,10 @@ struct WorldMaterialSettings {
     /// (rms |xy| 0.495 per sample, ~0.70 for the two-sample sum) then give an
     /// rms slope of 0.70 * 0.475 = 0.33, an ~18 degree tilt.
     float waterBumpStrengthScale = 0.02f;
+    /// In-game shading (map-game-look-plan.md §7): the water draws with its
+    /// preset's game material, reflection and refraction once that is ready.
+    /// Off: the Materials preset water, as before (for comparing the two).
+    bool inGameWater = true;
     /// castlemist's choice: colour textures decode sRGB to linear; the shaders
     /// gamma-encode (world_view_shaders.h:53).
     bool srgbColourTextures = true;
@@ -56,11 +60,11 @@ struct WorldMaterialSettings {
     /// instance per call: the map's instanced Materials pass draws the rest.
     float shaderRange = 6000;
     int shaderMaxInstances = 1500;
-    /// castlemist's choice (In-game shading, map-game-look-plan.md §3): the UI
-    /// thread's frame time (ms, CPU) the adaptive draw budget aims at; <= 0
-    /// turns the budget off (every candidate draws with its game shader).
-    /// Neither shaderRange nor shaderMaxInstances applies under In-game.
-    float inGameTargetMs = 16;
+    /// The map window's Fog toggle (on by default): off zeroes In-game's
+    /// game-shader fog uniforms (VSCalculateFog then weighs 0 everywhere) and
+    /// moves the Materials and Geometry looks' distance fog past any far plane.
+    /// Applies under every shading; the sky is drawn either way.
+    bool fog = true;
 };
 
 /// @brief The terrain and water textures of @p s, for the terrain-texture
@@ -132,6 +136,24 @@ struct WorldTerrainGameLoad {
     uint32_t amatFileId = 0;                    ///< a chunk's loResMaterial.materialFile
     std::shared_ptr<const GameMaterial> game;   ///< null = the trace failed
 };
+
+/// @brief The water preset's game material for WorldView::add_water_game_material
+///        (In-game shading): trace_water_game_material's positional trace.
+struct WorldWaterGameLoad {
+    uint32_t amatFileId = 0;                    ///< the preset's materialFilename
+    std::shared_ptr<const GameMaterial> game;   ///< null = the trace failed
+};
+
+/// @brief The water preset In-game shading draws, as the Materials water picks
+///        it: `environment.water[light.presetIndex]` (pairing UNPROVEN,
+///        gw2-world-materials.md §6) when the map has a water plane and the
+///        preset names a material; else null. No Direct3D; safe on any thread.
+const castlemist::model::Extractor::MapEnvWater* world_water_preset(const castlemist::world::WorldScene& s);
+
+/// @brief The textures the water's game material binds by position: the
+///        nonzero `textureFileIds` of world_water_preset, deduplicated, in
+///        order. Empty without that preset. No Direct3D; safe on any thread.
+std::vector<uint32_t> world_water_game_texture_ids(const castlemist::world::WorldScene& s);
 
 /// @brief The terrain AMATs In-game shading traces: each distinct
 ///        `materialFileId` (loResMaterial) of a resolved chunk with the most

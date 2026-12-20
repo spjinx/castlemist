@@ -7,7 +7,8 @@
         "VRC.Udon",
         "UdonSharp.Runtime",
         "UdonSharp.Lib",
-        "com.sylan.gmmenu"
+        "com.sylan.gmmenu",
+        "UnityEngine.UI"
     ],
     "includePlatforms": [],
     "excludePlatforms": [],

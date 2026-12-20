@@ -10,8 +10,11 @@ namespace {
 
 // PackCompositeV20 field offsets (packed structs; see the research note).
 constexpr size_t kRoot = 28;               // 12-byte PF header + 16-byte chunk header
+constexpr size_t kRootArmorColorIds = 0;
 constexpr size_t kRootBlitRects = 12;
+constexpr size_t kRootBoneScales = 24;
 constexpr size_t kRootRaceSexData = 36;
+constexpr size_t kRootConfigVersion = 48;
 constexpr size_t kBlitSetSize = 40;        // name w, size u32x2, rectIndex a, rectArray a
 constexpr size_t kRaceSize = 224;
 constexpr size_t kRaceNameToken = 8;
@@ -148,6 +151,44 @@ CompositeFileData read_file_data(Reader& r, size_t p) {
     return f;
 }
 
+// An array_ptr<PackCompositeBoneScaleV20> at @p at: physique / face presets, or the
+// root's shared bone scales. Morph weights have their own bounds state.
+std::vector<BoneScalePreset> read_presets(Reader& r, size_t at) {
+    std::vector<BoneScalePreset> out;
+    auto [n, p] = r.arr(at, 24);
+    for (uint32_t k = 0; k < n && r.ok; ++k) {
+        BoneScalePreset pre;
+        const size_t rec = p + 24 * k;
+        auto [ng, pg] = r.arr(rec, 24);
+        Reader morphs{r.d};
+        auto [nw, pw] = morphs.arr(rec + 12, kMorphWeightSize);
+        for (uint32_t m = 0; m < nw; ++m) {
+            const size_t e = pw + m * kMorphWeightSize;
+            pre.morph_weights.push_back({morphs.u64(e), morphs.f32(e + 8)});
+        }
+        for (uint32_t g = 0; g < ng && r.ok; ++g) {
+            BoneScaleGroup grp;
+            const size_t e = pg + 24 * g;
+            grp.token = r.u64(e);
+            grp.weight = r.f32(e + 8);
+            auto [ns, psub] = r.arr(e + 12, kBoneScaleSubSize);
+            for (uint32_t s2 = 0; s2 < ns && r.ok; ++s2) {
+                BoneScaleSub sub;
+                const size_t b = psub + kBoneScaleSubSize * s2;
+                sub.bone = r.u64(b);
+                sub.flag = r.u8(b + 8);
+                sub.max = r.f32(b + 9);
+                sub.min = r.f32(b + 13);
+                for (size_t f = 0; f < sub.values.size(); ++f) sub.values[f] = r.f32(b + 17 + 4 * f);
+                grp.subs.push_back(sub);
+            }
+            pre.groups.push_back(std::move(grp));
+        }
+        out.push_back(std::move(pre));
+    }
+    return out;
+}
+
 } // namespace
 
 const CompositeRace* Composite::race(std::string_view name) const {
@@ -174,6 +215,18 @@ std::optional<Composite> parse_composite(std::span<const uint8_t> d, std::string
     }
     Reader r{d};
     Composite c;
+    c.chunk_version = version;
+    c.config_version = r.u8(kRoot + kRootConfigVersion) | (unsigned{r.u8(kRoot + kRootConfigVersion + 1)} << 8);
+    {
+        // Overview-only fields: a broken one is left empty and never fails the parse.
+        Reader colors{d};
+        auto [ncol, pcol] = colors.arr(kRoot + kRootArmorColorIds, 4);
+        for (uint32_t k = 0; k < ncol && colors.ok; ++k) c.armor_color_ids.push_back(colors.u32(pcol + 4 * k));
+        if (!colors.ok) c.armor_color_ids.clear();
+        Reader shared{d};
+        c.bone_scales = read_presets(shared, kRoot + kRootBoneScales);
+        if (!shared.ok) c.bone_scales.clear();
+    }
 
     auto [nsets, psets] = r.arr(kRoot + kRootBlitRects, kBlitSetSize);
     for (uint32_t i = 0; i < nsets && r.ok; ++i) {
@@ -246,48 +299,14 @@ std::optional<Composite> parse_composite(std::span<const uint8_t> d, std::string
         for (uint32_t k = 0; k < ns && r.ok; ++k)
             race.skin_styles.push_back({r.u64(ps + 32 * k), r.u64(ps + 32 * k + 8), r.u64(ps + 32 * k + 16),
                                         r.u64(ps + 32 * k + 24)});
-        auto presets = [&](size_t field) {
-            std::vector<BoneScalePreset> out;
-            auto [n, p] = r.arr(q + field, 24);
-            for (uint32_t k = 0; k < n && r.ok; ++k) {
-                BoneScalePreset pre;
-                const size_t rec = p + 24 * k;
-                auto [ng, pg] = r.arr(rec, 24);
-                Reader morphs{d};
-                auto [nw, pw] = morphs.arr(rec + 12, kMorphWeightSize);
-                for (uint32_t m = 0; m < nw; ++m) {
-                    const size_t e = pw + m * kMorphWeightSize;
-                    pre.morph_weights.push_back({morphs.u64(e), morphs.f32(e + 8)});
-                }
-                for (uint32_t g = 0; g < ng && r.ok; ++g) {
-                    BoneScaleGroup grp;
-                    const size_t e = pg + 24 * g;
-                    grp.token = r.u64(e);
-                    grp.weight = r.f32(e + 8);
-                    auto [ns, psub] = r.arr(e + 12, kBoneScaleSubSize);
-                    for (uint32_t s2 = 0; s2 < ns && r.ok; ++s2) {
-                        BoneScaleSub sub;
-                        const size_t b = psub + kBoneScaleSubSize * s2;
-                        sub.bone = r.u64(b);
-                        sub.flag = r.u8(b + 8);
-                        sub.max = r.f32(b + 9);
-                        sub.min = r.f32(b + 13);
-                        for (size_t f = 0; f < sub.values.size(); ++f)
-                            sub.values[f] = r.f32(b + 17 + 4 * f);
-                        grp.subs.push_back(sub);
-                    }
-                    pre.groups.push_back(std::move(grp));
-                }
-                out.push_back(std::move(pre));
-            }
-            return out;
-        };
-        race.body_bone_scales = presets(kRaceBodyBoneScales);
-        race.face_bone_scales = presets(kRaceFaceBoneScales);
+        race.body_bone_scales = read_presets(r, q + kRaceBodyBoneScales);
+        race.face_bone_scales = read_presets(r, q + kRaceFaceBoneScales);
         auto [nfd, pfd] = r.arr(q + kRaceFileData, kFileDataSize);
         race.file_data.reserve(nfd);
+        race.file_data_entries.reserve(nfd);
         for (uint32_t k = 0; k < nfd && r.ok; ++k) {
             CompositeFileData f = read_file_data(r, pfd + k * kFileDataSize);
+            race.file_data_entries.push_back(f);
             race.file_data.emplace(f.token, f);
         }
         // Additive: a malformed variants table leaves `variants` empty and never fails the

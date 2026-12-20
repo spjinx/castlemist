@@ -2,12 +2,27 @@
 /// @brief Process entry point.
 ///
 /// Deliberately empty of logic: everything the application does lives in the
-/// `ui` layer, so the entry point is the one place that never needs changing.
+/// layers below, so the entry point only chooses the main window.
+///
+/// With the browser shell built in (CASTLEMIST_SLINT_SHELL, the default) the
+/// shell is the main window. The classic window still opens when it is asked for
+/// (`--classic`, CASTLEMIST_SHELL=classic, Help > Use the classic window next
+/// time) and for every GW2_* headless debug hook, which run in it unchanged.
 
 #include <windows.h>
 
 #include "castlemist/ui/application.h"
 
+#if defined(CASTLEMIST_HAVE_SLINT_SHELL)
+#include "castlemist/shell/application.h"
+#include "castlemist/ui/shell_bridge.h"
+#endif
+
 int WINAPI WinMain(HINSTANCE instance, HINSTANCE, LPSTR, int show_command) {
+#if defined(CASTLEMIST_HAVE_SLINT_SHELL)
+    namespace bridge = castlemist::ui::shell;
+    if (!bridge::headless_hook_requested() && !bridge::classic_requested())
+        return castlemist::shell::run(instance, show_command);
+#endif
     return castlemist::ui::run(instance, show_command);
 }

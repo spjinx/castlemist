@@ -5,6 +5,7 @@
 ///        glTF export doesn't look like castlemist's own preview.
 
 #include "detail/app_state.h"
+#include "detail/popup_host.h"
 
 #include "castlemist/ui/theme.h"
 
@@ -20,6 +21,8 @@ HWND g_uv_title = nullptr;
 HWND g_uv_close = nullptr;
 
 constexpr int kUvHeaderH = 36;
+static_assert(shell::uv_ctl::kClose == ID_UV_CLOSE);
+uint64_t g_uv_stamp = 0;  // bumped by uv_map_notify_changed: the shell's window redraws its plot
 
 // Cycled per submesh when "All submeshes" is selected -- distinct enough to
 // tell adjacent UV islands apart on the dark plot background.
@@ -42,8 +45,8 @@ std::vector<int> uv_valid_mesh_indices(const ModelPreview& model) {
 }
 
 const ModelPreview* uv_current_model() {
-    if (!g_app || g_app->current_entry.kind != PreviewKind::Model) return nullptr;
-    return g_app->current_entry.model.get();
+    if (!g_app || g_app->current_entry().kind != PreviewKind::Model) return nullptr;
+    return g_app->current_entry().model.get();
 }
 
 void uv_refresh_title() {
@@ -70,22 +73,16 @@ void uv_refresh_title() {
 // popup -- if open -- never shows a stale layout. A no-op when it isn't open.
 void uv_map_notify_changed() {
     if (!g_uv_wnd) return;
+    ++g_uv_stamp;
     uv_refresh_title();
     InvalidateRect(g_uv_wnd, nullptr, FALSE);
 }
 
-void uv_paint(HWND hwnd, HDC hdc) {
-    RECT rc;
-    GetClientRect(hwnd, &rc);
-    RECT plot = {0, kUvHeaderH, rc.right, rc.bottom};
+// Draws the plot into @p mem: @p rc is filled with the background and the layout is
+// fitted into @p plot. Shared by the classic window and the shell's (uv_map_image).
+void uv_paint_plot(HDC mem, RECT rc, RECT plot) {
     LONG plotW = std::max<LONG>(1, plot.right - plot.left);
     LONG plotH = std::max<LONG>(1, plot.bottom - plot.top);
-
-    // Double-buffer: this repaints on every resize tick, and drawing straight
-    // to the window DC flickers visibly at that rate.
-    HDC mem = CreateCompatibleDC(hdc);
-    HBITMAP bmp = CreateCompatibleBitmap(hdc, std::max<LONG>(1, rc.right), std::max<LONG>(1, rc.bottom));
-    HBITMAP oldBmp = static_cast<HBITMAP>(SelectObject(mem, bmp));
     FillRect(mem, &rc, theme_brush(kColBg));
 
     const ModelPreview* model = uv_current_model();
@@ -155,6 +152,19 @@ void uv_paint(HWND hwnd, HDC hdc) {
             DeleteObject(pen);
         }
     }
+}
+
+void uv_paint(HWND hwnd, HDC hdc) {
+    RECT rc;
+    GetClientRect(hwnd, &rc);
+    RECT plot = {0, kUvHeaderH, rc.right, rc.bottom};
+
+    // Double-buffer: this repaints on every resize tick, and drawing straight
+    // to the window DC flickers visibly at that rate.
+    HDC mem = CreateCompatibleDC(hdc);
+    HBITMAP bmp = CreateCompatibleBitmap(hdc, std::max<LONG>(1, rc.right), std::max<LONG>(1, rc.bottom));
+    HBITMAP oldBmp = static_cast<HBITMAP>(SelectObject(mem, bmp));
+    uv_paint_plot(mem, rc, plot);
 
     BitBlt(hdc, 0, 0, rc.right, rc.bottom, mem, 0, 0, SRCCOPY);
     SelectObject(mem, oldBmp);
@@ -197,6 +207,7 @@ LRESULT CALLBACK UvMapWndProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam)
     case WM_CLOSE: DestroyWindow(hwnd); return 0;
     case WM_DESTROY:
         g_uv_wnd = g_uv_title = g_uv_close = nullptr;
+        popup_gone(shell::Popup::UvMap);
         return 0;
     }
     return DefWindowProcW(hwnd, msg, wparam, lparam);
@@ -204,7 +215,7 @@ LRESULT CALLBACK UvMapWndProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam)
 
 void open_uv_map_viewer(HWND owner) {
     if (g_uv_wnd) { // already open -> just bring it forward and refresh
-        SetForegroundWindow(g_uv_wnd);
+        if (!present_in_shell(shell::Popup::UvMap, g_uv_wnd)) SetForegroundWindow(g_uv_wnd);
         uv_map_notify_changed();
         return;
     }
@@ -234,7 +245,55 @@ void open_uv_map_viewer(HWND owner) {
 
     uv_refresh_title();
     uv_relayout(g_uv_wnd);
+    // The browser shell draws this popup itself; this window then stays hidden, its model.
+    if (present_in_shell(shell::Popup::UvMap, g_uv_wnd)) return;
     ShowWindow(g_uv_wnd, SW_SHOW);
 }
+
+namespace shell {
+
+uint64_t uv_map_stamp() { return g_uv_stamp; }
+
+PopupImage uv_map_image(int width, int height) {
+    PopupImage img;
+    if (width < 1 || height < 1 || width > 8192 || height > 8192) return img;
+    BITMAPINFO bi{};
+    bi.bmiHeader.biSize = sizeof(bi.bmiHeader);
+    bi.bmiHeader.biWidth = width;
+    bi.bmiHeader.biHeight = -height;  // top-down
+    bi.bmiHeader.biPlanes = 1;
+    bi.bmiHeader.biBitCount = 32;
+    bi.bmiHeader.biCompression = BI_RGB;
+    void* bits = nullptr;
+    HDC screen = GetDC(nullptr);
+    HDC mem = CreateCompatibleDC(screen);
+    HBITMAP bmp = CreateDIBSection(screen, &bi, DIB_RGB_COLORS, &bits, nullptr, 0);
+    ReleaseDC(nullptr, screen);
+    if (!mem || !bmp || !bits) {
+        if (bmp) DeleteObject(bmp);
+        if (mem) DeleteDC(mem);
+        return img;
+    }
+    HGDIOBJ old = SelectObject(mem, bmp);
+    const RECT rc{0, 0, width, height};
+    uv_paint_plot(mem, rc, rc);
+    GdiFlush();
+    img.width = width;
+    img.height = height;
+    img.rgba.resize(static_cast<size_t>(width) * height * 4);
+    const auto* src = static_cast<const uint8_t*>(bits);
+    for (size_t i = 0; i < img.rgba.size(); i += 4) {  // BGRX -> RGBA
+        img.rgba[i] = src[i + 2];
+        img.rgba[i + 1] = src[i + 1];
+        img.rgba[i + 2] = src[i];
+        img.rgba[i + 3] = 255;
+    }
+    SelectObject(mem, old);
+    DeleteObject(bmp);
+    DeleteDC(mem);
+    return img;
+}
+
+} // namespace shell
 
 } // namespace castlemist::ui

@@ -18,7 +18,7 @@ void render_content_sub() {
     castlemist::texpanel::set_model(g_app->hwnd_tex_info, nullptr);
     if (e.is_image && !e.preview_pixels.empty()) {
         castlemist::gfx::set_texture(e.preview_dxgi_format, e.preview_width, e.preview_height,
-                            e.preview_pitch, e.preview_pixels.data());
+                            e.preview_pitch, e.preview_pixels.data(), e.preview_pixels.size());
     } else if (e.kind == PreviewKind::Model && e.model) {
         castlemist::render::set_model(*e.model);
         castlemist::render::set_mode(castlemist::render::RenderMode::Full);
@@ -74,7 +74,7 @@ std::wstring content_object_name(const ContentObject& o) {
 void refresh_content_names() {
     HWND cb = g_app->hwnd_content_child;
     if (!cb || !IsWindowVisible(cb)) return;
-    const auto& objs = g_app->current_entry.content_objects;
+    const auto& objs = g_app->current_entry().content_objects;
     const int rows = ListView_GetItemCount(cb);
     wchar_t cur[256];
     for (int r = 0; r < rows; ++r) {
@@ -119,7 +119,7 @@ void load_content_asset_fid(uint32_t fid) {
 // with the number of entries (objects) of that type. content_objects is already
 // sorted by (type, id), so equal types are contiguous. Row i <-> content_types[i].
 void populate_content_master() {
-    const auto& objs = g_app->current_entry.content_objects;
+    const auto& objs = g_app->current_entry().content_objects;
     g_app->content_types.clear();
     for (const auto& o : objs) {
         if (!g_app->content_types.empty() && g_app->content_types.back().first == o.type)
@@ -157,7 +157,7 @@ void on_content_master_select(int idx) {
     if (idx < 0 || idx >= static_cast<int>(g_app->content_types.size())) return;
     g_app->content_type_sel = idx;
     const uint32_t type = g_app->content_types[idx].first;
-    const auto& objs = g_app->current_entry.content_objects;
+    const auto& objs = g_app->current_entry().content_objects;
     HWND cb = g_app->hwnd_content_child;
     SendMessageW(cb, WM_SETREDRAW, FALSE, 0);
     ListView_DeleteAllItems(cb);
@@ -214,7 +214,7 @@ void on_content_master_select(int idx) {
 // The asset fileIds of the entry currently selected in the entries table, or empty.
 const std::vector<uint32_t>& selected_entry_assets() {
     static const std::vector<uint32_t> kEmpty;
-    const auto& objs = g_app->current_entry.content_objects;
+    const auto& objs = g_app->current_entry().content_objects;
     int oi = g_app->content_obj_sel;
     if (oi < 0 || oi >= static_cast<int>(objs.size())) return kEmpty;
     return objs[oi].assets;
@@ -224,7 +224,7 @@ const std::vector<uint32_t>& selected_entry_assets() {
 // its first asset. oi = index into content_objects (the entry row's lParam).
 // Selecting a different asset row re-renders that asset (see on_content_asset_select).
 void on_content_child_select(int oi) {
-    const auto& objs = g_app->current_entry.content_objects;
+    const auto& objs = g_app->current_entry().content_objects;
     if (oi < 0 || oi >= static_cast<int>(objs.size())) return;
     g_app->content_obj_sel = oi;
     refresh_entry_info();  // the info panel's "Game content" follows the selected object
@@ -310,7 +310,7 @@ int CALLBACK content_lv_compare(LPARAM l1, LPARAM l2, LPARAM lpctx) {
         if (c->col == 1) r = static_cast<long long>(A.second) - static_cast<long long>(B.second);
         else r = _wcsicmp(content_type_label(A.first).c_str(), content_type_label(B.first).c_str());
     } else if (c->list == 1) { // Entries: col0 = id, col1 = name, col2 = asset count
-        const auto& objs = g_app->current_entry.content_objects;
+        const auto& objs = g_app->current_entry().content_objects;
         if (l1 >= static_cast<LPARAM>(objs.size()) || l2 >= static_cast<LPARAM>(objs.size())) return 0;
         const auto& A = objs[l1];
         const auto& B = objs[l2];

@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.21)
 
 project(castlemist
-    VERSION     0.5.3
+    VERSION     0.6.0
     DESCRIPTION "Guild Wars 2 .dat explorer (Win32 + Direct3D 11)"
     LANGUAGES   C CXX
 )
@@ -67,6 +67,7 @@ endif()
 
 include(Layers)
 include(Externals)
+include(Brotli)     # the optional brotli decoder DLL for Chromium resource packs
 include(GateManifest)   # <build>/gate_config.json for the verification gates (docs/testing.md, "Verification gates")
 castlemist_gate_input(external_dir "${CASTLEMIST_EXTERNAL_DIR}")
 
@@ -245,11 +246,85 @@ castlemist_add_layer(ui     DEPS castlemist::render castlemist::db castlemist::e
 
 include(Resources)
 
+# -----------------------------------------------------------------------------
+# The browser shell (src/shell/): castlemist.exe's main window
+#
+# With the shell, castlemist.exe opens the Slint browser -- the categorised tree,
+# the list, the preview and the status bar. `castlemist.exe --classic` (or
+# CASTLEMIST_SHELL=classic, or Help > Use the classic window next time) still
+# opens the classic window, and so does every GW2_* headless debug hook. The
+# shell needs Rust to build (cmake/RustProbe.cmake says what exactly).
+#
+# CASTLEMIST_SLINT_SHELL is AUTO, ON or OFF:
+#   AUTO (default) builds the shell when cargo, rustc and the GNU Rust target are
+#        there; otherwise the classic window only, with a WARNING saying so and
+#        how to get the shell -- never a configure error;
+#   ON   builds the shell; without Rust the configure stops with what to install;
+#   OFF  builds the classic window only; nothing is fetched, no Rust is needed.
+# CASTLEMIST_SHELL_BUILT says which one this build tree got.
+# -----------------------------------------------------------------------------
+set(CASTLEMIST_SLINT_SHELL AUTO CACHE STRING
+    "Build the Slint browser shell: AUTO (when Rust is installed), ON (Rust required) or OFF (classic window only)")
+set_property(CACHE CASTLEMIST_SLINT_SHELL PROPERTY STRINGS AUTO ON OFF)
+string(TOUPPER "${CASTLEMIST_SLINT_SHELL}" _cm_shell_mode)
+if (_cm_shell_mode STREQUAL "AUTO")
+    include(RustProbe)
+    castlemist_probe_rust(_cm_rust_ok _cm_rust_why)
+    if (_cm_rust_ok)
+        set(CASTLEMIST_SHELL_BUILT ON)
+        message(STATUS "Browser shell: ON (CASTLEMIST_SLINT_SHELL=AUTO found Rust)")
+    else()
+        set(CASTLEMIST_SHELL_BUILT OFF)
+        message(WARNING
+            "Browser shell: OFF -- CASTLEMIST_SLINT_SHELL=AUTO did not find Rust, so castlemist.exe is the "
+            "classic window only. ${_cm_rust_why} Then configure again (or pass -DCASTLEMIST_SLINT_SHELL=ON "
+            "to make a missing Rust an error).")
+    endif()
+elseif (_cm_shell_mode MATCHES "^(ON|TRUE|YES|Y|1)$")
+    set(CASTLEMIST_SHELL_BUILT ON)
+    message(STATUS "Browser shell: ON (CASTLEMIST_SLINT_SHELL=ON)")
+elseif (_cm_shell_mode MATCHES "^(OFF|FALSE|NO|N|0)$")
+    set(CASTLEMIST_SHELL_BUILT OFF)
+    message(STATUS "Browser shell: OFF (CASTLEMIST_SLINT_SHELL=OFF): the classic window only")
+else()
+    message(FATAL_ERROR "CASTLEMIST_SLINT_SHELL is '${CASTLEMIST_SLINT_SHELL}': use AUTO, ON or OFF.")
+endif()
+if (CASTLEMIST_SHELL_BUILT)
+    include(Slint)
+    # The shell sits on top of ui and reaches the classic application only through
+    # castlemist/ui/shell_*.h.
+    castlemist_add_layer(shell STATIC DEPS castlemist::ui Slint::Slint ext::stb)
+    slint_target_sources(castlemist_shell src/shell/ui/shell.slint EDITION 1.19)
+    # The tool windows, in a namespace of their own: both files export Theme.
+    slint_target_sources(castlemist_shell src/shell/ui/tools.slint NAMESPACE cmtools EDITION 1.19)
+    # The shell's tool windows (src/shell/shell_tools.h), each in a namespace of its own.
+    slint_target_sources(castlemist_shell src/shell/ui/map_window_ui.slint NAMESPACE castlemist_map_ui EDITION 1.19)
+    slint_target_sources(castlemist_shell src/shell/ui/particle_viewer_ui.slint NAMESPACE castlemist_fx_ui EDITION 1.19)
+endif()
+
 file(GLOB_RECURSE APP_SRCS CONFIGURE_DEPENDS "${PROJECT_SOURCE_DIR}/src/app/*.cpp")
 add_executable(castlemist WIN32 ${APP_SRCS} ${CASTLEMIST_RES_OBJ})
 target_link_libraries(castlemist PRIVATE castlemist::ui)
 target_include_directories(castlemist PRIVATE "${PROJECT_SOURCE_DIR}/src/app")
+if (CASTLEMIST_SHELL_BUILT)
+    target_link_libraries(castlemist PRIVATE castlemist::shell)
+    target_compile_definitions(castlemist PRIVATE CASTLEMIST_HAVE_SLINT_SHELL=1)
+    castlemist_slint_runtime(castlemist)
+endif()
 castlemist_link_runtime(castlemist)
+castlemist_brotli_runtime(castlemist)
+
+# The Slint prototype the shell grew from (proto/slint/). Off by default: nothing
+# depends on it. It shares the shell's Slint (cmake/Slint.cmake).
+option(CASTLEMIST_PROTO_SLINT "Build cm_proto_slint, the Slint browser-shell prototype (fetches Slint, needs Rust)" OFF)
+if (CASTLEMIST_PROTO_SLINT)
+    add_subdirectory(proto/slint)
+endif()
+# The GPU-renderer repro (proto/slint-d3d-repro/): a Slint window plus one native
+# D3D11 child, the smallest case of the shell's embedded 3D view.
+if (CASTLEMIST_SHELL_BUILT)
+    add_subdirectory(proto/slint-d3d-repro)
+endif()
 
 # -----------------------------------------------------------------------------
 # Tests and documentation
@@ -274,3 +349,6 @@ endif()
 if (CASTLEMIST_BUILD_DOCS)
     include(Docs)
 endif()
+
+# Unity Package Manager tarballs of tools/unity (not in the default build).
+include(UnityPackages)

@@ -24,7 +24,7 @@ This is research only: no shader, C#, C++ or Unity asset was changed. Inputs:
 - `docs/research/gw2-mount-shaders.md`: the worked example (the nian warclaw), whose method and engine-input
   table this doc reuses. Its sections 1-6 (1875310, 2344197, 2069382, 2109997, 1913772, 2069688) are not
   repeated here; the family sections point to them.
-- The über-shader as it stands in `C:\UnityProjects\AV2024_Unity2022_Jan25\Assets\Castlemist\Shaders\` (ahead
+- The über-shader as it stands in a working Unity project's `Assets\Castlemist\Shaders\` (ahead
   of the repo copy): `GW2.shader` + `GW2Core.cginc` (meshes, **55 of 64** texture properties used),
   `GW2 Particle.shader` + `GW2Particle.cginc` (particles, 10 texture properties), `GW2 Distort.shader` (7).
 

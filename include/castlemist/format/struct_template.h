@@ -28,6 +28,11 @@ std::shared_ptr<const nlohmann::json> get();
 /// the load itself is still serialized by the same mutex as load_from_file().
 std::shared_ptr<const nlohmann::json> get_or_auto_load();
 
+/// True when a template is loaded, or when get_or_auto_load() would find one on
+/// disk. Only checks that a file exists: never parses, so it is cheap on the UI
+/// thread. The load itself may still fail later.
+bool available();
+
 /// Where the active template was loaded from, or empty if none is loaded. The
 /// index builder needs the path rather than the parsed JSON, because it runs the
 /// parse itself on a worker thread.

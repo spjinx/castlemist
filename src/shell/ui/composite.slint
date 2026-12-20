@@ -1,0 +1,1005 @@
+// The composite data viewer: the character Composite (cmpc), how GW2 puts player
+// characters and humanoid NPCs together.
+//
+// Left: "Overview" and every race and sex with its part and variant counts. The
+// overview says what the file is and draws each texture atlas layout as labelled
+// rects. A race shows three tabs: Overview (its facts, faces, hair styles, ears,
+// beards, body styles, skin patterns and animation overrides), Parts (every part
+// with its slot, mesh, texture, normal map and dye masks; a click draws the part
+// below) and Variants (the NPC looks and their components). Every file id opens its
+// file; every part name shows that part.
+//
+// Everything shown comes from the CompositeView global, which C++ fills
+// (src/shell/shell_composite.cpp over castlemist/ui/shell_composite.h); every click
+// goes back through its callbacks. The card takes the whole preview body: the native
+// pane is hidden for this viewer, so nothing here is drawn over a native surface.
+// The part preview's two pictures are image viewer slots (image_view.slint).
+
+import { ListView } from "std-widgets.slint";
+import { Theme, Glyph } from "theme.slint";
+import { ScrollThumb, SearchBox } from "widgets.slint";
+import { ImageViewer } from "image_view.slint";
+
+export struct CompositeCell {
+    text: string,
+    sub: string,        // a pair's or a fact's second column
+    kind: int,          // 0 text, 1 file id (value), 2 part (value = its row), 3 muted
+    value: int,
+    tip: string,
+}
+
+export struct CompositeSection {
+    kind: int,          // 1 facts, 2 chips, 3 table, 4 pairs
+    title: string,
+    count: string,
+    columns: [string],  // a table's headings
+    cells: [CompositeCell],
+    note: string,
+    first-w: int,       // a table's first column, px
+    col-w: int,         // its other columns, px
+}
+
+export struct CompositeRectItem {
+    x: float,           // 0..1 of the atlas
+    y: float,
+    w: float,
+    h: float,
+    label: string,
+    tip: string,
+}
+
+export struct CompositeAtlasItem {
+    name: string,
+    facts: string,      // "1024 × 1024 · 18 rects"
+    rects: [CompositeRectItem],
+}
+
+export struct CompositeRaceItem {
+    name: string,
+    counts: string,     // "3,879 parts · 322 variants"
+}
+
+export struct CompositePartItem {
+    name: string,
+    slot: string,       // "11 helm"
+    mesh: int,          // 0 none
+    overlap: int,
+    texture: int,
+    normal: int,
+    dye1: int,
+    dye2: int,
+    dye3: int,
+    dye4: int,
+    repeat: bool,       // another entry carries the same name
+    tip: string,
+}
+
+export struct CompositeVariantItem {
+    name: string,
+    components: string,
+    preset: string,
+    skin: string,
+    names: string,
+}
+
+export global CompositeView {
+    in property <bool> loading;
+    in property <string> error;
+
+    // ---- the file's overview ----
+    in property <string> summary;
+    in property <[CompositeAtlasItem]> atlases;
+    in property <string> atlas-note;
+
+    // ---- the races ----
+    in property <[CompositeRaceItem]> races;
+    in property <string> races-title;           // "29 RACES AND SEXES"
+    in-out property <int> current-race: -1;     // -1: the overview
+    in-out property <length> race-scroll-y;
+
+    // ---- a race ----
+    in property <string> race-title;
+    in-out property <int> tab: 0;               // 0 overview, 1 parts, 2 variants
+    in property <string> parts-tab;             // "Parts (3,879)"
+    in property <string> variants-tab;
+    in-out property <string> filter;
+    in property <string> filter-count;          // "12 of 3,879 parts"
+    in property <[CompositeSection]> sections;
+    in-out property <length> overview-scroll-y;
+    in property <[CompositePartItem]> parts;
+    in-out property <int> current-part: -1;
+    in-out property <length> parts-scroll-y;
+    in property <[CompositeVariantItem]> variants;
+    in-out property <int> current-variant: -1;
+    in-out property <length> variants-scroll-y;
+    in property <[CompositeSection]> variant-detail;
+    in-out property <length> detail-scroll-y;
+
+    // ---- the part preview ----
+    in property <bool> has-preview;
+    in property <bool> preview-loading;
+    in property <string> preview-title;         // "aconehatih · 11 helm"
+    in property <string> preview-mesh-note;
+    in property <string> preview-texture-note;
+    in property <string> preview-error;
+    in property <int> mesh-slot;
+    in property <int> texture-slot;
+
+    // What the pointer is on.
+    in-out property <string> hint;
+
+    callback race-clicked(int);                 // -1: the overview
+    callback race-moved(int);                   // by the keys: opens once it rests
+    callback tab-selected(int);
+    callback filter-edited(string);
+    callback part-clicked(int);
+    callback part-moved(int);                   // by the keys: drawn once it rests
+    callback variant-clicked(int);
+    callback open-file(int);
+    callback show-part(int);                    // a part of the race on show, by its row in doc.parts
+}
+
+// ------------------------------------------------------------- primitives --
+
+component CmTab inherits Rectangle {
+    in property <string> label;
+    in property <bool> current;
+    callback clicked();
+    height: 28px;
+    width: t.preferred-width + 20px;
+    border-radius: 6px;
+    background: root.current ? Theme.raised : touch.has-hover ? Theme.hover : transparent;
+    border-width: root.current ? 1px : 0px;
+    border-color: Theme.hairline;
+    accessible-role: tab;
+    accessible-label: root.label;
+    accessible-item-selected: root.current;
+    accessible-action-default => { root.clicked(); }
+    t := Text {
+        text: root.label;
+        color: root.current || touch.has-hover ? Theme.text : Theme.muted;
+        font-size: Theme.body;
+        font-weight: root.current ? 600 : 400;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+    touch := TouchArea { clicked => { root.clicked(); } }
+}
+
+// A file id that opens its file, a part that shows itself, or plain text.
+component Cell inherits Rectangle {
+    in property <CompositeCell> cell;
+    in property <string> shown: root.cell.text;
+    in property <bool> mono: true;
+    in property <bool> chip: false;             // a part drawn as a chip
+    property <bool> live: root.cell.kind == 1 || root.cell.kind == 2;
+    background: root.chip && root.cell.kind == 2 ? (touch.has-hover ? Theme.accent.with-alpha(0.22) : Theme.raised)
+        : root.chip ? Theme.raised.with-alpha(0.5) : transparent;
+    border-radius: root.chip ? 9px : 0px;
+    border-width: root.chip ? 1px : 0px;
+    border-color: root.chip && root.cell.kind == 2 ? Theme.hairline.brighter(30%) : Theme.hairline;
+    accessible-role: button;
+    accessible-enabled: root.live;
+    accessible-label: root.shown;
+    accessible-action-default => { touch.clicked(); }
+    Text {
+        x: root.chip ? 8px : 0px;
+        width: parent.width - (root.chip ? 16px : 0px);
+        text: root.shown;
+        color: root.cell.kind == 1 ? (touch.has-hover ? Theme.accent.brighter(30%) : Theme.accent)
+            : root.cell.kind == 2 ? (root.chip ? Theme.text : (touch.has-hover ? Theme.accent.brighter(30%) : Theme.accent))
+            : root.cell.kind == 3 ? Theme.muted : Theme.text;
+        font-size: Theme.small;
+        font-family: root.mono ? "Consolas" : Theme.font;
+        horizontal-alignment: root.chip ? center : left;
+        vertical-alignment: center;
+        overflow: elide;
+    }
+    touch := TouchArea {
+        enabled: root.live || root.cell.tip != "";
+        mouse-cursor: root.live ? MouseCursor.pointer : MouseCursor.default;
+        clicked => {
+            if root.cell.kind == 1 { CompositeView.open-file(root.cell.value); }
+            if root.cell.kind == 2 { CompositeView.show-part(root.cell.value); }
+        }
+        changed has-hover => { CompositeView.hint = self.has-hover ? root.cell.tip : ""; }
+    }
+}
+
+// One overview section: a title with its count, then facts, chips, a table or pairs.
+component Section inherits Rectangle {
+    in property <CompositeSection> section;
+    property <length> chip-w: 116px;
+    property <length> pair-w: 236px;
+    property <int> chip-cols: max(1, floor(root.width / root.chip-w));
+    property <int> pair-cols: max(1, floor(root.width / root.pair-w));
+    property <int> table-cols: max(1, root.section.columns.length);
+    property <length> row-h: root.section.kind == 2 ? 26px : 24px;
+    property <int> rows: root.section.kind == 1 ? root.section.cells.length
+        : root.section.kind == 2 ? ceil(root.section.cells.length / root.chip-cols)
+        : root.section.kind == 3 ? ceil(root.section.cells.length / root.table-cols)
+        : ceil(root.section.cells.length / root.pair-cols);
+    property <length> head-h: root.section.kind == 3 ? 22px : 0px;
+    property <length> note-h: root.section.note == "" ? 0px : note.preferred-height + 6px;
+    height: 26px + root.head-h + root.rows * root.row-h + root.note-h + 12px;
+
+    HorizontalLayout {
+        y: 0;
+        height: 26px;
+        spacing: 6px;
+        alignment: start;
+        Text {
+            text: root.section.title;
+            color: Theme.text;
+            font-size: Theme.body;
+            font-weight: 600;
+            vertical-alignment: center;
+        }
+        Text {
+            text: root.section.count;
+            color: Theme.muted;
+            font-size: Theme.small;
+            vertical-alignment: center;
+        }
+    }
+    // A table's headings.
+    if root.section.kind == 3 : Rectangle {
+        y: 26px;
+        height: 22px;
+        for col[c] in root.section.columns : Text {
+            x: c == 0 ? 0px : root.section.first-w * 1px + (c - 1) * root.section.col-w * 1px;
+            width: c == 0 ? root.section.first-w * 1px : root.section.col-w * 1px;
+            height: 22px;
+            text: col;
+            color: Theme.muted;
+            font-size: 11px;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+        Rectangle {
+            y: parent.height - 1px;
+            height: 1px;
+            width: min(root.width, root.section.first-w * 1px + (root.table-cols - 1) * root.section.col-w * 1px);
+            x: 0;
+            background: Theme.hairline;
+        }
+    }
+    Rectangle {
+        y: 26px + root.head-h;
+        height: root.rows * root.row-h;
+        for cell[i] in root.section.cells : Rectangle {
+            property <int> cc: root.section.kind == 2 ? mod(i, root.chip-cols)
+                : root.section.kind == 3 ? mod(i, root.table-cols)
+                : root.section.kind == 4 ? mod(i, root.pair-cols) : 0;
+            property <int> rr: root.section.kind == 2 ? floor(i / root.chip-cols)
+                : root.section.kind == 3 ? floor(i / root.table-cols)
+                : root.section.kind == 4 ? floor(i / root.pair-cols) : i;
+            x: root.section.kind == 2 ? self.cc * root.chip-w
+                : root.section.kind == 3 ? (self.cc == 0 ? 0px : root.section.first-w * 1px + (self.cc - 1) * root.section.col-w * 1px)
+                : root.section.kind == 4 ? self.cc * root.pair-w : 0px;
+            y: self.rr * root.row-h;
+            width: root.section.kind == 2 ? root.chip-w - 6px
+                : root.section.kind == 3 ? (self.cc == 0 ? root.section.first-w * 1px : root.section.col-w * 1px) - 6px
+                : root.section.kind == 4 ? root.pair-w - 16px : root.width;
+            height: root.row-h;
+            // Facts: the label, then its value.
+            if root.section.kind == 1 : HorizontalLayout {
+                spacing: 8px;
+                Text {
+                    width: 120px;
+                    text: cell.text;
+                    color: Theme.muted;
+                    font-size: Theme.small;
+                    vertical-alignment: center;
+                }
+                Cell {
+                    horizontal-stretch: 1;
+                    cell: cell;
+                    shown: cell.sub;
+                    mono: cell.kind == 1;
+                }
+            }
+            if root.section.kind == 2 : Cell {
+                y: 2px;
+                height: parent.height - 4px;
+                cell: cell;
+                chip: true;
+            }
+            if root.section.kind == 3 : Cell {
+                cell: cell;
+            }
+            // Pairs: the name, then its file id at the right.
+            if root.section.kind == 4 : HorizontalLayout {
+                spacing: 8px;
+                Text {
+                    horizontal-stretch: 1;
+                    text: cell.text;
+                    color: Theme.text;
+                    font-size: Theme.small;
+                    font-family: "Consolas";
+                    vertical-alignment: center;
+                    overflow: elide;
+                }
+                Cell {
+                    width: 72px;
+                    cell: cell;
+                    shown: cell.sub;
+                }
+            }
+        }
+    }
+    note := Text {
+        y: 26px + root.head-h + root.rows * root.row-h + 4px;
+        width: root.width;
+        visible: root.section.note != "";
+        text: root.section.note;
+        color: Theme.muted;
+        font-size: 11px;
+        wrap: word-wrap;
+    }
+}
+
+// A scrolled column of sections.
+component Sections inherits Rectangle {
+    in property <[CompositeSection]> sections;
+    in-out property <length> scroll-y;
+    flick := Flickable {
+        content-y <=> root.scroll-y;
+        content-height: col.preferred-height;
+        col := VerticalLayout {
+            width: flick.width;
+            padding: 16px;
+            padding-right: 20px;
+            spacing: 4px;
+            for s in root.sections : Section { section: s; }
+        }
+    }
+    ScrollThumb {
+        x: parent.width - self.width - 1px;
+        height: parent.height;
+        content-y <=> flick.content-y;
+        content-height: flick.content-height;
+        visible-height: flick.height;
+    }
+}
+
+// One texture atlas layout: its rects drawn to scale and numbered.
+component AtlasCard inherits Rectangle {
+    in property <CompositeAtlasItem> atlas;
+    in property <length> side: 224px;
+    property <string> hover;
+    width: root.side;
+    height: root.side + 42px;
+    Rectangle {
+        width: root.side;
+        height: root.side;
+        y: 0;
+        background: Theme.panel;
+        border-width: 1px;
+        border-color: Theme.hairline;
+        for r in root.atlas.rects : Rectangle {
+            x: r.x * root.side;
+            y: r.y * root.side;
+            width: r.w * root.side;
+            height: r.h * root.side;
+            background: area.has-hover ? Theme.accent.with-alpha(0.38) : Theme.accent.with-alpha(0.12);
+            border-width: 1px;
+            border-color: Theme.accent.with-alpha(0.75);
+            Text {
+                x: 3px;
+                y: 2px;
+                text: r.label;
+                color: Theme.text;
+                font-size: 9px;
+                font-family: "Consolas";
+            }
+            area := TouchArea {
+                changed has-hover => {
+                    if self.has-hover { root.hover = r.tip; } else if root.hover == r.tip { root.hover = ""; }
+                }
+            }
+        }
+    }
+    Text {
+        y: root.side + 6px;
+        width: root.side;
+        text: root.atlas.name;
+        color: Theme.text;
+        font-size: Theme.body;
+        font-weight: 600;
+        overflow: elide;
+    }
+    Text {
+        y: root.side + 24px;
+        width: root.side;
+        text: root.hover != "" ? root.hover : root.atlas.facts;
+        color: root.hover != "" ? Theme.text : Theme.muted;
+        font-size: 11px;
+        overflow: elide;
+    }
+}
+
+// The file's overview: what it is, and every atlas layout.
+component FileOverview inherits Rectangle {
+    property <length> card: 236px;
+    property <int> cols: max(1, floor((root.width - 36px) / root.card));
+    flick := Flickable {
+        content-y <=> CompositeView.overview-scroll-y;
+        content-height: col.preferred-height;
+        col := VerticalLayout {
+            width: flick.width;
+            padding: 20px;
+            padding-right: 24px;
+            spacing: 10px;
+            Text {
+                text: "Character composition";
+                color: Theme.text;
+                font-size: 18px;
+                font-weight: 600;
+            }
+            Text {
+                text: CompositeView.summary;
+                color: Theme.muted;
+                font-size: Theme.body;
+                wrap: word-wrap;
+            }
+            Rectangle { height: 6px; }
+            Text {
+                text: "Texture atlas layouts";
+                color: Theme.text;
+                font-size: Theme.title;
+                font-weight: 600;
+            }
+            Text {
+                text: CompositeView.atlas-note;
+                color: Theme.muted;
+                font-size: Theme.small;
+                wrap: word-wrap;
+            }
+            Rectangle {
+                height: ceil(CompositeView.atlases.length / root.cols) * (224px + 42px + 14px);
+                for a[i] in CompositeView.atlases : AtlasCard {
+                    x: mod(i, root.cols) * root.card;
+                    y: floor(i / root.cols) * (224px + 42px + 14px);
+                    atlas: a;
+                }
+            }
+        }
+    }
+    ScrollThumb {
+        x: parent.width - self.width - 1px;
+        height: parent.height;
+        content-y <=> flick.content-y;
+        content-height: flick.content-height;
+        visible-height: flick.height;
+    }
+}
+
+// The race list on the left, with "Overview" above it.
+component RaceList inherits Rectangle {
+    property <length> row-h: 46px;
+    property <int> page: max(1, floor(list.visible-height / root.row-h) - 1);
+    background: Theme.panel;
+    function move-to(row: int) {
+        if CompositeView.races.length == 0 { return; }
+        CompositeView.current-race = clamp(row, -1, CompositeView.races.length - 1);
+        if CompositeView.current-race >= 0 {
+            if CompositeView.current-race * root.row-h < -list.content-y {
+                list.content-y = -CompositeView.current-race * root.row-h;
+            } else if (CompositeView.current-race + 1) * root.row-h > -list.content-y + list.visible-height {
+                list.content-y = -((CompositeView.current-race + 1) * root.row-h - list.visible-height);
+            }
+        }
+        CompositeView.race-moved(CompositeView.current-race);
+    }
+    Rectangle { x: parent.width - 1px; width: 1px; background: Theme.hairline; }
+    keys := FocusScope {
+        key-pressed(e) => {
+            if e.text == Key.UpArrow { root.move-to(CompositeView.current-race - 1); return accept; }
+            if e.text == Key.DownArrow { root.move-to(CompositeView.current-race + 1); return accept; }
+            if e.text == Key.PageUp { root.move-to(CompositeView.current-race - root.page); return accept; }
+            if e.text == Key.PageDown { root.move-to(CompositeView.current-race + root.page); return accept; }
+            if e.text == Key.Home { root.move-to(-1); return accept; }
+            if e.text == Key.End { root.move-to(CompositeView.races.length - 1); return accept; }
+            reject
+        }
+        VerticalLayout {
+            padding-right: 1px;
+            // "Overview"
+            Rectangle {
+                height: 36px;
+                background: CompositeView.current-race == -1 ? Theme.selected : ov.has-hover ? Theme.hover : transparent;
+                accessible-role: list-item;
+                accessible-label: "Overview";
+                accessible-item-selected: CompositeView.current-race == -1;
+                accessible-action-default => { ov.clicked(); }
+                Rectangle { x: 0; width: 2px; background: CompositeView.current-race == -1 ? Theme.accent : transparent; }
+                Text {
+                    x: 14px;
+                    text: "Overview";
+                    color: Theme.text;
+                    font-size: Theme.body;
+                    font-weight: CompositeView.current-race == -1 ? 600 : 400;
+                    vertical-alignment: center;
+                }
+                ov := TouchArea {
+                    clicked => {
+                        keys.focus();
+                        CompositeView.current-race = -1;
+                        CompositeView.race-clicked(-1);
+                    }
+                }
+            }
+            Rectangle {
+                height: 30px;
+                Text {
+                    x: 14px;
+                    text: CompositeView.races-title;
+                    color: Theme.muted;
+                    font-size: 11px;
+                    font-weight: 600;
+                    vertical-alignment: center;
+                }
+            }
+            Rectangle {
+                vertical-stretch: 1;
+                list := ListView {
+                    vertical-scrollbar-policy: always-off;
+                    horizontal-scrollbar-policy: always-off;
+                    accessible-label: "Races and sexes";
+                    content-y <=> CompositeView.race-scroll-y;
+                    for race[i] in CompositeView.races : Rectangle {
+                        height: root.row-h;
+                        background: i == CompositeView.current-race ? Theme.selected : touch.has-hover ? Theme.hover : transparent;
+                        accessible-role: list-item;
+                        accessible-label: race.name + ", " + race.counts;
+                        accessible-item-selected: i == CompositeView.current-race;
+                        accessible-item-index: i;
+                        accessible-action-default => { touch.clicked(); }
+                        touch := TouchArea {
+                            clicked => {
+                                keys.focus();
+                                CompositeView.current-race = i;
+                                CompositeView.race-clicked(i);
+                            }
+                        }
+                        Rectangle { x: 0; width: 2px; background: i == CompositeView.current-race ? Theme.accent : transparent; }
+                        VerticalLayout {
+                            padding-left: 14px;
+                            padding-right: 16px;
+                            alignment: center;
+                            Text {
+                                text: race.name;
+                                color: Theme.text;
+                                font-size: Theme.body;
+                                font-weight: i == CompositeView.current-race ? 600 : 400;
+                                overflow: elide;
+                            }
+                            Text {
+                                text: race.counts;
+                                color: Theme.muted;
+                                font-size: 11px;
+                                overflow: elide;
+                            }
+                        }
+                    }
+                }
+                ScrollThumb {
+                    x: parent.width - self.width - 1px;
+                    height: parent.height;
+                    content-y <=> list.content-y;
+                    content-height: list.content-height;
+                    visible-height: list.visible-height;
+                }
+            }
+        }
+    }
+}
+
+// A file id in the parts table: opens its file; a dash when there is none.
+component IdCell inherits Rectangle {
+    in property <int> id;
+    in property <string> what;      // "mesh", for the hint
+    Text {
+        width: parent.width;
+        text: root.id == 0 ? "\u{2013}" : root.id;
+        color: root.id == 0 ? Theme.muted : touch.has-hover ? Theme.accent.brighter(30%) : Theme.accent;
+        font-size: Theme.small;
+        font-family: "Consolas";
+        vertical-alignment: center;
+        overflow: elide;
+    }
+    touch := TouchArea {
+        enabled: root.id != 0;
+        mouse-cursor: MouseCursor.pointer;
+        clicked => { CompositeView.open-file(root.id); }
+        changed has-hover => { CompositeView.hint = self.has-hover ? "Open " + root.what + " " + root.id : ""; }
+    }
+}
+
+component PartsHeader inherits Rectangle {
+    in property <bool> narrow;
+    height: 26px;
+    background: Theme.panel;
+    Rectangle { y: parent.height - 1px; height: 1px; background: Theme.hairline; }
+    HorizontalLayout {
+        padding-left: 12px;
+        padding-right: 16px;
+        spacing: 8px;
+        Text { width: 120px; text: "Part"; color: Theme.muted; font-size: 11px; font-weight: 600; vertical-alignment: center; }
+        Text { width: root.narrow ? 72px : 84px; text: "Slot"; color: Theme.muted; font-size: 11px; font-weight: 600; vertical-alignment: center; }
+        Text { width: 64px; text: "Mesh"; color: Theme.muted; font-size: 11px; font-weight: 600; vertical-alignment: center; }
+        Text { width: 64px; text: "Texture"; color: Theme.muted; font-size: 11px; font-weight: 600; vertical-alignment: center; }
+        if !root.narrow : Text { width: 64px; text: "Normal"; color: Theme.muted; font-size: 11px; font-weight: 600; vertical-alignment: center; }
+        Text { horizontal-stretch: 1; text: "Dye masks"; color: Theme.muted; font-size: 11px; font-weight: 600; vertical-alignment: center; }
+    }
+}
+
+component PartsList inherits Rectangle {
+    in property <bool> narrow;
+    property <length> row-h: 26px;
+    property <int> page: max(1, floor(list.visible-height / root.row-h) - 1);
+    function move-to(row: int) {
+        if CompositeView.parts.length == 0 { return; }
+        CompositeView.current-part = clamp(row, 0, CompositeView.parts.length - 1);
+        if CompositeView.current-part * root.row-h < -list.content-y {
+            list.content-y = -CompositeView.current-part * root.row-h;
+        } else if (CompositeView.current-part + 1) * root.row-h > -list.content-y + list.visible-height {
+            list.content-y = -((CompositeView.current-part + 1) * root.row-h - list.visible-height);
+        }
+        CompositeView.part-moved(CompositeView.current-part);
+    }
+    keys := FocusScope {
+        key-pressed(e) => {
+            if e.text == Key.UpArrow { root.move-to(CompositeView.current-part - 1); return accept; }
+            if e.text == Key.DownArrow { root.move-to(CompositeView.current-part + 1); return accept; }
+            if e.text == Key.PageUp { root.move-to(CompositeView.current-part - root.page); return accept; }
+            if e.text == Key.PageDown { root.move-to(CompositeView.current-part + root.page); return accept; }
+            if e.text == Key.Home { root.move-to(0); return accept; }
+            if e.text == Key.End { root.move-to(CompositeView.parts.length - 1); return accept; }
+            reject
+        }
+        list := ListView {
+            vertical-scrollbar-policy: always-off;
+            horizontal-scrollbar-policy: always-off;
+            accessible-label: "Parts";
+            content-y <=> CompositeView.parts-scroll-y;
+            for p[i] in CompositeView.parts : Rectangle {
+                height: root.row-h;
+                background: i == CompositeView.current-part ? Theme.selected : touch.has-hover ? Theme.hover : transparent;
+                accessible-role: list-item;
+                accessible-label: p.name + ", slot " + p.slot + ", mesh " + p.mesh;
+                accessible-item-selected: i == CompositeView.current-part;
+                accessible-item-index: i;
+                accessible-action-default => { touch.clicked(); }
+                touch := TouchArea {
+                    clicked => {
+                        keys.focus();
+                        CompositeView.current-part = i;
+                        CompositeView.part-clicked(i);
+                    }
+                    changed has-hover => { CompositeView.hint = self.has-hover ? p.tip : ""; }
+                }
+                Rectangle { x: 0; width: 2px; background: i == CompositeView.current-part ? Theme.accent : transparent; }
+                HorizontalLayout {
+                    padding-left: 12px;
+                    padding-right: 16px;
+                    spacing: 8px;
+                    HorizontalLayout {
+                        width: 120px;
+                        spacing: 4px;
+                        Text {
+                            horizontal-stretch: 1;
+                            text: p.name;
+                            color: Theme.text;
+                            font-size: Theme.small;
+                            font-family: "Consolas";
+                            font-weight: 600;
+                            vertical-alignment: center;
+                            overflow: elide;
+                        }
+                        if p.repeat : Text {
+                            text: "\u{00D7}2";
+                            color: Theme.warning;
+                            font-size: 10px;
+                            vertical-alignment: center;
+                        }
+                    }
+                    Text {
+                        width: root.narrow ? 72px : 84px;
+                        text: p.slot;
+                        color: Theme.muted;
+                        font-size: Theme.small;
+                        vertical-alignment: center;
+                        overflow: elide;
+                    }
+                    IdCell { width: 64px; id: p.mesh; what: "mesh"; }
+                    IdCell { width: 64px; id: p.texture; what: "texture"; }
+                    if !root.narrow : IdCell { width: 64px; id: p.normal; what: "normal map"; }
+                    HorizontalLayout {
+                        horizontal-stretch: 1;
+                        spacing: 4px;
+                        IdCell { width: 60px; id: p.dye1; what: "dye mask 1"; }
+                        IdCell { width: 60px; id: p.dye2; what: "dye mask 2"; }
+                        IdCell { width: 60px; id: p.dye3; what: "dye mask 3"; }
+                        IdCell { width: 60px; id: p.dye4; what: "dye mask 4"; }
+                    }
+                }
+            }
+        }
+    }
+    Text {
+        visible: CompositeView.parts.length == 0;
+        x: 16px;
+        width: parent.width - 32px;
+        text: CompositeView.filter != "" ? "No part matches the filter." : "This race has no parts.";
+        color: Theme.muted;
+        font-size: Theme.small;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+    ScrollThumb {
+        x: parent.width - self.width - 1px;
+        height: parent.height;
+        content-y <=> list.content-y;
+        content-height: list.content-height;
+        visible-height: list.visible-height;
+    }
+}
+
+// The part on show: its mesh drawn with its texture, and the texture alone.
+component PartPreview inherits Rectangle {
+    background: Theme.bg;
+    Rectangle { y: 0; height: 1px; background: Theme.hairline; }
+    if !CompositeView.has-preview : Text {
+        x: 16px;
+        width: parent.width - 32px;
+        text: "Click a part to see its mesh and texture.";
+        color: Theme.muted;
+        font-size: Theme.small;
+        vertical-alignment: center;
+    }
+    if CompositeView.has-preview : VerticalLayout {
+        padding: 8px;
+        padding-top: 9px;
+        spacing: 6px;
+        HorizontalLayout {
+            height: 20px;
+            spacing: 10px;
+            Text {
+                text: CompositeView.preview-title;
+                color: Theme.text;
+                font-size: Theme.body;
+                font-weight: 600;
+                font-family: "Consolas";
+                vertical-alignment: center;
+            }
+            Text {
+                horizontal-stretch: 1;
+                text: CompositeView.preview-loading ? "Drawing\u{2026}" : CompositeView.preview-error;
+                color: CompositeView.preview-error != "" ? Theme.warning : Theme.muted;
+                font-size: Theme.small;
+                vertical-alignment: center;
+                overflow: elide;
+            }
+        }
+        HorizontalLayout {
+            spacing: 8px;
+            VerticalLayout {
+                spacing: 4px;
+                ImageViewer { slot: CompositeView.mesh-slot; compact: true; }
+                Text {
+                    text: CompositeView.preview-mesh-note;
+                    color: Theme.muted;
+                    font-size: 11px;
+                    overflow: elide;
+                }
+            }
+            VerticalLayout {
+                spacing: 4px;
+                ImageViewer { slot: CompositeView.texture-slot; compact: true; }
+                Text {
+                    text: CompositeView.preview-texture-note;
+                    color: Theme.muted;
+                    font-size: 11px;
+                    overflow: elide;
+                }
+            }
+        }
+    }
+}
+
+component VariantList inherits Rectangle {
+    property <length> row-h: 40px;
+    list := ListView {
+        vertical-scrollbar-policy: always-off;
+        horizontal-scrollbar-policy: always-off;
+        accessible-label: "Variants";
+        content-y <=> CompositeView.variants-scroll-y;
+        for v[i] in CompositeView.variants : Rectangle {
+            height: root.row-h;
+            background: i == CompositeView.current-variant ? Theme.selected : touch.has-hover ? Theme.hover : transparent;
+            accessible-role: list-item;
+            accessible-label: v.name + ", " + v.components + " components";
+            accessible-item-selected: i == CompositeView.current-variant;
+            accessible-action-default => { touch.clicked(); }
+            touch := TouchArea {
+                clicked => {
+                    CompositeView.current-variant = i;
+                    CompositeView.variant-clicked(i);
+                }
+            }
+            Rectangle { x: 0; width: 2px; background: i == CompositeView.current-variant ? Theme.accent : transparent; }
+            VerticalLayout {
+                padding-left: 12px;
+                padding-right: 16px;
+                alignment: center;
+                HorizontalLayout {
+                    spacing: 8px;
+                    Text {
+                        min-width: 72px;
+                        horizontal-stretch: 1;
+                        text: v.name;
+                        color: Theme.text;
+                        font-size: Theme.small;
+                        font-family: "Consolas";
+                        font-weight: 600;
+                        overflow: elide;
+                    }
+                    Text {
+                        horizontal-stretch: 2;
+                        text: v.components + " parts \u{00B7} " + v.preset + " \u{00B7} " + v.skin;
+                        color: Theme.muted;
+                        font-size: 11px;
+                        horizontal-alignment: right;
+                        overflow: elide;
+                    }
+                }
+                Text {
+                    text: v.names;
+                    color: Theme.muted;
+                    font-size: 11px;
+                    font-family: "Consolas";
+                    overflow: elide;
+                }
+            }
+        }
+    }
+    Text {
+        visible: CompositeView.variants.length == 0;
+        x: 16px;
+        width: parent.width - 32px;
+        text: CompositeView.filter != "" ? "No variant matches the filter." : "This race has no variants.";
+        color: Theme.muted;
+        font-size: Theme.small;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+    ScrollThumb {
+        x: parent.width - self.width - 1px;
+        height: parent.height;
+        content-y <=> list.content-y;
+        content-height: list.content-height;
+        visible-height: list.visible-height;
+    }
+}
+
+component RaceView inherits Rectangle {
+    property <bool> narrow: root.width < 640px;
+    VerticalLayout {
+        // Placed, not sized from its content: its widths follow the card's.
+        x: 0;
+        y: 0;
+        width: parent.width;
+        height: parent.height;
+        // The race's name, its tabs and the filter.
+        Rectangle {
+            height: 48px;
+            Rectangle { y: parent.height - 1px; height: 1px; background: Theme.hairline; }
+            HorizontalLayout {
+                padding-left: 12px;
+                padding-right: 12px;
+                padding-top: 8px;
+                padding-bottom: 8px;
+                spacing: 6px;
+                Text {
+                    text: CompositeView.race-title;
+                    color: Theme.text;
+                    font-size: Theme.title;
+                    font-weight: 600;
+                    vertical-alignment: center;
+                }
+                Rectangle { width: 6px; }
+                CmTab { y: 2px; label: "Overview"; current: CompositeView.tab == 0; clicked => { CompositeView.tab-selected(0); } }
+                CmTab { y: 2px; label: CompositeView.parts-tab; current: CompositeView.tab == 1; clicked => { CompositeView.tab-selected(1); } }
+                CmTab { y: 2px; label: CompositeView.variants-tab; current: CompositeView.tab == 2; clicked => { CompositeView.tab-selected(2); } }
+                Rectangle { horizontal-stretch: 1; }
+                if CompositeView.tab != 0 : SearchBox {
+                    width: root.narrow ? 150px : 220px;
+                    text <=> CompositeView.filter;
+                    placeholder: CompositeView.tab == 1 ? "Filter by name or mesh id" : "Filter by name or part";
+                    edited(t) => { CompositeView.filter-edited(t); }
+                }
+            }
+        }
+        if CompositeView.tab == 0 : Sections {
+            vertical-stretch: 1;
+            sections: CompositeView.sections;
+            scroll-y <=> CompositeView.overview-scroll-y;
+        }
+        if CompositeView.tab == 1 : VerticalLayout {
+            vertical-stretch: 1;
+            PartsHeader { narrow: root.narrow; }
+            PartsList { vertical-stretch: 1; narrow: root.narrow; }
+            PartPreview { height: max(180px, min(300px, root.height * 0.42)); }
+        }
+        if CompositeView.tab == 2 : HorizontalLayout {
+            vertical-stretch: 1;
+            VariantList { width: max(220px, root.width * 0.42); }
+            Rectangle { width: 1px; background: Theme.hairline; }
+            Sections {
+                horizontal-stretch: 1;
+                sections: CompositeView.variant-detail;
+                scroll-y <=> CompositeView.detail-scroll-y;
+            }
+        }
+        // What the pointer is on, or the filter's count.
+        Rectangle {
+            height: 24px;
+            background: Theme.panel;
+            Rectangle { y: 0; height: 1px; background: Theme.hairline; }
+            Text {
+                x: 12px;
+                width: parent.width - 24px;
+                text: CompositeView.hint != "" ? CompositeView.hint : CompositeView.tab == 0 ? "" : CompositeView.filter-count;
+                color: Theme.muted;
+                font-size: 11px;
+                vertical-alignment: center;
+                overflow: elide;
+            }
+        }
+    }
+}
+
+component Notice inherits Rectangle {
+    in property <string> title;
+    in property <string> text;
+    in property <bool> error;
+    VerticalLayout {
+        alignment: center;
+        padding: 24px;
+        spacing: 6px;
+        Text {
+            text: root.title;
+            color: root.error ? Theme.warning : Theme.text;
+            font-size: Theme.title;
+            horizontal-alignment: center;
+        }
+        Text {
+            text: root.text;
+            color: Theme.muted;
+            font-size: Theme.small;
+            horizontal-alignment: center;
+            wrap: word-wrap;
+        }
+    }
+}
+
+export component CompositeDocCard inherits Rectangle {
+    background: Theme.bg;
+    property <length> races-w: clamp(root.width * 0.26, 170px, 240px);
+    if CompositeView.loading || CompositeView.error != "" : Notice {
+        title: CompositeView.loading ? "Reading the composite\u{2026}" : "The composite did not read";
+        text: CompositeView.loading ? "" : CompositeView.error;
+        error: !CompositeView.loading;
+    }
+    if !CompositeView.loading && CompositeView.error == "" : HorizontalLayout {
+        x: 0;
+        y: 0;
+        width: parent.width;
+        height: parent.height;
+        RaceList { width: root.races-w; }
+        if CompositeView.current-race < 0 : FileOverview { horizontal-stretch: 1; }
+        if CompositeView.current-race >= 0 : RaceView { horizontal-stretch: 1; }
+    }
+}

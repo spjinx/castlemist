@@ -117,7 +117,7 @@ Session& session() {
 
 ex::MaterialEdits& current_edits() { return session().edits[session().model]; }
 
-ModelPreview* model() { return g_app && g_app->current_entry.model ? g_app->current_entry.model.get() : nullptr; }
+ModelPreview* model() { return g_app && g_app->current_entry().model ? g_app->current_entry().model.get() : nullptr; }
 
 GameMaterial* game_material(uint32_t index) {
     ModelPreview* m = model();

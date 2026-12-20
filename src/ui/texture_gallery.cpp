@@ -17,6 +17,7 @@
 /// puts on the clipboard.
 
 #include "detail/app_state.h"
+#include "detail/popup_host.h"
 #include "detail/texture_gallery.h"
 #include "castlemist/native/cmp_decompress_method0.hpp"
 
@@ -71,6 +72,15 @@ constexpr int kTopBarH = 66, kStatusH = 22, kPad = 8;
 constexpr int kLabelMinW = 100;          // cells stay wide enough for "1024x1024" at 64 px
 // "webp" since parser version 3; an older index files the same WebPs as "riff".
 constexpr const char* kTypes[] = {"texture", "dds", "riff", "webp", "png"};
+// The shell reads and drives these controls by id (castlemist/ui/shell_popups.h).
+static_assert(shell::tg_ctl::kKind0 == ID_TG_KIND0 && shell::tg_ctl::kMin == ID_TG_MIN && shell::tg_ctl::kMax == ID_TG_MAX &&
+              shell::tg_ctl::kIcons == ID_TG_ICONS && shell::tg_ctl::kAlpha == ID_TG_ALPHA &&
+              shell::tg_ctl::kSearch == ID_TG_SEARCH && shell::tg_ctl::kSize == ID_TG_SIZE &&
+              shell::tg_ctl::kExport == ID_TG_EXPORT && shell::tg_ctl::kCopy == ID_TG_COPY &&
+              shell::tg_ctl::kGrid == ID_TG_GRID);
+// Bumped when the filtered list changes, and when a cell would repaint (a thumbnail
+// arrived, the selection changed): the shell's window follows these.
+uint64_t g_tg_list_stamp = 0, g_tg_cell_stamp = 0;
 
 /// What the workers share with the window. Held by shared_ptr so a worker that
 /// is still finishing an entry when the window closes reads valid memory.
@@ -167,6 +177,8 @@ void worker_main(std::shared_ptr<Shared> sh) {
 }
 
 struct Gallery {
+    /// New for every gallery opened, never reused (unlike the address of a new one).
+    uint64_t instance = 0;
     HWND wnd = nullptr, grid = nullptr, status = nullptr;
     HWND kinds[gl::kKindCount]{}, min_edit = nullptr, max_edit = nullptr, icons = nullptr, alpha = nullptr;
     HWND search = nullptr, size_combo = nullptr, export_btn = nullptr, copy_btn = nullptr;
@@ -257,6 +269,7 @@ void refilter() {
     const size_t pos = std::lower_bound(g_tg->shown.begin(), g_tg->shown.end(), top_entry) - g_tg->shown.begin();
     g_tg->top_row = static_cast<int>(pos / metrics().cols);
     g_tg->anchor = -1;
+    ++g_tg_list_stamp;
     update_scrollbar();
     update_status();
     InvalidateRect(g_tg->grid, nullptr, FALSE);
@@ -313,6 +326,7 @@ void on_thumb(ThumbDone* raw) {
     std::unique_ptr<ThumbDone> d(raw);
     if (!g_tg) return;
     g_tg->cache.put(d->entry, std::move(d->thumb));
+    ++g_tg_cell_stamp;
     InvalidateRect(g_tg->grid, nullptr, FALSE);
 }
 
@@ -420,9 +434,24 @@ void on_click(int pos, bool ctrl, bool shift) {
         g_tg->selected.insert(e);
         g_tg->anchor = pos;
     }
+    ++g_tg_cell_stamp;
     InvalidateRect(g_tg->grid, nullptr, FALSE);
     update_status();
     show_in_preview(e);
+}
+
+void select_all() {
+    g_tg->selected.insert(g_tg->shown.begin(), g_tg->shown.end());
+    ++g_tg_cell_stamp;
+    InvalidateRect(g_tg->grid, nullptr, FALSE);
+    update_status();
+}
+
+void clear_selection() {
+    g_tg->selected.clear();
+    ++g_tg_cell_stamp;
+    InvalidateRect(g_tg->grid, nullptr, FALSE);
+    update_status();
 }
 
 void scroll_to(int row) {
@@ -488,18 +517,12 @@ LRESULT CALLBACK GridProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) {
         const bool ctrl = GetKeyState(VK_CONTROL) < 0;
         switch (wparam) {
         case 'A':
-            if (ctrl) {
-                g_tg->selected.insert(g_tg->shown.begin(), g_tg->shown.end());
-                InvalidateRect(hwnd, nullptr, FALSE);
-                update_status();
-            }
+            if (ctrl) select_all();
             return 0;
         case 'C': if (ctrl) copy_ids(); return 0;
         case 'E': if (ctrl) export_selected(); return 0;
         case VK_ESCAPE:
-            g_tg->selected.clear();
-            InvalidateRect(hwnd, nullptr, FALSE);
-            update_status();
+            clear_selection();
             return 0;
         case VK_HOME: scroll_to(0); return 0;
         case VK_END: scroll_to(m.total_rows); return 0;
@@ -548,15 +571,19 @@ void export_selected() {
         return;
     }
     BROWSEINFOW bi{};
-    bi.hwndOwner = g_tg->wnd;
+    bi.hwndOwner = popup_owner(shell::Popup::Gallery, g_tg->wnd);
     bi.lpszTitle = L"Export the selected textures (<id>.png) into:";
     bi.ulFlags = BIF_RETURNONLYFSDIRS | BIF_NEWDIALOGSTYLE;
+    // The picker runs its own message loop: an archive installed meanwhile (a Setup load
+    // finishing) closes this gallery, and another may be opened before the picker returns.
+    // Only the gallery that asked goes on with the folder.
+    const uint64_t asked_by = g_tg->instance;
     PIDLIST_ABSOLUTE pidl = SHBrowseForFolderW(&bi);
     if (!pidl) return;
     wchar_t folder[MAX_PATH] = L"";
     const bool ok = SHGetPathFromIDListW(pidl, folder);
     CoTaskMemFree(pidl);
-    if (!ok) return;
+    if (!ok || !g_tg || g_tg->instance != asked_by || g_tg->exporting) return;
     if (g_tg->exporter.joinable()) g_tg->exporter.join();
     g_tg->exporting = true;
     EnableWindow(g_tg->export_btn, FALSE);
@@ -744,6 +771,7 @@ LRESULT CALLBACK GalleryWndProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lpara
             delete reinterpret_cast<ThumbDone*>(m.lParam);
         delete g_tg;
         g_tg = nullptr;
+        popup_gone(shell::Popup::Gallery);
         return 0;
     }
     }
@@ -811,14 +839,17 @@ void close_texture_gallery() {
 
 void open_texture_gallery(HWND owner, const char* preset) {
     if (g_tg) {
+        if (present_in_shell(shell::Popup::Gallery, g_tg->wnd)) return;
         ShowWindow(g_tg->wnd, SW_RESTORE);
         SetForegroundWindow(g_tg->wnd);
         return;
     }
+    static uint64_t opened = 0;
     auto g = std::make_unique<Gallery>();
+    g->instance = ++opened;
     std::wstring why;
     if (!build_source(*g, why)) {
-        MessageBoxW(owner, why.c_str(), L"Texture Gallery", MB_ICONINFORMATION);
+        popup_notice(owner, why, L"Texture Gallery", MB_ICONINFORMATION);
         return;
     }
     static bool registered = false;
@@ -916,8 +947,88 @@ void open_texture_gallery(HWND owner, const char* preset) {
     const int n = std::clamp(static_cast<int>(hw) - 1, 2, 6);
     for (int i = 0; i < n; ++i) g_tg->workers.emplace_back(worker_main, g_tg->sh);
     SetTimer(g_tg->wnd, TIMER_TG_POLL, 300, nullptr);
+    // The browser shell draws the gallery itself; this window then stays hidden, its
+    // model: the filter, the selection, the workers and the thumbnail cache are here.
+    if (present_in_shell(shell::Popup::Gallery, g_tg->wnd)) return;
     ShowWindow(g_tg->wnd, SW_SHOW);
     SetFocus(g_tg->grid);
 }
+
+namespace shell {
+
+size_t gallery_count() { return g_tg ? g_tg->shown.size() : 0; }
+uint64_t gallery_list_stamp() { return g_tg_list_stamp; }
+uint64_t gallery_cell_stamp() { return g_tg_cell_stamp; }
+
+// One cell, as paint_grid draws it.
+GalleryCell gallery_cell(size_t pos) {
+    GalleryCell c;
+    if (!g_tg || pos >= g_tg->shown.size()) return c;
+    const uint32_t e = g_tg->shown[pos];
+    c.base_id = g_tg->sh->ids[e];
+    c.selected = g_tg->selected.count(e) != 0;
+    c.anchor = static_cast<int>(pos) == g_tg->anchor;
+    const gl::Thumb* t = g_tg->cache.get(e);
+    if (t && t->width > 0) {
+        c.thumb = 1;
+        c.width = t->width;
+        c.height = t->height;
+        c.bgra = t->bgra.data();
+    } else if (t) {
+        c.thumb = t->entry_too_large ? 2 : t->incomplete_mips ? 3 : 4;
+    }
+    const gl::Header h = header_of(e);
+    if (h.known && h.image) {
+        c.size = std::to_wstring(h.width) + L"\u00D7" + std::to_wstring(h.height);
+        c.format = utf8_to_wide(gl::format_label(h.format));
+        if (t && t->width > 0 && t->incomplete_mips) c.format += L" (partial)";
+    }
+    return c;
+}
+
+// As request_visible: the cells on show first, then a page below and a page above.
+void gallery_want(size_t first, size_t count) {
+    if (!g_tg) return;
+    const long long a = static_cast<long long>(first), page = static_cast<long long>(count);
+    std::vector<uint32_t> want;
+    auto add = [&](long long from, long long to) {
+        for (long long p = std::max(0LL, from); p < std::min<long long>(to, g_tg->shown.size()); ++p)
+            if (!g_tg->cache.contains(g_tg->shown[p])) want.push_back(g_tg->shown[p]);
+    };
+    add(a, a + page);
+    add(a + page, a + 2 * page);
+    add(a - page, a);
+    g_tg->sh->want(want);
+}
+
+void gallery_click(size_t pos, bool ctrl, bool shift) {
+    if (!g_tg || pos >= g_tg->shown.size()) return;
+    on_click(static_cast<int>(pos), ctrl, shift);
+}
+
+void gallery_key(GalleryKey k) {
+    if (!g_tg) return;
+    switch (k) {
+    case GalleryKey::SelectAll: select_all(); break;
+    case GalleryKey::CopyIds: copy_ids(); break;
+    case GalleryKey::Export: export_selected(); break;
+    case GalleryKey::ClearSelection: clear_selection(); break;
+    }
+}
+
+std::wstring gallery_empty_note() {
+    if (!g_tg || !g_tg->shown.empty()) return {};
+    return g_tg->filter.needs_header() && g_tg->sh->known.load() < g_tg->sh->ids.size()
+               ? L"Nothing yet - reading texture headers..." : L"Nothing matches the filter.";
+}
+
+size_t gallery_kept_position(uint32_t base_id) {
+    if (!g_tg) return 0;
+    const auto& ids = g_tg->sh->ids;  // ascending, as the index gave them
+    const uint32_t entry = static_cast<uint32_t>(std::lower_bound(ids.begin(), ids.end(), base_id) - ids.begin());
+    return static_cast<size_t>(std::lower_bound(g_tg->shown.begin(), g_tg->shown.end(), entry) - g_tg->shown.begin());
+}
+
+} // namespace shell
 
 }  // namespace castlemist::ui

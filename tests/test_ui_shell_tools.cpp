@@ -1,0 +1,509 @@
+/// @file
+/// @brief Tests of the shell's tool windows in the ui layer: the control mapping
+///        (castlemist/ui/shell_tools.h) against the classic dialogs' sources and
+///        ui/tools.slint, the openers, the NPC catalogue's lists and preview rest
+///        (shell_npc.h), the Character Ripper and its key manager on a fixture
+///        account and a scratch key store (shell_character.h), and the preview
+///        surface (model_surface.h).
+///
+/// No Slint, no archive, no network: the account is tests/data/character.
+
+#include "test_framework.h"
+
+#include "castlemist/render/model_renderer.h"
+#include "castlemist/render/model_view.h"
+#include "castlemist/ui/model_surface.h"
+#include "castlemist/ui/shell_character.h"
+#include "castlemist/ui/shell_npc.h"
+#include "castlemist/ui/shell_tools.h"
+#include "detail/app_state.h"
+
+#include <windows.h>
+
+#include <algorithm>
+#include <cmath>
+#include <filesystem>
+#include <fstream>
+#include <regex>
+#include <set>
+#include <sstream>
+#include <string>
+#include <vector>
+
+namespace shell = castlemist::ui::shell;
+namespace anchor = castlemist::ui::anchor;
+
+#define TOOLS_CHECK_MSG(expr, msg)                                                  \
+    do {                                                                            \
+        if (!(expr)) ::castlemist::test::fail(__FILE__, __LINE__, std::string(msg)); \
+    } while (0)
+
+namespace {
+
+std::string read_source(const std::filesystem::path& relative) {
+    std::ifstream f(std::filesystem::path(CM_TEST_DATA_DIR) / ".." / ".." / relative, std::ios::binary);
+    std::stringstream s;
+    s << f.rdbuf();
+    return s.str();
+}
+
+/// The block of ui/tools.slint that declares @p component.
+std::string component_block(const std::string& slint, const std::string& component) {
+    const size_t at = slint.find("export component " + component + " ");
+    if (at == std::string::npos) return {};
+    const size_t end = slint.find("\nexport component ", at + 1);
+    return slint.substr(at, end == std::string::npos ? std::string::npos : end - at);
+}
+
+/// Runs the thread's messages until @p done or @p budget_ms: the tools' results
+/// and timers arrive as messages.
+template <typename F>
+bool pump_until(F done, int budget_ms = 10000) {
+    const DWORD start = GetTickCount();
+    for (;;) {
+        MSG m;
+        while (PeekMessageW(&m, nullptr, 0, 0, PM_REMOVE)) {
+            TranslateMessage(&m);
+            DispatchMessageW(&m);
+        }
+        if (done()) return true;
+        if (GetTickCount() - start > static_cast<DWORD>(budget_ms)) return false;
+        Sleep(2);
+    }
+}
+
+HWND hidden_window() {
+    WNDCLASSW wc{};
+    wc.lpfnWndProc = DefWindowProcW;
+    wc.hInstance = GetModuleHandleW(nullptr);
+    wc.lpszClassName = L"cm_test_shell_tools";
+    RegisterClassW(&wc);   // fails harmlessly when already registered
+    return CreateWindowExW(0, wc.lpszClassName, L"", WS_POPUP | WS_CLIPCHILDREN, 0, 0, 480, 360, nullptr, nullptr, wc.hInstance,
+                           nullptr);
+}
+
+/// A key store of its own for a test: CASTLEMIST_KEY_DIR at a fresh folder, gone afterwards.
+struct ScratchKeys {
+    std::filesystem::path dir;
+    ScratchKeys() {
+        dir = std::filesystem::temp_directory_path() / ("cm_test_shell_tools_" + std::to_string(GetCurrentProcessId()));
+        std::error_code ec;
+        std::filesystem::remove_all(dir, ec);
+        std::filesystem::create_directories(dir, ec);
+        SetEnvironmentVariableW(L"CASTLEMIST_KEY_DIR", dir.wstring().c_str());
+    }
+    ~ScratchKeys() {
+        SetEnvironmentVariableW(L"CASTLEMIST_KEY_DIR", nullptr);
+        std::error_code ec;
+        std::filesystem::remove_all(dir, ec);
+    }
+};
+
+castlemist::npc::NpcRecord npc_record(uint32_t id, uint32_t model, const char* race, bool look = false) {
+    castlemist::npc::NpcRecord r;
+    r.id = id;
+    r.model = model;
+    r.race = race;
+    r.codename = "npc_" + std::to_string(id);
+    if (look) r.looks.push_back(castlemist::npc::NpcLook{race, 1});
+    return r;
+}
+
+castlemist::npc::Catalogue small_catalogue() {
+    castlemist::npc::Catalogue c;
+    c.npcs = {npc_record(1, 100, "bear"), npc_record(2, 100, "bear"), npc_record(3, 100, "bear"), npc_record(4, 200, "wolf"),
+              npc_record(5, 200, "wolf"), npc_record(6, 0, "norn", true), npc_record(7, 0, "")};
+    return c;
+}
+
+int group_row(const shell::NpcTool& t, const std::string& label) {
+    for (size_t i = 0; i < t.groups().size(); ++i)
+        if (t.groups()[i].label == label) return static_cast<int>(i);
+    return -1;
+}
+
+std::vector<uint32_t> group_keys(const shell::NpcTool& t) {
+    std::vector<uint32_t> k;
+    for (const auto& g : t.groups()) k.push_back(g.key);
+    return k;
+}
+
+} // namespace
+
+// ---- the control mapping ---------------------------------------------------------------
+
+// Every control id a classic dialog's source uses is in the dialog's table, the table
+// names no control the dialog does not have, and what stands for it is a callback or a
+// property the Slint window really declares.
+CM_TEST(shell_tools, every_classic_control_has_its_slint_counterpart) {
+    const std::string slint = read_source("src/shell/ui/tools.slint");
+    CHECK(slint.size() > 1000);
+    CHECK_EQ(shell::ported_dialogs().size(), size_t(4));
+    for (const shell::DialogMap& d : shell::ported_dialogs()) {
+        const std::string source = read_source(std::filesystem::path("src/ui") / d.classic_source);
+        TOOLS_CHECK_MSG(source.size() > 1000, std::string(d.classic_source) + " was not found");
+        std::set<std::string> used;
+        const std::regex id(std::string("\\b") + d.id_prefix + "[A-Z0-9_]+\\b");
+        for (std::sregex_iterator it(source.begin(), source.end(), id), end; it != end; ++it) used.insert(it->str());
+        TOOLS_CHECK_MSG(!used.empty(), std::string(d.classic_source) + " uses no " + d.id_prefix + " id");
+
+        const std::string block = component_block(slint, d.component);
+        TOOLS_CHECK_MSG(!block.empty(), std::string("tools.slint exports no ") + d.component);
+        std::set<std::string> mapped;
+        for (const shell::ControlMap& c : d.controls) {
+            TOOLS_CHECK_MSG(mapped.insert(c.classic_id).second, std::string(c.classic_id) + " is mapped twice");
+            TOOLS_CHECK_MSG(c.classic && *c.classic && c.note, std::string(c.classic_id) + " has no description");
+            TOOLS_CHECK_MSG(used.count(c.classic_id) == 1,
+                            std::string(c.classic_id) + " is not a control of " + d.classic_source);
+            const std::regex declared("(callback\\s+|property\\s*<[^>]+>\\s*)" + std::string(c.slint) + "\\b");
+            TOOLS_CHECK_MSG(std::regex_search(block, declared),
+                            std::string(d.component) + " declares no \"" + c.slint + "\" (for " + c.classic_id + ")");
+        }
+        for (const std::string& u : used)
+            TOOLS_CHECK_MSG(mapped.count(u) == 1, u + " of " + d.classic_source + " has no Slint counterpart");
+    }
+}
+
+// With an opener registered the classic entry points hand over; nothing is created here.
+CM_TEST(shell_tools, registered_openers_take_the_classic_dialogs_place) {
+    int character = 0, npc = 0, keys = 0, changed = 0;
+    HWND seen = nullptr;
+    shell::ToolOpeners o;
+    o.character = [&](HWND owner) { ++character, seen = owner; };
+    o.npc = [&](HWND owner) { ++npc, seen = owner; };
+    o.keys = [&](HWND owner, std::function<void()> on_changed) {
+        ++keys, seen = owner;
+        if (on_changed) on_changed();
+    };
+    shell::set_tool_openers(o);
+    const HWND owner = reinterpret_cast<HWND>(static_cast<uintptr_t>(0x1234));
+    castlemist::ui::open_character_dialog(owner);
+    CHECK_EQ(character, 1);
+    castlemist::ui::open_npc_catalogue(owner);
+    CHECK_EQ(npc, 1);
+    castlemist::ui::open_character_keys_dialog(owner, [&] { ++changed; });
+    CHECK_EQ(keys, 1);
+    CHECK_EQ(changed, 1);
+    CHECK(seen == owner);
+    shell::set_tool_openers({});
+    CHECK(!shell::tool_openers().character && !shell::tool_openers().npc && !shell::tool_openers().keys);
+}
+
+CM_TEST(shell_tools, file_names_lose_what_a_path_cannot_hold) {
+    CHECK(shell::file_safe_name(L"A: b/c\\d*?\"<>|") == L"A_ b_c_d______");
+    CHECK(shell::file_safe_name(L"Test Character") == L"Test Character");
+}
+
+// ---- the NPC catalogue -----------------------------------------------------------------
+
+CM_TEST(shell_npc, lists_the_catalogue_by_body_and_selects_the_first) {
+    shell::NpcTool t(nullptr);
+    unsigned seen = 0;
+    t.on_change = [&](unsigned c) { seen |= c; };
+    t.fetch_names();
+    CHECK_EQ(t.status(), std::string("No catalogue loaded yet."));
+    t.set_catalogue(small_catalogue(), true);
+    CHECK((seen & shell::NpcTool::Groups) && (seen & shell::NpcTool::Npcs) && (seen & shell::NpcTool::Status));
+    CHECK_EQ(t.groups().size(), size_t(4));
+    CHECK_EQ(t.groups()[0].label, std::string("model 100"));   // the body most NPCs share
+    CHECK_EQ(t.groups()[0].npcs, 3);
+    CHECK_EQ(t.group(), 0);
+    CHECK_EQ(t.npc(), 0);
+    CHECK_EQ(t.npcs().size(), size_t(3));
+    CHECK(t.current() && t.current()->id == 1);
+    CHECK(t.status().find("7 NPCs") == 0);
+    CHECK(t.status().find("(cached)") != std::string::npos);
+    CHECK(!t.busy());
+}
+
+// A new filter moves rows; the creature and the NPC selected stay selected at their new
+// rows, the view stays on them (castlemist::ui::anchor), and an entry the filter dropped
+// gives way to the first row at the top.
+CM_TEST(shell_npc, a_filter_keeps_the_selection_and_the_view_on_their_entries) {
+    shell::NpcTool t(nullptr);
+    anchor::View creature_view{26, 26, 52}, npc_view{0, 26, 104};
+    int asked[2] = {0, 0};
+    t.view_of = [&](shell::NpcTool::List l) {
+        ++asked[l];
+        return l == shell::NpcTool::Creatures ? creature_view : npc_view;
+    };
+    t.set_catalogue(small_catalogue(), false);
+    const int wolf = group_row(t, "model 200");
+    CHECK(wolf > 0);
+    t.select_group(wolf);
+    t.select_npc(1, true);
+    CHECK(t.current() && t.current()->id == 5);
+    const uint32_t wolf_key = t.groups()[static_cast<size_t>(wolf)].key;
+
+    const std::vector<uint32_t> before = group_keys(t);
+    asked[0] = asked[1] = 0;
+    t.set_filter("5");   // NPC 5 alone matches: its creature moves to the first row
+    CHECK(asked[0] > 0 && asked[1] > 0);
+    CHECK_EQ(t.groups().size(), size_t(1));
+    CHECK_EQ(t.group(), 0);
+    CHECK_EQ(t.groups()[0].key, wolf_key);
+    CHECK(t.current() && t.current()->id == 5);
+    const anchor::Result want = anchor::reanchor(before, group_keys(t), wolf_key, creature_view);
+    CHECK_EQ(want.selected_row, 0);
+    CHECK_EQ(t.scroll(shell::NpcTool::Creatures), want.scroll);
+
+    t.set_filter("");    // everything back: the same creature and NPC, wherever they are now
+    CHECK_EQ(t.groups().size(), size_t(4));
+    CHECK_EQ(t.group(), group_row(t, "model 200"));
+    CHECK(t.current() && t.current()->id == 5);
+    CHECK_EQ(t.npc(), 1);
+
+    t.set_filter("norn");   // the selected creature is gone: the first one, from the top
+    CHECK_EQ(t.groups().size(), size_t(1));
+    CHECK_EQ(t.group(), 0);
+    CHECK_EQ(t.scroll(shell::NpcTool::Creatures), int64_t(0));
+    CHECK_EQ(t.scroll(shell::NpcTool::Npcs_), int64_t(0));
+    CHECK(t.current() && t.current()->id == 6);
+}
+
+// A click previews at once; the keyboard's selection rests kRestMs first, and only the
+// entry it rests on is loaded.
+CM_TEST(shell_npc, the_preview_waits_for_the_selection_to_rest) {
+    shell::NpcTool t(nullptr);
+    int previews = 0;
+    t.on_change = [&](unsigned c) {
+        if (c & shell::NpcTool::Preview) ++previews;
+    };
+    t.set_catalogue(small_catalogue(), true);
+    CHECK_EQ(t.preview_id(), uint32_t(0));   // the first row was selected by the list, not opened yet
+    t.select_npc(1, true);
+    CHECK_EQ(t.preview_id(), uint32_t(2));
+    CHECK(!t.preview_busy());                // no 3D view in this test: nothing to wait for
+    CHECK(t.preview_note().find("No preview") == 0);
+
+    const int before = previews;
+    const DWORD start = GetTickCount();
+    t.select_npc(2, false);
+    t.select_npc(0, false);
+    t.select_npc(2, false);
+    CHECK_EQ(t.preview_id(), uint32_t(2));   // still the entry on show
+    CHECK_EQ(previews, before);
+    CHECK(pump_until([&] { return t.preview_id() == 3; }, 3000));
+    CHECK(GetTickCount() - start >= shell::NpcTool::kRestMs - 20);
+    CHECK_EQ(previews, before + 1);          // one load, for the entry the keys rested on
+
+    // An NPC with neither a body file nor a look says so, and Export says what it needs.
+    t.select_group(group_row(t, "(no body)"));
+    t.select_npc(0, true);
+    CHECK_EQ(t.preview_note(), std::string("This NPC has no body model."));
+    t.open_model();
+    CHECK_EQ(t.status(), std::string("This NPC has no body model."));
+    CHECK(t.export_blocker().find("Open Gw2.dat first") == 0);
+}
+
+// ---- the key manager and the Ripper ----------------------------------------------------
+
+// Add, rename and remove through the app's key store, in a scratch folder. The key itself
+// only ever stands in the native field.
+CM_TEST(shell_character, the_key_manager_edits_the_store) {
+    ScratchKeys scratch;
+    const HWND parent = hidden_window();
+    CHECK(parent != nullptr);
+    CHECK(shell::KeysTool::prepare(nullptr));
+    {
+        shell::KeysTool keys(parent);
+        int stored = 0;
+        keys.on_keys_changed = [&] { ++stored; };
+        CHECK(keys.field() != nullptr);
+        CHECK(keys.names().empty());
+        keys.save();
+        CHECK_EQ(keys.message(), std::string("Enter both a name and an API key."));
+        keys.set_name("  Main  ");
+        keys.set_field_text(L"  NOT-A-REAL-KEY-0001 ");
+        keys.save();
+        CHECK_EQ(stored, 1);
+        CHECK_EQ(keys.names().size(), size_t(1));
+        CHECK_EQ(keys.names()[0], std::string("Main"));
+        CHECK_EQ(keys.selected(), 0);
+
+        keys.set_name("Alt");
+        keys.rename();
+        CHECK_EQ(keys.names()[0], std::string("Alt"));
+        CHECK_EQ(stored, 2);
+
+        keys.remove();                        // asks first
+        CHECK_EQ(keys.names().size(), size_t(1));
+        CHECK(keys.message().find("Remove the key \"Alt\"?") == 0);
+        keys.remove();
+        CHECK(keys.names().empty());
+        CHECK_EQ(stored, 3);
+        CHECK_EQ(GetWindowTextLengthW(keys.field()), 0);
+    }
+    DestroyWindow(parent);
+}
+
+// The whole flow on the fixture account: the key from the store, the characters, one
+// character's pieces and tabs, the look editor's state, and the options the exports and
+// the preview share.
+CM_TEST(shell_character, a_fixture_account_is_ripped_without_going_online) {
+    ScratchKeys scratch;
+    const HWND parent = hidden_window();
+    CHECK(shell::KeysTool::prepare(nullptr));
+    {
+        shell::KeysTool keys(parent);
+        keys.set_name("Fixture");
+        keys.set_field_text(L"NOT-A-REAL-KEY-0002");
+        keys.save();
+        CHECK_EQ(keys.names().size(), size_t(1));
+    }
+    shell::use_ripper_fixture(CM_TEST_DATA_DIR "/character");
+    {
+        shell::RipperTool t(nullptr);
+        unsigned seen = 0;
+        t.on_change = [&](unsigned c) { seen |= c; };
+        t.start(nullptr);
+        CHECK_EQ(t.keys().size(), size_t(1));
+        CHECK_EQ(t.key(), 0);
+        CHECK(!t.has_character());
+        CHECK_EQ(t.export_blocker(), std::string("Fetch a character first."));
+
+        t.fetch_characters();
+        CHECK(t.busy());
+        CHECK(pump_until([&] { return !t.busy(); }));
+        const auto& names = t.characters();
+        const auto it = std::find(names.begin(), names.end(), std::string("Test Character"));
+        CHECK(it != names.end());
+        CHECK(t.status().find("characters - pick one.") != std::string::npos);
+
+        t.select_character(static_cast<int>(it - names.begin()));
+        CHECK(pump_until([&] { return !t.busy(); }));
+        CHECK(t.has_character());
+        CHECK(t.title().find("Test Character - ") == 0);
+        CHECK(!t.pieces().empty());
+        CHECK(!t.tabs().empty());
+        CHECK(t.tab() >= 0);
+        CHECK(t.status().find("Content map not built") != std::string::npos);   // no archive here
+        CHECK((seen & shell::RipperTool::Pieces) && (seen & shell::RipperTool::Look) && (seen & shell::RipperTool::Preview));
+        CHECK(t.preview_note().find("No preview") == 0);   // no 3D view in this test
+        CHECK(t.export_blocker().find("Open Gw2.dat first") == 0);
+        CHECK(t.file_name() == L"Test Character");
+
+        // The look editor: what is on show is what the exports and the preview are given.
+        CHECK(!t.look_dirty());
+        CHECK_EQ(t.colours().size(), size_t(shell::RipperTool::kColours));
+        CHECK_EQ(t.physiques().front(), std::string("Not set"));
+        t.set_look_tab(shell::RipperTool::kFaceDetailsTab);
+        CHECK_EQ(t.look_tab(), shell::RipperTool::kFaceDetailsTab);
+        CHECK(!t.face_sliders().empty());
+        t.set_face_slider(0, 80);
+        CHECK_EQ(t.face_sliders()[0].percent, 80);
+        t.set_glow(40);
+        CHECK_EQ(t.glow_percent(), 40);
+        CHECK(t.look_dirty());
+        CHECK(t.status().find("Save look to keep it.") != std::string::npos);
+        const auto character = t.assembly_options(false), avatar = t.assembly_options(true);
+        CHECK(character.weapons == castlemist::ripper::WeaponPlacement::Stowed);
+        CHECK(avatar.weapons == castlemist::ripper::WeaponPlacement::None);
+        CHECK_EQ(character.face, avatar.face);
+        CHECK_EQ(character.hair, avatar.hair);
+        CHECK(!character.research && !character.vrchat);   // nothing the classic exports do not set
+    }
+    shell::set_ripper_http({});
+    DestroyWindow(parent);
+}
+
+// ---- the preview surface ---------------------------------------------------------------
+
+// A composed model comes with the default bounds (a unit sphere at the origin), which
+// would put the preview's camera inside it: the bounds are taken from its vertices. A
+// model whose sphere already holds it keeps its own.
+CM_TEST(model_surface, a_model_without_bounds_gets_them_from_its_vertices) {
+    ModelPreview model;
+    ModelMeshCPU mesh;
+    const float pts[4][3] = {{-16, -6, -78}, {16, 7, 0}, {0, 0, -40}, {3, -2, -10}};
+    for (const auto& p : pts) {
+        GVertex v{};
+        v.px = p[0];
+        v.py = p[1];
+        v.pz = p[2];
+        mesh.vertices.push_back(v);
+    }
+    model.meshes.push_back(mesh);
+    CHECK(castlemist::ui::fit_model_bounds(model));
+    CHECK(std::fabs(model.center[0] - 0.0f) < 1e-4f);
+    CHECK(std::fabs(model.center[1] - 0.5f) < 1e-4f);
+    CHECK(std::fabs(model.center[2] + 39.0f) < 1e-4f);
+    CHECK(std::fabs(model.radius - 0.5f * std::sqrt(32.0f * 32 + 13.0f * 13 + 78.0f * 78)) < 1e-3f);
+    const float radius = model.radius;
+    CHECK(!castlemist::ui::fit_model_bounds(model));      // its sphere holds it now
+    CHECK_EQ(model.radius, radius);
+
+    ModelPreview read;                                     // as read from the archive: bounds of its own
+    read.meshes.push_back(mesh);
+    read.center[2] = -39.0f;
+    read.radius = 60.0f;
+    CHECK(!castlemist::ui::fit_model_bounds(read));
+    CHECK_EQ(read.radius, 60.0f);
+
+    ModelPreview empty;
+    CHECK(!castlemist::ui::fit_model_bounds(empty));
+    CHECK_EQ(empty.radius, 1.0f);
+}
+
+// A surface draws its model on its own view of the renderer and leaves the main view alone.
+CM_TEST(model_surface, draws_on_a_view_of_its_own) {
+    namespace r = castlemist::render;
+    const HWND parent = hidden_window();
+    CHECK(parent != nullptr);
+    std::unique_ptr<castlemist::ui::ModelSurface> s = castlemist::ui::ModelSurface::create(parent);
+    if (!s) {
+        DestroyWindow(parent);
+        SKIP_NO_DEVICE("no D3D11 device for the preview surface");
+    }
+    CHECK(r::current_view() == nullptr);
+    CHECK_EQ(r::submesh_count(), 0);
+    CHECK(!s->has_model());
+    CHECK(!s->shader_available());
+
+    auto model = std::make_shared<ModelPreview>();
+    ModelMeshCPU mesh;
+    const float xy[4][2] = {{-1, -1}, {1, -1}, {1, 1}, {-1, 1}};
+    for (const auto& p : xy) {
+        GVertex v{};
+        v.px = p[0];
+        v.py = p[1];
+        v.nz = -1.0f;
+        mesh.vertices.push_back(v);
+    }
+    mesh.indices = {0, 1, 2, 0, 2, 3};
+    mesh.vertexCount = 4;
+    model->meshes.push_back(std::move(mesh));
+    model->radius = 1.5f;
+    s->set_model(model);
+    CHECK(s->has_model());
+    CHECK_EQ(s->stats().meshes, 1);
+    CHECK_EQ(s->stats().triangles, 2);
+    CHECK_EQ(r::submesh_count(), 0);          // the main view has no model: the surface's is its own
+    CHECK(r::current_view() == nullptr);
+
+    s->set_mode(castlemist::ui::ModelSurface::Mode::Wireframe);
+    CHECK(s->mode() == castlemist::ui::ModelSurface::Mode::Wireframe);
+    s->set_mode(castlemist::ui::ModelSurface::Mode::Shader);   // no game materials: refused
+    CHECK(s->mode() == castlemist::ui::ModelSurface::Mode::Wireframe);
+    s->set_grid(false);
+    CHECK(!s->grid());
+    CHECK(r::show_grid());                    // the main view's grid is as it was
+    CHECK_EQ(s->clip_count(), 0);
+
+    ShowWindow(parent, SW_SHOWNOACTIVATE);
+    s->place(RECT{10, 10, 210, 160});
+    UpdateWindow(s->window());
+    CHECK(s->frames() > 0);
+    RECT on_screen{};
+    const std::filesystem::path bmp =
+        std::filesystem::temp_directory_path() / ("cm_test_surface_" + std::to_string(GetCurrentProcessId()) + ".bmp");
+    CHECK(s->save_frame(bmp.string(), on_screen));
+    CHECK_EQ(on_screen.right - on_screen.left, LONG(200));
+    CHECK(std::filesystem::exists(bmp) && std::filesystem::file_size(bmp) > 54);
+    std::error_code ec;
+    std::filesystem::remove(bmp, ec);
+    s->hide();
+    s.reset();
+    CHECK(r::current_view() == nullptr);
+    DestroyWindow(parent);
+}

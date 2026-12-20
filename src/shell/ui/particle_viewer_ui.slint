@@ -1,0 +1,913 @@
+// The Particle viewer: the classic Particle Browser's lists, filters and inspector,
+// with a live preview of the picked model's effects in the middle.
+//
+// Each control has an id in FxCtl, which numbers them as
+// castlemist/ui/shell_particles.h (ParticleControl) does; that header maps every
+// control of the classic window to one of them. Buttons and switches report
+// `click(id)`, choices `choice-open(id, x, y)` (C++ shows their items as a native
+// menu), and the list, the search box, the time slider and the seed their own
+// callbacks.
+//
+// The preview is an image C++ refreshes from the player's newest frame
+// (castlemist/ui/particle_preview.h); nothing here is a native child window.
+
+import { ListView } from "std-widgets.slint";
+import { Theme, Glyph } from "theme.slint";
+import { ScrollThumb, SearchBox, Splitter } from "widgets.slint";
+import { ToolButton, ToolSep, ChoiceButton, Slider, VGlyph } from "viewer.slint";
+
+export { Theme }
+
+export struct FxColumn {
+    title: string,
+    x: length,           // from the list's left edge
+    width: length,       // the last column takes what is left
+}
+
+export struct FxRow {
+    cells: [string],
+}
+
+export struct FxField {
+    group: string,
+    label: string,
+    value: string,
+    meaning: string,
+}
+
+export struct FxEmitter {
+    title: string,
+    kind: string,
+    texture: string,
+    blend: string,
+    spawn: string,
+    lifetime: string,
+    looping: string,
+    colour: string,
+    size: string,
+    note: string,
+    thumb: image,
+    colour-strip: image,
+    size-plot: image,
+    drawable: bool,
+    shown: bool,
+    open: bool,          // its field list is unfolded
+    fields: [FxField],
+}
+
+export struct FxNote {
+    tag: string,         // "UNPROVEN", "Warning" or ""
+    text: string,
+}
+
+// Control ids: castlemist/ui/shell_particles.h, enum ParticleControl, in the same order.
+export global FxCtl {
+    out property <int> tabs: 0;
+    out property <int> search: 1;
+    out property <int> list: 2;
+    out property <int> filter-streaks: 3;
+    out property <int> filter-lightning: 4;
+    out property <int> filter-mesh: 5;
+    out property <int> filter-bursts: 6;
+    out property <int> filter-tracks: 7;
+    out property <int> alignment: 8;
+    out property <int> effect-class: 9;
+    out property <int> emitters: 10;
+    out property <int> notes: 11;
+    out property <int> play: 12;
+    out property <int> restart: 13;
+    out property <int> time: 14;
+    out property <int> seed: 15;
+    out property <int> speed: 16;
+    out property <int> export: 17;
+    out property <int> copy-id: 18;
+    out property <int> save-stats: 19;
+    out property <int> status: 20;
+    out property <int> preview: 21;
+    out property <int> loop: 22;
+    out property <int> grid: 23;
+    out property <int> markers: 24;
+    out property <int> reset-view: 25;
+    out property <int> show-in-browser: 26;
+    out property <int> count: 27;
+}
+
+component TabButton inherits Rectangle {
+    in property <string> label;
+    in property <bool> current;
+    callback clicked();
+    height: 30px;
+    width: t.preferred-width + 24px;
+    accessible-role: tab;
+    accessible-label: root.label;
+    accessible-item-selected: root.current;
+    accessible-action-default => { root.clicked(); }
+    t := Text {
+        text: root.label;
+        color: root.current || touch.has-hover ? Theme.text : Theme.muted;
+        font-size: Theme.body;
+        font-weight: root.current ? 600 : 400;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+    Rectangle {
+        y: parent.height - 2px;
+        height: 2px;
+        x: 8px;
+        width: parent.width - 16px;
+        border-radius: 1px;
+        background: root.current ? Theme.accent : transparent;
+        animate background { duration: Theme.fade; }
+    }
+    touch := TouchArea { clicked => { root.clicked(); } }
+}
+
+// A filter switch: a pill, lit while it restricts the list.
+component FilterPill inherits Rectangle {
+    in property <string> label;
+    in property <bool> active;
+    callback clicked();
+    height: 26px;
+    width: t.preferred-width + 22px;
+    border-radius: 13px;
+    border-width: 1px;
+    border-color: root.active ? Theme.accent : Theme.hairline;
+    background: root.active ? Theme.selected : touch.has-hover ? Theme.raised : transparent;
+    animate background, border-color { duration: Theme.fade; }
+    accessible-role: checkbox;
+    accessible-label: root.label;
+    accessible-checked: root.active;
+    accessible-action-default => { root.clicked(); }
+    t := Text {
+        text: root.label;
+        color: root.active ? Theme.accent : Theme.text;
+        font-size: Theme.small;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+    touch := TouchArea { clicked => { root.clicked(); } }
+}
+
+// A bordered one-line number box (the seed).
+component NumberBox inherits Rectangle {
+    in-out property <string> text <=> input.text;
+    in property <string> tip;
+    callback accepted(string);
+    height: 28px;
+    width: 76px;
+    border-radius: Theme.radius;
+    border-width: 1px;
+    border-color: input.has-focus ? Theme.accent : Theme.hairline;
+    background: Theme.bg;
+    animate border-color { duration: Theme.fade; }
+    TouchArea {
+        mouse-cursor: MouseCursor.text;
+        clicked => { input.focus(); }
+    }
+    input := TextInput {
+        x: 8px;
+        width: parent.width - 16px;
+        height: parent.height;
+        color: Theme.text;
+        font-size: Theme.small;
+        vertical-alignment: center;
+        input-type: number;
+        selection-background-color: Theme.accent.with-alpha(0.35);
+        selection-foreground-color: Theme.text;
+        accessible-role: text-input;
+        accessible-label: root.tip;
+        accepted => { root.accepted(self.text); }
+        changed has-focus => {
+            if !self.has-focus { root.accepted(self.text); }
+        }
+    }
+}
+
+component PanelHead inherits Rectangle {
+    in property <string> title;
+    in property <string> detail;
+    height: 30px;
+    background: Theme.panel;
+    Rectangle { y: parent.height - 1px; height: 1px; background: Theme.hairline; }
+    HorizontalLayout {
+        padding-left: 12px;
+        padding-right: 12px;
+        spacing: 8px;
+        Text { text: root.title; color: Theme.text; font-size: Theme.small; font-weight: 600; vertical-alignment: center; }
+        Text { horizontal-stretch: 1; text: root.detail; color: Theme.muted; font-size: Theme.small; vertical-alignment: center; overflow: elide; }
+    }
+}
+
+// One line of an emitter card: a caption, then what it says.
+component CardLine inherits HorizontalLayout {
+    in property <string> caption;
+    in property <string> value;
+    spacing: 8px;
+    Text { width: 58px; text: root.caption; color: Theme.muted; font-size: Theme.small; }
+    Text { horizontal-stretch: 1; text: root.value; color: Theme.text; font-size: Theme.small; wrap: word-wrap; }
+}
+
+component EmitterCard inherits Rectangle {
+    in property <FxEmitter> e;
+    callback shown-toggled();
+    callback open-toggled();
+    border-radius: Theme.radius;
+    border-width: 1px;
+    border-color: Theme.hairline;
+    background: Theme.panel;
+    VerticalLayout {
+        padding: 10px;
+        spacing: 6px;
+        HorizontalLayout {
+            spacing: 10px;
+            Rectangle {
+                width: 56px;
+                height: 56px;
+                border-radius: 4px;
+                border-width: 1px;
+                border-color: Theme.hairline;
+                background: #16181d;
+                clip: true;
+                Image {
+                    x: 1px;
+                    y: 1px;
+                    width: parent.width - 2px;
+                    height: parent.height - 2px;
+                    source: root.e.thumb;
+                    image-fit: contain;
+                    opacity: root.e.shown && root.e.drawable ? 1 : 0.35;
+                }
+            }
+            VerticalLayout {
+                horizontal-stretch: 1;
+                alignment: center;
+                spacing: 2px;
+                Text { text: root.e.title; color: Theme.text; font-size: Theme.body; font-weight: 600; overflow: elide; }
+                Text { text: root.e.kind; color: Theme.muted; font-size: Theme.small; wrap: word-wrap; }
+            }
+            VerticalLayout {
+                alignment: start;
+                ToolButton {
+                    text: !root.e.drawable ? "Not drawn" : root.e.shown ? "Drawn" : "Hidden";
+                    checked: root.e.shown && root.e.drawable;
+                    enabled: root.e.drawable;
+                    tip: "Draw this emitter";
+                    clicked => { root.shown-toggled(); }
+                }
+            }
+        }
+        CardLine { caption: "Texture"; value: root.e.texture; }
+        CardLine { caption: "Blend"; value: root.e.blend; }
+        CardLine { caption: "Spawn"; value: root.e.spawn; }
+        CardLine { caption: "Lifetime"; value: root.e.lifetime; }
+        CardLine { caption: "Looping"; value: root.e.looping; }
+        HorizontalLayout {
+            spacing: 8px;
+            Text { width: 58px; text: "Colour"; color: Theme.muted; font-size: Theme.small; }
+            VerticalLayout {
+                horizontal-stretch: 1;
+                spacing: 3px;
+                Rectangle {
+                    height: 16px;
+                    border-radius: 3px;
+                    clip: true;
+                    Image { width: parent.width; height: parent.height; source: root.e.colour-strip; image-fit: fill; }
+                }
+                Text { text: root.e.colour + "  (birth to death; below: with opacity)"; color: Theme.text; font-size: Theme.small; wrap: word-wrap; }
+            }
+        }
+        HorizontalLayout {
+            spacing: 8px;
+            Text { width: 58px; text: "Size"; color: Theme.muted; font-size: Theme.small; }
+            VerticalLayout {
+                horizontal-stretch: 1;
+                spacing: 3px;
+                Rectangle {
+                    height: 30px;
+                    border-radius: 3px;
+                    clip: true;
+                    Image { width: parent.width; height: parent.height; source: root.e.size-plot; image-fit: fill; }
+                }
+                Text { text: root.e.size; color: Theme.text; font-size: Theme.small; wrap: word-wrap; }
+            }
+        }
+        if root.e.note != "" : Text {
+            text: root.e.note;
+            color: Theme.warning;
+            font-size: Theme.small;
+            wrap: word-wrap;
+        }
+        // Every decoded field, folded away until asked for.
+        Rectangle {
+            height: 24px;
+            border-radius: 4px;
+            background: ft.has-hover ? Theme.hover : transparent;
+            accessible-role: button;
+            accessible-label: "All fields";
+            accessible-expanded: root.e.open;
+            accessible-action-default => { root.open-toggled(); }
+            ft := TouchArea { clicked => { root.open-toggled(); } }
+            HorizontalLayout {
+                padding-left: 2px;
+                spacing: 6px;
+                Text { text: root.e.open ? Glyph.chevron-down : Glyph.chevron-right; font-family: Theme.icons; font-size: 9px; color: Theme.muted; vertical-alignment: center; }
+                Text { horizontal-stretch: 1; text: "All fields (" + root.e.fields.length + ")"; color: Theme.muted; font-size: Theme.small; vertical-alignment: center; }
+            }
+        }
+        if root.e.open : VerticalLayout {
+            spacing: 3px;
+            for f[i] in root.e.fields : VerticalLayout {
+                if i == 0 || root.e.fields[i - 1].group != f.group : Text {
+                    text: f.group;
+                    color: Theme.accent;
+                    font-size: Theme.small;
+                    font-weight: 600;
+                }
+                HorizontalLayout {
+                    spacing: 8px;
+                    Text { width: 38%; text: f.label; color: Theme.muted; font-size: Theme.small; wrap: word-wrap; }
+                    VerticalLayout {
+                        horizontal-stretch: 1;
+                        Text { text: f.value; color: Theme.text; font-size: Theme.small; wrap: word-wrap; }
+                        if f.meaning != "" : Text { text: f.meaning; color: Theme.muted; font-size: Theme.small; wrap: word-wrap; }
+                    }
+                }
+            }
+        }
+    }
+}
+
+export component ParticleViewer inherits Window {
+    title: "Particle Viewer";
+    preferred-width: 1480px;
+    preferred-height: 880px;
+    min-width: 1120px;
+    min-height: 600px;
+    background: Theme.bg;
+    default-font-family: Theme.font;
+    default-font-size: Theme.body;
+
+    // The lists
+    in-out property <int> tab;                 // 0 Models, 1 Effects
+    in-out property <string> search-text;
+    in property <string> search-hint;
+    in property <bool> f-streaks;
+    in property <bool> f-lightning;
+    in property <bool> f-mesh;
+    in property <bool> f-bursts;
+    in property <bool> f-tracks;
+    in property <string> alignment-text;
+    in property <bool> alignment-active;
+    in property <string> class-text;
+    in property <bool> class-active;
+    in property <[FxColumn]> columns;
+    in property <[FxRow]> rows;
+    in-out property <int> current-row: -1;
+    in property <string> empty-text;
+    callback tab-selected(int);
+    callback search-edited(string);
+    callback row-activated(int);
+
+    // The preview
+    in property <image> frame;
+    in property <bool> has-model;
+    in property <bool> model-loading;
+    in property <string> model-title;          // "Model 123456"
+    in property <string> model-summary;        // "3 emitters in 2 clouds"
+    in property <string> model-message;        // why nothing plays, or ""
+    out property <length> view-w: view.width;
+    out property <length> view-h: view.height;
+    callback orbit(length, length);
+    callback zoom(length);
+
+    // The transport
+    in property <bool> playing;
+    in property <int> time-step;
+    in property <int> time-max: 600;
+    in property <string> time-text;
+    in property <string> speed-text;
+    in-out property <string> seed-text;
+    in property <bool> loop;
+    in property <bool> replays;                // a burst-only model: the loop replays it
+    in property <bool> grid;
+    in property <bool> markers;
+    callback seek(int, bool);
+    callback seed-accepted(string);
+
+    // The inspector
+    in property <[FxEmitter]> emitters;
+    in property <[FxNote]> notes;
+    in property <string> stats;
+    in property <bool> stats-ready;
+    callback emitter-shown(int);
+    callback emitter-open(int);
+
+    // Status
+    in property <string> status;
+    in property <string> cost;
+
+    // Buttons and switches by FxCtl id; choices open as native menus.
+    callback click(int);
+    callback choice-open(int, length, length);
+
+    in-out property <length> list-width: 496px;
+    in-out property <length> side-width: 392px;
+    property <length> list-drag-start;
+    property <length> side-drag-start;
+    property <int> page: max(1, floor(list.visible-height / Theme.row-h) - 1);
+
+    public function reveal-row(row: int) {
+        if row < 0 { return; }
+        if row * Theme.row-h < -list.content-y {
+            list.content-y = -row * Theme.row-h;
+        } else if (row + 1) * Theme.row-h > -list.content-y + list.visible-height {
+            list.content-y = -((row + 1) * Theme.row-h - list.visible-height);
+        }
+    }
+    function move-to(row: int) {
+        if root.rows.length == 0 { return; }
+        root.current-row = clamp(row, 0, root.rows.length - 1);
+        root.reveal-row(root.current-row);
+        root.row-activated(root.current-row);
+    }
+
+    VerticalLayout {
+        // ---- top: tabs, search, filters ----
+        Rectangle {
+            height: 78px;
+            background: Theme.panel;
+            Rectangle { y: parent.height - 1px; height: 1px; background: Theme.hairline; }
+            VerticalLayout {
+                padding-left: 10px;
+                padding-right: 10px;
+                padding-top: 6px;
+                padding-bottom: 8px;
+                spacing: 6px;
+                HorizontalLayout {
+                    spacing: 8px;
+                    height: 32px;
+                    TabButton { label: "Models"; current: root.tab == 0; clicked => { root.tab-selected(0); } }
+                    TabButton { label: "Effects"; current: root.tab == 1; clicked => { root.tab-selected(1); } }
+                    SearchBox {
+                        horizontal-stretch: 1;
+                        text <=> root.search-text;
+                        placeholder: root.search-hint;
+                        edited(t) => { root.search-edited(t); }
+                    }
+                }
+                HorizontalLayout {
+                    spacing: 6px;
+                    height: 26px;
+                    Text { text: "Filter"; color: Theme.muted; font-size: Theme.small; font-weight: 600; vertical-alignment: center; }
+                    if root.tab == 0 : HorizontalLayout {
+                        spacing: 6px;
+                        FilterPill { label: "Streaks"; active: root.f-streaks; clicked => { root.click(FxCtl.filter-streaks); } }
+                        FilterPill { label: "Lightning"; active: root.f-lightning; clicked => { root.click(FxCtl.filter-lightning); } }
+                        FilterPill { label: "Mesh particles"; active: root.f-mesh; clicked => { root.click(FxCtl.filter-mesh); } }
+                        FilterPill { label: "Bursts"; active: root.f-bursts; clicked => { root.click(FxCtl.filter-bursts); } }
+                        FilterPill { label: "Clip tracks"; active: root.f-tracks; clicked => { root.click(FxCtl.filter-tracks); } }
+                        ChoiceButton {
+                            width: 208px;
+                            height: 26px;
+                            text: root.alignment-text;
+                            tip: "Sprite alignment";
+                            border-color: root.alignment-active ? Theme.accent : Theme.hairline;
+                            open(x, y) => { root.choice-open(FxCtl.alignment, x, y); }
+                        }
+                    }
+                    if root.tab == 1 : ChoiceButton {
+                        width: 168px;
+                        height: 26px;
+                        text: root.class-text;
+                        tip: "Effect class";
+                        border-color: root.class-active ? Theme.accent : Theme.hairline;
+                        open(x, y) => { root.choice-open(FxCtl.effect-class, x, y); }
+                    }
+                    Rectangle { horizontal-stretch: 1; }
+                }
+            }
+        }
+
+        // ---- middle: list | preview | inspector ----
+        HorizontalLayout {
+            vertical-stretch: 1;
+
+            // The list
+            Rectangle {
+                width: root.list-width;
+                background: Theme.bg;
+                VerticalLayout {
+                    Rectangle {
+                        height: 30px;
+                        background: Theme.panel;
+                        Rectangle { y: parent.height - 1px; height: 1px; background: Theme.hairline; }
+                        for c[ci] in root.columns : Text {
+                            x: 12px + c.x;
+                            width: ci == root.columns.length - 1 ? max(c.width, root.list-width - 22px - c.x) : c.width - 6px;
+                            height: parent.height;
+                            text: c.title;
+                            color: Theme.muted;
+                            font-size: Theme.small;
+                            font-weight: 600;
+                            vertical-alignment: center;
+                            overflow: elide;
+                        }
+                    }
+                    Rectangle {
+                        vertical-stretch: 1;
+                        keys := FocusScope {
+                            key-pressed(e) => {
+                                if e.text == Key.UpArrow { root.move-to(root.current-row - 1); return accept; }
+                                if e.text == Key.DownArrow { root.move-to(root.current-row + 1); return accept; }
+                                if e.text == Key.PageUp { root.move-to(root.current-row - root.page); return accept; }
+                                if e.text == Key.PageDown { root.move-to(root.current-row + root.page); return accept; }
+                                if e.text == Key.Home { root.move-to(0); return accept; }
+                                if e.text == Key.End { root.move-to(root.rows.length - 1); return accept; }
+                                if e.text == " " { root.click(FxCtl.play); return accept; }
+                                reject
+                            }
+                            list := ListView {
+                                vertical-scrollbar-policy: always-off;
+                                horizontal-scrollbar-policy: always-off;
+                                accessible-label: root.tab == 0 ? "Models" : "Effects";
+                                for row[i] in root.rows : Rectangle {
+                                    height: Theme.row-h;
+                                    background: i == root.current-row ? Theme.selected : touch.has-hover ? Theme.hover : transparent;
+                                    accessible-role: list-item;
+                                    accessible-item-selected: i == root.current-row;
+                                    accessible-item-index: i;
+                                    accessible-action-default => { touch.clicked(); }
+                                    touch := TouchArea {
+                                        clicked => {
+                                            keys.focus();
+                                            root.current-row = i;
+                                            root.row-activated(i);
+                                        }
+                                    }
+                                    Rectangle { x: 0; width: 2px; background: i == root.current-row ? Theme.accent : transparent; }
+                                    for cell[ci] in row.cells : Text {
+                                        x: 12px + root.columns[ci].x;
+                                        width: ci == root.columns.length - 1 ? max(root.columns[ci].width, root.list-width - 22px - root.columns[ci].x) : root.columns[ci].width - 6px;
+                                        height: parent.height;
+                                        text: cell;
+                                        color: ci == 0 ? Theme.text : cell == "0" ? Theme.hairline.brighter(40%) : Theme.muted;
+                                        font-size: Theme.body;
+                                        vertical-alignment: center;
+                                        overflow: elide;
+                                    }
+                                }
+                            }
+                        }
+                        Text {
+                            visible: root.rows.length == 0;
+                            x: 24px;
+                            width: parent.width - 48px;
+                            text: root.empty-text;
+                            color: Theme.muted;
+                            font-size: Theme.body;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                            wrap: word-wrap;
+                        }
+                        ScrollThumb {
+                            x: parent.width - self.width - 1px;
+                            height: parent.height;
+                            content-y <=> list.content-y;
+                            content-height: list.content-height;
+                            visible-height: list.visible-height;
+                        }
+                    }
+                }
+            }
+            Splitter {
+                drag-started => { root.list-drag-start = root.list-width; }
+                dragged(d) => { root.list-width = clamp(root.list-drag-start + d, 320px, max(320px, root.width - root.side-width - 380px)); }
+            }
+
+            // The preview, its transport and the notes
+            VerticalLayout {
+                horizontal-stretch: 1;
+                min-width: 360px;
+                PanelHead {
+                    title: root.model-title == "" ? "Preview" : root.model-title;
+                    detail: root.model-summary;
+                }
+                view := Rectangle {
+                    vertical-stretch: 1;
+                    min-height: 160px;
+                    background: #0d0e12;
+                    clip: true;
+                    Image {
+                        width: parent.width;
+                        height: parent.height;
+                        source: root.frame;
+                        image-fit: fill;
+                        visible: root.has-model;
+                    }
+                    Text {
+                        visible: root.model-message != "";
+                        x: 24px;
+                        width: parent.width - 48px;
+                        text: root.model-message;
+                        color: Theme.muted;
+                        font-size: Theme.body;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                        wrap: word-wrap;
+                    }
+                    drag := TouchArea {
+                        property <length> last-x;
+                        property <length> last-y;
+                        mouse-cursor: self.pressed ? MouseCursor.grabbing : MouseCursor.grab;
+                        pointer-event(e) => {
+                            if e.kind == PointerEventKind.down {
+                                keys.focus();
+                                self.last-x = self.mouse-x;
+                                self.last-y = self.mouse-y;
+                            }
+                        }
+                        moved => {
+                            if self.pressed {
+                                root.orbit(self.mouse-x - self.last-x, self.mouse-y - self.last-y);
+                                self.last-x = self.mouse-x;
+                                self.last-y = self.mouse-y;
+                            }
+                        }
+                        scroll-event(e) => {
+                            root.zoom(e.delta-y);
+                            return accept;
+                        }
+                        double-clicked => { root.click(FxCtl.reset-view); }
+                    }
+                }
+                // Transport: play, restart, the time slider, the time; then seed, speed and the view.
+                Rectangle {
+                    height: 76px;
+                    background: Theme.panel;
+                    Rectangle { y: 0; height: 1px; background: Theme.hairline; }
+                    VerticalLayout {
+                        padding-left: 10px;
+                        padding-right: 10px;
+                        padding-top: 7px;
+                        padding-bottom: 6px;
+                        spacing: 4px;
+                        HorizontalLayout {
+                            spacing: 6px;
+                            height: 28px;
+                            ToolButton {
+                                glyph: root.playing ? VGlyph.pause : VGlyph.play;
+                                text: root.playing ? "Pause" : "Play";
+                                enabled: root.has-model;
+                                tip: "Play or pause (Space)";
+                                clicked => { root.click(FxCtl.play); }
+                            }
+                            ToolButton {
+                                glyph: VGlyph.reset;
+                                text: "Restart";
+                                enabled: root.has-model;
+                                tip: "Restart from 0 with the seed";
+                                clicked => { root.click(FxCtl.restart); }
+                            }
+                            VerticalLayout {
+                                horizontal-stretch: 1;
+                                alignment: center;
+                                Slider {
+                                    value: root.time-step;
+                                    max: root.time-max;
+                                    enabled: root.has-model;
+                                    tip: "Time (0 to 10 s): a drag pauses and seeks";
+                                    moved(v, final) => { root.seek(v, final); }
+                                }
+                            }
+                            Text {
+                                width: 58px;
+                                text: root.time-text;
+                                color: Theme.text;
+                                font-size: Theme.small;
+                                horizontal-alignment: right;
+                                vertical-alignment: center;
+                            }
+                        }
+                        HorizontalLayout {
+                            spacing: 6px;
+                            height: 28px;
+                            Text { text: "Seed"; color: Theme.muted; font-size: Theme.small; vertical-alignment: center; }
+                            NumberBox {
+                                text <=> root.seed-text;
+                                tip: "Seed";
+                                accepted(t) => { root.seed-accepted(t); }
+                            }
+                            Text { text: "Speed"; color: Theme.muted; font-size: Theme.small; vertical-alignment: center; }
+                            ChoiceButton {
+                                width: 78px;
+                                text: root.speed-text;
+                                tip: "Speed";
+                                open(x, y) => { root.choice-open(FxCtl.speed, x, y); }
+                            }
+                            ToolSep { }
+                            ToolButton {
+                                glyph: VGlyph.loop;
+                                text: "Loop";
+                                checked: root.loop;
+                                tip: "Replay an effect that fires once when it has run out";
+                                clicked => { root.click(FxCtl.loop); }
+                            }
+                            ToolButton {
+                                glyph: VGlyph.grid;
+                                text: "Grid";
+                                checked: root.grid;
+                                clicked => { root.click(FxCtl.grid); }
+                            }
+                            ToolButton {
+                                text: "Markers";
+                                checked: root.markers;
+                                tip: "A cross at each emitter's origin";
+                                clicked => { root.click(FxCtl.markers); }
+                            }
+                            ToolButton {
+                                glyph: VGlyph.fit;
+                                text: "Reset view";
+                                tip: "Reset the camera (double-click the preview)";
+                                clicked => { root.click(FxCtl.reset-view); }
+                            }
+                            Rectangle { horizontal-stretch: 1; }
+                            Text {
+                                text: root.replays ? (root.loop ? "fires once: replaying" : "fires once") : "";
+                                color: Theme.muted;
+                                font-size: Theme.small;
+                                vertical-alignment: center;
+                            }
+                        }
+                    }
+                }
+                // What the preview approximates: always on show.
+                PanelHead {
+                    title: "Notes";
+                    detail: root.notes.length == 0 ? "" : "what this preview approximates or leaves out";
+                }
+                Rectangle {
+                    height: 168px;
+                    background: Theme.bg;
+                    clip: true;
+                    notes-flick := Flickable {
+                        content-height: notes-col.preferred-height + 12px;
+                        notes-col := VerticalLayout {
+                            width: parent.width;
+                            padding-left: 12px;
+                            padding-right: 16px;
+                            padding-top: 8px;
+                            spacing: 5px;
+                            alignment: start;
+                            for n in root.notes : HorizontalLayout {
+                                spacing: 8px;
+                                if n.tag != "" : VerticalLayout {
+                                    alignment: start;
+                                    Rectangle {
+                                        height: 16px;
+                                        width: tag.preferred-width + 10px;
+                                        border-radius: Theme.badge-radius;
+                                        background: Theme.warning.with-alpha(0.16);
+                                        tag := Text {
+                                            text: n.tag;
+                                            color: Theme.warning;
+                                            font-size: 10px;
+                                            font-weight: 700;
+                                            horizontal-alignment: center;
+                                            vertical-alignment: center;
+                                        }
+                                    }
+                                }
+                                Text { horizontal-stretch: 1; text: n.text; color: Theme.text; font-size: Theme.small; wrap: word-wrap; }
+                            }
+                        }
+                    }
+                    Text {
+                        visible: root.notes.length == 0;
+                        x: 12px;
+                        y: 8px;
+                        text: "Pick a model to see what its preview approximates.";
+                        color: Theme.muted;
+                        font-size: Theme.small;
+                    }
+                    ScrollThumb {
+                        x: parent.width - self.width - 1px;
+                        height: parent.height;
+                        content-y <=> notes-flick.content-y;
+                        content-height: notes-flick.content-height;
+                        visible-height: notes-flick.height;
+                    }
+                }
+            }
+            Splitter {
+                drag-started => { root.side-drag-start = root.side-width; }
+                dragged(d) => { root.side-width = clamp(root.side-drag-start - d, 300px, max(300px, root.width - root.list-width - 380px)); }
+            }
+
+            // The inspector: the emitters, then the statistics
+            Rectangle {
+                width: root.side-width;
+                background: Theme.bg;
+                VerticalLayout {
+                    PanelHead {
+                        title: "Emitters";
+                        detail: root.emitters.length == 0 ? "" : root.emitters.length + (root.emitters.length == 1 ? " emitter" : " emitters") + "; switch off all but one to solo it";
+                    }
+                    Rectangle {
+                        vertical-stretch: 1;
+                        clip: true;
+                        side-flick := Flickable {
+                            content-height: side-col.preferred-height + 16px;
+                            side-col := VerticalLayout {
+                                width: parent.width;
+                                padding-left: 10px;
+                                padding-right: 14px;
+                                padding-top: 10px;
+                                spacing: 8px;
+                                alignment: start;
+                                for em[i] in root.emitters : EmitterCard {
+                                    e: em;
+                                    shown-toggled => { root.emitter-shown(i); }
+                                    open-toggled => { root.emitter-open(i); }
+                                }
+                                if root.stats != "" : VerticalLayout {
+                                    spacing: 4px;
+                                    padding-top: 6px;
+                                    Text { text: "Statistics"; color: Theme.text; font-size: Theme.small; font-weight: 600; }
+                                    TextInput {
+                                        // Selectable and copyable (drag, then Ctrl+C).
+                                        read-only: true;
+                                        single-line: false;
+                                        wrap: word-wrap;
+                                        text: root.stats;
+                                        color: root.stats-ready ? Theme.text : Theme.muted;
+                                        font-family: "Consolas";
+                                        font-size: 11px;
+                                    }
+                                }
+                            }
+                        }
+                        Text {
+                            visible: root.emitters.length == 0;
+                            x: 24px;
+                            width: parent.width - 48px;
+                            text: root.model-loading ? "Loading the model\u{2026}" : root.has-model ? "This model has no particle emitters." : "Pick a row: its emitters are listed here.";
+                            color: Theme.muted;
+                            font-size: Theme.body;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                            wrap: word-wrap;
+                        }
+                        ScrollThumb {
+                            x: parent.width - self.width - 1px;
+                            height: parent.height;
+                            content-y <=> side-flick.content-y;
+                            content-height: side-flick.content-height;
+                            visible-height: side-flick.height;
+                        }
+                    }
+                }
+            }
+        }
+
+        // ---- bottom: status, cost, actions ----
+        Rectangle {
+            height: 40px;
+            background: Theme.panel;
+            Rectangle { y: 0; height: 1px; background: Theme.hairline; }
+            HorizontalLayout {
+                padding-left: 12px;
+                padding-right: 10px;
+                padding-top: 6px;
+                padding-bottom: 6px;
+                spacing: 6px;
+                Text { horizontal-stretch: 2; text: root.status; color: Theme.text; font-size: Theme.small; vertical-alignment: center; overflow: elide; }
+                Text { horizontal-stretch: 1; text: root.cost; color: Theme.muted; font-size: Theme.small; horizontal-alignment: right; vertical-alignment: center; overflow: elide; }
+                ToolSep { }
+                ToolButton {
+                    glyph: VGlyph.copy;
+                    text: "Copy ID";
+                    enabled: root.current-row >= 0;
+                    clicked => { root.click(FxCtl.copy-id); }
+                }
+                ToolButton {
+                    text: "Save stats\u{2026}";
+                    enabled: root.stats-ready;
+                    clicked => { root.click(FxCtl.save-stats); }
+                }
+                ToolButton {
+                    glyph: VGlyph.open;
+                    text: "Show in browser";
+                    enabled: root.has-model;
+                    tip: "Open this model in the main window's preview";
+                    clicked => { root.click(FxCtl.show-in-browser); }
+                }
+                ToolButton {
+                    glyph: Glyph.export;
+                    text: "Export for Unity\u{2026}";
+                    enabled: root.has-model;
+                    clicked => { root.click(FxCtl.export); }
+                }
+            }
+        }
+    }
+}

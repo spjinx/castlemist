@@ -297,6 +297,30 @@ struct WorldView::Impl {
     int waterPresetIndex = -1;
     ComPtr<ID3D11ShaderResourceView> heightSrv;   ///< build_height_grid's R32F; null without terrain
     HeightGrid heightGrid;                          ///< its placement (z released after upload)
+    // In-game water (map-game-look-plan.md §7): the preset's game material
+    // drawn over its own mesh, with the frame targets its shader samples.
+    GameWaterMesh waterGameMesh;        ///< set_world; released once add_water_game_material built it
+    bool waterGameGiven = false;        ///< add_water_game_material ran since set_world
+    bool waterGameFailed = false;       ///< its trace or build failed
+    float waterFocus[3] = {0, 0, 0};    ///< focus_water's target (set_world): the shore cell's wet centroid
+    float waterFocusFrom[2] = {0, 0};   ///< its dry centroid: the camera stands on that side
+    bool hasWaterFocus = false;
+    std::vector<uint8_t> propNoReflect;   ///< per scene prop: flags bit 12, NO_REFLECTION
+    std::vector<uint8_t> reflSkip;        ///< per props entry, this frame's reflection
+    InstancedBatch reflBatch;             ///< the reflection's static props
+    ComPtr<ID3D11ShaderResourceView> depthSrv;   ///< the depth buffer's R24 view (create_targets)
+    // ensure_water_targets: the scene colour copy, the resolved depth, the reflection.
+    ComPtr<ID3D11Texture2D> sceneCopy;
+    ComPtr<ID3D11ShaderResourceView> sceneCopySrv, linDepthSrv, reflSrv;
+    ComPtr<ID3D11RenderTargetView> linDepthRtv, reflRtv;
+    ComPtr<ID3D11DepthStencilView> reflDsv;
+    int reflW = 0, reflH = 0;
+    bool waterTargetsTried = false, waterTargetsOk = false;
+    size_t waterTargetBytes = 0;
+    ComPtr<ID3D11VertexShader> vsResolve;
+    ComPtr<ID3D11PixelShader> psZeroAlpha, psLinDepth;
+    ComPtr<ID3D11Buffer> cbResolve;
+    ComPtr<ID3D11BlendState> bsAlphaOnly;
 
     // Foliage: the zone instances (spec D6). set_world takes the grid with
     // its draw data (each instance's matrix and model, by model; built on the
@@ -343,20 +367,26 @@ struct WorldView::Impl {
     GameVals gameVals;                 ///< base + env-rig uniforms, set_world
     std::vector<uint8_t> gameSkip;     ///< per prop: drawn by the game pass this frame
     /// One instance the game pass draws this frame: squared distance, prop
-    /// (kGameFoliage for a zone instance, In-game), LOD, model and world.
+    /// (kGameFoliage for a zone instance, In-game), LOD, model and world;
+    /// In-game, an animated placement's pose this frame (gamePoses; null: static).
     struct GameItem {
         float d2 = 0;
         uint32_t i = 0;
         int lod = 0;
         uint32_t m = 0;
         const Mat4* world = nullptr;
+        const std::vector<float>* pose = nullptr;
     };
+    /// In-game animated props (map-game-look-plan.md §8): one pose_palette per
+    /// (model, clip) drawn on game shaders this frame, at the material clock
+    /// (the Materials skinned pass's pose_skinned takes the same time, so
+    /// both play in step: every instance at phase 0, UNPROVEN as there).
+    std::map<std::pair<uint32_t, int>, std::vector<float>> gamePoses;
     static constexpr uint32_t kGameFoliage = UINT32_MAX;
     std::vector<FoliageVisible> folRest;   ///< In-game: the foliage survivors the game pass does not draw
     int gameProps_ = 0;                    ///< this frame's game-drawn props (gameDraw less the foliage)
     std::vector<GameItem> gameDraw;    ///< drawn by the game pass, nearest first
     std::vector<std::pair<float, uint32_t>> gameCand;   ///< scratch: in range and frustum
-    GameDrawBudget gameBudget;         ///< In-game: the adaptive draw allowance (world_ingame.h)
     /// In-game terrain: the traced AMATs (null = failed), the chunks (index
     /// into `chunks`) drawn with the game shaders this frame, and a
     /// transparent black texel for a colour position with no texture.
@@ -369,7 +399,6 @@ struct WorldView::Impl {
     std::string fogNote[2];
     std::vector<uint32_t> terrGame;
     ComPtr<ID3D11ShaderResourceView> clearTexel;
-    int gameWanted = 0, gameUsed = 0;  ///< In-game, this frame: draws the candidates asked for / were given
     bool motion = true;
     bool hasWater = false;      ///< a water preset is loaded (set_world)
     double clock = 0;           ///< set_time
@@ -410,6 +439,8 @@ struct WorldView::Impl {
     bool create_targets() {
         rtv.Reset();
         dsv.Reset();
+        depthSrv.Reset();
+        release_water_targets();
         game.resize_prepass(dev.Get(), w, h);   // failure: the light buffer stand-in
         ComPtr<ID3D11Texture2D> back;
         if (FAILED(swap->GetBuffer(0, IID_PPV_ARGS(&back)))) return false;
@@ -419,13 +450,82 @@ struct WorldView::Impl {
         dd.Height = static_cast<UINT>(h);
         dd.MipLevels = 1;
         dd.ArraySize = 1;
-        dd.Format = DXGI_FORMAT_D24_UNORM_S8_UINT;
+        // Typeless, so In-game water can read it (depthSrv; the resolve to
+        // view depth / far its shader samples).
+        dd.Format = DXGI_FORMAT_R24G8_TYPELESS;
         dd.SampleDesc.Count = 1;
         dd.Usage = D3D11_USAGE_DEFAULT;
-        dd.BindFlags = D3D11_BIND_DEPTH_STENCIL;
+        dd.BindFlags = D3D11_BIND_DEPTH_STENCIL | D3D11_BIND_SHADER_RESOURCE;
         ComPtr<ID3D11Texture2D> ds;
         if (FAILED(dev->CreateTexture2D(&dd, nullptr, &ds))) return false;
-        return SUCCEEDED(dev->CreateDepthStencilView(ds.Get(), nullptr, &dsv));
+        D3D11_DEPTH_STENCIL_VIEW_DESC dv{};
+        dv.Format = DXGI_FORMAT_D24_UNORM_S8_UINT;
+        dv.ViewDimension = D3D11_DSV_DIMENSION_TEXTURE2D;
+        if (FAILED(dev->CreateDepthStencilView(ds.Get(), &dv, &dsv))) return false;
+        D3D11_SHADER_RESOURCE_VIEW_DESC sv{};
+        sv.Format = DXGI_FORMAT_R24_UNORM_X8_TYPELESS;
+        sv.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+        sv.Texture2D.MipLevels = 1;
+        if (FAILED(dev->CreateShaderResourceView(ds.Get(), &sv, &depthSrv))) depthSrv.Reset();   // no game water
+        return true;
+    }
+
+    void release_water_targets() {
+        sceneCopy.Reset();
+        sceneCopySrv.Reset();
+        linDepthSrv.Reset();
+        reflSrv.Reset();
+        linDepthRtv.Reset();
+        reflRtv.Reset();
+        reflDsv.Reset();
+        reflW = reflH = 0;
+        waterTargetsTried = waterTargetsOk = false;
+        waterTargetBytes = 0;
+    }
+
+    /// The In-game water's targets at the swap chain's size (the reflection
+    /// at half of it, castlemist's choice), made on first use after
+    /// create_targets. False when any of them (or the depth view) fails: the
+    /// water then keeps the Materials look.
+    bool ensure_water_targets() {
+        if (waterTargetsTried) return waterTargetsOk;
+        waterTargetsTried = true;
+        if (!depthSrv || !vsResolve) return false;
+        auto tex = [&](UINT tw, UINT th, DXGI_FORMAT fmt, UINT bind, ComPtr<ID3D11Texture2D>& t) {
+            D3D11_TEXTURE2D_DESC td{};
+            td.Width = tw;
+            td.Height = th;
+            td.MipLevels = td.ArraySize = 1;
+            td.Format = fmt;
+            td.SampleDesc.Count = 1;
+            td.Usage = D3D11_USAGE_DEFAULT;
+            td.BindFlags = bind;
+            return SUCCEEDED(dev->CreateTexture2D(&td, nullptr, &t));
+        };
+        const UINT W = static_cast<UINT>(w), H = static_cast<UINT>(h);
+        reflW = std::max(1, w / 2);
+        reflH = std::max(1, h / 2);
+        const UINT RW = static_cast<UINT>(reflW), RH = static_cast<UINT>(reflH);
+        ComPtr<ID3D11Texture2D> lin, refl, reflDepth;
+        const bool ok =
+            tex(W, H, DXGI_FORMAT_R8G8B8A8_UNORM, D3D11_BIND_SHADER_RESOURCE, sceneCopy) &&
+            SUCCEEDED(dev->CreateShaderResourceView(sceneCopy.Get(), nullptr, &sceneCopySrv)) &&
+            tex(W, H, DXGI_FORMAT_R32_FLOAT, D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE, lin) &&
+            SUCCEEDED(dev->CreateRenderTargetView(lin.Get(), nullptr, &linDepthRtv)) &&
+            SUCCEEDED(dev->CreateShaderResourceView(lin.Get(), nullptr, &linDepthSrv)) &&
+            tex(RW, RH, DXGI_FORMAT_R8G8B8A8_UNORM, D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE, refl) &&
+            SUCCEEDED(dev->CreateRenderTargetView(refl.Get(), nullptr, &reflRtv)) &&
+            SUCCEEDED(dev->CreateShaderResourceView(refl.Get(), nullptr, &reflSrv)) &&
+            tex(RW, RH, DXGI_FORMAT_D24_UNORM_S8_UINT, D3D11_BIND_DEPTH_STENCIL, reflDepth) &&
+            SUCCEEDED(dev->CreateDepthStencilView(reflDepth.Get(), nullptr, &reflDsv));
+        if (!ok) {
+            release_water_targets();
+            waterTargetsTried = true;
+            return false;
+        }
+        waterTargetBytes = static_cast<size_t>(W) * H * 8 + static_cast<size_t>(RW) * RH * 8;
+        waterTargetsOk = true;
+        return true;
     }
 
     /// Compiles @p src's VSMain/PSMain and creates both shaders and the input layout.
@@ -636,8 +736,26 @@ struct WorldView::Impl {
                 return false;
         }
 
+        {   // In-game water's resolve passes (kWaterResolve).
+            ComPtr<ID3DBlob> vsb, err;
+            const char* src = world_shaders::kWaterResolve;
+            if (FAILED(D3DCompile(src, std::strlen(src), "world_water_resolve", nullptr, nullptr, "VSMain", "vs_5_0", 0,
+                                  0, &vsb, &err)) ||
+                FAILED(dev->CreateVertexShader(vsb->GetBufferPointer(), vsb->GetBufferSize(), nullptr, &vsResolve))) {
+                if (err) OutputDebugStringA(static_cast<const char*>(err->GetBufferPointer()));
+                return false;
+            }
+            if (!compile_ps(src, "world_water_resolve", "PSZeroAlpha", psZeroAlpha) ||
+                !compile_ps(src, "world_water_resolve", "PSLinearDepth", psLinDepth))
+                return false;
+        }
+
         D3D11_BUFFER_DESC bd{};
         bd.Usage = D3D11_USAGE_DYNAMIC;
+        bd.ByteWidth = 16;   // ResolveCB: near, far
+        bd.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+        bd.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+        if (FAILED(dev->CreateBuffer(&bd, nullptr, &cbResolve))) return false;
         bd.ByteWidth = sizeof(Mat4) + 16;   // SkyCB: inverse view-projection, horizon colour
         bd.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
         bd.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
@@ -702,6 +820,11 @@ struct WorldView::Impl {
         t.RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL;
         if (FAILED(dev->CreateBlendState(&bl, &bsAlpha))) return false;
         bsProp[static_cast<int>(WorldAlpha::Blend)] = bsAlpha;
+        {   // In-game water: write only the target's alpha (PSZeroAlpha).
+            D3D11_BLEND_DESC ba{};
+            ba.RenderTarget[0].RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALPHA;
+            if (FAILED(dev->CreateBlendState(&ba, &bsAlphaOnly))) return false;
+        }
         // The prop pass's other modes: each preset's colour factors exactly
         // (decode_blend's table); the target's alpha is kept.
         t.SrcBlendAlpha = D3D11_BLEND_ZERO;
@@ -938,7 +1061,9 @@ struct WorldView::Impl {
         std::vector<std::pair<float, uint32_t>> inRange;   // (distance², model), nearest instance per model
         std::vector<float> best(models.size(), -1.0f);
         for (const InstCPU& in : props) {
-            if (!in.ready || in.clip >= 0 || in.mesh >= models.size()) continue;
+            // (Shader keeps animated placements on the Materials skinned pass;
+            // In-game draws them on their game shaders, so builds their models too.)
+            if (!in.ready || (in.clip >= 0 && shading != WorldShading::InGame) || in.mesh >= models.size()) continue;
             const float dx = in.centerW[0] - cam.pos[0], dy = in.centerW[1] - cam.pos[1], dz = in.centerW[2] - cam.pos[2];
             const float d2 = dx * dx + dy * dy + dz * dz;
             if (d2 > game_reach2(in)) continue;
@@ -978,15 +1103,15 @@ struct WorldView::Impl {
 
     /// Shader shading: which props in range and frustum the game pass
     /// draws this frame (gameDraw, gameSkip), and why the others fall back.
-    /// In-game: no range or cap; with @p withFoliage the foliage survivors
-    /// (folVis) that are fully faded in join the props as candidates, and
-    /// all of them take the draw budget nearest first. Foliage not drawn
+    /// In-game: no range, cap or draw budget (the owner: frame time does not
+    /// matter for a viewer); with @p withFoliage the foliage survivors
+    /// (folVis) that are fully faded in join the props. Foliage not drawn
     /// goes to folRest for the Materials look.
     void select_game(const WorldCamera& cam, const float planes[6][4], bool withProps, bool withFoliage) {
         gameDraw.clear();
         gameCand.clear();
         gameSkip.assign(props.size(), 0);
-        gameWanted = gameUsed = 0;
+        gamePoses.clear();
         folRest.clear();
         st.shaderFoliageGame = st.shaderFoliageFading = st.shaderFoliagePending = st.shaderFoliageNoShader = 0;
         const bool inGame = shading == WorldShading::InGame;
@@ -1037,17 +1162,10 @@ struct WorldView::Impl {
                 bool drawn = false;
                 if (gs == GameModelWorld::State::Ready) {
                     const int lod = game_lod(fol->sphere[static_cast<size_t>(v.instance) * 4 + 3], d2, game.lod_count(m));
-                    const int cost = game.draws_per_instance(m, lod);
-                    gameWanted += cost;
-                    if (gameUsed + cost <= gameBudget.allowance) {
-                        gameUsed += cost;
-                        gameDraw.push_back(
-                            {d2, kGameFoliage, lod, m, reinterpret_cast<const Mat4*>(&fol->world[v.instance * 16])});
-                        ++st.shaderFoliageGame;
-                        drawn = true;
-                    } else {
-                        ++st.shaderOverBudget;
-                    }
+                    gameDraw.push_back(
+                        {d2, kGameFoliage, lod, m, reinterpret_cast<const Mat4*>(&fol->world[v.instance * 16])});
+                    ++st.shaderFoliageGame;
+                    drawn = true;
                 } else if (gs == GameModelWorld::State::NoShader) {
                     ++st.shaderFoliageNoShader;
                 } else {
@@ -1057,7 +1175,9 @@ struct WorldView::Impl {
                 continue;
             }
             const InstCPU& in = props[i];
-            if (in.clip >= 0) { ++st.shaderAnimated; continue; }
+            // Shader keeps every animated placement in the Materials skinned
+            // pass; In-game puts it on its game skinned shader when it can.
+            if (in.clip >= 0 && !inGame) { ++st.shaderAnimated; continue; }
             const ModelPreview* pv = in.mesh < previews.size() ? previews[in.mesh].get() : nullptr;
             switch (game.state(in.mesh, pv, textures)) {
             case GameModelWorld::State::Ready: {
@@ -1067,14 +1187,20 @@ struct WorldView::Impl {
                     gameSkip[i] = 1;
                     break;
                 }
-                // In-game: LOD by screen size; past the frame's draw budget the
-                // instance takes the Materials look this frame (nearest first).
+                // In-game: LOD by screen size, every one drawn; an animated one
+                // with its clip's pose, or the Materials skinned pass when its
+                // model cannot skin on its game shaders (can_animate).
                 const int lod = game_lod(in.radiusW, d2, game.lod_count(in.mesh));
-                const int cost = game.draws_per_instance(in.mesh, lod);
-                gameWanted += cost;
-                if (gameUsed + cost > gameBudget.allowance) { ++st.shaderOverBudget; break; }
-                gameUsed += cost;
-                gameDraw.push_back({d2, i, lod, in.mesh, &in.world});
+                const std::vector<float>* pose = nullptr;
+                if (in.clip >= 0) {
+                    pose = game_pose(in.mesh, in.clip);
+                    if (!pose || !game.can_animate(in.mesh, pose->size() / 16)) {
+                        ++st.shaderAnimated;
+                        break;
+                    }
+                    ++st.shaderSkinned;
+                }
+                gameDraw.push_back({d2, i, lod, in.mesh, &in.world, pose});
                 gameSkip[i] = 1;
                 break;
             }
@@ -1083,6 +1209,16 @@ struct WorldView::Impl {
             }
         }
         gameProps_ = static_cast<int>(gameDraw.size()) - st.shaderFoliageGame;
+    }
+
+    /// The pose of (@p m, clip @p c) this frame (gamePoses, made on first use),
+    /// or null when the model has no rig for that clip.
+    const std::vector<float>* game_pose(uint32_t m, int c) {
+        if (m >= rigs.size() || c < 0 || static_cast<size_t>(c) >= rigs[m].size() || !rigs[m][static_cast<size_t>(c)].clip)
+            return nullptr;
+        auto [it, fresh] = gamePoses.try_emplace({m, c});
+        if (fresh) pose_palette(rigs[m][static_cast<size_t>(c)], clock, it->second);
+        return it->second.empty() ? nullptr : &it->second;
     }
 
     /// Whether chunk @p g is within the far plane and the frustum.
@@ -1115,10 +1251,10 @@ struct WorldView::Impl {
         tm[0] = tm[1] = tm[2] = tm[3] = static_cast<float>(clock);
         gf.seconds = clock;   // UV scroll from the double clock (GameMatWorld::vsScroll)
         gf.scrollUnitSeconds = mat.uvScrollUnitSeconds;
-        // Fog: In-game only (Shader keeps the zeros its base uniforms had).
+        // Fog: In-game only (Shader keeps the zeros its base uniforms had);
+        // the Fog toggle off zeroes it too (game_fog_slot is then -1).
         const int slot = game_fog_slot();
-        const GameFog none;
-        const GameFog& f = slot >= 0 ? fog[slot] : none;
+        const GameFog f = game_fog_for_frame(slot >= 0 ? &fog[slot] : nullptr, mat.fog);
         auto put4 = [&](GameDyn d, const float v[4]) { std::memcpy(gf.v[static_cast<int>(d)], v, 4 * sizeof(float)); };
         put4(GameDyn::FogColorNearMinusFar, f.nearMinusFar);
         put4(GameDyn::FogColorFar, f.colorFar);
@@ -1128,9 +1264,10 @@ struct WorldView::Impl {
     }
 
     /// The haze slot the game shaders fog with this frame: In-game only, 1 at
-    /// night, else 0 (day; also with the sky off); -1 when the map has none there.
+    /// night, else 0 (day; also with the sky off); -1 when the map has none
+    /// there or the Fog toggle is off.
     int game_fog_slot() const {
-        if (shading != WorldShading::InGame) return -1;
+        if (shading != WorldShading::InGame || !mat.fog) return -1;
         const int slot = skyTime == WorldSkyTime::Night ? 1 : 0;
         return fogHave[slot] ? slot : -1;
     }
@@ -1252,7 +1389,10 @@ struct WorldView::Impl {
             struct ByModel { uint32_t m; int lod; const Mat4* world; };
             std::vector<ByModel> byModel;
             byModel.reserve(gameDraw.size());
-            for (const GameItem& g : gameDraw) byModel.push_back({g.m, g.lod, g.world});
+            for (const GameItem& g : gameDraw)
+                if (g.pose) draws += game.draw_animated(dev.Get(), ctx.Get(), g.m, *g.world, *g.pose, false, textures,
+                                                        dss.Get(), dssNoWrite.Get(), tris, g.lod);
+                else byModel.push_back({g.m, g.lod, g.world});
             std::stable_sort(byModel.begin(), byModel.end(), [](const ByModel& a, const ByModel& b) {
                 return a.m != b.m ? a.m < b.m : a.lod < b.lod;
             });
@@ -1266,10 +1406,15 @@ struct WorldView::Impl {
                 draws += game.draw_opaque_group(dev.Get(), ctx.Get(), m, worlds, textures, dss.Get(), tris, lod);
             }
         } else {
-            for (auto it = gameDraw.rbegin(); it != gameDraw.rend(); ++it)
-                if (game.has_blended(it->m))
+            for (auto it = gameDraw.rbegin(); it != gameDraw.rend(); ++it) {
+                if (!game.has_blended(it->m)) continue;
+                if (it->pose)
+                    draws += game.draw_animated(dev.Get(), ctx.Get(), it->m, *it->world, *it->pose, true, textures,
+                                                dss.Get(), dssNoWrite.Get(), tris, it->lod);
+                else
                     draws += game.draw_instance(dev.Get(), ctx.Get(), it->m, *it->world, true, textures, dss.Get(),
                                                 dssNoWrite.Get(), tris, it->lod);
+            }
         }
         ID3D11ShaderResourceView* none[16] = {};
         ctx->PSSetShaderResources(0, 16, none);
@@ -1535,6 +1680,165 @@ struct WorldView::Impl {
     }
 
     /// Clears, culls and draws into the back buffer (no Present).
+    /// In-game water's reflection (map-game-look-plan.md §7): what lies above
+    /// the water seen from game_water_mirror(cam), clipped at the plane
+    /// (game_water_oblique), into reflRtv: the sky, the Materials terrain and
+    /// the static props in the Materials look, less those flagged
+    /// NO_REFLECTION (prop flags bit 12). Foliage, animated props, collision
+    /// and the game shaders stay out (castlemist's choice, for the frame
+    /// time). @p c is the frame's WorldCB; the main target, its viewport and
+    /// @p c are bound again after. Returns draw calls.
+    int draw_water_reflection(const WorldCB& c, const WorldCamera& cam, float farD, const SkyGPU* sky) {
+        constexpr float kClipBias = 2;   // map units under the surface: no seam at the shore (castlemist's choice)
+        const float aspect = static_cast<float>(w) / static_cast<float>(std::max(1, h));
+        const WorldCamera mc = game_water_mirror(cam, waterPlaneZ);
+        Mat4 mvp = world_camera_viewproj(mc, aspect);
+        float mplanes[6][4];
+        frustum_planes(mvp, mplanes);   // culled before the near plane tilts
+        const bool clipped = game_water_oblique(mvp, mc, aspect, waterPlaneZ, kClipBias);
+        int draws = 0;
+        ctx->OMSetRenderTargets(1, reflRtv.GetAddressOf(), reflDsv.Get());
+        const D3D11_VIEWPORT rv{0, 0, static_cast<float>(reflW), static_cast<float>(reflH), 0, 1};
+        ctx->RSSetViewports(1, &rv);
+        ctx->ClearRenderTargetView(reflRtv.Get(), kClear);
+        ctx->ClearDepthStencilView(reflDsv.Get(), D3D11_CLEAR_DEPTH | D3D11_CLEAR_STENCIL, 1.0f, 0);
+        WorldCB rc = c;
+        rc.viewProj = mvp;
+        for (int k = 0; k < 3; ++k) rc.camPos[k] = mc.pos[k];
+        upload_world_cb(rc);
+        if (sky) {
+            draw_sky(*sky, mc);
+            ++draws;
+        }
+        bind_terrain_state();
+        if (clipped && layers[static_cast<int>(WorldLayer::Terrain)]) {
+            int cur = -1;
+            for (const ChunkGPU& g : chunks) {
+                if (!chunk_in_view(g, mc, farD, mplanes)) continue;
+                const bool tex = chunk_textured(g);
+                if (cur != static_cast<int>(tex)) {
+                    use_terrain_pipeline(tex);
+                    cur = static_cast<int>(tex);
+                }
+                if (tex) bind_chunk_material(g, false);
+                draw_chunk(g);
+                ++draws;
+            }
+            if (cur == 1) unbind_terrain_textures();
+        }
+        if (clipped && layers[static_cast<int>(WorldLayer::Props)]) {
+            reflSkip.assign(props.size(), 0);
+            for (size_t i = 0; i < props.size(); ++i) {
+                const uint32_t src = props[i].source;
+                if (src < propNoReflect.size() && propNoReflect[src]) reflSkip[i] = 1;
+            }
+            reflBatch.clear();
+            reflBatch.cull_into(props, models, kPropTint, 1.0f, mc, farD, mplanes, CullSkin::Static, &reflSkip);
+            if (reflBatch.upload(dev.Get(), ctx.Get())) {
+                const InstPipeline pl{ilInst.Get(), vsInst.Get(), psInst.Get(), bsAlpha.Get(), dssNoWrite.Get(), dss.Get()};
+                ID3D11BlendState* blendOf[static_cast<int>(WorldAlpha::Count)];
+                for (int k = 0; k < static_cast<int>(WorldAlpha::Count); ++k) blendOf[k] = bsProp[k].Get();
+                const PropMatPipeline pm{pl,      ilProp.Get(), vsProp.Get(), psProp.Get(), cbMat.Get(), sWrap.Get(),
+                                         blendOf, &textures,    mat.srgbColourTextures,
+                                         clock, mat.uvScrollUnitSeconds};
+                size_t tris = 0;
+                int untextured = 0;
+                draws += reflBatch.draw_materials(ctx.Get(), pm, 1, tris, untextured);
+            }
+        }
+        ctx->OMSetRenderTargets(1, rtv.GetAddressOf(), dsv.Get());
+        const D3D11_VIEWPORT vp{0, 0, static_cast<float>(w), static_cast<float>(h), 0, 1};
+        ctx->RSSetViewports(1, &vp);
+        upload_world_cb(c);
+        bind_terrain_state();
+        return draws;
+    }
+
+    /// In-game water (map-game-look-plan.md §7), where the game draws it:
+    /// after the opaque surfaces, before the blended ones. The frame so far
+    /// is copied (alpha cleared first: PS 3 reads it as a stencil id) for the
+    /// refraction (role 36), the depth buffer resolved to view depth / far
+    /// (role 35), then the water mesh draws with its game material, the
+    /// reflection (role 46) and ScreenDims = (1/w, 1/h, near, far). Returns
+    /// draw calls.
+    int draw_game_water(const GameFrame& gf, float farD, size_t& tris) {
+        ComPtr<ID3D11Resource> back;
+        rtv->GetResource(&back);
+        if (!back) return 0;
+        ctx->OMSetRenderTargets(1, rtv.GetAddressOf(), nullptr);
+        ctx->IASetInputLayout(nullptr);
+        ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        ctx->VSSetShader(vsResolve.Get(), nullptr, 0);
+        ctx->PSSetShader(psZeroAlpha.Get(), nullptr, 0);
+        ctx->OMSetBlendState(bsAlphaOnly.Get(), nullptr, 0xffffffff);
+        ctx->OMSetDepthStencilState(dssOff.Get(), 0);
+        ctx->RSSetState(rs.Get());
+        ctx->Draw(3, 0);
+        ctx->CopyResource(sceneCopy.Get(), back.Get());
+        const float nf[4] = {world_camera_near(farD), farD, 0, 0};
+        D3D11_MAPPED_SUBRESOURCE ms;
+        if (SUCCEEDED(ctx->Map(cbResolve.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &ms))) {
+            std::memcpy(ms.pData, nf, sizeof nf);
+            ctx->Unmap(cbResolve.Get(), 0);
+        }
+        ctx->OMSetRenderTargets(1, linDepthRtv.GetAddressOf(), nullptr);
+        ctx->PSSetShader(psLinDepth.Get(), nullptr, 0);
+        ctx->PSSetConstantBuffers(0, 1, cbResolve.GetAddressOf());
+        ctx->PSSetShaderResources(0, 1, depthSrv.GetAddressOf());
+        ctx->OMSetBlendState(nullptr, nullptr, 0xffffffff);
+        ctx->Draw(3, 0);
+        ID3D11ShaderResourceView* none = nullptr;
+        ctx->PSSetShaderResources(0, 1, &none);
+        ctx->OMSetRenderTargets(1, rtv.GetAddressOf(), dsv.Get());
+        GameFrame wf = gf;
+        game_water_screen_dims(w, h, farD, wf.v[static_cast<int>(GameDyn::ScreenDims)]);
+        const GameWaterUniforms u = game_water_uniforms(waterPreset, clock, mat.waterTileUnit, mat.waterBumpAngleDegrees);
+        const int n = game.draw_water(dev.Get(), ctx.Get(), wf, u, linDepthSrv.Get(), sceneCopySrv.Get(), reflSrv.Get(),
+                                      textures, dss.Get(), dssNoWrite.Get(), tris);
+        bind_terrain_state();
+        return n;
+    }
+
+    /// set_world: focus_water's shore from the height grid @p g before it
+    /// is uploaded (see WorldView::focus_water).
+    void find_water_focus(const HeightGrid& g, const castlemist::world::WorldScene& s) {
+        constexpr float kCell = 8000;
+        struct Cell { int wet = 0, all = 0, props = 0; double wx = 0, wy = 0, dx = 0, dy = 0; };
+        std::map<std::pair<int, int>, Cell> cells;
+        auto key = [&](float x, float y) {
+            return std::make_pair(static_cast<int>(std::floor(x / kCell)), static_cast<int>(std::floor(y / kCell)));
+        };
+        for (int j = 0; j < g.h; ++j)
+            for (int i = 0; i < g.w; ++i) {
+                const float z = g.z[static_cast<size_t>(j) * g.w + i];
+                if (!std::isfinite(z)) continue;
+                const float x = g.origin[0] + static_cast<float>(i) * g.step[0];
+                const float y = g.origin[1] - static_cast<float>(j) * g.step[1];
+                Cell& c = cells[key(x, y)];
+                ++c.all;
+                if (z > waterPlaneZ) { ++c.wet; c.wx += x; c.wy += y; }   // up is -Z
+                else { c.dx += x; c.dy += y; }
+            }
+        for (const auto& p : s.props) {
+            auto it = cells.find(key(p.world[12], p.world[13]));
+            if (it != cells.end()) ++it->second.props;
+        }
+        double best = 0;
+        for (const auto& [k, c] : cells) {
+            if (c.all < 16 || c.wet == 0 || c.wet == c.all) continue;
+            const double f = static_cast<double>(c.wet) / c.all;
+            const double score = 4 * f * (1 - f) + 0.25 * std::min(1.0, c.props / 200.0);
+            if (score <= best) continue;
+            best = score;
+            waterFocus[0] = static_cast<float>(c.wx / c.wet);
+            waterFocus[1] = static_cast<float>(c.wy / c.wet);
+            waterFocus[2] = waterPlaneZ;
+            waterFocusFrom[0] = static_cast<float>(c.dx / (c.all - c.wet));
+            waterFocusFrom[1] = static_cast<float>(c.dy / (c.all - c.wet));
+            hasWaterFocus = true;
+        }
+    }
+
     void draw(const WorldCamera& cam) {
         LARGE_INTEGER t0, t1;
         QueryPerformanceCounter(&t0);
@@ -1554,7 +1858,7 @@ struct WorldView::Impl {
         // own targets and this depth buffer, cleared again after it) can run
         // before anything of the frame is drawn.
         st.shaderInstances = st.shaderDraws = 0;
-        st.shaderPending = st.shaderNoShader = st.shaderAnimated = st.shaderCapped = st.shaderOverBudget = 0;
+        st.shaderPending = st.shaderNoShader = st.shaderAnimated = st.shaderCapped = st.shaderSkinned = 0;
         st.foliageVisible = st.foliageDraws = st.foliageKtris = st.foliageTiles = st.foliageCapped = 0;
         st.shaderFoliage = 0;
         st.foliageCullMs = 0;
@@ -1579,6 +1883,16 @@ struct WorldView::Impl {
             }
             st.terrainGame = static_cast<int>(terrGame.size());
         }
+        // In-game water: the preset's game material once it is Ready and the
+        // targets it samples exist; otherwise the Materials preset water.
+        st.waterGame = st.waterReflDraws = 0;
+        const GameModelWorld::State waterState = game.water_state(textures);
+        st.waterGameState = !waterGameGiven ? 0
+                            : (waterGameFailed || waterState == GameModelWorld::State::NoShader) ? 3
+                            : waterState == GameModelWorld::State::Ready ? 2 : 1;
+        const bool gameWater = shading == WorldShading::InGame && mat.inGameWater && layers[static_cast<int>(WorldLayer::Water)] &&
+                               waterHasPreset && waterState == GameModelWorld::State::Ready && ensure_water_targets();
+        st.waterMB = static_cast<float>(game.water_bytes() + (waterTargetsOk ? waterTargetBytes : 0)) / (1024.0f * 1024.0f);
         // Foliage (spec D6 "Cull"): tiles, then instances by fade and sphere,
         // capped nearest tile first. Culled before the light pre-pass, which
         // In-game's game-drawn foliage joins.
@@ -1588,7 +1902,6 @@ struct WorldView::Impl {
         st.shaderFoliageGame = st.shaderFoliageFading = st.shaderFoliagePending = st.shaderFoliageNoShader = 0;
         gameDraw.clear();
         gameProps_ = 0;
-        gameWanted = gameUsed = 0;
         if (folOn) {
             LARGE_INTEGER f0, f1;
             QueryPerformanceCounter(&f0);
@@ -1601,7 +1914,7 @@ struct WorldView::Impl {
         }
         GameFrame gf;
         game.clear_light();
-        if (gameProps || gameTerrain || gameFol) {
+        if (gameProps || gameTerrain || gameFol || gameWater) {
             if (gameProps || gameFol) select_game(cam, planes, gameProps, gameFol);
             gf.view = world_camera_view(cam);
             gf.viewProj = VP;
@@ -1614,7 +1927,7 @@ struct WorldView::Impl {
                 std::vector<WorldGamePass::PrepassInst> li;
                 li.reserve(gameDraw.size() + terrGame.size());
                 for (uint32_t ci : terrGame) li.push_back({game.terrain_slot(chunks[ci].src), &kIdentityWorld, 0});
-                for (const GameItem& g : gameDraw) li.push_back({g.m, g.world, g.lod});
+                for (const GameItem& g : gameDraw) li.push_back({g.m, g.world, g.lod, g.pose});
                 game.light_prepass(ctx.Get(), li, dsv.Get(), dss.Get(), rs.Get(), textures, gameVals, w, h);
                 ctx->OMSetRenderTargets(1, rtv.GetAddressOf(), dsv.Get());
                 ctx->RSSetViewports(1, &vp);
@@ -1645,6 +1958,9 @@ struct WorldView::Impl {
         // (FogColorFar, a linear ramp through its half-way point).
         if (const int fs = game_fog_slot(); fs >= 0 && game_fog_linear_ramp(fog[fs], c.fogStart, c.fogEnd))
             for (int k = 0; k < 3; ++k) c.fogCol[k] = std::pow(std::clamp(fog[fs].colorFar[k], 0.0f, 1.0f), 2.2f);
+        // The Fog toggle off: no distance fog in any look (the water's
+        // reflection pass takes this buffer too).
+        if (!mat.fog) world_fog_ramp_off(c.fogStart, c.fogEnd);
         for (int k = 0; k < 3; ++k) c.camPos[k] = cam.pos[k];
         for (int k = 0; k < 3; ++k) c.albedo[k] = kTerrainTint[k];
         // The textured shaders' light: the measured calibration for textured
@@ -1652,6 +1968,7 @@ struct WorldView::Impl {
         // The AO look's budget above is tuned for a constant 0.78 albedo and
         // left real textures about 2x too dark (ruling P6).
         calibrated_light(sunColor, sunIntensity, fillColor, fillIntensity, 1.0f, c.matSunCol, c.matSkyCol);
+        if (gameWater) st.waterReflDraws = draw_water_reflection(c, cam, farD, sky);
         upload_world_cb(c);
         if (sky) draw_sky(*sky, cam);
         bind_terrain_state();
@@ -1713,7 +2030,8 @@ struct WorldView::Impl {
                 visible += propBatch.cull_into(props, models, kPropTint, 1.0f, cam, farD, planes, CullSkin::Static,
                                                gameProps ? &gameSkip : nullptr);
                 visible += gameProps ? gameProps_ : 0;
-                visible += skinBatch.cull_into(props, models, kPropTint, 1.0f, cam, farD, planes, CullSkin::Skinned);
+                visible += skinBatch.cull_into(props, models, kPropTint, 1.0f, cam, farD, planes, CullSkin::Skinned,
+                                               gameProps ? &gameSkip : nullptr);
             } else {
                 visible += batch.cull_into(props, models, kPropTint, 1.0f, cam, farD, planes);
             }
@@ -1734,8 +2052,9 @@ struct WorldView::Impl {
         // Water: the flat sub-project 2 plane in the instanced batch, unless
         // it draws from its env preset (kWater, right after the batch: still
         // after pass 1 and collision, before pass 2).
-        const bool presetWater = layers[static_cast<int>(WorldLayer::Water)] && water_from_preset();
-        if (layers[static_cast<int>(WorldLayer::Water)] && !presetWater)
+        // In-game with the water's game material ready: neither (it draws below).
+        const bool presetWater = layers[static_cast<int>(WorldLayer::Water)] && !gameWater && water_from_preset();
+        if (layers[static_cast<int>(WorldLayer::Water)] && !presetWater && !gameWater)
             visible += batch.cull_into(waterInst, waterMesh, kWaterTint, kWaterAlpha, cam, farD, planes);
         const InstPipeline pl{ilInst.Get(), vsInst.Get(), psInst.Get(), bsAlpha.Get(), dssNoWrite.Get(), dss.Get()};
         ID3D11BlendState* blendOf[static_cast<int>(WorldAlpha::Count)];
@@ -1776,6 +2095,11 @@ struct WorldView::Impl {
         if (folUp) st.foliageDraws += folBatch.draw_materials(ctx.Get(), folPm, 1, folTris, folUntextured);
         else if (!matProps) st.foliageDraws += folBatch.draw(dev.Get(), ctx.Get(), folAo, folTris);
         draws += batch.draw(dev.Get(), ctx.Get(), pl, tris);
+        if (gameWater) {
+            st.waterGame = draw_game_water(gf, farD, tris);
+            visible += st.waterGame;
+            draws += st.waterGame + st.waterReflDraws;
+        }
         if (presetWater) {
             const int n = draw_water(planes, cam, farD, tris);
             visible += n;
@@ -1811,12 +2135,6 @@ struct WorldView::Impl {
         if (freq.QuadPart)
             st.ms = static_cast<float>(1000.0 * static_cast<double>(t1.QuadPart - t0.QuadPart) /
                                        static_cast<double>(freq.QuadPart));
-        // In-game: the next frame's draw budget from this one's CPU time.
-        if ((gameProps || gameFol) && shading == WorldShading::InGame) {
-            gameBudget.targetMs = mat.inGameTargetMs;
-            gameBudget.update(st.ms, gameUsed, gameWanted);
-        }
-        st.shaderBudget = shading == WorldShading::InGame && !gameBudget.unlimited() ? gameBudget.allowance : -1;
     }
 };
 
@@ -1919,6 +2237,12 @@ void WorldView::set_world(const castlemist::world::WorldScene& s, std::unique_pt
     d->waterPresetIndex = s.environment.light.presetIndex;
     d->heightSrv.Reset();
     d->heightGrid = HeightGrid{};
+    d->waterGameMesh = GameWaterMesh{};
+    d->waterGameGiven = d->waterGameFailed = false;
+    d->hasWaterFocus = false;
+    d->propNoReflect.assign(s.props.size(), 0);
+    for (size_t pi = 0; pi < s.props.size(); ++pi)
+        d->propNoReflect[pi] = static_cast<uint8_t>((s.props[pi].flags >> 12) & 1u);   // NO_REFLECTION
     d->hasExtent = false;
     d->hasFrame = false;
     d->st = WorldViewStats{};
@@ -2013,8 +2337,25 @@ void WorldView::set_world(const castlemist::world::WorldScene& s, std::unique_pt
             d->waterPlaneZ = s.water.planeZ;
             d->hasWater = true;
             d->st.waterPreset = true;
+            // NaN where no chunk writes: the In-game water's mesh takes that
+            // as open water; kWater then gets the plane height there.
             HeightGrid g;
-            if (build_height_grid(s.terrain, s.water.planeZ, g)) d->upload_height_grid(g);
+            if (build_height_grid(s.terrain, std::numeric_limits<float>::quiet_NaN(), g)) {
+                // In-game water's mesh, kept until its game material arrives
+                // (add_water_game_material), and focus_water's shore.
+                constexpr int kWaterGridCells = 256;   // a side at most (castlemist's choice)
+                float bounds[4];
+                const bool hasB = s.hasBounds;
+                if (hasB) std::memcpy(bounds, s.bounds, sizeof bounds);
+                if (world_water_preset(s))
+                    d->waterGameMesh = game_water_mesh(g.z, g.w, g.h, g.origin, g.step, s.water.planeZ,
+                                                       d->waterPreset.depthAttenuation, kWaterGridCells,
+                                                       hasB ? bounds : nullptr);
+                d->find_water_focus(g, s);
+                for (float& z : g.z)
+                    if (!std::isfinite(z)) z = s.water.planeZ;
+                d->upload_height_grid(g);
+            }
         } else {
             d->waterNoPreset = true;
         }
@@ -2212,11 +2553,14 @@ WorldViewStats WorldView::stats() const {
     s.texturesFailed = d->textures.failed();
     s.textureMB = static_cast<float>(static_cast<double>(d->textures.bytes()) / (1024.0 * 1024.0));
     s.shaderModels = d->game.models_built();
+    s.shaderSkinModelsFailed = d->game.skin_models_failed();
+    s.shaderSkinModelsUnskinned = d->game.skin_models_unskinned();
     s.shaderModelsFailed = d->game.models_failed();
     s.shaderPrograms = d->game.programs();
     s.shaderLightStandIns = d->game.light_stand_ins();
     s.shaderMB = static_cast<float>(static_cast<double>(d->game.gpu_bytes()) / (1024.0 * 1024.0));
     s.gameFog = d->game_fog_slot();
+    s.fog = d->mat.fog;
     s.terrainAmats = static_cast<int>(d->terrAmats.size()) - d->terrAmatsFailed;
     s.terrainAmatsFailed = d->terrAmatsFailed;
     s.terrainChunksBuilt = d->game.terrain_built_count();
@@ -2322,7 +2666,39 @@ void WorldView::add_terrain_game_materials(const std::vector<WorldTerrainGameLoa
         if (!l.game) ++d->terrAmatsFailed;
     }
 }
+void WorldView::add_water_game_material(const WorldWaterGameLoad& l) {
+    if (!d->gpu_ok() || d->waterGameGiven) return;
+    d->waterGameGiven = true;
+    if (!l.game || !d->waterHasPreset || l.amatFileId != d->waterPreset.materialFileId) {
+        d->waterGameFailed = true;
+        return;
+    }
+    d->game.build_water(d->dev.Get(), *l.game, d->waterPreset.textureFileIds, d->waterGameMesh, d->gameVals);
+    if (d->game.water_state(d->textures) == GameModelWorld::State::NoShader) d->waterGameFailed = true;
+    d->waterGameMesh = GameWaterMesh{};   // on the GPU now (or failed): the CPU copy goes
+}
+
 int WorldView::prepare_shader(const WorldCamera& cam, double budgetMs) { return d->prepare_game(cam, budgetMs); }
+
+bool WorldView::focus_water(WorldCamera& cam) const {
+    if (!d->hasWaterFocus) return false;
+    const Vec3 target{d->waterFocus[0], d->waterFocus[1], d->waterFocus[2]};
+    // Out over the water, away from the shore's dry side, looking back at it.
+    Vec3 back{target.x - d->waterFocusFrom[0], target.y - d->waterFocusFrom[1], 0};
+    back = dot(back, back) > 1 ? norm(back) : Vec3{-0.894f, -0.447f, 0};   // no dry side: from the south-west
+    const Vec3 pos{target.x + back.x * 2500, target.y + back.y * 2500, target.z - 500};   // up is -Z
+    Vec3 h = sub(target, pos);
+    h.z = 0;
+    h = norm(h);
+    const float pitch = 0.26f;   // ~15 degrees below the horizon (+Z is down)
+    const Vec3 fwd = norm(Vec3{h.x * std::cos(pitch), h.y * std::cos(pitch), std::sin(pitch)});
+    const Vec3 right = norm(cross(kWorldUp, fwd));
+    const Vec3 up = norm(cross(fwd, right));
+    cam.pos[0] = pos.x; cam.pos[1] = pos.y; cam.pos[2] = pos.z;
+    cam.fwd[0] = fwd.x; cam.fwd[1] = fwd.y; cam.fwd[2] = fwd.z;
+    cam.up[0] = up.x; cam.up[1] = up.y; cam.up[2] = up.z;
+    return true;
+}
 
 bool WorldView::focus_props(WorldCamera& cam) const {
     // The densest 3000-unit cell of loaded props (XY), framed from its
@@ -2436,15 +2812,9 @@ int WorldView::sky_mode() const {
     return k ? k->mode : -1;
 }
 
-void WorldView::set_shading(WorldShading s) {
-    if (s != d->shading) d->gameBudget.reset();
-    d->shading = s;
-}
+void WorldView::set_shading(WorldShading s) { d->shading = s; }
 WorldShading WorldView::shading() const { return d->shading; }
-void WorldView::set_material_settings(const WorldMaterialSettings& s) {
-    if (s.inGameTargetMs != d->mat.inGameTargetMs) d->gameBudget.reset();
-    d->mat = s;
-}
+void WorldView::set_material_settings(const WorldMaterialSettings& s) { d->mat = s; }
 const WorldMaterialSettings& WorldView::material_settings() const { return d->mat; }
 
 void WorldView::set_motion(bool on) { d->motion = on; }
@@ -2534,17 +2904,26 @@ std::vector<std::string> WorldView::warnings() const {
                     "shadows and fog are off; env cube grey");
     }
     if (d->shading == WorldShading::InGame) {
-        const auto ms = std::to_string(static_cast<int>(d->mat.inGameTargetMs));
-        w.push_back(d->mat.inGameTargetMs > 0
-                        ? "in-game: every static prop in view draws with its game shader, LOD by screen size; an "
-                          "adaptive draw budget (" + ms + " ms CPU target, castlemist's choice) sends the farthest "
-                          "past it to the Materials look for that frame"
-                        : "in-game: every static prop in view draws with its game shader, LOD by screen size; no draw "
-                          "budget");
+        w.push_back("in-game: every prop in the far plane and frustum draws with its game shader every frame, LOD "
+                    "by screen size; no range, cap or draw budget (game materials still build as they stream in, "
+                    "nearest first, under a 4 ms per-frame build budget)");
         w.push_back("in-game: ModelColor = 0.5 (UNPROVEN); wind, local lights, shadows, SSAO and post-processing are "
                     "off; env cube grey (map-game-look-plan.md \xc2\xa7" "4)");
-        w.push_back("in-game: animated props keep the Materials skinned pass (game skinned shaders: follow-up)");
-        w.push_back("in-game: foliage fully faded in draws with its model's game shader under the same draw budget; "
+        w.push_back("in-game: animated props draw on their AMAT's game shaders: smooth-skinned meshes with the skinned "
+                    "VS (variant 1) and the clip's pose as grbones (layout PROVEN from its DXBC), rigid attaches with "
+                    "their bone folded into World (the client's rule); the pose is castlemist's clip playback "
+                    "(every placement at phase 0 and looping, UNPROVEN), bones by skeleton index (equivalent to the "
+                    "client's per-mesh binding slots); map-game-look-plan.md \xc2\xa7" "8");
+        if (d->st.shaderAnimated > 0 || d->game.skin_models_failed() > 0)
+            w.push_back("in-game: " + std::to_string(d->st.shaderAnimated) +
+                        " animated placement(s) in view keep the Materials skinned pass: their model's skinned VS "
+                        "failed to build (" + std::to_string(d->game.skin_models_failed()) +
+                        " model(s)), or a vertex indexes a bone past the pose or the shader's 255-entry palette");
+        if (d->game.skin_models_unskinned() > 0)
+            w.push_back("in-game: " + std::to_string(d->game.skin_models_unskinned()) +
+                        " model(s) have a smooth-skinned mesh whose AMAT effect has no skinned VS; drawn unskinned "
+                        "(bind pose) with the plain VS, as the client's BgfxShader_FindVsVariant falls back");
+        w.push_back("in-game: foliage fully faded in draws with its model's game shader; "
                     "instances in their fade band keep the Materials look with castlemist's dither (the game's "
                     "stipple fade, fxclr / StippleDensity, is not traced); no wind");
         w.push_back("in-game: terrain draws with each chunk's lo-res AMAT everywhere (the hi-res switch is UNPROVEN); "
@@ -2555,11 +2934,36 @@ std::vector<std::string> WorldView::warnings() const {
         if (d->terrAmatsFailed > 0)
             w.push_back("in-game: " + std::to_string(d->terrAmatsFailed) +
                         " terrain AMAT(s) failed to trace; their chunks keep the Materials terrain");
+        if (d->waterHasPreset) {
+            const auto& st = d->st;
+            if (st.waterGameState == 3)
+                w.push_back("in-game: the water's game material (AMAT " + std::to_string(d->waterPreset.materialFileId) +
+                            ") failed to trace or build, or no terrain lies under the plane; the water keeps the "
+                            "Materials preset water (map-game-look-plan.md \xc2\xa7" "7)");
+            else
+                w.push_back("in-game: water draws with its preset's game material (AMAT " +
+                            std::to_string(d->waterPreset.materialFileId) +
+                            ") over a grid at the water plane where the terrain lies below it or is missing, out to "
+                            "the map bounds (at most 256 cells a side, castlemist's choice); watr surfaces are not "
+                            "drawn (where the game draws water is UNPROVEN, note \xc2\xa7" "6.2); until it is ready "
+                            "the Materials preset water stands in");
+            w.push_back("in-game: water uniforms the client fills are castlemist's reading of the preset (UNPROVEN): "
+                        "tiling = bumpTile / waterTileUnit, scroll = speed (cos, sin)(angle), normal gain = bumpScale, "
+                        "colours B, G, R, depth weight = depth / depthAttenuation; ScreenDims.zw = (near, far) as its "
+                        "depth maths needs (derived)");
+            w.push_back("in-game: water reflection = sky, Materials terrain and static props (not NO_REFLECTION) from "
+                        "the mirrored camera at half size; no foliage, animated props or game shaders in it, env cube "
+                        "unused (BlurryWater 0), shore-churn stencil id 0 everywhere, no shadow map (castlemist's "
+                        "choices, map-game-look-plan.md \xc2\xa7" "7)");
+        }
         const int fs = d->game_fog_slot();
-        if (fs >= 0)
+        if (!d->mat.fog)
+            w.push_back("in-game: Fog off (map window toggle): the game shaders' fog uniforms are zero and the "
+                        "Materials fallbacks draw without distance fog; the game always fogs");
+        else if (fs >= 0)
             w.push_back("in-game: game-shader fog from " + d->fogNote[fs] +
-                        " (GrSetFog's uniforms, derived, gw2-sky.md Â§" "A.2); the game blends env blocks by "
-                        "camera position, this is the block covering most of the map (UNPROVEN, Â§" "A.7); "
+                        " (GrSetFog's uniforms, derived, gw2-sky.md \xc2\xa7" "A.2); the game blends env blocks by "
+                        "camera position, this is the block covering most of the map (UNPROVEN, \xc2\xa7" "A.7); "
                         "the Materials fallbacks fog towards the same FogColorFar on a linear ramp through the "
                         "game's half-way distance (castlemist's approximation, no height fog)");
         else

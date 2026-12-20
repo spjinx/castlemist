@@ -31,6 +31,8 @@ struct VrchatFolderResult {
     std::string folder, glb, materialsJson, particlesJson;  ///< particlesJson empty when none
     size_t materials = 0, clips = 0;
     std::vector<std::string> warnings;  ///< every material's warnings, prefixed "<Mat>: "
+    std::vector<TextureIssue> missingTextures;
+    std::string textureLogPath;
     /// One per model material when VrchatFolderOptions::materialKeys is set (Task 15d):
     /// its key (as in materials.json), display name and usedByMeshes.
     struct MaterialKey { std::string key, name; bool usedByMeshes = false; };

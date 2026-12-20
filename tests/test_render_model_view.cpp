@@ -1,0 +1,299 @@
+/// @file
+/// @brief Tests of model views (castlemist/render/model_view.h): a second view of the model
+///        renderer has its own state, the main view is untouched by it, and the list of
+///        that state (detail/view_state.h) names every variable of detail/state.h.
+///
+/// The device tests run on hidden windows; only a machine with no D3D11 device (hardware
+/// or WARP) skips them.
+
+#include "test_framework.h"
+
+#include "castlemist/render/model_renderer.h"
+#include "castlemist/render/model_view.h"
+#include "detail/view_state.h"
+
+#include <d3d11.h>
+#include <windows.h>
+
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <regex>
+#include <set>
+#include <sstream>
+#include <string>
+#include <vector>
+
+namespace r = castlemist::render;
+
+namespace {
+
+bool view_have_device() {
+    for (D3D_DRIVER_TYPE t : {D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP}) {
+        ID3D11Device* dev = nullptr;
+        if (SUCCEEDED(D3D11CreateDevice(nullptr, t, nullptr, 0, nullptr, 0, D3D11_SDK_VERSION, &dev, nullptr, nullptr))) {
+            dev->Release();
+            return true;
+        }
+    }
+    return false;
+}
+
+HWND view_window(int w, int h) {
+    WNDCLASSA wc{};
+    wc.lpfnWndProc = DefWindowProcA;
+    wc.hInstance = GetModuleHandleA(nullptr);
+    wc.lpszClassName = "cm_test_model_view";
+    RegisterClassA(&wc);   // fails harmlessly when already registered
+    return CreateWindowExA(0, wc.lpszClassName, "model view test", WS_POPUP, 0, 0, w, h, nullptr, nullptr, wc.hInstance,
+                           nullptr);
+}
+
+/// A square facing the camera, half-size @p half, centred on the origin.
+ModelPreview square_model(float half) {
+    ModelMeshCPU m;
+    const float xy[4][2] = {{-1, -1}, {1, -1}, {1, 1}, {-1, 1}};
+    for (const auto& p : xy) {
+        GVertex v{};
+        v.px = p[0] * half;
+        v.py = p[1] * half;
+        v.nz = -1.0f;
+        m.vertices.push_back(v);
+    }
+    m.indices = {0, 1, 2, 0, 2, 3};
+    m.vertexCount = 4;
+    ModelPreview mp;
+    mp.meshes.push_back(std::move(m));
+    mp.radius = 1.5f;   // the same framing for every size, so a bigger square covers more pixels
+    return mp;
+}
+
+/// How many pixels of the current view's frame differ from its top-left (background) pixel.
+int covered_pixels() {
+    const std::filesystem::path dir =
+        std::filesystem::temp_directory_path() / ("cm_test_model_view_" + std::to_string(GetCurrentProcessId()));
+    std::error_code ec;
+    std::filesystem::create_directories(dir, ec);
+    const std::filesystem::path path = dir / "frame.bmp";
+    r::save_screenshot(path.string().c_str());
+    std::vector<uint8_t> bmp;
+    if (FILE* fp = std::fopen(path.string().c_str(), "rb")) {
+        uint8_t buf[4096];
+        size_t got;
+        while ((got = std::fread(buf, 1, sizeof buf, fp)) > 0) bmp.insert(bmp.end(), buf, buf + got);
+        std::fclose(fp);
+    }
+    std::filesystem::remove_all(dir, ec);
+    if (bmp.size() < 54) return -1;
+    int32_t w = 0, h = 0;
+    std::memcpy(&w, bmp.data() + 18, 4);
+    std::memcpy(&h, bmp.data() + 22, 4);
+    const size_t stride = (size_t(w) * 3 + 3) & ~size_t(3);
+    if (w <= 0 || h <= 0 || bmp.size() < 54 + stride * size_t(h)) return -1;
+    const uint8_t* bg = bmp.data() + 54 + stride * size_t(h - 1);   // the top row is the last one stored
+    int n = 0;
+    for (int y = 0; y < h; ++y) {
+        const uint8_t* row = bmp.data() + 54 + stride * size_t(y);
+        for (int x = 0; x < w; ++x)
+            if (std::abs(row[x * 3] - bg[0]) > 3 || std::abs(row[x * 3 + 1] - bg[1]) > 3 || std::abs(row[x * 3 + 2] - bg[2]) > 3)
+                ++n;
+    }
+    return n;
+}
+
+/// The names state.h declares as `inline` variables that are not constexpr.
+std::set<std::string> state_h_variables() {
+    std::set<std::string> out;
+    std::ifstream in(std::filesystem::path(CM_TEST_DATA_DIR) / ".." / ".." / "src" / "render" / "detail" / "state.h");
+    const std::regex function(R"(^inline\s+[\w:<>\*, ]+\s+\w+\s*\()");
+    const std::regex declarator(R"(\b(g_\w+)\s*(\[[^\]]*\])?\s*(=|;|,|\{))");
+    std::string line;
+    while (std::getline(in, line)) {
+        if (line.rfind("inline ", 0) != 0) continue;
+        const std::string code = line.substr(0, line.find("//"));
+        if (code.substr(0, code.find('=')).find("constexpr") != std::string::npos) continue;
+        if (std::regex_search(code, function)) continue;
+        for (std::sregex_iterator it(code.begin(), code.end(), declarator), end; it != end; ++it) out.insert((*it)[1]);
+    }
+    return out;
+}
+
+} // namespace
+
+// A variable of the renderer's state that the list leaves out would be shared by every view:
+// a preview's model, camera or device handle showing up in the main view.
+CM_TEST(model_view, the_list_names_every_state_variable) {
+    const std::set<std::string> declared = state_h_variables();
+    CHECK(declared.size() > 100);   // the file was found and read
+    size_t n = 0;
+    const char* const* names = r::view_state_names(n);
+    std::set<std::string> listed(names, names + n);
+    CHECK_EQ(listed.size(), n);   // no name twice
+    for (const std::string& v : declared)
+        if (!listed.count(v)) {
+            std::fprintf(stderr, "detail/state.h declares %s, which detail/view_state.h does not list\n", v.c_str());
+            CHECK(listed.count(v) == 1);
+        }
+    for (const std::string& v : listed)
+        if (!declared.count(v)) {
+            std::fprintf(stderr, "detail/view_state.h lists %s, which detail/state.h does not declare\n", v.c_str());
+            CHECK(declared.count(v) == 1);
+        }
+}
+
+// A view's camera is read and put back: set_model() resets it, and a preview that shows
+// the same subject composed anew keeps the orbit and the zoom the user left.
+CM_TEST(model_view, a_camera_is_read_and_put_back) {
+    const r::Camera main_before = r::camera();
+    r::View* view = r::create_view();
+    {
+        r::ViewScope scope(view);
+        const r::Camera home = r::camera();
+        r::orbit(0.5f, -0.25f);
+        r::zoom(1.5f);
+        const r::Camera turned = r::camera();
+        CHECK(std::memcmp(&home, &turned, sizeof home) != 0);
+        CHECK_NEAR(turned.distance, home.distance * 1.5f, 1e-5f);
+        r::reset_view();
+        const r::Camera reset = r::camera();
+        CHECK(std::memcmp(&home, &reset, sizeof home) == 0);
+        r::set_camera(turned);
+        const r::Camera back = r::camera();
+        CHECK(std::memcmp(&back, &turned, sizeof back) == 0);
+    }
+    const r::Camera main_after = r::camera();
+    CHECK(std::memcmp(&main_before, &main_after, sizeof main_before) == 0);   // the main view's own
+    CHECK(r::camera_fov_y() > 0.1f && r::camera_fov_y() < 3.0f);
+    r::destroy_view(view);
+}
+
+// Settings: a new view starts from the renderer's defaults whatever the main view was set
+// to, keeps its own between scopes, and leaves the main view's as they were.
+CM_TEST(model_view, settings_belong_to_their_view) {
+    CHECK(r::current_view() == nullptr);
+    const float main_light = r::light_intensity();
+    const bool main_grid = r::show_grid();
+    r::set_light_intensity(2.5f);
+    r::set_show_grid(false);
+    r::set_mode(r::RenderMode::Plain);
+
+    r::View* a = r::create_view();
+    r::View* b = r::create_view();
+    {
+        r::ViewScope scope(a);
+        CHECK(r::current_view() == a);
+        CHECK_NEAR(r::light_intensity(), 1.0f, 1e-6f);   // the defaults, not the main view's
+        CHECK(r::show_grid());
+        CHECK(r::lightprepass());
+        CHECK(r::preview_rig());
+        r::set_light_intensity(0.25f);
+        r::set_show_skeleton(true);
+        CHECK(!r::grid_under_feet());
+        r::set_grid_under_feet(true);   // this view's floor only
+        {
+            r::ViewScope inner(b);   // scopes nest
+            CHECK(r::current_view() == b);
+            CHECK_NEAR(r::light_intensity(), 1.0f, 1e-6f);
+            CHECK(!r::grid_under_feet());
+            r::set_light_intensity(4.0f);
+            {
+                r::ViewScope main_again(nullptr);
+                CHECK(r::current_view() == nullptr);
+                CHECK_NEAR(r::light_intensity(), 2.5f, 1e-6f);
+            }
+            CHECK(r::current_view() == b);
+            CHECK_NEAR(r::light_intensity(), 4.0f, 1e-6f);
+        }
+        CHECK(r::current_view() == a);
+        CHECK_NEAR(r::light_intensity(), 0.25f, 1e-6f);
+        r::ViewScope same(a);   // the current view again: nothing changes
+        CHECK_NEAR(r::light_intensity(), 0.25f, 1e-6f);
+    }
+    CHECK(r::current_view() == nullptr);
+    CHECK_NEAR(r::light_intensity(), 2.5f, 1e-6f);
+    CHECK(!r::show_grid());
+    CHECK(!r::grid_under_feet());
+    {
+        r::ViewScope scope(a);
+        CHECK_NEAR(r::light_intensity(), 0.25f, 1e-6f);   // kept between scopes
+        CHECK(r::grid_under_feet());
+    }
+    r::destroy_view(a);
+    r::destroy_view(b);
+    r::destroy_view(nullptr);
+    CHECK(r::current_view() == nullptr);
+    CHECK_NEAR(r::light_intensity(), 2.5f, 1e-6f);
+
+    r::set_light_intensity(main_light);
+    r::set_show_grid(main_grid);
+    r::set_mode(r::RenderMode::Full);
+}
+
+// Two views, two windows, two models: each draws its own model with its own camera, and
+// neither's frame changes when the other loads, turns or drops a model.
+CM_TEST(model_view, each_view_draws_its_own_model) {
+    if (!view_have_device()) SKIP_NO_DEVICE("no D3D11 device (hardware or WARP)");
+    HWND main_wnd = view_window(320, 240);
+    HWND tool_wnd = view_window(200, 200);
+    CHECK(main_wnd != nullptr);
+    CHECK(tool_wnd != nullptr);
+
+    const bool main_grid = r::show_grid();
+    const r::GizmoMode main_gizmo = r::gizmo_mode();
+    CHECK(r::initialize(main_wnd));
+    r::set_show_grid(false);
+    r::set_gizmo_mode(r::GizmoMode::None);
+    r::set_mode(r::RenderMode::Plain);
+    r::set_model(square_model(1.0f));
+    const int main_before = covered_pixels();
+    CHECK(main_before > 1000);
+
+    r::View* view = r::create_view();
+    int tool_small = 0, tool_zoomed = 0;
+    {
+        r::ViewScope scope(view);
+        CHECK(r::initialize(tool_wnd));   // its own device and swap chain
+        CHECK_EQ(r::submesh_count(), 0);  // no model yet: the main view's is not here
+        r::set_show_grid(false);
+        r::set_gizmo_mode(r::GizmoMode::None);
+        r::set_mode(r::RenderMode::Plain);
+        r::set_model(square_model(0.25f));
+        CHECK_EQ(r::submesh_count(), 1);
+        tool_small = covered_pixels();
+        CHECK(tool_small > 20);
+        r::zoom(0.5f);   // closer
+        tool_zoomed = covered_pixels();
+        CHECK(tool_zoomed > tool_small * 2);
+    }
+    // The main view: its model, its camera and its frame are as they were.
+    CHECK_EQ(r::submesh_count(), 1);
+    CHECK_EQ(covered_pixels(), main_before);
+    CHECK(!r::on_resize(320, 240));   // still its own swap chain, at its own size
+
+    // The main view moves on; the tool view keeps what it had.
+    r::clear_model();
+    CHECK_EQ(covered_pixels(), 0);
+    {
+        r::ViewScope scope(view);
+        CHECK_EQ(r::submesh_count(), 1);
+        CHECK_EQ(covered_pixels(), tool_zoomed);
+        r::reset_view();
+        CHECK_EQ(covered_pixels(), tool_small);
+        CHECK(r::on_resize(240, 240));
+        r::render();
+    }
+    r::destroy_view(view);
+    CHECK(r::current_view() == nullptr);
+
+    r::set_model(square_model(1.0f));   // the main view still draws after the other is gone
+    CHECK_EQ(covered_pixels(), main_before);
+    r::clear_model();
+    r::set_mode(r::RenderMode::Full);
+    r::set_show_grid(main_grid);
+    r::set_gizmo_mode(main_gizmo);
+    r::shutdown();
+    DestroyWindow(tool_wnd);
+    DestroyWindow(main_wnd);
+}

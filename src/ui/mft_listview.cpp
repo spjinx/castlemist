@@ -1,11 +1,14 @@
 #include "castlemist/ui/mft_listview.h"
 
+#include "castlemist/ui/list_anchor.h"
 #include "castlemist/ui/theme.h"
 
 #include "detail/asset_age_view.h"
 
 #include <algorithm>
 #include <commctrl.h>
+#include <cstdio>
+#include <cstdlib>
 #include <cwchar>
 #include <string>
 #include <unordered_map>
@@ -45,11 +48,16 @@ struct MftListState {
     bool item_plain = false;           // the row is selected or hot: no grey on it
     int pending_row = -1;              // selected, waiting out kSelectDelayMs before it opens
     bool selecting = false;            // select_row is setting the selection: open it at once
+    bool anchoring = false;            // the selection follows its entry to a new row: open nothing
 };
 
 MftListState* get_state(HWND listview) {
     return reinterpret_cast<MftListState*>(GetWindowLongPtrW(listview, GWLP_USERDATA));
 }
+
+// The browser shell's second view of the rows (set_redraw_observer, set_filter_observer).
+RedrawObserver g_redraw_observer;
+FilterObserver g_filter_observer;
 
 size_t row_count(const MftListState& state) { return state.display_order.size(); }
 
@@ -460,9 +468,78 @@ void cancel_pending_select(HWND listview, MftListState& state) {
     state.pending_row = -1;
 }
 
+// CASTLEMIST_LIST_TRACE=<file>: one line per change of the rows, the selection or the
+// view (what, rows, selected row and entry, top row), for checking the list's
+// stability on real data.
+void trace(HWND listview, const MftListState& state, const char* what) {
+    static FILE* f = [] {
+        const char* path = std::getenv("CASTLEMIST_LIST_TRACE");
+        return path && *path ? std::fopen(path, "a") : nullptr;
+    }();
+    if (!f || !state.data_gw2) return;
+    const int sel = ListView_GetNextItem(listview, -1, LVNI_SELECTED);
+    const int top = ListView_GetTopIndex(listview);
+    uint32_t base = 0;
+    if (sel >= 0 && static_cast<size_t>(sel) < state.display_order.size())
+        base = state.data_gw2->mft_base_id_data_list[state.display_order[static_cast<size_t>(sel)]].base_id;
+    std::fprintf(f, "%10llu %-14s rows %zu, selected row %d = base %u, top row %d, on screen at row %d\n",
+                 static_cast<unsigned long long>(GetTickCount64()), what, state.display_order.size(), sel, base, top,
+                 sel >= 0 ? sel - top : -1);
+    std::fflush(f);
+}
+
+// The list's rows before a change, its selected entry and its view (castlemist/ui/list_anchor.h).
+struct Anchor {
+    std::vector<uint32_t> before;
+    uint32_t selected = castlemist::ui::anchor::kNoKey;
+    castlemist::ui::anchor::View view;
+};
+
+int row_height(HWND listview) {
+    RECT r{};
+    if (ListView_GetItemCount(listview) > 0 && ListView_GetItemRect(listview, 0, &r, LVIR_BOUNDS) && r.bottom > r.top)
+        return r.bottom - r.top;
+    return 18;
+}
+
+Anchor capture(HWND listview, const MftListState& state) {
+    Anchor a;
+    a.before.assign(state.display_order.begin(), state.display_order.end());
+    const int sel = ListView_GetNextItem(listview, -1, LVNI_SELECTED);
+    if (sel >= 0 && static_cast<size_t>(sel) < state.display_order.size())
+        a.selected = static_cast<uint32_t>(state.display_order[static_cast<size_t>(sel)]);
+    a.view.row_h = row_height(listview);
+    a.view.scroll = static_cast<int64_t>(ListView_GetTopIndex(listview)) * a.view.row_h;
+    a.view.viewport_h = std::max(1, ListView_GetCountPerPage(listview)) * a.view.row_h;
+    return a;
+}
+
+// After the rows changed: the selected entry selected (and focused) at its new row, or
+// nothing selected when it left the list, and the view kept on its entry. The
+// selection moves without LVN_ITEMCHANGED doing anything: the entry is the one already
+// open, so nothing is opened again.
+void restore(HWND listview, MftListState& state, const Anchor& a) {
+    std::vector<uint32_t> after(state.display_order.begin(), state.display_order.end());
+    const castlemist::ui::anchor::Result r = castlemist::ui::anchor::reanchor(a.before, after, a.selected, a.view);
+    state.anchoring = true;
+    ListView_SetItemState(listview, -1, 0, LVIS_SELECTED | LVIS_FOCUSED);
+    if (r.selected_row >= 0)
+        ListView_SetItemState(listview, r.selected_row, LVIS_SELECTED | LVIS_FOCUSED, LVIS_SELECTED | LVIS_FOCUSED);
+    // Report view scrolls by whole rows: ListView_Scroll's dy is rounded to them.
+    const int target_top = static_cast<int>(r.scroll / std::max(1, a.view.row_h));
+    // The selection left the list: the focus (not a selection) goes to the top row on
+    // screen, so the arrow keys go on from what the user sees, not from row 0.
+    const int count = static_cast<int>(after.size());
+    if (r.selected_row < 0 && count > 0)
+        ListView_SetItemState(listview, std::min(target_top, count - 1), LVIS_FOCUSED, LVIS_FOCUSED);
+    state.anchoring = false;
+    const int top = ListView_GetTopIndex(listview);
+    if (target_top != top) ListView_Scroll(listview, 0, (target_top - top) * a.view.row_h);
+}
+
 } // namespace
 
-void set_source(HWND listview, Gw2Dat& data_gw2) {
+void set_source(HWND listview, Gw2Dat& data_gw2, bool select_first) {
     MftListState* state = get_state(listview);
     if (state == nullptr) {
         return;
@@ -483,7 +560,12 @@ void set_source(HWND listview, Gw2Dat& data_gw2) {
 
     update_sort_arrow(listview, *state);
     ListView_SetItemCountEx(listview, static_cast<int>(data_gw2.mft_base_id_data_list.size()), LVSICF_NOSCROLL);
-    select_row(listview, 0);
+    if (select_first) {
+        select_row(listview, 0);
+        return;
+    }
+    // A selection going away opens nothing (LVN_ITEMCHANGED opens a row that becomes selected).
+    ListView_SetItemState(listview, -1, 0, LVIS_SELECTED | LVIS_FOCUSED);
 }
 
 // Select (and focus) one row, replacing whatever was selected. Setting LVIS_SELECTED
@@ -530,6 +612,7 @@ void set_filter(HWND listview, std::vector<uint32_t> base_ids) {
     }
     // The rows are about to change under a row still waiting to open.
     cancel_pending_select(listview, *state);
+    const Anchor anchor = capture(listview, *state);
 
     if (base_ids.empty()) {
         state->display_order.resize(state->data_gw2->mft_base_id_data_list.size());
@@ -549,13 +632,16 @@ void set_filter(HWND listview, std::vector<uint32_t> base_ids) {
 
     apply_sort(*state);
     ListView_SetItemCountEx(listview, static_cast<int>(row_count(*state)), LVSICF_NOSCROLL);
+    // The selection follows its entry to its new row (or goes, when the filter dropped
+    // it), and the view stays on its entry: rows a filter adds or removes never push it.
+    // A search never opens an entry by itself (owner's call: only a click loads one):
+    // the entry kept selected is the one already open, and nothing else is selected.
+    // navigate_to_file_id selects its own row.
+    restore(listview, *state, anchor);
     // No erase: the double-buffered control paints its own background with the rows.
     InvalidateRect(listview, nullptr, FALSE);
-    // The rows underneath just changed, so whatever was selected now points at a
-    // different entry (or at nothing, when the filter shrank the list): clear it. A search
-    // never opens an entry by itself (owner's call: only a click loads one), so no row is
-    // selected for it; a deselection opens nothing. navigate_to_file_id selects its own row.
-    ListView_SetItemState(listview, -1, 0, LVIS_SELECTED);
+    trace(listview, *state, "filter");
+    if (g_filter_observer) g_filter_observer(listview, base_ids);
 }
 
 void set_selection_callback(HWND listview, SelectionCallback callback) {
@@ -627,15 +713,39 @@ std::pair<int, int> visible_rows(HWND listview) {
 
 } // namespace
 
+void set_redraw_observer(RedrawObserver observer) { g_redraw_observer = std::move(observer); }
+void set_filter_observer(FilterObserver observer) { g_filter_observer = std::move(observer); }
+
+RowNameTier row_name_of(HWND listview, uint32_t base_id, bool fetch, std::wstring& text, std::wstring* path) {
+    text.clear();
+    const MftListState* state = get_state(listview);
+    if (state == nullptr || state->data_gw2 == nullptr) return RowNameTier::Blank;
+    const auto it = state->base_id_to_index.find(base_id);
+    const auto& list = state->data_gw2->mft_base_id_data_list;
+    if (it == state->base_id_to_index.end() || it->second >= list.size()) return RowNameTier::Blank;
+    switch (row_name(*state, list[it->second], fetch, text, path)) {
+    case NameTier::Api: return RowNameTier::Api;
+    case NameTier::AssetPath: return RowNameTier::AssetPath;
+    case NameTier::Guess: return RowNameTier::Guess;
+    case NameTier::Blank: break;
+    }
+    // The name provider answers an ellipsis while a request for the name is out.
+    const bool pending = text == L"\x2026";
+    text.clear();
+    return pending ? RowNameTier::Pending : RowNameTier::Blank;
+}
+
 void redraw_visible_rows(HWND listview) {
     if (listview == nullptr) return;
     const auto [first, last] = visible_rows(listview);
     if (first <= last) ListView_RedrawItems(listview, first, last);
+    if (g_redraw_observer) g_redraw_observer(listview, nullptr);
 }
 
 size_t redraw_rows_showing(HWND listview, const std::vector<uint32_t>& base_ids) {
     MftListState* state = get_state(listview);
     if (state == nullptr || state->data_gw2 == nullptr || base_ids.empty()) return 0;
+    if (g_redraw_observer) g_redraw_observer(listview, &base_ids);
     std::vector<uint32_t> ids = base_ids;
     std::sort(ids.begin(), ids.end());
     const auto& list = state->data_gw2->mft_base_id_data_list;
@@ -716,9 +826,12 @@ LRESULT handle_notify(HWND listview, NMHDR* notify) {
     }
 
     if (notify->code == LVN_ITEMCHANGED) {
+        // The selection following its entry to a new row (restore) opens nothing.
+        if (state->anchoring) return 0;
         auto* change = reinterpret_cast<NMLISTVIEW*>(notify);
         bool became_selected = (change->uNewState & LVIS_SELECTED) && !(change->uOldState & LVIS_SELECTED);
         if (became_selected) {
+            trace(listview, *state, "select");
             if (state->selecting) {
                 fire_select_for_row(*state, change->iItem);
             } else {
@@ -751,15 +864,19 @@ LRESULT handle_notify(HWND listview, NMHDR* notify) {
             state->sort_column = click->iSubItem;
             state->sort_ascending = true;
         }
-        // The selected row is about to show another entry: a pending one no longer opens.
+        // The rows are about to move: a row still waiting to open no longer does.
         cancel_pending_select(listview, *state);
+        const Anchor anchor = capture(listview, *state);
 
         HCURSOR old_cursor = SetCursor(LoadCursorW(nullptr, IDC_WAIT));
         apply_sort(*state);
         SetCursor(old_cursor);
 
+        // The selected entry stays selected at its new row, and the view stays on it.
+        restore(listview, *state, anchor);
         update_sort_arrow(listview, *state);
         InvalidateRect(listview, nullptr, FALSE);
+        trace(listview, *state, "sort");
         return 0;
     }
 

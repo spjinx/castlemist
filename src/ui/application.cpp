@@ -64,6 +64,8 @@ const std::string& dump_dir() {
 /// @brief dump_dir() + @p name, for the one-off dump filenames below.
 std::string dump_path(const char* name) { return dump_dir() + name; }
 
+} // namespace
+
 /// @brief `castlemist.exe [<Gw2.dat>] [<baseId>]`
 ///
 /// Opening a 87 GB archive through a file dialog every time gets old quickly,
@@ -97,9 +99,7 @@ void apply_command_line(HWND hwnd) {
     LocalFree(argv);
 }
 
-} // namespace
-
-int run(HINSTANCE hInstance, int cmd_show) {
+void prepare_process(HINSTANCE hInstance) {
     g_hinstance = hInstance;
 
     // Themed common controls and DPI awareness now come from the manifest
@@ -182,6 +182,10 @@ int run(HINSTANCE hInstance, int cmd_show) {
     main_class.hbrBackground = theme_brush(kColBg);
     main_class.lpszClassName = kMainClassName;
     RegisterClassExW(&main_class);
+}
+
+int run(HINSTANCE hInstance, int cmd_show) {
+    prepare_process(hInstance);
 
     // WS_CLIPCHILDREN: erasing the main window's background no longer fills over its
     // children. Without it every relayout, show/hide and resize filled the area under
@@ -228,7 +232,7 @@ int run(HINSTANCE hInstance, int cmd_show) {
                         in.scale = 1.0f;
                         insts.push_back(in);
                     }
-                g_app->current_entry = std::move(e);
+                g_app->set_current_entry(std::move(e));
                 castlemist::render::on_resize(1000, 800); // size the offscreen swapchain for the headless shot
                 castlemist::render::set_scene(models, insts);
                 castlemist::render::save_screenshot(dump_path("shot_scene.bmp").c_str());
@@ -1106,9 +1110,8 @@ int run(HINSTANCE hInstance, int cmd_show) {
             h.shader = castlemist::render::world_shading_uses_game(shading);
             h.inGame = shading == castlemist::render::WorldShading::InGame;
         }
-        // GW2_MAPWIN_INGAME_TARGET_MS: the In-game draw budget's target (0 = no budget).
-        if (castlemist::core::env::is_set("GW2_MAPWIN_INGAME_TARGET_MS"))
-            h.inGameTargetMs = std::max(0.0f, castlemist::core::env::real("GW2_MAPWIN_INGAME_TARGET_MS", 0.0f, -1.0f));
+        // GW2_MAPWIN_FOG=on|off: the Fog toggle (on otherwise; the saved preference is not read).
+        h.fog = castlemist::ui::mapwin_fog_from_text(castlemist::core::env::text("GW2_MAPWIN_FOG"));
         // GW2_MAPWIN_SKY=day|night|off and/or approx|proven, e.g. "night,proven":
         // the sky's time of day (Day otherwise) and bake (the approximate sky otherwise).
         castlemist::render::parse_world_sky(castlemist::core::env::text("GW2_MAPWIN_SKY"), h.sky, h.skyKind);
@@ -1163,6 +1166,22 @@ int run(HINSTANCE hInstance, int cmd_show) {
     // interfere with the debug hooks. Exceptions are contained.
     // (Not under GW2_MAPWIN: its synchronous dat load would only delay the
     // headless run, which needs nothing from the index.)
+    startup_autoload(hwnd, mapwin_hook);
+
+    MSG msg;
+    while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
+        // The accelerator (Enter = Search) belongs to the main window only:
+        // Enter in another top-level window (the Map window) must not search.
+        const bool main_msg = msg.hwnd == hwnd || (msg.hwnd && GetAncestor(msg.hwnd, GA_ROOT) == hwnd);
+        if (accel_table == nullptr || !main_msg || !TranslateAcceleratorW(hwnd, accel_table, &msg)) {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+    return shutdown_tail(static_cast<int>(msg.wParam));
+}
+
+void startup_autoload(HWND hwnd, bool mapwin_hook) {
     bool show_setup = !mapwin_hook;
     for (const char* hook : {"GW2_GALLERY", "GW2_PARTICLES", "GW2_SCENE", "GW2_AUTOLOAD", "GW2_NPCTEST"})
         show_setup = show_setup && !castlemist::core::env::is_set(hook);
@@ -1185,17 +1204,9 @@ int run(HINSTANCE hInstance, int cmd_show) {
     // GW2_PARTICLES=<fileId> opens the Particle Browser on that model (GW2_PARTICLES_SOLO,
     // GW2_PARTICLES_SHOT=<png>, GW2_PARTICLES_QUIT: a headless shot of window + preview).
     if (castlemist::core::env::is_set("GW2_PARTICLES") && !mapwin_hook) open_particle_browser(hwnd);
+}
 
-    MSG msg;
-    while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
-        // The accelerator (Enter = Search) belongs to the main window only:
-        // Enter in another top-level window (the Map window) must not search.
-        const bool main_msg = msg.hwnd == hwnd || (msg.hwnd && GetAncestor(msg.hwnd, GA_ROOT) == hwnd);
-        if (accel_table == nullptr || !main_msg || !TranslateAcceleratorW(hwnd, accel_table, &msg)) {
-            TranslateMessage(&msg);
-            DispatchMessageW(&msg);
-        }
-    }
+int shutdown_tail(int exit_code) {
     // The guess worker was stopped and joined in WM_DESTROY; again here (a no-op
     // then) so no return path below can reach static teardown with it running.
     stop_name_guesses();
@@ -1247,9 +1258,9 @@ int run(HINSTANCE hInstance, int cmd_show) {
         // process without that teardown instead, after flushing what was
         // written.
         std::fflush(nullptr);
-        ExitProcess(static_cast<UINT>(msg.wParam));
+        ExitProcess(static_cast<UINT>(exit_code));
     }
-    return static_cast<int>(msg.wParam);
+    return exit_code;
 }
 
 } // namespace castlemist::ui

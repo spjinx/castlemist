@@ -424,10 +424,11 @@ CM_TEST(sniff_dat, the_newer_types_across_the_archive) {
         CHECK_EQ(rows, size_t(3375));
         const std::map<std::string, size_t> measured = {
             {"binary -> bink", 153}, {"binary -> eot", 1},   {"binary -> icu", 1},   {"binary -> mp3", 1},
-            {"binary -> pak", 4},    {"binary -> swf", 2},   {"binary -> text", 2694}, {"binary -> ttf", 10},
+            {"binary -> pak", 4},    {"binary -> swf", 2},   {"binary -> text", 2695}, {"binary -> ttf", 10},
             {"binary -> v8", 2},     {"binary -> woff", 1},  {"exe -> dll", 14},     {"riff -> webp", 111}};
         CHECK(moves == measured);
-        CHECK_EQ(now["binary"], size_t(351));   // of 3,220: all-zero blocks and unknown records
+        CHECK_EQ(now["binary"], size_t(350));   // of 3,220: all-zero blocks and unknown records
+        // Parser 4 counts a vertical tab as text: one row moved, 2,694 -> 2,695 text, 351 -> 350 binary.
         CHECK_EQ(now["exe"], size_t(2));
         CHECK_EQ(now["empty"], size_t(13));
         CHECK_EQ(asnd_codecs["mp3"], size_t(15));  // no Ogg asnd, OggS or FWS in this archive

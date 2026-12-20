@@ -147,7 +147,7 @@ void populate_video_tracks() {
 void populate_video_clips() {
     HWND cb = g_app->hwnd_video_clip;
     SendMessageW(cb, CB_RESETCONTENT, 0, 0);
-    const auto& ids = g_app->current_entry.cinp_video_ids;
+    const auto& ids = g_app->current_entry().cinp_video_ids;
     for (size_t i = 0; i < ids.size(); ++i) {
         wchar_t it[80];
         swprintf(it, 80, L"Movie %zu/%zu — fileId %u", i + 1, ids.size(), ids[i]);
@@ -270,7 +270,7 @@ std::wstring cinematic_info_text(const ExtractedEntry& e, const std::wstring& er
 // Loads the Nth movie a CINP references and starts it. The CINP already gave us
 // the subtitles, so nothing has to be searched for. Returns "" or a reason.
 std::wstring start_cinp_video(int index) {
-    const auto& ids = g_app->current_entry.cinp_video_ids;
+    const auto& ids = g_app->current_entry().cinp_video_ids;
     if (index < 0 || index >= static_cast<int>(ids.size())) return L"this cinematic references no movie";
 
     HCURSOR prev = SetCursor(LoadCursorW(nullptr, IDC_WAIT));
@@ -293,11 +293,11 @@ std::wstring start_cinp_video(int index) {
     g_app->cinp_video_sel = index;
     // Each movie is its own CSCN sequence with its own timeline, so only that
     // sequence's cues belong to it.
-    int seq = (index < static_cast<int>(g_app->current_entry.cinp_video_seq.size()))
-                  ? g_app->current_entry.cinp_video_seq[index]
+    int seq = (index < static_cast<int>(g_app->current_entry().cinp_video_seq.size()))
+                  ? g_app->current_entry().cinp_video_seq[index]
                   : -1;
     g_app->video_subs.clear();
-    for (const SubtitleLine& l : g_app->current_entry.subtitles) {
+    for (const SubtitleLine& l : g_app->current_entry().subtitles) {
         if (seq < 0 || l.sequence == seq) g_app->video_subs.push_back(l);
     }
     g_app->video_sub_shown = -1;

@@ -188,7 +188,8 @@ private:
 bool write_model_textures(GltfWriter& w, const std::vector<ModelTextureCPU>& textures,
                           std::vector<int>& texIndices, const std::string& imageDirUtf8 = {},
                           const std::string& uriPrefix = {}, SharedImagePool* shared = nullptr,
-                          const std::string& sharedPrefix = {});
+                          const std::string& sharedPrefix = {},
+                          std::vector<std::optional<extract::MissingTextureReason>>* failures = nullptr);
 
 /// @brief PNG bytes for an already-decoded texture; empty when it has no
 ///        pixels or encoding fails. Lets callers write files through a UTF-8

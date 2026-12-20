@@ -5,6 +5,7 @@
 // (the map's, each zone's, each atmosphere's); Castlemist > Post: Soft Bloom (in place) applies it to the open
 // scene's export folder's profiles. UNPROVEN: GW2's bloom kernel is not read; these are castlemist's choices, tuned
 // against in-game screenshots.
+#if CASTLEMIST_PPV2   // 2026-12-19: needs Post Processing (com.unity.postprocessing), like SceneSetup's post code
 using System.IO;
 using System.Linq;
 using UnityEditor;
@@ -175,3 +176,4 @@ namespace Castlemist
         static bool Near(Color a, Color b) => Mathf.Abs(a.r - b.r) < 0.02f && Mathf.Abs(a.g - b.g) < 0.02f && Mathf.Abs(a.b - b.b) < 0.02f;
     }
 }
+#endif

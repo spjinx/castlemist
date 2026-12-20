@@ -233,9 +233,10 @@ json cloth_json(const ModelPreview& model, size_t i) {
 class MapWriter {
 public:
     MapWriter(const fs::path& folder, std::string matFile, std::vector<std::string>& warnings,
-              SharedImagePool* pool = nullptr, std::string poolPrefix = {})
-        : folder_(folder), matFile_(std::move(matFile)), warnings_(warnings), pool_(pool),
-          poolPrefix_(std::move(poolPrefix)) {}
+              std::vector<TextureIssue>& issues, uint32_t modelFileId, const ModelMaterialCPU& material,
+              SharedImagePool* pool, std::string poolPrefix)
+        : folder_(folder), matFile_(std::move(matFile)), warnings_(warnings), issues_(issues),
+          modelFileId_(modelFileId), material_(material), pool_(pool), poolPrefix_(std::move(poolPrefix)) {}
 
     /// The map's JSON ({file, uv, fileId, source}), or null when it is not
     /// present or its PNG could not be written (with a warning). With a pool
@@ -251,6 +252,7 @@ public:
             std::string err;
             const std::string leaf = pool_->ensure_content(png, extra ? "_x-" + lower_ascii(suffix) : "_" + suffix, &err);
             if (leaf.empty()) {
+                failed(slot.fileId, suffix);
                 warnings_.push_back(suffix + " map (" + slot.source + ") could not be written to " + poolPrefix_ +
                                     ": left out" + (err.empty() ? "" : " (" + err + ")"));
                 return json();
@@ -260,6 +262,7 @@ public:
             const std::string leaf = matFile_ + " - " + unique_name(suffix, suffixes_) + ".png";
             rel = "Textures/" + leaf;
             if (png.empty() || !write_file(folder_ / "Textures" / u8path(leaf), png)) {
+                failed(slot.fileId, suffix);
                 warnings_.push_back(suffix + " map (" + slot.source + ") could not be written to " +
                                     rel + ": left out");
                 return json();
@@ -280,6 +283,7 @@ public:
             std::string err;
             const std::string leaf = pool_->ensure_content(dds, "_x-" + lower_ascii(role), &err, ".dds");
             if (leaf.empty()) {
+                failed(t.fileId, t.role);
                 warnings_.push_back(role + " cubemap (fileId " + std::to_string(t.fileId) + ") could not be written to " +
                                     poolPrefix_ + ": left out" + (err.empty() ? "" : " (" + err + ")"));
                 return json();
@@ -289,6 +293,7 @@ public:
             const std::string leaf = matFile_ + " - " + unique_name(role, suffixes_) + ".dds";
             rel = "Textures/" + leaf;
             if (!write_file(folder_ / "Textures" / u8path(leaf), dds)) {
+                failed(t.fileId, t.role);
                 warnings_.push_back(role + " cubemap (fileId " + std::to_string(t.fileId) + ") could not be written to " +
                                     rel + ": left out");
                 return json();
@@ -298,9 +303,17 @@ public:
     }
 
 private:
+    void failed(uint32_t fileId, const std::string& role) {
+        issues_.push_back({modelFileId_, material_.index, material_name(material_), fileId,
+                           role.empty() ? "cube" : role, extract::MissingTextureReason::WriteFailed});
+    }
+
     fs::path folder_;
     std::string matFile_;
     std::vector<std::string>& warnings_;
+    std::vector<TextureIssue>& issues_;
+    uint32_t modelFileId_;
+    const ModelMaterialCPU& material_;
     std::set<std::string> suffixes_;
     SharedImagePool* pool_;
     std::string poolPrefix_;
@@ -398,14 +411,24 @@ std::string safe_file_name(const std::string& s) {
     out = first < last ? std::string(first, last) : std::string();
     if (out.empty()) return "_";
 
-    // CON, PRN, AUX, NUL, COM1-9, LPT1-9 are devices on Windows, with any extension.
-    const std::string stem = lower_ascii(out.substr(0, out.find('.')));
-    static const char* const kReserved[] = {"con", "prn", "aux", "nul"};
+    // CON, PRN, AUX, NUL, CONIN$, CONOUT$, COM1-9 and LPT1-9 (also with a superscript 1-3) are
+    // devices on Windows, with any extension ("CON.txt") and with spaces before it ("CON .txt").
+    // The "_" goes on the stem itself, so "CON.txt" becomes "CON_.txt", never "CON.txt_".
+    size_t stemEnd = out.find('.');
+    if (stemEnd == std::string::npos) stemEnd = out.size();
+    size_t nameEnd = stemEnd;
+    while (nameEnd > 0 && out[nameEnd - 1] == ' ') --nameEnd;
+    const std::string stem = lower_ascii(out.substr(0, nameEnd));
+    static const char* const kReserved[] = {"con", "prn", "aux", "nul", "conin$", "conout$"};
     bool reserved = std::find(std::begin(kReserved), std::end(kReserved), stem) != std::end(kReserved);
-    if (stem.size() == 4 && (stem.rfind("com", 0) == 0 || stem.rfind("lpt", 0) == 0) &&
-        stem[3] >= '1' && stem[3] <= '9')
+    const bool comLpt = stem.rfind("com", 0) == 0 || stem.rfind("lpt", 0) == 0;
+    if (comLpt && stem.size() == 4 && stem[3] >= '1' && stem[3] <= '9') reserved = true;
+    // superscript one, two, three in UTF-8: C2 B9, C2 B2, C2 B3
+    if (comLpt && stem.size() == 5 && static_cast<unsigned char>(stem[3]) == 0xC2 &&
+        (static_cast<unsigned char>(stem[4]) == 0xB9 || static_cast<unsigned char>(stem[4]) == 0xB2 ||
+         static_cast<unsigned char>(stem[4]) == 0xB3))
         reserved = true;
-    if (reserved) out += "_";
+    if (reserved) out.insert(nameEnd, "_");
     return out;
 }
 
@@ -471,7 +494,8 @@ VrchatFolderResult write_vrchat_folder(const ModelPreview& model, const std::str
                                poiyomi_preset_name(blend.nearest) +
                                "', use the raw factors in \"blend\" (Advanced Blending)");
 
-        MapWriter mw(folder, matFile, warnings, opts.generatedMaps.get(), opts.generatedMapsPrefix);
+        MapWriter mw(folder, matFile, warnings, r.missingTextures, modelFileId, mat,
+                     opts.generatedMaps.get(), opts.generatedMapsPrefix);
         json jm{{"baseColor", mw.write(maps.baseColor, "BaseColor")},
                 {"normal", mw.write(maps.normal, "Normal")}};
         json packed = mw.write(maps.packed, "Packed");
@@ -637,6 +661,7 @@ VrchatFolderResult write_vrchat_folder(const ModelPreview& model, const std::str
 
     const fs::path glb = folder / u8path(modelName + ".glb");
     GltfExportOptions gopts = opts.gltf;
+    gopts.modelFileId = modelFileId;
     if (opts.materialKeys) {
         gopts.materialKeyInputs.clear();
         for (size_t i = 0; i < materials.size(); ++i)
@@ -644,6 +669,8 @@ VrchatFolderResult write_vrchat_folder(const ModelPreview& model, const std::str
                 key_input(materials[i], i < opts.materialKeyExtras.size() ? opts.materialKeyExtras[i] : nlohmann::json()));
     }
     const GltfExportResult g = export_model_gltf(model, utf8(glb), gopts);
+    r.missingTextures.insert(r.missingTextures.end(), g.missingTextures.begin(), g.missingTextures.end());
+    sort_texture_issues(r.missingTextures);
     if (!g.ok) {
         r.error = g.error;
         return r;
@@ -670,7 +697,7 @@ VrchatFolderResult write_vrchat_folder(const ModelPreview& model, const std::str
             return r;
         }
     }
-    const json doc{
+    json doc{
         {"castlemist", CASTLEMIST_VERSION_STRING},
         {"model", modelFileId},
         {"poiyomi", "10"},
@@ -679,6 +706,12 @@ VrchatFolderResult write_vrchat_folder(const ModelPreview& model, const std::str
         {"particles", g.particlesJsonPath.empty() ? json() : json(utf8(u8path(g.particlesJsonPath).filename()))},
         {"shaderFactsFile", factsFile},
     };
+    add_texture_issues(doc, r.missingTextures);
+    if (!opts.generatedMaps && !r.missingTextures.empty()) {
+        const fs::path log = folder / "export.log";
+        if (write_texture_issue_log(log, r.missingTextures)) r.textureLogPath = utf8(log);
+        else r.warnings.push_back("Could not write export.log. See materials.json.");
+    }
     const fs::path jsonPath = folder / "materials.json";
     const std::string text = doc.dump(2, ' ', false, json::error_handler_t::replace) + "\n";
     if (!write_file(jsonPath, std::vector<uint8_t>(text.begin(), text.end()))) {

@@ -41,10 +41,10 @@ enum class WorldLayer { Terrain = 0, Props, Collision, Water, Foliage, Count };
 ///        shaderMaxInstances, and props whose game materials are missing,
 ///        failed or still building -- in the Materials look (stats() counts
 ///        them). InGame (docs/research/map-game-look-plan.md) is the whole
-///        scene on the game's shaders: every static prop in the view's far
-///        plane and frustum, with no range or instance cap (LOD by screen
-///        size, an adaptive draw budget, game materials built as they
-///        stream in); what is not on a game shader yet falls back to the
+///        scene on the game's shaders: every prop (animated ones on their
+///        game skinned shader) in the view's far plane and frustum, with no
+///        range, instance cap or draw budget (LOD by screen size, game
+///        materials built as they stream in); what is not on a game shader yet falls back to the
 ///        Materials look, counted in stats() and named in warnings(). The sky
 ///        (set_sky) shows under Materials, Shader and InGame. Materials after
 ///        create().
@@ -114,18 +114,28 @@ struct WorldViewStats {
     /// submesh has none or failed to build (`shaderNoShader`), or the
     /// placement plays a clip (`shaderAnimated`). `shaderCapped`: in range
     /// but past shaderMaxInstances. All 0 under Geometry and Materials.
-    /// Under InGame there is no range or cap: the counts cover every prop in
-    /// the far plane and frustum, and `shaderOverBudget` counts those past
-    /// the frame's draw budget (GameDrawBudget; drawn in the Materials look).
+    /// Under InGame there is no range, cap or draw budget: the counts cover
+    /// every prop in the far plane and frustum, and `shaderAnimated` counts
+    /// only the playing placements that could not go on their game skinned
+    /// shader (shaderSkinned* below).
     int shaderInstances = 0, shaderDraws = 0;
     int shaderPending = 0, shaderNoShader = 0, shaderAnimated = 0, shaderCapped = 0;
-    int shaderOverBudget = 0;
-    /// InGame: the draw budget the next frame runs under, -1 = unlimited.
-    int shaderBudget = -1;
+    /// In-game animated props (map-game-look-plan.md §8): of shaderInstances,
+    /// the playing placements drawn on their AMAT's game shaders (the skinned
+    /// VS variant 1 with the clip's pose as `grbones`, rigid attaches with
+    /// their bone in World). Built models with a smooth-skinned submesh whose
+    /// skinned VS failed to build here (their animated placements keep the
+    /// Materials skinned pass), and with one whose AMAT has no skinned VS (the
+    /// client then draws it unskinned, so does castlemist), cumulative since
+    /// set_world.
+    int shaderSkinned = 0, shaderSkinModelsFailed = 0, shaderSkinModelsUnskinned = 0;
     /// The built game models' vertex and index buffers, MB (cumulative since set_world).
     float shaderMB = 0;
-    /// In-game: the env haze slot the game shaders fog with (0 day, 1 night), -1 = no fog.
+    /// In-game: the env haze slot the game shaders fog with (0 day, 1 night),
+    /// -1 = no fog (no haze slot, or the Fog toggle off).
     int gameFog = -1;
+    /// The Fog toggle (WorldMaterialSettings::fog) last frame drew with.
+    bool fog = true;
     /// Models whose game materials are built on the GPU / failed to build
     /// (cumulative since set_world); built submeshes whose shader samples the
     /// light buffer (served by the Shader pass's light pre-pass).
@@ -159,6 +169,16 @@ struct WorldViewStats {
     /// Terrain AMATs traced (add_terrain_game_materials) / failed, and
     /// chunks built for the game shaders / failed (cumulative since set_world).
     int terrainAmats = 0, terrainAmatsFailed = 0, terrainChunksBuilt = 0, terrainChunksFailed = 0;
+    /// In-game water (map-game-look-plan.md §7). waterGame: last frame drew
+    /// the water with its preset's game material (AMAT 187551's shaders with
+    /// the reflection, scene depth and scene colour copy), 0 when it kept the
+    /// Materials preset water or the flat plane. waterGameState: 0 no game
+    /// material asked for (no preset, or not traced yet), 1 waiting for its
+    /// textures, 2 ready, 3 failed (trace, build, or no terrain below the
+    /// plane). waterReflDraws: draw calls of last frame's reflection pass.
+    /// waterMB: the water mesh and its targets on the GPU.
+    int waterGame = 0, waterGameState = 0, waterReflDraws = 0;
+    float waterMB = 0;
 };
 
 /// @brief WorldView::bench's frame times, ms: median and max of each.
@@ -295,6 +315,15 @@ public:
     ///        Materials terrain). Does nothing before create() or while
     ///        device_lost(). Call it on the thread that renders.
     void add_terrain_game_materials(const std::vector<WorldTerrainGameLoad>& batch);
+    /// @brief Gives the water preset's worker-traced game material (In-game
+    ///        shading; world_water_preset, trace_water_game_material) and
+    ///        builds the water mesh on it. Only the first call after
+    ///        set_world counts; a null `game` counts failed (the water keeps
+    ///        the Materials preset water). Its textures come through
+    ///        add_textures (world_water_game_texture_ids). Does nothing
+    ///        before create() or while device_lost(). Call it on the thread
+    ///        that renders.
+    void add_water_game_material(const WorldWaterGameLoad& load);
     /// @brief Builds the game-shader GPU state (shaders from a cache by DXBC
     ///        bytes, input layouts, a GVertex buffer, blend states) of models
     ///        with an instance within shaderRange of @p cam, nearest first,
@@ -374,6 +403,14 @@ public:
     ///        horizon (so the near props fill the lower half and the sky the
     ///        upper). False, @p cam untouched, with no loaded prop.
     bool focus_props(WorldCamera& cam) const;
+    /// @brief Points @p cam at a shore (GW2_MAPWIN_FOCUS=water): the
+    ///        3000-unit cell of the terrain height grid whose samples are
+    ///        nearest half under the water plane, more props breaking ties
+    ///        (a harbour over open sea): 2500 units out over the water from
+    ///        the cell's wet centroid, away from its dry side, 500 units above
+    ///        the water, looking back at the shore 15 degrees down. False (nothing changed)
+    ///        without a water plane or a shore.
+    bool focus_water(WorldCamera& cam) const;
     /// @brief Verification hook: draws @p frames frames of @p cam (after
     ///        frames / 4 unmeasured warm-up frames) into the back buffer
     ///        without presenting, each waited on, and times each three ways

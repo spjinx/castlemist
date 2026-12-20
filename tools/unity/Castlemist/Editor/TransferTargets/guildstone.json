@@ -1,6 +1,6 @@
 {
   "comment": "Castlemist transfer target (exhaustive-importer WP06): the Guildstone terrain project. Read by MapTransfer; nothing here is copied into the target. Coordinates: Syntri's Unity frame maps to Guildstone as X = x - 39.35, Z = z, Y = y (memory project-lanternhold).",
-  "targetProject": "C:/UnityProjects/2019WorldUDON-Migrated",
+  "targetProject": "<path to the target Unity project>",
   "scene": "Assets/Guildstone.unity",
   "testScene": "Assets/GuildstoneBackup_transfer_test.unity",
   "packageDir": "E:/cm_stage/transfer/{map}_{target}",

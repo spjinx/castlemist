@@ -1,0 +1,277 @@
+/// @file
+/// @brief The cinematic viewer's screenshot tour (shell_cinematic.h, make_cinematic_tour).
+///
+/// CASTLEMIST_SHELL_TOUR_CINE=<dir>: once the archive and its index are open, opens each
+/// cinematic in turn and shows its timeline, a group's tracks, the timeline zoomed, its
+/// dialogue (playing the first voice with the samples silenced) and its resources. For
+/// one with a movie it also switches to the classic movie player and back. Writes a PNG
+/// of each view into <dir> with tour.txt (what was opened and what the viewer listed),
+/// and closes the application. Driven from timers, as the other tours.
+///
+/// CASTLEMIST_SHELL_TOUR_CINE_BASES=<baseId,...> names the cinematics; by default the
+/// one of gw2rustbrowser's shot 16 (its "ID 45782" is file id 45782, base 64935 here)
+/// one with voiced lines (base 60922), one with a movie (base 331637) and the largest
+/// cinematic. An entry that does not open as a cinematic is logged and skipped.
+
+#include "shell_cinematic.h"
+
+#include "shell_app.h"
+#include "shell_win32.h"
+
+#include "castlemist/ui/shell_catalog.h"
+
+#include <algorithm>
+#include <chrono>
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
+#include <sstream>
+
+namespace castlemist::shell {
+namespace {
+
+using Clock = std::chrono::steady_clock;
+using std::chrono::milliseconds;
+namespace ex = castlemist::extract;
+
+class CineTour {
+public:
+    CineTour(App& a, std::filesystem::path d) : app(a), dir(std::move(d)) {
+        std::error_code ec;
+        std::filesystem::create_directories(dir, ec);
+        log.open(dir / "tour.txt");
+        log << std::unitbuf;
+        app.cinematic->set_muted(true);
+        log << "playback muted (the samples are zeroed before they reach the device)\n";
+        fit_on_screen();
+        wait_until([this] { return app.cat && app.cat->indexed && !app.list_busy; },
+                   [this] {
+                       log << "catalogue " << (app.cat ? app.cat->rows() : 0) << " rows\n";
+                       build();
+                       next();
+                   },
+                   120000);
+    }
+
+private:
+    App& app;
+    std::filesystem::path dir;
+    std::ofstream log;
+    std::vector<std::function<void(std::function<void()>)>> steps;
+    size_t at = 0;
+    bool skip = false;  ///< the entry on show did not open as a cinematic
+    slint::Timer timer;
+
+    void fit_on_screen() {
+        RECT work{};
+        SystemParametersInfoW(SPI_GETWORKAREA, 0, &work, 0);
+        const int w = std::min(1600, static_cast<int>(work.right - work.left) - 40);
+        const int h = std::min(940, static_cast<int>(work.bottom - work.top) - 40);
+        app.ui->window().set_maximized(false);
+        app.ui->window().set_position(slint::PhysicalPosition({static_cast<int32_t>(work.left + 20), static_cast<int32_t>(work.top + 20)}));
+        app.ui->window().set_size(slint::PhysicalSize({static_cast<uint32_t>(w), static_cast<uint32_t>(h)}));
+        log << "window " << w << " x " << h << ", renderer " << (app.gpu ? "GPU" : "software") << "\n";
+    }
+    void next() {
+        if (at >= steps.size()) {
+            log << "done\n";
+            log.flush();
+            app.cinematic->stop();
+            cm::request_close();
+            return;
+        }
+        auto& s = steps[at++];
+        s([this] { wait_ms(50, [this] { next(); }); });
+    }
+    void wait_ms(int ms, std::function<void()> then) { timer.start(slint::TimerMode::SingleShot, milliseconds(ms), std::move(then)); }
+    void wait_until(std::function<bool()> cond, std::function<void()> then, int budget_ms = 60000) {
+        const auto start = Clock::now();
+        auto poll = std::make_shared<std::function<void()>>();
+        *poll = [this, cond, then, start, budget_ms, poll] {
+            const bool late = std::chrono::duration_cast<milliseconds>(Clock::now() - start).count() > budget_ms;
+            if (late) log << "  (waited " << budget_ms << " ms without the condition)\n";
+            if (cond() || late) then();
+            else timer.start(slint::TimerMode::SingleShot, milliseconds(40), *poll);
+        };
+        (*poll)();
+    }
+    void wait_settled(std::function<void()> then, int budget_ms = 240000) {
+        const auto start = Clock::now();
+        wait_until([this] { return app.cinematic->settled(); }, [this, then, start] {
+            wait_ms(150, [this, then, start] {
+                if (!app.cinematic->settled()) return wait_settled(then);
+                log << "  settled after " << std::chrono::duration_cast<milliseconds>(Clock::now() - start).count() << " ms\n";
+                then();
+            });
+        }, budget_ms);
+    }
+    void shot(const std::string& name, std::function<void()> then) {
+        const bool was = app.ui->get_inspector_open();
+        app.ui->set_inspector_open(false);
+        wait_ms(700, [this, name, then, was] {
+            const bool ok = save_window_png(app.top, (dir / name).string(), {});
+            log << "shot " << name << (ok ? " ok" : " FAILED") << "\n";
+            app.ui->set_inspector_open(was);
+            then();
+        });
+    }
+    void open(uint32_t base, std::function<void()> then) {
+        const auto asked = Clock::now();
+        app.open_base(base);
+        wait_until([this, base] { return app.applied_base == base; }, [this, then, asked] {
+            log << "  entry applied after " << std::chrono::duration_cast<milliseconds>(Clock::now() - asked).count()
+                << " ms, viewer " << app.viewer_id << ", view kind " << app.view_kind << "\n";
+            wait_ms(100, then);
+        });
+    }
+    std::vector<uint32_t> bases() {
+        std::vector<uint32_t> out;
+        if (const char* v = std::getenv("CASTLEMIST_SHELL_TOUR_CINE_BASES"); v && *v) {
+            std::stringstream in(v);
+            std::string part;
+            while (std::getline(in, part, ','))
+                if (const uint32_t b = static_cast<uint32_t>(std::strtoul(part.c_str(), nullptr, 10))) out.push_back(b);
+            return out;
+        }
+        out.push_back(64935);
+        out.push_back(60922);
+        out.push_back(331637);
+        if (app.cat) {
+            uint32_t best = 0;
+            uint64_t size = 0;
+            for (uint32_t r = 0; r < app.cat->rows(); ++r)
+                if (app.cat->kind_of_row(r) == cm::Kind::Cinematic && app.cat->size[r] > size) {
+                    size = app.cat->size[r];
+                    best = app.cat->base_id[r];
+                }
+            if (best && best != 64935 && best != 60922 && best != 331637) out.push_back(best);
+        }
+        return out;
+    }
+
+    void report(uint32_t base) {
+        const cm::CinematicState* s = app.cinematic->state();
+        if (!s || !s->view) {
+            log << "  NOT open in the cinematic viewer\n";
+            return;
+        }
+        const ex::CinematicView& v = *s->view;
+        if (!v.ok) {
+            log << "  ERROR \"" << v.error << "\"\n";
+            return;
+        }
+        log << "  base " << base << ": CSCN v" << v.version << ", " << v.pointerSize * 8 << "-bit, " << v.sequence.size() << " sequences (start "
+            << v.startIndex << "), " << v.groupCount() << " groups, " << v.trackCount() << " tracks, " << v.curveKeyCount() << " curve keys, "
+            << v.flagKeyCount() << " flag keys, " << v.triggerKeyCount() << " triggers, " << v.text.size() << " texts, " << s->lines.size()
+            << " lines, " << s->resources.size() << " resources\n";
+        for (size_t i = 0; i < v.sequence.size(); ++i) log << "    sequence " << cm::cine_sequence_label(v, static_cast<int>(i)) << "\n";
+        log << "  summary: " << cm::cine_sequence_summary(v, app.cinematic->sequence()) << "\n";
+        const auto& rows = app.cinematic->group_rows();
+        log << "  " << rows.size() << " group rows; the first 12:\n";
+        for (size_t i = 0; i < rows.size() && i < 12; ++i)
+            log << "    " << rows[i].kind << " | " << rows[i].name << " | " << rows[i].tip << "\n";
+        if (!s->lookup_error.empty()) log << "  lookup ERROR \"" << s->lookup_error << "\"\n";
+    }
+
+    void build() {
+        const std::vector<uint32_t> list = bases();
+        int n = 0;
+        for (uint32_t base : list) {
+            const std::string tag = (n < 9 ? "0" : "") + std::to_string(n + 1);
+            ++n;
+            steps.push_back([this, base](auto done) {
+                log << "cinematic " << base << "\n";
+                open(base, [this, done] {
+                    skip = app.viewer_id.rfind("cinematic.timeline", 0) != 0;
+                    if (skip) log << "  SKIPPED: not shown by the cinematic timeline\n";
+                    wait_settled(done);
+                });
+            });
+            steps.push_back([this, base, tag](auto done) {
+                if (skip) return done();
+                report(base);
+                app.cinematic->select_tab(0);
+                shot(tag + "-cine-timeline.png", done);
+            });
+            // A group with triggers (or the most keys) opened, and the window zoomed in.
+            steps.push_back([this, tag](auto done) {
+                if (skip) return done();
+                const auto& rows = app.cinematic->group_rows();
+                int pick = -1;
+                size_t best = 0;
+                for (size_t i = 0; i < rows.size(); ++i) {
+                    const size_t score = rows[i].triggers * 1000 + rows[i].curves + rows[i].flags;
+                    if (score > best) best = score, pick = static_cast<int>(i);
+                }
+                if (pick < 0) return done();
+                log << "  open group " << rows[static_cast<size_t>(pick)].name << " (" << rows[static_cast<size_t>(pick)].tip << ")\n";
+                app.cinematic->click_group(pick);
+                shot(tag + "-cine-tracks.png", [this, tag, done] {
+                    app.cinematic->zoom(3.0f, 0.25f);
+                    shot(tag + "-cine-zoomed.png", [this, done] {
+                        app.cinematic->fit();
+                        app.cinematic->close_detail();
+                        done();
+                    });
+                });
+            });
+            steps.push_back([this, tag](auto done) {
+                if (skip) return done();
+                app.cinematic->select_tab(1);
+                const auto& lines = app.cinematic->line_rows();
+                log << "  dialogue: " << lines.size() << " lines\n";
+                for (size_t i = 0; i < lines.size() && i < 40; ++i)
+                    log << "    " << lines[i].time << " | " << lines[i].style << " | " << lines[i].voice << " | " << lines[i].text << "\n";
+                int play = -1;
+                for (size_t i = 0; i < lines.size(); ++i)
+                    if (lines[i].playable) {
+                        play = static_cast<int>(i);
+                        break;
+                    }
+                if (play >= 0) app.cinematic->play_line(play);
+                wait_settled([this, tag, done] {
+                    if (const cm::CinematicState* s = app.cinematic->state()) {
+                        const cm::CinePlayback& b = s->playback;
+                        log << "  playback: " << (b.ready ? "in the player" : "none") << ", \"" << b.label << "\", " << b.codec << ", " << b.seconds
+                            << " s" << (b.error.empty() ? "" : ", ERROR \"" + b.error + "\"") << "\n";
+                    }
+                    shot(tag + "-cine-dialogue.png", done);
+                });
+            });
+            steps.push_back([this, tag](auto done) {
+                if (skip) return done();
+                app.cinematic->stop();
+                app.cinematic->select_tab(2);
+                const auto& res = app.cinematic->resource_rows();
+                log << "  resources: " << res.size() << "\n";
+                for (size_t i = 0; i < res.size() && i < 40; ++i)
+                    log << "    " << res[i].file << " | " << res[i].kind << " | " << res[i].name << " | " << res[i].via << " | " << res[i].uses << "\n";
+                shot(tag + "-cine-resources.png", [this, done] {
+                    app.cinematic->select_tab(0);
+                    done();
+                });
+            });
+            // The classic movie player one action away, and back.
+            steps.push_back([this, tag](auto done) {
+                if (skip || (!cm::cinematic_has_movie() && !cm::cinematic_movie())) return done();
+                app.run_command("view.cinematic-movie");
+                wait_ms(400, [this, tag, done] {
+                    log << "  Movie: viewer " << app.viewer_id << ", view kind " << app.view_kind << "\n";
+                    shot(tag + "-cine-movie.png", [this, done] {
+                        app.run_command("view.cinematic-timeline");
+                        wait_settled([this, done] {
+                            log << "  Timeline: viewer " << app.viewer_id << ", view kind " << app.view_kind << "\n";
+                            done();
+                        });
+                    });
+                });
+            });
+        }
+    }
+};
+
+} // namespace
+
+std::shared_ptr<void> make_cinematic_tour(App& app, const std::string& dir) { return std::make_shared<CineTour>(app, dir); }
+
+} // namespace castlemist::shell

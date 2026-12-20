@@ -1,0 +1,31 @@
+// The smallest window that shows whether a Slint renderer draws beside a native
+// D3D11 child (main.cpp). A solid background the probe samples, and a bar that
+// moves every frame so the renderer has something to draw.
+
+export component Repro inherits Window {
+    in property <float> phase;
+    in property <string> caption;
+    // Where the native child goes, in logical pixels.
+    out property <length> slot-x: slot.absolute-position.x;
+    out property <length> slot-y: slot.absolute-position.y;
+    out property <length> slot-w: slot.width;
+    out property <length> slot-h: slot.height;
+    preferred-width: 900px;
+    preferred-height: 600px;
+    background: #3060c0;
+    Rectangle {
+        x: 20px + root.phase * 300px;
+        y: 20px;
+        width: 60px;
+        height: 40px;
+        background: #f0d020;
+    }
+    Text { x: 20px; y: 80px; text: root.caption; color: white; font-size: 14px; }
+    slot := Rectangle {
+        x: 450px;
+        y: 150px;
+        width: 400px;
+        height: 400px;
+        background: #000000;
+    }
+}

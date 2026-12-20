@@ -404,14 +404,14 @@ void set_precomputed_name_guess(uint32_t mft_index, std::shared_ptr<const guess:
 }
 
 std::wstring name_guess_text(uint32_t mft_index) {
-    if (!g_app || g_app->current_entry.kind != PreviewKind::Model || !g_app->current_entry.model) return {};
+    if (!g_app || g_app->current_entry().kind != PreviewKind::Model || !g_app->current_entry().model) return {};
     // Only an archive entry, and only the one on show: a loose file or an NPC dialog's
     // model comes with UINT32_MAX and must not land a guess on some list row.
     if (mft_index >= g_app->data_gw2.mft_data_list.size() || mft_index != g_app->current_mft_index) return {};
     const uint32_t base_id = mft_index + 1;
     if (g_app->index_asset_paths.contains(base_id) || content_map_building() || has_real_name(mft_index))
         return {};
-    const ModelPreview& m = *g_app->current_entry.model;
+    const ModelPreview& m = *g_app->current_entry().model;
     try {
         const std::shared_ptr<const nlohmann::json>& tpl = current_template();
         if (!tpl) return {};
@@ -420,7 +420,7 @@ std::wstring name_guess_text(uint32_t mft_index) {
             // worker when it read this entry with this template, else here.
             guess::GuessResult r = g_precomputed.result && g_precomputed.base_id == base_id && g_precomputed.tpl == tpl
                                        ? *g_precomputed.result
-                                       : guess::guess_from_bytes(base_id, g_app->current_entry.decompressed, *tpl);
+                                       : guess::guess_from_bytes(base_id, g_app->current_entry().decompressed, *tpl);
             g_precomputed = {};
             r.generation = g_generation;
             g_selected = {};

@@ -1,0 +1,890 @@
+// The viewer chrome the shell draws around the native viewer surface: the model's
+// toolbar, animation strip and Inspect panel, the image toolbar, the audio and
+// video bars, the map summary, and the info inspector.
+//
+// Each control is one entry of `controls`, indexed by Ctl, which numbers them as
+// castlemist/ui/shell_controls.h (Control) does. C++ reads each entry off the
+// classic control it stands for, and every click goes back to that control
+// (shell_controls.h), so the behaviour is the classic window's own.
+//
+// Nothing here may be drawn over the native surface (it would be hidden): choice
+// lists open as native popup menus (choice-open), and the panels sit around the
+// viewport, never on it.
+
+import { Theme, Glyph } from "theme.slint";
+import { PanelScroll } from "scrolling.slint";
+
+export struct ControlItem {
+    label: string,
+    kind: int,        // 0 button, 1 toggle, 2 choice, 3 slider, 4 label
+    applies: bool,
+    enabled: bool,
+    checked: bool,
+    value: int,
+    max: int,
+    text: string,
+}
+
+export struct InfoRow {
+    key: string,
+    value: string,
+}
+
+export struct InfoSection {
+    title: string,
+    rows: [InfoRow],
+    open: bool,
+}
+
+export struct StatTile {
+    label: string,
+    value: string,
+}
+
+// Control ids: castlemist/ui/shell_controls.h, enum Control, in the same order.
+export global Ctl {
+    out property <int> mode-full: 0;
+    out property <int> mode-plain: 1;
+    out property <int> mode-wire: 2;
+    out property <int> mode-shader: 3;
+    out property <int> mode-game: 4;
+    out property <int> view-reset: 5;
+    out property <int> grid: 6;
+    out property <int> skeleton: 7;
+    out property <int> anim-clip: 8;
+    out property <int> anim-play: 9;
+    out property <int> anim-seek: 10;
+    out property <int> anim-time: 11;
+    out property <int> submesh: 12;
+    out property <int> lod: 13;
+    out property <int> lod-side: 14;
+    out property <int> tex-fullres: 15;
+    out property <int> tex-reduced: 16;
+    out property <int> uv-map: 17;
+    out property <int> textures-panel: 18;
+    out property <int> materials: 19;
+    out property <int> effects: 20;
+    out property <int> cloth: 21;
+    out property <int> armor-dyes: 22;
+    out property <int> light-prepass: 23;
+    out property <int> light-intensity: 24;
+    out property <int> light-angle: 25;
+    out property <int> light-gw2rig: 26;
+    out property <int> light-follow: 27;
+    out property <int> gizmo-move: 28;
+    out property <int> gizmo-rotate: 29;
+    out property <int> gizmo-scale: 30;
+    out property <int> transform-reset: 31;
+    out property <int> transform-readout: 32;
+    out property <int> img-zoom-in: 33;
+    out property <int> img-zoom-out: 34;
+    out property <int> img-rotate: 35;
+    out property <int> img-fit: 36;
+    out property <int> img-alpha: 37;
+    out property <int> img-rgb: 38;
+    out property <int> img-r: 39;
+    out property <int> img-g: 40;
+    out property <int> img-b: 41;
+    out property <int> img-a: 42;
+    out property <int> img-full-atlas: 43;
+    out property <int> audio-play: 44;
+    out property <int> audio-stop: 45;
+    out property <int> audio-sound: 46;
+    out property <int> audio-seek: 47;
+    out property <int> audio-time: 48;
+    out property <int> video-play: 49;
+    out property <int> video-stop: 50;
+    out property <int> video-loop: 51;
+    out property <int> video-mute: 52;
+    out property <int> video-subs: 53;
+    out property <int> video-track: 54;
+    out property <int> video-clip: 55;
+    out property <int> video-seek: 56;
+    out property <int> video-volume: 57;
+    out property <int> video-time: 58;
+    out property <int> count: 59;
+}
+
+// More Segoe Fluent Icons code points for the viewers.
+export global VGlyph {
+    out property <string> play: "\u{E768}";
+    out property <string> pause: "\u{E769}";
+    out property <string> stop: "\u{E71A}";
+    out property <string> grid: "\u{E80A}";
+    out property <string> skeleton: "\u{E77B}";
+    out property <string> reset: "\u{E72C}";
+    out property <string> zoom-in: "\u{E8A3}";
+    out property <string> zoom-out: "\u{E71F}";
+    out property <string> rotate: "\u{E7AD}";
+    out property <string> fit: "\u{E9A6}";
+    out property <string> copy: "\u{E8C8}";
+    out property <string> loop: "\u{E8EE}";
+    out property <string> volume: "\u{E767}";
+    out property <string> mute: "\u{E74F}";
+    out property <string> subtitles: "\u{E7F0}";
+    out property <string> open: "\u{E8A7}";
+}
+
+// ------------------------------------------------------------- primitives --
+
+// A toolbar button: an optional glyph and label; lit while `checked` (toggles).
+export component ToolButton inherits Rectangle {
+    in property <string> glyph;
+    in property <string> text;
+    in property <bool> checked;
+    in property <bool> enabled: true;
+    in property <string> tip;
+    callback clicked;
+    height: 28px;
+    width: max(28px, row.preferred-width);
+    border-radius: Theme.radius;
+    background: root.checked ? Theme.selected : !root.enabled ? transparent : touch.pressed ? Theme.raised.brighter(10%) : touch.has-hover ? Theme.raised : transparent;
+    animate background { duration: Theme.fade; }
+    accessible-role: button;
+    accessible-label: root.tip != "" ? root.tip : root.text;
+    accessible-checked: root.checked;
+    accessible-enabled: root.enabled;
+    accessible-action-default => { if root.enabled { root.clicked(); } }
+    row := HorizontalLayout {
+        padding-left: root.text == "" ? 7px : 9px;
+        padding-right: root.text == "" ? 7px : 9px;
+        spacing: 6px;
+        alignment: center;
+        if root.glyph != "" : Text {
+            text: root.glyph;
+            font-family: Theme.icons;
+            font-size: 13px;
+            color: !root.enabled ? Theme.hairline.brighter(30%) : root.checked ? Theme.accent : touch.has-hover ? Theme.text : Theme.muted;
+            vertical-alignment: center;
+        }
+        if root.text != "" : Text {
+            text: root.text;
+            font-size: Theme.small;
+            color: !root.enabled ? Theme.muted.darker(30%) : root.checked ? Theme.accent : Theme.text;
+            vertical-alignment: center;
+        }
+    }
+    touch := TouchArea {
+        enabled: root.enabled;
+        clicked => { root.clicked(); }
+    }
+}
+
+// A thin vertical rule between toolbar groups.
+export component ToolSep inherits Rectangle {
+    width: 9px;
+    Rectangle { x: 4px; width: 1px; height: 16px; background: Theme.hairline; }
+}
+
+// A choice: the current item, opening a native menu of every item (choice-open).
+export component ChoiceButton inherits Rectangle {
+    in property <string> text;
+    in property <string> placeholder: "None";
+    in property <bool> enabled: true;
+    in property <string> tip;
+    callback open(length, length);
+    height: 28px;
+    border-radius: Theme.radius;
+    border-width: 1px;
+    border-color: Theme.hairline;
+    background: !root.enabled ? transparent : touch.has-hover ? Theme.raised : Theme.bg;
+    accessible-role: combobox;
+    accessible-label: root.tip;
+    accessible-value: root.text;
+    accessible-enabled: root.enabled;
+    accessible-action-default => { if root.enabled { root.open(root.absolute-position.x, root.absolute-position.y + root.height); } }
+    HorizontalLayout {
+        padding-left: 9px;
+        padding-right: 8px;
+        spacing: 6px;
+        Text {
+            horizontal-stretch: 1;
+            text: root.text == "" ? root.placeholder : root.text;
+            color: root.enabled ? Theme.text : Theme.muted;
+            font-size: Theme.small;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+        Text { text: Glyph.chevron-down; font-family: Theme.icons; font-size: 8px; color: Theme.muted; vertical-alignment: center; }
+    }
+    touch := TouchArea {
+        enabled: root.enabled;
+        clicked => { root.open(root.absolute-position.x, root.absolute-position.y + root.height); }
+    }
+}
+
+// A slider: `moved(v, false)` while dragged, `moved(v, true)` when let go or clicked.
+export component Slider inherits Rectangle {
+    in property <int> value;
+    in property <int> max: 100;
+    in property <bool> enabled: true;
+    in property <string> tip;
+    callback moved(int, bool);
+    property <float> shown: touch.pressed ? root.drag : (root.max > 0 ? root.value / root.max : 0);
+    property <float> drag;
+    height: 22px;
+    min-width: 60px;
+    accessible-role: slider;
+    accessible-label: root.tip;
+    accessible-value: root.value;
+    accessible-value-minimum: 0;
+    accessible-value-maximum: root.max;
+    accessible-enabled: root.enabled;
+    opacity: root.enabled ? 1 : 0.45;
+    Rectangle {
+        y: (parent.height - 4px) / 2;
+        height: 4px;
+        border-radius: 2px;
+        background: Theme.hairline;
+        Rectangle {
+            x: 0;
+            width: parent.width * root.shown;
+            border-radius: 2px;
+            background: Theme.accent;
+        }
+    }
+    Rectangle {
+        x: (root.width - 12px) * root.shown;
+        y: (root.height - 12px) / 2;
+        width: 12px;
+        height: 12px;
+        border-radius: 6px;
+        background: touch.pressed || touch.has-hover ? Theme.text : Theme.muted.brighter(20%);
+    }
+    touch := TouchArea {
+        enabled: root.enabled;
+        pointer-event(e) => {
+            if e.kind == PointerEventKind.down {
+                root.drag = clamp(self.mouse-x / Math.max(1px, root.width), 0, 1);
+                root.moved(round(root.drag * root.max), false);
+            }
+            if e.kind == PointerEventKind.up {
+                root.moved(round(root.drag * root.max), true);
+            }
+        }
+        moved => {
+            root.drag = clamp(self.mouse-x / Math.max(1px, root.width), 0, 1);
+            root.moved(round(root.drag * root.max), false);
+        }
+    }
+}
+
+// A labelled row of the Inspect panel.
+component Field inherits HorizontalLayout {
+    in property <string> label;
+    spacing: 8px;
+    height: 28px;
+    Text { width: 92px; text: root.label; color: Theme.muted; font-size: Theme.small; vertical-alignment: center; overflow: elide; }
+    @children
+}
+
+// A collapsible section header (Inspect panel and info inspector).
+component SectionHead inherits Rectangle {
+    in property <string> title;
+    in property <bool> open;
+    in property <bool> copyable;
+    callback toggled;
+    callback copy;
+    height: 30px;
+    background: ht.has-hover ? Theme.hover : transparent;
+    ht := TouchArea { clicked => { root.toggled(); } }
+    HorizontalLayout {
+        padding-left: 12px;
+        padding-right: 6px;
+        spacing: 6px;
+        Text { text: root.open ? Glyph.chevron-down : Glyph.chevron-right; font-family: Theme.icons; font-size: 9px; color: Theme.muted; vertical-alignment: center; }
+        Text { horizontal-stretch: 1; text: root.title; color: Theme.text; font-size: Theme.small; font-weight: 600; vertical-alignment: center; overflow: elide; }
+        if root.copyable : ToolButton { glyph: VGlyph.copy; tip: "Copy " + root.title; height: 24px; clicked => { root.copy(); } }
+    }
+    accessible-role: button;
+    accessible-label: root.title;
+    accessible-expanded: root.open;
+    accessible-action-default => { root.toggled(); }
+}
+
+// ------------------------------------------------------------- model view --
+
+export component ModelToolbar inherits Rectangle {
+    in property <[ControlItem]> controls;
+    callback click(int);
+    // Narrow: Grid, Skeleton and Reset view show their glyphs only (with tooltips).
+    in property <bool> compact;
+    height: 40px;
+    min-width: 0px;
+    clip: true;
+    background: Theme.panel;
+    Rectangle { y: parent.height - 1px; height: 1px; background: Theme.hairline; }
+    HorizontalLayout {
+        padding-left: 10px;
+        padding-right: 10px;
+        padding-top: 6px;
+        padding-bottom: 6px;
+        spacing: 2px;
+        // Display mode: one segmented group.
+        Rectangle {
+            border-radius: Theme.radius;
+            border-width: 1px;
+            border-color: Theme.hairline;
+            width: modes.preferred-width;
+            modes := HorizontalLayout {
+                padding: 0;
+                for id in [Ctl.mode-full, Ctl.mode-plain, Ctl.mode-wire, Ctl.mode-shader, Ctl.mode-game] : ToolButton {
+                    visible: root.controls[id].applies;
+                    width: self.visible ? self.preferred-width : 0;
+                    text: root.controls[id].label;
+                    checked: root.controls[id].checked;
+                    enabled: root.controls[id].enabled;
+                    tip: "Display mode: " + root.controls[id].label;
+                    clicked => { root.click(id); }
+                }
+            }
+        }
+        ToolSep { }
+        ToolButton {
+            glyph: VGlyph.grid;
+            text: root.compact ? "" : "Grid";
+            tip: "Grid";
+            visible: root.controls[Ctl.grid].applies;
+            checked: root.controls[Ctl.grid].checked;
+            clicked => { root.click(Ctl.grid); }
+        }
+        ToolButton {
+            glyph: VGlyph.skeleton;
+            text: root.compact ? "" : "Skeleton";
+            tip: "Skeleton";
+            visible: root.controls[Ctl.skeleton].applies;
+            checked: root.controls[Ctl.skeleton].checked;
+            enabled: root.controls[Ctl.skeleton].enabled;
+            clicked => { root.click(Ctl.skeleton); }
+        }
+        Rectangle { horizontal-stretch: 1; }
+        ToolButton {
+            glyph: VGlyph.reset;
+            text: root.compact ? "" : "Reset view";
+            tip: "Reset the camera (double-click the view does the same)";
+            clicked => { root.click(Ctl.view-reset); }
+        }
+    }
+}
+
+export component AnimationStrip inherits Rectangle {
+    in property <[ControlItem]> controls;
+    callback click(int);
+    callback set(int, int, bool);
+    callback choice-open(int, length, length);
+    height: 44px;
+    min-width: 0px;
+    clip: true;
+    background: Theme.panel;
+    Rectangle { y: 0; height: 1px; background: Theme.hairline; }
+    HorizontalLayout {
+        padding-left: 10px;
+        padding-right: 12px;
+        padding-top: 8px;
+        padding-bottom: 8px;
+        spacing: 8px;
+        ChoiceButton {
+            width: 220px;
+            text: root.controls[Ctl.anim-clip].text;
+            enabled: root.controls[Ctl.anim-clip].enabled;
+            tip: "Clip or pose";
+            open(x, y) => { root.choice-open(Ctl.anim-clip, x, y); }
+        }
+        ToolButton {
+            glyph: root.controls[Ctl.anim-play].checked ? VGlyph.pause : VGlyph.play;
+            tip: root.controls[Ctl.anim-play].checked ? "Pause" : "Play";
+            checked: root.controls[Ctl.anim-play].checked;
+            enabled: root.controls[Ctl.anim-play].enabled;
+            clicked => { root.click(Ctl.anim-play); }
+        }
+        Slider {
+            horizontal-stretch: 1;
+            y: 3px;
+            value: root.controls[Ctl.anim-seek].value;
+            max: root.controls[Ctl.anim-seek].max;
+            enabled: root.controls[Ctl.anim-seek].enabled;
+            tip: "Playhead";
+            moved(v, f) => { root.set(Ctl.anim-seek, v, f); }
+        }
+        Text {
+            width: 104px;
+            text: root.controls[Ctl.anim-time].text;
+            color: Theme.muted;
+            font-size: Theme.small;
+            font-family: "Consolas";
+            horizontal-alignment: right;
+            vertical-alignment: center;
+        }
+    }
+}
+
+// One toggle row of the Inspect panel.
+component InspectToggle inherits ToolButton {
+    in property <ControlItem> item;
+    text: root.item.label;
+    checked: root.item.checked;
+    enabled: root.item.enabled;
+    visible: root.item.applies;
+    height: self.visible ? 28px : 0;
+}
+
+export component InspectPanel inherits Rectangle {
+    in property <[ControlItem]> controls;
+    in-out property <[bool]> open: [true, true, true, true, true];
+    callback click(int);
+    callback set(int, int, bool);
+    callback choice-open(int, length, length);
+    PanelScroll {  // the Flickable it was, with a scroll bar and the keyboard (scrolling.slint)
+        content-height: col.preferred-height;
+        col := VerticalLayout {
+            width: root.width;
+            alignment: start;
+            // Submeshes & LOD
+            SectionHead { title: "Submeshes & LOD"; open: root.open[0]; toggled => { root.open[0] = !root.open[0]; } }
+            if root.open[0] : VerticalLayout {
+                padding-left: 14px;
+                padding-right: 12px;
+                padding-bottom: 8px;
+                spacing: 4px;
+                Field {
+                    label: "Submesh";
+                    ChoiceButton {
+                        horizontal-stretch: 1;
+                        text: root.controls[Ctl.submesh].text;
+                        enabled: root.controls[Ctl.submesh].enabled;
+                        tip: "Submesh";
+                        open(x, y) => { root.choice-open(Ctl.submesh, x, y); }
+                    }
+                }
+                Field {
+                    label: "LOD";
+                    ChoiceButton {
+                        horizontal-stretch: 1;
+                        text: root.controls[Ctl.lod].text;
+                        enabled: root.controls[Ctl.lod].enabled;
+                        tip: "Level of detail";
+                        open(x, y) => { root.choice-open(Ctl.lod, x, y); }
+                    }
+                }
+                HorizontalLayout {
+                    alignment: start;
+                    InspectToggle { item: root.controls[Ctl.lod-side]; clicked => { root.click(Ctl.lod-side); } }
+                }
+            }
+            // Textures & Materials
+            SectionHead { title: "Textures & Materials"; open: root.open[1]; toggled => { root.open[1] = !root.open[1]; } }
+            if root.open[1] : VerticalLayout {
+                padding-left: 14px;
+                padding-right: 12px;
+                padding-bottom: 8px;
+                spacing: 2px;
+                HorizontalLayout {
+                    alignment: start;
+                    spacing: 4px;
+                    InspectToggle { item: root.controls[Ctl.tex-fullres]; text: "Full-res"; clicked => { root.click(Ctl.tex-fullres); } }
+                    InspectToggle { item: root.controls[Ctl.tex-reduced]; text: "Reduced"; clicked => { root.click(Ctl.tex-reduced); } }
+                }
+                HorizontalLayout {
+                    alignment: start;
+                    spacing: 4px;
+                    InspectToggle { item: root.controls[Ctl.textures-panel]; clicked => { root.click(Ctl.textures-panel); } }
+                    InspectToggle { item: root.controls[Ctl.effects]; clicked => { root.click(Ctl.effects); } }
+                    InspectToggle { item: root.controls[Ctl.cloth]; clicked => { root.click(Ctl.cloth); } }
+                }
+                HorizontalLayout {
+                    alignment: start;
+                    spacing: 4px;
+                    ToolButton {
+                        text: "UV map…";
+                        visible: root.controls[Ctl.uv-map].applies;
+                        enabled: root.controls[Ctl.uv-map].enabled;
+                        clicked => { root.click(Ctl.uv-map); }
+                    }
+                    ToolButton {
+                        text: "Materials…";
+                        visible: root.controls[Ctl.materials].applies;
+                        enabled: root.controls[Ctl.materials].enabled;
+                        clicked => { root.click(Ctl.materials); }
+                    }
+                    ToolButton {
+                        text: "Dyes…";
+                        visible: root.controls[Ctl.armor-dyes].applies;
+                        enabled: root.controls[Ctl.armor-dyes].enabled;
+                        clicked => { root.click(Ctl.armor-dyes); }
+                    }
+                }
+            }
+            // Lighting
+            SectionHead { title: "Lighting"; open: root.open[2]; toggled => { root.open[2] = !root.open[2]; } }
+            if root.open[2] : VerticalLayout {
+                padding-left: 14px;
+                padding-right: 12px;
+                padding-bottom: 8px;
+                spacing: 4px;
+                HorizontalLayout {
+                    alignment: start;
+                    InspectToggle { item: root.controls[Ctl.light-prepass]; clicked => { root.click(Ctl.light-prepass); } }
+                }
+                Field {
+                    label: "Intensity";
+                    Slider {
+                        horizontal-stretch: 1;
+                        y: 3px;
+                        value: root.controls[Ctl.light-intensity].value;
+                        max: root.controls[Ctl.light-intensity].max;
+                        enabled: root.controls[Ctl.light-intensity].enabled;
+                        tip: "Light intensity";
+                        moved(v, f) => { root.set(Ctl.light-intensity, v, f); }
+                    }
+                    Text {
+                        width: 40px;
+                        text: round(root.controls[Ctl.light-intensity].value / 10) / 10 + "×";
+                        color: Theme.muted;
+                        font-size: Theme.small;
+                        horizontal-alignment: right;
+                        vertical-alignment: center;
+                    }
+                }
+            }
+            // Rig
+            SectionHead { title: "Rig"; open: root.open[3]; toggled => { root.open[3] = !root.open[3]; } }
+            if root.open[3] : VerticalLayout {
+                padding-left: 14px;
+                padding-right: 12px;
+                padding-bottom: 8px;
+                spacing: 4px;
+                HorizontalLayout {
+                    alignment: start;
+                    spacing: 4px;
+                    InspectToggle { item: root.controls[Ctl.light-gw2rig]; clicked => { root.click(Ctl.light-gw2rig); } }
+                    InspectToggle { item: root.controls[Ctl.light-follow]; clicked => { root.click(Ctl.light-follow); } }
+                }
+                Field {
+                    label: "Headlight";
+                    Slider {
+                        horizontal-stretch: 1;
+                        y: 3px;
+                        value: root.controls[Ctl.light-angle].value;
+                        max: root.controls[Ctl.light-angle].max;
+                        enabled: root.controls[Ctl.light-angle].enabled;
+                        tip: "Headlight angle: behind the camera to grazing";
+                        moved(v, f) => { root.set(Ctl.light-angle, v, f); }
+                    }
+                }
+            }
+            // Transform
+            SectionHead { title: "Transform"; open: root.open[4]; toggled => { root.open[4] = !root.open[4]; } }
+            if root.open[4] : VerticalLayout {
+                padding-left: 14px;
+                padding-right: 12px;
+                padding-bottom: 10px;
+                spacing: 6px;
+                HorizontalLayout {
+                    alignment: start;
+                    spacing: 2px;
+                    for id in [Ctl.gizmo-move, Ctl.gizmo-rotate, Ctl.gizmo-scale] : ToolButton {
+                        text: root.controls[id].label;
+                        checked: root.controls[id].checked;
+                        enabled: root.controls[id].enabled;
+                        clicked => { root.click(id); }
+                    }
+                    ToolSep { }
+                    ToolButton { text: "Reset"; tip: "Reset the transform"; clicked => { root.click(Ctl.transform-reset); } }
+                }
+                // The readout, selectable: drag over it and Ctrl+C copies.
+                TextInput {
+                    read-only: true;
+                    text: root.controls[Ctl.transform-readout].text;
+                    color: Theme.muted;
+                    font-size: Theme.small;
+                    font-family: "Consolas";
+                    wrap: word-wrap;
+                    single-line: false;
+                }
+            }
+        }
+    }
+}
+
+// -------------------------------------------------------------- image view --
+
+export component ImageToolbar inherits Rectangle {
+    in property <[ControlItem]> controls;
+    in property <string> mips;
+    // Narrow: Fit and Export show their glyphs only, and the mip summary (also in
+    // the inspector's Texture metadata) is left out.
+    in property <bool> compact;
+    callback click(int);
+    callback export(length, length);
+    height: 40px;
+    min-width: 0px;
+    clip: true;
+    background: Theme.panel;
+    Rectangle { y: parent.height - 1px; height: 1px; background: Theme.hairline; }
+    HorizontalLayout {
+        padding-left: 10px;
+        padding-right: 10px;
+        padding-top: 6px;
+        padding-bottom: 6px;
+        spacing: 2px;
+        ToolButton { glyph: VGlyph.zoom-out; tip: "Zoom out"; clicked => { root.click(Ctl.img-zoom-out); } }
+        ToolButton { glyph: VGlyph.zoom-in; tip: "Zoom in"; clicked => { root.click(Ctl.img-zoom-in); } }
+        ToolButton { glyph: VGlyph.fit; text: root.compact ? "" : "Fit"; tip: "Fit to the pane"; clicked => { root.click(Ctl.img-fit); } }
+        ToolButton { glyph: VGlyph.rotate; tip: "Rotate 90°"; clicked => { root.click(Ctl.img-rotate); } }
+        ToolSep { }
+        ToolButton {
+            text: "Alpha";
+            tip: "Composite over a checkerboard using alpha";
+            checked: root.controls[Ctl.img-alpha].checked;
+            clicked => { root.click(Ctl.img-alpha); }
+        }
+        Rectangle {
+            border-radius: Theme.radius;
+            border-width: 1px;
+            border-color: Theme.hairline;
+            width: chans.preferred-width;
+            chans := HorizontalLayout {
+                for id in [Ctl.img-rgb, Ctl.img-r, Ctl.img-g, Ctl.img-b, Ctl.img-a] : ToolButton {
+                    text: root.controls[id].label;
+                    checked: root.controls[id].checked;
+                    tip: "Channel: " + root.controls[id].label;
+                    clicked => { root.click(id); }
+                }
+            }
+        }
+        ToolButton {
+            text: "Full atlas";
+            visible: root.controls[Ctl.img-full-atlas].applies;
+            checked: root.controls[Ctl.img-full-atlas].checked;
+            clicked => { root.click(Ctl.img-full-atlas); }
+        }
+        Rectangle { horizontal-stretch: 1; }
+        if root.mips != "" && !root.compact : Text {
+            text: root.mips;
+            color: Theme.muted;
+            font-size: Theme.small;
+            vertical-alignment: center;
+        }
+        ToolSep { }
+        ToolButton {
+            glyph: Glyph.export;
+            text: root.compact ? "" : "Export…";
+            tip: "Export";
+            clicked => { root.export(self.absolute-position.x, self.absolute-position.y + self.height); }
+        }
+    }
+}
+
+// --------------------------------------------------------- audio and video --
+
+export component MediaBar inherits Rectangle {
+    in property <[ControlItem]> controls;
+    in property <bool> video;
+    callback click(int);
+    callback set(int, int, bool);
+    callback choice-open(int, length, length);
+    property <int> play: root.video ? Ctl.video-play : Ctl.audio-play;
+    property <int> stop: root.video ? Ctl.video-stop : Ctl.audio-stop;
+    property <int> seek: root.video ? Ctl.video-seek : Ctl.audio-seek;
+    property <int> time: root.video ? Ctl.video-time : Ctl.audio-time;
+    height: 44px;
+    min-width: 0px;
+    clip: true;
+    background: Theme.panel;
+    Rectangle { y: parent.height - 1px; height: 1px; background: Theme.hairline; }
+    HorizontalLayout {
+        padding-left: 10px;
+        padding-right: 12px;
+        padding-top: 8px;
+        padding-bottom: 8px;
+        spacing: 4px;
+        ToolButton { glyph: root.controls[root.play].text == "" ? VGlyph.play : ""; text: root.controls[root.play].text; tip: "Play or pause"; clicked => { root.click(root.play); } }
+        ToolButton { glyph: VGlyph.stop; tip: "Stop"; visible: root.controls[root.stop].applies; clicked => { root.click(root.stop); } }
+        if !root.video && root.controls[Ctl.audio-sound].applies : ChoiceButton {
+            width: 200px;
+            text: root.controls[Ctl.audio-sound].text;
+            tip: "Sound";
+            open(x, y) => { root.choice-open(Ctl.audio-sound, x, y); }
+        }
+        if root.video : ToolButton { glyph: VGlyph.loop; tip: "Loop"; checked: root.controls[Ctl.video-loop].checked; clicked => { root.click(Ctl.video-loop); } }
+        if root.video && root.controls[Ctl.video-mute].applies : ToolButton {
+            glyph: root.controls[Ctl.video-mute].checked ? VGlyph.mute : VGlyph.volume;
+            tip: "Mute";
+            checked: root.controls[Ctl.video-mute].checked;
+            clicked => { root.click(Ctl.video-mute); }
+        }
+        if root.video && root.controls[Ctl.video-volume].applies : Slider {
+            width: 80px;
+            y: 3px;
+            value: root.controls[Ctl.video-volume].value;
+            max: root.controls[Ctl.video-volume].max;
+            tip: "Volume";
+            moved(v, f) => { root.set(Ctl.video-volume, v, f); }
+        }
+        if root.video : ToolButton { glyph: VGlyph.subtitles; tip: "Subtitles"; checked: root.controls[Ctl.video-subs].checked; clicked => { root.click(Ctl.video-subs); } }
+        if root.video && root.controls[Ctl.video-track].applies : ChoiceButton {
+            width: 170px;
+            text: root.controls[Ctl.video-track].text;
+            tip: "Audio track";
+            open(x, y) => { root.choice-open(Ctl.video-track, x, y); }
+        }
+        if root.video && root.controls[Ctl.video-clip].applies : ChoiceButton {
+            width: 150px;
+            text: root.controls[Ctl.video-clip].text;
+            tip: "Clip";
+            open(x, y) => { root.choice-open(Ctl.video-clip, x, y); }
+        }
+        Slider {
+            horizontal-stretch: 1;
+            y: 3px;
+            visible: root.controls[root.seek].applies;
+            value: root.controls[root.seek].value;
+            max: root.controls[root.seek].max;
+            enabled: root.controls[root.seek].enabled;
+            tip: "Position";
+            moved(v, f) => { root.set(root.seek, v, f); }
+        }
+        Text {
+            text: root.controls[root.time].text;
+            color: Theme.muted;
+            font-size: Theme.small;
+            font-family: "Consolas";
+            vertical-alignment: center;
+        }
+    }
+}
+
+// ---------------------------------------------------------------- map view --
+
+// A map entry: its world summary as figures, the summary itself (selectable), and
+// the way into the Map Window.
+export component MapView inherits Rectangle {
+    in property <[StatTile]> tiles;
+    in property <string> summary;
+    callback open-map-window;
+    background: Theme.bg;
+    VerticalLayout {
+        padding: 16px;
+        spacing: 12px;
+        HorizontalLayout {
+            spacing: 8px;
+            Text { horizontal-stretch: 1; text: "World summary"; color: Theme.text; font-size: Theme.title; font-weight: 600; vertical-alignment: center; }
+            Rectangle {
+                height: 30px;
+                width: ob.preferred-width + 24px;
+                border-radius: Theme.radius;
+                background: ot.has-hover ? Theme.accent.brighter(10%) : Theme.accent;
+                accessible-role: button;
+                accessible-label: "Open in Map Window";
+                accessible-action-default => { root.open-map-window(); }
+                ob := Text { text: "Open in Map Window"; color: #0b1020; font-size: Theme.body; font-weight: 600; horizontal-alignment: center; vertical-alignment: center; }
+                ot := TouchArea { clicked => { root.open-map-window(); } }
+            }
+        }
+        // Figures: four to a row, placed by hand (no layout sizes itself from them).
+        tiles := Rectangle {
+            property <length> tile-w: (root.width - 32px - 24px) / 4;
+            height: ((root.tiles.length + 3) / 4).floor() * 66px;
+            for t[i] in root.tiles : Rectangle {
+                x: mod(i, 4) * (tiles.tile-w + 8px);
+                y: (i / 4).floor() * 66px;
+                width: tiles.tile-w;
+                height: 58px;
+                border-radius: Theme.radius;
+                background: Theme.panel;
+                border-width: 1px;
+                border-color: Theme.hairline;
+                VerticalLayout {
+                    padding: 10px;
+                    spacing: 2px;
+                    Text { text: t.value; color: Theme.text; font-size: 18px; font-weight: 600; overflow: elide; }
+                    Text { text: t.label; color: Theme.muted; font-size: Theme.small; overflow: elide; }
+                }
+            }
+        }
+        Rectangle {
+            vertical-stretch: 1;
+            border-radius: Theme.radius;
+            background: Theme.panel;
+            border-width: 1px;
+            border-color: Theme.hairline;
+            clip: true;
+            PanelScroll {
+                content-height: sum.preferred-height + 24px;
+                content-width: sum.preferred-width + 24px;
+                sum := TextInput {
+                    x: 12px;
+                    y: 12px;
+                    read-only: true;
+                    single-line: false;
+                    text: root.summary;
+                    color: Theme.text;
+                    font-family: "Consolas";
+                    font-size: Theme.small;
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------- info inspector --
+
+export component InfoInspector inherits Rectangle {
+    in property <[InfoSection]> sections;
+    callback toggle(int);
+    callback copy(int);
+    callback copy-all;
+    VerticalLayout {
+        HorizontalLayout {
+            padding-left: 12px;
+            padding-right: 6px;
+            height: 34px;
+            Text { horizontal-stretch: 1; text: root.sections.length == 0 ? "No details" : "Details"; color: Theme.muted; font-size: Theme.small; vertical-alignment: center; }
+            ToolButton { glyph: VGlyph.copy; text: "Copy all"; height: 26px; y: 4px; clicked => { root.copy-all(); } }
+        }
+        PanelScroll {
+            vertical-stretch: 1;
+            content-height: col.preferred-height;
+            col := VerticalLayout {
+                width: root.width;
+                alignment: start;
+                for s[si] in root.sections : VerticalLayout {
+                    SectionHead {
+                        title: s.title;
+                        open: s.open;
+                        copyable: true;
+                        toggled => { root.toggle(si); }
+                        copy => { root.copy(si); }
+                    }
+                    if s.open : VerticalLayout {
+                        padding-left: 14px;
+                        padding-right: 10px;
+                        padding-bottom: 8px;
+                        spacing: 2px;
+                        for r in s.rows : HorizontalLayout {
+                            spacing: 8px;
+                            if r.key != "" : Text {
+                                width: 40%;
+                                text: r.key;
+                                color: Theme.muted;
+                                font-size: Theme.small;
+                                wrap: word-wrap;
+                            }
+                            // Selectable and copyable (drag, then Ctrl+C).
+                            TextInput {
+                                horizontal-stretch: 1;
+                                read-only: true;
+                                single-line: false;
+                                wrap: word-wrap;
+                                text: r.value;
+                                color: r.key == "" ? Theme.muted : Theme.text;
+                                font-size: Theme.small;
+                                font-family: r.key == "" ? "Consolas" : Theme.font;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

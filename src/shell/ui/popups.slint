@@ -1,0 +1,734 @@
+// The shell's own popups: the token decoder, the atlas bake's material
+// selection, the skybox export preview, the UV map and the Dyes window. (The
+// Texture Gallery is gallery.slint, the Materials window materials.slint.)
+//
+// Each is a window over the classic popup of the same name, which is created but
+// never shown and stays the model (castlemist/ui/shell_popups.h). `ctl` holds that
+// window's controls in the order popup_controls() lists them: their captions,
+// their check and enabled states, read ten times a second and after each click
+// (src/shell/shell_popups.cpp). A click here sends the control's key back, and the
+// classic code does what it always did. The element that stands for a classic
+// control carries the name popup_controls() gives it (td-close, sp-fade, ...):
+// tests/test_ui_shell_popups.cpp checks every one is here.
+
+import { Theme, Glyph } from "theme.slint";
+import { Slider } from "viewer.slint";
+import { PCtl, PButton, PCheck, PRadio, PField, PCombo, PScroll, PLabel, PFooter } from "popup_widgets.slint";
+
+// ------------------------------------------------------------ token decoder --
+
+export component TokenDecoderPopup inherits Window {
+    in property <string> caption: "Decode Token / Filename Bytes";
+    in property <[PCtl]> ctl;          // popup_controls(TokenDecoder)
+    callback clicked(int);             // a control's key
+    callback edited(int, string);      // a box's key and its text
+    callback close-popup;
+    // A fresh window starts with what the model's boxes hold, the caret in the first.
+    public function load() {
+        td-shader-in.text = root.ctl[1].text;
+        td-bone-in.text = root.ctl[5].text;
+        td-fid-in.text = root.ctl[8].text;
+        td-shader-in.focus-input();
+    }
+    title: root.caption;
+    preferred-width: 720px;
+    preferred-height: 540px;
+    min-width: 480px;
+    min-height: 400px;
+    background: Theme.bg;
+    default-font-family: Theme.font;
+    default-font-size: Theme.body;
+    forward-focus: keys;
+    keys := FocusScope {
+        key-pressed(e) => {
+            if e.text == Key.Escape {
+                root.close-popup();
+                return accept;
+            }
+            return reject;
+        }
+        VerticalLayout {
+            VerticalLayout {
+                vertical-stretch: 1;
+                padding: 16px;
+                spacing: 6px;
+                td-shader-label := PLabel { text: root.ctl[0].text; }
+                HorizontalLayout {
+                    spacing: 8px;
+                    td-shader-in := PField {
+                        horizontal-stretch: 1;
+                        mono: true;
+                        label: root.ctl[0].text;
+                        edited(t) => { root.edited(root.ctl[1].key, t); }
+                        accepted => { root.clicked(root.ctl[2].key); }
+                    }
+                    td-shader-decode := PButton {
+                        text: root.ctl[2].text;
+                        clicked => { root.clicked(root.ctl[2].key); }
+                    }
+                    td-shader-encode := PButton {
+                        text: root.ctl[3].text;
+                        clicked => { root.clicked(root.ctl[3].key); }
+                    }
+                }
+                Rectangle { height: 6px; }
+                td-bone-label := PLabel { text: root.ctl[4].text; }
+                HorizontalLayout {
+                    spacing: 8px;
+                    td-bone-in := PField {
+                        horizontal-stretch: 1;
+                        mono: true;
+                        label: root.ctl[4].text;
+                        edited(t) => { root.edited(root.ctl[5].key, t); }
+                        accepted => { root.clicked(root.ctl[6].key); }
+                    }
+                    td-bone-encode := PButton {
+                        text: root.ctl[6].text;
+                        clicked => { root.clicked(root.ctl[6].key); }
+                    }
+                }
+                Rectangle { height: 6px; }
+                td-fid-label := PLabel { text: root.ctl[7].text; }
+                HorizontalLayout {
+                    spacing: 8px;
+                    td-fid-in := PField {
+                        horizontal-stretch: 1;
+                        mono: true;
+                        label: root.ctl[7].text;
+                        edited(t) => { root.edited(root.ctl[8].key, t); }
+                        accepted => { root.clicked(root.ctl[9].key); }
+                    }
+                    td-fid-decode := PButton {
+                        text: root.ctl[9].text;
+                        clicked => { root.clicked(root.ctl[9].key); }
+                    }
+                }
+                Rectangle { height: 6px; }
+                td-log-label := PLabel { text: root.ctl[10].text; }
+                // The log, selectable (the classic one is a read-only edit box).
+                td-log := Rectangle {
+                    vertical-stretch: 1;
+                    min-height: 80px;
+                    border-radius: Theme.radius;
+                    border-width: 1px;
+                    border-color: Theme.hairline;
+                    background: Theme.panel;
+                    PScroll {
+                        content-height: log-text.preferred-height + 20px;
+                        log-text := TextInput {
+                            x: 12px;
+                            y: 10px;
+                            width: parent.width - 30px;
+                            read-only: true;
+                            single-line: false;
+                            wrap: word-wrap;
+                            text: root.ctl[11].text;
+                            color: Theme.text;
+                            font-family: "Consolas";
+                            font-size: Theme.small;
+                            selection-background-color: Theme.accent.with-alpha(0.35);
+                            selection-foreground-color: Theme.text;
+                            accessible-role: text;
+                            accessible-label: root.ctl[10].text;
+                        }
+                    }
+                    if root.ctl[11].text == "" : Text {
+                        text: "Nothing decoded yet.";
+                        color: Theme.muted;
+                        font-size: Theme.small;
+                    }
+                }
+            }
+            PFooter {
+                td-close := PButton {
+                    text: root.ctl[12].text;
+                    clicked => { root.clicked(root.ctl[12].key); }
+                }
+            }
+        }
+    }
+}
+
+// -------------------------------------------- atlas bake: material selection --
+
+export struct BakeRowData {
+    material: string,
+    submeshes: string,
+    textures: string,
+    checked: bool,
+}
+
+component BakeCell inherits Text {
+    color: Theme.text;
+    font-size: Theme.body;
+    vertical-alignment: center;
+    overflow: elide;
+}
+
+export component BakeSelectPopup inherits Window {
+    in property <string> caption: "Select Materials to Bake";
+    in property <[PCtl]> ctl;          // popup_controls(BakeSelect)
+    in property <[BakeRowData]> rows;
+    callback clicked(int);
+    callback row-toggled(int);         // a row's check box
+    callback close-popup;
+    title: root.caption;
+    preferred-width: 760px;
+    preferred-height: 480px;
+    min-width: 520px;
+    min-height: 320px;
+    background: Theme.bg;
+    default-font-family: Theme.font;
+    default-font-size: Theme.body;
+    forward-focus: keys;
+    keys := FocusScope {
+        key-pressed(e) => {
+            if e.text == Key.Escape {
+                root.close-popup();
+                return accept;
+            }
+            if e.text == Key.Return {
+                root.clicked(root.ctl[4].key);   // the default button
+                return accept;
+            }
+            return reject;
+        }
+        VerticalLayout {
+            VerticalLayout {
+                vertical-stretch: 1;
+                padding: 16px;
+                spacing: 12px;
+                bs-note := PLabel {
+                    text: root.ctl[0].text;
+                    color: Theme.text;
+                    font-size: Theme.body;
+                }
+                bs-list := Rectangle {
+                    vertical-stretch: 1;
+                    min-height: 100px;
+                    border-radius: Theme.radius;
+                    border-width: 1px;
+                    border-color: Theme.hairline;
+                    background: Theme.panel;
+                    clip: true;
+                    VerticalLayout {
+                        padding: 1px;
+                        Rectangle {
+                            height: 28px;
+                            background: Theme.raised;
+                            HorizontalLayout {
+                                padding-left: 40px;
+                                padding-right: 14px;
+                                spacing: 12px;
+                                BakeCell { horizontal-stretch: 17; preferred-width: 0px; min-width: 60px; text: "Material"; color: Theme.muted; font-size: Theme.small; }
+                                BakeCell { horizontal-stretch: 16; preferred-width: 0px; min-width: 60px; text: "Submeshes"; color: Theme.muted; font-size: Theme.small; }
+                                BakeCell { horizontal-stretch: 28; preferred-width: 0px; min-width: 60px; text: "Textures (fileId)"; color: Theme.muted; font-size: Theme.small; }
+                            }
+                            Rectangle { y: parent.height - 1px; height: 1px; background: Theme.hairline; }
+                        }
+                        PScroll {
+                            vertical-stretch: 1;
+                            content-height: root.rows.length * 30px;
+                            for row[i] in root.rows : Rectangle {
+                                y: i * 30px;
+                                width: parent.width;
+                                height: 30px;
+                                background: line.has-hover ? Theme.hover : transparent;
+                                line := TouchArea {
+                                    clicked => { root.row-toggled(i); }
+                                }
+                                HorizontalLayout {
+                                    padding-left: 12px;
+                                    padding-right: 14px;
+                                    spacing: 12px;
+                                    PCheck {
+                                        width: 16px;
+                                        checked: row.checked;
+                                        toggled => { root.row-toggled(i); }
+                                    }
+                                    BakeCell { horizontal-stretch: 17; preferred-width: 0px; min-width: 60px; text: row.material; }
+                                    BakeCell { horizontal-stretch: 16; preferred-width: 0px; min-width: 60px; text: row.submeshes; color: Theme.muted; }
+                                    BakeCell { horizontal-stretch: 28; preferred-width: 0px; min-width: 60px; text: row.textures; color: Theme.muted; font-family: "Consolas"; font-size: Theme.small; }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            Rectangle {
+                height: 50px;
+                background: Theme.panel;
+                Rectangle { y: 0; height: 1px; background: Theme.hairline; }
+                HorizontalLayout {
+                    padding-left: 14px;
+                    padding-right: 14px;
+                    padding-top: 10px;
+                    padding-bottom: 10px;
+                    spacing: 8px;
+                    bs-all := PButton {
+                        text: root.ctl[2].text;
+                        clicked => { root.clicked(root.ctl[2].key); }
+                    }
+                    bs-none := PButton {
+                        text: root.ctl[3].text;
+                        clicked => { root.clicked(root.ctl[3].key); }
+                    }
+                    Rectangle { horizontal-stretch: 1; }
+                    bs-ok := PButton {
+                        text: root.ctl[4].text;
+                        primary: true;
+                        clicked => { root.clicked(root.ctl[4].key); }
+                    }
+                    bs-cancel := PButton {
+                        text: root.ctl[5].text;
+                        clicked => { root.clicked(root.ctl[5].key); }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// --------------------------------------------------- skybox export preview --
+
+export component SkyPreviewPopup inherits Window {
+    in property <string> caption: "Skybox below the horizon";
+    in property <[PCtl]> ctl;          // popup_controls(SkyPreview)
+    in property <image> preview;       // the composed equirect, its horizon marked
+    callback clicked(int);
+    callback slid(int, int);           // the slider's key and its position
+    callback close-popup;
+    title: root.caption;
+    preferred-width: 800px;
+    preferred-height: 620px;
+    min-width: 560px;
+    min-height: 420px;
+    background: Theme.bg;
+    default-font-family: Theme.font;
+    default-font-size: Theme.body;
+    forward-focus: keys;
+    keys := FocusScope {
+        key-pressed(e) => {
+            if e.text == Key.Escape {
+                root.close-popup();
+                return accept;
+            }
+            if e.text == Key.Return {
+                root.clicked(root.ctl[6].key);   // the default button
+                return accept;
+            }
+            return reject;
+        }
+        VerticalLayout {
+            VerticalLayout {
+                vertical-stretch: 1;
+                padding: 16px;
+                spacing: 12px;
+                Rectangle {
+                    vertical-stretch: 1;
+                    min-height: 120px;
+                    border-radius: Theme.radius;
+                    border-width: 1px;
+                    border-color: Theme.hairline;
+                    background: #000000;
+                    clip: true;
+                    Image {
+                        x: 1px;
+                        y: 1px;
+                        width: parent.width - 2px;
+                        height: parent.height - 2px;
+                        source: root.preview;
+                        image-fit: contain;
+                        accessible-role: image;
+                        accessible-label: "Preview of the exported sky";
+                    }
+                }
+                sp-note := PLabel {
+                    text: root.ctl[0].text;
+                    color: Theme.text;
+                    font-size: Theme.body;
+                }
+                HorizontalLayout {
+                    spacing: 20px;
+                    alignment: start;
+                    sp-black := PRadio {
+                        text: root.ctl[1].text;
+                        checked: root.ctl[1].checked;
+                        picked => { root.clicked(root.ctl[1].key); }
+                    }
+                    sp-white := PRadio {
+                        text: root.ctl[2].text;
+                        checked: root.ctl[2].checked;
+                        picked => { root.clicked(root.ctl[2].key); }
+                    }
+                    sp-skirt := PRadio {
+                        text: root.ctl[3].text;
+                        checked: root.ctl[3].checked;
+                        picked => { root.clicked(root.ctl[3].key); }
+                    }
+                }
+                HorizontalLayout {
+                    spacing: 12px;
+                    height: 26px;
+                    sp-fade-label := Text {
+                        width: 230px;
+                        text: root.ctl[4].text;
+                        color: root.ctl[5].enabled ? Theme.text : Theme.muted;
+                        font-size: Theme.body;
+                        vertical-alignment: center;
+                    }
+                    sp-fade := Slider {
+                        horizontal-stretch: 1;
+                        max-width: 360px;
+                        value: root.ctl[5].value;
+                        max: max(1, root.ctl[5].max);
+                        enabled: root.ctl[5].enabled;
+                        tip: "Fade band, in degrees below the horizon";
+                        moved(v, done) => { root.slid(root.ctl[5].key, v); }
+                    }
+                    Rectangle { horizontal-stretch: 1; }
+                }
+            }
+            PFooter {
+                sp-export := PButton {
+                    text: root.ctl[6].text;
+                    primary: true;
+                    clicked => { root.clicked(root.ctl[6].key); }
+                }
+                sp-cancel := PButton {
+                    text: root.ctl[7].text;
+                    clicked => { root.clicked(root.ctl[7].key); }
+                }
+            }
+        }
+    }
+}
+
+// ------------------------------------------------------------------ UV map --
+
+export component UvMapPopup inherits Window {
+    in property <string> caption: "UV Map";
+    in property <[PCtl]> ctl;          // popup_controls(UvMap)
+    in property <image> plot;          // drawn by the classic code at the box's own size
+    out property <length> plot-width: plot-box.width;
+    out property <length> plot-height: plot-box.height;
+    callback clicked(int);
+    callback close-popup;
+    title: root.caption;
+    preferred-width: 600px;
+    preferred-height: 660px;
+    min-width: 320px;
+    min-height: 300px;
+    background: Theme.bg;
+    default-font-family: Theme.font;
+    default-font-size: Theme.body;
+    forward-focus: keys;
+    keys := FocusScope {
+        key-pressed(e) => {
+            if e.text == Key.Escape {
+                root.close-popup();
+                return accept;
+            }
+            return reject;
+        }
+        VerticalLayout {
+            VerticalLayout {
+                vertical-stretch: 1;
+                padding: 16px;
+                spacing: 10px;
+                uv-title := Text {
+                    text: root.ctl[0].text;
+                    color: Theme.text;
+                    font-size: Theme.body;
+                    font-weight: 600;
+                    overflow: elide;
+                }
+                Rectangle {
+                    vertical-stretch: 1;
+                    border-radius: Theme.radius;
+                    border-width: 1px;
+                    border-color: Theme.hairline;
+                    background: Theme.bg;
+                    clip: true;
+                    plot-box := Rectangle {
+                        x: 1px;
+                        y: 1px;
+                        width: parent.width - 2px;
+                        height: parent.height - 2px;
+                        Image {
+                            width: parent.width;
+                            height: parent.height;
+                            source: root.plot;
+                            image-fit: fill;
+                            accessible-role: image;
+                            accessible-label: root.ctl[0].text;
+                        }
+                    }
+                }
+            }
+            PFooter {
+                status: "The plot follows the main window's Submesh choice.";
+                uv-close := PButton {
+                    text: root.ctl[1].text;
+                    clicked => { root.clicked(root.ctl[1].key); }
+                }
+            }
+        }
+    }
+}
+
+// -------------------------------------------------------------------- Dyes --
+
+export struct DyeChannelData {
+    has: bool,        // the piece on screen has this channel
+    picked: bool,     // the channel a click in the grid dyes
+    swatch: bool,     // `color` is its dye
+    color: color,
+}
+
+export struct DyeCellData {
+    color: color,
+    current: bool,    // the picked channel's dye
+}
+
+export component DyesPopup inherits Window {
+    in property <string> caption: "Dyes";
+    in property <[PCtl]> ctl;          // popup_controls(Dyes): four per channel, then the rest
+    in property <[DyeChannelData]> channels;
+    in property <[DyeCellData]> cells;
+    in property <[string]> materials;  // the items of a channel's material list
+    in property <int> columns: 24;
+    in property <string> empty-note;
+    callback clicked(int);
+    callback edited(int, string);
+    callback chosen(int, int);         // a list's key and the item picked
+    callback cell-clicked(int);
+    callback cell-hovered(int);
+    callback close-popup;
+    public function load() { dy-search.text = root.ctl[17].text; }
+    title: root.caption;
+    preferred-width: 560px;
+    preferred-height: 860px;
+    min-width: 420px;
+    min-height: 420px;
+    background: Theme.bg;
+    default-font-family: Theme.font;
+    default-font-size: Theme.body;
+    forward-focus: keys;
+    keys := FocusScope {
+        key-pressed(e) => {
+            if e.text == Key.Escape {
+                root.close-popup();
+                return accept;
+            }
+            return reject;
+        }
+        VerticalLayout {
+            VerticalLayout {
+                vertical-stretch: 1;
+                padding: 16px;
+                spacing: 6px;
+                for ch[i] in root.channels : HorizontalLayout {
+                    height: 30px;
+                    spacing: 10px;
+                    dy-channel := Text {
+                        width: 66px;
+                        text: root.ctl[i * 4].text;
+                        color: ch.has ? Theme.text : Theme.muted;
+                        vertical-alignment: center;
+                    }
+                    // The channel's dye; a click makes it the channel the grid dyes.
+                    dy-swatch := Rectangle {
+                        width: 56px;
+                        border-radius: 5px;
+                        border-width: ch.picked ? 2px : 1px;
+                        border-color: ch.picked ? Theme.accent : Theme.hairline.brighter(30%);
+                        background: ch.swatch ? ch.color : Theme.raised;
+                        opacity: root.ctl[i * 4 + 1].enabled ? 1 : 0.45;
+                        accessible-role: button;
+                        accessible-label: root.ctl[i * 4].text + ": " + root.ctl[i * 4 + 2].text;
+                        accessible-action-default => { root.clicked(root.ctl[i * 4 + 1].key); }
+                        if !ch.swatch : Text {
+                            text: "\u{2013}";
+                            color: Theme.muted;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                        }
+                        TouchArea {
+                            enabled: root.ctl[i * 4 + 1].enabled;
+                            clicked => { root.clicked(root.ctl[i * 4 + 1].key); }
+                        }
+                    }
+                    dy-name := Text {
+                        horizontal-stretch: 1;
+                        text: root.ctl[i * 4 + 2].text;
+                        color: ch.has ? Theme.text : Theme.muted;
+                        vertical-alignment: center;
+                        overflow: elide;
+                    }
+                    dy-material := PCombo {
+                        width: 104px;
+                        items: root.materials;
+                        current: root.ctl[i * 4 + 3].value;
+                        enabled: root.ctl[i * 4 + 3].enabled;
+                        label: root.ctl[i * 4].text + " material";
+                        selected(n) => { root.chosen(root.ctl[i * 4 + 3].key, n); }
+                    }
+                }
+                Rectangle { height: 4px; }
+                dy-search := PField {
+                    placeholder: "Find a dye by name";
+                    label: "Find";
+                    edited(t) => { root.edited(root.ctl[17].key, t); }
+                }
+                Rectangle { height: 2px; }
+                dy-grid := Rectangle {
+                    vertical-stretch: 1;
+                    min-height: 120px;
+                    border-radius: Theme.radius;
+                    border-width: 1px;
+                    border-color: Theme.hairline;
+                    background: Theme.panel;
+                    clip: true;
+                    property <length> cell: max(8px, floor((self.width - 16px) / root.columns / 1px) * 1px);
+                    property <int> hover: touch.has-hover && touch.mouse-x >= 0 && touch.mouse-x < self.cell * root.columns
+                        ? floor(touch.mouse-y / self.cell) * root.columns + floor(touch.mouse-x / self.cell) : -1;
+                    changed hover => {
+                        if self.hover >= 0 && self.hover < root.cells.length {
+                            root.cell-hovered(self.hover);
+                        }
+                    }
+                    PScroll {
+                        x: 1px;
+                        y: 1px;
+                        width: parent.width - 2px;
+                        height: parent.height - 2px;
+                        content-height: ceil(root.cells.length / max(1, root.columns)) * dy-grid.cell + 8px;
+                        Rectangle {
+                            x: 4px;
+                            y: 4px;
+                            width: dy-grid.cell * root.columns;
+                            height: ceil(root.cells.length / max(1, root.columns)) * dy-grid.cell;
+                            for c[i] in root.cells : Rectangle {
+                                x: mod(i, root.columns) * dy-grid.cell + (c.current ? 0px : 1px);
+                                y: floor(i / root.columns) * dy-grid.cell + (c.current ? 0px : 1px);
+                                width: dy-grid.cell - (c.current ? 0px : 2px);
+                                height: dy-grid.cell - (c.current ? 0px : 2px);
+                                background: c.color;
+                                border-radius: 2px;
+                                border-width: c.current ? 2px : i == dy-grid.hover ? 1px : 0px;
+                                border-color: Theme.text;
+                                if c.current : Rectangle {
+                                    x: 2px;
+                                    y: 2px;
+                                    width: parent.width - 4px;
+                                    height: parent.height - 4px;
+                                    border-width: 1px;
+                                    border-color: Theme.bg;
+                                }
+                            }
+                            touch := TouchArea {
+                                clicked => {
+                                    if dy-grid.hover >= 0 && dy-grid.hover < root.cells.length {
+                                        root.cell-clicked(dy-grid.hover);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if root.cells.length == 0 : Text {
+                        text: root.empty-note;
+                        color: Theme.muted;
+                    }
+                }
+            }
+            dy-status := PFooter {
+                status: root.ctl[20].text;
+                dy-reset := PButton {
+                    text: root.ctl[19].text;
+                    clicked => { root.clicked(root.ctl[19].key); }
+                }
+            }
+        }
+    }
+}
+
+// ------------------------------------------------------------------ notice --
+
+// A message of the application that asks nothing (a classic message box with
+// only OK): shown over the shell and dismissed with its button, Enter or Escape.
+export component NoticePopup inherits Window {
+    in property <string> caption: "castlemist";
+    in property <string> text;
+    in property <int> tone;            // 0 none, 1 information, 2 warning or error
+    // A question (popup_ask): its two buttons instead of OK. Empty: a notice.
+    in property <string> yes-text;
+    in property <string> no-text;
+    callback close-popup;
+    callback answer(bool);
+    title: root.caption;
+    preferred-width: 460px;
+    preferred-height: 190px;
+    min-width: 320px;
+    min-height: 140px;
+    background: Theme.bg;
+    default-font-family: Theme.font;
+    default-font-size: Theme.body;
+    forward-focus: keys;
+    keys := FocusScope {
+        key-pressed(e) => {
+            if root.yes-text != "" && e.text == Key.Return {
+                root.answer(true);
+                return accept;
+            }
+            if e.text == Key.Escape || e.text == Key.Return {
+                root.close-popup();
+                return accept;
+            }
+            return reject;
+        }
+        VerticalLayout {
+            HorizontalLayout {
+                vertical-stretch: 1;
+                padding: 20px;
+                spacing: 14px;
+                if root.tone != 0 : Text {
+                    width: 28px;
+                    text: root.tone == 2 ? "\u{E7BA}" : Glyph.info;
+                    font-family: Theme.icons;
+                    font-size: 24px;
+                    color: root.tone == 2 ? Theme.warning : Theme.accent;
+                    vertical-alignment: top;
+                }
+                PScroll {
+                    horizontal-stretch: 1;
+                    content-height: notice-text.preferred-height;
+                    notice-text := Text {
+                        width: parent.width - 12px;
+                        text: root.text;
+                        color: Theme.text;
+                        font-size: Theme.body;
+                        wrap: word-wrap;
+                        vertical-alignment: top;
+                    }
+                }
+            }
+            PFooter {
+                if root.yes-text == "" : notice-ok := PButton {
+                    text: "OK";
+                    primary: true;
+                    clicked => { root.close-popup(); }
+                }
+                if root.yes-text != "" : notice-no := PButton {
+                    text: root.no-text;
+                    clicked => { root.answer(false); }
+                }
+                if root.yes-text != "" : notice-yes := PButton {
+                    text: root.yes-text;
+                    primary: true;
+                    clicked => { root.answer(true); }
+                }
+            }
+        }
+    }
+}

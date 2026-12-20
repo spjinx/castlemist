@@ -75,6 +75,10 @@ public:
         return slot->tex;
     }
 
+    extract::MissingTextureReason texture_failure(uint32_t fileId) override {
+        return missing_texture_reason(dat_, fileId);
+    }
+
     std::vector<uint8_t> file(uint32_t fileId) override {
         try {
             std::optional<std::vector<uint8_t>> b = castlemist::world::read_file_bytes(dat_, fileId);

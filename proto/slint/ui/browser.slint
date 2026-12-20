@@ -1,0 +1,891 @@
+// Castlemist's browser shell, Slint prototype (ui-prototype-shared-spec.md).
+//
+// One window: a top bar with the search box and history buttons, the category
+// tree, the virtualised file list, the preview pane and the status bar. All data
+// comes from C++ (proto/slint/main.cpp): this file only lays out and styles.
+//
+// The file list is Slint's ListView over a C++ slint::Model (RowsModel), so only
+// the visible rows are ever instantiated; the stock scroll bars are turned off
+// and replaced by ScrollThumb so no std-widgets style shows.
+
+import { ListView, AboutSlint } from "std-widgets.slint";
+import { Theme, Glyph } from "theme.slint";
+import { ScrollThumb, Badge, IconButton, SearchBox, Splitter, ProgressBar } from "widgets.slint";
+
+export { Theme }
+
+export struct FileRow {
+    name: string,       // in-game name, else asset path, else guess, else ""
+    guess: bool,        // name is a guess: drawn muted with a "~"
+    path: string,       // developer asset path, for the tooltip
+    base-id: string,
+    type: string,
+    size: string,
+    cat: int,           // badge colour (Theme.cat-color)
+}
+
+export struct TreeNode {
+    id: int,
+    label: string,
+    count: string,
+    depth: int,
+    expandable: bool,
+    expanded: bool,
+    shown: bool,        // false while an ancestor is collapsed (height animates to 0)
+    cat: int,
+}
+
+export struct InfoRow {
+    key: string,
+    value: string,
+    header: bool,       // a section title ("Index", "Model", ...)
+}
+
+// ------------------------------------------------------------------ top bar --
+
+component TopBar inherits Rectangle {
+    in property <bool> can-back;
+    in property <bool> can-forward;
+    in-out property <string> search-text;
+    callback search-edited(string);
+    callback go-back();
+    callback go-forward();
+    callback about();
+    public function focus-search() { search.focus-input(); }
+
+    height: 52px;
+    background: Theme.panel;
+
+    Rectangle { y: parent.height - 1px; height: 1px; background: Theme.hairline; }
+
+    HorizontalLayout {
+        padding-left: 16px;
+        padding-right: 12px;
+        spacing: 8px;
+
+
+        // App name with a small accent mark.
+        HorizontalLayout {
+            spacing: 8px;
+            alignment: start;
+            Rectangle {
+                y: (parent.height - self.height) / 2;
+                width: 10px;
+                height: 10px;
+                border-radius: 3px;
+                background: @linear-gradient(135deg, Theme.accent 0%, #9b8cf7 100%);
+            }
+            Text {
+                text: "Castlemist";
+                font-size: 15px;
+                font-weight: 600;
+                color: Theme.text;
+                vertical-alignment: center;
+            }
+            Text {
+                text: "browser";
+                font-size: 15px;
+                color: Theme.muted;
+                vertical-alignment: center;
+            }
+        }
+
+        Rectangle { width: 24px; }
+
+        HorizontalLayout {
+            spacing: 2px;
+            padding-top: 11px;
+            padding-bottom: 11px;
+            IconButton { glyph: Glyph.back; tip: "Back (Alt+Left)"; enabled: root.can-back; clicked => { root.go-back(); } }
+            IconButton { glyph: Glyph.forward; tip: "Forward (Alt+Right)"; enabled: root.can-forward; clicked => { root.go-forward(); } }
+        }
+
+        HorizontalLayout {
+            padding-top: 10px;
+            padding-bottom: 10px;
+            horizontal-stretch: 1;
+            search := SearchBox {
+                min-width: 200px;
+                max-width: 560px;
+                horizontal-stretch: 1;
+                text <=> root.search-text;
+                placeholder: "Search names, base ids and file ids   (Ctrl+F)";
+                edited(t) => { root.search-edited(t); }
+            }
+        }
+
+        HorizontalLayout {
+            padding-top: 11px;
+            padding-bottom: 11px;
+            IconButton { glyph: Glyph.info; tip: "About"; clicked => { root.about(); } }
+        }
+    }
+}
+
+// ------------------------------------------------------------ category tree --
+
+component TreeRow inherits Rectangle {
+    in property <TreeNode> node;
+    in property <bool> current;
+    in property <bool> focused;
+    callback select();
+    callback toggle();
+
+    height: root.node.shown ? Theme.tree-row-h : 0px;
+    opacity: root.node.shown ? 1 : 0;
+    clip: true;
+    animate height, opacity { duration: Theme.expand; easing: ease-in-out; }
+
+    accessible-role: list-item;
+    accessible-label: root.node.label + ", " + root.node.count;
+    accessible-item-selected: root.current;
+    accessible-action-default => { root.select(); }
+
+    Rectangle {
+        x: 6px;
+        width: parent.width - 12px;
+        height: Theme.tree-row-h;
+        border-radius: 4px;
+        background: root.current ? Theme.selected : touch.has-hover ? Theme.hover : transparent;
+        animate background { duration: Theme.fade; }
+
+        // Active-node marker.
+        Rectangle {
+            x: 0;
+            y: 6px;
+            width: 2px;
+            height: parent.height - 12px;
+            border-radius: 1px;
+            background: root.current ? Theme.accent : transparent;
+            animate background { duration: Theme.fade; }
+        }
+
+        touch := TouchArea {
+            clicked => { root.select(); }
+            double-clicked => { if root.node.expandable { root.toggle(); } }
+        }
+
+        HorizontalLayout {
+            padding-left: 6px + root.node.depth * 16px;
+            padding-right: 10px;
+            spacing: 6px;
+
+            // Chevron (its own hit area: toggles without selecting).
+            Rectangle {
+                width: 16px;
+                Text {
+                    text: root.node.expanded ? Glyph.chevron-down : Glyph.chevron-right;
+                    font-family: Theme.icons;
+                    font-size: 9px;
+                    color: chev.has-hover ? Theme.text : Theme.muted;
+                    visible: root.node.expandable;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+                chev := TouchArea {
+                    enabled: root.node.expandable;
+                    clicked => { root.toggle(); }
+                }
+            }
+            // Category tone dot for top-level groups.
+            if root.node.depth == 0 : Rectangle {
+                width: 8px;
+                Rectangle {
+                    y: (parent.height - self.height) / 2;
+                    width: 8px;
+                    height: 8px;
+                    border-radius: 4px;
+                    background: Theme.cat-color(root.node.cat);
+                }
+            }
+            Text {
+                horizontal-stretch: 1;
+                text: root.node.label;
+                color: root.current ? Theme.text : (root.node.depth == 0 ? Theme.text : Theme.text.darker(8%));
+                font-weight: root.node.depth == 0 ? 600 : 400;
+                font-size: Theme.body;
+                vertical-alignment: center;
+                overflow: elide;
+            }
+            Text {
+                text: root.node.count;
+                color: root.current ? Theme.accent : Theme.muted;
+                font-size: Theme.small;
+                vertical-alignment: center;
+                horizontal-alignment: right;
+            }
+        }
+    }
+}
+
+component CategoryTree inherits Rectangle {
+    in property <[TreeNode]> nodes;
+    in property <int> current-node;
+    callback node-selected(int);
+    callback node-toggled(int);
+    callback nav(int);          // -1 up, +1 down, -2 collapse, +2 expand
+    public function focus-tree() { keys.focus(); }
+
+    background: Theme.panel;
+
+    VerticalLayout {
+        Rectangle {
+            height: 36px;
+            Text {
+                x: 18px;
+                text: "CATEGORIES";
+                color: Theme.muted;
+                font-size: 11px;
+                font-weight: 600;
+                letter-spacing: 0.8px;
+                vertical-alignment: center;
+            }
+        }
+        Rectangle {
+            vertical-stretch: 1;
+            keys := FocusScope {
+                key-pressed(e) => {
+                    if e.text == Key.UpArrow { root.nav(-1); return accept; }
+                    if e.text == Key.DownArrow { root.nav(1); return accept; }
+                    if e.text == Key.LeftArrow { root.nav(-2); return accept; }
+                    if e.text == Key.RightArrow { root.nav(2); return accept; }
+                    reject
+                }
+                flick := Flickable {
+                    content-height: col.preferred-height;
+                    col := VerticalLayout {
+                        alignment: start;
+                        padding-bottom: 8px;
+                        for node in root.nodes : TreeRow {
+                            node: node;
+                            current: node.id == root.current-node;
+                            select => { keys.focus(); root.node-selected(node.id); }
+                            toggle => { root.node-toggled(node.id); }
+                        }
+                    }
+                }
+            }
+            ScrollThumb {
+                x: parent.width - self.width - 1px;
+                height: parent.height;
+                content-y <=> flick.content-y;
+                content-height: flick.content-height;
+                visible-height: flick.height;
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------- file list --
+
+component HeaderCell inherits Rectangle {
+    in property <string> label;
+    in property <bool> active;
+    in property <bool> ascending;
+    in property <bool> right: false;
+    callback clicked();
+    background: touch.has-hover ? Theme.hover : transparent;
+    animate background { duration: Theme.fade; }
+    accessible-role: button;
+    accessible-label: "Sort by " + root.label;
+    accessible-action-default => { root.clicked(); }
+    touch := TouchArea { clicked => { root.clicked(); } }
+    HorizontalLayout {
+        padding-left: 12px;
+        padding-right: 12px;
+        spacing: 6px;
+        alignment: root.right ? end : start;
+        Text {
+            text: root.label;
+            color: root.active ? Theme.text : Theme.muted;
+            font-size: Theme.small;
+            font-weight: 600;
+            vertical-alignment: center;
+        }
+        Text {
+            text: root.ascending ? Glyph.sort-up : Glyph.sort-down;
+            font-family: Theme.icons;
+            font-size: 8px;
+            color: Theme.accent;
+            visible: root.active;
+            vertical-alignment: center;
+        }
+    }
+}
+
+component FileList inherits Rectangle {
+    in property <[FileRow]> rows;
+    in property <int> sort-column;          // 0 name, 1 base id, 2 type, 3 size
+    in property <bool> sort-ascending;
+    in property <string> empty-text;
+    in-out property <int> current: -1;
+    in-out property <length> scroll-y <=> list.content-y;
+    out property <length> visible-height: list.visible-height;
+    callback sort-by(int);
+    callback activated(int, bool);          // row, immediately (click) or after the rest (keys)
+    callback hovered-path(string);
+
+    property <length> id-w: 96px;
+    property <length> type-w: 184px;
+    property <length> size-w: 92px;
+    property <int> page: max(1, floor(list.visible-height / Theme.row-h) - 1);
+
+    public function focus-list() { keys.focus(); }
+    public function reveal-row(row: int) {
+        if row < 0 { return; }
+        if row * Theme.row-h < -list.content-y {
+            list.content-y = -row * Theme.row-h;
+        } else if (row + 1) * Theme.row-h > -list.content-y + list.visible-height {
+            list.content-y = -((row + 1) * Theme.row-h - list.visible-height);
+        }
+    }
+    function move-to(row: int) {
+        if root.rows.length == 0 { return; }
+        root.current = clamp(row, 0, root.rows.length - 1);
+        root.reveal-row(root.current);
+        root.activated(root.current, false);
+    }
+
+    background: Theme.bg;
+
+    VerticalLayout {
+        // Column headers.
+        Rectangle {
+            height: 32px;
+            background: Theme.panel;
+            Rectangle { y: parent.height - 1px; height: 1px; background: Theme.hairline; }
+            HorizontalLayout {
+                padding-right: 10px;
+                HeaderCell { horizontal-stretch: 1; label: "Name"; active: root.sort-column == 0; ascending: root.sort-ascending; clicked => { root.sort-by(0); } }
+                HeaderCell { width: root.id-w; label: "Base ID"; right: true; active: root.sort-column == 1; ascending: root.sort-ascending; clicked => { root.sort-by(1); } }
+                HeaderCell { width: root.type-w; label: "Type"; active: root.sort-column == 2; ascending: root.sort-ascending; clicked => { root.sort-by(2); } }
+                HeaderCell { width: root.size-w; label: "Size"; right: true; active: root.sort-column == 3; ascending: root.sort-ascending; clicked => { root.sort-by(3); } }
+            }
+        }
+
+        Rectangle {
+            vertical-stretch: 1;
+            keys := FocusScope {
+                key-pressed(e) => {
+                    if e.text == Key.UpArrow { root.move-to(root.current - 1); return accept; }
+                    if e.text == Key.DownArrow { root.move-to(root.current + 1); return accept; }
+                    if e.text == Key.PageUp { root.move-to(root.current - root.page); return accept; }
+                    if e.text == Key.PageDown { root.move-to(root.current + root.page); return accept; }
+                    if e.text == Key.Home { root.move-to(0); return accept; }
+                    if e.text == Key.End { root.move-to(root.rows.length - 1); return accept; }
+                    reject
+                }
+
+                list := ListView {
+                    vertical-scrollbar-policy: always-off;
+                    horizontal-scrollbar-policy: always-off;
+                    accessible-label: "Files";
+
+                    for row[i] in root.rows : Rectangle {
+                        height: Theme.row-h;
+                        background: i == root.current ? Theme.selected : touch.has-hover ? Theme.hover : transparent;
+                        animate background { duration: Theme.fade; }
+                        accessible-role: list-item;
+                        accessible-label: (row.name == "" ? "unnamed" : row.name) + ", " + row.base-id + ", " + row.type + ", " + row.size;
+                        accessible-item-selected: i == root.current;
+                        accessible-item-index: i;
+                        accessible-action-default => { touch.clicked(); }
+
+                        touch := TouchArea {
+                            clicked => {
+                                keys.focus();
+                                root.current = i;
+                                root.activated(i, true);
+                            }
+                        }
+                        Rectangle {
+                            x: 0;
+                            width: 2px;
+                            background: i == root.current ? Theme.accent : transparent;
+                            animate background { duration: Theme.fade; }
+                        }
+                        HorizontalLayout {
+                            padding-right: 10px;
+                            Rectangle {
+                                horizontal-stretch: 1;
+                                Text {
+                                    x: 12px;
+                                    width: parent.width - 24px;
+                                    text: row.guess ? "~ " + row.name : row.name;
+                                    color: row.guess ? Theme.muted : Theme.text;
+                                    font-italic: row.guess;
+                                    font-size: Theme.body;
+                                    vertical-alignment: center;
+                                    overflow: elide;
+                                }
+                            }
+                            Rectangle {
+                                width: root.id-w;
+                                Text {
+                                    x: 0;
+                                    width: parent.width - 12px;
+                                    text: row.base-id;
+                                    color: Theme.text;
+                                    font-size: Theme.body;
+                                    horizontal-alignment: right;
+                                    vertical-alignment: center;
+                                }
+                            }
+                            HorizontalLayout {
+                                width: root.type-w;
+                                padding-left: 12px;
+                                spacing: 8px;
+                                Rectangle {
+                                    width: 6px;
+                                    Rectangle {
+                                        y: (parent.height - self.height) / 2;
+                                        width: 6px;
+                                        height: 6px;
+                                        border-radius: 3px;
+                                        background: Theme.cat-color(row.cat);
+                                    }
+                                }
+                                Text {
+                                    text: row.type;
+                                    color: Theme.muted;
+                                    font-size: Theme.body;
+                                    vertical-alignment: center;
+                                    overflow: elide;
+                                }
+                            }
+                            Rectangle {
+                                width: root.size-w;
+                                Text {
+                                    x: 0;
+                                    width: parent.width - 12px;
+                                    text: row.size;
+                                    color: Theme.muted;
+                                    font-size: Theme.body;
+                                    horizontal-alignment: right;
+                                    vertical-alignment: center;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            Text {
+                visible: root.rows.length == 0;
+                text: root.empty-text;
+                color: Theme.muted;
+                font-size: Theme.body;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+            }
+
+            ScrollThumb {
+                x: parent.width - self.width - 1px;
+                height: parent.height;
+                content-y <=> list.content-y;
+                content-height: list.content-height;
+                visible-height: list.visible-height;
+            }
+        }
+    }
+}
+
+// ------------------------------------------------------------- preview pane --
+
+component InfoList inherits Rectangle {
+    in property <[InfoRow]> rows;
+    flick := Flickable {
+        content-height: col.preferred-height;
+        col := VerticalLayout {
+            alignment: start;
+            padding: 16px;
+            padding-top: 8px;
+            spacing: 2px;
+            for r in root.rows : HorizontalLayout {
+                padding-top: r.header ? 12px : 0px;
+                spacing: 12px;
+                if r.header : Text {
+                    text: r.key;
+                    color: Theme.muted;
+                    font-size: 11px;
+                    font-weight: 600;
+                    letter-spacing: 0.8px;
+                }
+                if !r.header : Text {
+                    width: 168px;
+                    text: r.key;
+                    color: Theme.muted;
+                    font-size: Theme.body;
+                    wrap: word-wrap;
+                }
+                if !r.header : Text {
+                    horizontal-stretch: 1;
+                    text: r.value;
+                    color: Theme.text;
+                    font-size: Theme.body;
+                    wrap: word-wrap;
+                }
+            }
+        }
+    }
+    ScrollThumb {
+        x: parent.width - self.width - 1px;
+        height: parent.height;
+        content-y <=> flick.content-y;
+        content-height: flick.content-height;
+        visible-height: flick.height;
+    }
+}
+
+component PreviewPane inherits Rectangle {
+    in property <string> title;
+    in property <bool> title-guess;
+    in property <string> ids;
+    in property <string> badge;
+    in property <int> badge-cat;
+    in property <int> kind;                 // 0 nothing selected, 1 loading, 2 model, 3 image, 4 info only, 5 error
+    in property <string> message;
+    in property <image> picture;
+    in property <image> checker;
+    in property <string> picture-caption;
+    in property <[InfoRow]> info;
+    // Where the native D3D11 model surface goes, in window coordinates (logical px).
+    out property <length> host-x: host.absolute-position.x;
+    out property <length> host-y: host.absolute-position.y;
+    out property <length> host-w: host.width;
+    out property <length> host-h: host.height;
+    out property <bool> host-shown: root.kind == 2;
+
+    background: Theme.panel;
+
+    VerticalLayout {
+        // Header: name, ids, type badge.
+        Rectangle {
+            height: 76px;
+            Rectangle { y: parent.height - 1px; height: 1px; background: Theme.hairline; }
+            VerticalLayout {
+                padding-left: 20px;
+                padding-right: 16px;
+                padding-top: 14px;
+                padding-bottom: 12px;
+                spacing: 6px;
+                HorizontalLayout {
+                    spacing: 10px;
+                    Text {
+                        horizontal-stretch: 1;
+                        text: root.title == "" ? (root.kind == 0 ? "Nothing selected" : "Unnamed entry") : (root.title-guess ? "~ " + root.title : root.title);
+                        color: root.title == "" || root.title-guess ? Theme.muted : Theme.text;
+                        font-size: Theme.title;
+                        font-weight: 600;
+                        font-italic: root.title-guess;
+                        vertical-alignment: center;
+                        overflow: elide;
+                    }
+                    if root.badge != "" : Badge {
+                        y: 2px;
+                        text: root.badge;
+                        cat: root.badge-cat;
+                    }
+                }
+                Text {
+                    text: root.ids;
+                    color: Theme.muted;
+                    font-size: Theme.small;
+                    overflow: elide;
+                }
+            }
+        }
+
+        // Body.
+        Rectangle {
+            vertical-stretch: root.kind == 2 || root.kind == 3 ? 3 : 0;
+            visible: root.kind == 2 || root.kind == 3;
+            min-height: root.kind == 2 || root.kind == 3 ? 240px : 0px;
+            preferred-height: root.kind == 2 || root.kind == 3 ? 420px : 0px;
+
+            // The model: an empty, dark host the native child window covers exactly.
+            host := Rectangle {
+                x: 12px;
+                y: 12px;
+                width: parent.width - 24px;
+                height: parent.height - 24px;
+                border-radius: Theme.radius;
+                background: Theme.bg;
+                visible: root.kind == 2;
+            }
+
+            // The texture, on a tiled checkerboard so alpha shows.
+            Rectangle {
+                x: 12px;
+                y: 12px;
+                width: parent.width - 24px;
+                height: parent.height - 24px;
+                visible: root.kind == 3;
+                border-radius: Theme.radius;
+                clip: true;
+                background: Theme.bg;
+                Image {
+                    width: 100%;
+                    height: 100%;
+                    source: root.checker;
+                    horizontal-tiling: repeat;
+                    vertical-tiling: repeat;
+                    opacity: 0.6;
+                }
+                Image {
+                    width: parent.width - 16px;
+                    height: parent.height - 16px;
+                    source: root.picture;
+                    image-fit: contain;
+
+                }
+                Rectangle {
+                    x: 8px;
+                    y: parent.height - self.height - 8px;
+                    height: 22px;
+                    width: cap.preferred-width + 16px;
+                    border-radius: 4px;
+                    background: #15171ccc;
+                    visible: root.picture-caption != "";
+                    cap := Text {
+                        text: root.picture-caption;
+                        color: Theme.text;
+                        font-size: Theme.small;
+                        vertical-alignment: center;
+                        horizontal-alignment: center;
+                    }
+                }
+            }
+        }
+
+        // Details: the key/value list from Castlemist's info panel code.
+        Rectangle {
+            vertical-stretch: 2;
+            min-height: 120px;
+            preferred-height: 160px;
+            Rectangle {
+                visible: root.kind == 2 || root.kind == 3;
+                y: 0;
+                height: 1px;
+                background: Theme.hairline;
+            }
+            InfoList {
+                visible: root.kind >= 2;
+                rows: root.info;
+            }
+            Text {
+                visible: root.kind < 2 || root.kind == 5;
+                text: root.kind == 0 ? "Select a file to preview it." : root.message;
+                color: root.kind == 5 ? Theme.warning : Theme.muted;
+                font-size: Theme.body;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+                wrap: word-wrap;
+            }
+        }
+    }
+}
+
+// --------------------------------------------------------------- status bar --
+
+component StatusBar inherits Rectangle {
+    in property <string> counts;
+    in property <string> selection;
+    in property <string> task;
+    in property <float> progress;
+    in property <bool> busy;
+
+    height: 28px;
+    background: Theme.panel;
+    Rectangle { y: 0; height: 1px; background: Theme.hairline; }
+    HorizontalLayout {
+        padding-left: 16px;
+        padding-right: 16px;
+        spacing: 16px;
+        Text { text: root.counts; color: Theme.muted; font-size: Theme.small; vertical-alignment: center; }
+        Rectangle { width: 1px; background: Theme.hairline; height: 14px; y: 7px; }
+        Text { horizontal-stretch: 1; text: root.selection; color: Theme.muted; font-size: Theme.small; vertical-alignment: center; overflow: elide; }
+        Text { text: root.task; color: root.busy ? Theme.text : Theme.muted; font-size: Theme.small; vertical-alignment: center; }
+        ProgressBar { y: 12px; visible: root.busy; progress: root.progress; }
+    }
+}
+
+// ------------------------------------------------------------------- window --
+
+export component Browser inherits Window {
+    title: "Castlemist browser (Slint prototype)";
+    preferred-width: 1600px;
+    preferred-height: 900px;
+    min-width: 1000px;
+    min-height: 560px;
+    background: Theme.bg;
+    default-font-family: Theme.font;
+    default-font-size: Theme.body;
+
+    // Top bar
+    in property <bool> can-back;
+    in property <bool> can-forward;
+    in-out property <string> search-text;
+    callback search-edited(string);
+    callback go-back();
+    callback go-forward();
+
+    // Tree
+    in property <[TreeNode]> nodes;
+    in property <int> current-node: 0;
+    callback node-selected(int);
+    callback node-toggled(int);
+    callback tree-nav(int);
+
+    // List
+    in property <[FileRow]> rows;
+    in property <int> sort-column: 1;
+    in property <bool> sort-ascending: true;
+    in property <string> empty-text: "Loading the index...";
+    in-out property <int> current-row: -1;
+    in-out property <length> list-scroll-y;
+    out property <length> list-visible-height: list.visible-height;
+    callback sort-by(int);
+    callback row-activated(int, bool);
+
+    // Preview
+    in property <string> preview-title;
+    in property <bool> preview-title-guess;
+    in property <string> preview-ids;
+    in property <string> preview-badge;
+    in property <int> preview-badge-cat;
+    in property <int> preview-kind;
+    in property <string> preview-message;
+    in property <image> preview-picture;
+    in property <image> checker;
+    in property <string> preview-caption;
+    in property <[InfoRow]> preview-info;
+    out property <length> host-x: preview.host-x;
+    out property <length> host-y: preview.host-y;
+    out property <length> host-w: preview.host-w;
+    out property <length> host-h: preview.host-h;
+    out property <bool> host-shown: preview.host-shown && !about-open;
+
+    // Status
+    in property <string> status-counts;
+    in property <string> status-selection;
+    in property <string> status-task;
+    in property <float> status-progress;
+    in property <bool> status-busy;
+
+    // Layout
+    in-out property <length> tree-width: 280px;
+    in-out property <length> preview-width: 540px;
+    property <length> tree-drag-start;
+    property <length> preview-drag-start;
+    in-out property <bool> about-open;
+
+    public function ensure-row-visible(row: int) { list.reveal-row(row); }
+    public function focus-list() { list.focus-list(); }
+
+    forward-focus: shortcuts;
+    shortcuts := FocusScope {
+        key-pressed(e) => {
+            if e.modifiers.control && (e.text == "f" || e.text == "F") { top.focus-search(); return accept; }
+            if e.modifiers.alt && e.text == Key.LeftArrow { root.go-back(); return accept; }
+            if e.modifiers.alt && e.text == Key.RightArrow { root.go-forward(); return accept; }
+            reject
+        }
+
+        VerticalLayout {
+            top := TopBar {
+                can-back: root.can-back;
+                can-forward: root.can-forward;
+                search-text <=> root.search-text;
+                search-edited(t) => { root.search-edited(t); }
+                go-back => { root.go-back(); }
+                go-forward => { root.go-forward(); }
+                about => { root.about-open = !root.about-open; }
+            }
+
+            HorizontalLayout {
+                vertical-stretch: 1;
+                CategoryTree {
+                    width: root.tree-width;
+                    nodes: root.nodes;
+                    current-node: root.current-node;
+                    node-selected(id) => { root.node-selected(id); }
+                    node-toggled(id) => { root.node-toggled(id); }
+                    nav(d) => { root.tree-nav(d); }
+                }
+                Splitter {
+                    drag-started => { root.tree-drag-start = root.tree-width; }
+                    dragged(dx) => { root.tree-width = clamp(root.tree-drag-start + dx, 180px, 480px); }
+                }
+                list := FileList {
+                    horizontal-stretch: 1;
+                    rows: root.rows;
+                    sort-column: root.sort-column;
+                    sort-ascending: root.sort-ascending;
+                    empty-text: root.empty-text;
+                    current <=> root.current-row;
+                    scroll-y <=> root.list-scroll-y;
+                    sort-by(c) => { root.sort-by(c); }
+                    activated(r, now) => { root.row-activated(r, now); }
+                }
+                Splitter {
+                    drag-started => { root.preview-drag-start = root.preview-width; }
+                    dragged(dx) => { root.preview-width = clamp(root.preview-drag-start - dx, 340px, 900px); }
+                }
+                preview := PreviewPane {
+                    width: root.preview-width;
+                    title: root.preview-title;
+                    title-guess: root.preview-title-guess;
+                    ids: root.preview-ids;
+                    badge: root.preview-badge;
+                    badge-cat: root.preview-badge-cat;
+                    kind: root.preview-kind;
+                    message: root.preview-message;
+                    picture: root.preview-picture;
+                    checker: root.checker;
+                    picture-caption: root.preview-caption;
+                    info: root.preview-info;
+                }
+            }
+
+            StatusBar {
+                counts: root.status-counts;
+                selection: root.status-selection;
+                task: root.status-task;
+                progress: root.status-progress;
+                busy: root.status-busy;
+            }
+        }
+    }
+
+    // About: Slint's attribution (the royalty-free licence asks for it). It sits
+    // over the tree and the list, never over the native model surface, which a
+    // Slint element cannot cover (see the report, "airspace").
+    if root.about-open : Rectangle {
+        x: 0;
+        y: 0;
+        width: root.width;
+        height: root.height;
+        background: #0008;
+        TouchArea { clicked => { root.about-open = false; } }
+        Rectangle {
+            x: 60px;
+            y: 80px;
+            width: 360px;
+            height: 300px;
+            border-radius: Theme.radius;
+            background: Theme.raised;
+            border-width: 1px;
+            border-color: Theme.hairline;
+            drop-shadow-blur: 24px;
+            drop-shadow-color: #0009;
+            VerticalLayout {
+                padding: 16px;
+                spacing: 8px;
+                Text { text: "Castlemist browser - Slint prototype"; color: Theme.text; font-size: Theme.title; font-weight: 600; }
+                Text { text: "Built with Slint under the Royalty-free Desktop, Mobile and Web Applications License 2.0."; color: Theme.muted; wrap: word-wrap; }
+                AboutSlint { }
+            }
+        }
+    }
+}

@@ -212,6 +212,7 @@ namespace Castlemist
                 key.enabled = false;   // the switch turns it on inside
                 parts.Add("key light " + ColorUtility.ToHtmlStringRGB(key.color) + " x" + key.intensity.ToString("F2"));
                 // the zone volume's profile, now that the light is real
+#if CASTLEMIST_PPV2   // 2026-12-19: only with Post Processing installed
                 var vol = Object.FindObjectsByType<UnityEngine.Rendering.PostProcessing.PostProcessVolume>(FindObjectsInactive.Include, FindObjectsSortMode.None)
                     .FirstOrDefault(v => v.name == zoneName);
                 var prof = vol != null ? vol.sharedProfile : null;
@@ -224,6 +225,7 @@ namespace Castlemist
                     EditorUtility.SetDirty(prof);
                     parts.Add("zone profile for a lit zone");
                 }
+#endif
             }
             return parts.Count > 0 ? string.Join(", ", parts) : "no zone look (no haze / lights)";
         }

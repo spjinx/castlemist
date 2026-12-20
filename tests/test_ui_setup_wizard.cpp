@@ -33,7 +33,7 @@ Exists disk(std::vector<fs::path> paths) {
     return [set](const fs::path& p) { return set->count(key(p)) != 0; };
 }
 
-const fs::path kGame = L"E:\\Games\\Guild Wars 2";
+const fs::path kGame = L"G:\\Games\\Guild Wars 2";
 
 // Everything set up: each step Done.
 Inputs all_done() {
@@ -71,17 +71,17 @@ CM_TEST(setup_wizard, empty_folder_holds_nothing) {
 
 CM_TEST(setup_wizard, registry_values_name_the_client_folder) {
     // HKLM\SOFTWARE\ArenaNet\Guild Wars 2 "Path"
-    CHECK(key(folder_from_registry_value(L"E:\\Games\\Guild Wars 2\\Gw2-64.exe")) == key(kGame));
+    CHECK(key(folder_from_registry_value(L"G:\\Games\\Guild Wars 2\\Gw2-64.exe")) == key(kGame));
     // Uninstall DisplayIcon and UninstallString
-    CHECK(key(folder_from_registry_value(L"E:\\Games\\Guild Wars 2\\Gw2-64.exe,0")) == key(kGame));
-    CHECK(key(folder_from_registry_value(L"\"E:\\Games\\Guild Wars 2\\Gw2-64.exe\" -uninstall")) == key(kGame));
+    CHECK(key(folder_from_registry_value(L"G:\\Games\\Guild Wars 2\\Gw2-64.exe,0")) == key(kGame));
+    CHECK(key(folder_from_registry_value(L"\"G:\\Games\\Guild Wars 2\\Gw2-64.exe\" -uninstall")) == key(kGame));
     // InstallLocation: a folder, with or without its trailing backslash
-    CHECK(key(folder_from_registry_value(L"  E:\\Games\\Guild Wars 2\\ ")) == key(kGame));
+    CHECK(key(folder_from_registry_value(L"  G:\\Games\\Guild Wars 2\\ ")) == key(kGame));
     CHECK(folder_from_registry_value(L"").empty());
     CHECK(folder_from_registry_value(L"\"\"").empty());
     // Unquoted, with arguments (review R27 L1).
-    CHECK(key(folder_from_registry_value(L"E:\\Games\\Guild Wars 2\\Gw2-64.exe -uninstall")) == key(kGame));
-    CHECK(key(folder_from_registry_value(L"E:\\Games\\Guild Wars 2\\Gw2-64.exe /S")) == key(kGame));
+    CHECK(key(folder_from_registry_value(L"G:\\Games\\Guild Wars 2\\Gw2-64.exe -uninstall")) == key(kGame));
+    CHECK(key(folder_from_registry_value(L"G:\\Games\\Guild Wars 2\\Gw2-64.exe /S")) == key(kGame));
     // ".exe" inside a folder name is not where the path ends.
     CHECK(key(folder_from_registry_value(L"D:\\my.exe tools\\Guild Wars 2")) == key(L"D:\\my.exe tools\\Guild Wars 2"));
     CHECK(key(folder_from_registry_value(L"D:\\my.exe tools\\Guild Wars 2\\Gw2-64.exe,0")) ==
@@ -109,12 +109,12 @@ CM_TEST(setup_wizard, steam_library_folders_read_the_vdf_structure) {
     // Review R27 L1. Older Steam: numbered strings beside other keys.
     const std::string legacy =
         "\"LibraryFolders\"\n{\n\t\"TimeNextStatsReport\"\t\"1700000000\"\n\t\"ContentStatsID\"\t\"-1\"\n"
-        "\t\"1\"\t\t\"D:\\\\SteamLibrary\"\n\t\"2\"\t\"E:\\\\Games\\\\Steam\"\n}\n";
+        "\t\"1\"\t\t\"D:\\\\SteamLibrary\"\n\t\"2\"\t\"G:\\\\Games\\\\Steam\"\n}\n";
     std::vector<fs::path> libs = steam_library_folders(legacy);
     CHECK_EQ(libs.size(), size_t{2});
     if (libs.size() == 2) {
         CHECK(libs[0].wstring() == L"D:\\SteamLibrary");
-        CHECK(libs[1].wstring() == L"E:\\Games\\Steam");
+        CHECK(libs[1].wstring() == L"G:\\Games\\Steam");
     }
     // Comments, a "path" key outside the library list and one nested in an entry's
     // sub-object do not count; the value may sit on the next line.
@@ -141,15 +141,15 @@ CM_TEST(setup_wizard, steam_library_folders_read_the_vdf_structure) {
 CM_TEST(setup_wizard, candidates_are_ordered_and_deduplicated) {
     FolderHints h;
     h.open_dat = L"F:\\Copy\\Gw2.dat";
-    h.remembered = L"e:\\games\\guild wars 2\\";
-    h.registry = {L"E:\\Games\\Guild Wars 2\\Gw2-64.exe", L""};
+    h.remembered = L"g:\\games\\guild wars 2\\";
+    h.registry = {L"G:\\Games\\Guild Wars 2\\Gw2-64.exe", L""};
     h.steam_libraries = {L"C:\\Steam", L"c:\\steam"};
     h.program_files = {L"C:\\Program Files"};
     const std::vector<fs::path> c = game_folder_candidates(h);
     CHECK_EQ(c.size(), size_t{4});
     if (c.size() == 4) {
         CHECK(key(c[0]) == key(L"F:\\Copy"));
-        CHECK(key(c[1]) == key(L"e:\\games\\guild wars 2\\"));  // the registry's repeat is dropped
+        CHECK(key(c[1]) == key(L"g:\\games\\guild wars 2\\"));  // the registry's repeat is dropped
         CHECK(key(c[2]) == key(L"C:\\Steam\\steamapps\\common\\Guild Wars 2"));
         CHECK(key(c[3]) == key(L"C:\\Program Files\\Guild Wars 2"));
     }
@@ -263,13 +263,13 @@ CM_TEST(setup_wizard, another_folder_can_replace_the_open_dat) {
     CHECK(n.kind == AutoKind::Run);
     CHECK(n.step == Step::Game);
     // The same folder written differently is the same install.
-    in.dat_open_path = L"e:/games/guild wars 2/GW2.DAT";
+    in.dat_open_path = L"g:/games/guild wars 2/GW2.DAT";
     CHECK(evaluate(in)[0].state == State::Done);
 }
 
 CM_TEST(setup_wizard, same_install_compares_the_dat_folder) {
     CHECK(same_install(kGame, kGame / L"Gw2.dat"));
-    CHECK(same_install(L"e:\\games\\guild wars 2\\", L"E:\\Games\\Guild Wars 2\\Gw2.dat"));
+    CHECK(same_install(L"g:\\games\\guild wars 2\\", L"G:\\Games\\Guild Wars 2\\Gw2.dat"));
     CHECK_FALSE(same_install(kGame, L"F:\\Copy\\Gw2.dat"));
     CHECK_FALSE(same_install({}, kGame / L"Gw2.dat"));
     CHECK_FALSE(same_install(kGame, {}));
@@ -400,7 +400,7 @@ CM_TEST(setup_wizard, extras_states) {
     Inputs in = all_done();
     in.names_row = Freshness::Optional;
     auto v = evaluate(in);
-    CHECK(v[3].state == State::Missing);
+    CHECK(v[3].state == State::Optional);
     CHECK(v[3].action == L"Download names");
 
     in.cmap_row = Freshness::Stale;
@@ -443,8 +443,8 @@ CM_TEST(setup_wizard, an_index_of_this_archive_is_refreshed_without_asking) {
     const fs::path dat = kGame / L"Gw2.dat";
     CHECK(index_owner(false, "", dat) == IndexOwner::None);
     CHECK(index_owner(false, "F:\\Other\\Gw2.dat", dat) == IndexOwner::None);  // nothing there to replace
-    CHECK(index_owner(true, "E:\\Games\\Guild Wars 2\\Gw2.dat", dat) == IndexOwner::ThisArchive);
-    CHECK(index_owner(true, "e:/games/guild wars 2/gw2.dat", dat) == IndexOwner::ThisArchive);
+    CHECK(index_owner(true, "G:\\Games\\Guild Wars 2\\Gw2.dat", dat) == IndexOwner::ThisArchive);
+    CHECK(index_owner(true, "g:/games/guild wars 2/gw2.dat", dat) == IndexOwner::ThisArchive);
 }
 
 CM_TEST(setup_wizard, an_index_of_another_archive_or_none_needs_asking) {
@@ -453,7 +453,7 @@ CM_TEST(setup_wizard, an_index_of_another_archive_or_none_needs_asking) {
     CHECK(index_owner(true, "F:\\Copy\\Gw2.dat", dat) == IndexOwner::OtherArchive);
     CHECK(index_owner(true, "", dat) == IndexOwner::Unidentified);      // no provenance
     CHECK(index_owner(true, "\xff\xfe", dat) == IndexOwner::Unidentified);  // not UTF-8
-    CHECK(index_owner(true, "E:\\Games\\Guild Wars 2\\Gw2.dat", {}) == IndexOwner::Unidentified);
+    CHECK(index_owner(true, "G:\\Games\\Guild Wars 2\\Gw2.dat", {}) == IndexOwner::Unidentified);
     // UTF-8 paths compare as paths.
     CHECK(index_owner(true, "D:\\Spiele\\Gr\xc3\xbcn\\Gw2.dat", L"D:\\Spiele\\Gr\u00fcn\\Gw2.dat") ==
           IndexOwner::ThisArchive);
@@ -576,16 +576,61 @@ CM_TEST(setup_wizard, stop_cancels_only_what_the_run_started) {
 }
 
 CM_TEST(setup_wizard, do_everything_tries_each_step_once) {
-    // The names download ended without an error being reported, but the row is still
-    // not done: a second try in the same run would loop, so the run stops.
+    // A step that is still not done after its one try: a second try in the same run
+    // would loop, so the run stops.
     Inputs in = all_done();
-    in.names_row = Freshness::Unknown;
+    in.cmap_row = Freshness::Stale;
     std::array<bool, kStepCount> tried = none_tried();
     CHECK(next_auto_step(evaluate(in), tried, false).kind == AutoKind::Run);
     tried[static_cast<size_t>(Step::Extras)] = true;
     const AutoNext n = next_auto_step(evaluate(in), tried, false);
     CHECK(n.kind == AutoKind::Stopped);
     CHECK(n.step == Step::Extras);
+}
+
+CM_TEST(setup_wizard, missing_game_names_are_optional_not_a_failure) {
+    // User report (v0.5.2): with the content map current, missing names showed a red
+    // "Missing" and read as the reason exports lacked textures. Exports never read names.
+    for (Freshness names : {Freshness::Optional, Freshness::Unknown, Freshness::Stale, Freshness::Missing}) {
+        Inputs in = all_done();
+        in.names_row = names;
+        const auto v = evaluate(in);
+        CHECK(v[3].state == State::Optional);
+        CHECK(v[3].action == L"Download names");
+        CHECK(v[3].can_run);
+        CHECK(v[3].detail.find(L"Exports don't need them") != std::wstring::npos);
+        // Do everything downloads them once, then finishes without flagging the step.
+        std::array<bool, kStepCount> tried = none_tried();
+        AutoNext n = next_auto_step(v, tried, false);
+        CHECK(n.kind == AutoKind::Run);
+        CHECK(n.step == Step::Extras);
+        tried[static_cast<size_t>(Step::Extras)] = true;
+        CHECK(next_auto_step(v, tried, false).kind == AutoKind::Finished);
+    }
+    // A failed download (offline) with the map current is still only optional.
+    Inputs in = all_done();
+    in.names_row = Freshness::Optional;
+    in.extras_error = L"Could not reach api.guildwars2.com.";
+    auto v = evaluate(in);
+    CHECK(v[3].state == State::Optional);
+    CHECK(v[3].detail.find(L"Could not reach") == 0);
+    CHECK(v[3].detail.find(L"optional") != std::wstring::npos);
+    std::array<bool, kStepCount> tried = none_tried();
+    tried[static_cast<size_t>(Step::Extras)] = true;
+    CHECK(next_auto_step(v, tried, false).kind == AutoKind::Finished);
+    // Without a current index it cannot run, and is passed rather than stopping the run.
+    in.extras_error.clear();
+    in.cmap_row = Freshness::Ok;
+    in.dat_open_path.clear();
+    v = evaluate(in);
+    CHECK(v[3].state == State::Optional);
+    CHECK_FALSE(v[3].can_run);
+    // A failed run with the map not current stays a failure.
+    in = all_done();
+    in.cmap_row = Freshness::Missing;
+    in.names_row = Freshness::Optional;
+    in.extras_error = L"Boom.";
+    CHECK(evaluate(in)[3].state == State::Failed);
 }
 
 // ---- the names download's completion stamp (review R27 H2)
@@ -606,6 +651,7 @@ CM_TEST(setup_wizard, startup_offer_only_on_a_first_run) {
 }
 
 CM_TEST(setup_wizard, every_state_has_a_label) {
-    for (State s : {State::Checking, State::Done, State::Missing, State::Stale, State::Running, State::Failed})
+    for (State s : {State::Checking, State::Done, State::Missing, State::Stale, State::Optional, State::Running,
+                    State::Failed})
         CHECK(std::wstring(state_label(s)).size() > 0);
 }

@@ -257,7 +257,7 @@ std::optional<ContentPack> parse_content_pack(std::span<const uint8_t> d) {
     pack.index_entries.reserve(entries->count);
     for (uint32_t i = 0; i < entries->count; ++i) {
         const size_t p = entries->offset + static_cast<size_t>(i) * 16;
-        pack.index_entries.push_back({main.u32(p), main.u32(p + 4)});
+        pack.index_entries.push_back({main.u32(p), main.u32(p + 4), main.u32(p + 8), main.u32(p + 12)});
     }
 
     pack.external_offsets.reserve(external->count);
@@ -418,9 +418,12 @@ ItemFields decode_item_fields(const ContentObject& item) {
 
 MapFields decode_map_fields(const ContentObject& map, const ContentPack& owning_pack) {
     MapFields f;
-    f.map_data_file_ref_index = read_u32(map.bytes, 104);
-    uint32_t codename_idx = read_u32(map.bytes, 176);
-    uint32_t region_idx = read_u32(map.bytes, 272);
+    // A field past the object's end is absent, not index 0 (read_u32 reads 0 there,
+    // which would name the first fileRef or string).
+    const auto field = [&](size_t at) { return map.bytes.size() >= at + 4 ? read_u32(map.bytes, at) : kAbsent; };
+    f.map_data_file_ref_index = field(104);
+    const uint32_t codename_idx = field(176);
+    const uint32_t region_idx = field(272);
     if (codename_idx < owning_pack.strings.size()) f.codename = owning_pack.strings[codename_idx];
     if (region_idx < owning_pack.strings.size()) f.region = owning_pack.strings[region_idx];
     return f;

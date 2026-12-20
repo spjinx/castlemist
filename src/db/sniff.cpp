@@ -218,7 +218,7 @@ bool is_utf8_text(const Bytes& b) {
             cp = (cp << 6) | (p[i + k] & 0x3F);
         }
         if (cp < min || cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF)) return false;
-        if (cp < 0x20 && cp != '\t' && cp != '\n' && cp != '\f' && cp != '\r') return false;
+        if (cp < 0x20 && cp != '\t' && cp != '\n' && cp != '\v' && cp != '\f' && cp != '\r') return false;
         if (cp >= 0x7F && cp <= 0x9F) return false;
         i += len;
     }

@@ -191,7 +191,11 @@ castlemist_add_test(core
             test_core_packfile.cpp
             test_core_text.cpp
             test_core_env.cpp
+            test_cli_reference.cpp
     DEPS    castlemist::core)
+# test_cli_reference reads the programs' sources (tools/gw2dat_cli/main.cpp...) to keep the
+# command-line reference (castlemist/core/cli_reference.h) the same as what they parse.
+target_compile_definitions(cm_test_core PRIVATE CM_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
 
 castlemist_add_test(format
     SOURCES test_format_dds.cpp
@@ -204,7 +208,10 @@ castlemist_add_test(format
             test_format_struct_template.cpp
             test_format_template_generator.cpp
             test_format_star_field.cpp
+            test_format_portal_manifest.cpp
+            test_format_web.cpp
     DEPS    castlemist::format)
+castlemist_brotli_runtime(cm_test_format)
 
 castlemist_add_test(character
     SOURCES test_character_key_store.cpp
@@ -222,7 +229,7 @@ target_compile_definitions(cm_test_character PRIVATE
 
 castlemist_add_test(db
     SOURCES test_db_index.cpp test_db_type_names.cpp test_db_data_status.cpp test_db_index_builder.cpp test_db_sniff.cpp
-            test_db_asset_age.cpp
+            test_db_asset_age.cpp test_db_catalog_facts.cpp
     DEPS    castlemist::db ext::sqlite)
 # The abrupt-exit tests start this and kill it (review R20 #14).
 add_executable(cm_index_child index_child_main.cpp)
@@ -239,10 +246,14 @@ castlemist_add_test(media
     SOURCES test_media_audio.cpp test_media_bink.cpp
     DEPS    castlemist::media
     PRIVATE_HEADERS "${PROJECT_SOURCE_DIR}/src/media")
+# test_media_audio reads the synthetic Ogg Vorbis clip under tests/data/audio.
+target_compile_definitions(cm_test_media PRIVATE
+    CM_TEST_DATA_DIR="${CMAKE_CURRENT_SOURCE_DIR}/data")
 
 castlemist_add_test(extract
     SOURCES test_extract_classify.cpp
             test_extract_summary.cpp
+            test_extract_textpack_listing.cpp
             test_extract_material_slots.cpp
             test_extract_material_edit.cpp
             test_extract_clip_material_anim.cpp
@@ -251,6 +262,11 @@ castlemist_add_test(extract
             test_extract_name_guess.cpp
             test_extract_name_guess_reader.cpp
             test_extract_audio_bank.cpp
+            test_extract_anim_view.cpp
+            test_extract_audio_view.cpp
+            test_extract_anim_docs.cpp
+            test_extract_cinematic_view.cpp
+            test_extract_material_view.cpp
     DEPS    castlemist::extract
     PRIVATE_HEADERS "${PROJECT_SOURCE_DIR}/src/extract")
 
@@ -267,7 +283,12 @@ castlemist_add_test(extract
 castlemist_add_test(dat NO_CTEST
     SOURCES test_extract_dat.cpp test_exportgltf_world_dat.cpp test_media_bink_dat.cpp
             test_extract_name_guess_dat.cpp test_collision_manifest_dat.cpp test_small_formats_dat.cpp
-    DEPS    castlemist::extract castlemist::exportgltf castlemist::world castlemist::fxsim ext::json ext::stb)
+            test_catalog_facts_dat.cpp test_extract_audio_view_dat.cpp test_ui_anim_rig_dat.cpp
+            test_extract_anim_docs_dat.cpp test_format_portal_manifest_dat.cpp
+            test_extract_cinematic_view_dat.cpp test_web_formats_dat.cpp test_material_view_dat.cpp
+    DEPS    castlemist::extract castlemist::exportgltf castlemist::world castlemist::fxsim castlemist::ui ext::json
+            ext::stb)
+castlemist_brotli_runtime(cm_test_dat)
 castlemist_add_harness_ctest(dat_extract cm_test_dat TIMEOUT 1200
     ARGS --exclude-group=world_export_dat --exclude-group=bink_dat --exclude-group=index_clues_dat)
 castlemist_add_harness_ctest(dat_world_export cm_test_dat TIMEOUT 1500
@@ -417,6 +438,7 @@ endif()
 castlemist_add_test(exportgltf
     SOURCES test_exportgltf_writer.cpp test_exportgltf_vrchat.cpp test_exportgltf_sky.cpp
             test_exportgltf_world.cpp test_exportgltf_write_atomic.cpp test_world_audio.cpp
+            test_exportgltf_unity.cpp
     DEPS    castlemist::exportgltf ext::json
     PRIVATE_HEADERS "${PROJECT_SOURCE_DIR}/src/exportgltf")
 target_compile_definitions(cm_test_exportgltf PRIVATE CM_SOURCE_DIR="${PROJECT_SOURCE_DIR}"
@@ -488,6 +510,13 @@ if (CASTLEMIST_BUILD_TOOLS)  # gw2dat_cli (tools/ is added after tests/)
                      -P "${PROJECT_SOURCE_DIR}/tests/cli/keys_store.cmake")
     set_tests_properties(cli_keys_store PROPERTIES
         PASS_REGULAR_EXPRESSION "KEYS OK" FAIL_REGULAR_EXPRESSION "KEYS FAIL" TIMEOUT 300)
+    # U3: --unity-project reuses Castlemist's earlier export only with --replace (no Gw2.dat needed).
+    castlemist_add_checked_test(cli_unity_replace EXIT 0
+             COMMAND "${CMAKE_COMMAND}" -DCLI=$<TARGET_FILE:gw2dat_cli>
+                     -DDIR=${CMAKE_BINARY_DIR}/tests/fs_sandbox/cli_unity_replace
+                     -P "${PROJECT_SOURCE_DIR}/tests/cli/unity_replace.cmake")
+    set_tests_properties(cli_unity_replace PROPERTIES
+        PASS_REGULAR_EXPRESSION "UNITY OK" FAIL_REGULAR_EXPRESSION "UNITY FAIL" TIMEOUT 120)
 endif()
 
 add_test(NAME world_fixture_probe
@@ -537,6 +566,10 @@ if (_cm_blender_ok)
     set(_cm_world_py "${PROJECT_SOURCE_DIR}/tools/blender/castlemist_world.py")
     set(_cm_check_fbx "${PROJECT_SOURCE_DIR}/tests/blender/check_fbx.py")
     set(_cm_blender -b --factory-startup -P)
+    castlemist_add_checked_test(blender_fbx_links EXIT 0
+             COMMAND "${CASTLEMIST_BLENDER}" -b --factory-startup --python-exit-code 1
+                     -P "${PROJECT_SOURCE_DIR}/tests/blender/check_fbx_links.py" -- "${_cm_world_py}")
+    set_tests_properties(blender_fbx_links PROPERTIES LABELS blender TIMEOUT 120)
     castlemist_add_checked_test(blender_probe_glb EXIT 0
              COMMAND "${CASTLEMIST_BLENDER}" ${_cm_blender} "${_cm_world_py}"
                      -- --check-probe "${CMAKE_BINARY_DIR}/world_fixture/probe.glb")
@@ -779,6 +812,10 @@ if (CASTLEMIST_PYTHON)
                          "${CMAKE_CURRENT_BINARY_DIR}/fs_sandbox"   # filesystem tests run under the build tree
                          ${_gw2dat_ids_measure})
         set_tests_properties(gw2dat_ids PROPERTIES PASS_REGULAR_EXPRESSION "OK gw2dat ids" TIMEOUT 120)
+        castlemist_add_checked_test(cli_model_template EXIT 0
+                 COMMAND "${CASTLEMIST_PYTHON}" -I -B "${CMAKE_CURRENT_SOURCE_DIR}/cli/model_template.py"
+                         "$<TARGET_FILE:gw2dat_cli>")
+        set_tests_properties(cli_model_template PROPERTIES PASS_REGULAR_EXPRESSION "OK model template" TIMEOUT 120)
         # gw2index writes its index under the exact --out name, non-ASCII included (T09b-F12).
         castlemist_add_checked_test(gw2index_path EXIT 0
                  COMMAND "${CASTLEMIST_PYTHON}" -I -B "${CMAKE_CURRENT_SOURCE_DIR}/tools/test_gw2index_path.py"
@@ -801,7 +838,7 @@ if (CASTLEMIST_PYTHON)
 endif()
 
 castlemist_add_test(ripper
-    SOURCES test_ripper_dye.cpp test_ripper_shader_dye.cpp test_ripper_atlas.cpp test_ripper_weld.cpp test_ripper_export.cpp test_ripper_skeleton.cpp test_ripper_assemble.cpp test_ripper_look.cpp test_ripper_animator.cpp
+    SOURCES test_ripper_dye.cpp test_ripper_shader_dye.cpp test_ripper_atlas.cpp test_ripper_weld.cpp test_ripper_export.cpp test_ripper_skeleton.cpp test_ripper_assemble.cpp test_ripper_look.cpp test_ripper_animator.cpp test_ripper_unity.cpp
             test_ripper_research.cpp test_ripper_clip_rebase.cpp test_ripper_clip_rebase_report.cpp
     DEPS    castlemist::ripper ext::json ext::stb
     PRIVATE_HEADERS "${PROJECT_SOURCE_DIR}/src/ripper")
@@ -836,6 +873,7 @@ castlemist_add_test(render
             test_render_world_sky.cpp test_render_effects.cpp test_render_dxbc_recipe.cpp
             test_render_lod_view.cpp test_render_reversed_twins.cpp test_render_surface_resize.cpp
             test_render_gw2bgfx_order.cpp test_render_gw2bgfx_uniforms.cpp test_render_atlas_normal.cpp
+            test_render_model_view.cpp test_render_texture_span.cpp
             ${_cm_render_bgfx_tests}
     DEPS    castlemist::render
     PRIVATE_HEADERS "${PROJECT_SOURCE_DIR}/src/render")
@@ -850,8 +888,28 @@ castlemist_add_test(ui
             test_ui_map_window.cpp test_ui_texture_gallery.cpp test_ui_particle_browser.cpp
             test_ui_name_guesses.cpp test_ui_mft_listview.cpp test_ui_setup_wizard.cpp test_ui_index_build.cpp
             test_ui_asset_age.cpp test_ui_submesh_names.cpp test_ui_star_view.cpp test_ui_list_sort.cpp test_ui_select_debounce.cpp
+            test_ui_shell.cpp test_ui_shell_dialogs.cpp test_ui_thin_scroll.cpp
+            test_ui_shell_tools.cpp test_ui_shell_map_particles.cpp test_ui_shell_anim.cpp test_ui_shell_audio.cpp
+            test_ui_shell_anim_docs.cpp
+            test_ui_shell_portal.cpp
+            test_ui_shell_cinematic.cpp test_ui_shell_composite.cpp test_ui_shell_material.cpp
+            test_ui_shell_popups.cpp test_ui_shell_cli.cpp
+            test_ui_shell_image.cpp test_ui_shell_text.cpp test_ui_shell_text_dat.cpp test_ui_shell_composite_dat.cpp
+            test_ui_shell_web.cpp
     DEPS    castlemist::ui ext::sqlite
     PRIVATE_HEADERS "${PROJECT_SOURCE_DIR}/src/ui")
+# test_ui_shell_dialogs.cpp reads the names of the shell's dialog elements off their source.
+# test_ui_shell_tools: the classic dialogs' sources, ui/tools.slint and the tests/data/character account.
+# test_ui_shell_popups: the popups' control maps against src/shell/ui/*.slint and the classic sources.
+target_compile_definitions(cm_test_ui PRIVATE
+    CM_SHELL_UI_DIR="${PROJECT_SOURCE_DIR}/src/shell/ui"
+    CM_TEST_DATA_DIR="${CMAKE_CURRENT_SOURCE_DIR}/data"
+    CM_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
+# test_ui_shell_cli starts gw2dat_cli through the shell's runner: the program beside the test.
+if (CASTLEMIST_BUILD_TOOLS)
+    add_dependencies(cm_test_ui gw2dat_cli)
+    target_compile_definitions(cm_test_ui PRIVATE CM_HAVE_CLI_TOOLS=1)
+endif()
 
 if (NOT CASTLEMIST_BUILD_TOOLS)
     castlemist_gate_omit("gw2dat_cli tests (skillfx_cli_*, cli_*, gw2dat_ids, gw2index_path, blender_world_to_fbx, blender_world_fbx_*)"

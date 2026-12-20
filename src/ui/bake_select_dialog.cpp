@@ -13,6 +13,7 @@
 /// this lets the user decide per material instead of guessing for them.
 
 #include "detail/app_state.h"
+#include "detail/popup_host.h"
 
 #include "castlemist/core/text.h"
 
@@ -31,6 +32,15 @@ HWND g_bs_label = nullptr;
 HWND g_bs_owner = nullptr;
 bool g_bs_done = false;
 BakeSelectResult g_bs_result;
+// The browser shell's popup: what runs with the answer (no modal loop there), and
+// the window that is disabled while it is open.
+std::function<void(BakeSelectResult)> g_bs_then;
+HWND g_bs_disabled = nullptr;
+static_assert(shell::bs_ctl::kList == ID_BAKESEL_LIST && shell::bs_ctl::kAll == ID_BAKESEL_ALL &&
+              shell::bs_ctl::kNone == ID_BAKESEL_NONE && shell::bs_ctl::kOk == ID_BAKESEL_OK &&
+              shell::bs_ctl::kCancel == ID_BAKESEL_CANCEL);
+
+void bs_answer_in_shell();
 
 void bs_set_all_checked(bool checked) {
     int n = ListView_GetItemCount(g_bs_list);
@@ -55,6 +65,8 @@ void bs_finish(bool proceed) {
         g_bs_result.selected.clear();
     }
     g_bs_done = true;
+    // No loop is waiting in the shell: the answer goes out on the next turn.
+    if (g_bs_then) post_popup_call(bs_answer_in_shell);
 }
 
 void bs_relayout(HWND hwnd) {
@@ -102,11 +114,81 @@ LRESULT CALLBACK BakeSelectWndProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lp
     return DefWindowProcW(hwnd, msg, wparam, lparam);
 }
 
+// The window with its list filled for @p model, not shown yet. False when it could not be made.
+bool bs_create(HWND owner, const ModelPreview& model);
+
+// The shell's popup was answered: the window goes, then the continuation runs.
+void bs_answer_in_shell() {
+    if (!g_bs_then || !g_bs_wnd) return;
+    std::function<void(BakeSelectResult)> then = std::move(g_bs_then);
+    g_bs_then = nullptr;
+    const BakeSelectResult result = g_bs_result;
+    if (g_bs_disabled) EnableWindow(g_bs_disabled, TRUE);
+    g_bs_disabled = nullptr;
+    DestroyWindow(g_bs_wnd);
+    g_bs_wnd = nullptr;
+    g_bs_list = nullptr;
+    g_bs_label = nullptr;
+    popup_gone(shell::Popup::BakeSelect);
+    then(result);
+}
+
 } // namespace
+
+void begin_bake_select(HWND owner, const ModelPreview& model, std::function<void(BakeSelectResult)> then) {
+    if (g_bs_wnd) return;  // one question at a time
+    if (!bs_create(owner, model)) {
+        then(BakeSelectResult{});
+        return;
+    }
+    g_bs_owner = owner;
+    g_bs_done = false;
+    g_bs_result = BakeSelectResult{};
+    g_bs_then = std::move(then);
+    // Modal, as the classic window is: the shell's main window takes no input until it is answered.
+    g_bs_disabled = GetAncestor(owner, GA_ROOT);
+    if (!present_in_shell(shell::Popup::BakeSelect, g_bs_wnd)) {
+        // No shell after all: answer as cancelled.
+        g_bs_disabled = nullptr;
+        post_popup_call(bs_answer_in_shell);
+        return;
+    }
+    if (g_bs_disabled) EnableWindow(g_bs_disabled, FALSE);
+}
 
 BakeSelectResult show_bake_select_dialog(HWND owner, const ModelPreview& model) {
     BakeSelectResult noneResult;
+    if (!bs_create(owner, model)) return noneResult;
 
+    bs_relayout(g_bs_wnd);
+    g_bs_owner = owner;
+    g_bs_done = false;
+    g_bs_result = BakeSelectResult{};
+    EnableWindow(owner, FALSE);
+    ShowWindow(g_bs_wnd, SW_SHOW);
+    SetForegroundWindow(g_bs_wnd);
+
+    MSG msg;
+    while (!g_bs_done && GetMessageW(&msg, nullptr, 0, 0)) {
+        if (!IsDialogMessageW(g_bs_wnd, &msg)) {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+
+    EnableWindow(owner, TRUE);
+    DestroyWindow(g_bs_wnd);
+    g_bs_wnd = nullptr;
+    g_bs_list = nullptr;
+    g_bs_label = nullptr;
+    SetForegroundWindow(owner);
+
+    return g_bs_result;
+}
+
+namespace {
+
+bool bs_create(HWND owner, const ModelPreview& model) {
     static bool registered = false;
     if (!registered) {
         WNDCLASSW wc{};
@@ -123,7 +205,7 @@ BakeSelectResult show_bake_select_dialog(HWND owner, const ModelPreview& model) 
     g_bs_wnd = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_DLGMODALFRAME, L"Gw2BakeSelectWnd",
                               L"Select Materials to Bake", WS_OVERLAPPEDWINDOW, CW_USEDEFAULT, CW_USEDEFAULT, W, H,
                               owner, nullptr, g_hinstance, nullptr);
-    if (!g_bs_wnd) return noneResult;
+    if (!g_bs_wnd) return false;
 
     HFONT font = reinterpret_cast<HFONT>(GetStockObject(DEFAULT_GUI_FONT));
     auto mk = [&](const wchar_t* cls, const wchar_t* txt, DWORD style, UINT_PTR id) {
@@ -189,31 +271,37 @@ BakeSelectResult show_bake_select_dialog(HWND owner, const ModelPreview& model) 
                              nullptr, nullptr);
         ListView_SetCheckState(g_bs_list, row, TRUE); // bake everything by default -- opt OUT, not opt in
     }
-
-    bs_relayout(g_bs_wnd);
-    g_bs_owner = owner;
-    g_bs_done = false;
-    g_bs_result = BakeSelectResult{};
-    EnableWindow(owner, FALSE);
-    ShowWindow(g_bs_wnd, SW_SHOW);
-    SetForegroundWindow(g_bs_wnd);
-
-    MSG msg;
-    while (!g_bs_done && GetMessageW(&msg, nullptr, 0, 0)) {
-        if (!IsDialogMessageW(g_bs_wnd, &msg)) {
-            TranslateMessage(&msg);
-            DispatchMessageW(&msg);
-        }
-    }
-
-    EnableWindow(owner, TRUE);
-    DestroyWindow(g_bs_wnd);
-    g_bs_wnd = nullptr;
-    g_bs_list = nullptr;
-    g_bs_label = nullptr;
-    SetForegroundWindow(owner);
-
-    return g_bs_result;
+    return true;
 }
+
+} // namespace
+
+namespace shell {
+
+std::vector<BakeRow> bake_rows() {
+    std::vector<BakeRow> rows;
+    if (!g_bs_list) return rows;
+    const int n = ListView_GetItemCount(g_bs_list);
+    for (int i = 0; i < n; ++i) {
+        BakeRow r;
+        wchar_t buf[1024];
+        std::wstring* const cells[3] = {&r.material, &r.submeshes, &r.textures};
+        for (int c = 0; c < 3; ++c) {
+            buf[0] = L'\0';
+            ListView_GetItemText(g_bs_list, i, c, buf, 1024);
+            *cells[c] = buf;
+        }
+        r.checked = ListView_GetCheckState(g_bs_list, i) != 0;
+        rows.push_back(std::move(r));
+    }
+    return rows;
+}
+
+void bake_set_checked(int row, bool on) {
+    if (!g_bs_list || row < 0 || row >= ListView_GetItemCount(g_bs_list)) return;
+    ListView_SetCheckState(g_bs_list, row, on);
+}
+
+} // namespace shell
 
 } // namespace castlemist::ui

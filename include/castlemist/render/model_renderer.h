@@ -293,6 +293,11 @@ void set_anim_time(float seconds);    // scrub to an absolute time
 float anim_time();                    // current playback time
 void set_playing(bool playing);
 bool is_playing();
+/// @brief Replaces the clips of the model on show by @p model's (animClips, animClipUvs,
+///        animClipConsts), back to the bind pose and paused. The rig, the meshes and the
+///        textures stay as set_model() loaded them: the animation viewer swaps one clip in
+///        at a time this way, without a re-upload.
+void set_model_clips(const ModelPreview& model);
 /// Shader mode is showing a material that scrolls its UVs (texTransforms): the pane
 /// needs the animation tick even with playback, cloth and effects off.
 bool has_scrolling_materials();

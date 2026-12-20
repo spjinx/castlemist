@@ -84,7 +84,11 @@ inline constexpr const char* kIndexSchemaVersion = "2";
 /// or the row columns change meaning: rows from another parser version are re-read --
 /// all of them, except across the one transition row_reuse() names.
 /// 3 (2026-12-16): sniff.h's newer types; a raw asnd's container is its codec.
-inline constexpr const char* kParserVersion = "3";
+/// 4 (2026-12-19): vertical tabs are also allowed in UTF-8 text.
+inline constexpr const char* kParserVersion = "4";
+/// Only entries parser 3 called binary can change from 3 to 4.
+inline constexpr const char* kVerticalTabParserFrom = "3";
+inline constexpr const char* kVerticalTabParserTo = "4";
 /// The one upgrade that keeps rows across a parser version: kSniffOnlyParserVersion's
 /// rows differ from kSniffOnlyTargetVersion's only in what the sniffer (sniff.h) said
 /// about a payload it then called binary, riff, exe or asnd. Upgrading 2 to 3 re-reads
@@ -98,8 +102,7 @@ enum class RowReuse {
     Kept,       ///< The same parser version: all but rows that recorded a read error.
     Validated,  ///< Unstamped (a legacy index, or a build before provenance): all but rows
                 ///< that fail validation, and rows the sniffer may now type differently.
-    SniffOnly,  ///< kSniffOnlyParserVersion to kSniffOnlyTargetVersion: all but the rows
-                ///< the sniffer may now type differently.
+    SniffOnly,  ///< A sniff-only upgrade: all but the rows the sniffer may now type differently.
     None,       ///< Any other parser version: none.
 };
 
@@ -124,7 +127,16 @@ inline constexpr const char* kMetaClueProvenance = "clue_provenance";
 /// Current revision of extract::read_index_clues(). Bump it whenever the reader can
 /// answer differently for the same bytes and template. Builders record it with the
 /// template digest and re-read clues when either changes (review R25 H1).
-inline constexpr const char* kIndexClueRevision = "3";
+/// 4 (2026-12-18): the catalogue facts (entry_facts, entry_links) and the entries they
+/// add to the clue set (index_builder.h is_clue_entry()).
+/// 5 (2026-12-19): non-zeropose clips, model rig links and revised text kinds.
+inline constexpr const char* kIndexClueRevision = "5";
+inline constexpr int kModelAnimationClueRevision = 5;
+/// The first clue revision whose tables include entry_facts and entry_links.
+inline constexpr int kFactsClueRevision = 4;
+/// The revision a clue provenance ("r<revision>:<template digest>") names; 0 when it
+/// does not start that way.
+int clue_revision_of(const std::string& provenance);
 /// The texture revision every texture_metadata row of a stamped index carries, written
 /// in a complete stamp when texture_metadata and texture_mips (index_builder.h) cover
 /// every texture entry for that revision. Absent otherwise: an index built before the
@@ -156,6 +168,8 @@ struct GenerationInfo {
     std::string generation_id;    ///< empty: not stamped
     bool clue_tables = false;     ///< meta clue_tables == "1" with a clue_provenance (complete generations only)
     std::string clue_provenance;  ///< meta clue_provenance when clue_tables, else empty
+    /// clue_tables of a revision that fills entry_facts and entry_links (kFactsClueRevision).
+    bool fact_tables = false;
     std::string texture_tables;   ///< meta texture_tables (complete generations only), else empty
 };
 

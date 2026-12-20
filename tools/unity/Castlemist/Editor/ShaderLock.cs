@@ -16,6 +16,11 @@
 // .cginc beside it, each locked scalar's uniform declaration replaced by "static const <type> <name> = <value>;". The
 // material keeps its properties and render queue; its original shader's name is kept in the CastlemistLockedFrom tag.
 // Unlock puts every locked material back. Re-locking after a material change: unlock, then lock.
+//
+// 2026-12-19 (Start Here review): the shader sources are read through their physical paths (a package lives in
+// Library/PackageCache or elsewhere, not under its "Packages/<name>" asset path), and the locked copies go to
+// Assets/CastlemistGenerated/Locked unless the package itself sits at Assets/Castlemist (where they always went).
+// IsLockable / LockSkips / SceneMaterials let the Start Here window count and unlock exactly what these touch.
 
 using System;
 using System.Collections.Generic;
@@ -35,7 +40,14 @@ namespace Castlemist
     public static class ShaderLock
     {
         public const string Tag = "CastlemistLockedFrom";
-        const string LockedRoot = "Assets/Castlemist/Shaders/Locked";
+        const string LegacyLockedRoot = "Assets/Castlemist/Shaders/Locked", GeneratedLockedRoot = "Assets/CastlemistGenerated/Locked";
+
+        /// Where locked copies go: the old place when the package is copied into Assets/Castlemist (existing
+        /// projects keep their copies), else a folder of their own in Assets (a package folder is read-only).
+        static string LockedRoot
+        {
+            get { return SetupCheck.RootOfAssembly("Castlemist.Editor") == SetupCheck.AssetsRoot ? LegacyLockedRoot : GeneratedLockedRoot; }
+        }
         static readonly string[] Lockable = { "Castlemist/GW2", "Castlemist/GW2 Tessellated" };
         static readonly HashSet<string> Dynamic = new HashSet<string> { "_DayWeight" };
         static readonly Regex Structural = new Regex(@"^_Use|UV$|Mode$|Channel$|^_Cx|^_Vd|^_R\d|^_Alpha|^_Cull$|^_ZWrite$|^_ZTest$|^_SrcBlend|^_DstBlend|^_BlendOp|^_Gamma");
@@ -65,10 +77,11 @@ namespace Castlemist
         {
             string path = AssetDatabase.GetAssetPath(sh);
             if (propsOf.TryGetValue(path, out var l)) return l;
+            string file = SetupCheck.Physical(path);
             l = new List<Prop>();
             var attrsOf = new Dictionary<string, string>();
             var rx = new Regex(@"^\s*((?:\[[^\]]*\]\s*)*)(_\w+)\s*\(");
-            foreach (string line in File.ReadAllLines(path))
+            foreach (string line in File.ReadAllLines(file))
             {
                 Match m = rx.Match(line);
                 if (m.Success && !attrsOf.ContainsKey(m.Groups[2].Value)) attrsOf[m.Groups[2].Value] = m.Groups[1].Value;
@@ -114,7 +127,7 @@ namespace Castlemist
         // Include source code in the key: edited shaders must never reuse stale generated copies.
         static string SourceHash(Shader shader)
         {
-            string path = AssetDatabase.GetAssetPath(shader);
+            string path = SetupCheck.Physical(AssetDatabase.GetAssetPath(shader));
             string dir = Path.GetDirectoryName(path);
             var source = new StringBuilder(File.ReadAllText(path));
             foreach (string inc in Directory.GetFiles(dir, "*.cginc").OrderBy(p => p, StringComparer.Ordinal))
@@ -144,15 +157,15 @@ namespace Castlemist
         }
 
         /// Makes (once) the locked copy of @p src for @p lockedProps; returns its shader name.
-        static string Generate(Shader src, List<KeyValuePair<string, float>> lockedProps, string hash, List<string> made)
+        static string Generate(Shader src, List<KeyValuePair<string, float>> lockedProps, string hash, string lockedRoot, List<string> made)
         {
             string name = "Hidden/Castlemist/Locked/" + hash;
-            string dir = LockedRoot + "/" + hash;
-            if (Directory.Exists(dir) && Shader.Find(name) != null) return name;
+            string dir = lockedRoot + "/" + hash;
+            if (Shader.Find(name) != null && (Directory.Exists(dir) || Directory.Exists(LegacyLockedRoot + "/" + hash))) return name;
             Directory.CreateDirectory(dir);
             var locked = lockedProps.ToDictionary(k => k.Key, k => k.Value);
-            string srcPath = AssetDatabase.GetAssetPath(src);
-            string srcDir = Path.GetDirectoryName(srcPath).Replace('\\', '/');
+            string srcPath = SetupCheck.Physical(AssetDatabase.GetAssetPath(src));
+            string srcDir = Path.GetDirectoryName(srcPath);
             foreach (string inc in Directory.GetFiles(srcDir, "*.cginc"))
                 File.WriteAllText(dir + "/" + Path.GetFileName(inc), Rewrite(File.ReadAllText(inc), locked));
             string shaderText = File.ReadAllText(srcPath);
@@ -240,7 +253,8 @@ namespace Castlemist
             var made = new List<string>();
             AssetDatabase.StartAssetEditing();
             var names = new Dictionary<string, string>();
-            try { foreach (var kv in groups) names[kv.Key] = Generate(kv.Value.src, kv.Value.locked, kv.Key, made); }
+            string lockedRoot = LockedRoot;
+            try { foreach (var kv in groups) names[kv.Key] = Generate(kv.Value.src, kv.Value.locked, kv.Key, lockedRoot, made); }
             finally { AssetDatabase.StopAssetEditing(); }
             AssetDatabase.Refresh(ImportAssetOptions.ForceSynchronousImport);
 
@@ -268,6 +282,32 @@ namespace Castlemist
                    (failed > 0 ? ", " + failed + " left unlocked (" + bad.Count + " locked shader(s) did not compile: " + string.Join(", ", bad.Take(5)) + ")" : "") +
                    (animatedSkipped > 0 ? ", " + animatedSkipped + " animated material slot(s) skipped" : "");
         }
+
+        /// A material Lock would lock or has locked: on (or locked from) Castlemist/GW2 or GW2 Tessellated.
+        public static bool IsLockable(Material m)
+        {
+            string b = BaseShaderName(m);
+            return b != null && Lockable.Contains(b);
+        }
+
+        /// The open scene's renderers' materials (what Start Here shows and unlocks).
+        public static HashSet<Material> SceneMaterials()
+        {
+            var mats = new HashSet<Material>();
+            foreach (Renderer r in Object.FindObjectsByType<Renderer>(FindObjectsInactive.Include, FindObjectsSortMode.None))
+                foreach (Material m in r.sharedMaterials)
+                    if (m != null) mats.Add(m);
+            return mats;
+        }
+
+        /// A renderer whose materials Lock leaves alone: a particle renderer, or one an animation may drive.
+        public static bool LockSkips(Renderer r)
+        {
+            return r is ParticleSystemRenderer || AnimatesMaterials(r);
+        }
+
+        /// Forgets what LockSkips learned about animation clips (call before a new count).
+        public static void ForgetClips() { materialCurveCache.Clear(); }
 
         /// Every material locked by LockScene back on its original shader (all project materials with the tag).
         public static string UnlockScene()

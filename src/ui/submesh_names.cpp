@@ -115,12 +115,12 @@ std::wstring submesh_names_section(const std::vector<SubmeshName>& names, size_t
 // ---- the model on show (UI thread)
 
 std::wstring submesh_names_text() {
-    if (!g_app || g_app->current_entry.kind != PreviewKind::Model || !g_app->current_entry.model) return {};
+    if (!g_app || g_app->current_entry().kind != PreviewKind::Model || !g_app->current_entry().model) return {};
     // Decoded once per model: the panel is rebuilt whenever a name or clue arrives. A
     // weak_ptr, not an address, tells models apart (a new one may reuse the old one's).
     static std::weak_ptr<const ModelPreview> s_model;
     static std::wstring s_text;
-    const std::shared_ptr<ModelPreview>& m = g_app->current_entry.model;
+    const std::shared_ptr<ModelPreview>& m = g_app->current_entry().model;
     if (s_model.expired() || s_model.owner_before(m) || m.owner_before(s_model)) {
         std::vector<SubmeshName> names;
         names.reserve(m->meshes.size());

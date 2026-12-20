@@ -124,14 +124,18 @@ TextureSaveResult save_texture_png(const ModelTextureCPU& tex, const std::string
 
 bool write_model_textures(GltfWriter& w, const std::vector<ModelTextureCPU>& textures,
                           std::vector<int>& texIndices, const std::string& imageDirUtf8,
-                          const std::string& uriPrefix, SharedImagePool* shared, const std::string& sharedPrefix) {
+                          const std::string& uriPrefix, SharedImagePool* shared, const std::string& sharedPrefix,
+                          std::vector<std::optional<extract::MissingTextureReason>>* failures) {
+    using extract::MissingTextureReason;
     texIndices.assign(textures.size(), -1);
+    if (failures) failures->assign(textures.size(), std::nullopt);
     if (!imageDirUtf8.empty()) w.set_image_output(imageDirUtf8, uriPrefix);
 
     for (size_t i = 0; i < textures.size(); ++i) {
         const ModelTextureCPU& tex = textures[i];
         if (tex.width <= 0 || tex.height <= 0 ||
             tex.rgba.size() < static_cast<size_t>(tex.width) * tex.height * 4) {
+            if (failures) (*failures)[i] = MissingTextureReason::DecodeFailed;
             continue; // nothing decoded for this slot; material export leaves the slot unbound
         }
 
@@ -139,6 +143,7 @@ bool write_model_textures(GltfWriter& w, const std::vector<ModelTextureCPU>& tex
             std::string err;
             if (!shared->ensure(tex.fileId, [&tex] { return encode_png(tex); }, &err)) {
                 w.set_image_error(err);
+                if (failures) (*failures)[i] = MissingTextureReason::WriteFailed;
                 continue;
             }
             texIndices[i] = w.add_texture_uri(tex.fileId, sharedPrefix + SharedImagePool::file_name(tex.fileId),
@@ -149,9 +154,13 @@ bool write_model_textures(GltfWriter& w, const std::vector<ModelTextureCPU>& tex
         std::vector<uint8_t> png;
         int ok = stbi_write_png_to_func(append_to_vector, &png, tex.width, tex.height, 4, tex.rgba.data(),
                                         tex.width * 4);
-        if (!ok || png.empty()) continue;
+        if (!ok || png.empty()) {
+            if (failures) (*failures)[i] = MissingTextureReason::WriteFailed;
+            continue;
+        }
 
         texIndices[i] = w.add_or_reuse_texture(tex.fileId, png, texture_name(tex, i));
+        if (texIndices[i] < 0 && failures) (*failures)[i] = MissingTextureReason::WriteFailed;
     }
     return w.image_error().empty();
 }

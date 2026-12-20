@@ -6,6 +6,7 @@
 
 #include "detail/app_state.h"
 #include "detail/content_links.h"
+#include "detail/popup_host.h"
 
 #include <algorithm>
 #include <atomic>
@@ -392,8 +393,8 @@ void download_all_names(HWND hwnd, bool quiet) {
         if (quiet)
             SetWindowTextW(g_app->hwnd_status_label, L"Game names: open the .dat and an index to build the content map.");
         else
-            MessageBoxW(hwnd, L"Game names come from the content map, which is built from the .dat.\n\n"
-                              L"Open the .dat and an index DB first.", L"castlemist", MB_ICONINFORMATION | MB_OK);
+            popup_notice(hwnd, L"Game names come from the content map, which is built from the .dat.\n\n"
+                               L"Open the .dat and an index DB first.", L"castlemist", MB_ICONINFORMATION | MB_OK);
         return;
     }
     g_bulk_after_cmap = false;
@@ -593,9 +594,9 @@ std::wstring content_links_text(uint32_t mft_index) {
     // in the content browser shows that object instead.
     std::vector<cmap::ContentRef> objects;
     size_t total = 0;
-    const auto& objs = g_app->current_entry.content_objects;
+    const auto& objs = g_app->current_entry().content_objects;
     const int oi = g_app->content_obj_sel;
-    if (g_app->current_entry.kind == PreviewKind::Content && oi >= 0 && oi < static_cast<int>(objs.size())) {
+    if (g_app->current_entry().kind == PreviewKind::Content && oi >= 0 && oi < static_cast<int>(objs.size())) {
         objects.push_back({objs[oi].type, objs[oi].data_id});
         total = 1;
     } else {
@@ -652,7 +653,7 @@ void refresh_entry_info() {
     // Keep the reader's place: re-setting the text scrolls the edit to the top.
     const LRESULT first = SendMessageW(g_app->hwnd_info, EM_GETFIRSTVISIBLELINE, 0, 0);
     castlemist::info::show_entry_info(g_app->hwnd_info, g_app->data_gw2, g_app->current_mft_index,
-                                      g_app->current_entry,
+                                      g_app->current_entry(),
                                       content_links_text(g_app->current_mft_index) +
                                           asset_path_text(g_app->current_mft_index) +
                                           name_guess_text(g_app->current_mft_index) + submesh_names_text() +

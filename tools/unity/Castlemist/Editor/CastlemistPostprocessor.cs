@@ -181,15 +181,31 @@ namespace Castlemist
             return true;
         }
 
-        static void ApplyRole(TextureImporter ti, Role r)
+        static void ApplyRole(TextureImporter ti, Role r) { ApplyRoleSettings(ti, r); }
+
+        /// The import settings for role @p r (above). True when something changed (ModelSetup reimports only then).
+        public static bool ApplyRoleSettings(TextureImporter ti, Role r)
         {
             switch (r)
             {
-                case Role.Normal: ti.textureType = TextureImporterType.NormalMap; break;
-                case Role.Data: ti.sRGBTexture = false; break;
-                case Role.BaseColor: ti.sRGBTexture = true; ti.alphaIsTransparency = false; break;
-                case Role.Colour: ti.sRGBTexture = true; break;
+                case Role.Normal:
+                    if (ti.textureType == TextureImporterType.NormalMap) return false;
+                    ti.textureType = TextureImporterType.NormalMap;
+                    return true;
+                case Role.Data:
+                    if (!ti.sRGBTexture) return false;
+                    ti.sRGBTexture = false;
+                    return true;
+                case Role.BaseColor:
+                    if (ti.sRGBTexture && !ti.alphaIsTransparency) return false;
+                    ti.sRGBTexture = true; ti.alphaIsTransparency = false;
+                    return true;
+                case Role.Colour:
+                    if (ti.sRGBTexture) return false;
+                    ti.sRGBTexture = true;
+                    return true;
             }
+            return false;
         }
 
         /// The asset folder of the castlemist world export that contains `dir`

@@ -21,8 +21,9 @@ using SelectionCallback = std::function<void(uint32_t mft_index)>;
 HWND create(HWND parent, HINSTANCE instance, int control_id);
 
 /// Binds the list to every asset (one row per distinct base_id) in data_gw2.
-/// Must be called after the .dat file has finished loading.
-void set_source(HWND listview, Gw2Dat& data_gw2);
+/// Must be called after the .dat file has finished loading. Selects (and so opens) the
+/// first row, or with @p select_first false leaves no row selected and opens nothing.
+void set_source(HWND listview, Gw2Dat& data_gw2, bool select_first = true);
 
 /// Restricts the displayed rows to this set of base_ids (e.g. search results).
 /// Pass an empty vector to go back to showing every asset. Leaves no row selected and
@@ -121,6 +122,26 @@ void redraw_visible_rows(HWND listview);
 /// guesses that arrived): nothing at all when none of them is on screen. Returns how
 /// many rows it redrew.
 size_t redraw_rows_showing(HWND listview, const std::vector<uint32_t>& base_ids);
+
+/// The Name cell of @p base_id's row as this list draws it, from the same providers and
+/// in the same tiers (API name, then asset path leaf, then guess): the browser shell's
+/// list shows the classic list's names this way. @p fetch asks the providers for what
+/// they do not have yet (a name request, a guess job), as painting a row does.
+/// @p path receives the asset path an AssetPath name came from. Pending: no name yet,
+/// but a name request is out (text is empty).
+enum class RowNameTier : uint8_t { Api, AssetPath, Guess, Blank, Pending };
+RowNameTier row_name_of(HWND listview, uint32_t base_id, bool fetch, std::wstring& text, std::wstring* path = nullptr);
+
+/// Called after redraw_visible_rows (@p base_ids null: any row may read differently)
+/// and redraw_rows_showing (the base ids that changed), so a second view of the same
+/// rows (the browser shell's list) can redraw too. One observer; empty clears it.
+using RedrawObserver = std::function<void(HWND listview, const std::vector<uint32_t>* base_ids)>;
+void set_redraw_observer(RedrawObserver observer);
+
+/// Called by set_filter with the base ids it was given (empty: every row), after the
+/// list has applied them. One observer; empty clears it.
+using FilterObserver = std::function<void(HWND listview, const std::vector<uint32_t>& base_ids)>;
+void set_filter_observer(FilterObserver observer);
 
 /// Forward WM_NOTIFY messages here from the parent window when
 /// notify->hwndFrom is this listview's HWND.

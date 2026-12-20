@@ -1,0 +1,136 @@
+/// @file
+/// @brief The shell's viewer registry (castlemist/ui/shell_viewers.h).
+///
+/// Phase 1: the existing surfaces of the classic preview pane, one spec each, in
+/// the order layout.cpp picks between them (layout_children: video before image,
+/// the 3D views, audio, strs, the star map, then text). Their header actions are
+/// the File menu's exports that apply to them.
+
+#include "castlemist/ui/shell_viewers.h"
+
+#include <algorithm>
+
+namespace castlemist::ui::shell {
+namespace {
+
+const std::vector<std::string> kRaw = {"export.decompressed", "export.compressed"};
+
+std::vector<std::string> with_raw(std::vector<std::string> v) {
+    v.insert(v.end(), kRaw.begin(), kRaw.end());
+    return v;
+}
+
+std::vector<ViewerSpec> build() {
+    std::vector<ViewerSpec> v = {
+        // The animation viewer (shell_anim.h): the classic 3D surface with the shell's
+        // clip list, timeline and graph around it. Above the model viewers, which the
+        // same entries would otherwise take (a skeleton file is a model without meshes).
+        {"anim.clips", "Animation clips", 98, [](const EntryFacts& f) { return f.loaded && f.anim == 1; },
+         ViewerHost::LegacyPane, with_raw({"export.gltf"})},
+        {"anim.graph", "Animation graph", 97, [](const EntryFacts& f) { return f.loaded && f.anim == 2; },
+         ViewerHost::LegacyPane, with_raw({"view.anim-sequences", "export.gltf"})},
+        // The animation document cards (shell_anim_docs.h): the anic file's sequences (its
+        // default face; "view.anim-graph" turns to the graph above), the emote file and
+        // the bone scale files. Above anim.graph, which takes the anic file otherwise.
+        {"anim.sequences", "Animation sequences", 99, [](const EntryFacts& f) { return f.loaded && f.anim_doc == 1; },
+         ViewerHost::SlintCard, with_raw({"view.anim-graph"})},
+        {"anim.emotes", "Emote animations", 74, [](const EntryFacts& f) { return f.loaded && f.anim_doc == 2; },
+         ViewerHost::SlintCard, kRaw},
+        {"anim.bone-scales", "Bone scales", 73, [](const EntryFacts& f) { return f.loaded && f.anim_doc == 3; },
+         ViewerHost::SlintCard, kRaw},
+        // The audio viewers (shell_audio.h): Slint cards with their own lists and player.
+        // Above "audio" and "text", which the same entries would otherwise take.
+        {"audio.index", "Voice bank index", 72, [](const EntryFacts& f) { return f.loaded && f.audio_doc == 1; },
+         ViewerHost::SlintCard, kRaw},
+        {"audio.script", "Sound script", 71, [](const EntryFacts& f) { return f.loaded && f.audio_doc == 2; },
+         ViewerHost::SlintCard, kRaw},
+        // The composite data viewer (shell_composite.h): a Slint card of its own.
+        {"composite", "Composite data", 73, [](const EntryFacts& f) { return f.loaded && f.composite_doc; },
+         ViewerHost::SlintCard, kRaw},
+        // The web browser viewers (shell_web.h): ICU data, resource packs, V8 snapshots
+        // and Flash movies, read by their own bytes. Above "text" and "hex".
+        {"web.doc", "Web browser file", 70, [](const EntryFacts& f) { return f.loaded && f.web_doc != 0; },
+         ViewerHost::SlintCard, kRaw},
+        // The material viewer (shell_material.h): a Slint card with its techniques and shaders.
+        {"material.amat", "Material", 70, [](const EntryFacts& f) { return f.loaded && f.material_doc == 1; },
+         ViewerHost::SlintCard, kRaw},
+        {"model.game11", "Model (Game 1:1)", 95,
+         [](const EntryFacts& f) { return f.loaded && f.kind == PreviewKind::Model && f.has_model && f.game_view; },
+         ViewerHost::LegacyPane, with_raw({"export.gltf", "export.gltf-atlas", "export.vrchat", "export.unity"})},
+        {"model.d3d11", "Model", 90,
+         [](const EntryFacts& f) { return f.loaded && f.kind == PreviewKind::Model && f.has_model; },
+         ViewerHost::LegacyPane, with_raw({"export.gltf", "export.gltf-atlas", "export.vrchat", "export.unity"})},
+        {"video.bink", "Video", 85,
+         [](const EntryFacts& f) { return f.loaded && f.kind == PreviewKind::Video && f.video_open; },
+         ViewerHost::LegacyPane, kRaw},
+        // The cinematic timeline (shell_cinematic.h): a Slint card. Above "video.bink" and
+        // "cinematic"; the classic movie player stays one header action away.
+        {"cinematic.timeline.movie", "Cinematic timeline", 87, [](const EntryFacts& f) { return f.loaded && f.cinematic_doc == 2; },
+         ViewerHost::SlintCard, with_raw({"view.cinematic-movie"})},
+        {"cinematic.timeline", "Cinematic timeline", 86, [](const EntryFacts& f) { return f.loaded && f.cinematic_doc == 1; },
+         ViewerHost::SlintCard, kRaw},
+        {"cinematic", "Cinematic", 84,
+         [](const EntryFacts& f) { return f.loaded && f.kind == PreviewKind::Cinematic; },
+         ViewerHost::LegacyPane, with_raw({"view.cinematic-timeline"})},
+        // The shell's own image viewer (ui/image_view.slint): every image it decodes.
+        // The classic specs below stay for the rest (BC6H, 16-bit layouts).
+        {"image.atlas.view", "World map atlas", 83,
+         [](const EntryFacts& f) { return f.loaded && f.kind == PreviewKind::Image && f.pimg_atlas && f.image_cpu; },
+         ViewerHost::SlintCard, kRaw},
+        {"image.view", "Image", 82,
+         [](const EntryFacts& f) { return f.loaded && f.kind == PreviewKind::Image && f.image_cpu; },
+         ViewerHost::SlintCard, kRaw},
+        {"image.atlas", "World map atlas", 81,
+         [](const EntryFacts& f) { return f.loaded && f.kind == PreviewKind::Image && f.pimg_atlas; },
+         ViewerHost::LegacyPane, kRaw},
+        {"image", "Image", 80, [](const EntryFacts& f) { return f.loaded && f.kind == PreviewKind::Image; },
+         ViewerHost::LegacyPane, kRaw},
+        {"map", "Map", 75, [](const EntryFacts& f) { return f.loaded && f.kind == PreviewKind::Map; },
+         ViewerHost::LegacyPane, with_raw({"go.open-in-map-window", "export.world", "export.skybox", "export.unity"})},
+        {"audio", "Audio", 70, [](const EntryFacts& f) { return f.loaded && f.kind == PreviewKind::Audio; },
+         ViewerHost::LegacyPane, kRaw},
+        // The Game Content Portal viewer and the content database's XML (shell_portal.h).
+        {"portal", "Game Content Portal", 67, [](const EntryFacts& f) { return f.loaded && f.portal; },
+         ViewerHost::SlintCard, kRaw},
+        {"content.xml", "Content XML", 66,
+         [](const EntryFacts& f) { return f.loaded && f.kind == PreviewKind::Content && f.content_xml; },
+         ViewerHost::SlintCard, with_raw({"view.content-browser", "shell.save-content-xml"})},
+        {"content", "Content browser", 65, [](const EntryFacts& f) { return f.loaded && f.kind == PreviewKind::Content; },
+         ViewerHost::LegacyPane, with_raw({"view.content-xml"})},
+        {"strings", "String table", 60, [](const EntryFacts& f) { return f.loaded && f.kind == PreviewKind::Strs; },
+         ViewerHost::LegacyPane, kRaw},
+        {"stars", "Star map", 55, [](const EntryFacts& f) { return f.loaded && f.kind == PreviewKind::StarField && f.star_ok; },
+         ViewerHost::LegacyPane, kRaw},
+        {"model.summary", "Model (no meshes)", 50,
+         [](const EntryFacts& f) { return f.loaded && f.kind == PreviewKind::Model; }, ViewerHost::LegacyPane, kRaw},
+        // The shell's own text viewer (ui/text_view.slint): highlighting, wrapping.
+        {"text.view", "Text", 21, [](const EntryFacts& f) { return f.loaded && f.text_view; },
+         ViewerHost::SlintCard, kRaw},
+        {"text", "Text", 20, [](const EntryFacts& f) { return f.loaded; }, ViewerHost::LegacyPane, kRaw},
+        {"loading", "Loading", 10, [](const EntryFacts& f) { return f.loading; }, ViewerHost::LegacyPane, {}},
+        {"none", "Nothing selected", 0, [](const EntryFacts&) { return true; }, ViewerHost::None, {}},
+    };
+    std::stable_sort(v.begin(), v.end(), [](const ViewerSpec& a, const ViewerSpec& b) { return a.priority > b.priority; });
+    return v;
+}
+
+} // namespace
+
+const std::vector<ViewerSpec>& viewers() {
+    static const std::vector<ViewerSpec> v = build();
+    return v;
+}
+
+const ViewerSpec& pick_viewer(const EntryFacts& facts) {
+    for (const ViewerSpec& s : viewers())
+        if (s.accepts(facts)) return s;
+    return viewers().back();
+}
+
+const ViewerSpec* find_viewer(const std::string& id) {
+    for (const ViewerSpec& s : viewers())
+        if (id == s.id) return &s;
+    return nullptr;
+}
+
+} // namespace castlemist::ui::shell

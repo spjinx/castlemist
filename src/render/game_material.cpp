@@ -349,6 +349,13 @@ bool game_input_layout(const std::vector<uint8_t>& vsDXBC, std::vector<std::stri
         e.SemanticName = sem[i].c_str();
         e.SemanticIndex = pd.SemanticIndex;
         e.Format = (pd.Mask <= 3) ? DXGI_FORMAT_R32G32_FLOAT : DXGI_FORMAT_R32G32B32_FLOAT;
+        // The skinned feed (VS variant 1): GVertex keeps four uint32 bone indices
+        // and four float weights, and the game's skinned VS reads all four of each
+        // (BLENDINDICES as uint4, PROVEN from AMAT 75863's VS 9; map-game-look-plan.md §8).
+        if (sem[i] == "BLENDINDICES" || sem[i] == "BLENDWEIGHT")
+            e.Format = pd.ComponentType == D3D_REGISTER_COMPONENT_UINT32 ? DXGI_FORMAT_R32G32B32A32_UINT
+                       : pd.ComponentType == D3D_REGISTER_COMPONENT_SINT32 ? DXGI_FORMAT_R32G32B32A32_SINT
+                                                                            : DXGI_FORMAT_R32G32B32A32_FLOAT;
         e.AlignedByteOffset = game_sem_off(sem[i].c_str(), pd.SemanticIndex);
         e.InputSlotClass = D3D11_INPUT_PER_VERTEX_DATA;
         il.push_back(e);

@@ -18,9 +18,12 @@
 
 #include "castlemist/extract/name_guess.h"
 
+#include "castlemist/core/packfile.h"
+#include "castlemist/db/catalog_facts.h"
 #include "castlemist/db/index_builder.h"
 #include "castlemist/format/collision_manifest.h"
 #include "castlemist/native/cmp_decompress_method0.hpp"
+#include "castlemist/native/gw2_audio.hpp"  // parseAsnd
 #include "castlemist/native/gw2model.hpp"  // labelName64
 
 #include <algorithm>
@@ -198,6 +201,120 @@ public:
                     if (out.insert(fid).second && out.size() > lim_.max_clue_textures)
                         throw Stop{GuessRead::OverBudget};
         }
+    }
+
+    // Which parts the model has (name_guess.h ModelParts). Each part is its own try: a
+    // malformed one is absent, as the extractor shows nothing for it; a chunk the
+    // template cannot name stops the read (Unsupported).
+    void read_parts(ModelParts& out) {
+        out = {};
+        auto part = [&](auto&& read) {
+            try {
+                read();
+            } catch (const Stop& stop) {
+                if (stop.why != GuessRead::Malformed) throw;
+            }
+        };
+        part([&] {
+            const Chunk* c = find("GEOM");
+            if (!c) return;
+            const Field* meshes = field(root_type(*c), "meshes");
+            if (!meshes) return;
+            // A count is not a mesh: the model has meshes once one of them reads (its
+            // pointer is set and its first field lies in the payload). A null or cut mesh
+            // array leaves it without, as the extractor would draw nothing.
+            const uint32_t count = u32(root_field(*c, *meshes));
+            if (count == 0 || count > lim_.max_meshes) return;
+            const size_t base = follow(root_field(*c, *meshes) + 4);
+            if (!base) return;
+            need(base, static_cast<uint64_t>(count) * ptr_);
+            // ModelMeshDataV66.boneBindings: a mesh skinned to more than one of the
+            // skeleton's bones (every mesh of the archive binds at least one).
+            const std::string mesh_type = element_struct(*meshes->def);
+            const Field* bindings = mesh_type.empty() ? nullptr : field(mesh_type, "boneBindings");
+            // A mesh counts once its whole record lies in the payload (and its bindings
+            // read): a pointer with a few bytes left behind it is not a mesh. Each record is
+            // its own try, as the preview extractor skips a bad mesh and keeps going
+            // (gw2model.hpp parseGeometry): one bad record, wherever it lies, leaves the
+            // others counted; a null slot contributes nothing. Once a mesh is bound there
+            // is nothing more to learn, and the scan stops.
+            const uint64_t record = mesh_type.empty() ? 0 : type_size(mesh_type);
+            for (uint32_t i = 0; i < count && !out.bound; ++i) {
+                try {
+                    const size_t mesh = follow(base + static_cast<size_t>(i) * ptr_);
+                    if (!mesh) continue;
+                    need(mesh, std::max<uint64_t>(record, 4));
+                    const bool bound = bindings && u32(mesh + bindings->offset) > 1;
+                    out.meshes = true;
+                    out.bound = bound;
+                } catch (const Stop& stop) {
+                    if (stop.why != GuessRead::Malformed) throw;
+                }
+            }
+        });
+        part([&] {
+            const Chunk* c = find("MODL");
+            if (!c) return;
+            const Field* perms = field(root_type(*c), "permutations");
+            if (!perms) return;
+            const size_t pf = root_field(*c, *perms);
+            if (u32(pf) == 0) return;
+            uint64_t perm_size = 0;
+            const std::string perm_type = element_type(*perms, perm_size);
+            const size_t perm = span_at(pf, perm_size, UINT32_MAX, 1).base;
+            const Field* mats = field(perm_type, "materials");
+            out.materials = mats && u32(perm + mats->offset) != 0;
+        });
+        part([&] {
+            const Chunk* c = find("ANIM");
+            if (!c) return;
+            // Older ANIM roots are the bank themselves. V24/V25 point to a bank.
+            std::string bank_type = root_type(*c);
+            size_t b = c->data;
+            if (const Field* bank = field(bank_type, "bank")) {
+                bank_type = target_struct(*bank->def);
+                b = follow(root_field(*c, *bank));
+            }
+            if (!b || bank_type.empty()) return;
+            auto populated = [&](const Field* f) { return f && u32(b + f->offset) != 0; };
+            const Field* clips = field(bank_type, "animations");
+            const bool has_clips = populated(clips);
+            const bool has_compounds = populated(field(bank_type, "compoundAnimations"));
+            const bool has_imports = populated(field(bank_type, "imports"));
+            out.animations = has_clips || has_compounds || has_imports;
+            out.imports_only = has_imports && !has_clips && !has_compounds;
+            out.fallbacks = populated(field(bank_type, "fallbacks"));
+
+            if (!has_clips) return;
+            const Field* token = field(element_struct(*clips->def), "token");
+            if (!token) return;
+            constexpr uint32_t kMaxBankClips = 8192;  // same bound as parseAnim
+            const Span slots = span_at(b + clips->offset, ptr_, UINT32_MAX, kMaxBankClips);
+            // The token decodes to "zeropose" (test_npc.cpp, decodes_a_packed_clip_name).
+            constexpr uint64_t kZeroPoseToken = 0x2cdf07c8baULL;
+            for (uint32_t i = 0; i < std::min(slots.count, kMaxBankClips) && !out.own_clip; ++i) {
+                part([&] {
+                    if (const size_t clip = follow(slots.base + i * slots.stride))
+                        out.own_clip = u64(clip + token->offset) != kZeroPoseToken;
+                });
+            }
+        });
+        part([&] {
+            // ModelFileAnimationV25.anim (PackGrannyAnimationTypeV1): the Granny bytes
+            // the model carries itself, an array_ptr whose count comes first.
+            const Chunk* c = find("ANIM");
+            if (!c) return;
+            const Field* anim = field(root_type(*c), "anim");
+            if (!anim || anim->def->value("kind", "") != "struct") return;
+            const Field* bytes = field(anim->def->value("type", ""), "animation");
+            if (bytes) out.granny = u32(root_field(*c, *anim) + bytes->offset) != 0;
+        });
+        part([&] {
+            Skeleton s;
+            read_skeleton(s, false);
+            out.skeleton = s.bone_count != 0;
+            out.rig_file_id = s.external_ref;
+        });
     }
 
     // The models a map's props place, with how often, as the extractor's parseMapProps
@@ -681,6 +798,80 @@ GuessRead read_model_textures(std::span<const uint8_t> modl, const nlohmann::jso
     return r;
 }
 
+std::string ModelParts::kind() const {
+    std::string k;
+    if (meshes) k += 'g';
+    if (bound) k += 'b';
+    if (animations) k += 'a';
+    if (own_clip) k += 'c';
+    if (imports_only) k += 'i';
+    if (fallbacks) k += 'f';
+    if (granny) k += 'r';
+    if (skeleton) k += 's';
+    if (!skeleton && rig_file_id) k += 'x';
+    if (materials) k += 'm';
+    return k.empty() ? "-" : k;
+}
+
+GuessRead read_model_parts(std::span<const uint8_t> modl, const nlohmann::json& tpl, ModelParts& out,
+                           const GuessReadLimits& limits) {
+    ModelParts p;
+    const GuessRead r = guarded([&] {
+        GuessReader rd(modl, tpl, limits);
+        rd.open("MODL");
+        rd.read_parts(p);
+    });
+    out = r == GuessRead::Ok ? p : ModelParts{};
+    return r;
+}
+
+std::vector<uint32_t> read_font_links(std::span<const uint8_t> afnt, size_t max_links, bool* failed) {
+    if (failed) *failed = true;
+    const uint8_t* d = afnt.data();
+    const size_t n = afnt.size();
+    auto u16 = [&](size_t p) { return static_cast<uint32_t>(d[p] | (d[p + 1] << 8)); };
+    auto u32 = [&](size_t p) { return u16(p) | (u16(p + 2) << 16); };
+    if (n < 12 || d[0] != 'P' || d[1] != 'F' || std::memcmp(d + 8, "AFNT", 4) != 0) return {};
+    // Each chunk's data, as core::chunks() walks them: a 16-byte chunk header (fourcc,
+    // then the size of what follows that size field), the data up to the chunk's end.
+    // The packfile header's size is at byte 6. A chunk that runs past the payload is
+    // read up to the payload's end only; the walk stops at a size below the header's.
+    // The budget is the whole 16-bit words of the chunks' data, from each chunk's first
+    // even offset to its end: every word the scan reads, its three-word lookahead
+    // included, lies in them. The chunks are walked and their words counted first, and
+    // a table over either cap fails before any word is scanned, rather than return part
+    // of the links.
+    struct Range {
+        size_t begin, end;
+    };
+    std::vector<Range> ranges;
+    size_t words = 0;
+    for (size_t at = u16(6); at + 16 <= n;) {
+        if (ranges.size() == kMaxFontChunks) return {};  // more chunks than any font table: Failed
+        const uint32_t size = u32(at + 4);
+        if (size < 8) break;
+        const size_t end = static_cast<size_t>(std::min<uint64_t>(n, uint64_t(at) + 8 + size));
+        const size_t begin = (at + 16 + 1) & ~size_t(1);
+        if (end > begin) words += (end - begin) / 2;
+        if (words > kMaxFontScanWords) return {};  // more than any font table: Failed
+        ranges.push_back({begin, end});
+        at = end;
+    }
+    std::set<uint32_t> found;
+    for (const Range& r : ranges) {
+        for (size_t p = r.begin; p + 6 <= r.end;) {
+            const uint32_t lo = u16(p), hi = u16(p + 2);
+            const bool ref = lo >= 0x100 && hi >= 0x100 && u16(p + 4) == 0;
+            p += ref ? 6 : 2;
+            if (!ref) continue;
+            found.insert(0xFF00u * hi + lo - 0xFF00FFu);  // GuessReader::filename_at()
+            if (found.size() > max_links) return {};      // more distinct ones than a clue holds: Failed
+        }
+    }
+    if (failed) *failed = false;
+    return {found.begin(), found.end()};
+}
+
 GuessRead read_map_models(std::span<const uint8_t> mapc, const nlohmann::json& tpl,
                           std::vector<std::pair<uint32_t, uint32_t>>& out, const GuessReadLimits& limits) {
     std::map<uint32_t, uint32_t> m;
@@ -707,9 +898,124 @@ GuessReadLimits index_clue_limits() {
     return l;
 }
 
-void read_index_clues(const std::string& container, const std::vector<uint8_t>& bytes, const nlohmann::json& tpl,
-                      castlemist::db::EntryClues& out) {
+namespace {
+
+/// db::EntryClues::kind of an ASND: "<codec>:<format byte>", "?" for data that is not a
+/// whole audio file (an encrypted or partial one).
+std::string asnd_kind(const std::vector<uint8_t>& bytes) {
+    castlemist::audio::AsndInfo a;
+    if (!castlemist::audio::parseAsnd(bytes.data(), bytes.size(), a)) return {};
+    using namespace castlemist::audio;
+    const char* codec = a.codec == CODEC_MP3    ? "mp3"
+                        : a.codec == CODEC_OGG  ? "ogg"
+                        : a.codec == CODEC_MP2  ? "mp2"
+                        : a.codec == CODEC_MP1  ? "mp1"
+                        : a.codec == CODEC_WAV  ? "wav"
+                        : a.codec == CODEC_FLAC ? "flac"
+                                                : "?";
+    return std::string(codec) + ":" + std::to_string(a.format);
+}
+
+} // namespace
+
+std::vector<std::pair<uint32_t, uint32_t>> read_text_manifest_files(const std::vector<uint8_t>& txtm,
+                                                                     size_t max_files, bool* failed) {
+    if (failed) *failed = true;
+    std::vector<std::pair<uint32_t, uint32_t>> out;
+    castlemist::core::PackfileHeader h;
+    if (!castlemist::core::read_header(txtm, h)) return out;
+    // The txtm chunk's bytes: its root at +16, its end at +8 + the size field (the size
+    // counts what follows that field, core::chunks()). Everything read lies inside.
+    size_t begin = 0, end = 0;
+    for (const castlemist::core::PackfileChunk& c : castlemist::core::chunks(txtm))
+        if (std::memcmp(c.name, "txtm", 4) == 0) {
+            begin = c.root;
+            end = static_cast<size_t>(std::min<uint64_t>(txtm.size(), uint64_t(c.offset) + 8 + c.size));
+            break;
+        }
+    const castlemist::core::PackfileReader r(txtm, h.pointer_size);
+    const size_t stride = r.array_ptr_size(), ptr = static_cast<size_t>(r.pointer_size());
+    // The self-relative pointer at @p from, when it is set and its target leaves @p room
+    // bytes inside the chunk. The delta is checked against the distance left in its
+    // direction before it is applied, so no value, however large, overflows.
+    auto target = [&](size_t from, size_t room, size_t& to) {
+        const int64_t rel = r.sptr(from);
+        if (rel == 0 || from < begin || from > end || end - begin < room) return false;
+        const uint64_t mag = rel < 0 ? uint64_t(0) - static_cast<uint64_t>(rel) : static_cast<uint64_t>(rel);
+        if (rel > 0 ? mag > (end - room) - std::min(from, end - room) || from > end - room : mag > from - begin)
+            return false;
+        to = rel > 0 ? from + static_cast<size_t>(mag) : from - static_cast<size_t>(mag);
+        return to >= begin && to <= end - room;
+    };
+    // An array_ptr at @p at: its elements, when every one lies inside the chunk. A count
+    // with a null pointer, or a span that leaves the chunk, is malformed.
+    auto array = [&](size_t at, size_t elem, size_t& first, uint32_t& count) {
+        if (at < begin || at > end || end - at < stride) return false;
+        count = r.u32(at);
+        if (count == 0) return true;
+        if (!target(at + 4, 0, first)) return false;
+        return count <= (end - first) / elem;
+    };
+    // TextPackManifest { dword stringsPerFile; TextPackLanguage languages[] } and
+    // TextPackLanguage { filename filenames[] } (the template); a filename field is a
+    // pointer to the reference. Several languages may share one filename array, so every
+    // slot walked is charged to one budget of @p max_files, whatever it yields.
+    size_t langs = 0, slots = 0;
+    uint32_t nl = 0;
+    if (end == 0 || !array(begin + 4, stride, langs, nl) || nl > kMaxTextPackLanguages) return {};
+    for (uint32_t l = 0; l < nl; ++l) {
+        size_t names = 0;
+        uint32_t nf = 0;
+        if (!array(langs + size_t(l) * stride, ptr, names, nf)) return {};
+        if (nf > max_files - std::min(slots, max_files)) return {};  // over budget: Failed
+        slots += nf;
+        for (uint32_t j = 0; j < nf; ++j) {
+            // A null filename, or one pointing outside the chunk, is skipped; the reference
+            // (two 16-bit words) is decoded from the checked target.
+            size_t to = 0;
+            if (!target(names + size_t(j) * ptr, 4, to)) continue;
+            if (const uint32_t f = castlemist::core::decode_fileref(r.u16(to), r.u16(to + 2))) out.emplace_back(f, l);
+        }
+    }
+    if (failed) *failed = false;
+    return out;
+}
+
+void read_index_clues(const std::string& type, const std::string& container, const std::vector<uint8_t>& bytes,
+                      const nlohmann::json& tpl, castlemist::db::EntryClues& out) {
     out = {};
+    if (type != "packfile") {
+        // The catalogue's byte readers: no template, and nothing they read can fail.
+        if (type == "text") {
+            out.kind = castlemist::db::text_kind(bytes);
+        } else if (type == "dds" || type == "png" || type == "jpeg" || type == "webp") {
+            const castlemist::db::ImageSize s = castlemist::db::image_size(type, bytes);
+            out.width = s.width;
+            out.height = s.height;
+        } else {
+            return;  // not a clue entry: Failed
+        }
+        out.status = castlemist::db::ClueRead::Ok;
+        return;
+    }
+    if (container == "ASND") {
+        out.kind = asnd_kind(bytes);
+        out.status = out.kind.empty() ? castlemist::db::ClueRead::Failed : castlemist::db::ClueRead::Ok;
+        return;
+    }
+    if (container == "AFNT") {
+        bool failed = false;
+        for (uint32_t f : read_font_links(bytes, castlemist::db::kMaxClueLinks, &failed)) out.links.push_back({f, 0});
+        out.status = failed ? castlemist::db::ClueRead::Failed : castlemist::db::ClueRead::Ok;
+        return;
+    }
+    if (container == "txtm") {
+        bool failed = false;
+        for (const auto& [f, language] : read_text_manifest_files(bytes, castlemist::db::kMaxClueLinks, &failed))
+            out.links.push_back({f, language + 1});
+        out.status = failed || out.links.empty() ? castlemist::db::ClueRead::Failed : castlemist::db::ClueRead::Ok;
+        return;
+    }
     if (container == "cmaC") {
         using format::CollisionManifestRead;
         std::vector<format::CollisionManifestEntry> rows;
@@ -737,6 +1043,17 @@ void read_index_clues(const std::string& container, const std::vector<uint8_t>& 
     if (out.status != castlemist::db::ClueRead::Ok) {
         out.textures.clear();
         out.placements.clear();
+        return;
+    }
+    // The parts are a second, separate read: a model whose textures read keeps them
+    // whatever its other chunks hold, and then has no kind.
+    if (container == "MODL") {
+        ModelParts parts;
+        if (read_model_parts(bytes, tpl, parts, index_clue_limits()) == GuessRead::Ok) {
+            out.kind = parts.kind();
+            if (parts.rig_file_id)
+                out.links.push_back({parts.rig_file_id, castlemist::db::kModelRigLinkTag});
+        }
     }
 }
 

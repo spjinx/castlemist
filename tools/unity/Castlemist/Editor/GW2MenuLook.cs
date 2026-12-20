@@ -22,6 +22,7 @@
 //   gw2dat_cli texbatch --dat <Gw2.dat> --base-ids <ids.txt> --mode png --out <folder>
 // and renamed gw2ui_<id>.png.
 
+#if CASTLEMIST_UGUI   // 2026-12-19: needs Unity UI (com.unity.ugui); without it this file is left out so the package still compiles
 using System;
 using System.Collections.Generic;
 using System.IO;
@@ -1358,3 +1359,4 @@ namespace Castlemist
         }
     }
 }
+#endif

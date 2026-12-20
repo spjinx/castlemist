@@ -1,0 +1,1344 @@
+// Castlemist's browser shell (docs/superpowers/plans/2026-12-18-slint-shell.md).
+//
+// One window, organised as a categorised asset browser: a top bar (menus,
+// history, search, filters, command palette), the category tree, the
+// virtualised file list, the preview pane and the status bar. All data and every
+// decision come from C++ (src/shell/shell_app.cpp over castlemist/ui/shell_*.h):
+// this file only lays out and styles.
+//
+// The preview pane's body is a placeholder: the classic preview and info panes
+// (every viewer Castlemist has) are a native child window that C++ keeps exactly
+// over it. A Slint element cannot draw over a native window, so the overlays
+// (palette, about, shortcuts) report themselves and C++ hides the native pane
+// while one is open; menus are native popup menus, which open over everything.
+
+import { ListView, AboutSlint } from "std-widgets.slint";
+import { Theme, Glyph } from "theme.slint";
+import { ScrollThumb, Badge, IconButton, TextButton, Chip, SearchBox, Splitter, ProgressBar } from "widgets.slint";
+import { ControlItem, InfoSection, StatTile, Ctl, VGlyph, ToolButton, ModelToolbar, AnimationStrip, InspectPanel, ImageToolbar, MediaBar, MapView, InfoInspector } from "viewer.slint";
+export { ControlItem, InfoSection, InfoRow, StatTile, Ctl } from "viewer.slint";
+import { AnimView, AnimToolbar, AnimTimeline, AnimCard, AnimSide } from "anim.slint";
+export { AnimView, AnimClipItem, AnimMarkerItem, AnimEventItem, AnimNodeItem } from "anim.slint";
+import { ImageViews, ImageViewer } from "image_view.slint";
+export { ImageViews, ImageFrame } from "image_view.slint";
+import { TextViews, TextViewer } from "text_view.slint";
+export { TextViews, TextState, TextRow, TextRun } from "text_view.slint";
+import { AudioView, AudioDocCard } from "audio.slint";
+export { AudioView, AudioTabItem, AudioBankItem, AudioSoundItem, AudioRowItem } from "audio.slint";
+import { AnimDocsView, AnimDocCard } from "anim_docs.slint";
+export { AnimDocsView, AnimDocListItem, AnimDocSegment, AnimDocMarker, AnimDocStep, AnimDocChip, AnimDocChipLine, AnimDocVariant,
+         AnimDocEmoteRow, AnimDocBoneRow } from "anim_docs.slint";
+import { PortalCard, ContentXmlCard } from "portal.slint";
+export { PortalView, PortalMapItem, PortalStartItem, PortalModelItem, PortalRedirectItem, PortalKindItem } from "portal.slint";
+import { CineView, CineCard } from "cinematic.slint";
+export { CineView, CineTabItem, CineTickItem, CineGroupItem, CineTrackItem, CineLineItem, CineResourceItem } from "cinematic.slint";
+import { CompositeDocCard } from "composite.slint";
+export { CompositeView, CompositeCell, CompositeSection, CompositeRectItem, CompositeAtlasItem, CompositeRaceItem, CompositePartItem, CompositeVariantItem } from "composite.slint";
+import { WebView, WebDocCard } from "web.slint";
+export { WebView, WebChipItem, WebRowItem, WebFactItem, WebSectionItem } from "web.slint";
+import { AmatView, AmatDocCard } from "amat_view.slint";
+export { AmatView, AmatFactItem, AmatChipItem, AmatVsItem, AmatTreeItem, AmatShaderItem, AmatInfoItem } from "amat_view.slint";
+import { Cli, CliBar, CliReference, CliForm, CliOutput } from "cli.slint";
+export { Cli, CliMatch, CliGroup, CliFlagRow, CliCard, CliHook, CliField, CliRun, CliOutRow } from "cli.slint";
+
+export { Theme }
+// The shell's own dialogs: windows of their own (src/shell/shell_dialogs.cpp).
+export { SetupDialog, DataStatusDialog, ChatLinkDialog, DlgControl, DlgStep, DlgLocation, DlgRow, DlgPrompt, DlgPromptButton } from "dialogs.slint";
+// The shell's own popups: windows of their own (src/shell/shell_popups.cpp).
+export { PCtl } from "popup_widgets.slint";
+export { TokenDecoderPopup, BakeSelectPopup, SkyPreviewPopup, UvMapPopup, DyesPopup, NoticePopup, BakeRowData, DyeChannelData, DyeCellData } from "popups.slint";
+export { GalleryPopup, TgCell } from "gallery.slint";
+export { MaterialsPopup, MtSlot, MtShader, MtTexture, MtProperty, MtCell } from "materials.slint";
+
+export struct FileRow {
+    name: string,       // in-game name, else asset path leaf, else guess, else ""
+    guess: bool,        // name is a guess: drawn muted with a "~"
+    asset: bool,        // name is an asset path's leaf, found in the data: marked with a diamond
+    pending: bool,      // no name yet, a request is out: drawn as an ellipsis
+    base-id: string,
+    type: string,
+    size: string,
+    cat: int,           // badge colour (Theme.cat-color)
+}
+
+export struct TreeNode {
+    id: int,
+    label: string,
+    count: string,
+    depth: int,
+    expandable: bool,
+    expanded: bool,
+    shown: bool,        // false while its group is collapsed (height animates to 0)
+    cat: int,
+}
+
+export struct FilterChip {
+    label: string,      // "Content", "Era", "Seen"
+    value: string,      // the current choice
+    active: bool,       // it restricts the rows
+    available: bool,    // the index (or its dating) offers it
+}
+
+export struct Action {
+    id: string,         // a command id (castlemist/ui/shell_commands.h)
+    label: string,
+}
+
+export struct PaletteItem {
+    id: string,
+    title: string,
+    menu: string,
+    shortcut: string,
+}
+
+// ------------------------------------------------------------------ top bar --
+
+component TopBar inherits Rectangle {
+    in property <bool> can-back;
+    in property <bool> can-forward;
+    in-out property <string> search-text;
+    in property <[FilterChip]> filters;
+    callback search-edited(string);
+    callback go-back();
+    callback go-forward();
+    callback menu-requested(int, length, length);
+    callback filter-requested(int, length, length);
+    callback open-palette();
+    public function focus-search() { search.focus-input(); }
+    public function focus-search-at(offset: int) { search.focus-at(offset); }
+    out property <length> search-x: search.absolute-position.x;
+    out property <length> search-w: search.width;
+
+    height: 48px;
+    background: Theme.panel;
+
+    Rectangle { y: parent.height - 1px; height: 1px; background: Theme.hairline; }
+
+    HorizontalLayout {
+        padding-left: 12px;
+        padding-right: 10px;
+        spacing: 6px;
+
+        // App mark.
+        HorizontalLayout {
+            spacing: 8px;
+            alignment: start;
+            padding-right: 6px;
+            Rectangle {
+                y: (parent.height - self.height) / 2;
+                width: 10px;
+                height: 10px;
+                border-radius: 3px;
+                background: @linear-gradient(135deg, Theme.accent 0%, #9b8cf7 100%);
+            }
+            Text {
+                text: "castlemist";
+                font-size: 15px;
+                font-weight: 600;
+                color: Theme.text;
+                vertical-alignment: center;
+            }
+        }
+
+        // The menus: the classic File, View and Tools menus and the shell's Help.
+        HorizontalLayout {
+            padding-top: 10px;
+            padding-bottom: 10px;
+            spacing: 0px;
+            TextButton { text: "File"; clicked(x, y) => { root.menu-requested(0, x, y); } }
+            TextButton { text: "View"; clicked(x, y) => { root.menu-requested(1, x, y); } }
+            TextButton { text: "Tools"; clicked(x, y) => { root.menu-requested(2, x, y); } }
+            TextButton { text: "Help"; clicked(x, y) => { root.menu-requested(3, x, y); } }
+        }
+
+        Rectangle { width: 8px; }
+
+        HorizontalLayout {
+            spacing: 2px;
+            padding-top: 9px;
+            padding-bottom: 9px;
+            IconButton { glyph: Glyph.back; tip: "Back (Alt+Left)"; enabled: root.can-back; clicked => { root.go-back(); } }
+            IconButton { glyph: Glyph.forward; tip: "Forward (Alt+Right)"; enabled: root.can-forward; clicked => { root.go-forward(); } }
+        }
+
+        HorizontalLayout {
+            padding-top: 8px;
+            padding-bottom: 8px;
+            horizontal-stretch: 1;
+            search := SearchBox {
+                min-width: 180px;
+                max-width: 520px;
+                horizontal-stretch: 1;
+                text <=> root.search-text;
+                placeholder: "Search names, base ids and file ids (Ctrl+F), or > to run a command";
+                edited(t) => { root.search-edited(t); }
+                // The command bar (a leading ">", cli.slint): the box keeps the focus.
+                key(e) => {
+                    if !Cli.bar-open { return reject; }
+                    if e.text == Key.DownArrow { Cli.bar-current = min(Cli.matches.length - 1, Cli.bar-current + 1); return accept; }
+                    if e.text == Key.UpArrow { Cli.bar-current = max(0, Cli.bar-current - 1); return accept; }
+                    if e.text == Key.Return { Cli.bar-run(Cli.bar-current); return accept; }
+                    if e.text == Key.Tab { Cli.bar-complete(Cli.bar-current); return accept; }
+                    reject
+                }
+            }
+        }
+
+        HorizontalLayout {
+            padding-top: 11px;
+            padding-bottom: 11px;
+            spacing: 6px;
+            for f[i] in root.filters : Chip {
+                label: f.label;
+                value: f.value;
+                active: f.active;
+                enabled: f.available;
+                clicked(x, y) => { root.filter-requested(i, x, y); }
+            }
+        }
+
+        HorizontalLayout {
+            padding-top: 9px;
+            padding-bottom: 9px;
+            IconButton { glyph: Glyph.command; tip: "Command palette (Ctrl+K)"; clicked => { root.open-palette(); } }
+        }
+    }
+}
+
+// ------------------------------------------------------------ category tree --
+
+component TreeRow inherits Rectangle {
+    in property <TreeNode> node;
+    in property <bool> current;
+    callback select();
+    callback toggle();
+
+    height: root.node.shown ? Theme.tree-row-h : 0px;
+    opacity: root.node.shown ? 1 : 0;
+    clip: true;
+    animate height, opacity { duration: Theme.expand; easing: ease-in-out; }
+
+    accessible-role: list-item;
+    accessible-label: root.node.label + ", " + root.node.count;
+    accessible-item-selected: root.current;
+    accessible-action-default => { root.select(); }
+
+    Rectangle {
+        x: 6px;
+        width: parent.width - 12px;
+        height: Theme.tree-row-h;
+        border-radius: 4px;
+        background: root.current ? Theme.selected : touch.has-hover ? Theme.hover : transparent;
+        animate background { duration: Theme.fade; }
+
+        Rectangle {
+            x: 0;
+            y: 6px;
+            width: 2px;
+            height: parent.height - 12px;
+            border-radius: 1px;
+            background: root.current ? Theme.accent : transparent;
+            animate background { duration: Theme.fade; }
+        }
+
+        touch := TouchArea {
+            clicked => { root.select(); }
+            double-clicked => { if root.node.expandable { root.toggle(); } }
+        }
+
+        HorizontalLayout {
+            padding-left: 6px + root.node.depth * 16px;
+            padding-right: 10px;
+            spacing: 6px;
+
+            Rectangle {
+                width: 16px;
+                Text {
+                    text: root.node.expanded ? Glyph.chevron-down : Glyph.chevron-right;
+                    font-family: Theme.icons;
+                    font-size: 9px;
+                    color: chev.has-hover ? Theme.text : Theme.muted;
+                    visible: root.node.expandable;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+                chev := TouchArea {
+                    enabled: root.node.expandable;
+                    clicked => { root.toggle(); }
+                }
+            }
+            if root.node.depth == 0 : Rectangle {
+                width: 8px;
+                Rectangle {
+                    y: (parent.height - self.height) / 2;
+                    width: 8px;
+                    height: 8px;
+                    border-radius: 4px;
+                    background: Theme.cat-color(root.node.cat);
+                }
+            }
+            Text {
+                horizontal-stretch: 1;
+                text: root.node.label;
+                color: Theme.text;
+                font-weight: root.node.depth == 0 ? 600 : 400;
+                font-size: Theme.body;
+                vertical-alignment: center;
+                overflow: elide;
+            }
+            Text {
+                text: root.node.count;
+                color: root.current ? Theme.accent : Theme.muted;
+                font-size: Theme.small;
+                vertical-alignment: center;
+                horizontal-alignment: right;
+            }
+        }
+    }
+}
+
+component CategoryTree inherits Rectangle {
+    in property <[TreeNode]> nodes;
+    in property <int> current-node;
+    in property <string> caption;
+    callback node-selected(int);
+    callback node-toggled(int);
+    callback nav(int);          // -1 up, +1 down, -2 collapse, +2 expand
+
+    background: Theme.panel;
+
+    VerticalLayout {
+        Rectangle {
+            height: 34px;
+            Text {
+                x: 18px;
+                text: root.caption;
+                color: Theme.muted;
+                font-size: 11px;
+                font-weight: 600;
+                letter-spacing: 0.8px;
+                vertical-alignment: center;
+            }
+        }
+        Rectangle {
+            vertical-stretch: 1;
+            keys := FocusScope {
+                key-pressed(e) => {
+                    if e.text == Key.UpArrow { root.nav(-1); return accept; }
+                    if e.text == Key.DownArrow { root.nav(1); return accept; }
+                    if e.text == Key.LeftArrow { root.nav(-2); return accept; }
+                    if e.text == Key.RightArrow { root.nav(2); return accept; }
+                    reject
+                }
+                flick := Flickable {
+                    content-height: col.preferred-height;
+                    col := VerticalLayout {
+                        alignment: start;
+                        padding-bottom: 8px;
+                        for node in root.nodes : TreeRow {
+                            node: node;
+                            current: node.id == root.current-node;
+                            select => { keys.focus(); root.node-selected(node.id); }
+                            toggle => { root.node-toggled(node.id); }
+                        }
+                    }
+                }
+            }
+            ScrollThumb {
+                x: parent.width - self.width - 1px;
+                height: parent.height;
+                content-y <=> flick.content-y;
+                content-height: flick.content-height;
+                visible-height: flick.height;
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------- file list --
+
+component HeaderCell inherits Rectangle {
+    in property <string> label;
+    in property <bool> active;
+    in property <bool> ascending;
+    in property <bool> right: false;
+    callback clicked();
+    background: touch.has-hover ? Theme.hover : transparent;
+    animate background { duration: Theme.fade; }
+    accessible-role: button;
+    accessible-label: "Sort by " + root.label;
+    accessible-action-default => { root.clicked(); }
+    touch := TouchArea { clicked => { root.clicked(); } }
+    HorizontalLayout {
+        padding-left: 12px;
+        padding-right: 12px;
+        spacing: 6px;
+        alignment: root.right ? end : start;
+        Text {
+            text: root.label;
+            color: root.active ? Theme.text : Theme.muted;
+            font-size: Theme.small;
+            font-weight: 600;
+            vertical-alignment: center;
+        }
+        Text {
+            text: root.ascending ? Glyph.sort-up : Glyph.sort-down;
+            font-family: Theme.icons;
+            font-size: 8px;
+            color: Theme.accent;
+            visible: root.active;
+            vertical-alignment: center;
+        }
+    }
+}
+
+component FileList inherits Rectangle {
+    in property <[FileRow]> rows;
+    in property <int> sort-column;          // 0 name, 1 base id, 2 type, 3 size
+    in property <bool> sort-ascending;
+    in property <string> empty-text;
+    in-out property <int> current: -1;
+    in-out property <length> scroll-y <=> list.content-y;
+    out property <length> visible-height: list.visible-height;
+    callback sort-by(int);
+    callback activated(int, bool);          // row, at once (click) or after the keys rest
+
+    property <length> id-w: 92px;
+    // The Type column gives way first, so the Name column keeps name-min and a name is
+    // not elided to an ellipsis, which reads as a name still pending.
+    // The list's width comes from outside (the Shell works it out from the panes it
+    // sizes), never from this layout, which it sizes.
+    in property <length> outer-width;
+    property <length> type-w: clamp(root.outer-width - root.id-w - root.size-w - 10px - root.name-min, 96px, 176px);
+    property <length> size-w: 88px;
+    out property <length> name-min: 180px;
+    out property <length> name-w: root.outer-width - root.id-w - root.type-w - root.size-w - 10px;
+    property <int> page: max(1, floor(list.visible-height / Theme.row-h) - 1);
+
+    public function focus-list() { keys.focus(); }
+    /// Scrolls to @p y from the top (the tour's frame-time bench).
+    public function scroll-to(y: length) { list.content-y = -y; }
+    public function reveal-row(row: int) {
+        if row < 0 { return; }
+        if row * Theme.row-h < -list.content-y {
+            list.content-y = -row * Theme.row-h;
+        } else if (row + 1) * Theme.row-h > -list.content-y + list.visible-height {
+            list.content-y = -((row + 1) * Theme.row-h - list.visible-height);
+        }
+    }
+    function move-to(row: int) {
+        if root.rows.length == 0 { return; }
+        root.current = clamp(row, 0, root.rows.length - 1);
+        root.reveal-row(root.current);
+        root.activated(root.current, false);
+    }
+
+    background: Theme.bg;
+
+    VerticalLayout {
+        Rectangle {
+            height: 30px;
+            background: Theme.panel;
+            Rectangle { y: parent.height - 1px; height: 1px; background: Theme.hairline; }
+            HorizontalLayout {
+                padding-right: 10px;
+                HeaderCell { horizontal-stretch: 1; label: "Name"; active: root.sort-column == 0; ascending: root.sort-ascending; clicked => { root.sort-by(0); } }
+                HeaderCell { width: root.id-w; label: "Base ID"; right: true; active: root.sort-column == 1; ascending: root.sort-ascending; clicked => { root.sort-by(1); } }
+                HeaderCell { width: root.type-w; label: "Type"; active: root.sort-column == 2; ascending: root.sort-ascending; clicked => { root.sort-by(2); } }
+                HeaderCell { width: root.size-w; label: "Size"; right: true; active: root.sort-column == 3; ascending: root.sort-ascending; clicked => { root.sort-by(3); } }
+            }
+        }
+
+        Rectangle {
+            vertical-stretch: 1;
+            keys := FocusScope {
+                key-pressed(e) => {
+                    if e.text == Key.UpArrow { root.move-to(root.current - 1); return accept; }
+                    if e.text == Key.DownArrow { root.move-to(root.current + 1); return accept; }
+                    if e.text == Key.PageUp { root.move-to(root.current - root.page); return accept; }
+                    if e.text == Key.PageDown { root.move-to(root.current + root.page); return accept; }
+                    if e.text == Key.Home { root.move-to(0); return accept; }
+                    if e.text == Key.End { root.move-to(root.rows.length - 1); return accept; }
+                    if e.text == Key.Return { if root.current >= 0 { root.activated(root.current, true); } return accept; }
+                    reject
+                }
+
+                list := ListView {
+                    vertical-scrollbar-policy: always-off;
+                    horizontal-scrollbar-policy: always-off;
+                    accessible-label: "Files";
+
+                    for row[i] in root.rows : Rectangle {
+                        height: Theme.row-h;
+                        background: i == root.current ? Theme.selected : touch.has-hover ? Theme.hover : transparent;
+                        accessible-role: list-item;
+                        accessible-label: (row.name == "" ? "unnamed" : row.name) + ", " + row.base-id + ", " + row.type + ", " + row.size;
+                        accessible-item-selected: i == root.current;
+                        accessible-item-index: i;
+                        accessible-action-default => { touch.clicked(); }
+
+                        touch := TouchArea {
+                            clicked => {
+                                keys.focus();
+                                root.current = i;
+                                root.activated(i, true);
+                            }
+                        }
+                        Rectangle {
+                            x: 0;
+                            width: 2px;
+                            background: i == root.current ? Theme.accent : transparent;
+                        }
+                        HorizontalLayout {
+                            padding-right: 10px;
+                            Rectangle {
+                                horizontal-stretch: 1;
+                                Text {
+                                    x: 12px;
+                                    width: parent.width - 24px;
+                                    text: row.pending ? "\u{2026}" : row.guess ? "~ " + row.name : row.asset ? "\u{25C7} " + row.name : row.name;
+                                    color: row.guess || row.pending ? Theme.muted : Theme.text;
+                                    font-italic: row.guess;
+                                    font-size: Theme.body;
+                                    vertical-alignment: center;
+                                    overflow: elide;
+                                }
+                            }
+                            Rectangle {
+                                width: root.id-w;
+                                Text {
+                                    x: 0;
+                                    width: parent.width - 12px;
+                                    text: row.base-id;
+                                    color: Theme.text;
+                                    font-size: Theme.body;
+                                    horizontal-alignment: right;
+                                    vertical-alignment: center;
+                                }
+                            }
+                            HorizontalLayout {
+                                width: root.type-w;
+                                padding-left: 12px;
+                                spacing: 8px;
+                                Rectangle {
+                                    width: 6px;
+                                    Rectangle {
+                                        y: (parent.height - self.height) / 2;
+                                        width: 6px;
+                                        height: 6px;
+                                        border-radius: 3px;
+                                        background: Theme.cat-color(row.cat);
+                                    }
+                                }
+                                Text {
+                                    text: row.type;
+                                    color: Theme.muted;
+                                    font-size: Theme.body;
+                                    vertical-alignment: center;
+                                    overflow: elide;
+                                }
+                            }
+                            Rectangle {
+                                width: root.size-w;
+                                Text {
+                                    x: 0;
+                                    width: parent.width - 12px;
+                                    text: row.size;
+                                    color: Theme.muted;
+                                    font-size: Theme.body;
+                                    horizontal-alignment: right;
+                                    vertical-alignment: center;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            Text {
+                visible: root.rows.length == 0;
+                x: 24px;
+                width: parent.width - 48px;
+                text: root.empty-text;
+                color: Theme.muted;
+                font-size: Theme.body;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+                wrap: word-wrap;
+            }
+
+            ScrollThumb {
+                x: parent.width - self.width - 1px;
+                height: parent.height;
+                content-y <=> list.content-y;
+                content-height: list.content-height;
+                visible-height: list.visible-height;
+            }
+        }
+    }
+}
+
+// ------------------------------------------------------------- preview pane --
+
+component Tab inherits Rectangle {
+    in property <string> label;
+    in property <bool> current;
+    callback clicked();
+    height: 30px;
+    width: t.preferred-width + 24px;
+    accessible-role: tab;
+    accessible-label: root.label;
+    accessible-item-selected: root.current;
+    accessible-action-default => { root.clicked(); }
+    t := Text {
+        text: root.label;
+        color: root.current ? Theme.text : touch.has-hover ? Theme.text : Theme.muted;
+        font-size: Theme.body;
+        font-weight: root.current ? 600 : 400;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+    Rectangle {
+        y: parent.height - 2px;
+        height: 2px;
+        x: 8px;
+        width: parent.width - 16px;
+        border-radius: 1px;
+        background: root.current ? Theme.accent : transparent;
+        animate background { duration: Theme.fade; }
+    }
+    touch := TouchArea { clicked => { root.clicked(); } }
+}
+
+component PreviewPane inherits Rectangle {
+    in property <bool> has-entry;
+    in property <string> title;
+    in property <bool> title-guess;
+    in property <bool> title-asset;
+    in property <string> ids;
+    in property <string> badge;
+    in property <int> badge-cat;
+    in property <string> viewer;
+    in property <string> summary;
+    in property <[Action]> actions;
+    in property <int> tab;
+    in property <string> empty-text;
+    // The viewer chrome (viewer.slint): which viewer is on show, every control's
+    // state, the inspector's sections, the image's mips and the map's figures.
+    in property <int> kind;   // 0 other, 1 model, 2 image, 3 audio, 4 video, 5 map, 6 animation clips, 7 animation graph,
+                              // 20 image (the shell's viewer), 21 text (the shell's viewer)
+                              // 40 voice bank index, 41 sound script (audio.slint)
+                              // 42 cinematic timeline (cinematic.slint), 43 material (amat_view.slint)
+                              // 50 animation sequences, 51 emotes, 52 bone scales (anim_docs.slint)
+                              // 53 web browser file (web.slint)
+                              // 60 Game Content Portal, 61 content XML (portal.slint)
+                              // 62 composite data (composite.slint)
+    in property <[ControlItem]> controls;
+    in property <[InfoSection]> info;
+    in property <string> mips;
+    in property <[StatTile]> map-tiles;
+    in property <string> map-summary;
+    in-out property <bool> side-open: true;
+    in-out property <int> side-tab: 0;   // 0 Inspect (models), 1 Details
+    callback action(string, length, length);
+    callback tab-selected(int);
+    callback control-click(int);
+    callback control-set(int, int, bool);
+    callback choice-open(int, length, length);
+    callback info-toggle(int);
+    callback info-copy(int);
+    callback info-copy-all();
+    // The chrome applies to the Preview tab; Structure, Hex and Raw are classic text.
+    property <int> view: root.has-entry && root.tab == 0 ? root.kind : 0;
+    // The animation viewers (anim.slint): a clip's host model is the native surface.
+    property <bool> anim: root.view == 6 || root.view == 7;
+    property <length> side-w: root.anim ? 360px : 300px;
+    // A map shows the shell's card, so the native pane has no room then; nor has an
+    // animation without a model to play on.
+    // The audio documents (audio.slint) take the whole body as well.
+    property <bool> audio-doc: root.view == 40 || root.view == 41;
+    // So do the animation document cards (anim_docs.slint).
+    property <bool> anim-doc: root.view >= 50 && root.view <= 52;
+    property <bool> portal-doc: root.view == 60 || root.view == 61;
+    property <bool> cine-doc: root.view == 42;   // the cinematic timeline (cinematic.slint), likewise
+    out property <bool> host-shown: root.has-entry && root.view != 5 && root.view != 20 && root.view != 21 && !root.audio-doc &&
+                                    !root.anim-doc && !root.portal-doc && !root.cine-doc && root.view != 62 &&
+                                    root.view != 53 && root.view != 43 &&
+                                    (!root.anim || AnimView.has-host);
+    // Where the classic viewer surface goes, in window coordinates (logical px).
+    out property <length> host-x: host.absolute-position.x;
+    out property <length> host-y: host.absolute-position.y;
+    out property <length> host-w: host.width;
+    out property <length> host-h: host.height;
+
+    background: Theme.panel;
+
+    VerticalLayout {
+        // Header: name, type badge, ids; the viewer, its actions and the tabs.
+        Rectangle {
+            height: hdr.preferred-height;
+            Rectangle { y: parent.height - 1px; height: 1px; background: Theme.hairline; }
+            hdr := VerticalLayout {
+                padding-left: 18px;
+                padding-right: 14px;
+                padding-top: 12px;
+                spacing: 4px;
+                HorizontalLayout {
+                    spacing: 10px;
+                    Text {
+                        horizontal-stretch: 1;
+                        text: !root.has-entry ? "Nothing selected" : root.title == "" ? "Unnamed entry" : (root.title-guess ? "~ " + root.title : root.title-asset ? "\u{25C7} " + root.title : root.title);
+                        color: !root.has-entry || root.title == "" || root.title-guess ? Theme.muted : Theme.text;
+                        font-size: Theme.title;
+                        font-weight: 600;
+                        font-italic: root.title-guess;
+                        vertical-alignment: center;
+                        overflow: elide;
+                    }
+                    if root.badge != "" : Badge {
+                        y: 2px;
+                        text: root.badge;
+                        cat: root.badge-cat;
+                    }
+                }
+                Text {
+                    text: root.ids;
+                    color: Theme.muted;
+                    font-size: Theme.small;
+                    overflow: elide;
+                }
+                HorizontalLayout {
+                    spacing: 4px;
+                    padding-top: 2px;
+                    Text {
+                        text: root.viewer == "" ? "" : root.viewer + (root.summary == "" ? "" : "  \u{00B7}  " + root.summary);
+                        color: Theme.accent;
+                        font-size: Theme.small;
+                        vertical-alignment: center;
+                        overflow: elide;
+                        horizontal-stretch: 1;
+                    }
+                    for a in root.actions : TextButton {
+                        text: a.label;
+                        clicked(x, y) => { root.action(a.id, x, y); }
+                    }
+                }
+                HorizontalLayout {
+                    alignment: stretch;
+                    Tab { label: "Preview"; current: root.tab == 0; clicked => { root.tab-selected(0); } }
+                    Tab { label: "Structure"; current: root.tab == 1; clicked => { root.tab-selected(1); } }
+                    Tab { label: "Hex"; current: root.tab == 2; clicked => { root.tab-selected(2); } }
+                    Tab { label: "Raw"; current: root.tab == 3; clicked => { root.tab-selected(3); } }
+                    Rectangle { horizontal-stretch: 1; }
+                    if root.has-entry : ToolButton {
+                        y: 2px;
+                        glyph: Glyph.info;
+                        text: root.side-open ? "Hide inspector" : "Inspector";
+                        checked: root.side-open;
+                        tip: "Show or hide the inspector (Ctrl+I)";
+                        clicked => { root.side-open = !root.side-open; }
+                    }
+                }
+            }
+        }
+
+        // Body: the viewer's toolbar, the native surface (covering `host` exactly),
+        // the animation strip; the inspector beside them.
+        HorizontalLayout {
+            vertical-stretch: 1;
+            VerticalLayout {
+                horizontal-stretch: 1;
+                // The toolbars clip rather than widen the column, so the inspector
+                // always keeps its width.
+                min-width: 240px;
+                if root.view == 1 : ModelToolbar {
+                    // From the pane's own width (set from outside), never the toolbar's.
+                    compact: root.width - (root.side-open ? 300px : 0px) < 600px;
+                    controls: root.controls;
+                    click(id) => { root.control-click(id); }
+                }
+                if root.view == 2 : ImageToolbar {
+                    compact: root.width - (root.side-open ? 300px : 0px) < 600px;
+                    controls: root.controls;
+                    mips: root.mips;
+                    click(id) => { root.control-click(id); }
+                    export(x, y) => { root.action("@export", x, y); }
+                }
+                if root.anim && AnimView.has-host : AnimToolbar {
+                    compact: root.width - (root.side-open ? root.side-w : 0px) < 600px;
+                    controls: root.controls;
+                    click(id) => { root.control-click(id); }
+                }
+                if root.view == 3 || root.view == 4 : MediaBar {
+                    controls: root.controls;
+                    video: root.view == 4;
+                    click(id) => { root.control-click(id); }
+                    set(id, v, f) => { root.control-set(id, v, f); }
+                    choice-open(id, x, y) => { root.choice-open(id, x, y); }
+                }
+                Rectangle {
+                    vertical-stretch: 1;
+                    host := Rectangle {
+                        background: Theme.bg;
+                    }
+                    if root.view == 5 : MapView {
+                        tiles: root.map-tiles;
+                        summary: root.map-summary;
+                        open-map-window => { root.action("go.open-in-map-window", 0, 0); }
+                    }
+                    if root.anim && !AnimView.has-host : AnimCard { }
+                    // The shell's own image viewer (image_view.slint): slot 0 of App::images.
+                    if root.view == 20 : ImageViewer {
+                        slot: 0;
+                        compact: root.width - (root.side-open ? 300px : 0px) < 640px;
+                        // Export... is in the header, as for every viewer.
+                        ToolButton {
+                            text: "Full atlas";
+                            tip: "Compose every tile of the world map atlas";
+                            visible: root.controls[Ctl.img-full-atlas].applies;
+                            width: self.visible ? self.preferred-width : 0;
+                            checked: root.controls[Ctl.img-full-atlas].checked;
+                            clicked => { root.control-click(Ctl.img-full-atlas); }
+                        }
+                    }
+                    // The shell's own text viewer (text_view.slint): slot 0 of App's TextHub.
+                    if root.view == 21 : TextViewer { slot: 0; }
+                    if root.audio-doc : AudioDocCard { }
+                    if root.anim-doc : AnimDocCard { }
+                    // Narrow: the map list goes above the map (host is the body, free of the card).
+                    if root.view == 60 : PortalCard { narrow: host.width < 820px; }
+                    if root.view == 61 : ContentXmlCard { }
+                    if root.cine-doc : CineCard { }
+                    if root.view == 62 : CompositeDocCard { }
+                    if root.view == 53 : WebDocCard { }
+                    if root.view == 43 : AmatDocCard { }
+                    empty := Text {
+                visible: !root.has-entry;
+                x: 24px;
+                width: parent.width - 48px;
+                text: root.empty-text;
+                color: Theme.muted;
+                font-size: Theme.body;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+                wrap: word-wrap;
+            }
+                }
+                if root.view == 1 && root.controls[Ctl.anim-clip].applies : AnimationStrip {
+                    controls: root.controls;
+                    click(id) => { root.control-click(id); }
+                    set(id, v, f) => { root.control-set(id, v, f); }
+                    choice-open(id, x, y) => { root.choice-open(id, x, y); }
+                }
+                if root.anim : AnimTimeline { }
+            }
+            if root.has-entry && root.side-open : Rectangle {
+                width: root.side-w;
+                background: Theme.panel;
+                Rectangle { x: 0; width: 1px; background: Theme.hairline; }
+                VerticalLayout {
+                    padding-left: 1px;
+                    // Inspect (a model's controls) and Details (the info inspector).
+                    if root.view == 1 : HorizontalLayout {
+                        padding-left: 8px;
+                        padding-top: 6px;
+                        height: 36px;
+                        alignment: start;
+                        Tab { label: "Inspect"; current: root.side-tab == 0; clicked => { root.side-tab = 0; } }
+                        Tab { label: "Details"; current: root.side-tab == 1; clicked => { root.side-tab = 1; } }
+                    }
+                    if root.anim : HorizontalLayout {
+                        padding-left: 8px;
+                        padding-top: 6px;
+                        height: 36px;
+                        alignment: start;
+                        Tab { label: root.view == 6 ? "Clips" : "Graph"; current: AnimView.side-tab == 0; clicked => { AnimView.side-tab = 0; } }
+                        Tab { label: "Inspect"; current: AnimView.side-tab == 1; clicked => { AnimView.side-tab = 1; } }
+                        Tab { label: "Details"; current: AnimView.side-tab == 2; clicked => { AnimView.side-tab = 2; } }
+                    }
+                    if root.anim && AnimView.side-tab == 0 : AnimSide { vertical-stretch: 1; }
+                    if (root.view == 1 && root.side-tab == 0) || (root.anim && AnimView.side-tab == 1) : InspectPanel {
+                        vertical-stretch: 1;
+                        controls: root.controls;
+                        click(id) => { root.control-click(id); }
+                        set(id, v, f) => { root.control-set(id, v, f); }
+                        choice-open(id, x, y) => { root.choice-open(id, x, y); }
+                    }
+                    if (!root.anim && (root.view != 1 || root.side-tab == 1)) || (root.anim && AnimView.side-tab == 2) : InfoInspector {
+                        vertical-stretch: 1;
+                        sections: root.info;
+                        toggle(i) => { root.info-toggle(i); }
+                        copy(i) => { root.info-copy(i); }
+                        copy-all => { root.info-copy-all(); }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// --------------------------------------------------------------- status bar --
+
+component StatusBar inherits Rectangle {
+    in property <string> counts;
+    in property <string> selection;
+    in property <string> task;
+    in property <float> progress;
+    in property <bool> busy;
+    in property <string> badge;
+    in property <string> renderer;
+    callback badge-clicked();
+
+    height: 28px;
+    background: Theme.panel;
+    Rectangle { y: 0; height: 1px; background: Theme.hairline; }
+    HorizontalLayout {
+        padding-left: 14px;
+        padding-right: 8px;
+        spacing: 14px;
+        Text { text: root.counts; color: Theme.muted; font-size: Theme.small; vertical-alignment: center; }
+        Rectangle { width: 1px; background: Theme.hairline; height: 14px; y: 7px; }
+        Text { width: 220px; text: root.selection; color: Theme.muted; font-size: Theme.small; vertical-alignment: center; overflow: elide; }
+        Rectangle { width: 1px; background: Theme.hairline; height: 14px; y: 7px; }
+        Text { horizontal-stretch: 1; text: root.task; color: root.busy ? Theme.text : Theme.muted; font-size: Theme.small; vertical-alignment: center; overflow: elide; }
+        ProgressBar { y: 12px; visible: root.busy; progress: root.progress; }
+        // Which Slint renderer draws the window (GPU, or the software fallback).
+        Text { text: root.renderer; color: Theme.muted; font-size: Theme.small; vertical-alignment: center; }
+        if root.badge != "" : Rectangle {
+            y: 4px;
+            height: 20px;
+            width: bt.preferred-width + 16px;
+            border-radius: 10px;
+            background: bta.has-hover ? Theme.raised : transparent;
+            border-width: 1px;
+            border-color: Theme.hairline;
+            accessible-role: button;
+            accessible-label: "Data status: " + root.badge;
+            accessible-action-default => { root.badge-clicked(); }
+            bt := Text { text: root.badge; color: Theme.muted; font-size: Theme.small; horizontal-alignment: center; vertical-alignment: center; }
+            bta := TouchArea { clicked => { root.badge-clicked(); } }
+        }
+    }
+}
+
+// ---------------------------------------------------------------- overlays --
+
+component Card inherits Rectangle {
+    border-radius: Theme.radius;
+    background: Theme.raised;
+    border-width: 1px;
+    border-color: Theme.hairline;
+    drop-shadow-blur: 24px;
+    drop-shadow-color: #0009;
+}
+
+component Palette inherits Rectangle {
+    in property <[PaletteItem]> items;
+    in-out property <string> query;
+    in-out property <int> current: 0;
+    callback edited(string);
+    callback run(string);
+    callback close();
+    public function focus-input() { input.focus(); }
+
+    Card {
+        x: (parent.width - self.width) / 2;
+        y: 90px;
+        width: min(620px, parent.width - 40px);
+        height: min(460px, parent.height - 140px);
+        TouchArea { }   // clicks inside do not close
+        VerticalLayout {
+            padding: 10px;
+            spacing: 6px;
+            Rectangle {
+                height: 34px;
+                border-radius: Theme.radius;
+                background: Theme.bg;
+                border-width: 1px;
+                border-color: Theme.accent;
+                input := TextInput {
+                    x: 12px;
+                    width: parent.width - 24px;
+                    height: parent.height;
+                    text <=> root.query;
+                    color: Theme.text;
+                    font-size: Theme.body;
+                    vertical-alignment: center;
+                    accessible-role: text-input;
+                    accessible-label: "Command";
+                    edited => { root.current = 0; root.edited(self.text); }
+                    key-pressed(e) => {
+                        if e.text == Key.Escape { root.close(); return accept; }
+                        if e.text == Key.UpArrow { root.current = max(0, root.current - 1); return accept; }
+                        if e.text == Key.DownArrow { root.current = min(root.items.length - 1, root.current + 1); return accept; }
+                        if e.text == Key.Return {
+                            if root.current >= 0 && root.current < root.items.length { root.run(root.items[root.current].id); }
+                            return accept;
+                        }
+                        reject
+                    }
+                }
+                Text {
+                    x: 12px;
+                    height: parent.height;
+                    visible: root.query == "";
+                    text: "Type a command: open, export, map, particle, gallery, theme...";
+                    color: Theme.muted;
+                    font-size: Theme.body;
+                    vertical-alignment: center;
+                }
+            }
+            Rectangle {
+                vertical-stretch: 1;
+                flick := Flickable {
+                    content-height: col.preferred-height;
+                    col := VerticalLayout {
+                        alignment: start;
+                        for it[i] in root.items : Rectangle {
+                            height: 30px;
+                            border-radius: 4px;
+                            background: i == root.current ? Theme.selected : ta.has-hover ? Theme.hover : transparent;
+                            accessible-role: list-item;
+                            accessible-label: it.title;
+                            accessible-action-default => { root.run(it.id); }
+                            ta := TouchArea { clicked => { root.run(it.id); } }
+                            HorizontalLayout {
+                                padding-left: 10px;
+                                padding-right: 10px;
+                                spacing: 10px;
+                                Text { width: 52px; text: it.menu; color: Theme.muted; font-size: Theme.small; vertical-alignment: center; }
+                                Text { horizontal-stretch: 1; text: it.title; color: Theme.text; font-size: Theme.body; vertical-alignment: center; overflow: elide; }
+                                Text { text: it.shortcut; color: Theme.muted; font-size: Theme.small; vertical-alignment: center; }
+                            }
+                        }
+                    }
+                }
+                ScrollThumb {
+                    x: parent.width - self.width;
+                    height: parent.height;
+                    content-y <=> flick.content-y;
+                    content-height: flick.content-height;
+                    visible-height: flick.height;
+                }
+            }
+        }
+    }
+}
+
+// ------------------------------------------------------------------- window --
+
+export component Shell inherits Window {
+    title: "castlemist";
+    preferred-width: 1600px;
+    preferred-height: 940px;
+    min-width: 1000px;
+    min-height: 560px;
+    background: Theme.bg;
+    default-font-family: Theme.font;
+    default-font-size: Theme.body;
+
+    // Top bar
+    in property <bool> can-back;
+    in property <bool> can-forward;
+    in-out property <string> search-text;
+    in property <[FilterChip]> filters;
+    callback search-edited(string);
+    callback go-back();
+    callback go-forward();
+    callback menu-requested(int, length, length);
+    callback filter-requested(int, length, length);
+
+    // Tree
+    in property <[TreeNode]> nodes;
+    in property <int> current-node: 0;
+    in property <string> tree-caption: "CATEGORIES";
+    callback node-selected(int);
+    callback node-toggled(int);
+    callback tree-nav(int);
+
+    // List
+    in property <[FileRow]> rows;
+    in property <int> sort-column: 1;
+    in property <bool> sort-ascending: true;
+    in property <string> empty-text: "Open a Gw2.dat (File > Open .dat..., Ctrl+O) to browse it.";
+    in-out property <int> current-row: -1;
+    in-out property <length> list-scroll-y;
+    out property <length> list-visible-height: list.visible-height;
+    out property <length> list-name-width: list.name-w;
+    callback sort-by(int);
+    callback row-activated(int, bool);
+
+    // Preview
+    in property <bool> has-entry;
+    in property <string> preview-title;
+    in property <bool> preview-title-guess;
+    in property <bool> preview-title-asset;
+    in property <string> preview-ids;
+    in property <string> preview-badge;
+    in property <int> preview-badge-cat;
+    in property <string> preview-viewer;
+    in property <string> preview-summary;
+    in property <[Action]> preview-actions;
+    in property <int> preview-tab;
+    in property <string> preview-empty: "Select a file to preview it.";
+    callback preview-action(string, length, length);
+    callback tab-selected(int);
+    in property <int> view-kind;
+    in property <[ControlItem]> controls;
+    in property <[InfoSection]> info-sections;
+    in property <string> image-mips;
+    in property <[StatTile]> map-tiles;
+    in property <string> map-summary;
+    in-out property <bool> inspector-open: true;
+    in-out property <int> inspector-tab: 0;
+    callback control-click(int);
+    callback control-set(int, int, bool);
+    callback choice-open(int, length, length);
+    callback info-toggle(int);
+    callback info-copy(int);
+    callback info-copy-all();
+    out property <bool> host-shown: preview.host-shown;
+    out property <length> host-x: preview.host-x;
+    out property <length> host-y: preview.host-y;
+    out property <length> host-w: preview.host-w;
+    out property <length> host-h: preview.host-h;
+    out property <bool> overlay-open: root.palette-open || root.about-open || root.shortcuts-open || Cli.reference-open || Cli.form-open || Cli.bar-open;
+    // Only the command bar's list is open: the top bar stays clear of the scrim.
+    property <bool> bar-alone: Cli.bar-open && !(root.palette-open || root.about-open || root.shortcuts-open || Cli.reference-open || Cli.form-open);
+
+    // Status
+    in property <string> status-counts;
+    in property <string> status-selection;
+    in property <string> status-task;
+    in property <float> status-progress: -1;
+    in property <bool> status-busy;
+    in property <string> status-badge;
+    in property <string> status-renderer;
+    callback badge-clicked();
+
+    // Overlays
+    in-out property <bool> palette-open;
+    in-out property <string> palette-query;
+    in-out property <int> palette-current;
+    in property <[PaletteItem]> palette-items;
+    callback palette-edited(string);
+    callback palette-run(string);
+    in-out property <bool> about-open;
+    in property <string> about-version;
+    in-out property <bool> shortcuts-open;
+    in property <[PaletteItem]> shortcut-items;
+
+    // Keys the focused Slint element did not take: C++ looks the chord up in the
+    // command table (shell_commands.h, command_for_chord).
+    callback chord(bool, bool, bool, string) -> bool;
+
+    // Layout
+    in-out property <length> tree-width: 260px;
+    in-out property <length> preview-width: 760px;
+    property <length> tree-drag-start;
+    property <length> preview-drag-start;
+
+    public function ensure-row-visible(row: int) { list.reveal-row(row); }
+    public function scroll-list-to(y: length) { list.scroll-to(y); }
+    public function focus-list() { list.focus-list(); }
+    public function focus-search() { top.focus-search(); }
+    public function focus-palette() { pal.focus-input(); }
+    public function focus-search-at(offset: int) { top.focus-search-at(offset); }
+    public function focus-cli-reference() { cli-reference.focus-input(); }
+    public function focus-cli-form() { cli-form.focus-first(); }
+    public function focus-cli-output() { cli-output.focus-rows(); }
+    function close-overlays() {
+        root.palette-open = false;
+        root.about-open = false;
+        root.shortcuts-open = false;
+        if Cli.form-open {
+            Cli.form-cancel();
+        } else {
+            Cli.reference-open = false;
+        }
+        if Cli.bar-open { root.search-text = ""; root.search-edited(""); }
+    }
+
+    forward-focus: shortcuts;
+    shortcuts := FocusScope {
+        key-pressed(e) => {
+            if e.text == Key.Escape && root.overlay-open {
+                root.close-overlays();
+                return accept;
+            }
+            if e.text == Key.LeftArrow { return root.chord(e.modifiers.control, e.modifiers.shift, e.modifiers.alt, "Left") ? accept : reject; }
+            if e.text == Key.RightArrow { return root.chord(e.modifiers.control, e.modifiers.shift, e.modifiers.alt, "Right") ? accept : reject; }
+            if e.text == Key.F1 { return root.chord(e.modifiers.control, e.modifiers.shift, e.modifiers.alt, "F1") ? accept : reject; }
+            if e.modifiers.control || e.modifiers.alt { return root.chord(e.modifiers.control, e.modifiers.shift, e.modifiers.alt, e.text) ? accept : reject; }
+            reject
+        }
+
+        VerticalLayout {
+            top := TopBar {
+                can-back: root.can-back;
+                can-forward: root.can-forward;
+                search-text <=> root.search-text;
+                filters: root.filters;
+                search-edited(t) => { root.search-edited(t); }
+                go-back => { root.go-back(); }
+                go-forward => { root.go-forward(); }
+                menu-requested(i, x, y) => { root.menu-requested(i, x, y); }
+                filter-requested(i, x, y) => { root.filter-requested(i, x, y); }
+                open-palette => { root.palette-open = true; root.palette-edited(""); pal.focus-input(); }
+            }
+
+            HorizontalLayout {
+                vertical-stretch: 1;
+                CategoryTree {
+                    width: root.tree-width;
+                    nodes: root.nodes;
+                    current-node: root.current-node;
+                    caption: root.tree-caption;
+                    node-selected(id) => { root.node-selected(id); }
+                    node-toggled(id) => { root.node-toggled(id); }
+                    nav(d) => { root.tree-nav(d); }
+                }
+                Splitter {
+                    drag-started => { root.tree-drag-start = root.tree-width; }
+                    dragged(dx) => { root.tree-width = clamp(root.tree-drag-start + dx, 170px, 480px); }
+                }
+                list := FileList {
+                    horizontal-stretch: 1;
+                    min-width: 360px;
+                    // The tree, the preview and the two 7 px splitters are sized here.
+                    outer-width: max(360px, root.width - root.tree-width - root.preview-width - 14px);
+                    rows: root.rows;
+                    sort-column: root.sort-column;
+                    sort-ascending: root.sort-ascending;
+                    empty-text: root.empty-text;
+                    current <=> root.current-row;
+                    scroll-y <=> root.list-scroll-y;
+                    sort-by(c) => { root.sort-by(c); }
+                    activated(r, now) => { root.row-activated(r, now); }
+                }
+                Splitter {
+                    drag-started => { root.preview-drag-start = root.preview-width; }
+                    dragged(dx) => { root.preview-width = clamp(root.preview-drag-start - dx, 420px, root.width - root.tree-width - 380px); }
+                }
+                preview := PreviewPane {
+                    width: root.preview-width;
+                    has-entry: root.has-entry;
+                    title: root.preview-title;
+                    title-guess: root.preview-title-guess;
+                    title-asset: root.preview-title-asset;
+                    ids: root.preview-ids;
+                    badge: root.preview-badge;
+                    badge-cat: root.preview-badge-cat;
+                    viewer: root.preview-viewer;
+                    summary: root.preview-summary;
+                    actions: root.preview-actions;
+                    tab: root.preview-tab;
+                    empty-text: root.preview-empty;
+                    kind: root.view-kind;
+                    controls: root.controls;
+                    info: root.info-sections;
+                    mips: root.image-mips;
+                    map-tiles: root.map-tiles;
+                    map-summary: root.map-summary;
+                    side-open <=> root.inspector-open;
+                    side-tab <=> root.inspector-tab;
+                    action(id, x, y) => { root.preview-action(id, x, y); }
+                    tab-selected(t) => { root.tab-selected(t); }
+                    control-click(id) => { root.control-click(id); }
+                    control-set(id, v, f) => { root.control-set(id, v, f); }
+                    choice-open(id, x, y) => { root.choice-open(id, x, y); }
+                    info-toggle(i) => { root.info-toggle(i); }
+                    info-copy(i) => { root.info-copy(i); }
+                    info-copy-all => { root.info-copy-all(); }
+                }
+            }
+
+            // What the commands run from the command bar wrote (cli.slint).
+            cli-output := CliOutput { }
+
+            StatusBar {
+                counts: root.status-counts;
+                selection: root.status-selection;
+                task: root.status-task;
+                progress: root.status-progress;
+                busy: root.status-busy;
+                badge: root.status-badge;
+                renderer: root.status-renderer;
+                badge-clicked => { root.badge-clicked(); }
+            }
+        }
+    }
+
+    // The overlays. C++ hides the native preview pane while one is open
+    // (overlay-open), since nothing Slint draws can cover it.
+    if root.overlay-open : Rectangle {
+        y: root.bar-alone ? top.height : 0px;
+        height: parent.height - self.y;
+        background: Theme.scrim;
+        TouchArea {
+            clicked => { root.close-overlays(); }
+        }
+    }
+
+    pal := Palette {
+        visible: root.palette-open;
+        items: root.palette-items;
+        query <=> root.palette-query;
+        current <=> root.palette-current;
+        edited(q) => { root.palette-edited(q); }
+        run(id) => { root.palette-open = false; root.palette-run(id); }
+        close => { root.palette-open = false; }
+    }
+
+    // The command line (cli.slint): the reference page, a command's argument form
+    // and the command bar's matches under the search box.
+    cli-reference := CliReference { visible: Cli.reference-open; }
+    cli-form := CliForm { visible: Cli.form-open; }
+    if Cli.bar-open : CliBar {
+        x: max(12px, min(top.search-x, root.width - self.width - 12px));
+        y: top.height - 4px;
+        width: min(root.width - 24px, max(top.search-w, 820px));
+    }
+
+    if root.about-open : Card {
+        x: (parent.width - self.width) / 2;
+        y: 100px;
+        width: 420px;
+        height: 360px;
+        TouchArea { }
+        VerticalLayout {
+            padding: 18px;
+            spacing: 8px;
+            Text { text: "castlemist"; color: Theme.text; font-size: Theme.title; font-weight: 600; }
+            Text { text: root.about-version; color: Theme.muted; wrap: word-wrap; }
+            Text {
+                text: "Built with Slint under the Royalty-free Desktop, Mobile and Web Applications License 2.0. Slint's licence texts are in licenses/slint beside the program.";
+                color: Theme.muted;
+                wrap: word-wrap;
+            }
+            AboutSlint { }
+        }
+    }
+
+    if root.shortcuts-open : Card {
+        x: (parent.width - self.width) / 2;
+        y: 90px;
+        width: 460px;
+        height: min(520px, parent.height - 140px);
+        TouchArea { }
+        VerticalLayout {
+            padding: 16px;
+            spacing: 2px;
+            Text { text: "Keyboard shortcuts"; color: Theme.text; font-size: Theme.title; font-weight: 600; }
+            Rectangle { height: 8px; }
+            for it in root.shortcut-items : HorizontalLayout {
+                height: 24px;
+                spacing: 12px;
+                Text { horizontal-stretch: 1; text: it.title; color: Theme.text; vertical-alignment: center; overflow: elide; }
+                Text { text: it.shortcut; color: Theme.accent; vertical-alignment: center; }
+            }
+            Rectangle { vertical-stretch: 1; }
+            Text { text: "Arrows move in the tree and the list; Enter opens; Escape closes this."; color: Theme.muted; font-size: Theme.small; wrap: word-wrap; }
+        }
+    }
+}

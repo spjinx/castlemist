@@ -13,12 +13,14 @@
 #include "world_materials.h"
 
 #include <d3d11.h>
+#include <d3dcompiler.h>
 #include <wrl/client.h>
 
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <memory>
 #include <string>
 #include <vector>
@@ -1245,4 +1247,180 @@ CM_TEST(world_materials, textured_foliage_draws_and_dithers) {
     CHECK(bf == read_file(prop));
     CHECK(nh > nf * 3 / 10);
     CHECK(nh < nf * 7 / 10);
+}
+
+// ---------------------------------------------------------------------------
+// In-game: animated props on their game shaders (map-game-look-plan.md §8).
+// A synthetic skinned VS laid out like the client's variant 1 (AMAT 75863's
+// VS 9): grbones at byte 368 (from the uniform table) as 1020 float4s,
+// BLENDINDICES uint4 times 4 rows, rows 0..2 dotted with (POSITION, 1) and
+// weighted by BLENDWEIGHT, then ViewProjection.
+// ---------------------------------------------------------------------------
+
+namespace {
+
+std::vector<uint8_t> compile_hlsl(const char* src, const char* entry, const char* target) {
+    ComPtr<ID3DBlob> b, err;
+    if (FAILED(D3DCompile(src, std::strlen(src), "test", nullptr, nullptr, entry, target, 0, 0, &b, &err))) return {};
+    const uint8_t* q = static_cast<const uint8_t*>(b->GetBufferPointer());
+    return std::vector<uint8_t>(q, q + b->GetBufferSize());
+}
+
+const char* const kSkinVS =
+    "cbuffer U : register(b0) { float4x4 ViewProjection; float4 pad[19]; float4 grbones[1020]; };\n"
+    "float4 VSMain(float3 p : POSITION, uint4 bi : BLENDINDICES, float4 bw : BLENDWEIGHT) : SV_Position {\n"
+    "  float4 v = float4(p, 1.0); float3 w = 0;\n"
+    "  [unroll] for (int k = 0; k < 4; ++k) { uint b = bi[k] << 2;\n"
+    "    w += bw[k] * float3(dot(grbones[b], v), dot(grbones[b + 1], v), dot(grbones[b + 2], v)); }\n"
+    "  return mul(float4(w, 1.0), ViewProjection); }\n";
+const char* const kPlainVS =
+    "cbuffer U : register(b0) { float4x4 WorldViewProjection; };\n"
+    "float4 VSMain(float3 p : POSITION) : SV_Position { return mul(float4(p, 1.0), WorldViewProjection); }\n";
+const char* const kRedPS = "float4 PSMain(float4 pos : SV_Position) : SV_Target { return float4(1, 0, 0, 1); }\n";
+const char* const kGreenPS = "float4 PSMain(float4 pos : SV_Position) : SV_Target { return float4(0, 1, 0, 1); }\n";
+
+enum class SkinFeed { Good, Broken, None };
+
+/// rigged_cube with the jump: mesh 1 (the faces cube_camera sees) Smooth (FVF
+/// weights and groups) on a red game material whose skinned feed is @p feed,
+/// mesh 0 Rigid on a green one.
+std::shared_ptr<const ModelPreview> game_rigged_cube(SkinFeed feed) {
+    const castlemist::granny::Track jump = jump_track();
+    auto mp = std::make_shared<ModelPreview>(*rigged_cube(2, &jump));
+    mp->meshes[0].fvf = 0x70081u;
+    mp->meshes[1].fvf = 0x70087u;
+    for (uint32_t k = 0; k < 2; ++k) {
+        GameMaterial m;
+        m.index = k;
+        m.ok = true;
+        m.vsDXBC = compile_hlsl(kPlainVS, "VSMain", "vs_5_0");
+        m.psDXBC = compile_hlsl(k == 1 ? kRedPS : kGreenPS, "PSMain", "ps_5_0");
+        m.vsUniforms = {{"WorldViewProjection", 4, 0, 0, 4}};
+        if (k == 1 && feed == SkinFeed::Good) m.vsSkinDXBC = compile_hlsl(kSkinVS, "VSMain", "vs_5_0");
+        if (k == 1 && feed == SkinFeed::Broken) m.vsSkinDXBC = {1, 2, 3, 4};
+        if (k == 1 && feed != SkinFeed::None)
+            m.vsSkinUniforms = {{"ViewProjection", 4, 0, 0, 4}, {"grbones", 4, 0, 368, 1020}};
+        mp->gameMaterials.push_back(std::move(m));
+    }
+    return mp;
+}
+
+/// Pixels of @p bmp near pure red (@p green false) or pure green.
+long pure_pixels(const std::vector<uint8_t>& bmp, bool green) {
+    long n = 0;
+    for (size_t i = 54; i + 2 < bmp.size(); i += 3) {
+        const int b = bmp[i], g = bmp[i + 1], r = bmp[i + 2];
+        if (green ? (g > 200 && r < 40 && b < 40) : (r > 200 && g < 40 && b < 40)) ++n;
+    }
+    return n;
+}
+
+} // namespace
+
+CM_TEST(world_materials, ingame_animated_prop_draws_on_its_skinned_game_shader) {
+    HWND wnd = hidden_window(160, 120);
+    if (!wnd) SKIP_NO_DEVICE("no window");
+    struct Closer { HWND h; ~Closer() { if (h) DestroyWindow(h); } } closer{wnd};
+    WorldView v;
+    CREATE_VIEW_OR_SKIP(v, wnd);
+    castlemist::world::WorldScene s = cube_scene();
+    s.props[0].animSequence = 463;
+    v.set_world(s);
+    auto mp = game_rigged_cube(SkinFeed::Good);
+    v.add_models({skinned_load(mp)});
+    v.add_game_materials({{0u, mp}});
+    v.set_shading(WorldShading::InGame);
+    const WorldCamera cam = cube_camera();
+    // The other side (east, north, below): the faces of the Rigid mesh 0.
+    WorldCamera back = cam;
+    back.pos[0] = 300; back.pos[1] = 120; back.pos[2] = -380;
+    back.fwd[0] = -300; back.fwd[1] = -120; back.fwd[2] = -120;
+    CHECK_EQ(v.prepare_shader(cam, 0), 0);
+    auto shot = [&](const WorldCamera& c, const char* name) {
+        v.render(c);
+        const std::string p = temp_path(name);
+        CHECK(v.save_screenshot(p.c_str()));
+        return read_file(p);
+    };
+    v.set_time(0.1);   // bind pose: both meshes where they stand
+    const std::vector<uint8_t> bindBack = shot(back, "cm_wm_game_skin_bind_back.bmp");
+    const std::vector<uint8_t> bind = shot(cam, "cm_wm_game_skin_bind.bmp");
+    CHECK_EQ(v.stats().shaderSkinned, 1);
+    CHECK_EQ(v.stats().shaderAnimated, 0);   // none back to Materials
+    CHECK_EQ(v.stats().shaderInstances, 1);
+    CHECK_EQ(v.stats().shaderSkinModelsFailed, 0);
+    CHECK_EQ(v.stats().shaderSkinModelsUnskinned, 0);
+    v.set_time(0.7);   // the child has jumped 3000 along +Y: both meshes leave the view
+    const std::vector<uint8_t> moved = shot(cam, "cm_wm_game_skin_moved.bmp");
+    const std::vector<uint8_t> movedBack = shot(back, "cm_wm_game_skin_moved_back.bmp");
+    std::printf("    ingame skinned: smooth (red) bind %ld moved %ld, rigid (green) bind %ld moved %ld px\n",
+                pure_pixels(bind, false), pure_pixels(moved, false), pure_pixels(bindBack, true),
+                pure_pixels(movedBack, true));
+    CHECK(pure_pixels(bind, false) > 100);       // Smooth: the palette reached grbones
+    CHECK(pure_pixels(bindBack, true) > 100);    // Rigid: the bone folded into World
+    CHECK_EQ(pure_pixels(moved, false), 0L);
+    CHECK_EQ(pure_pixels(movedBack, true), 0L);
+    bool named = false;
+    for (const std::string& w : v.warnings()) named = named || w.find("grbones") != std::string::npos;
+    CHECK(named);
+}
+
+CM_TEST(world_materials, ingame_animated_prop_fallbacks) {
+    // A skinned feed that cannot be built: the animated instance goes back to
+    // the Materials skinned pass (it still moves), counted and warned.
+    {
+        HWND wnd = hidden_window(160, 120);
+        if (!wnd) SKIP_NO_DEVICE("no window");
+        struct Closer { HWND h; ~Closer() { if (h) DestroyWindow(h); } } closer{wnd};
+        WorldView v;
+        CREATE_VIEW_OR_SKIP(v, wnd);
+        castlemist::world::WorldScene s = cube_scene();
+        s.props[0].animSequence = 463;
+        v.set_world(s);
+        auto mp = game_rigged_cube(SkinFeed::Broken);
+        v.add_models({skinned_load(mp)});
+        v.add_game_materials({{0u, mp}});
+        v.set_shading(WorldShading::InGame);
+        const WorldCamera cam = cube_camera();
+        v.prepare_shader(cam, 0);
+        v.set_time(0.1);
+        v.render(cam);
+        CHECK_EQ(v.stats().shaderSkinned, 0);
+        CHECK_EQ(v.stats().shaderAnimated, 1);
+        CHECK_EQ(v.stats().shaderSkinModelsFailed, 1);
+        const std::string p = temp_path("cm_wm_game_skin_failed.bmp");
+        CHECK(v.save_screenshot(p.c_str()));
+        CHECK(non_clear(read_file(p)) > 100);   // drawn, on the Materials skinned pass
+        CHECK_EQ(pure_pixels(read_file(p), false), 0L);
+        bool warned = false;
+        for (const std::string& w : v.warnings())
+            warned = warned || w.find("1 animated placement") != std::string::npos;
+        CHECK(warned);
+    }
+    // No variant 1 in the AMAT: the client draws the Smooth mesh unskinned with
+    // variant 0, so castlemist does too (bind pose).
+    {
+        HWND wnd = hidden_window(160, 120);
+        if (!wnd) SKIP_NO_DEVICE("no window");
+        struct Closer { HWND h; ~Closer() { if (h) DestroyWindow(h); } } closer{wnd};
+        WorldView v;
+        CREATE_VIEW_OR_SKIP(v, wnd);
+        castlemist::world::WorldScene s = cube_scene();
+        s.props[0].animSequence = 463;
+        v.set_world(s);
+        auto mp = game_rigged_cube(SkinFeed::None);
+        v.add_models({skinned_load(mp)});
+        v.add_game_materials({{0u, mp}});
+        v.set_shading(WorldShading::InGame);
+        const WorldCamera cam = cube_camera();
+        v.prepare_shader(cam, 0);
+        v.set_time(0.7);
+        v.render(cam);
+        CHECK_EQ(v.stats().shaderSkinned, 1);
+        CHECK_EQ(v.stats().shaderSkinModelsUnskinned, 1);
+        const std::string p = temp_path("cm_wm_game_skin_unskinned.bmp");
+        CHECK(v.save_screenshot(p.c_str()));
+        const std::vector<uint8_t> b = read_file(p);
+        CHECK(pure_pixels(b, false) > 100);   // Smooth, unskinned: still there after the jump
+    }
 }

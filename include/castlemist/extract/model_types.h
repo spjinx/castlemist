@@ -18,6 +18,19 @@
 namespace castlemist::model { struct Material; }
 namespace castlemist::extract { struct ShaderRecipe; }
 
+namespace castlemist::extract {
+
+enum class MissingTextureReason { NoSource, NotInDat, DecodeFailed, WriteFailed };
+
+/// A material's source texture slot which could not be loaded.
+struct MissingTextureSlot {
+    uint32_t fileId;
+    std::string role;
+    MissingTextureReason reason;
+};
+
+}  // namespace castlemist::extract
+
 /// @defgroup extract extract -- MFT entry to previewable payload
 /// @brief Sniffs a decompressed .dat entry and builds whatever the UI can show.
 ///
@@ -202,6 +215,7 @@ struct ModelMaterialCPU {
     int8_t atlasDiffuseUv = -1;
     int8_t atlasNormalUv = -1;
     std::vector<uint32_t> textureFileIds; ///< Every texture the material references (for the info panel).
+    std::vector<castlemist::extract::MissingTextureSlot> missingTextureSlots;
     /// @brief fileId of the material's own .amat/GRMT file (0 if none) --
     ///        Material::materialFile (gw2model.hpp). A stable, unique-per-
     ///        real-material identifier, unlike `index` (just this MODL's local
@@ -341,6 +355,12 @@ struct GameSamplerCPU {
     /// @brief The material texture slot's role: its token up to the first '_'
     ///        ("diffuse", "normal", "mask", ...). Empty for an engine-global slot.
     std::string role;
+    /// @brief The AMAT sampler's engine role (its `textureIndex` when >= 33: 33 env
+    ///        cube, 34 light buffer, 35 scene depth, 36 scene colour copy, 37 shadow
+    ///        map, 46 the water reflection target), else 0. Kept beside `global` so
+    ///        a renderer that has the real target can bind it; `global` keeps the
+    ///        stand-in for those that do not.
+    int engineRole = 0;
 };
 
 /// @brief A per-material constant written straight into the shader cbuffer.
@@ -366,6 +386,16 @@ struct GameMaterial {
     std::vector<GameSamplerCPU> samplers;      ///< Resolved texture bindings.
     std::vector<GameConstOverride> vsConsts;   ///< Material constants for the vertex cbuffer.
     std::vector<GameConstOverride> psConsts;   ///< Material constants for the pixel cbuffer.
+    /// @brief The same effect's GPU-skinned vertex shader (AmatSet::skinVsIndex:
+    ///        variant id 1, which reads the `grbones` palette), for a mesh that
+    ///        carries weights and indices. Empty when the effect has none (the
+    ///        client then draws such a mesh with `vsDXBC`, unskinned). Its
+    ///        uniform table differs from `vsUniforms` (it declares `View` and
+    ///        `grbones`), so it has its own constants.
+    std::vector<uint8_t> vsSkinDXBC;
+    std::vector<GameShaderUniform> vsSkinUniforms;
+    uint32_t vsSkinConstBuf = 0;
+    std::vector<GameConstOverride> vsSkinConsts;
     uint64_t renderState = 0;           ///< bgfx 64-bit state word (blend / depth write).
     /// @brief The picked effect's `shaderPassFlags`.
     ///
@@ -623,6 +653,7 @@ struct ModelPreview {
     /// @brief `ModelFileData.soundScript`: the AMSP sound script fileId (0 = none).
     uint32_t soundScript = 0;
     bool hasLodOverride = false;              ///< The MODL version has the field.
+    uint32_t sourceFileId = 0;                ///< Set when the model is loaded by file ID.
 
     /// @name Skeleton (bind pose)
     /// @{

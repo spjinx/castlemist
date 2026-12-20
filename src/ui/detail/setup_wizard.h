@@ -115,6 +115,7 @@ enum class State {
     Done,
     Missing,
     Stale,
+    Optional,  ///< not done, but nothing needs it (step 4's game names): neutral, never blocks
     Running,
     Failed,
 };
@@ -186,7 +187,8 @@ struct AutoNext {
 };
 
 /// Steps in order: Done ones are passed, the first Missing or Stale one runs if it can
-/// and was not already tried in this run (@p tried), else the run stops there. A
+/// and was not already tried in this run (@p tried), else the run stops there. An
+/// Optional one runs once if it can and is passed otherwise. A
 /// running or still-checking step, or @p settling (Data status has not re-checked
 /// since a step ended), means wait.
 AutoNext next_auto_step(const std::array<StepView, kStepCount>& views, const std::array<bool, kStepCount>& tried,

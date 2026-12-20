@@ -18,6 +18,7 @@
 
 #include "castlemist/character/manifest.h"
 #include "castlemist/extract/model_types.h"
+#include "castlemist/exportgltf/texture_issues.h"
 #include "castlemist/ripper/animator.h"
 #include "castlemist/ripper/atlas.h"
 #include "castlemist/ripper/avatar_manifest.h"
@@ -122,6 +123,7 @@ struct AssemblyPart {
 };
 
 struct AssemblyReport {
+    std::vector<exportgltf::TextureIssue> missingTextures;
     bool ok = false;
     std::string error;
     std::vector<AssemblyPart> parts;

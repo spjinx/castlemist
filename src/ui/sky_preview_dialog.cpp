@@ -4,9 +4,11 @@
 ///        skirt) before the folder is written.
 
 #include "detail/app_state.h"
+#include "detail/popup_host.h"
 
 #include <algorithm>
 #include <cmath>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -40,6 +42,31 @@ PreviewUi* g_sp = nullptr;
 // Remembered between exports.
 sky::GroundOptions g_last_ground;
 
+// The browser shell's popup (no modal loop there): its state, what runs with the
+// answer, and the window that is disabled while it is open.
+std::unique_ptr<PreviewUi> g_sp_shell;
+std::function<void(bool, const sky::GroundOptions&)> g_sp_then;
+HWND g_sp_disabled = nullptr;
+uint64_t g_sp_stamp = 0;  // bumped by compose(): the shell's window takes the new picture
+static_assert(shell::sp_ctl::kBlack == ID_SP_BLACK && shell::sp_ctl::kWhite == ID_SP_WHITE &&
+              shell::sp_ctl::kSkirt == ID_SP_SKIRT && shell::sp_ctl::kFade == ID_SP_FADE &&
+              shell::sp_ctl::kExport == ID_SP_EXPORT && shell::sp_ctl::kCancel == ID_SP_CANCEL);
+
+void sp_answer_in_shell() {
+    if (!g_sp_then || !g_sp_shell) return;
+    std::function<void(bool, const sky::GroundOptions&)> then = std::move(g_sp_then);
+    g_sp_then = nullptr;
+    const bool accepted = g_sp_shell->accepted;
+    const sky::GroundOptions ground = g_sp_shell->ground;
+    if (g_sp_disabled) EnableWindow(g_sp_disabled, TRUE);
+    g_sp_disabled = nullptr;
+    g_sp = nullptr;
+    g_sp_shell.reset();
+    popup_gone(shell::Popup::SkyPreview);
+    if (accepted) g_last_ground = ground;
+    then(accepted, accepted ? ground : g_last_ground);
+}
+
 void compose() {
     PreviewUi& p = *g_sp;
     p.bgra.resize(static_cast<size_t>(kPrevW) * kPrevH * 4);
@@ -58,6 +85,7 @@ void compose() {
             p.bgra[i + 3] = 255;
         }
     }
+    ++g_sp_stamp;
 }
 
 void refresh() {
@@ -116,28 +144,38 @@ LRESULT CALLBACK PreviewProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) 
         return 0;
     case WM_DESTROY:
         if (g_sp) g_sp->done = true;
+        // No loop is waiting in the shell: the answer goes out on the next turn.
+        if (g_sp_then) post_popup_call(sp_answer_in_shell);
         return 0;
     }
     return DefWindowProcW(hwnd, msg, wparam, lparam);
 }
 
-} // namespace
-
-bool run_sky_ground_preview(HWND owner, const sky::SkyInputs& in, sky::GroundOptions& ground) {
-    // The first mode that bakes: that is what the preview shows.
+// The preview's picture for @p in into @p ui: the first mode that bakes, which is
+// what the preview shows (@p mode). False when nothing will be baked.
+bool sp_prepare(const sky::SkyInputs& in, PreviewUi& ui, size_t& mode) {
     const auto& s = in.sky;
-    size_t mode = s.modes.size();
+    mode = s.modes.size();
     sky::BakeResult bake;
     for (size_t j = 0; j < s.modes.size() && mode == s.modes.size(); ++j) {
         if (!s.modes[j].hasPanorama()) continue;
         bake = sky::make_sky_sampler(s, j, in.textures, &in.stars);
         if (bake.ok) mode = j;
     }
-    if (mode == s.modes.size()) {   // nothing will be baked: nothing to preview
-        ground = g_last_ground;
-        return true;
+    if (mode == s.modes.size()) return false;
+    ui.ground = g_last_ground;
+    {
+        HCURSOR old = SetCursor(LoadCursorW(nullptr, IDC_WAIT));
+        ui.raw = sky::render_equirect(bake.radiance, kPrevW, kPrevH);
+        SetCursor(old);
     }
+    ui.rowY.resize(kPrevH);
+    for (int y = 0; y < kPrevH; ++y) ui.rowY[y] = std::cos((y + 0.5f) / kPrevH * kPi);   // as render_equirect
+    return true;
+}
 
+// The window and its controls for @p ui (g_sp must already point at it), not shown yet.
+bool sp_create(HWND owner, PreviewUi& ui, size_t mode) {
     static bool registered = false;
     if (!registered) {
         WNDCLASSW wc{};
@@ -150,27 +188,12 @@ bool run_sky_ground_preview(HWND owner, const sky::SkyInputs& in, sky::GroundOpt
         registered = true;
     }
 
-    PreviewUi ui;
-    ui.ground = g_last_ground;
-    {
-        HCURSOR old = SetCursor(LoadCursorW(nullptr, IDC_WAIT));
-        ui.raw = sky::render_equirect(bake.radiance, kPrevW, kPrevH);
-        SetCursor(old);
-    }
-    ui.rowY.resize(kPrevH);
-    for (int y = 0; y < kPrevH; ++y) ui.rowY[y] = std::cos((y + 0.5f) / kPrevH * kPi);   // as render_equirect
-    g_sp = &ui;
-
     const int W = kPrevW + 36, H = kPrevH + 170;
     const std::wstring title = L"Skybox below the horizon - preview: " + utf8_to_wide(sky::mode_name(mode));
     ui.wnd = CreateWindowExW(WS_EX_DLGMODALFRAME, L"Gw2SkyPreviewWnd", title.c_str(),
                              WS_POPUP | WS_CAPTION | WS_SYSMENU, CW_USEDEFAULT, CW_USEDEFAULT, W, H, owner, nullptr,
                              g_hinstance, nullptr);
-    if (!ui.wnd) {
-        g_sp = nullptr;
-        ground = g_last_ground;
-        return true;
-    }
+    if (!ui.wnd) return false;
     HFONT font = reinterpret_cast<HFONT>(GetStockObject(DEFAULT_GUI_FONT));
     auto mk = [&](const wchar_t* cls, const wchar_t* txt, DWORD style, int x, int y, int w, int h, UINT_PTR id) {
         HWND c = CreateWindowExW(0, cls, txt, WS_CHILD | WS_VISIBLE | style, x, y, w, h, ui.wnd,
@@ -197,6 +220,50 @@ bool run_sky_ground_preview(HWND owner, const sky::SkyInputs& in, sky::GroundOpt
     mk(L"BUTTON", L"Export", BS_DEFPUSHBUTTON | WS_TABSTOP | WS_GROUP, W - 206, H - 72, 90, 28, ID_SP_EXPORT);
     mk(L"BUTTON", L"Cancel", BS_PUSHBUTTON | WS_TABSTOP, W - 108, H - 72, 80, 28, ID_SP_CANCEL);
     refresh();
+    return true;
+}
+
+} // namespace
+
+void begin_sky_ground_preview(HWND owner, const sky::SkyInputs& in,
+                              std::function<void(bool, const sky::GroundOptions&)> then) {
+    auto ui = std::make_unique<PreviewUi>();
+    size_t mode = 0;
+    if (g_sp || !sp_prepare(in, *ui, mode)) {   // nothing will be baked: nothing to preview
+        then(true, g_last_ground);
+        return;
+    }
+    g_sp = ui.get();
+    if (!sp_create(owner, *ui, mode)) {
+        g_sp = nullptr;
+        then(true, g_last_ground);
+        return;
+    }
+    g_sp_shell = std::move(ui);
+    g_sp_then = std::move(then);
+    // Modal, as the classic window is: the shell's main window takes no input until it is answered.
+    g_sp_disabled = GetAncestor(owner, GA_ROOT);
+    if (!present_in_shell(shell::Popup::SkyPreview, g_sp->wnd)) {
+        g_sp_disabled = nullptr;
+        DestroyWindow(g_sp->wnd);  // no shell after all: answered as cancelled
+        return;
+    }
+    if (g_sp_disabled) EnableWindow(g_sp_disabled, FALSE);
+}
+
+bool run_sky_ground_preview(HWND owner, const sky::SkyInputs& in, sky::GroundOptions& ground) {
+    PreviewUi ui;
+    size_t mode = 0;
+    if (!sp_prepare(in, ui, mode)) {   // nothing will be baked: nothing to preview
+        ground = g_last_ground;
+        return true;
+    }
+    g_sp = &ui;
+    if (!sp_create(owner, ui, mode)) {
+        g_sp = nullptr;
+        ground = g_last_ground;
+        return true;
+    }
 
     EnableWindow(owner, FALSE);
     ShowWindow(ui.wnd, SW_SHOW);
@@ -217,5 +284,34 @@ bool run_sky_ground_preview(HWND owner, const sky::SkyInputs& in, sky::GroundOpt
     }
     return ui.accepted;
 }
+
+namespace shell {
+
+uint64_t sky_preview_stamp() { return g_sp_stamp; }
+
+PopupImage sky_preview_image() {
+    PopupImage img;
+    if (!g_sp || g_sp->bgra.size() != static_cast<size_t>(kPrevW) * kPrevH * 4) return img;
+    img.width = kPrevW;
+    img.height = kPrevH;
+    img.rgba.resize(g_sp->bgra.size());
+    for (size_t i = 0; i < img.rgba.size(); i += 4) {
+        img.rgba[i] = g_sp->bgra[i + 2];
+        img.rgba[i + 1] = g_sp->bgra[i + 1];
+        img.rgba[i + 2] = g_sp->bgra[i];
+        img.rgba[i + 3] = 255;
+    }
+    // The horizon guide, as the classic window's dotted red line.
+    uint8_t* row = &img.rgba[static_cast<size_t>(kPrevH / 2) * kPrevW * 4];
+    for (int x = 0; x < kPrevW; ++x) {
+        if ((x / 3) % 2) continue;
+        row[x * 4] = 255;
+        row[x * 4 + 1] = 64;
+        row[x * 4 + 2] = 64;
+    }
+    return img;
+}
+
+} // namespace shell
 
 } // namespace castlemist::ui

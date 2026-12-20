@@ -9,6 +9,7 @@
 // scrolling list of replies). The Mad Spirits look like GW2's challenge motes: a blue fire orb (particles
 // on the GW2 fire shader, recoloured; the spirit's own effect is not identified).
 
+#if CASTLEMIST_UGUI   // 2026-12-19: needs Unity UI (com.unity.ugui); without it this file is left out so the package still compiles
 using System;
 using System.Collections.Generic;
 using System.Linq;
@@ -626,3 +627,4 @@ namespace Castlemist
         }
     }
 }
+#endif

@@ -16,9 +16,9 @@
 namespace castlemist::ui {
 
 ExtractedEntry& active_audio_entry() {
-    if (g_app->has_loaded_entry && g_app->current_entry.kind == PreviewKind::Content && g_app->content_sub_loaded)
+    if (g_app->has_loaded_entry && g_app->current_entry().kind == PreviewKind::Content && g_app->content_sub_loaded)
         return g_app->content_sub;
-    return g_app->current_entry;
+    return g_app->current_entry();
 }
 
 int audio_selected_index() {

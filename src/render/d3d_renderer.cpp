@@ -1,4 +1,5 @@
 #include "castlemist/render/d3d_renderer.h"
+#include "castlemist/render/texture_span.h"
 
 #include <algorithm>
 #include <cstring>
@@ -305,7 +306,8 @@ bool on_resize(int width, int height) {
     return true;
 }
 
-void set_texture(uint32_t dxgi_format, uint32_t width, uint32_t height, uint32_t sys_mem_pitch, const uint8_t* data) {
+void set_texture(uint32_t dxgi_format, uint32_t width, uint32_t height, uint32_t sys_mem_pitch, const uint8_t* data,
+                 size_t data_size) {
     g_texture_view.Reset();
     g_has_texture = false;
     // A still image replaces any video streaming surface that was up.
@@ -314,6 +316,10 @@ void set_texture(uint32_t dxgi_format, uint32_t width, uint32_t height, uint32_t
     g_video_height = 0;
 
     if (!g_device || data == nullptr || width == 0 || height == 0) {
+        return;
+    }
+    // The driver reads as far as the size and pitch say, whatever the buffer holds.
+    if (!texture_span_fits(dxgi_format, width, height, sys_mem_pitch, data_size)) {
         return;
     }
 

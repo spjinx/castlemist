@@ -12,6 +12,7 @@
 // Boatmaster", beside the NpcImporter's placed model (an NPC reimport does not remove it; run again after
 // moving him).
 
+#if CASTLEMIST_UGUI   // 2026-12-19: needs Unity UI (com.unity.ugui); without it this file is left out so the package still compiles
 using System;
 using System.Collections.Generic;
 using System.Linq;
@@ -358,3 +359,4 @@ namespace Castlemist
         }
     }
 }
+#endif
