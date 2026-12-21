@@ -6,7 +6,7 @@
 # builds and scans.
 #
 # Needs Settings > Pages > Source: GitHub Actions. Actions are pinned to full commit
-# SHAs (the release tag is in the comment), as in data-free-gate.yml.
+# SHAs (the release tag is in the comment).
 #
 # UNVALIDATED: written without a push, so it has never run on GitHub.
 
