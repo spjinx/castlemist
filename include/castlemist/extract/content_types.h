@@ -50,8 +50,7 @@ struct ContentObject {
 
 /// @brief Human label for a GW2 content type number.
 ///
-/// IDA-verified where known (e.g. `CONTENT_TYPE_MINIPET == 48`); unknown types
-/// come back as `"Type N"`.
+/// Returns nullptr for an unknown type so the caller can format "Type N".
 const char* content_type_name(uint32_t type);
 
 /// @brief True when @p s has the shape of a cntc identifier slug (`xxxxx.yyyyy`).

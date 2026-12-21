@@ -46,6 +46,8 @@ param(
     [switch]$Replace,
     # Check only: download nothing.
     [switch]$Verify,
+    # Populate just the two AVIF libraries for an existing checkout or separate AVIF root.
+    [switch]$AvifOnly,
     [switch]$WithBgfx
 )
 
@@ -136,6 +138,7 @@ Write-Host "Checking castlemist's libraries in $Dest against $LockFile"
 $bad = New-Object System.Collections.Generic.List[string]
 try {
     foreach ($lib in $lock.libraries) {
+        if ($AvifOnly -and $lib.folder -notmatch '^(libavif|dav1d)-') { continue }
         $target = Join-Path $Dest $lib.folder
         $have = Test-LockedTree $target $lib
         if ($have.matches) { Write-Host "  ok       $($lib.folder)"; continue }

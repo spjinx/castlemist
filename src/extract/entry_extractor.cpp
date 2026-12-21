@@ -323,7 +323,7 @@ ExtractedEntry decompress_raw_entry(std::vector<uint8_t> raw_bytes, uint16_t com
     } else if (starts_with_magic(result.decompressed, "DDS ")) {
         result.is_image = fill_preview_from_dds(result);
     } else if (castlemist::img::is_image(result.decompressed.data(), result.decompressed.size())) {
-        // PNG / JPEG / WebP(RIFF) / BMP / GIF via the reference libraries first
+        // PNG / JPEG / WebP(RIFF) / AVIF / BMP / GIF via the reference libraries first
         // (libjpeg-turbo, libwebp), then WIC, then stb_image -- see sdk_image.h.
         auto img = castlemist::img::decode(result.decompressed.data(), result.decompressed.size());
         if (img) {

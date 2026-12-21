@@ -33,6 +33,9 @@
 #include "castlemist/extract/model_lod_view.h"
 #include "castlemist/extract/shader_recipe.h"
 #include "castlemist/extract/content_names.h"
+#include "castlemist/extract/content_types.h"
+#include "castlemist/format/chat_link.h"
+#include "castlemist/format/content_map.h"
 #include "castlemist/format/struct_template.h"
 #include "castlemist/native/cmp_compress_method0.hpp"
 #include "castlemist/native/cmp_decompress_method0.hpp"
@@ -785,6 +788,59 @@ CM_TEST(dat, abnk_voice_3572_has_its_independently_read_boundaries) {
     CHECK_EQ(v.entry.audioLen, size_t{7728});
 }
 
+// A weapon skin's chat link resolves to its model and icon through the content map:
+// the skin object names its files by index into the root pack's shared fileRefs
+// table. After upstream castlemist 2d56a6f's test (Ridwan Hidayatullah, MIT), on this
+// repository's cmap::build. The packs are taken by fileId (the 32 cntc fileIds
+// 1282830-1282861), not by MFT row, which moves between patches. A map another test
+// in this process already built from the index's cntc rows is reused and left alone
+// (ensure_content_map in test_extract_name_guess_dat.cpp keeps its own built flag); one
+// built here is cleared again, so later tests see no map, as before.
+CM_TEST(dat, resolves_weapon_skin_links_through_shared_file_refs) {
+    Gw2Dat& dat = shared_dat();
+    namespace cmap = castlemist::cmap;
+    const bool own_map = !cmap::built();
+    // A failed CHECK, or a build that throws part way, throws; a map built (or half built)
+    // here goes either way.
+    struct ClearOwnMap {
+        bool own;
+        ~ClearOwnMap() {
+            if (own) castlemist::cmap::clear();
+        }
+    } clear_own_map{own_map};
+    if (own_map) {
+        std::vector<MftData> packs;
+        std::vector<uint32_t> file_ids;
+        // Root pack last, so a skin in an earlier pack must resolve through it after the scan.
+        for (uint32_t fid = 1282861; fid >= 1282830; --fid) {
+            const uint32_t base = get_by_base_id(dat, fid);
+            if (!base || base > dat.mft_data_list.size()) SKIP_NO_DATA("cntc fileId " + std::to_string(fid) + " is not in this Gw2.dat");
+            packs.push_back(dat.mft_data_list[base - 1]);
+            file_ids.push_back(fid);
+        }
+        cmap::build(dat.file_info.file_path, packs, file_ids, nullptr);
+    }
+    struct Example {
+        const char* link;
+        uint32_t skin, model, icon;
+    };
+    // Aurene's Fang (skin 10702) and the Assaulter's Spirit Ward shield (skin 6536).
+    for (const Example& ex : {Example{"[&Cs4pAAA=]", 10702, 2596928, 2596930},
+                              Example{"[&CogZAAA=]", 6536, 1302313, 1302314}}) {
+        const castlemist::chat::Decoded decoded = castlemist::chat::decode(ex.link);
+        CHECK(decoded.ok);
+        CHECK_EQ(decoded.primary_id, ex.skin);
+        CHECK_EQ(cmap::content_type_for_header(decoded.header), cmap::CONTENT_TYPE_SKIN);
+        const std::vector<uint32_t>& refs = cmap::resolve_all(cmap::content_type_for_header(decoded.header), decoded.primary_id);
+        CHECK_FALSE(refs.empty());
+        if (refs.empty()) continue;
+        CHECK_EQ(refs.front(), ex.model);   // skin: the model first
+        CHECK(std::find(refs.begin(), refs.end(), ex.icon) != refs.end());
+        const ExtractedEntry e = extract_entry(dat, FIXTURE_ROW(dat, ex.model, "MODL"));
+        CHECK(e.kind == PreviewKind::Model);
+    }
+}
+
 // kCntc is the first cntc by baseId in the 2026-12-04 index (32 of them ship);
 // the entry is a ~12 MB PackContent, so this is also the slowest test here.
 CM_TEST(dat, recognises_a_cntc_content_datastore) {
@@ -844,6 +900,47 @@ CM_TEST(dat, cntc_root_has_shared_type_infos_and_namespaces) {
     }
 }
 
+CM_TEST(dat, cntc_skill_parameter_labels_agree_with_target_types) {
+    namespace cs = castlemist::cschema;
+    const auto source = cs::parse_content_pack(packfile_by_file_id(1282843, "cntc"));
+    CHECK(source.has_value());
+    const auto skills = cs::get_objects_of_type(*source, 64);
+    const castlemist::core::Bytes content(source->content);
+
+    // In these skill parameters the label slot precedes the type by 16 bytes
+    // and the external pointer by 24. Find the pointer via the relocation table
+    // so the test does not depend on object offsets or string table order.
+    const auto check_target = [&](uint32_t uid, const std::wstring& label, uint32_t target_file) {
+        const auto skill = std::find_if(skills.begin(), skills.end(), [&](const auto& obj) {
+            return obj.unique_id() == uid;
+        });
+        CHECK(skill != skills.end());
+        const auto ref = std::find_if(source->external_offsets.begin(), source->external_offsets.end(),
+            [&](const auto& fixup) {
+                const size_t at = fixup.reloc_offset;
+                if (at < size_t(skill->begin) + 24 || at + 4 > skill->end) return false;
+                const auto slot = content.u32(at - 24);
+                return slot < source->strings.size() && source->strings[slot] == label;
+            });
+        CHECK(ref != source->external_offsets.end());
+        // The fixture's cntc fileIds are contiguous starting at the root.
+        CHECK_EQ(ref->target_file_index, target_file - cs::CONTENT_ROOT_FILE_ID);
+        const auto target = cs::parse_content_pack(packfile_by_file_id(target_file, "cntc"));
+        CHECK(target.has_value());
+        const auto offset = content.u32(ref->reloc_offset);
+        const auto& entries = target->index_entries;
+        const auto entry = std::find_if(entries.begin(), entries.end(), [&](const auto& e) {
+            return e.offset == offset;
+        });
+        CHECK(entry != entries.end());
+        CHECK_EQ(entry->type, content.u32(ref->reloc_offset - 8));
+        const char* name = content_type_name(entry->type);
+        CHECK(name && std::string(label.begin(), label.end()) == name);
+    };
+    check_target(12081, L"Visibility Channel", 1282837);
+    check_target(10063, L"Gadget", 1282847);
+}
+
 CM_TEST(dat, hash_verifies_the_root_and_both_gw2_namespace_children) {
     namespace cs = castlemist::cschema;
     const auto bytes = packfile_by_file_id(cs::CONTENT_ROOT_FILE_ID, "cntc");
@@ -868,6 +965,49 @@ CM_TEST(dat, hash_verifies_the_root_and_both_gw2_namespace_children) {
     }
     CHECK_EQ(roots, 1u);
     CHECK_EQ(children, 2u);
+}
+
+CM_TEST(dat, hash_verifies_devtool_namespace_names) {
+    namespace cs = castlemist::cschema;
+    const auto bytes = packfile_by_file_id(cs::CONTENT_ROOT_FILE_ID, "cntc");
+    const auto metadata = cs::parse_content_metadata(bytes);
+    CHECK(metadata && metadata->namespaces);
+
+    // Supply the other sources' path components so every new row can be checked
+    // without scanning all string tables or spending the CLI's 32M attempt budget.
+    castlemist::extract::NamespaceCandidates words;
+    for (const char* word : {
+             "Achievement", "AchievementCategory", "Affinity", "Alpine", "Ambient", "Archipelago",
+             "Areas", "Armor", "Buff", "Buffs", "Bundle", "Bundles", "Cascades", "Cinematic",
+             "Complex", "Container", "Conversation", "CraftingRecipe", "Delta", "Desert",
+             "Divinity", "E1R4", "Effect", "Effects", "Family", "Frenzy", "Grove", "Hall",
+             "Holiday", "Island", "Item", "Jade", "Jungle", "Lurk", "Magic", "Mail",
+             "MapCinematic", "Mastery", "Maw", "Mini", "Music", "Pet", "Port", "Progress",
+             "Puzzle", "Race", "Reward", "Rewards", "Rise", "River", "Roots", "Ruins", "Sea",
+             "Sector", "Skill", "Skin", "Skins", "Sky", "Slope", "Species", "Team", "Titan",
+             "Torment", "Tower", "Transformation", "Trigger", "Tyria", "Weapon", "Wetland", "Wild"}) {
+        words.add(word);
+    }
+    words.add_devtool_words();
+    words.begin_variants();
+    words.add_devtool_words();
+    const auto verified = cs::verify_namespace_names(*metadata->namespaces, u"Gw2", words.words());
+    CHECK_FALSE(verified.attempt_budget_limited);
+    CHECK_FALSE(words.limited());
+
+    // Pin names instead of row indices, which can move across archive revisions.
+    std::ifstream expected(std::filesystem::path(CM_SOURCE_DIR) /
+                           "docs/research/gw2-content-namespaces-yt1.txt");
+    CHECK(expected.is_open());
+    size_t count = 0;
+    for (std::string line; std::getline(expected, line); ++count) {
+        const std::u16string name(line.begin(), line.end());
+        if (name.empty() ||
+            std::find(verified.names.begin(), verified.names.end(), name) == verified.names.end()) {
+            castlemist::test::fail(__FILE__, __LINE__, "Missing verified namespace " + line);
+        }
+    }
+    CHECK_EQ(count, 155u);
 }
 
 // The matching index enumerates archive entries once even when multiple fileIds

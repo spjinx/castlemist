@@ -4,8 +4,6 @@
 
 #include "castlemist/ui/shell_text.h"
 
-#include "castlemist/db/catalog_facts.h"
-
 #include <algorithm>
 #include <cstring>
 
@@ -235,6 +233,19 @@ std::shared_ptr<const TextDocument> TextDocument::build(std::wstring_view utf16,
     return doc;
 }
 
+TextLang text_language(core::TextKind kind) {
+    switch (kind) {
+        case core::TextKind::ActionScript: return TextLang::ActionScript;
+        case core::TextKind::Css: return TextLang::Css;
+        case core::TextKind::Html:
+        case core::TextKind::Xml: return TextLang::Markup;
+        case core::TextKind::JavaScript: return TextLang::JavaScript;
+        case core::TextKind::Json: return TextLang::Json;
+        case core::TextKind::Php: return TextLang::Php;
+        default: return TextLang::Plain;
+    }
+}
+
 void TextDocument::finish(const TextOptions& options, std::string_view source) {
     line_numbers_ = options.line_numbers;
     highlight_limit_ = options.highlight_limit;
@@ -244,15 +255,8 @@ void TextDocument::finish(const TextOptions& options, std::string_view source) {
     lines_.push_back(static_cast<uint32_t>(text_.size() + 1));
     lang_ = options.lang;
     if (options.detect) {
-        const std::string_view kind = db::text_kind(
-            {reinterpret_cast<const uint8_t*>(source.data()), source.size()});
-        if (kind == "css") lang_ = TextLang::Css;
-        else if (kind == "html" || kind == "xml") lang_ = TextLang::Markup;
-        else if (kind == "javascript") lang_ = TextLang::JavaScript;
-        else if (kind == "json") lang_ = TextLang::Json;
-        else if (kind == "actionscript") lang_ = TextLang::ActionScript;
-        else if (kind == "php") lang_ = TextLang::Php;
-        else lang_ = TextLang::Plain;
+        lang_ = text_language(core::classify_text(
+            {reinterpret_cast<const uint8_t*>(source.data()), source.size()}));
     }
     too_large_ = lang_ != TextLang::Plain && shown_chars_ > highlight_limit_;
     if (lang_ != TextLang::Plain && !too_large_) tokens_ = text_highlight(text_, lang_);

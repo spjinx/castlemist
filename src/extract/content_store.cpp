@@ -91,6 +91,7 @@ std::wstring parse_cntc_summary(const std::vector<uint8_t>& d) {
                 const auto add_words = [&] {
                     add_namespace_schema_words(words, types);
                     add_namespace_guess_words(words);
+                    words.add_devtool_words();
                     if (strings) add_namespace_string_words(words, *strings);
                 };
                 add_words();
@@ -324,13 +325,11 @@ bool is_content_slug(const std::string& s) {
     return true;
 }
 
-// Human label for a GW2 content type number. Only the chat-link-relevant types
-// are named (IDA-verified); others fall back to "Type N" at the call site.
+// Human label for a GW2 content type number. Callers format unknowns as "Type N".
 const char* content_type_name(uint32_t type) {
     // Item/Outfit/Skin/Minipet are IDA-verified (CONTENT_TYPE_* asserts in the
-    // client). The remaining labels are read off a live cntc type table for this
-    // build (T3D content browser); type 35/51/48 there match the IDA constants,
-    // which cross-validates the rest. Unknown types fall through to "Type N".
+    // client). Other labels through 66 come from the T3D content browser,
+    // cross-checked against the constants for 35/51/48.
     switch (type) {
     case 0: return "Achievement";
     case 1: return "Achievement Category";
@@ -342,6 +341,11 @@ const char* content_type_name(uint32_t type) {
     case 51: return "Outfit";
     case 64: return "Skill";
     case 66: return "Skin";
+    // In the 32 cntc packs checked, all 5 "Visibility Channel" and 141 "Gadget"
+    // parameter references resolve to these index-entry types. The type at +16
+    // from each label's string fixup agrees with the pointer target at +24.
+    case 143: return "Visibility Channel";
+    case 199: return "Gadget";
     default: return nullptr;
     }
 }

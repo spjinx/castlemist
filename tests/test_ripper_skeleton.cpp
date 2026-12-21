@@ -5,6 +5,7 @@
 #include "test_framework.h"
 
 #include "castlemist/ripper/skeleton_merge.h"
+#include "castlemist/ripper/thumbnail.h"
 #include "internal.h"
 
 #include <array>
@@ -68,6 +69,47 @@ CM_TEST(skeleton, merge_remaps_bones_by_name) {
     CHECK_EQ(body.meshes[1].materialIndex, 1u);         // materials appended
     CHECK_EQ(body.materials[1].diffuseTex, 1);          // textures appended
     CHECK_EQ(body.textures.size(), size_t{2});
+}
+
+CM_TEST(skeleton, merge_shifts_every_texture_index_of_the_appended_materials) {
+    // Body: two textured materials. Hair after it: its own diffuse, normal, glow and metal map (self-textured,
+    // glowing sylvari hair). Every index must land on the hair's own textures, not the body's.
+    ModelPreview body = model_with({joint("bone:root", -1, 0, 0, 0)}, {vertex(0, 0, 0, 0)});
+    body.textures.push_back(body.textures[0]);
+    ModelMaterialCPU second;
+    second.diffuseTex = 1;
+    body.materials.push_back(second);
+    ModelPreview hair = model_with({joint("bone:root", -1, 0, 0, 0)}, {vertex(0, 0, 1, 0)});
+    hair.textures[0].rgba = {10, 20, 30, 255};    // diffuse
+    ModelTextureCPU normal = hair.textures[0];
+    normal.rgba = {128, 128, 255, 255};
+    ModelTextureCPU glow = hair.textures[0];
+    glow.rgba = {0, 200, 0, 255};
+    ModelTextureCPU metal = hair.textures[0];
+    metal.rgba = {0, 90, 0, 255};
+    hair.textures.push_back(normal);
+    hair.textures.push_back(glow);
+    hair.textures.push_back(metal);
+    hair.materials[0].normalTex = 1;
+    hair.materials[0].emissiveTex = 2;
+    hair.materials[0].metalRoughTex = 3;
+
+    merge_into(body, hair);
+    CHECK_EQ(body.materials.size(), size_t{3});
+    const ModelMaterialCPU& m = body.materials[2];
+    CHECK_EQ(m.diffuseTex, 2);
+    CHECK_EQ(m.normalTex, 3);
+    CHECK_EQ(m.emissiveTex, 4);
+    CHECK_EQ(m.metalRoughTex, 5);
+    CHECK(body.textures[static_cast<size_t>(m.emissiveTex)].rgba == glow.rgba);
+
+    // The preview's glow then lights the hair with its own glow: 10+0, 20+200, 30+0.
+    CHECK_EQ(glow_into_diffuse(body), 1);
+    const ModelTextureCPU& lit = body.textures[static_cast<size_t>(body.materials[2].diffuseTex)];
+    CHECK_EQ(lit.rgba.size(), size_t{4});
+    CHECK_EQ(int(lit.rgba[0]), 10);
+    CHECK_EQ(int(lit.rgba[1]), 220);
+    CHECK_EQ(int(lit.rgba[2]), 30);
 }
 
 CM_TEST(skeleton, merge_appends_missing_joints_under_their_named_parent) {

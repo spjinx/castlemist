@@ -121,6 +121,20 @@ CM_TEST(content_names, walks_a_synthetic_tree_in_parent_order) {
     CHECK_FALSE(result.name_length_limited);
 }
 
+CM_TEST(content_names, accepts_interior_spaces_but_rejects_padding_controls_and_dots) {
+    const std::vector<ContentNamespace> rows{
+        {u"PhM58", 1, std::nullopt},
+        {mangle_name(u"Gw2.Strike Mission"), 2, 0},
+        {mangle_name(u"Gw2.Strike.Mission"), 2, 0},
+    };
+    const std::vector<std::u16string> words{
+        u"Strike Mission", u" Strike", u"Mission ", u"Strike\tMission", u"Strike.Mission"};
+    const auto result = verify_namespace_names(rows, u"Gw2", words);
+    CHECK(result.names[1] == u"Gw2.Strike Mission");
+    CHECK(result.names[2].empty());
+    CHECK_EQ(result.attempts, 1u);
+}
+
 CM_TEST(content_names, rejects_unanchored_parent_duplicates_and_cycles) {
     const std::vector<ContentNamespace> rows{
         {u"PhM58", 1, std::nullopt},
@@ -718,23 +732,37 @@ std::vector<uint8_t> skin_pack(uint32_t uid, uint32_t data_id, uint32_t ref_inde
     return b.d;
 }
 
-// A full-size (312-byte) skin object carrying a composite appearance token at +208.
-std::vector<uint8_t> skin_pack_with_token(uint32_t data_id, uint32_t ref_index, uint64_t token) {
+// Place the object at a nonzero content offset. The local pointer is relative
+// to the content array, not the object. Older fixtures have no such relocation.
+std::vector<uint8_t> skin_pack_with_token(uint32_t data_id, uint32_t ref_index, uint64_t token,
+                                          uint32_t block = 216, bool relocated = true,
+                                          uint32_t variants = 0) {
     PackBuilder b;
-    size_t ieTable = kArrDescEnd;
-    b.put_u32(ieTable, CONTENT_TYPE_SKINS);
-    b.ensure(ieTable + 16);
-    b.set_dynarray(3, 1, ieTable);
-    size_t fiTable = ieTable + 16;
-    b.put_u32(fiTable, 48);
-    b.set_dynarray(6, 1, fiTable);
-    size_t cOff = 300;
-    b.put_u32(cOff + 16, CONTENT_TYPE_SKINS);
-    b.put_u32(cOff + 40, data_id);
-    b.put_u32(cOff + 48, ref_index);
-    b.put_i64(cOff + 208, static_cast<int64_t>(token));
-    b.ensure(cOff + 312);
-    b.set_dynarray(10, 312, cOff);
+    constexpr uint32_t start = 64;
+    constexpr size_t ie = kArrDescEnd, fi = ie + 16, lo = fi + 4;
+    b.put_u32(ie, CONTENT_TYPE_SKINS);
+    b.put_u32(ie + 4, start);
+    b.set_dynarray(3, 1, ie);
+    b.put_u32(fi, start + 48);
+    b.set_dynarray(6, 1, fi);
+    constexpr size_t content = 300, skin = content + start;
+    b.put_u32(skin + 16, CONTENT_TYPE_SKINS);
+    b.put_u32(skin + 40, data_id);
+    b.put_u32(skin + 48, ref_index);
+    uint32_t count = 0;
+    if (variants) {
+        b.put_u32(lo + 4 * count++, start + 56);
+        b.put_i64(skin + 56, start + block - 32 * variants);
+        b.put_u32(skin + 64, variants);
+    }
+    if (relocated) {
+        b.put_u32(lo + 4 * count++, start + 136);
+        b.put_i64(skin + 136, start + block);
+    }
+    b.set_dynarray(4, count, lo);
+    b.put_i64(skin + block, static_cast<int64_t>(token));
+    b.ensure(skin + block + 104);
+    b.set_dynarray(10, start + block + 104, content);
     return b.d;
 }
 
@@ -929,6 +957,24 @@ CM_TEST(content_map, a_container_item_links_to_the_skins_of_the_items_inside_it)
     cmap::clear();
 }
 
+CM_TEST(content_map, skin_appearance_follows_relocation_or_legacy_variants) {
+    namespace cmap = castlemist::cmap;
+    constexpr uint64_t token = 0x00000348C28A32A3ull;
+    cmap::clear();
+    cmap::build_from_packs({
+        {1, 0, skin_pack_with_token(1, 1, token, 208, false)},
+        {2, 0, skin_pack_with_token(2, 1, token, 272, false, 2)},
+        {3, 0, skin_pack_with_token(3, 1, token, 280, true, 2)},
+        {4, 0, skin_pack_with_token(4, 1, token, 232)},  // another layout shift
+        {5, 0, skin_pack_with_token(5, 1, 2)},          // placeholder
+        {6, 0, skin_pack_with_token(6, 1, token, 144)},  // inside the header
+    });
+    for (uint32_t id = 1; id <= 4; ++id) CHECK_EQ(cmap::skin_token(id), token);
+    CHECK_EQ(cmap::skin_token(5), 0ull);
+    CHECK_EQ(cmap::skin_token(6), 0ull);
+    cmap::clear();
+}
+
 CM_TEST(content_map, cmap_skin_token_recorded) {
     namespace cmap = castlemist::cmap;
     cmap::clear();
@@ -943,6 +989,12 @@ CM_TEST(content_map, cmap_skin_token_recorded) {
     CHECK(cmap::load(path));
     CHECK_EQ(cmap::skin_token(517), 0x00000348C28A32A3ull);
     cmap::clear();
+    // Same payload layout, but a pre-fix cache can have an empty token table.
+    {
+        std::fstream old(std::filesystem::path(path), std::ios::binary | std::ios::in | std::ios::out);
+        CHECK(old.write("GC9N", 4).good());
+    }
+    CHECK_FALSE(cmap::load(path));
     std::filesystem::remove(path);
 }
 

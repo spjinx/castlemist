@@ -29,6 +29,7 @@ HWAVEOUT           g_hwo = nullptr;
 WAVEHDR            g_hdr{};
 std::vector<int16_t> g_pcm;      // decoded PCM, kept alive across playback + seeks
 std::atomic<bool>  g_done{true}; // set by the waveOut callback at WOM_DONE
+std::atomic<uint64_t> g_playbackGen{0}; // see playback_generation()
 // Format of the clip currently held in g_pcm (survives stop() so a seek bar can
 // still scrub / report duration after playback ends).
 unsigned           g_channels = 0;
@@ -261,6 +262,18 @@ void stop() {
     close_device();
     g_done.store(true);
 }
+
+void unload() {
+    stop();
+    std::vector<int16_t>().swap(g_pcm);
+    g_channels = g_sampleRate = 0;
+    g_totalFrames = 0;
+    g_baseFrame = 0;
+}
+
+uint64_t playback_generation() { return g_playbackGen.load(); }
+
+void next_playback_generation() { ++g_playbackGen; }
 
 bool is_playing() {
     return g_hwo != nullptr && !g_done.load();

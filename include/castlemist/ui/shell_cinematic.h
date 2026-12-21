@@ -217,6 +217,10 @@ struct CinePlayer {
     std::function<bool()> playing;
     std::function<double()> position;
     std::function<double()> duration;
+    /// The player's playback generation (snd::playback_generation), read when a voice
+    /// is asked for: a decode that comes back under another is not started. Unset, no
+    /// check.
+    std::function<uint64_t()> generation;
 };
 
 /// @brief Reads the scene the viewer shows, one worker thread behind the UI.

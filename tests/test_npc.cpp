@@ -2,6 +2,7 @@
 /// @brief Tests for the npc layer: packed clip-name tokens, clip grouping and the cntc pack reader.
 
 #include "test_framework.h"
+#include "gw2_fixture.h"
 
 #include "castlemist/format/content_map.h"
 #include "castlemist/native/gw2dat.h"
@@ -10,8 +11,10 @@
 #include "castlemist/npc/export.h"
 #include "castlemist/npc/look.h"
 #include "castlemist/npc/tokens.h"
+#include "castlemist/npc/unity_folder.h"
 #include "character.h"
 
+#include <chrono>
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
@@ -679,6 +682,40 @@ CM_TEST(npc_export, manifest_lists_look_and_parts) {
     CHECK_EQ(j["parts"][0]["name"].get<std::string>(), std::string("hair"));
     CHECK_EQ(j["parts"][0]["status"].get<std::string>(), std::string("used"));
     CHECK_EQ(j["parts"][1]["reason"].get<std::string>(), std::string("under armour"));
+}
+
+CM_TEST(npc_export, failed_conversion_keeps_the_previous_unity_npc) {
+    namespace fs = std::filesystem;
+    namespace eg = castlemist::exportgltf;
+    const char* path = std::getenv("GW2_TEST_DAT");
+    if (!path || !*path || !castlemist::test::gw2::ensure_template())
+        SKIP_NO_DATA("needs GW2_TEST_DAT and the struct template");
+    Gw2Dat dat;
+    load_dat_file(dat, path);
+    NpcRecord r;
+    r.id = 9;
+    r.model = 24471;  // one-mesh worm fixture from test_extract_dat.cpp
+    (void)FIXTURE_ROW(dat, r.model, "MODL");
+    const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
+    const auto project = fs::temp_directory_path() / ("cm_npc_unity_" + std::to_string(stamp));
+    CHECK(fs::create_directory(project));
+    fs::create_directories(project / "Assets");
+    fs::create_directories(project / "ProjectSettings");
+    auto plan = [&] { return eg::plan_unity_export(project, eg::UnityKind::Npc, "worm", unity_npc_source(r, 0)); };
+    const auto first = plan();
+    const auto claim = eg::claim_unity_target(first);
+    CHECK(claim.ok);
+    std::ofstream(claim.writeTo / "24471.fbx") << "previous";
+    CHECK(eg::commit_unity_export(first, claim).ok);
+    const auto s = export_npc_unity(dat, r, 0, plan(), true, "C:\\Windows\\System32\\where.exe");
+    CHECK_FALSE(s.ok);
+    CHECK(s.error.find("Blender exited") != std::string::npos);
+    CHECK(s.error.find("unchanged") != std::string::npos);
+    CHECK_FALSE(fs::exists(first.folder / "24471.glb"));
+    std::string contents;
+    std::ifstream(first.folder / "24471.fbx") >> contents;
+    CHECK_EQ(contents, std::string("previous"));
+    fs::remove_all(project);
 }
 
 CM_TEST(npc_export, npc_model_without_body_or_look_is_a_note) {

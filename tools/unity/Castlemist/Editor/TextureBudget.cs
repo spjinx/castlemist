@@ -256,7 +256,7 @@ namespace Castlemist
             exportRoot = dir != null ? "Assets/Castlemist_Exports/" + Path.GetFileName(dir) : null;
             string mapName = TransferTarget.Str(map, "mapName") ?? (dir != null ? Regex.Replace(Path.GetFileName(dir), @"^map_\d+_", "") : ids);
             kit = (TransferTarget.Str(map, "kitFolder") ?? "Assets/" + t.Name + "/{Map}Kit").Replace("{Map}", mapName);
-            packageDir = (t.PackageDir ?? "E:/cm_stage/transfer/{map}_{target}").Replace("{map}", ids).Replace("{target}", t.Name);
+            packageDir = t.PackageFolder(ids);
         }
 
         /// The read-only budget report (see the header). Returns a summary; the full report is in the package folder.

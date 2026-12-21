@@ -61,6 +61,11 @@ size_t anim_own_animations(const castlemist::extract::AnimFileView& view);
 /// @p model_name: a model's label for its fileId; null function = "file <id>".
 std::string anim_self_host_label(const castlemist::extract::AnimFileView& view, bool full,
                                  const std::function<std::string(uint32_t fileId)>& model_name);
+/// Whether the preview still shows the entry an animation session works for, so its
+/// host model may go up: the pane applied @p session_base, and the list selected it
+/// too. A loose file (base 0, @p loose) is selected by being opened: the list's
+/// selection still names the archive row shown before it.
+bool anim_entry_current(uint32_t session_base, uint32_t applied_base, uint32_t selected_base, bool loose);
 
 // -------------------------------------------------------------- timeline --
 

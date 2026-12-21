@@ -451,6 +451,38 @@ CM_TEST(cntc, namespace_candidates_keep_literals_and_join_only_neighbors) {
     CHECK(capped.limited());
 }
 
+CM_TEST(cntc, namespace_devtool_words_preserve_phrases_and_bound_variants) {
+    NamespaceCandidates words;
+    const auto has_word = [&](std::u16string_view word) {
+        return std::find(words.words().begin(), words.words().end(), word) != words.words().end();
+    };
+    words.add_devtool_words();
+    CHECK(has_word(u"Strike Mission"));
+    CHECK(has_word(u"Skyscale Toy Unlock - Volleyball"));
+    CHECK(has_word(u"_Dialog"));
+    CHECK(has_word(u"AudioZoneDef"));
+    CHECK(has_word(u"SwordGroundCombat"));
+    CHECK(has_word(u"HarathiCommander"));
+    CHECK_FALSE(has_word(u"StrikeMission"));
+    words.begin_variants();
+    words.add_devtool_words();
+    CHECK(has_word(u"StrikeMission"));
+    CHECK(has_word(u"Strike_Mission"));
+    CHECK(has_word(u"strike"));
+    CHECK(has_word(u"WvWMountIntroEvent2019"));
+    CHECK(has_word(u"Spawn_X06_Ch01B_Voyage_Prep_Crew_02"));
+    CHECK(has_word(u"Voyage Prep"));
+    CHECK(has_word(u"SkyscaleToyUnlockVolleyball"));
+    CHECK_FALSE(has_word(u"MissionSunken"));
+    CHECK_FALSE(words.limited());
+
+    NamespaceCandidates capped(8);
+    capped.add_devtool_words();
+    CHECK(capped.limited());
+    CHECK_EQ(capped.words().size(), 8u);
+    CHECK(std::equal(capped.words().begin(), capped.words().end(), words.words().begin()));
+}
+
 CM_TEST(cntc, namespace_schema_words_include_all_rarities_and_armor_slots) {
     NamespaceCandidates words;
     add_namespace_schema_words(words, {});

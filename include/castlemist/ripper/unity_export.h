@@ -25,6 +25,10 @@ namespace castlemist::ripper {
 /// ("Blender not found..." -> "Blender wasn't found").
 std::string unity_blender_why(const std::string& said);
 
+/// A requested conversion must succeed before any part of a staged export can replace
+/// the previous one. Explicit GLB-only exports are still allowed.
+void unity_check_fbx(exportgltf::UnityExportSummary& s, bool requested, bool made, const std::string& log);
+
 /// A summary with @p t's kind, folder and names filled in (not ok yet).
 exportgltf::UnityExportSummary unity_summary_of(const exportgltf::UnityTarget& t);
 

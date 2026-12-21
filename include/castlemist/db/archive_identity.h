@@ -130,7 +130,9 @@ inline constexpr const char* kMetaClueProvenance = "clue_provenance";
 /// 4 (2026-12-18): the catalogue facts (entry_facts, entry_links) and the entries they
 /// add to the clue set (index_builder.h is_clue_entry()).
 /// 5 (2026-12-19): non-zeropose clips, model rig links and revised text kinds.
-inline constexpr const char* kIndexClueRevision = "5";
+/// 6 (2026-12-19): MODL material file references in permutation zero.
+inline constexpr const char* kIndexClueRevision = "6";
+inline constexpr int kModelMaterialClueRevision = 6;
 inline constexpr int kModelAnimationClueRevision = 5;
 /// The first clue revision whose tables include entry_facts and entry_links.
 inline constexpr int kFactsClueRevision = 4;

@@ -23,6 +23,9 @@ public:
     void add(std::string_view label);
     void add(std::wstring_view label);
 
+    /// Preserve spaces in curated editor phrases as well as extracting identifiers.
+    void add_devtool_words();
+
     void begin_variants() { variants_ = true; }
 
     const std::vector<std::u16string>& words() const { return words_; }

@@ -55,6 +55,7 @@ names an address, that is `Gw2-64.exe` with ASLR disabled, imagebase
 | [gw2-particle-system.md](gw2-particle-system.md) | baked emitters in MODL cloudData/lightData |
 | [gw2-material-channels.md](gw2-material-channels.md) | what each channel of a model's textures means per shader (AMAT): the profile table the VRChat export is built on, plus a per-model survey. The same diffuse alpha is "interior weight" in one shader and "shine" in the next, so channels cannot be read without the AMAT |
 | [gw2-shader-dyes.md](gw2-shader-dyes.md) | mounts dye **in the pixel shader**, not in a texture: a `dyemask` (RGBA = channels 1-4) and twelve `hsmnt*` affine rows in the MODL constants. The CPU dye matrix maps onto them exactly; also what a material/shader editing UI could change, and how |
+| [bgfx-character.md](bgfx-character.md) | Ridwan Hidayatullah's upstream notes on character assembly in Game 1:1: the `PackCompositeV20` record offsets, blit-group order, `CharLightCurve` in AMAT 156199 PS 37, `TimeOfDay.x` and Sylvari glow. The editor it describes is upstream only, not in Castlemist |
 | [gw2-model-lods.md](gw2-model-lods.md) | index-buffer LODs inside one MODL, where the switch distances live (prp2 lod1/lod2, MODL lodOverride), and how to export them for a Unity LODGroup. Amended 2026-10-17: the client's own rule and the three maps' LOD coverage |
 | [poiyomi-10-importer.md](poiyomi-10-importer.md) | Poiyomi Toon 10 facts for the Unity importer: shader name, exact property names, presets, keywords and locking, and the editor APIs that build materials and a prefab. §6 (2026-10-17): Poiyomi Pro 10 and 11 shader names, how the version is told apart, and locking |
 
@@ -83,6 +84,7 @@ names an address, that is `Gw2-64.exe` with ASLR disabled, imagebase
 | [gw2-engine-uniform-values.md](gw2-engine-uniform-values.md) | measured values of the engine-global uniforms. Component order matters; wrong order renders dark and flat |
 | [gw2-uniform-hash.md](gw2-uniform-hash.md) | the uniform-name hash is Murmur2A seed 0. The AMAT constant token is *not* that hash -- still open |
 | [transparency-bug.md](transparency-bug.md) | two distinct causes of the same see-through look |
+| [aurenes-fang-rendering.md](aurenes-fang-rendering.md) | Ridwan Hidayatullah's upstream investigation of Aurene's Fang (fileId 2596928) in Game 1:1: client RVAs for BgfxDraw/BgfxShader, the mesh/material/AMAT table, what PS 96 and the t12/t13/t15 inputs read, and **its X8 DDS files (pixel flags 0x40) must sample opaque**. Upstream names 1200316 and 2592479; measured here only 1200316 (flags 0x40, alpha mask 0xFF000000, padding bytes all 255 in the 2026-12 archive). Before/after pixel counts are his, against upstream `359f377` |
 | [renderdoc-python-access.md](renderdoc-python-access.md) | why replay scripting has to go through `qrenderdoc.exe --python` |
 
 ## Text, audio and video

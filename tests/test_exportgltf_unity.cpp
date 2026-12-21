@@ -244,6 +244,26 @@ CM_TEST(unity_export, names_never_leave_the_exports_folder) {
     CHECK(sb.intact());
 }
 
+CM_TEST(unity_export, locked_marker_rename_fails_even_when_temp_cleanup_succeeds) {
+    ShortDir dir("locked_marker");
+    const auto project = make_project(dir.path);
+    auto plan = [&] { return plan_unity_export(project, UnityKind::Model, "box", "model 7"); };
+    CHECK(export_files(plan(), {{"box.glb", "old"}}).ok);
+    const auto t = plan();
+    CHECK(t.exists);
+    const auto marker = t.folder / kUnityMarker;
+    const auto before = text_of(marker);
+    // MinGW's open stream allows another reader, but denies delete/replace.
+    std::ifstream lock(marker, std::ios::binary);
+    CHECK(lock.is_open());
+    const auto c = export_files(t, {{"box.glb", "new"}});
+    CHECK_FALSE(c.ok);
+    CHECK(contains(c.why, "marker"));
+    CHECK_EQ(text_of(t.folder / "box.glb"), std::string("new"));
+    CHECK_EQ(text_of(marker), before);
+    CHECK_FALSE(fs::exists(t.folder / (std::string(kUnityMarker) + ".tmp")));
+}
+
 CM_TEST(unity_export, replace_updates_only_unchanged_files) {
     castlemist::test::FsSandbox sb("unity_export", "replace_unchanged");
     const fs::path p = make_project(sb.dir / "P");

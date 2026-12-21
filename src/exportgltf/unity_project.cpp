@@ -138,12 +138,19 @@ bool write_marker(const fs::path& dir, const UnityTarget& t, const Ledger& files
     const fs::path tmp = dir / (std::string(kUnityMarker) + ".tmp");
     {
         std::ofstream f(long_path(tmp), std::ios::binary | std::ios::trunc);
-        if (!(f << marker.dump(1) << "\n")) return false;
+        f << marker.dump(1) << "\n";
+        f.close();
+        if (!f) {
+            std::error_code ignored;
+            fs::remove(long_path(tmp), ignored);
+            return false;
+        }
     }
     std::error_code ec;
     fs::rename(long_path(tmp), long_path(dir / kUnityMarker), ec);
-    if (ec) fs::remove(long_path(tmp), ec);
-    return !ec;
+    if (!ec) return true;
+    fs::remove(long_path(tmp), ec);
+    return false;
 }
 
 /// The SHA-1 of file @p p's bytes, or "" when it cannot be read.
@@ -554,7 +561,8 @@ UnityCommit commit_unity_export(const UnityTarget& t, const UnityClaim& claim) {
         c.written.push_back(rel);
     }
     if (!write_marker(t.folder, t, ledger) && failed.empty())
-        failed = "Castlemist can't write in " + utf8(t.folder) + ".";
+        failed = "Castlemist couldn't update the export marker in " + utf8(t.folder) +
+                 ". Some files may already have changed.";
     if (!failed.empty()) {
         c.why = failed;
         return c;

@@ -57,8 +57,13 @@ void mirror_x(std::vector<castlemist::granny::Anim>& clips);
 bool is_skin_mesh(const ModelPreview& m, const ModelMeshCPU& mesh);
 
 /// Marks (value 1) every atlas pixel (w x h) the meshes' UV triangles cover,
-/// UVs wrapped; skin meshes (sampling the body's region) skipped unless asked for.
-std::vector<uint8_t> uv_coverage(const ModelPreview& m, int w, int h, bool skin_meshes);
+/// UVs wrapped; skin meshes (sampling the body's region) skipped unless asked for,
+/// and meshes on a texture of their own (own_texture) when `skip_own_textured`.
+std::vector<uint8_t> uv_coverage(const ModelPreview& m, int w, int h, bool skin_meshes, bool skip_own_textured = false);
+
+/// A mesh drawn with a texture of its own rather than the character atlas (its
+/// material has a diffuseTex): it never samples the atlas.
+bool own_texture(const ModelPreview& m, const ModelMeshCPU& mesh);
 
 /// Where a part's texture starts in the atlas. Usually at its rects' corner;
 /// a texture laid out for a larger block (Baggy Cargo Pants: 512 wide for rects

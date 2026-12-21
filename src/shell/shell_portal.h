@@ -119,6 +119,8 @@ private:
     PendingPosition pending_;
     bool open_ = false;                ///< a prlt is on show
 
+    /// Clears the content XML's text slot and lets go of the entry it was written from.
+    void drop_xml();
     int xml_slot_ = -1;
     bool xml_on_ = false;
     std::shared_ptr<const std::vector<uint8_t>> xml_bytes_;

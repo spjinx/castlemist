@@ -601,7 +601,7 @@ void App::wire() {
                  ids.get_light_follow() == static_cast<int>(K::LightFollow) &&
                  ids.get_transform_readout() == static_cast<int>(K::TransformReadout) &&
                  ids.get_img_full_atlas() == static_cast<int>(K::ImgFullAtlas) && ids.get_audio_time() == static_cast<int>(K::AudioTime) &&
-                 ids.get_video_time() == static_cast<int>(K::VideoTime);
+                 ids.get_video_time() == static_cast<int>(K::VideoTime) && ids.get_color_by() == static_cast<int>(K::ColorBy);
     for (int i = 0; i < cm::kControlCount; ++i) {
         ControlItem it{};
         it.label = ss(std::string(cm::control_label(static_cast<K>(i))));
@@ -611,6 +611,7 @@ void App::wire() {
     ui->set_controls(controls);
     ui->set_info_sections(info_sections);
     ui->set_map_tiles(map_tiles);
+    ui->set_color_legend(color_legend);
     anim = std::make_shared<AnimViewer>(*this);
     pane_viewers = std::make_shared<PaneViewers>(*this);
     pane_viewers->apply_palette(ui->global<Theme>().get_dark());
@@ -855,6 +856,9 @@ void App::on_event(const cm::Event& e) {
         break;
     }
     case cm::EventKind::IndexChanged:
+        // A material may be open while Build index adds its model references.
+        if (material && viewer_id == "material.amat" && applied_base)
+            material->index_changed();
         rebuild_catalog();
         refresh_chips();
         break;
@@ -966,6 +970,19 @@ void App::refresh_controls() {
         it.text = ss(to_utf8(s.text));
         if (!(it == old)) controls->set_row_data(i, it);
     }
+    refresh_color_legend();
+}
+
+// The Inspect panel's colour-by legend, rebuilt only when the renderer's legend may have
+// changed (a mode, model or LOD level change): a few dozen rows, read every 100 ms otherwise.
+void App::refresh_color_legend() {
+    const uint64_t gen = cm::color_legend_generation();
+    if (gen == color_legend_gen) return;
+    color_legend_gen = gen;
+    std::vector<LegendRow> rows;
+    for (const cm::ColorLegendRow& c : cm::color_legend())
+        rows.push_back(LegendRow{slint::Color::from_rgb_uint8(c.r, c.g, c.b), c.swatch, ss(to_utf8(c.text))});
+    color_legend->set_vector(std::move(rows));
 }
 
 // The info inspector (and the map card), when the classic text behind them changes.
@@ -1320,14 +1337,7 @@ void App::on_entry_opened(uint32_t base, uint64_t gen) {
     ui->set_preview_viewer("Loading");
     ui->set_preview_summary("");
     viewer_id.clear();
-    if (anim) anim->entry_opened();
-    if (audio) audio->entry_opened();
-    if (anim_docs) anim_docs->entry_opened();
-    if (portal) portal->entry_opened();
-    if (cinematic) cinematic->entry_opened();
-    if (composite) composite->entry_opened();
-    if (web) web->entry_opened();
-    if (material) material->entry_opened();
+    close_viewers();
 
     int pos = -1;
     if (cat) {
@@ -1343,14 +1353,34 @@ void App::on_entry_opened(uint32_t base, uint64_t gen) {
     }
 }
 
+// Every viewer lets go of the entry it showed: a sound or voice line playing stops,
+// and what its worker still owed that entry is dropped (test_ui_shell.cpp checks that
+// every viewer fed in on_entry_applied is closed here).
+void App::close_viewers() {
+    if (anim) anim->entry_opened();
+    if (pane_viewers) pane_viewers->entry_opened();
+    if (audio) audio->entry_opened();
+    if (anim_docs) anim_docs->entry_opened();
+    if (portal) portal->entry_opened();
+    if (cinematic) cinematic->entry_opened();
+    if (composite) composite->entry_opened();
+    if (web) web->entry_opened();
+    if (material) material->entry_opened();
+    // The classic pane's own clip (snd::play) is no viewer's: it stopped already, when
+    // the selection started (announce_entry_opened) or the archive was installed. Not
+    // here: these events are drained later, after a loose file may have been applied.
+}
+
 // Nothing selected: the header, its actions, the info and the status bar's selection
 // say so (the archive was replaced, and the entry on show with it).
 void App::clear_entry() {
     selected_base = applied_base = 0;
     kind_note.clear();
     viewer_id.clear();
-    if (anim) anim->entry_opened();  // closes what the last entry showed
-    if (web) web->entry_opened();
+    close_viewers();
+    // The image and text views let go of the old archive's pixels and text too.
+    if (pane_viewers) pane_viewers->entry_applied(0, 0);
+    if (material) material->close();   // nothing selected: the material view lets go entirely
     ui->set_has_entry(false);
     ui->set_preview_title("");
     ui->set_preview_title_guess(false);
@@ -1372,6 +1402,8 @@ void App::clear_entry() {
 void App::on_entry_applied(uint32_t base) {
     // A loose file (base 0) is applied with no EntryOpened before it.
     if (base == 0 && anim_docs) anim_docs->entry_opened();
+    // Nor is the archive entry before it selected any more: its category note goes.
+    if (base == 0) kind_note.clear();
     applied_base = base;
     ++applied_serial;
     if (base != 0 && base == selected_base) refresh_header(base);  // 0: a loose file
@@ -1456,28 +1488,7 @@ void App::refresh_viewer() {
     // What the tree says of a model file without geometry, a glyph page, ...
     if (!kind_note.empty()) summary += (summary.empty() ? "" : "  ·  ") + kind_note;
     // Which chrome the viewer gets (ui/viewer.slint).
-    const std::string vid = v.id;
-    const int kind = (vid == "model.d3d11" || vid == "model.game11") ? 1
-                     : (vid == "image.view" || vid == "image.atlas.view") ? 20
-                     : vid == "text.view"                            ? 21
-                     : (vid == "image" || vid == "image.atlas")      ? 2
-                     : vid == "audio"                                ? 3
-                     : vid == "video.bink"                           ? 4
-                     : vid == "map"                                  ? 5
-                     : vid == "anim.clips" && ctl_ids_ok             ? 6
-                     : vid == "anim.graph" && ctl_ids_ok             ? 7
-                     : vid == "audio.index"                          ? 40
-                     : vid == "audio.script"                         ? 41
-                     : vid == "anim.sequences"                       ? 50
-                     : vid == "anim.emotes"                          ? 51
-                     : vid == "anim.bone-scales"                     ? 52
-                     : vid == "portal"                               ? 60
-                     : vid == "content.xml"                          ? 61
-                     : vid.rfind("cinematic.timeline", 0) == 0       ? 42
-                     : vid == "composite"                            ? 62
-                     : vid == "web.doc"                              ? 53
-                     : vid == "material.amat"                        ? 43
-                                                                     : 0;
+    const int kind = cm::view_kind_of(v.id, facts, ctl_ids_ok);
     if (kind != view_kind) {
         view_kind = kind;
         ui->set_view_kind(kind);

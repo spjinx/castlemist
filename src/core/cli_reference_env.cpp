@@ -109,6 +109,7 @@ std::vector<EnvHook> build_env_hooks() {
         {"GW2_DYES", kStartup, "id/material,...", "With GW2_AUTOLOAD: re-dye armour or a mount in place, as the Dyes window does, and shoot it."},
         {"GW2_MATTEST", kStartup, "<model fileId>", "With GW2_AUTOLOAD: run the Materials window's self-test with that donor model."},
         {"GW2_GIZMOTEST", kStartup, "1", "With GW2_AUTOLOAD: exercise the move, rotate and scale gizmo and its hit test."},
+        {"GW2_COLORBY", kStartup, "1", "With GW2_AUTOLOAD: Shader shots at a pinned time coloured by submesh, material and UV island, their legends (also for the LOD row) in colorby.txt, and shading shots before and after to compare."},
         {"GW2_LODTEST", kStartup, "1", "With GW2_AUTOLOAD: wireframe shots at the first and the last LOD, and a reduced-texture shot."},
         {"GW2_FXTEST", kStartup, "1", "With GW2_AUTOLOAD: warm the particle effects and save two frames, to show they animate."},
         {"GW2_CLOTHTEST", kStartup, "1", "With GW2_AUTOLOAD: run the cloth simulation and log how far the mesh moved."},
@@ -168,6 +169,8 @@ std::vector<EnvHook> build_env_hooks() {
         {"GW2_TEXDBG", kLogs, "1", "Log each material's texture file ids."},
         {"GW2_LIGHTDBG", kLogs, "1", "Log the light buffer's distribution."},
         {"AMATDBG", kLogs, "1", "Log every effect and pass considered while a material's shaders are picked."},
+        {"CASTLEMIST_BGFX_TRACE", kLogs, "1|<name.ext>",
+         "Append a one-frame trace of the Game 1:1 draws to a file in the temp folder (castlemist-bgfx-trace.log, or the plain file name given)."},
         {"CM_RECIPE_DEBUG", kLogs, "1", "Log the shader terms the recipe reader could not classify."},
     };
 }

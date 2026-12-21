@@ -16,6 +16,15 @@ CM_TEST(content_type, names_the_ida_verified_types) {
     CHECK_EQ(std::string(content_type_name(66)), std::string("Skin"));
 }
 
+CM_TEST(content_type, names_the_targets_of_cntc_parameter_references) {
+    const char* channel = content_type_name(143);
+    const char* gadget = content_type_name(199);
+    CHECK(channel && std::string(channel) == "Visibility Channel");
+    CHECK(gadget && std::string(gadget) == "Gadget");
+    // GadgetType and ItemType share this scalar tag. It is not a gadget object.
+    CHECK(content_type_name(434) == nullptr);
+}
+
 CM_TEST(content_type, unknown_types_return_null_for_the_caller_to_format) {
     CHECK(content_type_name(9999) == nullptr);
     CHECK(content_type_name(2) == nullptr);

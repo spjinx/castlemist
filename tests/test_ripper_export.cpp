@@ -7,15 +7,19 @@
 
 #include "ripper_real_data.h"
 
+#include "castlemist/format/content_map.h"
+#include "castlemist/format/content_schema.h"
 #include "castlemist/native/gw2dat.h"
 #include "castlemist/ripper/character_export.h"
 #include "castlemist/native/gw2model.hpp"
 #include "castlemist/ripper/physique.h"
 #include "castlemist/ripper/piece_export.h"
 #include "castlemist/ripper/vrchat.h"
+#include "castlemist/ripper/unity_export.h"
 
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
@@ -24,6 +28,7 @@
 #include <memory>
 #include <nlohmann/json.hpp>
 #include <string>
+#include <unordered_set>
 #include <vector>
 
 using namespace castlemist::ripper;
@@ -88,6 +93,64 @@ std::pair<json, std::vector<uint8_t>> read_glb(const fs::path& p) {
 }
 
 } // namespace
+
+CM_TEST(export, armor_tokens_from_live_content_map) {
+    namespace cmap = castlemist::cmap;
+    castlemist::test_ripper::real_dat();
+    CHECK(live().comp.has_value());
+    auto& dat = live().dat;
+
+    // The 32 cntc packs have consecutive fileIds (December 2026). Use the dat's
+    // fileId table so this regression test needs neither an index nor a saved map.
+    std::vector<MftData> entries;
+    std::vector<uint32_t> ids;
+    for (uint32_t i = 0; i < 32; ++i) {
+        const uint32_t id = castlemist::cschema::CONTENT_ROOT_FILE_ID + i;
+        const uint32_t base = get_by_base_id(dat, id);
+        CHECK(base > 0 && base <= dat.mft_data_list.size());
+        entries.push_back(dat.mft_data_list[base - 1]);
+        ids.push_back(id);
+    }
+    cmap::clear();
+    cmap::build(dat.file_info.file_path, entries, ids, nullptr);
+
+    // Count skins, not unique tokens (some share a look). Require a real armor
+    // FileData match so reading a large unrelated field cannot pass this test.
+    std::unordered_set<uint64_t> armor;
+    for (const char* name : {"AsuraFemale", "AsuraMale", "CharrFemale", "CharrMale",
+                             "HumanFemale", "HumanMale", "NornFemale", "NornMale",
+                             "SylvariFemale", "SylvariMale"}) {
+        const auto* race = live().comp->race(name);
+        CHECK(race != nullptr);
+        for (const auto& part : race->file_data_entries)
+            if (part.type >= 8 && part.type <= 14 && part.token) armor.insert(part.token);
+    }
+    size_t tokens = 0, matched = 0;
+    for (const auto& obj : cmap::objects()) {
+        if (obj.type != cmap::CONTENT_TYPE_SKIN) continue;
+        const uint64_t token = cmap::skin_token(obj.id);
+        if (token) ++tokens;
+        if (armor.contains(token)) ++matched;
+    }
+    auto coat = warden_coat();
+    coat.skin_token = cmap::skin_token(coat.skin_id);
+    const auto helm = cmap::skin_token(152);
+    cmap::clear();
+    std::printf("    %zu skin tokens, %zu matching playable armor\n", tokens, matched);
+    CHECK(matched >= 4700);
+    CHECK_EQ(coat.skin_token, 0x00000348C28A32A3ull);
+    CHECK_EQ(castlemist::model::detokenizeName64(helm), std::string("dragonih"));
+
+    PieceContext ctx{&dat, &*live().comp, "SylvariFemale"};
+    const auto out = scratch("mapped_coat") / "coat.glb";
+    const auto result = export_piece(ctx, coat, out.string());
+    CHECK(result.ok);
+    CHECK_EQ(result.status, std::string("armor"));
+    CHECK_EQ(result.mesh, 40405u);
+    CHECK(fs::file_size(out) > 0);
+    fs::remove(out);
+    fs::remove(out.parent_path());
+}
 
 CM_TEST(export, exports_sylvari_female_warden_coat) {
     castlemist::test_ripper::real_dat();
@@ -387,6 +450,67 @@ std::string slurp(const fs::path& p) {
 }
 
 }  // namespace
+
+CM_TEST(ripper_unity, failed_blender_never_replaces_the_last_model) {
+    namespace eg = castlemist::exportgltf;
+    const auto project = scratch("unity_blender");
+    fs::create_directories(project / "Assets");
+    fs::create_directories(project / "ProjectSettings");
+    VrchatOptions vrc;
+    vrc.blender_exe = CM_FAKE_BLENDER;
+    vrc.script = (project / "script.py").string();
+    std::ofstream(vrc.script) << "\n";
+    for (const std::string name : {"crash", "missing", "empty", "invalid", "truncated", "good"}) {
+        auto plan = [&] { return eg::plan_unity_export(project, eg::UnityKind::Model, name, "model 123"); };
+        const auto first = plan();
+        const auto claim = eg::claim_unity_target(first);
+        CHECK(claim.ok);
+        const auto file = name + ".fbx";
+        std::ofstream(claim.writeTo / file) << "previous";
+        CHECK(eg::commit_unity_export(first, claim).ok);
+        const auto marker = first.folder / eg::kUnityMarker;
+        const auto before = slurp(marker);
+        const auto s = export_unity_model(vrchat_quad(), plan(), 123, vrc);
+        if (name == "good") {
+            CHECK(s.ok && s.fbx);
+            CHECK(slurp(first.folder / file) != "previous");
+            const auto committed = slurp(marker);
+            std::atomic<bool> cancelled{true};
+            vrc.cancel = &cancelled;
+            const auto stopped = export_unity_model(vrchat_quad(), plan(), 123, vrc);
+            CHECK_FALSE(stopped.ok);
+            CHECK(stopped.error.find("cancelled") != std::string::npos);
+            CHECK_EQ(slurp(marker), committed);
+            vrc.cancel = nullptr;
+        } else {
+            CHECK_FALSE(s.ok);
+            CHECK(s.error.find(name == "crash" ? "exited with 7" : "incomplete") != std::string::npos);
+            CHECK(s.error.find("unchanged") != std::string::npos);
+            CHECK_EQ(slurp(first.folder / file), std::string("previous"));
+            CHECK_EQ(slurp(marker), before);
+            CHECK_FALSE(fs::exists(first.folder / (name + ".glb")));
+        }
+    }
+    fs::remove_all(project);
+}
+
+CM_TEST(ripper_unity, npc_conversion_requires_every_requested_fbx) {
+    const auto folder = scratch("npc_blender");
+    const auto good = (folder / "good.glb").string();
+    const auto bad = (folder / "truncated.glb").string();
+    std::ofstream(good) << "glb";
+    std::ofstream(bad) << "glb";
+    std::string log;
+    CHECK_FALSE(convert_files_to_fbx(folder.string(), {good, bad}, log, CM_FAKE_BLENDER));
+    CHECK(log.find("truncated.fbx") != std::string::npos);
+    castlemist::exportgltf::UnityExportSummary s;
+    s.ok = true;
+    unity_check_fbx(s, true, false, log);
+    CHECK_FALSE(s.ok);
+    CHECK(s.error.find("truncated.fbx") != std::string::npos);
+    CHECK(convert_files_to_fbx(folder.string(), {good}, log, CM_FAKE_BLENDER));
+    fs::remove_all(folder);
+}
 
 // A failing Blender leaves its own output in "<Name> blender.log", then
 // castlemist's reason; a stale log from an earlier run is not kept.

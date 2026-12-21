@@ -23,31 +23,36 @@
 #include <string>
 #include <vector>
 
+#include "castlemist/core/text_kind.h"
 #include "castlemist/format/web_inflate.h"
 
 namespace castlemist::format::web {
 
 enum class PakKind : int {
-    Text,
-    JavaScript,
-    Svg,
-    Html,
-    Css,
-    Png,
+    ActionScript = static_cast<int>(core::TextKind::ActionScript),
+    Css = static_cast<int>(core::TextKind::Css),
+    Documentation = static_cast<int>(core::TextKind::Documentation),
+    Html = static_cast<int>(core::TextKind::Html),
+    JavaScript = static_cast<int>(core::TextKind::JavaScript),
+    Json = static_cast<int>(core::TextKind::Json),
+    License = static_cast<int>(core::TextKind::License),
+    Php = static_cast<int>(core::TextKind::Php),
+    Plain = static_cast<int>(core::TextKind::Plain),
+    Xml = static_cast<int>(core::TextKind::Xml),
+    Png = static_cast<int>(core::TextKind::Count),
     Binary,
-    Json,
     Webp,
     Font,
     Jpeg,
     Gif,
+    Avif,
     Count
 };
-/// "text", "javascript", "svg", "html", "css", "png", "binary", "json", "webp",
-/// "font", "jpeg", "gif".
+/// The catalogue kind for text, otherwise the resource type in lower case.
 const char* pak_kind_label(PakKind k);
-/// Images the image viewer shows (PNG, JPEG, GIF, WebP).
+/// Images the image viewer shows (PNG, JPEG, GIF, WebP, AVIF).
 bool pak_kind_is_image(PakKind k);
-/// Texts the text viewer shows (text, JavaScript, SVG, HTML, CSS, JSON).
+/// Any of the shared text kinds.
 bool pak_kind_is_text(PakKind k);
 
 struct PakEntry {
@@ -60,7 +65,7 @@ struct PakEntry {
     uint64_t size = 0;          ///< unpacked length (the stored length when not packed)
     PakKind kind = PakKind::Binary;
     bool classified = false;
-    std::string note;           ///< "AVIF image (not decoded)", "FLAC audio", or why it did not unpack
+    std::string note;           ///< "FLAC audio", or why it did not unpack
 };
 
 struct PakFile {
@@ -89,7 +94,7 @@ void classify_pak(PakFile& pak, const uint8_t* d, size_t n, size_t limit = kMaxU
                   size_t budget = size_t(512) << 20, const std::function<bool()>& cancelled = {});
 
 /// The kind of unpacked resource bytes, and a note for what it cannot show
-/// ("AVIF image (not decoded)", "FLAC audio", "empty").
+/// ("FLAC audio", "empty").
 PakKind sniff_resource(const uint8_t* d, size_t n, std::string* note = nullptr, uint32_t encoding = 1);
 
 /// The unpacked bytes of entry @p index (an alias's target's), at most @p limit.

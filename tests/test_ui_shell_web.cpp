@@ -17,6 +17,7 @@
 
 #include <windows.h>
 
+#include <algorithm>
 #include <cstdlib>
 #include <fstream>
 #include <iterator>
@@ -375,13 +376,120 @@ CM_TEST(shell_web, images_decode_within_the_pixel_limit) {
     CHECK_FALSE(shell::web_decode_image(avif.data(), avif.size(), none, why));
 }
 
+CM_TEST(shell_web, avif_preview_is_bounded_and_decodes_rgba) {
+    namespace img = castlemist::img;
+    // ffmpeg -f lavfi -i color=red:s=4x2 -frames:v 1 -c:v libaom-av1 -still-picture 1 -crf 0
+    const auto data = read_file(CM_TEST_DATA_DIR "/images/red.avif");
+    CHECK(!data.empty());
+    if (data.empty()) return;
+    const auto* d = data.data();
+    const size_t n = data.size();
+    CHECK(img::is_image(d, n));
+    CHECK(web::sniff_resource(d, n) == web::PakKind::Avif);
+    CHECK(web::pak_kind_is_image(web::PakKind::Avif));
+    CHECK_EQ(std::string(web::pak_kind_label(web::PakKind::Avif)), std::string("avif"));
+    uint32_t w = 0, h = 0;
+    CHECK(shell::probe_image_size(d, n, w, h));
+    CHECK_EQ(w, 4u);
+    CHECK_EQ(h, 2u);
+    shell::ImagePixels px;
+    std::string why;
+    CHECK(shell::web_decode_image(d, n, px, why));
+    CHECK(px.valid());
+    if (px.valid()) {
+        CHECK_EQ(px.format, std::string("AVIF"));
+        CHECK_EQ(px.width, 4);
+        CHECK_EQ(px.height, 2);
+        CHECK_EQ(px.rgba->size(), size_t(32));
+        CHECK((*px.rgba)[0] > 245 && (*px.rgba)[1] < 10 && (*px.rgba)[2] < 10);
+        CHECK_EQ((*px.rgba)[3], uint8_t(255));
+    }
+    CHECK_FALSE(img::decode(d, n, 3));
+    CHECK_FALSE(img::decode(d, n, 0));
+    for (size_t len = 0; len < n; ++len)
+        CHECK_FALSE(shell::web_decode_image(d, len, px, why));
+
+    // Keep the container intact and corrupt just the AV1 sample.
+    auto broken = data;
+    const std::string mdat = "mdat";
+    const auto payload = std::search(broken.begin(), broken.end(), mdat.begin(), mdat.end());
+    CHECK(broken.end() - payload > 4);
+    if (broken.end() - payload > 4) {
+        std::fill(payload + 4, broken.end(), uint8_t(255));
+        CHECK_FALSE(shell::web_decode_image(broken.data(), broken.size(), px, why));
+    }
+
+    // Corrupt the dimensions of the image spatial extents box.
+    auto huge = data;
+    const std::string tag = "ispe";
+    auto at = std::search(huge.begin(), huge.end(), tag.begin(), tag.end());
+    CHECK(huge.end() - at >= 16);
+    if (huge.end() - at < 16) return;
+    // Width 8193, height 2. The probe can report the size even though the
+    // decoder must refuse it before allocating a frame.
+    at[10] = 0x20;
+    at[11] = 0x01;
+    CHECK(shell::probe_image_size(huge.data(), huge.size(), w, h));
+    CHECK_EQ(w, 8193u);
+    CHECK_EQ(h, 2u);
+    CHECK_FALSE(img::decode(huge.data(), huge.size()));
+    CHECK_FALSE(shell::web_decode_image(huge.data(), huge.size(), px, why));
+    CHECK(why.find("8193") != std::string::npos);
+    CHECK(why.find("more than this viewer decodes") != std::string::npos);
+
+    // 8192 x 8192 exceeds the pixel budget even though both sides fit.
+    at[11] = 0;
+    at[14] = 0x20;
+    at[15] = 0;
+    CHECK_FALSE(shell::web_decode_image(huge.data(), huge.size(), px, why));
+    CHECK(why.find("more than this viewer decodes") != std::string::npos);
+
+    std::fill(at + 8, at + 16, uint8_t(255));
+    CHECK_FALSE(img::decode(huge.data(), huge.size()));
+    CHECK_FALSE(shell::web_decode_image(huge.data(), huge.size(), px, why));
+    CHECK(why.find("too large") != std::string::npos);
+}
+
+CM_TEST(shell_web, pack_rows_and_filters_use_catalogue_names_for_chromium_resources) {
+    const struct {
+        std::string text;
+        const char* label;
+    } cases[] = {
+        {"a { color: red; }", "css"},
+        {"# Intro", "documentation"},
+        {"See <a href=\"#\">details</a>", "html"},
+        {"import*as e from './bindings.js';", "javascript"},
+        {"{ // manifest\n \"name\": \"x\" }", "json"},
+        {"Open in new tab", "plain"},
+        {"<svg/>", "xml"},
+    };
+    web::PakFile pak;
+    for (const auto& [text, label] : cases) {
+        web::PakEntry e;
+        e.kind = web::sniff_resource(reinterpret_cast<const uint8_t*>(text.data()), text.size());
+        CHECK(web::pak_kind_is_text(e.kind));
+        pak.entries.push_back(e);
+        CHECK_EQ(shell::pak_row(pak, pak.entries.size() - 1).kind, std::string(label));
+    }
+    const auto chips = shell::pak_chips(pak);
+    CHECK_EQ(chips.size(), std::size(cases) + 1);
+    if (chips.size() != std::size(cases) + 1) return;
+    for (size_t i = 0; i < std::size(cases); ++i) {
+        CHECK_EQ(chips[i + 1].label, std::string(cases[i].label));
+        const auto rows = shell::pak_filter(pak, chips[i + 1].key, "");
+        CHECK(rows.size() == 1 && rows.front() == i);
+    }
+}
+
 CM_TEST(shell_web, text_resources_get_their_kinds_language) {
+    CHECK(shell::pak_text_lang(web::PakKind::ActionScript) == shell::TextLang::ActionScript);
+    CHECK(shell::pak_text_lang(web::PakKind::Php) == shell::TextLang::Php);
     CHECK(shell::pak_text_lang(web::PakKind::JavaScript) == shell::TextLang::JavaScript);
     CHECK(shell::pak_text_lang(web::PakKind::Css) == shell::TextLang::Css);
     CHECK(shell::pak_text_lang(web::PakKind::Json) == shell::TextLang::Json);
     CHECK(shell::pak_text_lang(web::PakKind::Html) == shell::TextLang::Markup);
-    CHECK(shell::pak_text_lang(web::PakKind::Svg) == shell::TextLang::Markup);
-    CHECK(shell::pak_text_lang(web::PakKind::Text) == shell::TextLang::Plain);
+    CHECK(shell::pak_text_lang(web::PakKind::Xml) == shell::TextLang::Markup);
+    CHECK(shell::pak_text_lang(web::PakKind::Plain) == shell::TextLang::Plain);
 }
 
 CM_TEST(shell_web, a_windows_font_names_itself_and_draws_a_sheet) {

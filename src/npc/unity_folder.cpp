@@ -110,11 +110,11 @@ castlemist::exportgltf::UnityExportSummary export_npc_unity(Gw2Dat& dat, const N
     UnityFolderResult r = export_npc_unity_folder(dat, record, look, claim.writeTo, fbx, blender, cancel);
     s.ok = r.ok;
     s.error = r.error;
-    s.fbx = r.fbx;
-    if (!s.fbx) s.fbxWhy = ripper::unity_blender_why(r.fbxLog);
+    ripper::unity_check_fbx(s, fbx, r.fbx, r.fbxLog);
     eg::unity_add_texture_issues(s, r.missingTextures);
-    if (r.ok) eg::unity_apply_commit(s, eg::commit_unity_export(t, claim));
+    if (s.ok) eg::unity_apply_commit(s, eg::commit_unity_export(t, claim));
     else eg::abandon_unity_export(t, claim);
+    if (!s.ok && !r.fbx && fbx && r.ok) r.fbxLog = s.fbxWhy;
     r.folder = t.folder;
     // Blender's log names the staging folder, which is gone now: name the export folder instead.
     for (const std::string stage = utf8(claim.writeTo); !stage.empty();) {

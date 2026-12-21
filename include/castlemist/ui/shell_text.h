@@ -23,6 +23,8 @@
 
 #pragma once
 
+#include "castlemist/core/text_kind.h"
+
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -47,6 +49,8 @@ enum class TextLang : int {
 };
 /// "CSS", "HTML / XML", "JavaScript", "JSON", "ActionScript", "PHP"; "" for Plain.
 const char* text_lang_label(TextLang lang);
+/// Same highlighting for a loose text entry and one inside a resource pack.
+TextLang text_language(core::TextKind kind);
 
 // ----------------------------------------------------------------- colours --
 

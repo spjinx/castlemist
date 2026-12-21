@@ -16,6 +16,7 @@
 #include "castlemist/ui/shell_tools.h"
 #include "castlemist/ui/shell_unity.h"
 
+#include <atomic>
 #include <memory>
 #include <system_error>
 
@@ -29,18 +30,12 @@ namespace rp = castlemist::ripper;
 constexpr wchar_t kCaption[] = L"Export to Unity";
 
 bool g_running = false;   // UI thread only
+std::atomic<bool> g_cancel{false};
+ToolWorker* g_worker = nullptr;
 
 std::string utf8(const fs::path& p) {
     const std::u8string s = p.u8string();
     return std::string(s.begin(), s.end());
-}
-
-/// The Unity exports' worker: its own handle on the archive, results back on the UI
-/// thread. Made on first use (on the UI thread) and never destroyed: the process ends
-/// without tearing it down, as it does for the other exports' threads.
-ToolWorker& unity_worker() {
-    static ToolWorker* worker = new ToolWorker();
-    return *worker;
 }
 
 /// Holds the shared content map while a job that may read it exists (an NPC dressed from its look).
@@ -88,6 +83,18 @@ void choose_unity_project(HWND owner, std::function<void(const fs::path&)> then)
 
 bool unity_export_running() { return g_running; }
 
+ToolWorker& unity_worker() {
+    if (!g_worker) g_worker = new ToolWorker();
+    return *g_worker;
+}
+
+void cancel_unity_export() { g_cancel = true; }
+
+void wait_unity_export() {
+    // g_running is cleared by a UI callback that may never run after WM_DESTROY.
+    if (g_worker) g_worker->wait_idle();
+}
+
 void begin_unity_export(HWND owner, eg::UnityKind kind, const std::string& name, const std::string& source,
                         std::function<void(const eg::UnityTarget&)> go) {
     if (g_running) {
@@ -105,6 +112,7 @@ void begin_unity_export(HWND owner, eg::UnityKind kind, const std::string& name,
         // exclusively there, so one that appears in the meantime is never used.
         auto start = [owner, t, go] {
             if (g_running) return;   // another one started while the question was open
+            g_cancel = false;
             g_running = true;
             set_main_status(L"Exporting to Unity: " + utf8_to_wide(t.assetsPath) + L"...");
             go(t);
@@ -155,7 +163,9 @@ void do_export_unity(HWND hwnd) {
     begin_unity_export(hwnd, eg::UnityKind::Model, name, source, [hwnd, model, fileId](const eg::UnityTarget& t) {
         set_main_status(L"Exporting to Unity (Blender runs after the textures)...");
         unity_worker().run([hwnd, model, fileId, t]() -> ToolWorker::Done {
-            eg::UnityExportSummary s = rp::export_unity_model(*model, t, fileId);
+            rp::VrchatOptions vrc;
+            vrc.cancel = &g_cancel;
+            eg::UnityExportSummary s = rp::export_unity_model(*model, t, fileId, vrc);
             return [hwnd, s = std::move(s)] { finish_unity_export(hwnd, s); };
         });
     });
@@ -172,7 +182,7 @@ void export_unity_npc(HWND owner, const castlemist::npc::NpcRecord& record, cons
         std::shared_ptr<MapReader> reader = map ? std::make_shared<MapReader>() : nullptr;
         unity_worker().post(0, dat_path, [owner, record, t, progress, reader](Gw2Dat* dat) mutable -> ToolWorker::Done {
             eg::UnityExportSummary s = rp::unity_summary_of(t);
-            if (dat) s = castlemist::npc::export_npc_unity(*dat, record, 0, t, true);
+            if (dat) s = castlemist::npc::export_npc_unity(*dat, record, 0, t, true, {}, &g_cancel);
             else s.error = "Castlemist couldn't open Gw2.dat.";
             reader.reset();
             return [owner, t, progress, s = std::move(s)] {
@@ -189,7 +199,9 @@ void export_unity_avatar(HWND owner, const castlemist::character::CharacterManif
                        [owner, manifest, options, dat_path, progress](const eg::UnityTarget& t) {
         if (progress) progress(true, "Exporting " + manifest.name + " to Unity (Blender runs in the background)...");
         unity_worker().run([owner, manifest, options, dat_path, progress, t]() -> ToolWorker::Done {
-            eg::UnityExportSummary s = rp::export_unity_avatar(manifest, dat_path, t, options);
+            rp::VrchatOptions vrc;
+            vrc.cancel = &g_cancel;
+            eg::UnityExportSummary s = rp::export_unity_avatar(manifest, dat_path, t, options, vrc);
             return [owner, t, progress, s = std::move(s)] {
                 if (progress) progress(false, s.ok ? "Exported to " + t.assetsPath : "Export to Unity failed: " + s.error);
                 finish_unity_export(owner, s);

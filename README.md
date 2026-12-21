@@ -84,6 +84,8 @@ Third-party libraries, each under its own licence: [nlohmann/json](https://githu
 [dr_libs](https://github.com/mackron/dr_libs),
 [libjpeg-turbo](https://github.com/libjpeg-turbo/libjpeg-turbo),
 [libwebp](https://chromium.googlesource.com/webm/libwebp),
+[libavif](https://github.com/AOMediaCodec/libavif),
+[dav1d](https://github.com/videolan/dav1d),
 [GLM](https://github.com/g-truc/glm) and [xatlas](https://github.com/jpcy/xatlas).
 See [`external/README.md`](external/README.md). Cinematics play through the
 `bink2w64.dll` inside your own Guild Wars 2 install; castlemist ships no Bink

@@ -29,7 +29,11 @@ namespace Castlemist
         public const int FlagsChunk = 20000;   // transforms per flags call (UNPROVEN timing: SetStaticEditorFlags on ~20k objects)
 
         [MenuItem("Castlemist/Transfer/Write Occlusion Snippets For Guildstone")]
-        static void Menu() { Debug.Log("CASTLEMIST " + Write("guildstone", 3415804)); }
+        static void Menu()
+        {
+            if (!TransferTarget.Exists("guildstone")) { Debug.LogWarning("CASTLEMIST " + TransferTarget.MissingMessage("guildstone")); return; }
+            Debug.Log("CASTLEMIST " + Write("guildstone", 3415804));
+        }
 
         static string F(double f) { return f.ToString("0.###", CultureInfo.InvariantCulture); }
 
@@ -79,7 +83,7 @@ namespace Castlemist
                 .Replace("@@LARGEMAP@@", F(Occlusion.LargeMap)).Replace("@@HOLE@@", F(Occlusion.SmallestHole)).Replace("@@BACKFACE@@", F(Occlusion.BackfaceThreshold))
                 .Replace("@@BACKDROP@@", F(Occlusion.BackdropSize));
 
-            string dir = (t.PackageDir ?? "E:/cm_stage/transfer/{map}_{target}").Replace("{map}", mapId.ToString(CultureInfo.InvariantCulture)).Replace("{target}", target) + "/occlusion";
+            string dir = t.PackageFolder(mapId.ToString(CultureInfo.InvariantCulture)) + "/occlusion";
             Directory.CreateDirectory(dir);
             foreach (string old in Directory.GetFiles(dir, "*.cs.txt")) File.Delete(old);   // our own previous snippets only
             var files = new List<string>();

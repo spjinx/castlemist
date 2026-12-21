@@ -1808,6 +1808,117 @@ const std::set<std::tuple<long long, long long, long long>> kFakeMaps = {{7, 800
 
 } // namespace
 
+CM_TEST(index_clues, revision_six_requires_the_material_table) {
+    Sandbox s("material_table");
+    write_archive(s.dat, clue_archive());
+    const auto tpl = write_template(s, "tpl.json", R"({"chunks": {}})").string();
+    FakeClues fake;
+    clue_build(s, fake.reader(), tpl, false, nullptr, "6");
+    CHECK(exec_on(s.db, "DROP TABLE model_materials"));
+    const auto damaged = slurp(s.db);
+    auto options = s.options();
+    options.template_path = tpl;
+    options.clues = fake.reader();
+    options.clue_revision = "6";
+    const auto result = build_index(options, nullptr, nullptr);
+    CHECK(result.outcome == BuildOutcome::Failed);
+    CHECK_MSG(result.message.find("missing model_materials") != std::string::npos, result.message);
+    CHECK_MSG(result.message.find("--replace-damaged") != std::string::npos, result.message);
+    CHECK(slurp(s.db) == damaged);
+}
+
+CM_TEST(index_clues, an_empty_material_lookup_still_checks_the_open_generation) {
+    Sandbox s("material_generation");
+    write_archive(s.dat, clue_archive());
+    const auto tpl = write_template(s, "tpl.json", R"({"chunks": {}})").string();
+    FakeClues fake;
+    clue_build(s, fake.reader(), tpl, false, nullptr, "6");
+    std::string why;
+    bind_archive(identity_of(s.dat).to_string());
+    for (const auto* key : {"generation_id", "clue_provenance", "clue_tables"}) {
+        CHECK_MSG(castlemist::db::open(s.db.wstring(), why), why);
+        const auto rows = material_models(1, &why);
+        CHECK(rows && rows->empty() && why.empty());
+        const auto original = peek(s.db).meta.at(key);
+        const auto update = [&](const std::string& value) {
+            return exec_on(s.db, ("UPDATE meta SET value='" + value + "' WHERE key='" + key + "'").c_str());
+        };
+        CHECK(update("changed"));
+        CHECK(!material_models(1, &why));
+        CHECK_MSG(why.find("index changed") != std::string::npos, why);
+        castlemist::db::close();
+        CHECK(update(original));
+    }
+    bind_archive({});
+}
+
+CM_TEST(index_clues, material_slots_upgrade_deduplicate_and_follow_the_model) {
+    Sandbox s("material_slots");
+    auto a = clue_archive();
+    a.rows[0] = {tagged_packfile("AMAT", 0)};
+    a.table.emplace_back(8103, 3);
+    write_archive(s.dat, a);
+    const auto tpl = write_template(s, "tpl.json", R"({"chunks": {}})").string();
+    FakeClues fake;
+    clue_build(s, fake.reader(), tpl, false, nullptr, "5");
+    CHECK(exec_on(s.db, "DROP TABLE model_materials"));
+    auto query = [&] {
+        std::string err;
+        CHECK_MSG(castlemist::db::open(s.db.wstring(), err), err);
+        bind_archive(identity_of(s.dat).to_string());
+        const auto models = material_models(1);
+        bind_archive("other");
+        CHECK(!material_models(1, &err));
+        CHECK_MSG(err.find("different revision of Gw2.dat") != std::string::npos, err);
+        castlemist::db::close();
+        bind_archive({});
+        return models;
+    };
+    CHECK(!query());
+    auto& first = fake.answers[{"MODL", 1}];
+    first.kind = "gm";
+    first.materials = {{0, 7001, 1}, {2, 7101, 3}, {4, 7001, 0}};
+    fake.answers[{"MODL", 2}].materials = {{1, 7101, 5}};
+    auto upgrade = [&] { return clue_build(s, fake.reader(), tpl, false, nullptr, kIndexClueRevision); };
+    CHECK_EQ(upgrade(), size_t{4});  // three models and the map, no other entries
+    for (int i = 0; i < 2; ++i) {
+        auto rows = query();
+        CHECK(rows && rows->size() == 2);
+        if (rows && rows->size() == 2) {
+            CHECK_EQ((*rows)[0].base_id, 3u);
+            CHECK_EQ((*rows)[0].file_id, 8003u);
+            CHECK_EQ((*rows)[0].material_file_id, 7101u);
+            CHECK((*rows)[0].other_material_ids == std::vector<uint32_t>{7001});
+            CHECK_EQ((*rows)[0].texture_count, 3u);
+            CHECK_EQ((*rows)[1].base_id, 6u);
+        }
+        CHECK_EQ(upgrade(), size_t{0});
+    }
+    // A failed replacement of a slot must leave the published rows untouched.
+    const auto published = peek(s.db).meta;
+    a.rows[2] = {tagged_packfile("MODL", 1), 41};
+    write_archive(s.dat, a);
+    first.materials = {{0, 7001, 2}};
+    BuildTestHooks fail;
+    fail.fail = [](const char* site) { return std::strcmp(site, "insert_clue_material") == 0; };
+    BuildOptions opt = s.options(&fail);
+    opt.template_path = tpl;
+    opt.clues = fake.reader();
+    opt.clue_revision = kIndexClueRevision;
+    CHECK_FALSE(build_index(opt, nullptr, nullptr).ok());
+    CHECK(peek(s.db).meta == published);
+    CHECK_EQ(upgrade(), size_t{1});
+    const auto replaced = query();
+    CHECK(replaced && replaced->size() == 2 && replaced->front().material_file_id == 7001 &&
+          replaced->front().other_material_ids.empty() && replaced->front().texture_count == 2);
+
+    a.rows[2] = {tagged_packfile("CINP", 0), 42};  // same length, different MFT CRC
+    write_archive(s.dat, a);
+    CHECK_EQ(upgrade(), size_t{1});
+    const auto rows = query();
+    CHECK(rows && rows->size() == 1 && rows->front().base_id == 6);
+}
+
 CM_TEST(index_clues, only_containers_with_clues_are_read_for_them) {
     CHECK(is_clue_container("MODL"));
     CHECK(is_clue_container("mapc"));

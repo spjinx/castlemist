@@ -16,6 +16,8 @@
 #include <nlohmann/json.hpp>
 
 #include "castlemist/native/amat_texture_role.h"
+#include "castlemist/ripper/thumbnail.h"
+#include "castlemist/ui/shell_composite.h"
 
 namespace castlemist::ui::shell {
 namespace {
@@ -304,6 +306,46 @@ std::vector<MaterialInfoRow> material_shader_right(const ex::AmatView& doc, int 
 
 // ---------------------------------------------------------------- session --
 
+namespace {
+
+ImagePixels thumbnail(const ModelPreview& model, int size, bool alpha_test = true) {
+    auto view = ripper::three_quarter_top_view();
+    view.alpha_test = alpha_test;
+    view.background = {0, 0, 0, 0};
+    auto img = ripper::render_thumbnail(model, size, view);
+    for (size_t i = 3; i < img.px.size(); i += 4)
+        if (img.px[i])
+            return {img.w, img.h, std::make_shared<const std::vector<uint8_t>>(std::move(img.px)), "mesh"};
+    return {};
+}
+
+// The AMAT defines slots. The selected model supplies the actual texture.
+// Draw the three faces visible from three_quarter_top_view, each with the full UV square.
+ImagePixels sample_cube(ModelPreview& model, uint32_t slot) {
+    model.meshes.clear();
+    auto& mesh = model.meshes.emplace_back();
+    mesh.materialIndex = slot;
+    for (int axis = 0; axis < 3; ++axis) {
+        const auto start = static_cast<uint32_t>(mesh.vertices.size());
+        for (int corner = 0; corner < 4; ++corner) {
+            GVertex v{};
+            v.u = static_cast<float>(corner & 1);
+            v.v = static_cast<float>(corner >> 1);
+            v.px = axis == 0 ? 0.f : v.u;
+            v.py = axis == 1 ? 0.f : axis == 0 ? 1.f - v.u : v.v;
+            v.pz = axis == 2 ? 0.f : v.v;
+            v.nx = axis == 0 ? -1.f : 0.f;
+            v.ny = axis == 1 ? -1.f : 0.f;
+            v.nz = axis == 2 ? -1.f : 0.f;
+            mesh.vertices.push_back(v);
+        }
+        for (uint32_t i : {0u, 1u, 2u, 2u, 1u, 3u}) mesh.indices.push_back(start + i);
+    }
+    return thumbnail(model, 192, false);  // show the entire atlas, including masked texels
+}
+
+} // namespace
+
 struct MaterialSession::Impl : std::enable_shared_from_this<MaterialSession::Impl> {
     Env env;
     MaterialState state;   // UI thread
@@ -314,6 +356,11 @@ struct MaterialSession::Impl : std::enable_shared_from_this<MaterialSession::Imp
         uint64_t gen = 0;
         uint32_t base = 0;
         std::shared_ptr<const std::vector<uint8_t>> bytes;
+        std::shared_ptr<CompositeSource> source;
+        std::shared_ptr<const MaterialModels> models;
+        bool refresh = false;
+        int row = -1;
+        bool automatic = false;
     };
     std::mutex m;
     std::condition_variable cv;
@@ -321,6 +368,106 @@ struct MaterialSession::Impl : std::enable_shared_from_this<MaterialSession::Imp
     bool quit = false;
     int in_hand = 0;
     std::thread worker;
+
+    // The UI keeps the lazy source across AMAT selections. Only render() opens or
+    // reads it. A job in flight keeps its own reference if the view closes.
+    std::string dat_path;
+    std::shared_ptr<CompositeSource> source;
+    bool refresh_pending = false;
+
+    void refresh() {
+        if (!state.base) return;
+        if (state.loading) {
+            refresh_pending = true;
+            return;
+        }
+        if (!state.doc) return;
+        state.models.reset();
+        state.usage = "Looking up models...";
+        state.preview_row = -1;
+        state.previewing = false;
+        state.preview = {};
+        state.cube = {};
+        state.preview_note.clear();
+        {
+            std::lock_guard<std::mutex> lk(m);
+            jobs.push_back({++gen, state.base, {}, source, {}, true});
+        }
+        cv.notify_all();
+        if (env.changed) env.changed();
+    }
+
+    void pick(int row, bool automatic) {
+        if (!state.models || row < 0 || static_cast<size_t>(row) >= state.models->size()) return;
+        if (row == state.preview_row && state.preview.valid()) return;
+        state.preview_row = row;
+        state.previewing = true;
+        state.preview = {};
+        state.cube = {};
+        state.preview_note = "Rendering...";
+        {
+            std::lock_guard<std::mutex> lk(m);
+            jobs.push_back({++gen, state.base, {}, source, state.models, false, row, automatic});
+        }
+        cv.notify_all();
+    }
+
+    void render(const Job& job) {
+        ImagePixels pixels, cube;
+        int selected = job.row;
+        // Try a few alternatives for the initial view. An explicit choice stays put.
+        const int end = std::min(static_cast<int>(job.models->size()), job.row + (job.automatic ? 4 : 1));
+        for (int i = job.row; i < end && gen == job.gen; ++i) {
+            const auto& use = (*job.models)[static_cast<size_t>(i)];
+            if (!use.file_id || (!env.load && !job.source)) continue;
+            try {
+                auto model = env.load ? env.load(use.file_id) : job.source->model(use.file_id);
+                if (!model || gen != job.gen) continue;
+                std::erase_if(model->meshes, [&](const ModelMeshCPU& mesh) {
+                    if (mesh.materialIndex >= model->materials.size() ||
+                        mesh.indices.size() < 3 || mesh.vertices.empty()) return true;
+                    const auto id = model->materials[mesh.materialIndex].materialFile;
+                    return id != use.material_file_id &&
+                           std::ranges::find(use.other_material_ids, id) == use.other_material_ids.end();
+                });
+                if (model->meshes.empty()) continue;
+                auto image = thumbnail(*model, 448);
+                if (!image.valid()) continue;
+                if (!pixels.valid()) {
+                    pixels = image;
+                    selected = i;
+                }
+                // Prefer a textured example over a plain mesh on the first open.
+                const auto textured = std::find_if(model->meshes.begin(), model->meshes.end(),
+                    [&](const ModelMeshCPU& mesh) {
+                        const int t = model->materials[mesh.materialIndex].diffuseTex;
+                        return t >= 0 && static_cast<size_t>(t) < model->textures.size() &&
+                               !model->textures[t].rgba.empty();
+                    });
+                if (textured != model->meshes.end()) {
+                    cube = sample_cube(*model, textured->materialIndex);
+                    if (cube.valid()) {
+                        pixels = image;
+                        selected = i;
+                        break;
+                    }
+                }
+            } catch (const std::exception&) {
+                // A single unreadable model does not invalidate the material or its list.
+            }
+        }
+        if (!env.post || gen != job.gen) return;
+        env.post([self = weak_from_this(), g = job.gen, pixels, cube, selected] {
+            auto s = self.lock();
+            if (!s || s->dead || g != s->gen) return;
+            s->state.previewing = false;
+            s->state.preview = pixels;
+            s->state.cube = cube;
+            s->state.preview_row = selected;
+            s->state.preview_note = pixels.valid() ? "" : "No visible mesh for this material.";
+            if (s->env.changed) s->env.changed();
+        });
+    }
 
     void run() {
         for (;;) {
@@ -333,42 +480,69 @@ struct MaterialSession::Impl : std::enable_shared_from_this<MaterialSession::Imp
                 jobs.clear();
                 ++in_hand;
             }
-            std::shared_ptr<const ex::AmatView> doc;
-            std::string why;
-            if (job.gen == gen.load()) {
-                try {
-                    const std::shared_ptr<const nlohmann::json> tpl = env.tpl ? env.tpl() : nullptr;
-                    if (job.gen != gen.load()) {
-                        // Superseded or shutting down while the template loaded: skip the read.
-                    } else if (!tpl) why = "No struct template is loaded, so the material file cannot be read.";
-                    else if (!job.bytes) why = "The entry has no bytes.";
-                    else {
-                        auto d = std::make_shared<ex::AmatView>(ex::read_material(*job.bytes, *tpl));
-                        if (!d->ok() && d->shaders.empty() && d->chunks.empty()) why = d->error;
-                        doc = std::move(d);
-                    }
-                } catch (const std::exception& e) {
-                    why = e.what();
-                }
-            }
-            const std::weak_ptr<Impl> self = weak_from_this();
-            const uint64_t g = job.gen;
-            if (env.post) {
-                env.post([self, g, doc, why] {
-                    auto s = self.lock();
-                    if (!s || s->dead || g != s->gen.load()) return;
-                    s->state.loading = false;
-                    s->state.doc = doc;
-                    s->state.error = why.empty() && doc && !doc->ok() ? doc->error : why;
-                    ++s->state.serial;
-                    if (s->env.changed) s->env.changed();
-                });
-            }
+            if (job.models) render(job);
+            else read(job);
             {
                 std::lock_guard<std::mutex> lk(m);
                 --in_hand;
             }
             cv.notify_all();
+        }
+    }
+
+    void read(const Job& job) {
+        std::shared_ptr<const ex::AmatView> doc;
+        std::shared_ptr<const MaterialModels> models;
+        std::string why, lookup_error;
+        if (!job.refresh && job.gen == gen.load()) {
+            try {
+                const std::shared_ptr<const nlohmann::json> tpl = env.tpl ? env.tpl() : nullptr;
+                if (job.gen != gen.load()) {
+                    // Superseded or shutting down while the template loaded: skip the read.
+                } else if (!tpl) why = "No struct template is loaded, so the material file cannot be read.";
+                else if (!job.bytes) why = "The entry has no bytes.";
+                else {
+                    auto d = std::make_shared<ex::AmatView>(ex::read_material(*job.bytes, *tpl));
+                    if (!d->ok() && d->shaders.empty() && d->chunks.empty()) why = d->error;
+                    doc = std::move(d);
+                }
+            } catch (const std::exception& e) {
+                why = e.what();
+            }
+        }
+        if ((doc || job.refresh) && job.base && gen == job.gen && (env.models || job.source)) {
+            try {
+                auto rows = env.models ? env.models(job.base) : db::material_models(job.base, &lookup_error);
+                if (rows) models = std::make_shared<const MaterialModels>(std::move(*rows));
+            } catch (const std::exception& e) {
+                lookup_error = e.what();
+            }
+        }
+        const std::weak_ptr<Impl> self = weak_from_this();
+        const uint64_t g = job.gen;
+        if (env.post) {
+            env.post([self, g, doc, why, models, lookup_error, refresh = job.refresh] {
+                auto s = self.lock();
+                if (!s || s->dead || g != s->gen.load()) return;
+                if (!refresh) {
+                    s->state.loading = false;
+                    s->state.doc = doc;
+                    s->state.error = why.empty() && doc && !doc->ok() ? doc->error : why;
+                    ++s->state.serial;
+                    if (s->refresh_pending && doc) {
+                        s->refresh_pending = false;
+                        s->refresh();
+                        return;
+                    }
+                }
+                s->state.models = models;
+                if (models) s->state.usage = "Used by " + plural(models->size(), "model", "models");
+                else if (!lookup_error.empty()) s->state.usage = lookup_error;
+                else if (s->state.base) s->state.usage = "Build index to see models using this material.";
+                else s->state.usage = "Open this material in Gw2.dat to see its models.";
+                s->pick(0, true);
+                if (s->env.changed) s->env.changed();
+            });
         }
     }
 };
@@ -391,22 +565,47 @@ MaterialSession::~MaterialSession() {
 
 const MaterialState& MaterialSession::state() const { return impl_->state; }
 
-void MaterialSession::open(uint32_t base, std::shared_ptr<const std::vector<uint8_t>> bytes) {
+void MaterialSession::open(uint32_t base, std::shared_ptr<const std::vector<uint8_t>> bytes, std::string dat_path) {
     const uint64_t g = ++impl_->gen;
     impl_->state = MaterialState{};
+    impl_->refresh_pending = false;
+    if (dat_path != impl_->dat_path) {
+        impl_->dat_path = std::move(dat_path);
+        impl_->source.reset();
+        if (!impl_->dat_path.empty() && !impl_->env.load)
+            impl_->source = composite_dat_source(impl_->dat_path);
+    }
     impl_->state.base = base;
     impl_->state.loading = true;
     impl_->state.serial = g * 2;
     {
         std::lock_guard<std::mutex> lk(impl_->m);
-        impl_->jobs.push_back({g, base, std::move(bytes)});
+        impl_->jobs.push_back({g, base, std::move(bytes), impl_->source, {}});
     }
     impl_->cv.notify_all();
     if (impl_->env.changed) impl_->env.changed();
 }
 
+void MaterialSession::preview(int row) {
+    impl_->pick(row, false);
+    if (impl_->env.changed) impl_->env.changed();
+}
+
+void MaterialSession::refresh_models() { impl_->refresh(); }
+
 void MaterialSession::close() {
+    impl_->source.reset();
+    impl_->dat_path.clear();
+    if (impl_->state.base || impl_->state.loading || impl_->state.doc || !impl_->state.error.empty())
+        entry_pending();
+}
+
+void MaterialSession::entry_pending() {
     const uint64_t g = ++impl_->gen;
+    {
+        std::lock_guard<std::mutex> lk(impl_->m);
+        impl_->jobs.clear();
+    }
     impl_->state = MaterialState{};
     impl_->state.serial = g * 2;
     if (impl_->env.changed) impl_->env.changed();

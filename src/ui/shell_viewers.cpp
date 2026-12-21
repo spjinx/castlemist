@@ -133,4 +133,29 @@ const ViewerSpec* find_viewer(const std::string& id) {
     return nullptr;
 }
 
+int view_kind_of(const std::string& vid, const EntryFacts& f, bool anim_ok) {
+    return (vid == "model.d3d11" || vid == "model.game11") ? 1
+           : (vid == "image.view" || vid == "image.atlas.view") ? 20
+           : vid == "text.view"                            ? 21
+           : (vid == "image" || vid == "image.atlas")      ? 2
+           : vid == "audio"                                ? 3
+           : vid == "video.bink"                           ? 4
+           : vid == "cinematic" && f.video_open            ? 4  // the Movie view: play, pause, seek
+           : vid == "map"                                  ? 5
+           : vid == "anim.clips" && anim_ok                ? 6
+           : vid == "anim.graph" && anim_ok                ? 7
+           : vid == "audio.index"                          ? 40
+           : vid == "audio.script"                         ? 41
+           : vid == "anim.sequences"                       ? 50
+           : vid == "anim.emotes"                          ? 51
+           : vid == "anim.bone-scales"                     ? 52
+           : vid == "portal"                               ? 60
+           : vid == "content.xml"                          ? 61
+           : vid.rfind("cinematic.timeline", 0) == 0       ? 42
+           : vid == "composite"                            ? 62
+           : vid == "web.doc"                              ? 53
+           : vid == "material.amat"                        ? 43
+                                                           : 0;
+}
+
 } // namespace castlemist::ui::shell

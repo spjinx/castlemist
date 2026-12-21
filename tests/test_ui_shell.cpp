@@ -9,23 +9,35 @@
 
 #include "test_framework.h"
 
+#include "audio_view_fixture.h"
+#include "cinematic_view_fixture.h"
+
 #include "castlemist/ui/list_anchor.h"
 #include "castlemist/ui/mft_listview.h"
 #include "castlemist/ui/shell_bridge.h"
+#include "castlemist/ui/shell_audio.h"
 #include "castlemist/ui/shell_catalog.h"
+#include "castlemist/ui/shell_cinematic.h"
 #include "castlemist/ui/shell_commands.h"
 #include "castlemist/ui/shell_controls.h"
 #include "castlemist/ui/shell_tree_nav.h"
 #include "castlemist/ui/shell_viewers.h"
 #include "detail/app_state.h"
+#include "castlemist/media/audio_player.h"
 
 #include <commctrl.h>
 #include <windows.h>
 
 #include <algorithm>
 #include <climits>
+#include <filesystem>
+#include <fstream>
+#include <functional>
+#include <regex>
+#include <sstream>
 #include <map>
 #include <memory>
+#include <optional>
 #include <set>
 #include <string>
 #include <vector>
@@ -163,6 +175,21 @@ CM_TEST(shell_catalog, classifies_from_the_index_columns) {
     shell::CatalogInput glyphs = row(1, "binary");
     glyphs.glyphs = true;
     CHECK(kind_of(glyphs) == K::FontGlyphs);
+}
+
+CM_TEST(shell_catalog, old_indexes_defer_ambiguous_model_categories_until_rebuilt) {
+    using K = shell::Kind;
+    auto kind = [](int revision, const char* fact) {
+        auto c = shell::build_catalog({fact_row(1, "packfile", "MODL", fact)}, {}, true, revision);
+        return static_cast<K>(c->kind.front());
+    };
+    CHECK(kind(4, "axm") == K::Meshes);
+    CHECK(kind(4, "gasm") == K::Meshes);
+    CHECK(kind(4, "asm") == K::Skeletons);
+    CHECK(kind(4, "ax") == K::AnimSets);
+    CHECK(kind(4, "xm") == K::MeshMaterials);
+    CHECK(kind(5, "axm") == K::AnimSets);
+    CHECK(kind(5, "aixm") == K::MeshMaterials);
 }
 
 CM_TEST(shell_catalog, meshes_inherit_animation_only_from_an_animation_sets_rig) {
@@ -750,6 +777,7 @@ CM_TEST(shell_controls, every_classic_model_viewer_control_has_its_shell_control
         {&castlemist::ui::AppState::hwnd_submesh_combo, C::Submesh, "submesh list"},
         {&castlemist::ui::AppState::hwnd_lod_combo, C::Lod, "LOD list"},
         {&castlemist::ui::AppState::hwnd_lod_side, C::LodSideBySide, "Side by side"},
+        {&castlemist::ui::AppState::hwnd_color_by, C::ColorBy, "Colour by"},
         {&castlemist::ui::AppState::hwnd_tex_fullres, C::TexFullRes, "Full-res tex"},
         {&castlemist::ui::AppState::hwnd_tex_reduced, C::TexReduced, "Reduced tex"},
         {&castlemist::ui::AppState::hwnd_uv_map_btn, C::UvMap, "UV Map"},
@@ -1125,4 +1153,500 @@ CM_TEST(shell_catalog, closing_the_branch_of_the_selection_selects_the_branch) {
     // The first catalogue opens Models and Textures.
     const std::vector<bool> first = shell::initial_expansion(*c, {}, true, 0);
     CHECK(first[static_cast<size_t>(textures)] && first[static_cast<size_t>(models)]);
+}
+
+// ------------------------------------------------- the shell's chrome and entries --
+
+CM_TEST(shell_viewers, the_movie_view_gets_the_media_bar) {
+    shell::EntryFacts f;
+    f.loaded = true;
+    f.kind = ::PreviewKind::Cinematic;
+    f.cinematic_doc = 0;  // the Movie action: the timeline steps aside
+    f.video_open = true;
+    CHECK_EQ(std::string(shell::pick_viewer(f).id), std::string("cinematic"));
+    CHECK_EQ(shell::view_kind_of("cinematic", f, true), 4);   // play, pause, seek
+    CHECK_EQ(shell::view_kind_of("cinematic", f, false), 4);
+    f.video_open = false;  // no Bink runtime: the classic text, no bar to drive nothing
+    CHECK_EQ(shell::view_kind_of("cinematic", f, true), 0);
+    // The rest as they were.
+    CHECK_EQ(shell::view_kind_of("video.bink", f, true), 4);
+    CHECK_EQ(shell::view_kind_of("audio", f, true), 3);
+    CHECK_EQ(shell::view_kind_of("cinematic.timeline.movie", f, true), 42);
+    CHECK_EQ(shell::view_kind_of("cinematic.timeline", f, true), 42);
+    CHECK_EQ(shell::view_kind_of("anim.clips", f, true), 6);
+    CHECK_EQ(shell::view_kind_of("anim.clips", f, false), 0);
+    CHECK_EQ(shell::view_kind_of("model.game11", f, true), 1);
+    CHECK_EQ(shell::view_kind_of("text", f, true), 0);
+}
+
+namespace {
+
+std::string shell_source(const char* relative) {
+    std::ifstream in(std::filesystem::path(CM_SOURCE_DIR) / relative, std::ios::binary);
+    std::stringstream s;
+    s << in.rdbuf();
+    return s.str();
+}
+
+/// The body of the function whose definition starts with @p head, braces matched.
+std::string body_of(const std::string& src, const std::string& head) {
+    const size_t at = src.find(head);
+    if (at == std::string::npos) return {};
+    const size_t open = src.find('{', at);
+    if (open == std::string::npos) return {};
+    int depth = 0;
+    for (size_t i = open; i < src.size(); ++i) {
+        if (src[i] == '{') ++depth;
+        else if (src[i] == '}' && --depth == 0) return src.substr(open, i - open + 1);
+    }
+    return {};
+}
+
+} // namespace
+
+// Replacing the archive (clear_entry) or opening another entry closes every viewer an
+// entry was fed to: a sound-script clip, a voice line or a load still in flight does
+// not outlive the entry it was for.
+CM_TEST(shell_app, every_viewer_fed_an_entry_is_closed_with_it) {
+    const std::string src = shell_source("src/shell/shell_app.cpp");
+    CHECK(!src.empty());
+    const std::string applied = body_of(src, "void App::on_entry_applied(");
+    const std::string close = body_of(src, "void App::close_viewers(");
+    CHECK(!applied.empty());
+    CHECK(!close.empty());
+    const std::regex fed(R"(if \((\w+)(?: && \w+)?\) \1->entry_applied\()");
+    int viewers = 0;
+    for (std::sregex_iterator it(applied.begin(), applied.end(), fed), end; it != end; ++it) {
+        const std::string m = (*it)[1].str();
+        ++viewers;
+        CHECK_MSG(close.find("if (" + m + ") " + m + "->entry_opened();") != std::string::npos,
+                  "close_viewers does not close " + m);
+    }
+    CHECK(viewers >= 9);  // anim, pane_viewers, audio, anim_docs, portal, cinematic, composite, web, material
+    // Closing them stops no sound of its own: these events are drained after a loose
+    // file may have been applied, whose clip a stop or unload here would take (the
+    // classic side stopped the old clip at the selection or the install).
+    for (const char* call : {"stop_audio(", "snd::stop(", "snd::unload(", "stop_classic_audio("}) {
+        CHECK_MSG(close.find(call) == std::string::npos, std::string("close_viewers calls ") + call);
+    }
+    CHECK(body_of(src, "void App::clear_entry(").find("close_viewers();") != std::string::npos);
+    CHECK(body_of(src, "void App::on_entry_opened(").find("close_viewers();") != std::string::npos);
+}
+
+namespace {
+
+/// Points g_app at a fresh AppState (no windows: every HWND is null) for one test and
+/// puts the null back after it, as the other tests expect.
+struct ClassicApp {
+    std::unique_ptr<castlemist::ui::AppState> state = std::make_unique<castlemist::ui::AppState>();
+    ClassicApp() { castlemist::ui::bind_app_state(state.get()); }
+    ~ClassicApp() {
+        castlemist::snd::unload();
+        castlemist::ui::bind_app_state(nullptr);
+    }
+    castlemist::ui::AppState& operator*() const { return *state; }
+    castlemist::ui::AppState* operator->() const { return state.get(); }
+};
+
+/// MPEG-1 Layer III frames (128 kbit/s, 44.1 kHz, stereo) of silence, 1152 samples a
+/// frame: a clip the player decodes, @p frames long.
+std::vector<uint8_t> silent_mp3(size_t frames) {
+    std::vector<uint8_t> out;
+    for (size_t i = 0; i < frames; ++i) {
+        const uint8_t hdr[4] = {0xFF, 0xFB, 0x90, 0x00};
+        out.insert(out.end(), hdr, hdr + 4);
+        out.insert(out.end(), 413, uint8_t(0));
+    }
+    return out;
+}
+
+/// An entry holding one playable sound of @p frames MP3 frames.
+ExtractedEntry audio_entry(size_t frames) {
+    ExtractedEntry e;
+    e.kind = PreviewKind::Audio;
+    AudioClipCPU c;
+    c.codec = "MP3";
+    c.data = silent_mp3(frames);
+    e.audio_clips.push_back(std::move(c));
+    return e;
+}
+
+/// Points the shell's event sink at @p sink for one scope, and back at nothing after it,
+/// a failed CHECK included.
+struct ScopedEventSink {
+    explicit ScopedEventSink(std::function<void(const shell::Event&)> sink) { shell::set_event_sink(std::move(sink)); }
+    ~ScopedEventSink() { shell::set_event_sink({}); }
+    ScopedEventSink(const ScopedEventSink&) = delete;
+    ScopedEventSink& operator=(const ScopedEventSink&) = delete;
+};
+
+/// The seconds @p frames silent MP3 frames decode to.
+double clip_seconds(size_t frames) {
+    const std::vector<uint8_t> mp3 = silent_mp3(frames);
+    castlemist::snd::Pcm pcm;
+    return castlemist::snd::decode(mp3.data(), mp3.size(), pcm) ? pcm.seconds() : 0.0;
+}
+
+/// The UI thread's queue, in place of Slint's: what a session's worker posts waits
+/// here until run() delivers it, in the order a test chooses.
+struct PostedQueue {
+    std::vector<std::function<void()>> jobs;
+    std::function<void(std::function<void()>)> poster() {
+        return [this](std::function<void()> fn) { jobs.push_back(std::move(fn)); };
+    }
+    void run() {
+        auto batch = std::move(jobs);
+        jobs.clear();
+        for (auto& fn : batch) fn();
+    }
+};
+
+/// A sound script whose every file is a sound of 20 silent MP3 frames.
+struct ScriptSource final : shell::AudioSource {
+    std::vector<uint8_t> read_file(uint32_t) override { return audio_fixture::asnd(silent_mp3(20), 0.52f); }
+    std::vector<uint8_t> files_present(const std::vector<uint32_t>& ids) override {
+        return std::vector<uint8_t>(ids.size(), 1);
+    }
+    std::vector<shell::BankLine> bank_lines(const std::vector<uint8_t>&) override { return {}; }
+};
+
+/// A scene whose every voice is 20 silent MP3 frames.
+struct VoiceSource final : shell::CineSource {
+    castlemist::extract::CinematicLookup lookup(const std::vector<uint32_t>&, const std::vector<uint32_t>&) override {
+        return {};
+    }
+    std::vector<uint8_t> voice_audio(uint32_t, std::string& codec, std::string&) override {
+        codec = "MP3";
+        return silent_mp3(20);
+    }
+};
+
+/// The audio viewer over a sound script, with the production player (snd) behind it.
+struct ScriptViewer {
+    PostedQueue posted;
+    std::unique_ptr<shell::AudioSession> session;
+    ScriptViewer() {
+        auto env = shell::audio_session_env("");
+        env.open = [] { return std::make_unique<ScriptSource>(); };
+        env.tpl = [] { return std::make_shared<const nlohmann::json>(audio_fixture::scriptTemplate()); };
+        env.post = posted.poster();
+        session = std::make_unique<shell::AudioSession>(std::move(env));
+        session->open_script(1, std::make_shared<const std::vector<uint8_t>>(audio_fixture::sample_script()));
+        deliver();
+    }
+    ~ScriptViewer() { session.reset(); }
+    /// Asks for a sound; its decode is done and posted, not yet delivered, on return.
+    void ask() {
+        session->play_file(101, "old");
+        session->drain();
+    }
+    void deliver() {
+        session->drain();
+        posted.run();
+    }
+    /// As the shell's deferred cleanup: the viewer's own close().
+    void close() { session->close(); }
+};
+
+/// The cinematic viewer over a scene, with the production player (snd) behind it.
+struct VoiceViewer {
+    PostedQueue posted;
+    std::unique_ptr<shell::CinematicSession> session;
+    VoiceViewer() {
+        auto env = shell::cinematic_session_env("", 0);
+        env.open = [] { return std::make_unique<VoiceSource>(); };
+        env.post = posted.poster();
+        session = std::make_unique<shell::CinematicSession>(std::move(env));
+        session->open(1, std::make_shared<const std::vector<uint8_t>>(castlemist::test::cine::scene(36, false)));
+        deliver();
+    }
+    void ask() {
+        session->play_voice(4567, "old");
+        session->drain();
+    }
+    void deliver() {
+        session->drain();
+        posted.run();
+    }
+    void close() { session->close(); }
+};
+
+/// Opens a loose MP3 of @p frames silent frames through open_loose_file_path; true when
+/// it was applied (EntryApplied raised) with its sound's details shown.
+bool open_loose_mp3(castlemist::ui::AppState& app, size_t frames) {
+    const std::filesystem::path path = std::filesystem::temp_directory_path() / "cm_test_shell_replaced_clip.mp3";
+    {
+        const std::vector<uint8_t> data = silent_mp3(frames);
+        std::ofstream out(path, std::ios::binary | std::ios::trunc);
+        out.write(reinterpret_cast<const char*>(data.data()), static_cast<std::streamsize>(data.size()));
+    }
+    bool applied = false;
+    {
+        ScopedEventSink sink([&](const shell::Event& e) {
+            if (e.kind == shell::EventKind::EntryApplied) applied = true;
+        });
+        if (!castlemist::ui::open_loose_file_path(nullptr, path.wstring().c_str())) return false;
+    }
+    std::error_code ec;
+    std::filesystem::remove(path, ec);
+    return applied && app.audio_sel_info.ok;
+}
+
+/// Installs an empty archive through the real install_loaded_dat (embedded: no list
+/// to open a first row in).
+void install_empty_archive(castlemist::ui::AppState& app) {
+    app.embedded = true;
+    castlemist::ui::install_loaded_dat(nullptr, Gw2Dat{}, L"synthetic.dat");
+}
+
+} // namespace
+
+// The shell drains its events after the classic side raised them: an archive row's
+// selection stops the shown sound itself, at once, so a loose audio file applied before
+// the shell handles that row's EntryOpened keeps its clip's details (and its clip).
+CM_TEST(shell_app, a_deferred_entry_opened_leaves_a_newer_loose_sound_alone) {
+    ClassicApp app;
+    std::vector<shell::Event> queued;  // the shell's queue, not yet drained
+    std::optional<ScopedEventSink> sink;
+    sink.emplace([&](const shell::Event& e) { queued.push_back(e); });
+
+    // A sound of the old entry is loaded; selecting archive row 7 stops it now.
+    app->set_current_entry(audio_entry(20));
+    castlemist::snd::play(app->current_entry().audio_clips[0].data.data(),
+                          app->current_entry().audio_clips[0].data.size());
+    castlemist::ui::update_audio_info(0);
+    CHECK(app->audio_sel_info.ok);
+    castlemist::ui::announce_entry_opened(7);
+    CHECK_FALSE(app->audio_sel_info.ok);
+    CHECK_NEAR(castlemist::snd::duration_seconds(), 0.0, 1e-9);
+    CHECK_EQ(queued.size(), size_t{1});
+
+    // Before the shell drains it, a loose audio file is opened (open_loose_file_path:
+    // the entry applied, its sound's details shown, then its path named).
+    castlemist::ui::apply_extracted_entry(UINT32_MAX, audio_entry(40));
+    app->set_loose({LR"(C:\sounds\loose.mp3)", 1234});
+    const castlemist::snd::ClipInfo loose = app->audio_sel_info;
+    CHECK(loose.ok);
+
+    // The shell drains row 7's EntryOpened only now. Its handler (shell::App, not linked
+    // into this test) closes the shell's viewers and calls nothing that stops this sound:
+    // what this pins is that the stop already happened, at the selection.
+    for (const shell::Event& e : queued) CHECK(e.kind == shell::EventKind::EntryOpened && e.mft_index == 7);
+    queued.clear();
+    sink.reset();
+    CHECK(app->audio_sel_info.ok);
+    CHECK_NEAR(app->audio_sel_info.seconds, loose.seconds, 1e-9);
+    // And the loose sound plays when asked: its seek loads it, not row 7's leftovers.
+    castlemist::ui::audio_seek_to(0.0);
+    CHECK_NEAR(castlemist::snd::duration_seconds(), loose.seconds, 1e-6);
+}
+
+// A sound played, then its entry replaced (another archive row, another archive):
+// scrubbing the new entry's sound before pressing Play loads that sound, not the old one.
+CM_TEST(shell_app, a_scrub_before_play_loads_the_replacing_entrys_sound) {
+    ClassicApp app;
+    app->set_current_entry(audio_entry(20));
+    const auto& a = app->current_entry().audio_clips[0].data;
+    castlemist::snd::play(a.data(), a.size());
+    const double a_seconds = castlemist::snd::duration_seconds();
+    CHECK(a_seconds > 0);
+
+    // The transport's Stop keeps the clip: a scrub resumes the same sound.
+    castlemist::snd::stop();
+    castlemist::ui::audio_seek_to(a_seconds / 2);
+    CHECK_NEAR(castlemist::snd::duration_seconds(), a_seconds, 1e-9);
+
+    // The entry is replaced (apply_extracted_entry and install_loaded_dat stop the
+    // audio this way); the new entry's sound is twice as long.
+    castlemist::ui::stop_audio();
+    CHECK_NEAR(castlemist::snd::duration_seconds(), 0.0, 1e-9);
+    CHECK_FALSE(castlemist::snd::seek(0.1));
+    app->set_current_entry(audio_entry(40));
+    castlemist::ui::audio_seek_to(0.1);
+    const double b_seconds = castlemist::snd::duration_seconds();
+    CHECK(b_seconds > a_seconds * 1.5);
+}
+
+// The viewers' sounds and the classic pane share one player. A viewer's sound asked for
+// before its entry was replaced (a selection, a loose file, another archive) and posted
+// back after it is not started: the shell drains the replacement's events, and so closes
+// that viewer, only later. Three orders of the queue, the old and new clips' durations
+// told apart.
+CM_TEST(shell_app, a_viewer_sound_delivered_before_the_replacement_gives_way_to_it) {
+    const double old_seconds = clip_seconds(20);
+    const double new_seconds = clip_seconds(40);
+    CHECK(old_seconds > 0);
+    CHECK(new_seconds > old_seconds * 1.5);
+    for (int voice = 0; voice < 2; ++voice) {
+        ClassicApp app;
+        ScriptViewer script;
+        VoiceViewer cine;
+        if (voice) cine.ask(); else script.ask();
+        if (voice) cine.deliver(); else script.deliver();
+        CHECK_NEAR(castlemist::snd::duration_seconds(), old_seconds, 1e-6);  // the old clip is in the player
+        CHECK(open_loose_mp3(*app, 40));
+        CHECK_NEAR(app->audio_sel_info.seconds, new_seconds, 1e-6);
+        CHECK_NEAR(castlemist::snd::duration_seconds(), 0.0, 1e-9);
+        if (voice) cine.close(); else script.close();
+        CHECK_NEAR(castlemist::snd::duration_seconds(), 0.0, 1e-9);
+        CHECK(castlemist::ui::audio_seek_to(0.1));
+        CHECK_NEAR(castlemist::snd::duration_seconds(), new_seconds, 1e-6);
+    }
+}
+
+CM_TEST(shell_app, a_script_sound_delivered_after_a_loose_file_is_not_started) {
+    const double old_seconds = clip_seconds(20);
+    const double new_seconds = clip_seconds(40);
+    ClassicApp app;
+    ScriptViewer script;
+    script.ask();
+    CHECK_EQ(script.posted.jobs.size(), size_t{1});  // decoded, not yet delivered
+    CHECK(open_loose_mp3(*app, 40));
+    CHECK_NEAR(app->audio_sel_info.seconds, new_seconds, 1e-6);
+    script.deliver();
+    // Without the check the old clip would be in the player now, at old_seconds.
+    CHECK(std::abs(castlemist::snd::duration_seconds() - old_seconds) > 1e-3);
+    CHECK_NEAR(castlemist::snd::duration_seconds(), 0.0, 1e-9);
+    CHECK_FALSE(script.session->state().playback.loading);  // settled, not left waiting
+    CHECK_FALSE(script.session->state().playback.ready);
+    script.close();
+    CHECK_NEAR(castlemist::snd::duration_seconds(), 0.0, 1e-9);
+    CHECK(castlemist::ui::audio_seek_to(0.1));
+    CHECK_NEAR(castlemist::snd::duration_seconds(), new_seconds, 1e-6);
+}
+
+CM_TEST(shell_app, a_voice_delivered_after_an_archive_and_a_loose_file_is_not_started) {
+    const double old_seconds = clip_seconds(20);
+    const double new_seconds = clip_seconds(40);
+    ClassicApp app;
+    VoiceViewer cine;
+    cine.ask();
+    CHECK_EQ(cine.posted.jobs.size(), size_t{1});
+    install_empty_archive(*app);
+    CHECK(open_loose_mp3(*app, 40));
+    CHECK_NEAR(app->audio_sel_info.seconds, new_seconds, 1e-6);
+    cine.deliver();
+    CHECK(std::abs(castlemist::snd::duration_seconds() - old_seconds) > 1e-3);
+    CHECK_NEAR(castlemist::snd::duration_seconds(), 0.0, 1e-9);
+    CHECK_FALSE(cine.session->state().playback.loading);
+    CHECK_FALSE(cine.session->state().playback.ready);
+    cine.close();
+    CHECK_NEAR(castlemist::snd::duration_seconds(), 0.0, 1e-9);
+    CHECK(castlemist::ui::audio_seek_to(0.1));
+    CHECK_NEAR(castlemist::snd::duration_seconds(), new_seconds, 1e-6);
+}
+
+// Each boundary on its own: a selection, an install. The sound asked for before it is not
+// started; the entry applied after it plays its own.
+CM_TEST(shell_app, a_viewer_sound_delivered_after_a_selection_or_an_install_is_not_started) {
+    const double new_seconds = clip_seconds(40);
+    for (int install = 0; install < 2; ++install) {
+        ClassicApp app;
+        ScriptViewer script;
+        VoiceViewer cine;
+        script.ask();
+        cine.ask();
+        if (install) install_empty_archive(*app);
+        else castlemist::ui::announce_entry_opened(7);
+        script.deliver();
+        CHECK_NEAR(castlemist::snd::duration_seconds(), 0.0, 1e-9);
+        cine.deliver();
+        CHECK_NEAR(castlemist::snd::duration_seconds(), 0.0, 1e-9);
+        castlemist::ui::apply_extracted_entry(7, audio_entry(40));
+        CHECK(castlemist::ui::audio_seek_to(0.1));
+        CHECK_NEAR(castlemist::snd::duration_seconds(), new_seconds, 1e-6);
+    }
+}
+
+// Pausing, scrubbing and resuming a viewer's sound replace nothing: the playback
+// generation stays, and the clip with it. Only the entry's replacement moves it on.
+CM_TEST(shell_app, a_paused_viewer_sound_keeps_its_playback_generation) {
+    const double old_seconds = clip_seconds(20);
+    ClassicApp app;
+    ScriptViewer script;
+    script.ask();
+    script.deliver();
+    CHECK_NEAR(castlemist::snd::duration_seconds(), old_seconds, 1e-6);
+    const uint64_t before = castlemist::snd::playback_generation();
+    script.session->toggle_pause(nullptr);
+    script.session->seek(0.2);
+    script.session->toggle_pause(nullptr);
+    castlemist::snd::stop();  // the classic transport's Stop
+    CHECK_EQ(castlemist::snd::playback_generation(), before);
+    CHECK_NEAR(castlemist::snd::duration_seconds(), old_seconds, 1e-6);
+    castlemist::ui::stop_audio();
+    CHECK_EQ(castlemist::snd::playback_generation(), before + 1);
+}
+
+// Bink reads the movie out of cinp_video_bytes until vid::close() returns: the player
+// closes before that buffer is freed.
+CM_TEST(shell_app, the_movie_buffer_outlives_the_player) {
+    const std::string body = body_of(shell_source("src/ui/video_ui.cpp"), "void stop_video() {");
+    const size_t close = body.find("castlemist::vid::close();");
+    const size_t clear = body.find("cinp_video_bytes.clear();");
+    CHECK(close != std::string::npos);
+    CHECK(clear != std::string::npos);
+    CHECK(close < clear);
+}
+
+// A loose file drops the archive extraction in flight before it is applied, so the older
+// result cannot replace it.
+CM_TEST(shell_app, a_loose_file_supersedes_the_extraction_in_flight) {
+    const std::string body = body_of(shell_source("src/ui/file_ops.cpp"), "bool open_loose_file_path(");
+    const size_t invalidate = body.find("preview_request.invalidate();");
+    const size_t cancel = body.find("cancel_preview_extract();");
+    const size_t apply = body.find("apply_extracted_entry(");
+    CHECK(invalidate != std::string::npos);
+    CHECK(cancel != std::string::npos);
+    CHECK(apply != std::string::npos);
+    CHECK(invalidate < cancel);  // cancel() names the new generation as the one wanted
+    CHECK(cancel < apply);
+}
+
+// Showing an animation's host re-applies the entry, which forgets a loose file: the
+// file gets its path and size back after each host, and installing another archive
+// then forgets both, so a names refresh cannot bring the old file's details back.
+CM_TEST(shell_app, a_loose_animation_stays_loose_across_hosts_until_an_archive_replaces_it) {
+    ClassicApp app;
+    app->set_loose({LR"(C:\anims\walk.cmaa)", 4096});  // open_loose_file_path
+    for (int host = 0; host < 2; ++host) {
+        const bool restored = app->keep_loose_across([&] {
+            // As anim_show_host: the host re-applied, which forgets the loose file.
+            castlemist::ui::apply_extracted_entry(UINT32_MAX, audio_entry(1));
+            CHECK(shell::loose_file_path().empty());
+        });
+        CHECK(restored);
+        CHECK(shell::loose_file_path() == LR"(C:\anims\walk.cmaa)");
+        CHECK_EQ(app->loose_bytes, uint64_t{4096});
+    }
+    app->has_loaded_entry = true;
+    install_empty_archive(*app);
+    CHECK(shell::loose_file_path().empty());
+    CHECK_EQ(app->loose_bytes, uint64_t{0});
+    CHECK_FALSE(app->has_loaded_entry);
+    // An archive row's host has no loose file to bring back.
+    CHECK_FALSE(app->keep_loose_across([] {}));
+    CHECK(shell::loose_file_path().empty());
+}
+
+// The portal's content XML goes with its entry: the text slot is cleared (which moves
+// the text worker's generation on) and the shared bytes are let go.
+CM_TEST(shell_app, the_portal_xml_goes_with_its_entry) {
+    const std::string src = shell_source("src/shell/shell_portal.cpp");
+    CHECK(body_of(src, "void PortalViewer::entry_opened(").find("drop_xml();") != std::string::npos);
+    const std::string drop = body_of(src, "void PortalViewer::drop_xml(");
+    CHECK(drop.find("texts().clear(xml_slot_)") != std::string::npos);
+    CHECK(drop.find("xml_bytes_.reset();") != std::string::npos);
+    CHECK(drop.find("xml_objects_.reset();") != std::string::npos);
+    CHECK(drop.find("xml_on_ = false;") != std::string::npos);
+}
+
+// A loose file opened after an archive entry does not carry that entry's category note.
+CM_TEST(shell_app, a_loose_file_drops_the_archive_entrys_note) {
+    const std::string applied = body_of(shell_source("src/shell/shell_app.cpp"), "void App::on_entry_applied(");
+    const size_t clear = applied.find("if (base == 0) kind_note.clear();");
+    const size_t viewer = applied.find("refresh_viewer();");
+    CHECK(clear != std::string::npos);
+    CHECK(viewer != std::string::npos);
+    CHECK(clear < viewer);
 }

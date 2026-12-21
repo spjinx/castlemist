@@ -27,6 +27,10 @@ namespace castlemist::ripper {
 
 enum class WeaponPlacement { Stowed, Hands, None };
 
+/// The skin pattern's colour when the look leaves it at "default" (no swatch, or no
+/// content map to resolve one): a dark ink over the skin, so the pattern still shows.
+inline constexpr character::DyeShift kDefaultPatternShift{-35.0f, 1.0f, 0.0f, 0.6f, 0.65f};
+
 struct AssemblyOptions {
     WeaponPlacement weapons = WeaponPlacement::Stowed;
     int face = 0;        // index into the race's faces
@@ -55,7 +59,7 @@ struct AssemblyOptions {
     int ears = 0;                                // index into the race's ears
     std::optional<character::DyeShift> eye_tint;  // the iris (sylvari: the face's cut mask)
     int pattern = -1;                            // index into the race's skin patterns; -1 = none
-    std::optional<character::DyeShift> pattern_tint;
+    std::optional<character::DyeShift> pattern_tint;  // none: kDefaultPatternShift
     /// Glow (sylvari): the pattern lit in this colour, as an emissive texture.
     std::optional<std::array<uint8_t, 3>> glow_rgb;
     float glow_intensity = 1;
@@ -220,9 +224,13 @@ int physique_count(const character::CharacterManifest& manifest, const std::stri
 /// manifest's race: the head in `options`' look with that
 /// one choice swapped, `size` px square, in option order. Empty + `*error` on
 /// failure. Slow-ish (one head build per option): run it off the UI thread.
+/// `without`, when given, gets one image per tile: that tile's head, atlas,
+/// view and framing (every vertex kept) with the part's triangles not drawn,
+/// what the tile would be if the part drew nothing; a crossed-out tile again
+/// for a crossed-out tile.
 std::vector<ImageRgba> look_thumbnails(const character::CharacterManifest& manifest, const std::string& dat_path,
                                        LookPart part, const AssemblyOptions& options, int size,
-                                       std::string* error = nullptr);
+                                       std::string* error = nullptr, std::vector<ImageRgba>* without = nullptr);
 
 /// One swatch per skin pattern of the race: its chest mask blended from
 /// `skin_rgb` (no pattern) to `pattern_rgb`, `size` px wide (2:1).

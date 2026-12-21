@@ -394,7 +394,11 @@ struct AudioSession::Impl : std::enable_shared_from_this<AudioSession::Impl> {
         return stale(g) || play.load() != p || (bankSound >= 0 && bankGen.load() != bg);
     }
 
-    void job_play(uint64_t g, uint64_t p, uint64_t bg, int bankSound, uint32_t fileId, AudioTuning tuning, double from) {
+    /// The player's playback generation now (0 with no player to ask).
+    uint64_t player_generation() const { return env.player.generation ? env.player.generation() : 0; }
+
+    void job_play(uint64_t g, uint64_t p, uint64_t bg, int bankSound, uint32_t fileId, AudioTuning tuning, double from,
+                  uint64_t pg) {
         if (play_stale(g, p, bg, bankSound)) return;
         std::vector<uint8_t> audio;
         std::string codec, why;
@@ -415,11 +419,14 @@ struct AudioSession::Impl : std::enable_shared_from_this<AudioSession::Impl> {
         if (ok) castlemist::snd::apply_gain(*pcm, tuning.volume);
         if (ok && muted.load()) std::fill(pcm->samples.begin(), pcm->samples.end(), int16_t{0});
         const uint64_t bytes = audio.size();
-        post(g, [this, p, bg, bankSound, ok, why, codec, bytes, pcm, tuning, from](AudioState& s) {
+        post(g, [this, p, bg, bankSound, ok, why, codec, bytes, pcm, tuning, from, pg](AudioState& s) {
             if (play.load() != p || (bankSound >= 0 && bankGen.load() != bg)) return;
             AudioPlayback& b = s.playback;
             b.loading = false;
             ++b.serial;
+            // The entry it was asked for was replaced since (a selection, a loose file,
+            // another archive): the player is the new entry's now, and stays so.
+            if (player_generation() != pg) return;
             if (!ok) {
                 b.error = why;
                 return;
@@ -661,6 +668,7 @@ void AudioSession::play_bank_sound(int index, std::string label) {
     const uint64_t g = i.gen.load();
     const uint64_t p = ++i.play;
     const uint64_t bg = i.bankGen.load();
+    const uint64_t pg = i.player_generation();
     AudioPlayback& b = i.state.playback;
     const uint64_t serial = b.serial;
     b = AudioPlayback{};
@@ -670,7 +678,8 @@ void AudioSession::play_bank_sound(int index, std::string label) {
     b.fileId = i.state.bank_file;
     b.bank_sound = index;
     ++i.state.serial;
-    i.submit([impl = impl_, g, p, bg, index] { impl->job_play(g, p, bg, index, 0, AudioTuning{}, 0.0); }, i.play_failure(g, p));
+    i.submit([impl = impl_, g, p, bg, index, pg] { impl->job_play(g, p, bg, index, 0, AudioTuning{}, 0.0, pg); },
+             i.play_failure(g, p));
     if (i.env.changed) i.env.changed();
 }
 
@@ -680,6 +689,7 @@ void AudioSession::play_file(uint32_t fileId, std::string label, AudioTuning tun
     i.release_clip();
     const uint64_t g = i.gen.load();
     const uint64_t p = ++i.play;
+    const uint64_t pg = i.player_generation();
     AudioPlayback& b = i.state.playback;
     const uint64_t serial = b.serial;
     b = AudioPlayback{};
@@ -690,7 +700,7 @@ void AudioSession::play_file(uint32_t fileId, std::string label, AudioTuning tun
     b.tuning = tuning;
     i.pendingFrom = from;
     ++i.state.serial;
-    i.submit([impl = impl_, g, p, fileId, tuning, from] { impl->job_play(g, p, 0, -1, fileId, tuning, from); },
+    i.submit([impl = impl_, g, p, fileId, tuning, from, pg] { impl->job_play(g, p, 0, -1, fileId, tuning, from, pg); },
              i.play_failure(g, p));
     if (i.env.changed) i.env.changed();
 }
@@ -821,6 +831,7 @@ AudioSession::Env audio_session_env(const std::string& datPath) {
     env.player.playing = [] { return castlemist::snd::is_playing(); };
     env.player.position = [] { return castlemist::snd::position_seconds(); };
     env.player.duration = [] { return castlemist::snd::duration_seconds(); };
+    env.player.generation = [] { return castlemist::snd::playback_generation(); };
     return env;
 }
 

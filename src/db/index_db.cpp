@@ -107,9 +107,9 @@ struct Answer {
     }
 };
 /// @p serial nonzero: only that connection answers (query_base_ids_on).
-Answer answering(uint64_t serial = 0) {
+Answer answering(uint64_t serial = 0, std::string* why = nullptr) {
     std::lock_guard<std::mutex> lock(g_mutex);
-    if (!g_conn || !usable(*g_conn, g_bound, nullptr)) return {};
+    if (!g_conn || !usable(*g_conn, g_bound, why)) return {};
     if (serial && g_conn->serial != serial) return {};
     return {g_conn, !g_bound.empty()};
 }
@@ -800,6 +800,17 @@ int on_progress(void* p) {
 struct ClueSession {
     sqlite3* db;
     bool in_tx = false;
+    // The first read pins the snapshot for all subsequent queries, even those with no rows.
+    ClueAnswer begin(const Conn& c) {
+        if (sqlite3_exec(db, "BEGIN", nullptr, nullptr, nullptr) != SQLITE_OK)
+            return ClueAnswer::Failed;
+        in_tx = true;
+        const auto sql = "SELECT " + stamp_guard(c.meta, {kMetaGenerationState, kMetaArchiveRevision,
+            kMetaGenerationId, kMetaClueTables, kMetaClueProvenance});
+        Query q(db, sql.c_str());
+        if (q.step() != SQLITE_ROW) return ClueAnswer::Failed;
+        return q.col(0) == 1 ? ClueAnswer::Answered : ClueAnswer::Changed;
+    }
     ~ClueSession() {
         if (in_tx) sqlite3_exec(db, "ROLLBACK", nullptr, nullptr, nullptr);
         sqlite3_progress_handler(db, 0, nullptr, nullptr);
@@ -812,6 +823,46 @@ struct StepError {
 };
 
 } // namespace
+
+std::optional<std::vector<MaterialModel>> material_models(uint32_t material_base_id,
+                                                          std::string* why) {
+    if (why) why->clear();
+    const auto c = answering(0, why);
+    if (!material_base_id || !c || !c->gen.clue_tables ||
+        clue_revision_of(c->gen.clue_provenance) < kModelMaterialClueRevision)
+        return std::nullopt;
+    if (why) *why = "Could not read material references from the index.";
+    if (!c->clue) return std::nullopt;
+    // Use the worker connection so even very common materials don't stall UI lookups.
+    ClueConn& cc = *c->clue;
+    std::lock_guard<std::mutex> lock(cc.m);
+    ClueSession session{cc.db};
+    const auto stamp = session.begin(*c.c);
+    if (stamp != ClueAnswer::Answered) {
+        if (why && stamp == ClueAnswer::Changed) *why = "The index changed. Reopen it to see models.";
+        return std::nullopt;
+    }
+    Statement st(cc.db,
+        "WITH uses AS (SELECT base_id, material_file_id, max(texture_count) AS texture_count,"
+        " max(max(texture_count)) OVER (PARTITION BY base_id) AS best"
+        " FROM model_materials WHERE material_file_id IN (SELECT file_id FROM file_ids WHERE base_id=?1)"
+        " GROUP BY base_id, material_file_id)"
+        " SELECT u.base_id, (SELECT min(file_id) FROM file_ids WHERE base_id=u.base_id) AS model_file,"
+        " u.material_file_id, u.texture_count FROM uses u LEFT JOIN entry_facts e ON e.base_id=u.base_id"
+        " ORDER BY (model_file IS NOT NULL AND e.kind LIKE 'g%') DESC, u.best DESC, u.base_id,"
+        " u.texture_count DESC, u.material_file_id");
+    if (!st.get() || sqlite3_bind_int64(st.get(), 1, material_base_id) != SQLITE_OK) return std::nullopt;
+    std::vector<MaterialModel> out;
+    if (!st.each([&](sqlite3_stmt* s) {
+            if (!out.empty() && out.back().base_id == col_u32(s, 0))
+                out.back().other_material_ids.push_back(col_u32(s, 2));
+            else
+                out.push_back({col_u32(s, 0), col_u32(s, 1), col_u32(s, 2), col_u32(s, 3), {}});
+        }))
+        return std::nullopt;
+    if (why) why->clear();
+    return out;
+}
 
 ModelClues model_clues(uint32_t base_id, const ModelClueLimits& lim, const std::atomic<bool>* cancel) {
     ModelClues out;
@@ -828,24 +879,13 @@ ModelClues model_clues(uint32_t base_id, const ModelClueLimits& lim, const std::
         (void)rc;
         return out;
     };
-    if (sqlite3_exec(cc.db, "BEGIN", nullptr, nullptr, nullptr) != SQLITE_OK) return fail_as(SQLITE_ERROR);
-    session.in_tx = true;
+    const auto stamp = session.begin(*a.c);
+    if (stamp == ClueAnswer::Changed) {
+        out.answer = stamp;
+        return out;
+    }
+    if (stamp != ClueAnswer::Answered) return fail_as(SQLITE_ERROR);
     try {
-        // The stamp, in this transaction's snapshot: still the generation open() saw,
-        // with the clue tables it saw (review R25 H2). The first read starts the snapshot.
-        {
-            const std::string sql =
-                "SELECT " +
-                stamp_guard(a->meta, {kMetaGenerationState, kMetaArchiveRevision, kMetaGenerationId,
-                                      kMetaClueTables, kMetaClueProvenance});
-            Query q(cc.db, sql.c_str());
-            const int rc = q.step();
-            if (rc != SQLITE_ROW) throw StepError{rc};
-            if (q.col(0) != 1) {
-                out.answer = ClueAnswer::Changed;
-                return out;
-            }
-        }
         auto next = [&](Query& q) {  // true: a row
             const int rc = q.step();
             if (rc == SQLITE_ROW) return true;

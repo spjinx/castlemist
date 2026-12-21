@@ -117,6 +117,11 @@ std::string anim_file_summary(const ex::AnimFileView& view) {
     return s;
 }
 
+bool anim_entry_current(uint32_t session_base, uint32_t applied_base, uint32_t selected_base, bool loose) {
+    if (applied_base != session_base) return false;
+    return session_base == 0 ? loose : selected_base == session_base;
+}
+
 std::string anim_self_host_label(const ex::AnimFileView& view, bool full,
                                  const std::function<std::string(uint32_t fileId)>& model_name) {
     std::string s;

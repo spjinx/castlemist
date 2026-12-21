@@ -515,6 +515,10 @@ std::wstring quote_arg(const std::wstring& a) {
 bool run_blender(const std::string& blender, const std::string& script, const std::vector<std::string>& args,
                  std::string& log, const std::string& logPath, unsigned long timeoutMs,
                  const std::atomic<bool>* cancel = nullptr) {
+    if (cancel && cancel->load()) {
+        log = "Blender stopped: export cancelled";
+        return false;
+    }
     // --python-exit-code: an uncaught exception in the script exits non-zero
     // (Blender's default is 0).
     std::wstring cmd = quote_arg(from_utf8(blender).wstring()) + L" -b --factory-startup --python-exit-code 1 -P " +
@@ -605,24 +609,35 @@ bool run_blender(const std::string& blender, const std::string& script, const st
     return true;
 }
 
+// Blender's binary FBX writer (io_scene_fbx/encode_bin.py) writes these bytes first
+// and last. A file interrupted after the header must not count as a finished export.
+bool complete_fbx(const fs::path& path) {
+    constexpr char header[] = "Kaydara FBX Binary  \0\x1a\0";
+    constexpr char footer[] = "\xf8\x5a\x8c\x6a\xde\xf5\xd9\x7e\xec\xe9\x0c\xe3\x75\x8f\x29\x0b";
+    char head[sizeof(header) - 1], tail[sizeof(footer) - 1];
+    std::ifstream f(path, std::ios::binary);
+    return f.read(head, sizeof head) && std::memcmp(head, header, sizeof head) == 0 &&
+           f.seekg(-static_cast<std::streamoff>(sizeof tail), std::ios::end) &&
+           f.read(tail, sizeof tail) && std::memcmp(tail, footer, sizeof tail) == 0;
+}
+
 // The model / avatar conversion: <glb> <fbx> [--mode <mode>]; it must also leave the .fbx.
 bool run_blender(const std::string& blender, const std::string& script, const std::string& glb, const std::string& fbx,
-                 std::string& log, const char* mode = nullptr, const std::string& logPath = {}, bool blend = true) {
+                 std::string& log, const char* mode, const std::string& logPath, const VrchatOptions& vrc) {
     std::vector<std::string> args = {glb, fbx};
     if (mode) {
         args.push_back("--mode");
         args.push_back(mode);
     }
-    if (!blend) args.push_back("--no-blend");
+    if (!vrc.save_blend) args.push_back("--no-blend");
     std::string why;
-    const bool ran = run_blender(blender, script, args, why, logPath, 10 * 60 * 1000);
-    std::error_code ec;
-    if (ran && fs::exists(from_utf8(fbx), ec)) return true;
+    const bool ran = run_blender(blender, script, args, why, logPath, 10 * 60 * 1000, vrc.cancel);
+    if (ran && complete_fbx(from_utf8(fbx))) return true;
     if (!ran) {   // the reason is already in the log
-        log = why + " and no .fbx";
+        log = why;
         return false;
     }
-    log = "Blender exited with 0 and no .fbx";
+    log = "Blender left a missing or incomplete .fbx";
     if (!logPath.empty()) std::ofstream(from_utf8(logPath), std::ios::binary | std::ios::app) << "\r\n[castlemist] " << log << "\r\n";
     return false;
 }
@@ -739,7 +754,7 @@ VrchatModelReport export_vrchat_model(const ModelPreview& model, const std::stri
         const fs::path logPath = dir / from_utf8(safe + " blender.log");
         fs::remove(logPath, ec);
         std::string log;
-        if (run_blender(blender, script, r.glb, fbx, log, "model", to_utf8(logPath), vrc.save_blend)) {
+        if (run_blender(blender, script, r.glb, fbx, log, "model", to_utf8(logPath), vrc)) {
             r.fbx = fbx;
             r.blender = blender;
             fs::remove(logPath, ec);
@@ -839,6 +854,13 @@ bool convert_files_to_fbx(const std::string& dirUtf8, const std::vector<std::str
         log = why + " (log: " + logPath + ")";
         return false;
     }
+    for (const std::string& g : glbsUtf8) {
+        const fs::path fbx = from_utf8(g).replace_extension(".fbx");
+        if (!complete_fbx(fbx)) {
+            log = "Blender left a missing or incomplete .fbx: " + to_utf8(fbx.filename());
+            return false;
+        }
+    }
     log = "Blender " + blender + " (log: " + logPath + ")";
     return true;
 }
@@ -871,7 +893,7 @@ VrchatReport export_vrchat(const character::CharacterManifest& manifest, const s
     } else {
         const std::string fbx = to_utf8(dir / from_utf8(name + ".fbx"));
         std::string log;
-        if (run_blender(blender, script, r.glb, fbx, log, nullptr, {}, vrc.save_blend)) {
+        if (run_blender(blender, script, r.glb, fbx, log, nullptr, {}, vrc)) {
             r.fbx = fbx;
             r.blender = blender;
         } else {

@@ -94,6 +94,26 @@
       "sha256": "33944a68e4ad0d96cf3cedcd2d0fcac8ce7cc5df01e333014cad8fb9a52f7cc7",
       "tree_sha256": "5454a18537c913a6c1d226129574c47f0b11bc9d4e9f1e954606518ee5349ec8",
       "files": 243
+    },
+    {
+      "folder": "libavif-1.4.2",
+      "version": "1.4.2",
+      "commit": "c5240fc79fe5c2407e10afd35f5505ef6333ea49",
+      "kind": "zip",
+      "url": "https://github.com/AOMediaCodec/libavif/archive/c5240fc79fe5c2407e10afd35f5505ef6333ea49.zip",
+      "sha256": "403fa0b7022bc900097862e3704326d655303d92e46b3fc801a5a169953dacda",
+      "tree_sha256": "840f2b192546e85d664116150dcf93b8102861ef8412597b916abc42c5ebd4e9",
+      "files": 417
+    },
+    {
+      "folder": "dav1d-1.5.5",
+      "version": "1.5.5",
+      "commit": "6c7bee685677fd997a431302be4fea8ea4017606",
+      "kind": "zip",
+      "url": "https://github.com/videolan/dav1d/archive/6c7bee685677fd997a431302be4fea8ea4017606.zip",
+      "sha256": "991a0c6a32ccbf3dffa16dbf1e39bb02d55a861a2b85ff28ea6a503799c91cdd",
+      "tree_sha256": "b1e51a8aaa1cf767afc9af51793209d59feb4ad440dcbdf2e8dbd57848f7daad",
+      "files": 367
     }
   ]
 }

@@ -230,6 +230,52 @@ float4 VSHighlight(VSInHi i) : SV_POSITION {
 float4 PSHighlight() : SV_TARGET { return uTint; }
 )";
 
+// The colour-by debug view (debug_view.cpp): one flat colour per draw (uTint), or with
+// uIslands one per triangle from gTriColor (packed 0xAABBGGRR, debug_colors.h) at
+// uTriBase + SV_PrimitiveID. A light two-sided N.L keeps the shape readable without
+// moving the colour far from the legend's swatch: a face turned to the light is the
+// swatch itself. Same VSIn and CB layout as kModel (g_il and g_cb serve it); uTriBase
+// is the CB's last slot, written as the bits of a uint.
+inline constexpr const char* kColorBy = R"(
+cbuffer CB : register(b0) {
+    row_major float4x4 uMVP;
+    row_major float4x4 uModel;
+    float3 uLightDir;  float uHasTex;
+    float4 uTint;
+    float  uHasNormal; float uIslands; float uHasSkin; float uMatKind;
+    float  uExposure; float uLightMode; float uCutout; uint uTriBase;
+};
+StructuredBuffer<float4> gBoneRowsCb : register(t2);
+Buffer<uint> gTriColor : register(t3);
+float4x4 boneMatCb(uint i){ uint b=i*4u; return float4x4(gBoneRowsCb[b], gBoneRowsCb[b+1u], gBoneRowsCb[b+2u], gBoneRowsCb[b+3u]); }
+struct VSInCb { float3 pos:POSITION; float3 nrm:NORMAL; float3 tan:TANGENT; float3 bit:BITANGENT; float2 uv:TEXCOORD0;
+                uint4 bidx:BLENDINDICES; float4 bwt:BLENDWEIGHT; };
+struct VSOutCb { float4 pos:SV_POSITION; float3 nrm:NORMAL; };
+VSOutCb VSColorBy(VSInCb i){
+    VSOutCb o;
+    float3 p = i.pos, n = i.nrm;
+    if (uHasSkin > 0.5){
+        float4x4 sm = i.bwt.x*boneMatCb(i.bidx.x) + i.bwt.y*boneMatCb(i.bidx.y)
+                    + i.bwt.z*boneMatCb(i.bidx.z) + i.bwt.w*boneMatCb(i.bidx.w);
+        p = mul(float4(i.pos,1.0), sm).xyz;
+        n = mul(float4(i.nrm,0.0), sm).xyz;
+    }
+    o.pos = mul(float4(p,1.0), uMVP);
+    o.nrm = mul(float4(n,0.0), uModel).xyz;
+    return o;
+}
+float4 PSColorBy(VSOutCb i, uint prim : SV_PrimitiveID) : SV_TARGET {
+    float3 c = uTint.rgb;
+    if (uIslands > 0.5){
+        uint p = gTriColor[uTriBase + prim];
+        c = float3(p & 255u, (p >> 8) & 255u, (p >> 16) & 255u) / 255.0;
+    }
+    float3 N = normalize(i.nrm);
+    float d = abs(dot(N, normalize(-uLightDir)));
+    return float4(c * (0.62 + 0.38 * d), 1.0);
+}
+)";
+
 // Per-vertex-colored line shader for the Blender-style gizmo, ground grid and
 // world-axis triad. Reuses register(b0)'s leading uMVP (CB). Alpha lets faint
 // grid lines and highlighted handles share one draw.

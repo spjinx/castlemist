@@ -144,7 +144,7 @@ struct ExtractedEntry {
 /// |-----------|------------|
 /// | `ATEX`/`ATTX`/`ATEC`/`ATEP`/`ATEU`/`ATET` | texture, via `gw2_atex.hpp` |
 /// | `DDS ` | native BCn, decoded on the GPU |
-/// | PNG / JPEG / BMP / RIFF-WebP | still image, via the reference codecs |
+/// | PNG / JPEG / BMP / RIFF-WebP / AVIF | still image, via the reference codecs |
 /// | `strs` | string table |
 /// | `PF` + `GEOM` | model (needs a struct template) |
 /// | `PF` + `prp2` | map scene |

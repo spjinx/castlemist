@@ -84,11 +84,19 @@ uint32_t tag = 0;  ///< 0: AFNT glyph page; 1 + language: txtm string table; 33:
     bool operator==(const ClueLink& o) const { return file_id == o.file_id && tag == o.tag; }
 };
 
+/// One non-null material filename in permutation zero, the one the model viewer loads.
+struct ModelMaterialClue {
+    uint32_t slot = 0;
+    uint32_t material_file_id = 0;
+    uint32_t texture_count = 0;
+};
+
 /// @brief One entry's rows in the clue tables.
 struct EntryClues {
     ClueRead status = ClueRead::Failed;
     /// MODL: the texture fileIds its materials list (model_textures).
     std::vector<uint32_t> textures;
+    std::vector<ModelMaterialClue> materials;
     /// mapc: (model fileId, placements) for every model its props place (map_models).
     std::vector<std::pair<uint32_t, uint32_t>> placements;
     /// cmaC: model fileId, collision fileId and original asset path, in manifest order.
@@ -118,6 +126,7 @@ struct EntryClues {
 ///   - clue_reads(base_id, status, fingerprint, provenance): which clue entries
 ///     (is_clue_entry()) the reader has seen, the entry fingerprint (offset|size|crc|flag of its MFT row)
 ///     its bytes had then, and the reader revision and template digest that read them;
+///   - model_materials(base_id, slot, material_file_id, texture_count): one row per named slot;
 ///   - model_textures(base_id, texture_file_id): the textures each model's materials use;
 ///   - map_models(base_id, model_file_id, placements): the models each map places;
 ///   - manifest_models(base_id, ordinal, model_file_id, collision_file_id, asset_path):
@@ -146,6 +155,7 @@ bool is_clue_entry(const std::string& type, const std::string& container);
 
 /// Per-entry caps on clue rows: an entry over one gets ClueRead::Failed and no rows.
 /// (castlemist::extract::index_clue_limits() stops the read as soon as one is passed.)
+inline constexpr size_t kMaxClueMaterials = 4096;
 inline constexpr size_t kMaxClueTextures = 4096;
 inline constexpr size_t kMaxCluePlacements = 65536;
 inline constexpr size_t kMaxClueManifestModels = 32768;

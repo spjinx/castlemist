@@ -58,6 +58,8 @@ public:
 
     /// Jobs and tasks queued or running.
     int pending() const;
+    /// Wait for queued and running work, without pumping UI callbacks.
+    void wait_idle();
 
 private:
     struct State;

@@ -19,8 +19,9 @@ file(MAKE_DIRECTORY "${DIR}")
 set(verify --namespaces --verify-names)
 check_error("content requires --namespaces" --verify-names)
 check_error("name source options require --verify-names" --namespaces --literal-words)
-check_error("--name-source must be combined, schema, name-guess, strings or word-list"
+check_error("--name-source must be combined, schema, name-guess, devtools, strings or word-list"
             ${verify} --name-source unknown)
+check_error("missing required argument --dat" ${verify} --name-source devtools)
 check_error("--name-source word-list requires --word-list" ${verify} --name-source word-list)
 check_error("--word-list requires --name-source combined or word-list"
             ${verify} --name-source schema --word-list "${DIR}/absent.txt")

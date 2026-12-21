@@ -3,6 +3,8 @@
 
 #include "castlemist/format/web_pak.h"
 
+#include "castlemist/format/sdk_image.h"
+
 #include <algorithm>
 #include <cctype>
 #include <cstring>
@@ -55,6 +57,8 @@ bool is_text(const uint8_t* d, size_t n) {
     return true;
 }
 
+constexpr size_t kTextHead = 64 * 1024;
+
 size_t count(std::string_view s, std::string_view what) {
     size_t c = 0;
     for (size_t at = s.find(what); at != std::string_view::npos; at = s.find(what, at + what.size())) ++c;
@@ -98,11 +102,10 @@ bool icontains(std::string_view s, std::string_view what) {
     return false;
 }
 
-/// The language of a text resource.
-PakKind text_kind(std::string_view all) {
-    const std::string_view head = all.substr(0, 64 * 1024);
+/// Chromium modules often embed CSS, and stylesheets start with licence comments.
+PakKind chromium_kind(std::string_view head) {
     const std::string_view s = skip_lead(head);
-    if (s.empty()) return PakKind::Text;
+    if (s.empty()) return PakKind::Plain;
     if (s[0] == '{' || s[0] == '[') {
         // A JSON value: an object opens with a quoted key (or a // comment, as
         // Chromium's extension manifests have), an array with a value. An ICU message
@@ -112,7 +115,7 @@ PakKind text_kind(std::string_view all) {
         const bool json = s[0] == '{' ? (c == '"' || c == '}' || c == '/')
                                       : (c == '"' || c == '{' || c == '[' || c == ']' || c == '-' || (c >= '0' && c <= '9') ||
                                          c == 't' || c == 'f' || c == 'n');
-        return json ? PakKind::Json : PakKind::Text;
+        return json ? PakKind::Json : PakKind::Plain;
     }
     if (s[0] == '<') {
         // An SVG document: the <svg> element before any other markup that is not a
@@ -126,7 +129,7 @@ PakKind text_kind(std::string_view all) {
                 at = top.find_first_not_of(" \t\r\n", e + 1);
                 if (at == std::string_view::npos) break;
             }
-            if (at != std::string_view::npos && icontains(top.substr(at, 5), "<svg")) return PakKind::Svg;
+            if (at != std::string_view::npos && icontains(top.substr(at, 5), "<svg")) return PakKind::Xml;
         }
         return PakKind::Html;
     }
@@ -139,12 +142,14 @@ PakKind text_kind(std::string_view all) {
         if (s.substr(0, std::strlen(lead)) == lead) return PakKind::Css;
     // Script against style sheet: which constructs the text holds. "@import" is CSS,
     // so it does not count for "import ".
-    const size_t imports = count(s, "import ") - std::min(count(s, "import "), count(s, "@import"));
-    const size_t js = count(s, "function") + count(s, "const ") + count(s, "let ") + count(s, "var ") + imports +
+    const size_t imports = count(s, "import ");
+    const size_t css_imports = count(s, "@import");
+    const size_t js = count(s, "function") + count(s, "const ") + count(s, "let ") + count(s, "var ") +
+                      (imports - std::min(imports, css_imports)) +
                       count(s, "export ") + count(s, "return") + count(s, "=>") + count(s, "===") + count(s, "!==") +
                       count(s, "this.") + count(s, "window.") + count(s, "document.") + count(s, "use strict") +
                       count(s, "async ") + count(s, "await ");
-    const size_t css = count(s, ":root") + count(s, "@media") + count(s, "@import") + count(s, "!important") +
+    const size_t css = count(s, ":root") + count(s, "@media") + css_imports + count(s, "!important") +
                        count(s, "px;") + count(s, "em;") + count(s, "color:") + count(s, "display:") +
                        count(s, "margin:") + count(s, "padding:") + count(s, "margin-") + count(s, "padding-") +
                        count(s, "font-") + count(s, "var(--") + count(s, "@keyframes") + count(s, "{\n  --");
@@ -153,31 +158,59 @@ PakKind text_kind(std::string_view all) {
     if (js >= 1 && css == 0 && (s.find('(') != std::string_view::npos)) return PakKind::JavaScript;
     // One declaration in a rule ("body { margin: 0; }").
     if (css >= 1 && js == 0 && s.find('{') != std::string_view::npos) return PakKind::Css;
-    return PakKind::Text;
+    return PakKind::Plain;
+}
+
+PakKind text_kind(std::span<const uint8_t> text) {
+    if (text.empty()) return PakKind::Plain;
+    const auto head = text.first(std::min(text.size(), kTextHead));
+    const std::string_view s(reinterpret_cast<const char*>(head.data()), head.size());
+    const PakKind kind = chromium_kind(s);
+    if (kind != PakKind::Plain) return kind;
+
+    // Keep UI strings such as "Open in new tab" plain. Only accept Markdown
+    // headings and inline links from the catalogue's broader prose rules.
+    const auto shared = core::classify_text(head);
+    if (shared == core::TextKind::Documentation &&
+        (s.find("# ") != s.npos || s.find("\n===") != s.npos || s.find("\n---") != s.npos))
+        return PakKind::Documentation;
+    if (shared == core::TextKind::Html && icontains(s, "</a>") && (icontains(s, "<a ") || icontains(s, "<a>")))
+        return PakKind::Html;
+    return PakKind::Plain;
 }
 
 PakKind utf16_kind(const uint8_t* d, size_t n) {
     if (n & 1) return PakKind::Binary;
     const bool be = n >= 2 && le16(d) == 0xFFFE;
     size_t i = n >= 2 && (be || le16(d) == 0xFEFF) ? 2 : 0;
-    // The language heuristics look for ASCII tokens only. Keep the same bounded
-    // prefix and validate the rest as UTF-16 without appending it.
-    std::string head;
-    head.reserve(std::min(n / 2, size_t(64 * 1024)));
+    if (n > kMaxUnpacked) return PakKind::Binary;
+    std::vector<uint8_t> text;
+    text.reserve(std::min(n / 2, kTextHead));
     auto code = [&](size_t at) {
         return be ? uint16_t(d[at] << 8 | d[at + 1]) : le16(d + at);
     };
     for (; i < n; i += 2) {
-        const uint16_t c = code(i);
+        uint32_t c = code(i);
         if (!text_char(c) || (c >= 0xDC00 && c <= 0xDFFF)) return PakKind::Binary;
         if (c >= 0xD800 && c <= 0xDBFF) {
             if (n - i < 4 || code(i + 2) < 0xDC00 || code(i + 2) > 0xDFFF)
                 return PakKind::Binary;
+            c = 0x10000 + ((c - 0xD800) << 10) + (code(i + 2) - 0xDC00);
             i += 2;
         }
-        if (head.size() < 64 * 1024) head.push_back(c < 0x80 ? char(c) : '\x7F');
+        // Validate the entire string, but only convert the prefix used above.
+        if (text.size() >= kTextHead) continue;
+        if (c < 0x80) {
+            text.push_back(static_cast<uint8_t>(c));
+            continue;
+        }
+        const int extra = c < 0x800 ? 1 : c < 0x10000 ? 2 : 3;
+        const int prefix = extra == 1 ? 0xC0 : extra == 2 ? 0xE0 : 0xF0;
+        text.push_back(static_cast<uint8_t>(prefix | (c >> (6 * extra))));
+        for (int j = extra - 1; j >= 0; --j)
+            text.push_back(static_cast<uint8_t>(0x80 | ((c >> (6 * j)) & 63)));
     }
-    return text_kind(head);
+    return text_kind(text);
 }
 
 struct PakTable {
@@ -228,15 +261,11 @@ const char* read_table(const uint8_t* d, size_t n, PakTable& t) {
 } // namespace
 
 const char* pak_kind_label(PakKind k) {
+    if (pak_kind_is_text(k)) return core::kTextKinds[static_cast<int>(k)];
     switch (k) {
-        case PakKind::Text: return "text";
-        case PakKind::JavaScript: return "javascript";
-        case PakKind::Svg: return "svg";
-        case PakKind::Html: return "html";
-        case PakKind::Css: return "css";
+        case PakKind::Avif: return "avif";
         case PakKind::Png: return "png";
         case PakKind::Binary: return "binary";
-        case PakKind::Json: return "json";
         case PakKind::Webp: return "webp";
         case PakKind::Font: return "font";
         case PakKind::Jpeg: return "jpeg";
@@ -246,12 +275,12 @@ const char* pak_kind_label(PakKind k) {
 }
 
 bool pak_kind_is_image(PakKind k) {
-    return k == PakKind::Png || k == PakKind::Webp || k == PakKind::Jpeg || k == PakKind::Gif;
+    return k == PakKind::Png || k == PakKind::Webp || k == PakKind::Jpeg || k == PakKind::Gif ||
+           k == PakKind::Avif;
 }
 
 bool pak_kind_is_text(PakKind k) {
-    return k == PakKind::Text || k == PakKind::JavaScript || k == PakKind::Svg || k == PakKind::Html ||
-           k == PakKind::Css || k == PakKind::Json;
+    return static_cast<int>(k) >= 0 && static_cast<int>(k) < static_cast<int>(core::TextKind::Count);
 }
 
 std::string pak_encoding_label(uint32_t encoding) {
@@ -318,10 +347,7 @@ PakKind sniff_resource(const uint8_t* d, size_t n, std::string* note, uint32_t e
     if (starts(d, n, "wOFF") || starts(d, n, "wOF2") || starts(d, n, "OTTO") || starts(d, n, "true") ||
         (n >= 12 && le32(d) == 0x00000100u && d[4] == 0 && d[5] != 0))  // sfnt 1.0, 1..255 tables (big-endian)
         return PakKind::Font;
-    if (n >= 12 && std::memcmp(d + 4, "ftypavif", 8) == 0) {
-        say("AVIF image (not decoded)");
-        return PakKind::Binary;
-    }
+    if (img::is_avif(d, n)) return PakKind::Avif;
     if (starts(d, n, "fLaC")) {
         say("FLAC audio");
         return PakKind::Binary;
@@ -335,8 +361,8 @@ PakKind sniff_resource(const uint8_t* d, size_t n, std::string* note, uint32_t e
         return PakKind::Binary;
     }
     if (encoding == 2) return utf16_kind(d, n);
-    if (!is_text(d, n)) return PakKind::Binary;
-    return text_kind(std::string_view(reinterpret_cast<const char*>(d), n));
+    if (n > kMaxUnpacked || !is_text(d, n)) return PakKind::Binary;
+    return text_kind({d, n});
 }
 
 void classify_pak(PakFile& pak, const uint8_t* d, size_t n, size_t limit, size_t budget,

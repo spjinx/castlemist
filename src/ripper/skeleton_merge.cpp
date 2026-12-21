@@ -68,6 +68,10 @@ uint32_t append_materials(ModelPreview& dst, const ModelPreview& src) {
     for (ModelMaterialCPU m : src.materials) {
         if (m.diffuseTex >= 0) m.diffuseTex += tex_off;
         if (m.normalTex >= 0) m.normalTex += tex_off;
+        // 2026-12-20: these stayed relative to src, so a self-textured glowing hair merged after the body
+        // glowed with one of the body's textures.
+        if (m.emissiveTex >= 0) m.emissiveTex += tex_off;
+        if (m.metalRoughTex >= 0) m.metalRoughTex += tex_off;
         for (auto& ex : m.extraTextures)
             if (ex.texIndex >= 0) ex.texIndex += tex_off;
         m.index += mat_off;

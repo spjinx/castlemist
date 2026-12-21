@@ -1,5 +1,6 @@
 #include "castlemist/format/dds.h"
 
+#include <algorithm>
 #include <cstring>
 #include <dxgiformat.h>
 
@@ -111,6 +112,13 @@ std::optional<uint32_t> dxgi_from_classic_four_cc(uint32_t four_cc) {
 }
 
 uint32_t blocks_across(uint32_t extent) { return (extent + 3) / 4; }
+
+// Whether a legacy (no DX10 header) pixel format really carries alpha. Its alpha
+// mask counts only with DDPF_ALPHAPIXELS set: an X8R8G8B8 / X8B8G8R8 file may still
+// fill the mask, and its fourth byte with anything, and is opaque all the same
+// (upstream castlemist 3f7674e). Aurene's Fang's 1200316 is flags 0x40 with mask
+// 0xFF000000: under the old mask-only rule its fourth byte counted as alpha.
+bool legacy_has_alpha(const DdsPixelFormat& pf) { return (pf.flags & DDPF_ALPHAPIXELS) && pf.a_bit_mask != 0; }
 
 // An uncompressed (non-block) pixel layout the parser can hand straight to the
 // GPU: its DXGI format + bytes per pixel (for the row pitch).
@@ -273,10 +281,10 @@ bool decode_rgba8(const uint8_t* data, size_t size, uint32_t& width, uint32_t& h
     default: return false;
     }
     // parse_dds maps a legacy 32-bit layout to B8G8R8A8 / R8G8B8A8 by its colour
-    // masks alone; an X8 layout (no alpha mask) is opaque.
+    // masks alone; an X8 layout (no alpha flag or no alpha mask) is opaque.
     DdsHeader header;
     std::memcpy(&header, data + sizeof(uint32_t), sizeof(header));
-    if (header.pixel_format.four_cc != FOURCC_DX10 && header.pixel_format.a_bit_mask == 0) opaque = true;
+    if (header.pixel_format.four_cc != FOURCC_DX10 && !legacy_has_alpha(header.pixel_format)) opaque = true;
 
     const size_t count = static_cast<size_t>(info->width) * info->height;
     if (info->data_offset + count * 4 > size) return false;
@@ -293,6 +301,111 @@ bool decode_rgba8(const uint8_t* data, size_t size, uint32_t& width, uint32_t& h
         d[3] = opaque ? 255 : s[3];
     }
     return true;
+}
+
+// Mip-chain validation and the RGBA8 copy follow upstream castlemist 3f7674e
+// (Ridwan Hidayatullah, MIT), on this file's pointer-and-size interface.
+std::optional<DdsTexture2D> parse_texture_2d(const uint8_t* data, size_t size) {
+    const std::optional<DdsInfo> info = parse_dds(data, size);
+    if (!info || info->width > 16384 || info->height > 16384) return std::nullopt;
+
+    DdsHeader header;
+    std::memcpy(&header, data + sizeof(uint32_t), sizeof(header));
+    // caps2 0x0020FE00: cube map faces and volume. depth > 1: a volume.
+    if (header.size != sizeof(DdsHeader) || header.pixel_format.size != sizeof(DdsPixelFormat) ||
+        (header.caps2 & 0x0020FE00u) || header.depth > 1)
+        return std::nullopt;
+
+    const bool dx10 = header.pixel_format.four_cc == FOURCC_DX10;
+    if (dx10) {
+        DdsHeaderDxt10 extra;
+        std::memcpy(&extra, data + sizeof(uint32_t) + sizeof(DdsHeader), sizeof(extra));
+        // misc_flag 0x4: TEXTURECUBE.
+        if (extra.resource_dimension != D3D10_RESOURCE_DIMENSION_TEXTURE2D || extra.array_size != 1 ||
+            (extra.misc_flag & 0x4u))
+            return std::nullopt;
+    }
+
+    DdsTexture2D texture;
+    texture.info = *info;
+    if (!dx10) {
+        texture.pixel_flags = header.pixel_format.flags;
+        texture.alpha_mask = header.pixel_format.a_bit_mask;
+    }
+    const std::optional<BcFormat> bc = bc_format_from_dxgi(info->dxgi_format);
+    texture.block_compressed = bc.has_value();
+    switch (info->dxgi_format) {
+    case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB:
+    case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB:
+    case DXGI_FORMAT_BC1_UNORM_SRGB:
+    case DXGI_FORMAT_BC2_UNORM_SRGB:
+    case DXGI_FORMAT_BC3_UNORM_SRGB:
+    case DXGI_FORMAT_BC7_UNORM_SRGB: texture.srgb = true; break;
+    default: break;
+    }
+    if (!bc) {
+        switch (info->dxgi_format) {
+        case DXGI_FORMAT_B8G8R8A8_UNORM:
+        case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB:
+        case DXGI_FORMAT_B8G8R8X8_UNORM:
+        case DXGI_FORMAT_R8G8B8A8_UNORM:
+        case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB: break;
+        default: return std::nullopt;
+        }
+        texture.force_opaque = info->dxgi_format == DXGI_FORMAT_B8G8R8X8_UNORM;
+        if (!dx10) {
+            // parse_dds files any 32-bit mask set as B8G8R8A8; only true 8:8:8(:8) BGR / RGB is copied here.
+            const DdsPixelFormat& pf = header.pixel_format;
+            const bool bgra = pf.r_bit_mask == 0x00FF0000u && pf.b_bit_mask == 0x000000FFu;
+            const bool rgba = pf.r_bit_mask == 0x000000FFu && pf.b_bit_mask == 0x00FF0000u;
+            if (!(pf.flags & DDPF_RGB) || pf.rgb_bit_count != 32 || pf.g_bit_mask != 0x0000FF00u || (!bgra && !rgba))
+                return std::nullopt;
+            texture.force_opaque = !legacy_has_alpha(pf);
+            if (!texture.force_opaque && pf.a_bit_mask != 0xFF000000u) return std::nullopt;
+        }
+    }
+
+    uint32_t width = info->width, height = info->height;
+    size_t offset = info->data_offset;
+    const uint32_t count = std::max(1u, header.mip_map_count);
+    for (uint32_t level = 0; level < count; ++level) {
+        size_t pitch = bc ? size_t(blocks_across(width)) * bc->block_bytes : size_t(width) * 4;
+        const size_t rows = bc ? blocks_across(height) : height;
+        // DDSD_PITCH (0x8): the top level of an uncompressed file gives its own
+        // row pitch, which may pad. Lower levels of a 32-bit layout are packed.
+        if (!bc && level == 0 && (header.flags & 0x8u)) {
+            if (header.pitch_or_linear_size < pitch || header.pitch_or_linear_size % 4 != 0) return std::nullopt;
+            pitch = header.pitch_or_linear_size;
+        }
+        if (offset > size || pitch > (size - offset) / rows) return std::nullopt;
+        texture.mips.push_back({width, height, offset, pitch});
+        offset += pitch * rows;
+        if (width == 1 && height == 1 && level + 1 < count) return std::nullopt;   // more levels than a chain has
+        width = std::max(1u, width / 2);
+        height = std::max(1u, height / 2);
+    }
+    texture.info.sys_mem_pitch = static_cast<uint32_t>(texture.mips.front().row_pitch);
+    return texture;
+}
+
+std::vector<uint8_t> rgba8_mip(const uint8_t* data, size_t size, const DdsTexture2D& texture, size_t level) {
+    if (texture.block_compressed || level >= texture.mips.size()) return {};
+    const DdsMip& mip = texture.mips[level];
+    if (mip.offset > size || mip.row_pitch * mip.height > size - mip.offset) return {};
+    const bool rgba = texture.info.dxgi_format == DXGI_FORMAT_R8G8B8A8_UNORM ||
+                      texture.info.dxgi_format == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB;
+    std::vector<uint8_t> out(size_t(mip.width) * mip.height * 4);
+    for (size_t y = 0; y < mip.height; ++y) {
+        const uint8_t* src = data + mip.offset + y * mip.row_pitch;
+        uint8_t* dst = out.data() + y * mip.width * 4;
+        for (size_t x = 0; x < mip.width; ++x, src += 4, dst += 4) {
+            dst[0] = src[rgba ? 0 : 2];
+            dst[1] = src[1];
+            dst[2] = src[rgba ? 2 : 0];
+            dst[3] = texture.force_opaque ? 255 : src[3];
+        }
+    }
+    return out;
 }
 
 } // namespace castlemist::dds

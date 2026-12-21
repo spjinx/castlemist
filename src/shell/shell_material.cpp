@@ -14,6 +14,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cstring>
 #include <string_view>
 
 namespace castlemist::shell {
@@ -42,6 +43,29 @@ std::string count_label(size_t shown, size_t all) {
     };
     const char* word = all == 1 ? " SHADER" : " SHADERS";
     return shown == all ? th(all) + word : th(shown) + " OF " + th(all) + word;
+}
+
+// A common AMAT can have thousands of users. Format just the visible rows.
+class ModelList final : public slint::Model<slint::SharedString> {
+public:
+    explicit ModelList(std::shared_ptr<const cm::MaterialModels> rows) : rows_(std::move(rows)) {}
+    size_t row_count() const override { return rows_ ? rows_->size() : 0; }
+    std::optional<slint::SharedString> row_data(size_t i) const override {
+        if (i >= row_count()) return std::nullopt;
+        const auto& row = (*rows_)[i];
+        return ss(row.file_id ? "Model " + std::to_string(row.file_id)
+                              : "Base " + std::to_string(row.base_id));
+    }
+private:
+    std::shared_ptr<const cm::MaterialModels> rows_;
+};
+
+slint::Image preview_image(const cm::ImagePixels& pixels) {
+    if (!pixels.valid()) return {};
+    slint::SharedPixelBuffer<slint::Rgba8Pixel> buf(static_cast<uint32_t>(pixels.width),
+                                                    static_cast<uint32_t>(pixels.height));
+    std::memcpy(buf.begin(), pixels.rgba->data(), static_cast<size_t>(pixels.width) * pixels.height * 4);
+    return slint::Image(buf);
 }
 
 AmatInfoItem info_item(const cm::MaterialInfoRow& r) {
@@ -86,6 +110,14 @@ void MaterialViewer::wire() {
     env.changed = [this] { sync(); };
     session_ = std::make_unique<cm::MaterialSession>(std::move(env));
 
+    v.on_preview_model([this](int row) {
+        if (session_) session_->preview(row);
+    });
+    v.on_open_model([this](int row) {
+        const auto* s = state();
+        if (!s || !s->models || row < 0 || static_cast<size_t>(row) >= s->models->size()) return;
+        app_.open_base((*s->models)[static_cast<size_t>(row)].base_id);
+    });
     v.on_overview([this] { show_overview(); });
     v.on_shader_clicked([this](int row) {
         rest_.stop();
@@ -110,13 +142,23 @@ void MaterialViewer::wire() {
 
 void MaterialViewer::entry_opened() {
     rest_.stop();
-    if (session_ && (session_->state().doc || session_->state().loading)) session_->close();
+    if (session_ && (session_->state().base || session_->state().doc || session_->state().loading))
+        session_->entry_pending();
 }
 
-void MaterialViewer::entry_applied(uint32_t) {
+void MaterialViewer::close() {
+    rest_.stop();
+    if (session_) session_->close();
+}
+
+void MaterialViewer::index_changed() {
+    if (session_) session_->refresh_models();
+}
+
+void MaterialViewer::entry_applied(uint32_t base) {
     const cm::MaterialDocEntry e = cm::material_doc_entry();
     if (!e.kind || !session_) {
-        entry_opened();
+        close();
         return;
     }
     if (text_slot_ < 0 && app_.pane_viewers) {
@@ -130,13 +172,13 @@ void MaterialViewer::entry_applied(uint32_t) {
     v.set_current(-1);
     v.set_list_scroll_y(0);
     v.set_tree_scroll_y(0);
-    session_->open(e.base, e.bytes);
+    session_->open(base, e.bytes, e.dat_path);
 }
 
 const cm::MaterialState* MaterialViewer::state() const { return session_ ? &session_->state() : nullptr; }
 
 bool MaterialViewer::settled() const {
-    if (!session_ || session_->state().loading || !session_->idle()) return false;
+    if (!session_ || session_->state().loading || session_->state().previewing || !session_->idle()) return false;
     return !app_.pane_viewers || app_.pane_viewers->texts().settled();
 }
 
@@ -145,9 +187,28 @@ bool MaterialViewer::settled() const {
 void MaterialViewer::sync() {
     if (!session_ || !alive_ || app_.quitting) return;
     const cm::MaterialState& s = session_->state();
+    const auto& v = app_.ui->global<AmatView>();
+    v.set_preview_row(s.preview_row);
+    v.set_preview_note(ss(s.preview_note));
+    // Each render publishes immutable buffers for the selected model and slot.
+    // Leave Slint's images (and uploaded textures) alone until those buffers change.
+    if (s.preview.rgba != preview_seen_) {
+        preview_seen_ = s.preview.rgba;
+        v.set_preview(preview_image(s.preview));
+    }
+    if (s.cube.rgba != cube_seen_) {
+        cube_seen_ = s.cube.rgba;
+        v.set_cube(preview_image(s.cube));
+    }
+    if (s.models != models_seen_) {
+        models_seen_ = s.models;
+        v.set_models(std::make_shared<ModelList>(s.models));
+    }
+    const auto rejection = s.base && !s.models ? cm::material_index_error() : std::string{};
+    v.set_usage(ss(rejection.empty() ? s.usage : rejection));
+    // A thumbnail arriving while a shader is open must leave the shader alone.
     if (s.serial == serial_seen_) return;
     serial_seen_ = s.serial;
-    const auto& v = app_.ui->global<AmatView>();
     v.set_loading(s.loading);
     v.set_error(ss(s.error));
     std::vector<AmatFactItem> facts;

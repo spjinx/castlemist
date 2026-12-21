@@ -129,6 +129,51 @@ bool submesh_tex_reduced(int i);
 void set_highlight_submesh(int sub);
 int highlight_submesh();
 
+/// --- colour-by debug view (single-model path, src/render/debug_view.cpp) ----
+/// Draws every submesh in one flat, lightly shaded colour per submesh, per material
+/// or per UV island instead of its shading, in whichever display mode is up (Full,
+/// Plain, Wireframe, Shader). Where one mesh, material or UV chart ends and the next
+/// begins is where seams hide; a mirrored UV half reads as its own island. Colours
+/// come from the index alone (render/debug_colors.h), so they are the same on every
+/// load. Off by default: off, render() takes no branch of its own and builds nothing,
+/// not even its shaders (compiled the first time a mode is picked). UV islands are
+/// worked out the first time they are asked for on a model (a read back of its index
+/// buffer); the other modes need nothing extra. Map scenes and the "Game 1:1" surface
+/// are not covered.
+/// What it draws is the rest mesh skinned to the current pose by the bone palette, as
+/// the reconstruction shader skins it, and nothing of the cloth: no live cloth
+/// deformation, no simulated cloth proxy, and the static pieces file-driven cloth hides
+/// are drawn. Around cloth, seams can sit apart from where the shaded view has them. If its shaders do not compile, or the UV islands cannot be built, the model
+/// keeps its ordinary shading and the legend says the colouring is unavailable.
+enum class ColorBy { Off = 0, Submesh = 1, Material = 2, UvIsland = 3 };
+void set_color_by(ColorBy by);
+ColorBy color_by();
+/// One legend row: the colour, the index it stands for and what it is. A row without a
+/// swatch is a note: "N more" at the end of a long list, or why there are no colours.
+struct ColorByRow {
+    uint32_t index = 0;
+    uint8_t r = 0, g = 0, b = 0;
+    bool swatch = true;
+    /// "mesh 0 (mat1, 2080 tris)", "material 1 - meshes 0, 2", "island 4 - mesh 1, 96 tris, mirrored";
+    /// with the LOD row shown, each ends in the levels it is drawn at ("- LOD 0, LOD 1").
+    std::string name;
+};
+/// The rows the shell's legend asks for (and the GW2_COLORBY shots write).
+inline constexpr size_t kColorByLegendRows = 64;
+/// What the current mode colours, in index order, for what is drawn now: the shown LOD
+/// level, or with the LOD row shown (set_lod_side_by_side) every copy in it, each colour
+/// once with the levels it appears at. At most @p max_rows rows, then one row "N more"
+/// without a swatch. Empty when off; one row without a swatch when the colouring is
+/// unavailable (see above).
+std::vector<ColorByRow> color_by_legend(size_t max_rows = kColorByLegendRows);
+/// Changes whenever the legend may have (a mode, model, LOD level or LOD row change);
+/// one constant value while the mode is off, so a caller polling it does nothing then.
+uint64_t color_by_generation();
+/// Pins the game shaders' Time uniform (animated materials) to @p seconds and stops clip
+/// playback and the particle effects advancing; a negative value goes back to the wall
+/// clock (the default). For shots that must match exactly.
+void set_time_pin(float seconds);
+
 /// --- LOD view (castlemist/extract/model_lod_view.h) -------------------------
 /// The model's levels, shown one at a time: "LOD 0".."LOD n-1" draw the ordinary
 /// meshes at that index set, "Far stand-in" / "Far stand-in 2" draw only the

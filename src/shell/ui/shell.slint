@@ -15,8 +15,8 @@
 import { ListView, AboutSlint } from "std-widgets.slint";
 import { Theme, Glyph } from "theme.slint";
 import { ScrollThumb, Badge, IconButton, TextButton, Chip, SearchBox, Splitter, ProgressBar } from "widgets.slint";
-import { ControlItem, InfoSection, StatTile, Ctl, VGlyph, ToolButton, ModelToolbar, AnimationStrip, InspectPanel, ImageToolbar, MediaBar, MapView, InfoInspector } from "viewer.slint";
-export { ControlItem, InfoSection, InfoRow, StatTile, Ctl } from "viewer.slint";
+import { ControlItem, InfoSection, StatTile, LegendRow, Ctl, VGlyph, ToolButton, ModelToolbar, AnimationStrip, InspectPanel, ImageToolbar, MediaBar, MapView, InfoInspector } from "viewer.slint";
+export { ControlItem, InfoSection, InfoRow, StatTile, LegendRow, Ctl } from "viewer.slint";
 import { AnimView, AnimToolbar, AnimTimeline, AnimCard, AnimSide } from "anim.slint";
 export { AnimView, AnimClipItem, AnimMarkerItem, AnimEventItem, AnimNodeItem } from "anim.slint";
 import { ImageViews, ImageViewer } from "image_view.slint";
@@ -634,6 +634,7 @@ component PreviewPane inherits Rectangle {
                               // 60 Game Content Portal, 61 content XML (portal.slint)
                               // 62 composite data (composite.slint)
     in property <[ControlItem]> controls;
+    in property <[LegendRow]> color-legend;   // the colour-by legend (Inspect panel)
     in property <[InfoSection]> info;
     in property <string> mips;
     in property <[StatTile]> map-tiles;
@@ -860,6 +861,7 @@ component PreviewPane inherits Rectangle {
                     if (root.view == 1 && root.side-tab == 0) || (root.anim && AnimView.side-tab == 1) : InspectPanel {
                         vertical-stretch: 1;
                         controls: root.controls;
+                        legend: root.color-legend;
                         click(id) => { root.control-click(id); }
                         set(id, v, f) => { root.control-set(id, v, f); }
                         choice-open(id, x, y) => { root.choice-open(id, x, y); }
@@ -1085,6 +1087,7 @@ export component Shell inherits Window {
     callback tab-selected(int);
     in property <int> view-kind;
     in property <[ControlItem]> controls;
+    in property <[LegendRow]> color-legend;
     in property <[InfoSection]> info-sections;
     in property <string> image-mips;
     in property <[StatTile]> map-tiles;
@@ -1236,6 +1239,7 @@ export component Shell inherits Window {
                     empty-text: root.preview-empty;
                     kind: root.view-kind;
                     controls: root.controls;
+                    color-legend: root.color-legend;
                     info: root.info-sections;
                     mips: root.image-mips;
                     map-tiles: root.map-tiles;

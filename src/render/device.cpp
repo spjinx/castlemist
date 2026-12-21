@@ -220,6 +220,9 @@ bool init_pipeline() {
         }
     }
 
+    // The colour-by debug view's shaders are compiled the first time a mode is picked
+    // (debug_view.cpp, color_by_drawable), so a session that never uses it pays nothing.
+
     // Gizmo / grid / world-axis pipeline (position + per-vertex color line list).
     ComPtr<ID3DBlob> gvsb, gpsb, gerr;
     if (SUCCEEDED(D3DCompile(shaders::kGizmo, std::strlen(shaders::kGizmo), nullptr, nullptr, nullptr, "VSGiz", "vs_5_0", 0, 0,
@@ -426,6 +429,7 @@ void shutdown() {
     g_bone_cap = 0;
     g_lineIl.Reset(); g_linePs.Reset(); g_lineVs.Reset(); g_dssNoDepth.Reset();
     g_hiVs.Reset(); g_hiPs.Reset();
+    g_cbyVs.Reset(); g_cbyPs.Reset(); g_cby_tried = false;
     g_blendAlpha.Reset(); g_blendOpaque.Reset();
     g_dssNoWrite.Reset(); g_dss.Reset();
     g_rsWire.Reset(); g_rsSolid.Reset(); g_rsCullFront.Reset(); g_rsCullBack.Reset();

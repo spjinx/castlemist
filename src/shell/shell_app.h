@@ -180,6 +180,9 @@ public:
     std::shared_ptr<slint::VectorModel<ControlItem>> controls = std::make_shared<slint::VectorModel<ControlItem>>();
     std::shared_ptr<slint::VectorModel<InfoSection>> info_sections = std::make_shared<slint::VectorModel<InfoSection>>();
     std::shared_ptr<slint::VectorModel<StatTile>> map_tiles = std::make_shared<slint::VectorModel<StatTile>>();
+    /// The colour-by legend (render::color_by_legend), and the generation it was built at.
+    std::shared_ptr<slint::VectorModel<LegendRow>> color_legend = std::make_shared<slint::VectorModel<LegendRow>>();
+    uint64_t color_legend_gen = ~uint64_t(0);
 
     HINSTANCE instance = nullptr;
     HWND top = nullptr;       ///< the Slint window
@@ -321,6 +324,7 @@ public:
     void open_base(uint32_t base);
     void on_entry_opened(uint32_t base, uint64_t gen);
     void clear_entry();
+    void close_viewers();
     void on_catalog_result(uint64_t gen, const std::shared_ptr<const cm::Catalog>& c, const cm::CatalogSource& source,
                            const std::string& error, bool interim);
     void on_entry_applied(uint32_t base);
@@ -328,6 +332,7 @@ public:
     void refresh_header_loose();
     void refresh_viewer();
     void refresh_controls();
+    void refresh_color_legend();
     void refresh_info(bool force);
     void open_choice(int id, float x, float y);
     void copy_info(int section);

@@ -529,7 +529,8 @@ const nlohmann::json& clue_template() {
           {"name": "materials", "kind": "ptr_array_ptr", "element": {"struct": "TMat"}}]},
         "TMat": {"fields": [
           {"name": "x", "kind": "dword"},
-          {"name": "textures", "kind": "array_ptr", "element": {"struct": "TTex"}}]},
+          {"name": "textures", "kind": "array_ptr", "element": {"struct": "TTex"}},
+          {"name": "filename", "kind": "filename"}]},
         "TTex": {"fields": [{"name": "filename", "kind": "filename"}, {"name": "flags", "kind": "dword"}]},
         "TProps": {"fields": [
           {"name": "propArray", "kind": "array_ptr", "element": {"struct": "TProp"}},
@@ -580,7 +581,8 @@ std::vector<uint8_t> textured_model(const std::vector<std::vector<std::vector<ui
         w.ptr(perm + 12, marr);
         for (size_t m = 0; m < mats.size(); ++m) {
             if (mats[m].size() == 1 && mats[m][0] == UINT32_MAX) continue;  // null material
-            const size_t mat = w.zeros(16);  // x, textures {count, ptr}
+            const size_t mat = w.zeros(24);  // x, textures {count, ptr}, material filename
+            w.ptr(mat + 16, filename(w, static_cast<uint32_t>(1000 + m)));
             w.ptr(marr + 8 * m, mat);
             w.put32(mat + 4, static_cast<uint32_t>(mats[m].size()));
             if (mats[m].empty()) continue;
@@ -736,6 +738,21 @@ CM_TEST(name_guess_reader, truncated_clue_streams_never_read_past_the_end) {
         const ex::GuessRead r = placements(std::vector<uint8_t>(map.begin(), map.begin() + n), m);
         CHECK_MSG(r != ex::GuessRead::Ok || m.empty(), "map prefix " + std::to_string(n));
     }
+}
+
+CM_TEST(name_guess_reader, material_slots_keep_null_gaps_and_textureless_references) {
+    castlemist::db::EntryClues e;
+    const auto b = textured_model({{{7, 7}, {UINT32_MAX}, {}}, {{8}}});
+    ex::read_index_clues("packfile", "MODL", b, clue_template(), e);
+    CHECK(e.status == castlemist::db::ClueRead::Ok);
+    CHECK(e.textures == std::vector<uint32_t>{7});
+    CHECK_EQ(e.materials.size(), size_t{2});
+    if (e.materials.size() != 2) return;
+    CHECK_EQ(e.materials[0].material_file_id, 1000u);
+    CHECK_EQ(e.materials[0].texture_count, 2u);
+    CHECK_EQ(e.materials[1].slot, 2u);
+    CHECK_EQ(e.materials[1].material_file_id, 1002u);
+    CHECK_EQ(e.materials[1].texture_count, 0u);
 }
 
 // The builder's entry point: statuses as ClueRead, garbage as Failed, never a throw.

@@ -10,6 +10,7 @@
 #include "castlemist/ripper/atlas.h"
 #include "castlemist/ripper/character_export.h"
 #include "castlemist/ripper/look.h"
+#include "castlemist/ripper/thumbnail.h"
 #include "castlemist/ripper/vrchat.h"
 
 #include <algorithm>
@@ -668,4 +669,222 @@ CM_TEST(assemble, animations_with_physique_or_folding_are_rebased_without_a_warn
     for (const char* joint : {"Hips", "Spine", "Chest", "Neck", "Head", "LeftUpperLeg", "RightUpperLeg", "LeftUpperArm",
                               "RightLowerArm", "LeftHand"})
         CHECK(has(nodes, joint));
+}
+
+// ---- Character Ripper looks (2026-12-19: owner's 0.6.0 report) ----------------------------
+
+namespace {
+
+// Of the pixels a thumbnail draws (not its background), the share that is near black.
+double black_share(const ImageRgba& img) {
+    const ThumbnailView v;
+    size_t drawn = 0, black = 0;
+    for (size_t i = 0; i + 3 < img.px.size(); i += 4) {
+        int d = 0;
+        for (int c = 0; c < 3; ++c) d += std::abs(int(img.px[i + c]) - int(v.background[static_cast<size_t>(c)]));
+        if (d <= 6) continue;
+        ++drawn;
+        black += img.px[i] + img.px[i + 1] + img.px[i + 2] < 40;
+    }
+    return drawn ? double(black) / double(drawn) : 0.0;
+}
+
+// The mean absolute RGB difference of two same-size images, over pixels either has opaque. Images of different
+// sizes fail the test (a huge "difference" would pass every lower bound).
+double mean_diff(const ModelTextureCPU& a, const ModelTextureCPU& b) {
+    CHECK_EQ(a.width, b.width);
+    CHECK_EQ(a.height, b.height);
+    CHECK_EQ(a.rgba.size(), b.rgba.size());
+    double sum = 0;
+    size_t n = 0;
+    for (size_t i = 0; i + 3 < a.rgba.size(); i += 4) {
+        if (a.rgba[i + 3] < 64 && b.rgba[i + 3] < 64) continue;
+        for (int c = 0; c < 3; ++c) sum += std::abs(int(a.rgba[i + c]) - int(b.rgba[i + c]));
+        ++n;
+    }
+    return n ? sum / double(n * 3) : 0.0;
+}
+
+// The diffuse texture the body meshes sample (the character atlas). Fails the test when there is none.
+const ModelTextureCPU& body_atlas(const ModelPreview& m) {
+    for (const ModelMeshCPU& mesh : m.meshes)
+        if (mesh.meshName == "Body" && mesh.materialIndex < m.materials.size()) {
+            const int t = m.materials[mesh.materialIndex].diffuseTex;
+            if (t >= 0 && static_cast<size_t>(t) < m.textures.size()) return m.textures[static_cast<size_t>(t)];
+        }
+    ::castlemist::test::fail(__FILE__, __LINE__, "no Body mesh with a diffuse texture");
+}
+
+// Drawn (not background) pixels of a thumbnail: their share of the whole tile.
+double drawn_share(const ImageRgba& img) {
+    const ThumbnailView v;
+    size_t drawn = 0;
+    for (size_t i = 0; i + 3 < img.px.size(); i += 4) {
+        int d = 0;
+        for (size_t c = 0; c < 3; ++c) d += std::abs(int(img.px[i + c]) - int(v.background[c]));
+        drawn += d > 6;
+    }
+    return img.px.empty() ? 0.0 : double(drawn) / double(img.px.size() / 4);
+}
+
+// The mean absolute RGB difference of two same-size thumbnails over the face's box (the middle third across,
+// 40-75% down). Different sizes fail the test.
+double face_box_diff(const ImageRgba& a, const ImageRgba& b) {
+    CHECK_EQ(a.w, b.w);
+    CHECK_EQ(a.h, b.h);
+    CHECK_EQ(a.px.size(), b.px.size());
+    double sum = 0;
+    size_t n = 0;
+    for (int y = a.h * 8 / 20; y < a.h * 15 / 20; ++y)
+        for (int x = a.w / 3; x < a.w * 2 / 3; ++x) {
+            const size_t i = (static_cast<size_t>(y) * a.w + x) * 4;
+            for (size_t c = 0; c < 3; ++c) sum += std::abs(int(a.px[i + c]) - int(b.px[i + c]));
+            ++n;
+        }
+    return n ? sum / double(n * 3) : 0.0;
+}
+
+ModelPreview bare(const char* race, const char* gender, const AssemblyOptions& base, AssemblyReport* out = nullptr) {
+    ch::CharacterManifest m;
+    m.race = race;
+    m.gender = gender;
+    AssemblyOptions opt = base;
+    opt.face_morphs = false;
+    opt.weapons = WeaponPlacement::None;
+    ModelPreview model;
+    AssemblyReport rep = assemble_character_model(m, castlemist::test_ripper::real_dat(), model, opt);
+    CHECK(rep.ok);
+    if (out) *out = rep;
+    return model;
+}
+
+} // namespace
+
+// What the face test asks of a face tile, against `control`: the same head, atlas, view and framing with the
+// face's triangles not drawn.
+struct FaceTile {
+    double drawn, diff, black;
+    bool ok() const { return drawn > 0.1 && diff > 8.0 && black < 0.15; }
+};
+FaceTile face_tile(const ImageRgba& tile, const ImageRgba& control) {
+    return {drawn_share(tile), face_box_diff(tile, control), black_share(tile)};
+}
+
+CM_TEST(assemble, no_face_thumbnail_is_drawn_black) {
+    // 18 of 23 Asura male faces, Norn female faces 4/7/13 and Charr male face 16 drew their face meshes from the
+    // black part of their texture: the atlas anchor landed 128 px too high (seam vertices just above the face
+    // slot) or at (0,0) (own-textured meshes counted). The same atlas feeds the export and the preview.
+    // A face must also be there: not empty, and not a head of hair with nothing inside. A crossed-out tile only
+    // for a face the build drops (Human female 47 and 63: "no model in this Gw2.dat", 2026-12-20 archive).
+    // Every pair is checked before the test fails, so one run names every pair that broke.
+    // Each tile's control is that tile's own head with the face's triangles not drawn: the same vertices (so the
+    // same framing) and the same atlas. A separate faceless head was framed differently, and the change of frame
+    // alone passed faces that drew nothing (2026-12-20 re-check).
+    const char* dat = castlemist::test_ripper::real_dat();
+    struct Race { const char* race; const char* gender; };
+    const Race races[] = {{"Asura", "Male"},  {"Asura", "Female"}, {"Norn", "Male"},    {"Norn", "Female"},
+                          {"Charr", "Male"},  {"Charr", "Female"}, {"Human", "Male"},   {"Human", "Female"},
+                          {"Sylvari", "Male"}, {"Sylvari", "Female"}};
+    std::vector<std::string> bad;
+    size_t mapped = 0, headed = 0;  // headed: controls only the face box difference tells from a face
+    for (const Race& r : races) {
+        ch::CharacterManifest m;
+        m.race = r.race;
+        m.gender = r.gender;
+        std::string err;
+        std::vector<ImageRgba> controls;
+        const std::vector<ImageRgba> faces =
+            look_thumbnails(m, dat, LookPart::Face, AssemblyOptions{}, 64, &err, &controls);
+        CHECK(!faces.empty());
+        CHECK(err.empty());
+        CHECK_EQ(controls.size(), faces.size());
+        const ImageRgba missing = missing_thumbnail(64);
+        size_t crossed_out = 0;
+        for (size_t i = 0; i < faces.size(); ++i) {
+            if (faces[i].px == missing.px) {
+                // Crossed out: only for a face the build drops (no model in the archive), and said so.
+                CHECK(controls[i].px == missing.px);
+                AssemblyOptions opt;
+                opt.face = static_cast<int>(i);
+                AssemblyReport rep;
+                bare(r.race, r.gender, opt, &rep);
+                const AssemblyPart* face = part(rep, "face");
+                std::printf("%s %s face %zu: crossed out, build says %s (%s)\n", r.race, r.gender, i + 1,
+                            face ? face->status.c_str() : "nothing", face ? face->reason.c_str() : "");
+                CHECK(face != nullptr);
+                CHECK_EQ(face->status, std::string("dropped"));
+                ++crossed_out;
+                continue;
+            }
+            ++mapped;
+            // The control is a face with its vertices and no triangles: never a face, even where it draws a head
+            // (hair, ears) that only the box difference rejects.
+            CHECK_EQ(controls[i].w, 64);
+            const FaceTile c = face_tile(controls[i], controls[i]);
+            CHECK(!c.ok());
+            headed += c.drawn > 0.1 && c.black < 0.15;
+            // Every real face: drawn 0.18+, box change 16.8 or more (Asura male 4 and 9), black 0.09 or less
+            // (2026-12-20 archive).
+            const FaceTile t = face_tile(faces[i], controls[i]);
+            std::printf("%s %s face %zu: drawn %.2f, face box change %.1f, black %.2f\n", r.race, r.gender, i + 1,
+                        t.drawn, t.diff, t.black);
+            if (!t.ok()) bad.push_back(std::string(r.race) + " " + r.gender + " face " + std::to_string(i + 1));
+        }
+        CHECK(crossed_out * 10 < faces.size());   // nearly every face has a model
+    }
+    for (const std::string& b : bad) std::printf("not a face: %s\n", b.c_str());
+    std::printf("%zu mapped faces, %zu controls with a head drawn\n", mapped, headed);
+    CHECK_EQ(bad.size(), size_t{0});
+    CHECK(mapped >= 250);
+}
+
+CM_TEST(assemble, a_pattern_with_its_colour_left_at_default_still_shows) {
+    // The pattern rode on its colour: with the colour at "default" (or no content map) it drew nothing on any race.
+    for (const char* race : {"Norn", "Human"}) {
+        AssemblyOptions plain, patterned;
+        patterned.pattern = 0;
+        const ModelPreview a = bare(race, "Male", plain), b = bare(race, "Male", patterned);
+        const double d = mean_diff(body_atlas(a), body_atlas(b));
+        std::printf("%s male pattern 1, default colour: mean change %.2f\n", race, d);
+        CHECK(d > 0.5);
+    }
+}
+
+CM_TEST(assemble, skin_colour_changes_the_atlas) {
+    AssemblyOptions plain, tinted;
+    tinted.skin_tint = ch::DyeShift{-30.0f, 1.0f, 30.0f, 1.2f, 0.8f};
+    const ModelPreview a = bare("Human", "Female", plain), b = bare("Human", "Female", tinted);
+    CHECK(mean_diff(body_atlas(a), body_atlas(b)) > 2.0);
+}
+
+CM_TEST(assemble, glow_intensity_shows_in_the_preview_diffuse) {
+    // The preview draws no emissive textures, so the glow slider did nothing there; glow_into_diffuse puts it on.
+    AssemblyOptions dim, bright;
+    dim.pattern = bright.pattern = 0;
+    dim.glow_rgb = bright.glow_rgb = std::array<uint8_t, 3>{40, 255, 120};
+    dim.glow_intensity = 0.1f;
+    bright.glow_intensity = 1.0f;
+    ModelPreview a = bare("Sylvari", "Female", dim), b = bare("Sylvari", "Female", bright);
+    CHECK(glow_into_diffuse(a) > 0);
+    CHECK(glow_into_diffuse(b) > 0);
+    CHECK(mean_diff(body_atlas(a), body_atlas(b)) > 1.0);
+}
+
+CM_TEST(assemble, a_hair_style_with_no_model_is_reported_and_crossed_out) {
+    // NornFemale hair 23-26 (otiliaha, isaha, ponyflowrha, cristyha) have no FileData in any race: picking one
+    // made the head bald with nothing said.
+    AssemblyOptions opt;
+    opt.hair = 22;
+    AssemblyReport rep;
+    bare("Norn", "Female", opt, &rep);
+    const AssemblyPart* hair = part(rep, "hair");
+    CHECK(hair != nullptr);
+    CHECK_EQ(hair->status, std::string("dropped"));
+    ch::CharacterManifest m;
+    m.race = "Norn";
+    m.gender = "Female";
+    const auto thumbs = look_thumbnails(m, castlemist::test_ripper::real_dat(), LookPart::Hair, AssemblyOptions{}, 48);
+    CHECK(thumbs.size() > 25);
+    CHECK(thumbs[22].px == missing_thumbnail(48).px);
+    CHECK(thumbs[0].px != missing_thumbnail(48).px);
 }

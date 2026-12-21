@@ -117,7 +117,7 @@ ImageRgba render_thumbnail(const ModelPreview& model, int size, const ThumbnailV
                         const int tx = std::min(tex->width - 1, static_cast<int>(u * tex->width));
                         const int ty = std::min(tex->height - 1, static_cast<int>(vv * tex->height));
                         const uint8_t* t = tex->rgba.data() + (static_cast<size_t>(ty) * tex->width + tx) * 4;
-                        if (t[3] < 64) continue;  // the export's alpha cut-out
+                        if (view.alpha_test && t[3] < 64) continue;  // the export's alpha cut-out
                         col = {float(t[0]), float(t[1]), float(t[2]), 255};
                     }
                     // Normal (two-sided), lambert + ambient.
@@ -138,6 +138,53 @@ ImageRgba render_thumbnail(const ModelPreview& model, int size, const ThumbnailV
         }
     }
     return img;
+}
+
+ImageRgba missing_thumbnail(int size, const ThumbnailView& view) {
+    ImageRgba img{size, size, std::vector<uint8_t>(static_cast<size_t>(size) * size * 4)};
+    for (size_t i = 0; i < img.px.size(); i += 4)
+        for (int c = 0; c < 4; ++c) img.px[i + c] = view.background[static_cast<size_t>(c)];
+    const int m = static_cast<int>(size * 0.3f);
+    for (int t = m; t < size - m; ++t)
+        for (int w = -1; w <= 1; ++w)
+            for (const int x : {t + w, size - 1 - t + w}) {
+                if (x < 0 || x >= size) continue;
+                uint8_t* d = img.px.data() + (static_cast<size_t>(t) * size + x) * 4;
+                for (int c = 0; c < 3; ++c) d[c] = static_cast<uint8_t>(view.background[static_cast<size_t>(c)] * 0.6f);
+            }
+    return img;
+}
+
+int glow_into_diffuse(ModelPreview& model) {
+    int changed = 0;
+    // One lit copy per (diffuse, emissive) pair: several materials can share them.
+    std::vector<std::array<int, 3>> made;  // diffuse, emissive, lit
+    for (ModelMaterialCPU& mat : model.materials) {
+        const int d = mat.diffuseTex, e = mat.emissiveTex;
+        const int n = static_cast<int>(model.textures.size());
+        if (d < 0 || e < 0 || d >= n || e >= n) continue;
+        int lit = -1;
+        for (const auto& m : made)
+            if (m[0] == d && m[1] == e) lit = m[2];
+        if (lit < 0) {
+            ModelTextureCPU t = model.textures[static_cast<size_t>(d)];
+            const ModelTextureCPU& g = model.textures[static_cast<size_t>(e)];
+            if (t.width <= 0 || t.height <= 0 || g.width <= 0 || g.height <= 0) continue;
+            const ImageRgba glow = g.width == t.width && g.height == t.height
+                                       ? ImageRgba{g.width, g.height, g.rgba}
+                                       : resize_bilinear(ImageRgba{g.width, g.height, g.rgba}, t.width, t.height);
+            for (size_t i = 0; i + 3 < t.rgba.size() && i + 3 < glow.px.size(); i += 4)
+                for (int c = 0; c < 3; ++c)
+                    t.rgba[i + c] = static_cast<uint8_t>(std::min(255, t.rgba[i + c] + glow.px[i + c]));
+            t.fmt = "baked diffuse + glow";
+            model.textures.push_back(std::move(t));
+            lit = static_cast<int>(model.textures.size()) - 1;
+            made.push_back({d, e, lit});
+        }
+        mat.diffuseTex = lit;
+        ++changed;
+    }
+    return changed;
 }
 
 } // namespace castlemist::ripper

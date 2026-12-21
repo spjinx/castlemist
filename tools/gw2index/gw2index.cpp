@@ -6,7 +6,7 @@
 // before/after CRC32-strip and decompression, the sniffed type/container, and -- for
 // packfiles -- the list of chunks (fourcc + version + the template struct variant that
 // applies). No raw file data is stored. Output is a queryable SQLite database. With
-// --template it also fills the clue tables: the textures each model's materials use and
+// --template it also fills the clue tables: each model's material slots and textures and
 // the models each map places (index_builder.h ClueReader), which the app's name guesses
 // read.
 //

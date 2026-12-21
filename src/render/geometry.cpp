@@ -48,6 +48,7 @@ void clear_model() {
     g_anim_playing = false;
     g_skin_ok = false;
     g_highlight_submesh = -1;
+    clear_color_by_model();   // the mode stays; the islands were this model's
     g_lod_levels.clear();
     g_lod_cells.clear();
     g_lod_stats.clear();
@@ -158,6 +159,7 @@ void set_model(const ModelPreview& model) {
         std::snprintf(lbl, sizeof lbl, "mesh %d (mat%u, %u tris, %zu LOD%s)", meshOrdinal, m.materialIndex,
                       s.lodRanges[0].second / 3, s.lodRanges.size(), s.lodRanges.size() == 1 ? "" : "s");
         s.label = lbl;
+        s.ordinal = meshOrdinal;
         s.meshName = shown_mesh_name(m);
         g_subs.push_back(std::move(s));
         ++meshOrdinal;

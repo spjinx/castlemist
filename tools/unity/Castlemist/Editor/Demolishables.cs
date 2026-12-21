@@ -389,6 +389,9 @@ namespace Castlemist
                                                   "GW2GroupLink", "GW2ViewDistance", "GW2MenuTabs", "GW2MenuHint", "GW2DayNightSlider", "GW2Dialogue", "GW2HauntedDoor", "GW2HauntedDoors", "GW2MusicPlayer", "GW2GatherNode", "GW2CarvingPumpkin", "GW2DoorHandle", "GW2FloatingPlatform", "PlatformLink",
                                                   "GW2Performance", "GW2GrassQuality", "GW2EffectBudget", "GW2PlayerTracker", "GW2PortalDoor", "GW2Banter", "GW2NpcSwap", "GW2Ambience", "GW2ZoneTravel", "GW2ZonePortal", "GW2ClockTower", "GW2RaceCourse", "GW2Chest", "GW2EventAtmosphere", "GW2Flicker", "GW2MapBrowser", "GW2GMEvents", "GW2ZoneAccess", "GW2AreaSwitch", "GW2Underwater", "GW2ShadowDistance", "GW2LightFlicker" })
             {
+                // v0.6.1: no program asset for a script whose class is not compiled here; UdonSharp would stop on it
+                // ("program asset referencing it must have an UdonSharpBehaviour definition").
+                if (SceneSetup.FindType("Castlemist." + script) == null) continue;
                 string guid = AssetDatabase.FindAssets(script + " t:MonoScript")
                     .FirstOrDefault(g => System.IO.Path.GetFileNameWithoutExtension(AssetDatabase.GUIDToAssetPath(g)) == script);
                 if (guid == null) continue;

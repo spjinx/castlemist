@@ -67,7 +67,7 @@ std::vector<PendingObject> g_pending;
 // item dataId -> the appearance content it grants, in field order (see
 // item_links()). Part of the disk cache.
 std::unordered_map<uint32_t, std::vector<ContentLink>> g_item_links;
-std::unordered_map<uint32_t, uint64_t> g_skin_tokens;  // skin dataId -> appearance token (+208)
+std::unordered_map<uint32_t, uint64_t> g_skin_tokens;  // skin dataId -> appearance token
 constexpr size_t kMaxLinksPerItem = 64;
 
 // Object graph behind item_links(). Items and containers point at other objects
@@ -330,18 +330,19 @@ void parse_cntc(const std::vector<uint8_t>& d, uint32_t base_id, uint32_t file_i
             g_pending_palettes.push_back(std::move(pal));
         }
 
-        if (type == CONTENT_TYPE_SKIN && o + 216 <= nextOff && cOff + o + 216 <= n) {
-            // The appearance token heads a block {token, four pointers} at +208
-            // -- after the skin's per-race variants when it has any: an array
-            // (pointer +56, count +64) of 32-byte entries {u32 race, u32 sex,
-            // dataId, 0, 3} laid out from +208, which pushes the block back by
-            // 32 per entry (Baggy Cargo Pants, skin 12037: two variants, so its
-            // token is at +272). A skin whose looks all come from its variants
-            // has a placeholder (0 / 1 / 2) there instead of a token.
-            uint32_t at = 208;
-            if (std::binary_search(lo.begin(), lo.end(), o + 56)) at += 32 * u32(cOff + o + 64);
-            if (o + at + 8 <= nextOff && cOff + o + at + 8 <= n) {
-                const uint64_t token = u64_at(cOff + o + at);
+        if (type == CONTENT_TYPE_SKIN && uint64_t{o} + 144 <= nextOff && cOff + o + 144 <= n) {
+            // The local pointer at +136 addresses the appearance block in array 10,
+            // past any inline race variants. Its first u64 moved from +208 to +216
+            // by December 2026. Follow the relocation even when the layout shifts.
+            // Without it, retain the legacy layout (32 bytes per variant at +56).
+            uint64_t at = uint64_t{o} + 208;
+            if (std::binary_search(lo.begin(), lo.end(), o + 136))
+                at = u64_at(cOff + o + 136);
+            else if (std::binary_search(lo.begin(), lo.end(), o + 56))
+                at += 32ull * u32(cOff + o + 64);
+            if (at >= uint64_t{o} + 208 && at <= nextOff - 8 && cOff + at + 8 <= n) {
+                const uint64_t token = u64_at(cOff + at);
+                // Variant-only looks can have a placeholder (0, 1 or 2).
                 if (token > 0xffff) g_skin_tokens[id] = token;
             }
         }
@@ -630,7 +631,7 @@ const std::string& name_for_fileid(uint32_t file_id) {
     return it == g_fileid_name.end() ? g_empty_name : it->second;
 }
 
-// ---- binary cache: "GC5N" magic, u32 count, then count * {u64 key, u8 n, n*u32 fileId},
+// ---- binary cache: "GCAN" magic, u32 count, then count * {u64 key, u8 n, n*u32 fileId},
 // then u32 count2, count2 * {u32 item dataId, u8 n, n*{u32 type, u32 id, u32 via}}.
 // (GC2N caches were keyed by uid@+20 and stored raw fileRefs indices as fileIds;
 // GC3N/GC4N caches held only partial item->skin links. load() rejects them all,
@@ -639,11 +640,12 @@ const std::string& name_for_fileid(uint32_t file_id) {
 // palettes: u32 count4, count4 * {u32 id, u8 base[3], u32 n, n * {u32 colour id,
 // u8 m, m * 5 floats}}. GC9N: same layout, skin tokens read past a skin's inline
 // array (GC8N had the array's first entry for those skins).
+// GCAN follows the skin appearance pointer (GC9N lost all armor tokens after a patch).
 // A revision trailer follows the palettes (R20 #9): the revision's bytes, u32 length,
 // u32 kRevisionTag. It sits at the end so load() can check it before reading anything,
 // and so caches written before it (no tag at the end) still parse -- they just carry
 // no revision, which a caller that expects one refuses.
-constexpr uint32_t kCacheMagic = 0x4E394347;  // 'GC9N' 
+constexpr uint32_t kCacheMagic = 0x4E414347;  // 'GCAN'
 constexpr uint32_t kRevisionTag = 0x31564552;  // 'REV1'
 
 // The revision trailer of the cache open on @p f, empty when it has none. Leaves @p f at

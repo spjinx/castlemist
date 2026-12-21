@@ -17,7 +17,7 @@
 //     bytes is kept and reported: it may be drawn by unchanged models), merges shader_facts (union, side wins) and the
 //     manifest (those model fields + sharedMaterials), moves the .mat files, rebuilds the materials always in the
 //     Castlemist shader mode ([[feedback-import-castlemist-shader]]), and runs BatchEntry.CheckMaterials.
-// The report goes to CastlemistReports/<map>/reexport_<backup folder name>.txt (and into that backup folder). The scene is not saved; the stage copy (E:/cm_stage)
+// The report goes to CastlemistReports/<map>/reexport_<backup folder name>.txt (and into that backup folder). The scene is not saved; the stage copy outside the project
 // is never touched (mirroring it is the user's decision).
 using System;
 using System.Collections.Generic;
@@ -511,7 +511,7 @@ namespace Castlemist
         {
             string live = EditorUtility.OpenFolderPanel("Live export folder (in this project)", Application.dataPath + "/Castlemist_Exports", "");
             if (string.IsNullOrEmpty(live)) return;
-            string side = EditorUtility.OpenFolderPanel("Side folder (--materials-only export)", "E:/cm_stage", "");
+            string side = EditorUtility.OpenFolderPanel("Side folder (--materials-only export)", "", "");
             if (string.IsNullOrEmpty(side)) return;
             string text = apply ? Apply(live, side) : DryRun(live, side);
             Debug.Log(text);

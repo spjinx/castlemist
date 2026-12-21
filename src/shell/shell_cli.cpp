@@ -102,7 +102,7 @@ std::filesystem::path absolute_of(const std::string& utf8) {
 /// Files the preview shows as more than hex: opened in Castlemist; anything else
 /// is shown in Explorer.
 bool previewable(const std::filesystem::path& p) {
-    static const char* const kExt[] = {".png", ".jpg", ".jpeg", ".bmp", ".webp", ".dds", ".atex", ".attx", ".atec", ".atep", ".ateu",
+    static const char* const kExt[] = {".png", ".jpg", ".jpeg", ".bmp", ".webp", ".avif", ".dds", ".atex", ".attx", ".atec", ".atep", ".ateu",
                                        ".atet", ".ctex", ".bik", ".bk2", ".mp3", ".ogg", ".wav"};
     const std::string ext = lower(to_utf8(p.extension().wstring()));
     return std::any_of(std::begin(kExt), std::end(kExt), [&](const char* e) { return ext == e; });

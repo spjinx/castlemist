@@ -287,6 +287,8 @@ void update_lod_control_state() {
         lod_control_state(g_app->bgfx_view_active, castlemist::render::lod_side_by_side(), rowUseful);
     if (g_app->hwnd_lod_combo) EnableWindow(g_app->hwnd_lod_combo, st.combo ? TRUE : FALSE);
     if (g_app->hwnd_lod_side) EnableWindow(g_app->hwnd_lod_side, st.sideBySide ? TRUE : FALSE);
+    // The colour-by view is the reconstruction renderer's; Game 1:1 draws with its own.
+    if (g_app->hwnd_color_by) EnableWindow(g_app->hwnd_color_by, g_app->bgfx_view_active ? FALSE : TRUE);
 }
 
 // Rebuild the submesh selector for a freshly loaded model.

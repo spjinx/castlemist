@@ -296,3 +296,20 @@ CM_TEST(video, rejects_non_video_buffers) {
     CHECK_FALSE(castlemist::vid::is_video(tiny.data(), tiny.size()));
     CHECK_FALSE(castlemist::vid::is_video(nullptr, 0));
 }
+
+// Stop keeps the decoded clip (the transport resumes it from a scrub); unload lets it
+// go, so a seek has nothing to restart until the next play. Whether the device opens
+// does not matter: the clip is kept either way.
+CM_TEST(audio, unload_drops_the_clip_that_stop_keeps) {
+    const std::vector<uint8_t> clip = silent_mp3(20);
+    castlemist::snd::play(clip.data(), clip.size());
+    const double seconds = castlemist::snd::duration_seconds();
+    CHECK(seconds > 0);
+    castlemist::snd::stop();
+    CHECK_NEAR(castlemist::snd::duration_seconds(), seconds, 1e-9);
+    castlemist::snd::unload();
+    CHECK_NEAR(castlemist::snd::duration_seconds(), 0.0, 1e-9);
+    CHECK_NEAR(castlemist::snd::position_seconds(), 0.0, 1e-9);
+    CHECK_FALSE(castlemist::snd::seek(0.0));
+    CHECK_FALSE(castlemist::snd::is_playing());
+}

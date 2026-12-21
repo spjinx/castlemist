@@ -919,6 +919,33 @@ CM_TEST(shell_audio, a_newer_entry_drops_what_the_worker_owed_the_old_one) {
     CHECK_EQ(h.s().playback.label, std::string("b"));
 }
 
+// Another archive (or entry) closes the session: the script's clip stops, and one
+// still decoding never starts.
+CM_TEST(shell_audio, closing_stops_the_clip_and_drops_one_decoding) {
+    Harness h;
+    h.archive.files[101] = asnd(mp3(3), 2.0f);
+    h.session->open_script(1, shared(sample_script()));
+    h.settle();
+    h.session->play_file(101, "death");
+    h.settle();
+    CHECK(h.session->playing());
+    const int stops = h.player.stops;
+    h.session->close();
+    CHECK_FALSE(h.session->playing());
+    CHECK(h.player.stops > stops);
+    CHECK_EQ(h.s().kind, 0);
+
+    h.session->open_script(1, shared(sample_script()));
+    h.settle();
+    const int starts = h.player.starts;
+    h.session->play_file(101, "death");
+    h.session->close();
+    h.settle();
+    CHECK_EQ(h.player.starts, starts);   // dropped, not started after its viewer went
+    CHECK_FALSE(h.session->playing());
+    CHECK_FALSE(h.s().playback.ready);
+}
+
 CM_TEST(shell_audio, a_script_without_a_template_or_bytes_says_why) {
     Harness h;
     h.withTemplate = false;

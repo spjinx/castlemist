@@ -10,6 +10,7 @@ validation: validated
 provenance:
   - Retail Gw2.dat root cntc pack and GV2 namespace census
   - Independent UTF-16LE hash reproduction and parent-index checks
+  - YT1 ArenaNet content editor and Maya screenshot transcriptions (2026-12-20)
 implementation:
   - src/format/content_names.cpp
   - src/extract/content_names.cpp
@@ -56,10 +57,8 @@ the number of distinct five-character base64 codes among its children, then divi
 2^30. Sum those values over the run. This assumes uniform chance matches and counts
 possible hits before ambiguity checks. The known root anchor is excluded.
 
-The default run expects 0.114 incidental matches. The 32M literal run expects 0.092
-without census words and 0.121 with them. Searching all 36,742 non-root rows with
-32,768 candidates per parent would yield about 1.12 expected chance matches if
-every child code were distinct within its sibling set.
+Searching all 36,742 non-root rows with 32,768 candidates per parent would yield
+about 1.12 expected chance matches if every child code were distinct within its sibling set.
 
 ```powershell
 gw2dat_cli content --dat '<Guild Wars 2>\Gw2.dat' --namespaces --verify-names
@@ -69,8 +68,8 @@ The JSON gives each row's `index`, `code`, `domain` and `parent_index`. With `--
 it adds `hash_verified_name` (empty on unresolved rows) and `has_verified_child`.
 A verified child corroborates its parent's full spelling because the child's hash
 includes that prefix. The flag is false for leaves, parents whose children remain
-unresolved, and unresolved rows. In the default run, 235 of 1,000 verified rows had
-a verified child. Use the per-run estimate when assessing all rows, including leaves.
+unresolved, and unresolved rows. Use the per-run estimate when assessing all rows,
+including leaves.
 
 The `hash_verification` object includes the candidate count, attempts, ambiguous rows
 and separate flags for the candidate cap (`candidate_limit_reached`), exhausted attempt
@@ -88,6 +87,13 @@ Every run includes the two known child segments `World` and `Common`.
   schema's known type labels, field names, and enum labels. The TypeInfo records themselves
   hold offsets and flags.
 - `--name-source name-guess` uses the existing mesh and material label vocabularies.
+- `--name-source devtools` uses the YT1 screenshot transcriptions. They include Content
+  Explorer folders, object labels, editor tabs, definition types and Maya path components.
+  The literal pass keeps both the full label and its identifier tokens. The variant pass
+  also tries contiguous words from one label, separated by spaces, joined as written
+  or separated by underscores. This keeps `WvW` and `Ch01B` intact and tries object names
+  with and without the type prefix. The literal label keeps the dash in
+  `Skyscale Toy Unlock - Volleyball`. Joins omit the standalone dash.
 - `--name-source strings` uses readable cntc string table entries in pack fileId order.
   It skips codename slugs and stops at a missing or non-cntc pack, the candidate cap, or
   64 packs. It reads at most 40,000 strings per pack and examines up to 129 UTF-16 units
@@ -100,7 +106,7 @@ Every run includes the two known child segments `World` and `Common`.
   labels by descending occurrence count then lexicographically. The census files are
   optional local inputs.
 - `--name-source combined` (the default) draws from the schema, name-guess vocabularies,
-  the word list if supplied, then the cntc string tables.
+  devtools, the word list if supplied, then the cntc string tables.
 
 Identifiers are used as written. By default, the candidate builder also splits CamelCase,
 acronyms and underscores, includes case variants, and joins up to four neighboring parts
@@ -111,12 +117,54 @@ The CLI keeps up to 32,768 distinct candidates and spends up to 12 million child
 hashes by default. Use `--max-name-attempts` to set a budget between 1 and 32,000,000.
 It searches a parent's children when the remaining budget can cover every candidate
 that keeps the full name at or below 300 UTF-16 units. The preview keeps up to 2,048
-candidates from the schema, name-guess vocabularies and the first 4,096 strings of the
+candidates from the schema, name-guess vocabularies, devtools and the first 4,096 strings of the
 listed pack, with a budget of 262,144 child hashes.
 
-## Measured coverage
+## Measured coverage with the YT1 screenshot vocabulary
 
-The CLI runs below used the 36,743-row archive and a 12M budget unless otherwise
+The comparison used the same 36,743-row archive on 2026-12-20, with no external word
+list. Before is the integration CLI at `98eafff`. After adds `devtools` to the combined
+sources. Depth 0 is the root. The 12M runs use the default budget.
+
+| Source | Candidates | Attempts | Expected incidental | 0 | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | Total |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| Devtools, literal | 138 | 3,174 | 0.000054 | 1 | 2 | 10 | 19 | 2 | 0 | 0 | 0 | 0 | 34 |
+| Devtools | 807 | 29,859 | 0.000399 | 1 | 2 | 13 | 32 | 6 | 2 | 0 | 0 | 0 | 56 |
+| Combined before, 12M | 32,768 | 11,993,088 | 0.116669 | 1 | 2 | 63 | 415 | 471 | 90 | 0 | 0 | 0 | 1,042 |
+| Combined after, 12M | 32,768 | 11,993,088 | 0.116241 | 1 | 2 | 65 | 463 | 504 | 47 | 0 | 0 | 0 | 1,082 |
+| Combined before, 32M | 32,768 | 21,266,432 | 0.150116 | 1 | 2 | 63 | 415 | 471 | 269 | 68 | 33 | 1 | 1,323 |
+| Combined after, 32M | 32,768 | 23,953,408 | 0.162933 | 1 | 2 | 65 | 463 | 504 | 308 | 94 | 40 | 1 | 1,478 |
+
+At 12M, the additional parents found early in breadth-first order left less budget
+for depth 5. The new run gained 85 rows and missed 45 previous depth-5 rows, a net
+gain of 40. At 32M both runs finished within budget. The new run retained all 1,323
+previous names and added [155 verified names](gw2-content-namespaces-yt1.txt), 32 of
+which have a verified child. All combined runs hit the candidate cap. No run reported
+ambiguous rows. Repeating the new 32M run produced byte-identical JSON.
+
+**Spaces are part of the hashed names.** In the new 32M run, 83 full paths contained
+spaces. The final segment contained spaces in 64 rows, representing ten distinct
+spellings. For example, `Strike Mission` matched under `Gw2.Common.Script`. Neither
+`StrikeMission` nor `Strike_Mission` matched there. The only underscore-bearing
+segment recovered was the literal `_Dialog` in 25 rows. Both chapter paths below
+corroborate the spaced `Arch Rebuild Post Scarlet` and `X06 Story` ancestors.
+
+| Index | Code | Full name |
+|---:|---|---|
+| 21796 | `0FAOM` | `Gw2.Common.Script.Strike Mission` |
+| 35941 | `wBv2/` | `Gw2.World.Tyria.Valley.Arch Rebuild Post Scarlet.Season One Recap` |
+| 35947 | `Ulj/2` | `Gw2.World.Tyria.Valley.Arch Rebuild Post Scarlet.X06 Story.Ch00A._Dialog` |
+| 35950 | `xVVU/` | `Gw2.World.Tyria.Valley.Arch Rebuild Post Scarlet.X06 Story.Ch01B._Dialog` |
+
+```powershell
+gw2dat_cli content --dat $env:GW2_TEST_DAT --namespaces --verify-names --name-source devtools
+gw2dat_cli content --dat $env:GW2_TEST_DAT --namespaces --verify-names --max-name-attempts 32000000
+```
+
+## Earlier NH1 coverage
+
+These historical runs predate the screenshot vocabulary and the integration baseline
+used for YT1. They used the 36,743-row archive and a 12M budget unless otherwise
 shown. Depth 0 is the root. An independent hash check reproduced every accepted
 code, and each stored parent matched the accepted name's dotted prefix.
 

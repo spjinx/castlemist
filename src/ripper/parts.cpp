@@ -179,10 +179,15 @@ std::optional<BakedTextures> bake_part(Gw2Dat& dat, const composite::CompositeFi
 
 // Marks (value 1) every atlas pixel the meshes' UV triangles cover, wrapped
 // UVs; skin meshes (sampling the body's region) are skipped unless asked for.
-std::vector<uint8_t> uv_coverage(const ModelPreview& m, int w, int h, bool skin_meshes) {
+bool own_texture(const ModelPreview& m, const ModelMeshCPU& mesh) {
+    return mesh.materialIndex < m.materials.size() && m.materials[mesh.materialIndex].diffuseTex >= 0;
+}
+
+std::vector<uint8_t> uv_coverage(const ModelPreview& m, int w, int h, bool skin_meshes, bool skip_own_textured) {
     std::vector<uint8_t> cov(static_cast<size_t>(w) * static_cast<size_t>(h), 0);
     for (const ModelMeshCPU& mesh : m.meshes) {
         if (!skin_meshes && is_skin_mesh(m, mesh)) continue;
+        if (skip_own_textured && own_texture(m, mesh)) continue;
         for (size_t t = 0; t + 2 < mesh.indices.size(); t += 3) {
             float px[3], py[3];
             bool ok = true;

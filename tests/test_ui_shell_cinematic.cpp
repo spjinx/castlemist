@@ -359,6 +359,31 @@ CM_TEST(shell_cinematic, a_newer_entry_drops_what_the_worker_owed_the_old_one) {
     CHECK(h.s().view == nullptr);
 }
 
+// Another archive (or entry) closes the session: the voice on show stops, and one
+// still loading never starts.
+CM_TEST(shell_cinematic, closing_stops_the_voice_and_drops_one_loading) {
+    Harness h;
+    h.session->open(5, shared(scene(36, false)));
+    h.settle();
+    h.session->play_voice(4567, "voice 4567");
+    h.settle();
+    CHECK(h.session->playing());
+    h.session->close();
+    CHECK_FALSE(h.session->playing());
+    CHECK_EQ(h.stops, 1);
+
+    h.session->open(5, shared(scene(36, false)));
+    h.settle();
+    h.session->play_voice(4567, "voice 4567");
+    CHECK(h.s().playback.loading);
+    h.session->close();
+    h.settle();
+    CHECK_EQ(h.starts, 1);   // the second voice never started
+    CHECK_FALSE(h.session->playing());
+    CHECK_FALSE(h.s().playback.loading);
+    CHECK_FALSE(h.s().playback.ready);
+}
+
 CM_TEST(shell_cinematic, the_registry_gives_cinematics_the_timeline) {
     shell::EntryFacts f;
     f.loaded = true;

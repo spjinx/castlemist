@@ -8,7 +8,7 @@ Open **Castlemist > Start Here** and use its setup check. It says what is
 missing and has a button to fix it.
 
 **UdonSharp errors about Castlemist scripts?** Check the
-[CASTLEMIST_VRC define](setup.md#vrchat-worlds-add-the-castlemist_vrc-define).
+[CASTLEMIST_VRC define](setup.md#vrchat-worlds-the-castlemist_vrc-define).
 Errors about `GW2StartAsPlayer` or `Sylan.GMMenu`? See
 [Sylan's GM Menu](../compatibility/gm-menu.md#without-gm-menu).
 

@@ -81,6 +81,40 @@ CM_TEST(look, views_stay_upright_and_unmirrored) {
     CHECK_NEAR(dot, 0.0, 1e-5);
 }
 
+CM_TEST(look, missing_thumbnail_is_a_crossed_out_tile) {
+    const ImageRgba img = missing_thumbnail(40);
+    CHECK_EQ(img.w, 40);
+    CHECK_EQ(img.h, 40);
+    CHECK_EQ(int(img.px[0]), 118);                              // the corner: background
+    const uint8_t* mid = img.px.data() + (20 * 40 + 20) * 4;    // the middle: on the cross, darker
+    CHECK(mid[0] < 100);
+}
+
+CM_TEST(look, glow_goes_onto_a_copy_of_the_diffuse) {
+    // The preview renderer draws no emissive textures (bug: the glow slider did nothing there).
+    ModelPreview m;
+    auto tex = [](uint8_t r, uint8_t g, uint8_t b) {
+        ModelTextureCPU t;
+        t.width = t.height = 2;
+        for (int i = 0; i < 4; ++i) t.rgba.insert(t.rgba.end(), {r, g, b, 255});
+        return t;
+    };
+    m.textures = {tex(100, 100, 100), tex(200, 10, 0)};
+    ModelMaterialCPU lit, plain;
+    lit.diffuseTex = 0;
+    lit.emissiveTex = 1;
+    plain.index = 1;
+    plain.diffuseTex = 0;
+    m.materials = {lit, plain};
+    CHECK_EQ(glow_into_diffuse(m), 1);
+    CHECK_EQ(m.materials[1].diffuseTex, 0);                   // no glow: untouched
+    const int t = m.materials[0].diffuseTex;
+    CHECK(t == 2);
+    CHECK_EQ(int(m.textures[2].rgba[0]), 255);                // 100 + 200, clamped
+    CHECK_EQ(int(m.textures[2].rgba[1]), 110);
+    CHECK_EQ(int(m.textures[0].rgba[0]), 100);                // the shared diffuse itself is kept
+}
+
 #include "castlemist/ripper/vrchat.h"
 
 CM_TEST(vrchat, humanoid_names_follow_unity) {

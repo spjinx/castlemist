@@ -69,22 +69,60 @@ ImageRgba resize_nearest(const ImageRgba& src, int w, int h) {
     return out;
 }
 
-AtlasRegion region_for(const composite::BlitRectSet& set, const std::vector<std::pair<float, float>>& uvs) {
+AtlasRegion region_for(const composite::BlitRectSet& set, const std::vector<std::pair<float, float>>& uvs,
+                       float seam_px) {
+    // Each point in the first rect holding it (borders included).
+    std::vector<size_t> owner(uvs.size(), set.rects.size());
     std::vector<size_t> hits(set.rects.size(), 0);
-    for (const auto& [u, v] : uvs) {
-        const float x = u * kAtlasSize, y = v * kAtlasSize;
+    for (size_t p = 0; p < uvs.size(); ++p) {
+        const float x = uvs[p].first * kAtlasSize, y = uvs[p].second * kAtlasSize;
         for (size_t i = 0; i < set.rects.size(); ++i) {
             const composite::BlitRect& r = set.rects[i];
             if (x >= r.x0 && x <= r.x1 && y >= r.y0 && y <= r.y1) {
+                owner[p] = i;
                 ++hits[i];
-                break;  // first rect wins on a shared border
+                break;
             }
         }
     }
-    AtlasRegion out;
+    // 2026-12-19: rects taken most-hit first; a further rect counts only the points that are clearly in it, more
+    // than seam_px from every rect already taken. Faces whose top row of UVs sits on v 0.5 (half floats: up to
+    // 6 px above it at a seam) put 1-2% of their points in the rect above the face slot, the anchor moved up
+    // 128 px and the face meshes sampled the black part of their texture (18 of 23 Asura male faces).
+    // 2026-12-20: only where asked (the character's own parts). A piece exported alone crops to its rects and
+    // remaps every vertex into them: a dropped rect would leave its strip's UVs outside the crop.
     const size_t min_hits = std::max<size_t>(1, uvs.size() / 100);
+    std::vector<size_t> order(set.rects.size());
+    for (size_t i = 0; i < order.size(); ++i) order[i] = i;
+    std::stable_sort(order.begin(), order.end(), [&](size_t a, size_t b) { return hits[a] > hits[b]; });
+    std::vector<bool> taken(set.rects.size(), false);
+    std::vector<size_t> taken_list;
+    auto distance = [](const composite::BlitRect& r, float x, float y) {
+        const float dx = std::max({static_cast<float>(r.x0) - x, 0.0f, x - static_cast<float>(r.x1)});
+        const float dy = std::max({static_cast<float>(r.y0) - y, 0.0f, y - static_cast<float>(r.y1)});
+        return std::max(dx, dy);
+    };
+    for (size_t i : order) {
+        if (hits[i] < min_hits) break;
+        if (seam_px <= 0.0f) {
+            taken[i] = true;
+            continue;
+        }
+        size_t clear = 0;
+        for (size_t p = 0; p < uvs.size(); ++p) {
+            if (owner[p] != i) continue;
+            const float x = uvs[p].first * kAtlasSize, y = uvs[p].second * kAtlasSize;
+            bool near = false;
+            for (size_t t : taken_list) near = near || distance(set.rects[t], x, y) <= seam_px;
+            clear += !near;
+        }
+        if (clear < min_hits) continue;
+        taken[i] = true;
+        taken_list.push_back(i);
+    }
+    AtlasRegion out;
     for (size_t i = 0; i < set.rects.size(); ++i) {
-        if (hits[i] < min_hits) continue;
+        if (!taken[i]) continue;
         const composite::BlitRect& r = set.rects[i];
         if (out.rects.empty()) {
             out.ax = r.x0;

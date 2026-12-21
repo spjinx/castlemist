@@ -211,7 +211,8 @@ void AnimViewer::sync() {
     const cm::AnimState& s = session_->state();
     const auto& v = app_.ui->global<AnimView>();
     // The classic pane still holds the entry the session works for.
-    const bool current = s.kind != 0 && app_.core_ready && app_.applied_base == s.base && app_.selected_base == s.base;
+    const bool current = s.kind != 0 && app_.core_ready &&
+                         cm::anim_entry_current(s.base, app_.applied_base, app_.selected_base, !cm::loose_file_path().empty());
 
     if (s.host_serial != host_seen_) {
         host_seen_ = s.host_serial;

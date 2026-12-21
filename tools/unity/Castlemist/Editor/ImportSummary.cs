@@ -35,6 +35,8 @@
 //                    model's levels, less any its cull drops)
 //   lodOverrides     prop instances of such models with instances[].lod: their own
 //                    LODGroup transition heights
+// Counts the dry run does not make (riggedStatic, constantClips) are not in it: CountsLine()
+// gives them on their own IMPORT line, so the PLAN line stays comparable (v0.6.1).
 // In Terrain mode the cells' mesh terrain is not built: terrainColliders is 0
 // and materials has no terrain cell materials but one shared terrain template.
 // No UnityEngine dependency.
@@ -54,8 +56,10 @@ namespace Castlemist
         public int foliagePatches, terrains, detailPrototypes, detailCells, treeInstances;
         /// Task 15b (in the PLAN line).
         public int lodPrefabs, lodTreePrefabs, lodOverrides;
+        /// Models with no clip kept rigged: skinned to a scaled joint (WorldImporter.NeedsRig); IMPORT line.
         public int riggedStatic;
-        public int constantClips;  // clips given GW2's animated material constants (WorldImporter.WithConstants)   // models with no clip kept rigged: skinned to a scaled joint (WorldImporter.NeedsRig)
+        /// Clips given GW2's animated material constants (WorldImporter.WithConstants); IMPORT line.
+        public int constantClips;
         /// Particle systems built in model prefabs (ParticleEffects); not in the PLAN line, which
         /// the dry run must match and which cannot count them without the sidecars.
         public int particleSystems;
@@ -102,8 +106,15 @@ namespace Castlemist
                    " terrainColliders=" + terrainColliders + " water=" + water + " lights=" + lights +
                    " skybox=" + skybox + " foliageTrees=" + foliageTrees + " foliagePatches=" + foliagePatches +
                    " terrains=" + terrains + " detailPrototypes=" + detailPrototypes + " detailCells=" + detailCells +
-                   " treeInstances=" + treeInstances + " lodPrefabs=" + lodPrefabs + " riggedStatic=" + riggedStatic + " constantClips=" + constantClips + " lodTreePrefabs=" + lodTreePrefabs +
+                   " treeInstances=" + treeInstances + " lodPrefabs=" + lodPrefabs + " lodTreePrefabs=" + lodTreePrefabs +
                    " lodOverrides=" + lodOverrides;
+        }
+
+        /// The importer's own counts, which validate_manifest.py --plan does not make: logged next to the
+        /// PLAN line, never in it.
+        public string CountsLine()
+        {
+            return "IMPORT riggedStatic=" + riggedStatic + " constantClips=" + constantClips;
         }
     }
 }

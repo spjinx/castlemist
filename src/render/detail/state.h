@@ -31,6 +31,7 @@
 #include "castlemist/sim/cloth_sim.h"
 #include "castlemist/fxsim/sim.h"
 
+#include "debug_colors.h"
 #include "detail/game_uniforms.h"
 #include "detail/math.h"
 
@@ -91,6 +92,9 @@ struct SubMesh {
     bool hasSkin = false;
     float center[3] = {0, 0, 0}; // submesh centroid (model space), for game-shader transparent sort
     std::string label;           // "mesh k (matN, T tris)" for the UI submesh list
+    int ordinal = 0;             // k in the label: the file's mesh number (empty meshes count, so
+                                 // it can run ahead of the index in g_subs); every mode of the
+                                 // colour-by legend names a mesh by it
     std::string meshName;        // the file's name for it (shown_mesh_name), "" when unnamed
 };
 
@@ -285,6 +289,30 @@ inline ComPtr<ID3D11InputLayout> g_il;
 inline ComPtr<ID3D11VertexShader> g_hiVs;
 inline ComPtr<ID3D11PixelShader> g_hiPs;
 inline int g_highlight_submesh = -1;
+// "Colour by" debug view (debug_view.cpp; castlemist/render/model_renderer.h, set_color_by).
+// Its own VS/PS (shaders::kColorBy), whose VSIn matches kModel's so g_il serves it too.
+// UV islands are built on first use per model: one packed colour per triangle of every
+// index range a submesh can draw (each LOD set), in g_island_buf, read by the PS at
+// triBase + SV_PrimitiveID. Off, none of it is touched.
+// The shaders are compiled the first time a mode is picked, not at device setup.
+inline ComPtr<ID3D11VertexShader> g_cbyVs;
+inline ComPtr<ID3D11PixelShader> g_cbyPs;
+inline bool g_cby_tried = false;         // compiled, or failed, on this device
+inline ColorBy g_color_by = ColorBy::Off;
+inline uint64_t g_color_by_serial = 0;   // +1 per model, mode change, shader or island build
+struct IslandRange {
+    int sub = 0;                        // its submesh
+    UINT start = 0, count = 0;          // the index range (a SubMesh lodRanges entry)
+    uint32_t triBase = 0;               // its first triangle's slot in g_island_buf
+    uint32_t islandBase = 0;            // its first island's global number (the colour index)
+    std::vector<debug_colors::Island> islands;
+};
+inline std::vector<IslandRange> g_island_ranges;
+// g_island_lookup[sub][set]: the g_island_ranges entry of submesh sub's index set (its
+// lodRanges entry), or -1 for a range too short to have a triangle.
+inline std::vector<std::vector<int>> g_island_lookup;
+inline bool g_islands_tried = false;    // built, or failed, for this model
+inline ComPtr<ID3D11ShaderResourceView> g_island_srv;
 inline ComPtr<ID3D11Buffer> g_cb;
 inline ComPtr<ID3D11SamplerState> g_samp;
 inline ComPtr<ID3D11RasterizerState> g_rsSolid;
@@ -310,6 +338,8 @@ inline ComPtr<ID3D11Buffer> g_ib;
 inline std::vector<GVertex> g_cpu_verts;
 inline ComPtr<ID3D11Buffer> g_vb_skinned;
 inline LARGE_INTEGER g_qpc_start{}; // wall clock origin for the game shaders' Time uniform
+inline float g_time_pin = -1.0f;    // set_time_pin: >= 0 replaces the wall clock in that uniform
+                                    // and stops clip playback and the particles advancing
 
 // --- live cloth simulation (reconstruction path, single model) --------------
 // The RE'd GW2 cloth solver run on the current mesh: the top band is pinned and
@@ -632,6 +662,16 @@ void post_process_relight();
 void render_light_prepass(ID3D11Buffer* vbUse);
 void debug_dump_light_buffer();
 void render_scene_light_prepass(const Mat4& sceneRot, const Mat4& VP);
+
+// debug_view.cpp
+/// The colour-by draw (g_color_by != Off): every visible submesh of every LOD copy in
+/// its debug colour, straight to the bound target; @p wire draws it as a wireframe.
+void render_color_by(const Mat4& view, const Mat4& proj, const Vec3& lightDir, bool wire);
+void clear_color_by_model();   // drops this model's islands (clear_model)
+/// The colour-by draw can replace the mesh draw this frame: its shaders compiled (on the
+/// first call) and, colouring by UV island, the model's islands built. False falls back to
+/// the ordinary draw, and the legend says the colouring is unavailable.
+bool color_by_drawable();
 
 // particles.cpp
 void capture_effects(const ModelPreview& model);

@@ -22,22 +22,16 @@ All of them also need the [VRChat Worlds SDK](vrchat-sdk.md).
 
 ## The define
 
-Unity sets `CASTLEMIST_GMMENU` by itself when GM Menu is installed. For
-UdonSharp, add it to **Player > Scripting Define Symbols**, next to
-`CASTLEMIST_VRC`, **only if GM Menu is installed**.
+Castlemist adds `CASTLEMIST_GMMENU` to **Player > Scripting Define Symbols**
+for you when GM Menu is installed. It takes it out when GM Menu isn't there.
 
 ## Without GM Menu
 
-Most scripts still work. Their GM-only parts are left out.
+The scripts still work. Their GM-only parts are left out.
+`GW2StartAsPlayer` does nothing without GM Menu. You don't need to delete it.
 
-`GW2StartAsPlayer` only makes sense with GM Menu. If UdonSharp complains
-about it:
-
-1. Delete `Runtime/GW2StartAsPlayer.cs` from the Castlemist folder.
-2. Delete its `.asset` too, if there is one.
-
-Also check that `CASTLEMIST_GMMENU` is **not** in your Scripting Define
-Symbols.
+On Castlemist 0.6.0 or older, UdonSharp may complain about
+`GW2StartAsPlayer`. Update to 0.6.1 or newer.
 
 ## Mochie fog
 

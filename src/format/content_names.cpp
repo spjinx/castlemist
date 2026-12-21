@@ -15,7 +15,8 @@ constexpr size_t kMaxFullName = 300;
 
 bool valid_segment(std::u16string_view word) {
     return !word.empty() && word.size() <= kNamespaceSegmentLimit &&
-           std::none_of(word.begin(), word.end(), [](char16_t ch) { return ch <= 0x20 || ch == '.'; });
+           word.front() != u' ' && word.back() != u' ' &&
+           std::none_of(word.begin(), word.end(), [](char16_t ch) { return ch < 0x20 || ch == '.'; });
 }
 
 } // namespace

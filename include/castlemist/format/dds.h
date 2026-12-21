@@ -28,11 +28,49 @@ std::optional<DdsInfo> parse_dds(const uint8_t* data, size_t size);
 
 /// Decodes the top mip of an uncompressed 32-bit DDS (B8G8R8A8, R8G8B8A8 or
 /// their X8 forms, legacy masks or DX10 header) into RGBA8, row 0 = the first
-/// stored row. A layout without an alpha mask comes out opaque. Returns false
+/// stored row. A legacy layout without DDPF_ALPHAPIXELS or without an alpha mask
+/// comes out opaque. Returns false
 /// for block-compressed or other formats and for a file too short for its
 /// pixels. Used for GW2's plain-DDS star atlas (docs/research/gw2-sky.md §8.2),
 /// which the ATEX decoder does not read.
 bool decode_rgba8(const uint8_t* data, size_t size, uint32_t& width, uint32_t& height, std::vector<uint8_t>& rgba);
+
+/// One stored mip of a DdsTexture2D: its size and where its rows start in the file.
+struct DdsMip {
+    uint32_t width = 0;
+    uint32_t height = 0;
+    size_t offset = 0;     ///< byte offset of the first row (or row of blocks) in the file
+    size_t row_pitch = 0;  ///< bytes from one row (row of blocks) to the next
+};
+
+/// The stored mip chain of a single 2D DDS texture, every level bounds-checked
+/// against the buffer. From parse_texture_2d.
+struct DdsTexture2D {
+    DdsInfo info;
+    std::vector<DdsMip> mips;
+    bool block_compressed = false;
+    /// A 32-bit layout with no alpha channel (X8R8G8B8 / X8B8G8R8, or DXGI
+    /// B8G8R8X8): its fourth byte is padding, not alpha, and must sample as 255.
+    bool force_opaque = false;
+    /// A DX10 header naming an *_SRGB format.
+    bool srgb = false;
+    /// The legacy pixel-format flags and alpha mask, as stored (0 under a DX10 header).
+    uint32_t pixel_flags = 0;
+    uint32_t alpha_mask = 0;
+};
+
+/// Validates the stored mip chain of a single 2D texture that is either block
+/// compressed (BC1-BC7) or 32-bit 8:8:8:8 (BGRA / RGBA, with or without alpha):
+/// header sizes, every level's rows against @p size, and the explicit pitch of
+/// the top level of an uncompressed file. Cube maps, volumes, arrays and other
+/// formats return std::nullopt -- those stay with bgfx's own DDS loader.
+std::optional<DdsTexture2D> parse_texture_2d(const uint8_t* data, size_t size);
+
+/// Copies level @p level of a texture parse_texture_2d accepted (and that is
+/// not block compressed) to tightly packed RGBA8, row 0 = the first stored row.
+/// A force_opaque texture comes out with alpha 255. Empty for a block-compressed
+/// texture or a level past the stored chain.
+std::vector<uint8_t> rgba8_mip(const uint8_t* data, size_t size, const DdsTexture2D& texture, size_t level);
 
 } // namespace castlemist::dds
 

@@ -24,21 +24,41 @@ below was measured unless marked otherwise.
 ## 1. A skin's content entry
 
 Armor/weapon/back skins are cntc content type 66 (`CONTENT_TYPE_SKIN`); the
-object is 312 bytes. Fields used:
+record length varies. The following offsets were checked on 2026-12-19.
+Add `v = 32 * variant count` to offsets marked `+v`. The count is the u32 at
++64 when +56 is a local pointer, otherwise zero.
 
 | Offset | Meaning | Evidence |
 |---|---|---|
 | +40 | API skin id (dataId) | already known (content_schema.h) |
 | +48 | model fileref (file-index fixup) | `cmap::resolve_all()[0]` |
 | +88 | icon fileref | `cmap::resolve_all()[1]` |
-| +208 | **u64 appearance token** -- the key into the Composite file's `fileData` | identical for two skins that share one armor (517 and 1558); found in every race's fileData (section 2) |
-| +216, +224, +232, +240 | external fixups to the four default dye colors (cntc type 9 objects whose dataId is the API color id) | skin 517 -> colors 67, 19, ... |
+| +120 | local pointer to a type 378 weight-sibling record | 2,319 armor skins |
+| +128 | skin type (0 armor, 2 back, 24 weapon) | agrees with all 9,775 known granting item types |
+| +136 | local pointer to the appearance block, relative to the start of array 10 (content) | points to +216+v on all 4,772 armor skins |
+| +216+v | **u64 appearance token** into Composite `fileData` | Warden Coat 517 and 1558 share a look |
+| +224, +232, +240, +248 (each +v) | four default dye pointers to type 9 colors | skin 517 gives 67, 19, 18, 1 |
+| +264+v | armor slot | agrees with item +184 in 2,918 of 2,936 comparisons |
+| +268+v | weight class | agrees with item +280 in 2,919 of 2,936 comparisons |
+
+The 2026-10-03 layout put the token at +208+v in a typical 312-byte record.
+Across the 32 live `cntc` packs on 2026-12-19 that read returned zero tokens.
+At +216+v, 4,737 of 4,772 armor skins have tokens. The live Ripper test
+`export.armor_tokens_from_live_content_map` counted 4,726 skins matching
+a Composite FileData entry of type 8 through 14 across the ten playable
+race and gender combinations. It counts skin IDs, including shared looks.
+The pointer at +136 tracked every one of the 394 armor skins with race variants.
+For example, Baggy Cargo Pants 12037 has two variants and points to +280.
+Warden Coat 517 has none and points to +216 in a 320-byte record.
+
+The type table gives no appearance offset. The content map follows +136
+when listed in `localOffsets`, checking that the token fits inside the skin.
+Only records without that relocation use the old +208+v calculation.
+Cache magic `GCAN` forces a rebuild of `GC9N` maps with missing tokens.
 
 Tokens seen: Warden Coat 517 `0x00000348C28A32A3`, Warden Leggings 512
 `0x00000C48C28A32A3`, Holographic Dragon set `0x??A5089844F38644` /
 `0x0125089844F38644`, Benthic Hydrobreather 1993 `0x0021240A1C53E70F`.
-
-(Corrected 2026-10-03: the token is at +208, not +200 -- an off-by-one-word misread of the dump row `+192: 0 0 0 0 C28A32A3 00000348 ...`.)
 
 **The +48 model is only the HumanMale default.** For armor it is not what a
 character of another race/gender wears (Holographic greaves: HumanMale

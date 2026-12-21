@@ -132,7 +132,20 @@ version (`-WithBgfx` adds the optional bgfx trio).
 [`external/README.md`](../external/README.md) lists what belongs there and
 where each library comes from -- the directory is not tracked in git.
 
-Two of them are worth knowing about:
+**AVIF** previews use libavif 1.4.2 and dav1d 1.5.5. If you already fetched
+the other dependencies, run this from the checkout root before configuring
+or running the gate. Both CMake and the gate check for these sources.
+
+```powershell
+powershell -ExecutionPolicy Bypass -File tools\setup\fetch_externals.ps1 -AvifOnly -Dest .\external
+```
+
+For a shared dependency directory, replace `.\external` with the directory
+passed as `CASTLEMIST_EXTERNAL_DIR` and the gate's `-ExternalDir`. A local
+build can instead point `CASTLEMIST_AVIF_DIR` at a separate directory
+containing both libraries. CMake caches this path on first configure, so
+update it explicitly if you move the sources. The gate checks the full lock
+in a single directory.
 
 **libjpeg-turbo 3.x** dispatches sample precision at *runtime*, so the 8-bit
 core references `j12init_*`/`j16init_*`: every file under `src/wrapper` has to

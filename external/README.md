@@ -49,6 +49,8 @@ but are pinned to one `master` commit each, like the rest.
 | `stb-master/`            | master 2c980bb598 | `format`, `media`  | https://github.com/nothings/stb         |
 | `dr_libs-master/`        | master dfe8377631 | `media`            | https://github.com/mackron/dr_libs      |
 | `libjpeg-turbo-3.2.0/`   | 3.2.0   | `format`           | https://github.com/libjpeg-turbo/libjpeg-turbo    |
+| `libavif-1.4.2/`         | 1.4.2   | `format`           | https://github.com/AOMediaCodec/libavif           |
+| `dav1d-1.5.5/`           | 1.5.5   | `format`           | https://github.com/videolan/dav1d                 |
 | `libwebp-1.6.0/`         | 1.6.0   | `format`           | https://chromium.googlesource.com/webm/libwebp    |
 | `glm-1.0.3/`             | 1.0.3   | `sim`              | https://github.com/g-truc/glm                     |
 | `xatlas/`                | f700c7790a (2022-07-25) | `render` | https://github.com/jpcy/xatlas (source/xatlas/xatlas.{h,cpp}) |
@@ -58,6 +60,12 @@ but are pinned to one `master` commit each, like the rest.
 Only the source trees are needed; none of these are built with their own build
 system. castlemist compiles the handful of translation units it actually uses,
 which is why `libjpeg-turbo` and `libwebp` need no configure step.
+
+AVIF uses libavif and the portable C decoder from dav1d (both BSD-2-Clause).
+The scaling code bundled with libavif comes from libyuv (BSD-3-Clause).
+CMake builds them statically and copies their notices into `bin/licenses/`.
+To add just those sources, run the fetch script with `-AvifOnly`. For a separate
+`-Dest`, set `-DCASTLEMIST_AVIF_DIR=<that directory>` at configure time.
 
 ## Optional Game 1:1 renderer
 

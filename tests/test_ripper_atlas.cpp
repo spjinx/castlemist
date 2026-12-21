@@ -5,6 +5,11 @@
 #include "test_framework.h"
 
 #include "castlemist/ripper/atlas.h"
+#include "internal.h"
+
+#include <algorithm>
+#include <utility>
+#include <vector>
 
 using namespace castlemist::ripper;
 using castlemist::composite::BlitRect;
@@ -162,6 +167,58 @@ CM_TEST(atlas, region_ignores_stray_points) {
     CHECK_EQ(r.rects.size(), size_t{1});
     CHECK_EQ(r.ax, 0u);
     CHECK_EQ(r.ay, 512u);
+}
+
+CM_TEST(atlas, region_ignores_points_on_a_shared_border) {
+    // 2026-12-19: Asura and Norn faces whose top row of UVs sits exactly on v 0.5 (atlas y 512) also "hit" the
+    // rect above the face slot, which comes first in the set; the anchor moved up 128 px and the face meshes
+    // sampled the black part of the face texture. Points on or just past a taken rect's border decide nothing.
+    BlitRectSet s;
+    s.rects = {{512, 384, 640, 512}, {0, 512, 384, 1024}, {384, 512, 768, 768}, {384, 768, 704, 1024}};
+    std::vector<std::pair<int, int>> px;
+    for (int i = 0; i < 40; ++i) px.push_back({400 + i * 8, 512});   // the top edge (y 512)
+    for (int i = 0; i < 40; ++i) px.push_back({400 + i * 8, 768});   // the bottom edge (y 768)
+    for (int i = 0; i < 40; ++i) px.push_back({384, 520 + i * 6});   // the left edge (x 384)
+    for (int i = 0; i < 200; ++i) px.push_back({390 + i, 530 + i});  // the inside
+    std::vector<std::pair<float, float>> uv;
+    for (auto [x, y] : px) uv.push_back({x / 1024.0f, y / 1024.0f});
+    for (int i = 0; i < 40; ++i) uv.push_back({(520 + i) / 1024.0f, 0.49976f});  // half-float v just above 0.5
+    for (int i = 0; i < 8; ++i) uv.push_back({(560 + i) / 1024.0f, 506 / 1024.0f}); // seam vertices 6 px above
+    AtlasRegion r = region_for(s, uv, kSeamPx);
+    CHECK_EQ(r.rects.size(), size_t{1});
+    CHECK_EQ(r.ax, 384u);
+    CHECK_EQ(r.ay, 512u);
+    // Only border points (a degenerate strip): still placed.
+    AtlasRegion edge = region_for(s, {{384 / 1024.0f, 600 / 1024.0f}, {384 / 1024.0f, 700 / 1024.0f}}, kSeamPx);
+    CHECK(!edge.rects.empty());
+}
+
+// 2026-12-20 review: a garment exported alone (piece_export) with a real 4 px strip over the next rect keeps that
+// rect, so the box it crops to holds every vertex. Only the character's own parts drop such a strip.
+CM_TEST(atlas, region_keeps_a_thin_strip_unless_the_seam_rule_is_asked_for) {
+    BlitRectSet s;
+    s.rects = {{0, 0, 512, 512}, {512, 0, 1024, 512}};
+    std::vector<std::pair<float, float>> uv;
+    for (int i = 0; i < 200; ++i) uv.push_back({(100 + i) / 1024.0f, (100 + i) / 1024.0f});  // the main rect
+    for (int i = 0; i < 20; ++i) uv.push_back({(512 + (i % 5)) / 1024.0f, (50 + i * 10) / 1024.0f});  // strip, x 512..516
+
+    const AtlasRegion alone = region_for(s, uv);
+    CHECK_EQ(alone.rects.size(), size_t{2});
+    // piece_export's box: from the anchor to the far corner of every rect; every UV lands inside it.
+    BlitRect box = alone.rects.front();
+    box.x0 = alone.ax;
+    box.y0 = alone.ay;
+    for (const BlitRect& r : alone.rects) {
+        box.x1 = std::max(box.x1, r.x1);
+        box.y1 = std::max(box.y1, r.y1);
+    }
+    for (auto [u, v] : uv) {
+        remap_uv(u, v, box);
+        CHECK(u >= 0.0f && u <= 1.0f && v >= 0.0f && v <= 1.0f);
+    }
+
+    const AtlasRegion character_part = region_for(s, uv, kSeamPx);
+    CHECK_EQ(character_part.rects.size(), size_t{1});
 }
 
 CM_TEST(atlas, blit_places_texture_at_2x_inside_its_rects_only) {
@@ -368,4 +425,60 @@ CM_TEST(atlas, seal_seams_grows_used_texels_into_unused_ones) {
     CHECK_EQ(im.px[6 * 4], 0);                         // three rings: not reached
     CHECK_EQ(im.px[7 * 4], 9);
     CHECK_EQ(im.px[2 * 4], 200);                       // used texels unchanged
+}
+
+namespace {
+
+// A quad mesh on material `mat`, UVs from (u0,v0) to (u1,v1).
+ModelMeshCPU uv_quad(float u0, float v0, float u1, float v1, uint32_t mat) {
+    ModelMeshCPU m;
+    for (const auto& [u, v] : {std::pair{u0, v0}, {u1, v0}, {u1, v1}, {u0, v1}}) {
+        GVertex g{};
+        g.u = u;
+        g.v = v;
+        m.vertices.push_back(g);
+    }
+    m.indices = {0, 1, 2, 0, 2, 3};
+    m.materialIndex = mat;
+    return m;
+}
+
+} // namespace
+
+// 2026-12-20 review: a face part whose own-textured submesh spans the whole sheet. The rects were already chosen
+// without it; the placement score must skip it too, or the atlas origin wins over the rects' corner.
+CM_TEST(atlas, placement_ignores_meshes_on_their_own_texture) {
+    ModelPreview face;
+    face.materials.resize(2);
+    face.materials[1].diffuseTex = 0;             // material 1: a texture of its own
+    face.meshes.push_back(uv_quad(0.5f, 0.5f, 0.625f, 0.625f, 0));   // samples the atlas, 512..640
+    face.meshes.push_back(uv_quad(0.0f, 0.0f, 0.999f, 0.999f, 1));   // its own texture, the whole sheet
+    CHECK(castlemist::ripper::detail::own_texture(face, face.meshes[1]));
+    CHECK_FALSE(castlemist::ripper::detail::own_texture(face, face.meshes[0]));
+
+    // 1024 texture: painted at [0,128)^2 (what the corner 512,512 needs) and at [512,768)^2 (what the
+    // origin would put under the whole rect).
+    ImageRgba tex{1024, 1024, std::vector<uint8_t>(size_t{1024} * 1024 * 4, 0)};
+    auto paint = [&](int a, int b) {
+        for (int y = a; y < b; ++y)
+            for (int x = a; x < b; ++x) {
+                uint8_t* p = tex.px.data() + (static_cast<size_t>(y) * 1024 + x) * 4;
+                p[0] = 200;
+                p[3] = 255;
+            }
+    };
+    paint(0, 128);
+    paint(512, 768);
+    const BlitRect rect{512, 512, 768, 768};
+
+    AtlasRegion with_own{{rect}, 512, 512};
+    castlemist::ripper::detail::place_texture(with_own, tex, 1.0f,
+                                              castlemist::ripper::detail::uv_coverage(face, 1024, 1024, false));
+    CHECK_EQ(with_own.ax, 0u);   // the old behaviour, and why the flag exists
+
+    AtlasRegion atlas_only{{rect}, 512, 512};
+    castlemist::ripper::detail::place_texture(atlas_only, tex, 1.0f,
+                                              castlemist::ripper::detail::uv_coverage(face, 1024, 1024, false, true));
+    CHECK_EQ(atlas_only.ax, 512u);
+    CHECK_EQ(atlas_only.ay, 512u);
 }

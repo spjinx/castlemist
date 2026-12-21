@@ -21,6 +21,19 @@ ExtractedEntry& active_audio_entry() {
     return g_app->current_entry();
 }
 
+bool audio_seek_to(double target) {
+    // Scrubbing before pressing Play: load the selected clip first, so the bar acts as
+    // "start here" rather than doing nothing. A clip only stopped (the transport's Stop)
+    // is still loaded and resumes; one whose entry or sound was replaced is not.
+    if (castlemist::snd::duration_seconds() <= 0) {
+        const auto& clips = active_audio_entry().audio_clips;
+        const int sel = audio_selected_index();
+        if (sel >= 0 && sel < static_cast<int>(clips.size()))
+            castlemist::snd::play(clips[sel].data.data(), clips[sel].data.size());
+    }
+    return castlemist::snd::seek(target);
+}
+
 int audio_selected_index() {
     if (active_audio_entry().audio_clips.size() <= 1) return 0;
     int s = static_cast<int>(SendMessageW(g_app->hwnd_audio_combo, CB_GETCURSEL, 0, 0));

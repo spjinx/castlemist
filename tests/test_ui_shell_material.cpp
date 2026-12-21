@@ -4,6 +4,8 @@
 ///        material_view_fixture.h, plus the viewer registry's pick.
 
 #include "test_framework.h"
+#include "gw2_fixture.h"
+#include "castlemist/extract/model_types.h"
 
 #include "material_view_fixture.h"
 
@@ -12,6 +14,7 @@
 
 #include <nlohmann/json.hpp>
 
+#include <algorithm>
 #include <deque>
 #include <functional>
 #include <memory>
@@ -230,6 +233,185 @@ CM_TEST(shell_material, a_session_without_a_template_says_why) {
     s.drain();
     for (auto& f : posted) f();
     CHECK(s.state().error.find("template") != std::string::npos);
+}
+
+CM_TEST(shell_material, refreshing_the_index_keeps_the_shader_document) {
+    std::deque<std::function<void()>> posted;
+    cm::MaterialSession::Env env;
+    env.post = [&](auto f) { posted.push_back(std::move(f)); };
+    int reads = 0;
+    env.tpl = [&] {
+        ++reads;
+        return std::make_shared<const nlohmann::json>(mf::material_template());
+    };
+    bool available = false;
+    env.models = [&](uint32_t) -> std::optional<cm::MaterialModels> {
+        if (!available) return std::nullopt;
+        return cm::MaterialModels{};
+    };
+    cm::MaterialSession s(env);
+    auto pump = [&] {
+        s.drain();
+        std::deque<std::function<void()>> q;
+        q.swap(posted);
+        for (auto& f : q) f();
+    };
+    s.open(1, std::make_shared<const std::vector<uint8_t>>(mf::amat()));
+    s.drain();  // index changes before the document lands
+    available = true;
+    s.refresh_models();
+    pump();
+    pump();
+    const auto original = s.state().doc;
+    const auto serial = s.state().serial;
+    CHECK(original && !original->shaders.empty());
+    CHECK(s.state().usage == "Used by 0 models");
+    available = false;
+    s.refresh_models();
+    pump();
+    CHECK(s.state().usage.find("Build index") != std::string::npos);
+    CHECK(s.state().doc == original);
+    CHECK_EQ(s.state().serial, serial);
+    CHECK_EQ(reads, 1);
+}
+
+CM_TEST(shell_material, previews_only_matching_meshes_and_drops_stale_results) {
+    std::deque<std::function<void()>> posted;
+    cm::MaterialSession::Env env;
+    env.post = [&](auto f) { posted.push_back(std::move(f)); };
+    env.tpl = [] { return std::make_shared<const nlohmann::json>(mf::material_template()); };
+    env.models = [](uint32_t base) -> std::optional<cm::MaterialModels> {
+        if (base == 2) return cm::MaterialModels{};
+        if (base == 3) return std::nullopt;
+        return cm::MaterialModels{{4, 11, 99, 3, {}}, {5, 12, 98, 2, {99}}};
+    };
+    env.load = [](uint32_t id) {
+        auto model = std::make_shared<ModelPreview>();
+        model->materials.resize(1);
+        model->materials[0].materialFile = id == 12 ? 99 : 100;
+        model->materials[0].diffuseTex = 0;
+        auto& tex = model->textures.emplace_back();
+        tex.width = 2;
+        tex.height = 1;
+        // The mesh uses the opaque red half. Only the cube samples the masked green half.
+        tex.rgba = {255, 0, 0, 255, 0, 255, 0, 0};
+        auto& mesh = model->meshes.emplace_back();
+        mesh.vertices.resize(3);
+        mesh.vertices[1].px = 1;
+        mesh.vertices[2].pz = 1;
+        mesh.indices = {0, 1, 2};
+        return model;
+    };
+    cm::MaterialSession s(env);
+    auto pump = [&] {
+        s.drain();
+        std::deque<std::function<void()>> q;
+        q.swap(posted);
+        for (auto& f : q) f();
+    };
+    const auto bytes = std::make_shared<const std::vector<uint8_t>>(mf::amat());
+    s.open(1, bytes);
+    pump();
+    CHECK(s.state().usage == "Used by 2 models");
+    CHECK(s.state().previewing);
+    pump();
+    CHECK_EQ(s.state().preview_row, 1);  // first model has only an unrelated mesh
+    CHECK(s.state().preview.valid());
+    // Both thumbnails must use the red diffuse map, not the renderer's grey fallback.
+    for (const auto* image : {&s.state().preview, &s.state().cube}) {
+        CHECK(image->valid());
+        if (!image->valid()) continue;
+        size_t red = 0;
+        const auto& rgba = *image->rgba;
+        for (size_t i = 0; i < rgba.size(); i += 4)
+            if (rgba[i] && !rgba[i + 1] && !rgba[i + 2] && rgba[i + 3]) ++red;
+        CHECK(red > 100);
+    }
+    const auto cube = s.state().cube.rgba;
+    if (cube) {
+        size_t green = 0;
+        for (size_t i = 0; i < cube->size(); i += 4)
+            if ((*cube)[i + 1] && (*cube)[i + 3] == 255) ++green;
+        CHECK(green > 100);
+    }
+    const auto preview = s.state().preview.rgba;
+    s.preview(1);
+    pump();
+    CHECK(s.state().cube.rgba == cube && s.state().preview.rgba == preview);
+    const auto serial = s.state().serial;
+    s.preview(0);
+    CHECK(!s.state().cube.valid());
+    s.drain();  // its failure is posted but has not landed
+    s.preview(1);
+    pump();
+    CHECK_EQ(s.state().serial, serial);
+    CHECK_EQ(s.state().preview_row, 1);
+    CHECK(s.state().preview.valid());
+    s.preview(0);
+    pump();
+    CHECK(!s.state().preview.valid());
+    CHECK(!s.state().cube.valid());
+    CHECK(!s.state().preview_note.empty());
+    s.preview(1);
+    s.drain();
+    s.open(2, bytes);
+    pump();
+    CHECK(s.state().usage == "Used by 0 models");
+    CHECK(!s.state().preview.valid());
+    s.open(3, bytes);
+    pump();
+    CHECK(s.state().usage.find("Build index") != std::string::npos);
+    CHECK(!s.state().models);
+}
+
+CM_TEST(shell_material_dat, indexed_material_has_models_and_a_visible_preview) {
+    namespace db = castlemist::db;
+    namespace gw2 = castlemist::test::gw2;
+    const char* path = std::getenv("GW2_TEST_DAT");
+    const char* idx = std::getenv("GW2_TEST_INDEX_DB");
+    if (castlemist::test::gate_data_free() || !path || !*path || !idx || !*idx || !gw2::ensure_template())
+        SKIP_NO_DATA("needs GW2_TEST_DAT, GW2_TEST_INDEX_DB and GW2_TEST_TEMPLATE");
+    Gw2Dat dat;
+    load_dat_file(dat, path);
+    std::string error;
+    const std::string index(idx);
+    CHECK(db::open(std::wstring(index.begin(), index.end()), error));
+    struct Cleanup {
+        ~Cleanup() { db::close(); db::bind_archive({}); }
+    } cleanup;
+    db::bind_archive(db::archive_identity_of(dat).to_string());
+    CHECK(db::usable_for_archive());
+    if (db::clue_revision_of(db::status().clue_provenance) < db::kModelMaterialClueRevision)
+        SKIP_NO_DATA("needs an index with model_materials");
+    const uint32_t row = FIXTURE_ROW(dat, 3816609, "AMAT");
+    CHECK_EQ(FIXTURE_ROW(dat, 13361, "AMAT"), row);
+    std::deque<std::function<void()>> posted;
+    cm::MaterialSession::Env env;
+    env.post = [&](auto f) { posted.push_back(std::move(f)); };
+    env.tpl = [] { return castlemist::tpl::get(); };
+    cm::MaterialSession session(env);
+    session.open(row + 1, std::make_shared<const std::vector<uint8_t>>(gw2::row_bytes(dat, row)), path);
+    for (int i = 0; i < 2; ++i) {
+        session.drain();
+        std::deque<std::function<void()>> q;
+        q.swap(posted);
+        for (auto& f : q) f();
+    }
+    const auto& state = session.state();
+    CHECK(state.models && !state.models->empty());
+    // Opened through 3816609, but the models name the older alias.
+    CHECK(state.models && std::ranges::any_of(*state.models, [](const auto& model) {
+        return model.material_file_id == 13361 ||
+               std::ranges::find(model.other_material_ids, 13361u) != model.other_material_ids.end();
+    }));
+    CHECK(state.preview.valid());
+    CHECK(state.cube.valid());
+    if (state.models && state.preview_row >= 0) {
+        const auto& model = state.models->at(static_cast<size_t>(state.preview_row));
+        CHECK_EQ(FIXTURE_ROW(dat, model.file_id, "MODL") + 1, model.base_id);
+        CHECK_EQ(FIXTURE_ROW(dat, model.material_file_id, "AMAT"), row);
+        std::printf("  %s, previewed model %u\n", state.usage.c_str(), model.file_id);
+    }
 }
 
 CM_TEST(shell_material, the_registry_picks_the_material_card) {

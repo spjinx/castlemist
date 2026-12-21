@@ -44,16 +44,51 @@ using Object = UnityEngine.Object;
 
 namespace Castlemist
 {
-    /// The destination of a transfer, read from Editor/TransferTargets/<name>.json.
+    /// The destination of a transfer, read from <project>/UserSettings/Castlemist/TransferTargets/<name>.json (your
+    /// own profiles: per user, kept out of version control) or else from Editor/TransferTargets/<name>.json. The
+    /// package ships only example.json, with placeholder paths, to copy from.
     public sealed class TransferTarget
     {
         public string Name, Project, Scene, TestScene, PackageDir, BackupDir;
         public Dictionary<string, object> Raw;
 
+        /// Where a package goes when the profile has no packageDir: under the project folder.
+        public const string DefaultPackageDir = "CastlemistTransfer/{map}_{target}";
+        public const string UserTargetsFolder = "UserSettings/Castlemist/TransferTargets";
+
+        /// The profile file for @p name, or null when there is none.
+        public static string FindProfile(string name)
+        {
+            if (string.IsNullOrEmpty(name) || name.IndexOfAny(new[] { '/', '\\', ':' }) >= 0 || name.Contains("..")) return null;
+            foreach (string dir in new[] { UserTargetsFolder, TargetsFolder() })
+            {
+                string path = dir + "/" + name + ".json";
+                if (File.Exists(path)) return path;
+            }
+            return null;
+        }
+
+        public static bool Exists(string name) { return FindProfile(name) != null; }
+
+        /// The package folder for map @p map, as a full path ({map} and {target} filled in; a relative packageDir is
+        /// under the project folder), so snippets run in the target project still find it.
+        public string PackageFolder(string map)
+        {
+            string dir = (PackageDir ?? DefaultPackageDir).Replace("{map}", map).Replace("{target}", Name);
+            return Path.GetFullPath(dir).Replace('\\', '/');
+        }
+
+        public static string MissingMessage(string name)
+        {
+            return "No transfer profile named \"" + name + "\". Copy " + TargetsAssetFolder() + "/example.json (on disk: " + TargetsFolder() +
+                   "/example.json) to " + UserTargetsFolder + "/" + name + ".json and put in your own paths. The occlusion snippets also " +
+                   "need its ground block: tiles (Unity Terrain tiles per side) and tileSize (metres), both above 0.";
+        }
+
         public static TransferTarget Load(string name)
         {
-            string path = TargetsFolder() + "/" + name + ".json";
-            if (!File.Exists(path)) throw new FileNotFoundException("transfer target profile not found: " + path);
+            string path = FindProfile(name);
+            if (path == null) throw new FileNotFoundException(MissingMessage(name));
             var raw = MiniJson.Parse(File.ReadAllText(path)) as Dictionary<string, object>;
             if (raw == null) throw new FormatException(path + ": not a JSON object");
             var t = new TransferTarget { Name = name, Raw = raw };
@@ -65,14 +100,34 @@ namespace Castlemist
             return t;
         }
 
-        static string TargetsFolder()
+        /// The shipped Editor folder as the Project window shows it: Packages/com.castlemist.unity/Editor, or the
+        /// Assets copy's.
+        static string EditorAssetFolder()
         {
             string guid = AssetDatabase.FindAssets("MapTransfer t:MonoScript").FirstOrDefault(g => AssetDatabase.GUIDToAssetPath(g).EndsWith("/MapTransfer.cs"));
-            string dir = guid != null ? Path.GetDirectoryName(AssetDatabase.GUIDToAssetPath(guid)).Replace('\\', '/') : "Assets/Castlemist/Editor";
-            return dir + "/TransferTargets";
+            if (guid != null) return Path.GetDirectoryName(AssetDatabase.GUIDToAssetPath(guid)).Replace('\\', '/');
+            var pkg = UnityEditor.PackageManager.PackageInfo.FindForAssembly(typeof(TransferTarget).Assembly);
+            return pkg != null ? pkg.assetPath + "/Editor" : "Assets/Castlemist/Editor";
         }
 
-        public static string TemplatesFolder() { return TargetsFolder().Replace("/TransferTargets", "/TransferTemplates"); }
+        /// The folder on disk for an AssetDatabase path. A package from a tarball, git or the VPM sits in
+        /// Library/PackageCache/<name>@<hash>, not under Packages/, so System.IO needs its resolvedPath; an Assets
+        /// copy (or anything not in a package) is under the project folder.
+        public static string DiskPath(string assetPath)
+        {
+            var pkg = UnityEditor.PackageManager.PackageInfo.FindForAssetPath(assetPath);
+            if (pkg != null && !string.IsNullOrEmpty(pkg.resolvedPath) && assetPath.StartsWith(pkg.assetPath, StringComparison.Ordinal))
+                return (pkg.resolvedPath + assetPath.Substring(pkg.assetPath.Length)).Replace('\\', '/');
+            return Path.GetFullPath(assetPath).Replace('\\', '/');
+        }
+
+        static string TargetsAssetFolder() { return EditorAssetFolder() + "/TransferTargets"; }
+
+        /// The shipped profiles (example.json) on disk.
+        public static string TargetsFolder() { return DiskPath(TargetsAssetFolder()); }
+
+        /// The snippet templates on disk, for File.ReadAllText.
+        public static string TemplatesFolder() { return DiskPath(EditorAssetFolder() + "/TransferTemplates"); }
 
         /// The per-map block ("maps": {"<id>": {...}}), falling back to "defaults".
         public Dictionary<string, object> MapBlock(long mapId)
@@ -254,7 +309,7 @@ namespace Castlemist
         public long MapId;
         public string ExportRoot;                        // Assets/Castlemist_Exports/map_<id>_<name>
         public string AssetDir;                          // <export>/Transfer/<target>
-        public string PackageDir;                        // E:/cm_stage/transfer/<map>_<target>
+        public string PackageDir;                        // <packageDir>, default CastlemistTransfer/<map>_<target> in the project
         public string KitFolder, RootName;
         public Vector3 Position; public float Yaw;
         public Scene SourceScene, WorkScene;
@@ -363,6 +418,7 @@ namespace Castlemist
         {
             string id = EditorSceneManager.GetActiveScene().GetRootGameObjects().Select(g => g.name).FirstOrDefault(n => n.StartsWith("GW2_") && n.Substring(4).All(char.IsDigit));
             if (id == null) { Debug.LogWarning("CASTLEMIST transfer: open a map scene first"); return; }
+            if (!TransferTarget.Exists("guildstone")) { Debug.LogWarning("CASTLEMIST transfer: " + TransferTarget.MissingMessage("guildstone")); return; }
             Debug.Log("CASTLEMIST transfer " + BuildPackage("guildstone", long.Parse(id.Substring(4))));
         }
 
@@ -410,7 +466,7 @@ namespace Castlemist
                 if (!File.Exists(ctx.ExportRoot + "/manifest.json")) return "ERROR: " + src.path + " is not in a castlemist export folder";
                 string mapName = TransferTarget.Str(ctx.Map, "mapName") ?? Regex.Replace(Path.GetFileName(ctx.ExportRoot), @"^map_\d+_", "");
                 ctx.AssetDir = ctx.ExportRoot + "/Transfer/" + target;
-                ctx.PackageDir = (ctx.Target.PackageDir ?? "E:/cm_stage/transfer/{map}_{target}").Replace("{map}", mapId.ToString(CultureInfo.InvariantCulture)).Replace("{target}", target);
+                ctx.PackageDir = ctx.Target.PackageFolder(mapId.ToString(CultureInfo.InvariantCulture));
                 ctx.KitFolder = (TransferTarget.Str(ctx.Map, "kitFolder") ?? "Assets/" + target + "/{Map}Kit").Replace("{Map}", mapName);
                 ctx.RootName = (TransferTarget.Str(ctx.Map, "rootName") ?? target + " {Map} Props").Replace("{Map}", mapName);
                 var pl = TransferTarget.Obj(ctx.Map, "placement");
@@ -510,7 +566,7 @@ namespace Castlemist
                 ctx.ExportRoot = Path.GetDirectoryName(src.path).Replace('\\', '/');
                 string mapName = TransferTarget.Str(ctx.Map, "mapName") ?? Regex.Replace(Path.GetFileName(ctx.ExportRoot), @"^map_\d+_", "");
                 ctx.AssetDir = ctx.ExportRoot + "/Transfer/" + target;
-                ctx.PackageDir = (ctx.Target.PackageDir ?? "E:/cm_stage/transfer/{map}_{target}").Replace("{map}", mapId.ToString(CultureInfo.InvariantCulture)).Replace("{target}", target);
+                ctx.PackageDir = ctx.Target.PackageFolder(mapId.ToString(CultureInfo.InvariantCulture));
                 ctx.KitFolder = (TransferTarget.Str(ctx.Map, "kitFolder") ?? "Assets/" + target + "/{Map}Kit").Replace("{Map}", mapName);
                 ctx.RootName = (TransferTarget.Str(ctx.Map, "rootName") ?? target + " {Map} Props").Replace("{Map}", mapName);
                 ctx.TargetLayers = ctx.Target.ReadLayers();
@@ -1218,7 +1274,7 @@ namespace Castlemist
         public static void AddToImportReport(ImportReport report, string target, long mapId)
         {
             TransferTarget t = TransferTarget.Load(target);
-            string dir = (t.PackageDir ?? "E:/cm_stage/transfer/{map}_{target}").Replace("{map}", mapId.ToString(CultureInfo.InvariantCulture)).Replace("{target}", target);
+            string dir = t.PackageFolder(mapId.ToString(CultureInfo.InvariantCulture));
             List<string> sec = report.Section("Transfer to " + target);
             sec.Clear();
             string f = dir + "/transfer_report.txt";

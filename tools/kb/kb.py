@@ -77,6 +77,16 @@ EXEMPT = {
 }
 # Folders whose every page is a plain guide too (one release-notes page per release).
 EXEMPT_DIRS = ("release-notes/",)
+# The user-guide site (mkdocs.yml): its folders and top pages are plain Markdown, not knowledge
+# notes. A page there that does carry an id is still checked as a note.
+GUIDE_DIRS = ("get-started/", "using/", "blender/", "unity/", "compatibility/", "cli/", "help/")
+GUIDE_PAGES = {"index.md"}
+
+
+def is_guide_page(vrel):
+    return vrel in GUIDE_PAGES or vrel.startswith(GUIDE_DIRS)
+
+
 ID_RE = re.compile(r"^[a-z0-9][a-z0-9-]*$")
 FM_RE = re.compile(r"^---\r?\n(.*?)\r?\n---\r?\n", re.S)
 WIKI_RE = re.compile(r"\[\[([^\]|#^]+)(?:[#^][^\]|]*)?(?:\|[^\]]*)?\]\]")
@@ -372,6 +382,9 @@ def validate():
         if "__error__" in props:
             errors.append(f"{r}: YAML error: {props['__error__']}")
             continue
+        guide = is_guide_page(vault_rel(p))
+        if guide and "id" not in props:
+            continue  # user-guide site page: plain Markdown (mkdocs front matter at most)
         if not props:
             if vault_rel(p) in EXEMPT or vault_rel(p).startswith(EXEMPT_DIRS):
                 warnings.append(f"{r}: no properties (not part of the knowledge schema)")

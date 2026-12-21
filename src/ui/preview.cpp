@@ -284,16 +284,33 @@ bool rebake_armor_dyes() {
     return true;
 }
 
+void stop_audio() {
+    if (g_app == nullptr) return;
+    castlemist::snd::unload();  // a scrub then loads the next entry's clip, not this one
+    // A viewer's sound still decoding for the replaced entry is not started when it
+    // comes back: the shell closes that viewer only when it drains its events, later.
+    castlemist::snd::next_playback_generation();
+    KillTimer(g_app->hwnd_main, TIMER_AUDIO);
+    g_app->audio_seek_dragging = false;
+    g_app->audio_sel_info = castlemist::snd::ClipInfo{}; // drop the previous clip's duration
+}
+
+void bind_app_state(AppState* app) { g_app = app; }
+
+void announce_entry_opened(uint32_t mft_index) {
+    stop_audio();
+    shell::Event opened{shell::EventKind::EntryOpened};
+    opened.mft_index = mft_index;
+    shell::notify(opened);
+}
+
 void apply_extracted_entry(uint32_t mft_index, ExtractedEntry&& entry) {
     if (g_app == nullptr) {
         return;
     }
 
-    g_app->loose_path.clear(); // open_loose_file_path() sets it again after this
-    castlemist::snd::stop(); // stop any audio from the previously selected entry
-    KillTimer(g_app->hwnd_main, TIMER_AUDIO);
-    g_app->audio_seek_dragging = false;
-    g_app->audio_sel_info = castlemist::snd::ClipInfo{}; // drop the previous clip's duration
+    g_app->clear_loose(); // open_loose_file_path() sets it again after this
+    stop_audio(); // stop any audio from the previously selected entry
     // MUST happen before current_entry is replaced: the Bink player reads the
     // movie in place out of the old entry's `decompressed` buffer.
     stop_video();
@@ -614,14 +631,10 @@ void on_entry_selected(uint32_t mft_index) {
     if (!g_app->loose_path.empty()) {
         // Leaving a loose file: its details go now, not at the apply (which a failed
         // extraction never reaches). The archive's own header stays.
-        g_app->loose_path.clear();
+        g_app->clear_loose();
         castlemist::info::show_dat_info(g_app->hwnd_info, g_app->data_gw2);
     }
-    {
-        shell::Event opened{shell::EventKind::EntryOpened};
-        opened.mft_index = mft_index;
-        shell::notify(opened);
-    }
+    announce_entry_opened(mft_index);
 
     std::string file_path = g_app->data_gw2.file_info.file_path;
     MftData entry_copy = g_app->data_gw2.mft_data_list[mft_index];

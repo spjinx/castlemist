@@ -61,8 +61,22 @@ bool fit_for_playback(Pcm& pcm);
 /// device did not open.
 bool play_decoded(Pcm&& pcm);
 
-/// Stop playback and release the audio device.
+/// Stop playback and release the audio device. The decoded clip stays, so seek()
+/// resumes it (the transport's Stop, then a scrub).
 void stop();
+
+/// stop(), and the decoded clip goes too: duration_seconds() is 0 and seek() fails
+/// until the next play(). For when the clip's entry (or sound) is replaced, so a
+/// scrub loads the new one rather than restarting the old.
+void unload();
+
+/// The player's playback generation. A caller that decodes a clip off the UI thread
+/// reads it when the clip is asked for and starts the clip only if it is unchanged:
+/// next_playback_generation() moves it on when the entry the clip was for is replaced,
+/// so a decode still on its way then cannot put the old clip back. stop() and seek()
+/// (a pause, a resume) leave it alone.
+uint64_t playback_generation();
+void next_playback_generation();
 
 /// True while a clip is actively playing (auto-clears when it reaches the end).
 bool is_playing();

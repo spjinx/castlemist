@@ -81,7 +81,7 @@ struct WebRow {
     std::string name;     ///< "af.res", "12168"
     std::string kind;     ///< "png", "resource bundle"
     std::string size;     ///< "3.91 KiB"
-    std::string note;     ///< "gzip", "alias of 12100", "AVIF image (not decoded)"
+    std::string note;     ///< "gzip", "alias of 12100", "FLAC audio"
     bool muted = false;   ///< nothing to show beyond hex
 };
 WebRow icu_row(const castlemist::format::web::IcuData& icu, size_t index);
@@ -112,12 +112,12 @@ std::string swf_outline(const castlemist::format::web::SwfMovie& m, size_t limit
 /// @p limit bytes, with a last line saying how many more there are.
 std::string web_hex_dump(const uint8_t* d, size_t n, size_t limit = 64 * 1024);
 
-/// The pixel size a PNG, JPEG, GIF or WebP header declares, read before decoding;
+/// The pixel size a PNG, JPEG, GIF, WebP or AVIF header declares, read before decoding;
 /// false when the header does not say.
 bool probe_image_size(const uint8_t* d, size_t n, uint32_t& width, uint32_t& height);
 /// The maximum width or height of a decoded image.
 constexpr uint32_t kMaxWebImageDimension = 8192;
-/// A PNG, JPEG, GIF or WebP as RGBA8 (Castlemist's image decoders), refused before
+/// A PNG, JPEG, GIF, WebP or AVIF as RGBA8 (Castlemist's image decoders), refused before
 /// decoding when either dimension exceeds kMaxWebImageDimension or its size is unknown.
 bool web_decode_image(const uint8_t* d, size_t n, ImagePixels& out, std::string& why);
 

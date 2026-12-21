@@ -18,7 +18,8 @@ edit_uri: ""
 docs_dir: docs
 site_dir: build/site
 
-# Publish only the user-guide folders, the images they use, and nothing else.
+# Publish only the user-guide folders, the images they use, and the VPM listing
+# (vpm.json, for VCC and ALCOM; tools/unity/make_vpm.py writes it), and nothing else.
 # Research notes, plans and the developer guides stay off the site.
 exclude_docs: |
   /*
@@ -33,6 +34,7 @@ exclude_docs: |
   !/cli/
   !/help/
   !/release-notes/
+  !/vpm.json
 
 hooks:
   - tools/docs-site/hooks.py
@@ -123,6 +125,7 @@ nav:
       - FAQ: help/faq.md
       - Release notes:
           - release-notes/index.md
+          - "0.6.1": release-notes/v0.6.1.md
           - "0.6.0": release-notes/v0.6.0.md
           - "0.5.3": release-notes/v0.5.3.md
           - "0.5.2": release-notes/v0.5.2.md

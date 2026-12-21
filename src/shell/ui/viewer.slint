@@ -41,6 +41,14 @@ export struct StatTile {
     value: string,
 }
 
+// One row of the colour-by legend (render::color_by_legend): the colour and what it is.
+// A row without a swatch is the "N more" line at the end of a long list.
+export struct LegendRow {
+    swatch: color,
+    has-swatch: bool,
+    text: string,
+}
+
 // Control ids: castlemist/ui/shell_controls.h, enum Control, in the same order.
 export global Ctl {
     out property <int> mode-full: 0;
@@ -102,7 +110,8 @@ export global Ctl {
     out property <int> video-seek: 56;
     out property <int> video-volume: 57;
     out property <int> video-time: 58;
-    out property <int> count: 59;
+    out property <int> color-by: 59;
+    out property <int> count: 60;
 }
 
 // More Segoe Fluent Icons code points for the viewers.
@@ -430,7 +439,9 @@ component InspectToggle inherits ToolButton {
 
 export component InspectPanel inherits Rectangle {
     in property <[ControlItem]> controls;
-    in-out property <[bool]> open: [true, true, true, true, true];
+    // The colour-by legend; empty while the view shows shading.
+    in property <[LegendRow]> legend;
+    in-out property <[bool]> open: [true, true, true, true, true, true];
     callback click(int);
     callback set(int, int, bool);
     callback choice-open(int, length, length);
@@ -600,6 +611,47 @@ export component InspectPanel inherits Rectangle {
                     font-family: "Consolas";
                     wrap: word-wrap;
                     single-line: false;
+                }
+            }
+            // Debug view: colour by submesh, material or UV island, and what each colour is.
+            SectionHead { title: "Debug view"; open: root.open[5]; toggled => { root.open[5] = !root.open[5]; } }
+            if root.open[5] : VerticalLayout {
+                padding-left: 14px;
+                padding-right: 12px;
+                padding-bottom: 10px;
+                spacing: 2px;
+                Field {
+                    label: "Colour by";
+                    visible: root.controls[Ctl.color-by].applies;
+                    ChoiceButton {
+                        horizontal-stretch: 1;
+                        text: root.controls[Ctl.color-by].text;
+                        enabled: root.controls[Ctl.color-by].enabled;
+                        tip: "Colour each submesh, material or UV island in its own colour";
+                        open(x, y) => { root.choice-open(Ctl.color-by, x, y); }
+                    }
+                }
+                for row in root.legend : HorizontalLayout {
+                    height: 20px;
+                    spacing: 8px;
+                    Rectangle {
+                        width: 14px;
+                        Rectangle {
+                            width: 14px;
+                            height: 14px;
+                            border-radius: 3px;
+                            visible: row.has-swatch;
+                            background: row.swatch;
+                        }
+                    }
+                    Text {
+                        horizontal-stretch: 1;
+                        text: row.text;
+                        color: Theme.muted;
+                        font-size: Theme.small;
+                        vertical-alignment: center;
+                        overflow: elide;
+                    }
                 }
             }
         }

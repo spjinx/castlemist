@@ -35,6 +35,13 @@ void choose_unity_project(HWND owner, std::function<void(const std::filesystem::
 
 /// A Unity export runs (one at a time).
 bool unity_export_running();
+/// Process-lifetime worker for staged exports. Created on first use on the UI thread.
+class ToolWorker;
+ToolWorker& unity_worker();
+/// Stop Blender, then let staged exports finish or discard their stage before teardown.
+/// Unity worlds have their own worker (wait_world_export).
+void cancel_unity_export();
+void wait_unity_export();
 
 /// The first steps of every Unity export: the saved project (or a pick), the folder for
 /// @p kind and @p name of @p source ("model 12345": exportgltf::plan_unity_export), and the

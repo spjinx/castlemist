@@ -111,7 +111,7 @@ namespace Castlemist
         {
             try
             {
-                planLine = sum.PlanLine();
+                planLine = sum.PlanLine() + " " + sum.CountsLine();   // the diff compares both lines' counters
                 if (ManifestPaths != null)
                 {
                     List<string> unread = UnreadManifestPaths();
@@ -138,7 +138,7 @@ namespace Castlemist
                 var j = new StringBuilder("{\n");
                 j.Append(" \"kind\":").Append(Q(Kind)).Append(",\n \"when\":").Append(Q(stamp)).Append(",\n \"root\":").Append(Q(Root))
                  .Append(",\n \"mapFileId\":").Append(MapFileId).Append(",\n \"shader\":").Append(Q(ShaderMode))
-                 .Append(",\n \"plan\":").Append(Q(sum.PlanLine())).Append(",\n \"seconds\":").Append(F(sum.seconds))
+                 .Append(",\n \"plan\":").Append(Q(sum.PlanLine())).Append(",\n \"counts\":").Append(Q(sum.CountsLine())).Append(",\n \"seconds\":").Append(F(sum.seconds))
                  .Append(",\n \"warningCount\":").Append(sum.warnings.Count).Append(",\n \"errorCount\":").Append(sum.errors.Count)
                  .Append(",\n \"steps\":[\n");
                 j.Append(string.Join(",\n", Steps.Select(s => "  {\"name\":" + Q(s.Name) + ",\"status\":" + Q(s.Status) + ",\"seconds\":" + F(s.Seconds) +
@@ -153,7 +153,7 @@ namespace Castlemist
                 var md = new StringBuilder();
                 md.Append("# Castlemist ").Append(Kind).Append(": map ").Append(MapFileId).Append("\n\n");
                 md.Append(stamp).Append(" · ").Append(Root).Append(" · shader ").Append(ShaderMode).Append(" · ")
-                  .Append(sum.seconds.ToString("F0", CultureInfo.InvariantCulture)).Append(" s\n\n`").Append(sum.PlanLine()).Append("`\n\n");
+                  .Append(sum.seconds.ToString("F0", CultureInfo.InvariantCulture)).Append(" s\n\n`").Append(sum.PlanLine()).Append("`\n\n`").Append(sum.CountsLine()).Append("`\n\n");
                 md.Append("## Steps\n\n| step | status | s | warnings | errors |\n|---|---|---|---|---|\n");
                 foreach (StepRow s in Steps)
                     md.Append("| ").Append(s.Name).Append(" | ").Append(s.Status).Append(s.Error != null ? ": " + Md(s.Error) : "").Append(" | ")
@@ -204,8 +204,9 @@ namespace Castlemist
             Match ok = Regex.Match(oldJson, "\"kind\":\"([^\"]*)\"");
             if (op.Success)
             {
-                var a = Counters(op.Groups[1].Value);
-                var b = Counters(Regex.Match(PlanOf(), "PLAN.*").Value);
+                Match oc = Regex.Match(oldJson, "\"counts\":\"([^\"]*)\"");
+                var a = Counters(op.Groups[1].Value + (oc.Success ? " " + oc.Groups[1].Value : ""));
+                var b = Counters(PlanOf());
                 foreach (var kv in b)
                     if (a.TryGetValue(kv.Key, out string av) && av != kv.Value) sb.Append("- ").Append(kv.Key).Append(": ").Append(av).Append(" → ").Append(kv.Value).Append('\n');
             }

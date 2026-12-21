@@ -152,6 +152,17 @@ void PortalViewer::entry_opened() {
     open_ = false;
     pending_ = {};
     if (session_) session_->close();
+    // The content XML goes with its entry: clearing the slot moves the text worker's
+    // generation on, so an XML still being written for the old entry never lands.
+    drop_xml();
+}
+
+void PortalViewer::drop_xml() {
+    if (app_.pane_viewers && xml_slot_ >= 0) app_.pane_viewers->texts().clear(xml_slot_);
+    xml_on_ = false;
+    xml_bytes_.reset();
+    xml_objects_.reset();
+    xml_file_ = 0;
 }
 
 void PortalViewer::entry_applied(uint32_t, int kind) {
@@ -179,10 +190,8 @@ void PortalViewer::entry_applied(uint32_t, int kind) {
                    "Save XML writes the whole text, even if this view is cut short."));
             xml_on_ = true;
         }
-    } else if (xml_on_ && app_.pane_viewers && xml_slot_ >= 0) {
-        app_.pane_viewers->texts().clear(xml_slot_);
-        xml_on_ = false;
-        xml_bytes_.reset();
+    } else if (xml_on_) {
+        drop_xml();
     }
 
     const cm::PortalEntry e = cm::portal_entry();

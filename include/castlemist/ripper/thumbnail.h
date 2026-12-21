@@ -20,6 +20,7 @@ struct ThumbnailView {
     std::array<float, 3> right{1, 0, 0}, up{0, 0, -1}, forward{0, 1, 0};
     float margin = 0.06f;                          // of the image, each side
     std::array<uint8_t, 4> background{118, 118, 128, 255};  // mid grey: dark hair stays visible
+    bool alpha_test = true;  // disable to inspect the RGB of a masked texture
 };
 
 /// A camera looking along `forward` (model space), kept upright (GW2 up = -Z);
@@ -34,6 +35,16 @@ ThumbnailView three_quarter_top_view();
 
 /// Renders every mesh of `model` into a `size` x `size` RGBA image.
 ImageRgba render_thumbnail(const ModelPreview& model, int size, const ThumbnailView& view = {});
+
+/// The tile for a choice the dat has no model for: the thumbnail background
+/// with a dim diagonal cross, `size` x `size`.
+ImageRgba missing_thumbnail(int size, const ThumbnailView& view = {});
+
+/// For a preview renderer that draws no emissive textures: every material with
+/// an emissiveTex gets a new diffuse texture, the diffuse plus the glow
+/// (clamped), so the glow colour and intensity show. Returns how many
+/// materials changed. The export keeps them apart.
+int glow_into_diffuse(ModelPreview& model);
 
 } // namespace castlemist::ripper
 

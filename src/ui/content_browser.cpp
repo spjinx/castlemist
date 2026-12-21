@@ -91,7 +91,7 @@ void refresh_content_names() {
 
 // DETAIL: load one asset fileId and show it in the right-hand preview surface.
 void load_content_asset_fid(uint32_t fid) {
-    castlemist::snd::stop();
+    castlemist::snd::unload();  // its sub-entry is replaced
     KillTimer(g_app->hwnd_main, TIMER_AUDIO);
     g_app->audio_seek_dragging = false;
     g_app->audio_sel_info = castlemist::snd::ClipInfo{};
@@ -189,7 +189,7 @@ void on_content_master_select(int idx) {
     request_content_names(g_app->hwnd_main, want);
     ListView_DeleteAllItems(g_app->hwnd_content_asset_list);
     g_app->content_sort_col[1] = g_app->content_sort_col[2] = -1;
-    castlemist::snd::stop();
+    castlemist::snd::unload();  // its sub-entry is replaced
     castlemist::gfx::clear_texture();
     castlemist::render::clear_model();
     g_app->content_sub = ExtractedEntry{};
@@ -242,7 +242,7 @@ void on_content_child_select(int oi) {
     SendMessageW(ac, WM_SETREDRAW, TRUE, 0);
     g_app->content_sort_col[2] = -1;
     if (assets.empty()) {
-        castlemist::snd::stop();
+        castlemist::snd::unload();  // its sub-entry is replaced
         castlemist::gfx::clear_texture();
         castlemist::render::clear_model();
         g_app->content_sub = ExtractedEntry{};

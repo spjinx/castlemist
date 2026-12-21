@@ -10,7 +10,7 @@ Example: Janthir Syntri. It took about 18 minutes to export and used about
 7 GB. Small maps are much faster.
 
 Before you start, [set up your project](setup.md). For VRChat, check the
-[CASTLEMIST_VRC define](setup.md#vrchat-worlds-add-the-castlemist_vrc-define).
+[CASTLEMIST_VRC define](setup.md#vrchat-worlds-the-castlemist_vrc-define).
 
 ## 1. Export the map
 

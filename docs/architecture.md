@@ -95,7 +95,8 @@ Dependency-free primitives, and therefore the easiest part to test.
 
 One decoder per file format, each independent of the others:
 `castlemist::dds`, `castlemist::img` (JPEG via libjpeg-turbo, WebP via libwebp,
-PNG via WIC, stb as the last resort), `castlemist::strs`, `castlemist::skeys`
+AVIF via libavif and dav1d, PNG via WIC, stb as the last resort),
+`castlemist::strs`, `castlemist::skeys`
 (the RC4 string decryptor), `castlemist::chat` (`&[base64]` links),
 `castlemist::cmap`, `castlemist::tpl` (the struct template registry).
 

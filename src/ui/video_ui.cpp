@@ -107,6 +107,9 @@ void stop_video() {
     }
     KillTimer(g_app->hwnd_main, TIMER_VIDEO);
     g_app->video_seek_dragging = false;
+    // Close the player before freeing the movie bytes: Bink reads from that
+    // buffer until vid::close() returns (see video_player.h).
+    castlemist::vid::close();
     g_app->cinp_video_bytes.clear();
     g_app->cinp_video_bytes.shrink_to_fit();
     g_app->cinp_video_sel = -1;
@@ -118,7 +121,6 @@ void stop_video() {
         SetWindowTextW(g_app->hwnd_video_subtitle, L"");
         ShowWindow(g_app->hwnd_video_subtitle, SW_HIDE);
     }
-    castlemist::vid::close();
 }
 
 // Fills the audio-track combo ("All tracks" + one row per track). Only ever

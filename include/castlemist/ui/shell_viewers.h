@@ -85,4 +85,11 @@ const ViewerSpec& pick_viewer(const EntryFacts& facts);
 /// A viewer by id, or null.
 const ViewerSpec* find_viewer(const std::string& id);
 
+/// Which chrome the shell gives viewer @p id (ui/viewer.slint, App::view_kind): 1
+/// model, 2/20 image, 3 audio and 4 video (the media bar), 5 map, 6/7 an animation's
+/// host, 21 text, 40+ the Slint cards; 0 the classic pane with no chrome of the
+/// shell's. @p anim_ok: the classic animation controls were found. The classic
+/// "cinematic" viewer playing its movie (@p f video_open) gets the video bar.
+int view_kind_of(const std::string& id, const EntryFacts& f, bool anim_ok);
+
 } // namespace castlemist::ui::shell

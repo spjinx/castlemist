@@ -256,12 +256,39 @@ private:
                 if (skip || (!cm::cinematic_has_movie() && !cm::cinematic_movie())) return done();
                 app.run_command("view.cinematic-movie");
                 wait_ms(400, [this, tag, done] {
-                    log << "  Movie: viewer " << app.viewer_id << ", view kind " << app.view_kind << "\n";
-                    shot(tag + "-cine-movie.png", [this, done] {
-                        app.run_command("view.cinematic-timeline");
-                        wait_settled([this, done] {
-                            log << "  Timeline: viewer " << app.viewer_id << ", view kind " << app.view_kind << "\n";
-                            done();
+                    log << "  Movie: viewer " << app.viewer_id << ", view kind " << app.view_kind << " ("
+                        << (app.view_kind == 4 ? "the media bar" : "NO media bar") << ")\n";
+                    // The bar drives the movie: Play, then Pause, then a seek to the middle
+                    // (muted while the tour runs, as it was found after).
+                    auto bar = [this](const char* what) {
+                        const cm::ControlState p = cm::control_state(cm::Control::VideoPlay);
+                        const cm::ControlState k = cm::control_state(cm::Control::VideoSeek);
+                        const cm::ControlState t = cm::control_state(cm::Control::VideoTime);
+                        log << "    " << what << ": Play " << (p.applies ? "shown" : "hidden") << " \"" << to_utf8(p.text)
+                            << "\", seek " << k.value << "/" << k.max << ", time \"" << to_utf8(t.text) << "\"\n";
+                    };
+                    bar("paused");
+                    const bool was_muted = cm::control_state(cm::Control::VideoMute).checked;
+                    if (!was_muted) cm::control_click(cm::Control::VideoMute);
+                    cm::control_click(cm::Control::VideoPlay);
+                    app.refresh_controls();
+                    wait_ms(1500, [this, tag, done, bar, was_muted] {
+                        bar("after Play");
+                        shot(tag + "-cine-movie.png", [this, done, bar, was_muted] {
+                            cm::control_click(cm::Control::VideoPlay);
+                            app.refresh_controls();
+                            bar("after Pause");
+                            const cm::ControlState k = cm::control_state(cm::Control::VideoSeek);
+                            cm::control_set(cm::Control::VideoSeek, k.max / 2, true);
+                            wait_ms(400, [this, done, bar, was_muted] {
+                                bar("after a seek to the middle");
+                                if (!was_muted) cm::control_click(cm::Control::VideoMute);
+                                app.run_command("view.cinematic-timeline");
+                                wait_settled([this, done] {
+                                    log << "  Timeline: viewer " << app.viewer_id << ", view kind " << app.view_kind << "\n";
+                                    done();
+                                });
+                            });
                         });
                     });
                 });

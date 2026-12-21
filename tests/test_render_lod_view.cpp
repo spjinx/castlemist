@@ -1,7 +1,8 @@
 /// @file
 /// @brief The single-model view's LOD levels and side-by-side row (render/lod_view.cpp) on a
 ///        synthetic model with both stand-in kinds: which submeshes each level draws, and what
-///        reaches the screen alone and side by side.
+///        reaches the screen alone and side by side; and the colour-by legend
+///        (render/debug_view.cpp) for one level and for the row.
 ///
 /// Public API only: in the DLL build the test executable has its own copies of the renderer's
 /// inline state (detail/state.h), so it reads the frame through save_screenshot.
@@ -168,6 +169,7 @@ struct Renderer {
     int w, h;
     Renderer(int width, int height) : w(width), h(height) {}
     ~Renderer() {
+        r::set_color_by(r::ColorBy::Off);
         r::set_lod_side_by_side(false);
         r::set_mode(r::RenderMode::Full);
         r::set_gizmo_mode(r::GizmoMode::Translate);
@@ -610,5 +612,266 @@ CM_TEST(lod_view, side_by_side_skeleton_on_every_copy) {
             for (int y = 0; y < bare.h && !drawn; ++y)
                 drawn = std::memcmp(bare.at(x, y), rig.at(x, y), 3) != 0;
         CHECK(drawn);
+    }
+}
+
+// ---- colour-by legend (render/debug_view.cpp) --------------------------------------------
+
+namespace {
+
+/// model_with_stand_ins with UVs (u, v = x, y: one island per square, one for the triangle) and
+/// its own materials: mesh 0 material 0, meshes 1 and 2 material 1, mesh 3 material 2. Mesh 0
+/// draws two ranges (LOD 0 its square, LOD 1 its triangle); mesh 1 one range at LOD 0 and
+/// LOD 1; meshes 2 and 3 only at their stand-in levels.
+ModelPreview coloured_model() {
+    ModelPreview m = model_with_stand_ins();
+    const uint32_t mats[4] = {0, 1, 1, 2};
+    for (size_t i = 0; i < m.meshes.size(); ++i) {
+        m.meshes[i].materialIndex = mats[i];
+        for (GVertex& v : m.meshes[i].vertices) {
+            v.u = v.px;
+            v.v = v.py;
+        }
+    }
+    return m;
+}
+
+std::vector<uint32_t> ids(const std::vector<r::ColorByRow>& rows) {
+    std::vector<uint32_t> out;
+    for (const r::ColorByRow& row : rows)
+        if (row.swatch) out.push_back(row.index);
+    return out;
+}
+
+bool has(const std::string& s, const char* part) { return s.find(part) != std::string::npos; }
+
+} // namespace
+
+// The legend lists what is drawn: one level alone, or with the LOD row every copy, each colour
+// once with the levels it appears at. Two ranges of one mesh are two islands, each naming its
+// level; a range shared by two levels is listed once with both; a mesh drawn only at a stand-in
+// level is listed with the row although the shown level hides it.
+CM_TEST(color_by, legend_follows_the_lod_row) {
+    Renderer rr(320, 240);
+    rr.start();
+    r::set_model(coloured_model());
+    r::set_color_by(r::ColorBy::UvIsland);
+
+    std::vector<r::ColorByRow> one = r::color_by_legend();
+    CHECK(ids(one) == std::vector<uint32_t>({0, 2}));   // LOD 0: mesh 0's square, mesh 1
+    for (const r::ColorByRow& row : one) CHECK_FALSE(has(row.name, "LOD"));
+    CHECK(one[0].name.rfind("island 0 - mesh 0, 2 tris", 0) == 0);
+    CHECK(one[1].name.rfind("island 2 - mesh 1, 2 tris", 0) == 0);
+    r::set_lod_level(1);
+    CHECK(ids(r::color_by_legend()) == std::vector<uint32_t>({1, 2}));   // mesh 0's triangle
+    r::set_lod_level(2);
+    CHECK(ids(r::color_by_legend()) == std::vector<uint32_t>({3}));
+    r::set_lod_level(0);
+
+    r::set_lod_side_by_side(true);
+    std::vector<r::ColorByRow> row = r::color_by_legend();
+    CHECK(ids(row) == std::vector<uint32_t>({0, 1, 2, 3, 4}));
+    CHECK_EQ(row.size(), size_t(5));   // no "more" line
+    CHECK(row[0].name.rfind("island 0 - mesh 0, 2 tris", 0) == 0);
+    CHECK(has(row[0].name, " - LOD 0") && !has(row[0].name, "LOD 1"));
+    CHECK(row[1].name.rfind("island 1 - mesh 0, 1 tri", 0) == 0);
+    CHECK(has(row[1].name, " - LOD 1") && !has(row[1].name, "LOD 0"));
+    CHECK(has(row[2].name, "mesh 1") && has(row[2].name, " - LOD 0, LOD 1"));
+    CHECK(has(row[3].name, "mesh 2") && has(row[3].name, " - Far stand-in") && !has(row[3].name, "stand-in 2"));
+    CHECK(has(row[4].name, "mesh 3") && has(row[4].name, " - Far stand-in 2"));
+    for (const r::ColorByRow& x : row) CHECK(x.swatch);
+    // The shown selection is untouched: LOD 0, stand-ins hidden.
+    CHECK_EQ(r::lod_level(), 0);
+    CHECK(visible() == std::vector<bool>({true, true, false, false}));
+
+    r::set_color_by(r::ColorBy::Submesh);
+    row = r::color_by_legend();
+    CHECK(ids(row) == std::vector<uint32_t>({0, 1, 2, 3}));
+    CHECK_EQ(row[0].name, std::string("mesh 0 (mat0) - LOD 0 2 tris, LOD 1 1 tri"));
+    CHECK_EQ(row[1].name, std::string("mesh 1 (mat1, 2 tris) - LOD 0, LOD 1"));
+    CHECK_EQ(row[2].name, std::string("mesh 2 (mat1, 2 tris) - Far stand-in"));
+    CHECK_EQ(row[3].name, std::string("mesh 3 (mat2, 2 tris) - Far stand-in 2"));
+
+    r::set_color_by(r::ColorBy::Material);
+    row = r::color_by_legend();
+    CHECK(ids(row) == std::vector<uint32_t>({0, 1, 2}));
+    CHECK_EQ(row[0].name, std::string("material 0 - mesh 0 - LOD 0, LOD 1"));
+    CHECK_EQ(row[1].name, std::string("material 1 - meshes 1, 2 - LOD 0, LOD 1, Far stand-in"));
+    CHECK_EQ(row[2].name, std::string("material 2 - mesh 3 - Far stand-in 2"));
+
+    r::set_lod_side_by_side(false);
+    row = r::color_by_legend();
+    CHECK(ids(row) == std::vector<uint32_t>({0, 1}));
+    CHECK_EQ(row[1].name, std::string("material 1 - mesh 1"));
+}
+
+// The "N more" line counts the entries left out after duplicates are merged, and has no swatch.
+CM_TEST(color_by, legend_overflow_counts_merged_entries) {
+    Renderer rr(320, 240);
+    rr.start();
+    r::set_model(coloured_model());
+    r::set_color_by(r::ColorBy::UvIsland);
+    r::set_lod_side_by_side(true);
+    const std::vector<r::ColorByRow> rows = r::color_by_legend(2);
+    CHECK_EQ(rows.size(), size_t(3));
+    CHECK(ids(rows) == std::vector<uint32_t>({0, 1}));
+    CHECK_FALSE(rows[2].swatch);
+    CHECK_EQ(rows[2].name, std::string("3 more"));
+    CHECK(r::color_by_legend(5).size() == size_t(5));   // exactly full: no line
+    // Named, not indexed off the temporary: CHECK_EQ keeps a reference to its operand.
+    const std::vector<r::ColorByRow> none = r::color_by_legend(0);
+    CHECK_EQ(none.size(), size_t(1));
+    if (none.size() == 1) CHECK_EQ(none[0].name, std::string("5 more"));
+}
+
+// The generation: one value while off, whatever changes; on, it changes with the LOD row both
+// ways, the level, the mode and the model.
+CM_TEST(color_by, generation_follows_what_is_drawn) {
+    Renderer rr(320, 240);
+    rr.start();
+    r::set_model(coloured_model());
+    const uint64_t off = r::color_by_generation();
+    r::set_lod_side_by_side(true);
+    CHECK_EQ(r::color_by_generation(), off);
+    r::set_lod_level(2);
+    CHECK_EQ(r::color_by_generation(), off);
+    r::set_model(coloured_model());
+    CHECK_EQ(r::color_by_generation(), off);
+    CHECK(r::color_by_legend().empty());
+
+    r::set_color_by(r::ColorBy::UvIsland);
+    (void)r::color_by_legend();   // builds the islands (which may move the generation once)
+    const uint64_t a = r::color_by_generation();
+    CHECK(a != off);
+    r::set_lod_side_by_side(true);
+    const uint64_t b = r::color_by_generation();
+    CHECK(b != a);
+    r::set_lod_side_by_side(false);
+    const uint64_t c = r::color_by_generation();
+    CHECK(c != b);
+    CHECK_EQ(r::color_by_generation(), c);   // nothing changed: the same value
+    r::set_lod_level(1);
+    CHECK(r::color_by_generation() != c);
+    const uint64_t d = r::color_by_generation();
+    r::set_color_by(r::ColorBy::Submesh);
+    CHECK(r::color_by_generation() != d);
+    const uint64_t e = r::color_by_generation();
+    r::set_model(coloured_model());
+    CHECK(r::color_by_generation() != e);
+    // The level alone: pin a submesh's range first, so changing the level leaves the
+    // drawn ranges and visibility as they were and only the level itself can move it.
+    r::set_lod_level(0);
+    r::set_submesh_lod(0, 1);
+    const uint64_t f = r::color_by_generation();
+    r::set_lod_level(1);
+    CHECK(r::color_by_generation() != f);
+    r::set_color_by(r::ColorBy::Off);
+    CHECK_EQ(r::color_by_generation(), off);
+}
+
+// An empty first mesh is not drawn but keeps its number: every mode names the next mesh
+// "mesh 1", as the submesh list does, and the counts are the triangles drawn now.
+CM_TEST(color_by, mesh_numbers_agree_after_an_empty_mesh) {
+    Renderer rr(320, 240);
+    rr.start();
+    ModelPreview m;
+    ModelMeshCPU empty = square(1.0f, 0, 0);
+    empty.indices.clear();
+    m.meshes.push_back(std::move(empty));
+    ModelMeshCPU sq = square(1.0f, 0, 1);
+    sq.materialIndex = 3;
+    for (GVertex& v : sq.vertices) {
+        v.u = v.px;
+        v.v = v.py;
+    }
+    m.meshes.push_back(std::move(sq));
+    m.radius = std::sqrt(2.0f);
+    r::set_model(m);
+    CHECK_EQ(r::submesh_count(), 1);
+    CHECK(std::string(r::submesh_label(0)).rfind("mesh 1 ", 0) == 0);
+    r::set_color_by(r::ColorBy::Submesh);
+    std::vector<r::ColorByRow> rows = r::color_by_legend();
+    CHECK_EQ(rows.size(), size_t(1));
+    CHECK_EQ(rows[0].name, std::string("mesh 1 (mat3, 2 tris)"));
+    r::set_submesh_lod(0, 1);   // the triangle: the count follows
+    rows = r::color_by_legend();
+    CHECK_EQ(rows.size(), size_t(1));
+    if (rows.size() == 1) CHECK_EQ(rows[0].name, std::string("mesh 1 (mat3, 1 tri)"));
+    r::set_submesh_lod(0, 0);
+    r::set_color_by(r::ColorBy::Material);
+    rows = r::color_by_legend();
+    CHECK_EQ(rows.size(), size_t(1));
+    if (rows.size() == 1) CHECK_EQ(rows[0].name, std::string("material 3 - mesh 1"));
+    r::set_color_by(r::ColorBy::UvIsland);
+    rows = r::color_by_legend();
+    CHECK_EQ(rows.size(), size_t(1));
+    CHECK(rows[0].name.rfind("island 0 - mesh 1, 2 tris", 0) == 0);
+}
+
+namespace {
+
+/// The legend colour @p p is a shade of (the PS scales its colour by 0.62..1), or -1.
+int shade_of(const uint8_t* p, const std::vector<r::ColorByRow>& rows) {
+    for (size_t i = 0; i < rows.size(); ++i) {
+        if (!rows[i].swatch) continue;
+        const double c[3] = {double(rows[i].r), double(rows[i].g), double(rows[i].b)};
+        const double k = (p[0] * c[0] + p[1] * c[1] + p[2] * c[2]) / (c[0] * c[0] + c[1] * c[1] + c[2] * c[2]);
+        if (k < 0.55 || k > 1.05) continue;
+        if (std::abs(p[0] - k * c[0]) < 8 && std::abs(p[1] - k * c[1]) < 8 && std::abs(p[2] - k * c[2]) < 8)
+            return static_cast<int>(i);
+    }
+    return -1;
+}
+
+} // namespace
+
+// On screen, with the LOD row: every pixel inside a copy is a shade of a legend colour, and
+// every legend colour is on screen.
+CM_TEST(color_by, drawn_colours_are_the_legend_colours) {
+    Renderer rr(320, 240);
+    rr.start();
+    r::set_gizmo_mode(r::GizmoMode::None);
+    r::set_show_grid(false);
+    r::set_mode(r::RenderMode::Plain);
+    r::set_model(coloured_model());
+    r::set_lod_side_by_side(true);
+    for (r::ColorBy by : {r::ColorBy::UvIsland, r::ColorBy::Submesh, r::ColorBy::Material}) {
+        r::set_color_by(by);
+        const Frame f = grab();
+        const std::vector<r::ColorByRow> rows = r::color_by_legend();
+        std::vector<bool> seen(rows.size(), false);
+        int inside = 0, strays = 0;
+        for (int y = 1; y + 1 < f.h; ++y)
+            for (int x = 1; x + 1 < f.w; ++x) {
+                if (!(f.covered(x, y) && f.covered(x - 1, y) && f.covered(x + 1, y) && f.covered(x, y - 1) &&
+                      f.covered(x, y + 1)))
+                    continue;   // edges blend with the background
+                ++inside;
+                const int i = shade_of(f.at(x, y), rows);
+                if (i < 0) ++strays;
+                else seen[size_t(i)] = true;
+            }
+        CHECK(inside > 500);
+        CHECK_EQ(strays, 0);
+        for (bool s : seen) CHECK(s);
+    }
+}
+
+// Turning the view off gives back the very frame it replaced.
+CM_TEST(color_by, off_gives_back_the_frame) {
+    Renderer rr(320, 240);
+    rr.start();
+    r::set_gizmo_mode(r::GizmoMode::None);
+    r::set_show_grid(false);
+    r::set_model(coloured_model());
+    for (r::RenderMode mode : {r::RenderMode::Plain, r::RenderMode::Full, r::RenderMode::Wireframe}) {
+        r::set_mode(mode);
+        const Frame before = grab();
+        r::set_color_by(r::ColorBy::UvIsland);
+        const Frame on = grab();
+        CHECK(on.rgb != before.rgb);
+        r::set_color_by(r::ColorBy::Off);
+        const Frame after = grab();
+        CHECK(after.rgb == before.rgb);
     }
 }

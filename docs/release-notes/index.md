@@ -12,6 +12,7 @@ What changed in each version, newest first.
 
 | Version | Released | Highlights |
 | --- | --- | --- |
+| [0.6.1](v0.6.1.md) | 21 Dec 2026 | VCC/ALCOM install, Character Ripper armor fixed |
 | [0.6.0](v0.6.0.md) | 19 Dec 2026 | new main window, new viewers, Unity Start Here, this guide |
 | [0.5.3](v0.5.3.md) | 15 Dec 2026 | faster archive reading, texture fixes |
 | [0.5.2](v0.5.2.md) | 8 Dec 2026 | scrolling materials, Era and First seen |

@@ -1,0 +1,38 @@
+{
+  "comment": "Example transfer profile. Copy it to <your project>/UserSettings/Castlemist/TransferTargets/<name>.json and put in your own paths. Castlemist reads that copy first. UserSettings stays out of version control.",
+  "targetProject": "C:/Path/To/YourTargetProject",
+  "scene": "Assets/YourScene.unity",
+  "testScene": "Assets/YourScene_transfer_test.unity",
+  "packageDir": "CastlemistTransfer/{map}_{target}",
+  "backupDir": "YourSceneBackup/{what}_{date}",
+  "copyRuntimeScripts": false,
+  "targetObjects": {
+    "sun": "Directional Light",
+    "camera": "Main Camera"
+  },
+  "occlusion": { "extraRoots": [] },
+  "ground": {
+    "comment": "The target's Unity Terrain grid. tiles: tiles per side; tileSize: one tile's width in metres; originX/originZ: the grid's corner. The occlusion snippets need tiles and tileSize above 0. dump/res/size/y0/height come from verify_transfer.py ground, for keep modes other than all.",
+    "tiles": 1,
+    "tileSize": 1000,
+    "originX": 0,
+    "originZ": 0
+  },
+  "textureCaps": { "colour": 512, "normal": 512, "quality": 50, "never": ["lut", "splat", "/sky/"] },
+  "rules": {
+    "Terrain": "NotApplicable|the target has its own Unity Terrain",
+    "Sun": "NotApplicable|the target keeps its own Directional Light"
+  },
+  "defaults": {
+    "placement": { "position": [0, 0, 0], "yaw": 0 },
+    "keep": { "mode": "all" }
+  },
+  "maps": {
+    "1234567": {
+      "mapName": "YourMap",
+      "kitFolder": "Assets/YourScene/YourMapKit",
+      "rootName": "YourScene YourMap Props",
+      "placement": { "position": [0, 0, 0], "yaw": 0 }
+    }
+  }
+}

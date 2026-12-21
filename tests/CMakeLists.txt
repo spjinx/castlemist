@@ -729,7 +729,7 @@ endif()
 # so these share the world_fixture lock with the Blender checks.
 find_program(CASTLEMIST_PYTHON NAMES python python3)
 if (NOT CASTLEMIST_PYTHON)
-    castlemist_gate_omit("Python tests (world_manifest_*, perf_*, amat_twins_fresh, kb_*, ida_safe_io, gw2dat_ids, gw2index_path, cli_texture_index)"
+    castlemist_gate_omit("Python tests (world_manifest_*, perf_*, amat_twins_fresh, kb_*, ida_safe_io, make_vpm, gw2dat_ids, gw2index_path, cli_texture_index)"
         "no python or python3 on PATH")
 endif()
 if (CASTLEMIST_PYTHON)
@@ -788,6 +788,14 @@ if (CASTLEMIST_PYTHON)
              COMMAND "${CASTLEMIST_PYTHON}" -I -B "${CMAKE_CURRENT_SOURCE_DIR}/tools/test_ida_safe_io.py"
                      "${PROJECT_SOURCE_DIR}" "${CMAKE_CURRENT_BINARY_DIR}/fs_sandbox")
     set_tests_properties(ida_safe_io PROPERTIES PASS_REGULAR_EXPRESSION "OK ida safe io" TIMEOUT 60)
+    # make_vpm.py ships no private transfer profile at any depth or letter case, in the zip or the tarball; a
+    # rejected rebuild or a refused destination (folder, read-only, held open) changes nothing; it never moves or
+    # deletes a file it did not make; a promotion that stops partway says which files are new, keeps its staging
+    # and fails --verify until a rerun completes it (Unity 0.6.1). Synthetic packages, no repository writes.
+    castlemist_add_checked_test(make_vpm EXIT 0
+             COMMAND "${CASTLEMIST_PYTHON}" -I -B "${CMAKE_CURRENT_SOURCE_DIR}/tools/test_make_vpm.py"
+                     "${PROJECT_SOURCE_DIR}" "${CMAKE_CURRENT_BINARY_DIR}/fs_sandbox")
+    set_tests_properties(make_vpm PROPERTIES PASS_REGULAR_EXPRESSION "OK make_vpm" TIMEOUT 120)
     # Mesh mode, Foliage All, density 1: trees are the collider tree and the geometry-only collider; the two grass
     # (Task 15b: the three models have LOD1/LOD2, the trees are model 101, prop 1 has OVERRIDE_LOD)
     # records are 1536-unit squares (1, 1) and (3, 1) of the cell (x0 -15360, y0 33792), so 2 patches.
@@ -842,7 +850,11 @@ castlemist_add_test(ripper
             test_ripper_research.cpp test_ripper_clip_rebase.cpp test_ripper_clip_rebase_report.cpp
     DEPS    castlemist::ripper ext::json ext::stb
     PRIVATE_HEADERS "${PROJECT_SOURCE_DIR}/src/ripper")
-target_compile_definitions(cm_test_ripper PRIVATE
+add_executable(cm_fake_blender fake_blender.cpp)
+castlemist_link_runtime(cm_fake_blender)
+set_target_properties(cm_fake_blender PROPERTIES FOLDER "castlemist/tests")
+add_dependencies(cm_test_ripper cm_fake_blender)
+target_compile_definitions(cm_test_ripper PRIVATE CM_FAKE_BLENDER="$<TARGET_FILE:cm_fake_blender>"
     CM_TEST_DATA_DIR="${CMAKE_CURRENT_SOURCE_DIR}/data")
 # With GW2_TEST_DAT set, the assemble tests build animated characters from the real
 # archive (about a minute each, most of it loading the race's clips). 1500 s: the Real Data
@@ -872,8 +884,9 @@ castlemist_add_test(render
             test_render_world_materials.cpp test_render_world_game.cpp test_render_world_ingame.cpp
             test_render_world_sky.cpp test_render_effects.cpp test_render_dxbc_recipe.cpp
             test_render_lod_view.cpp test_render_reversed_twins.cpp test_render_surface_resize.cpp
-            test_render_gw2bgfx_order.cpp test_render_gw2bgfx_uniforms.cpp test_render_atlas_normal.cpp
-            test_render_model_view.cpp test_render_texture_span.cpp
+            test_render_gw2bgfx_order.cpp test_render_gw2bgfx_uniforms.cpp test_render_gw2bgfx_trace.cpp
+            test_render_atlas_normal.cpp
+            test_render_model_view.cpp test_render_texture_span.cpp test_render_debug_colors.cpp
             ${_cm_render_bgfx_tests}
     DEPS    castlemist::render
     PRIVATE_HEADERS "${PROJECT_SOURCE_DIR}/src/render")

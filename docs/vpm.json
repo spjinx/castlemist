@@ -1,0 +1,58 @@
+{
+  "name": "Castlemist",
+  "id": "com.spjinx.castlemist",
+  "url": "https://spjinx.github.io/castlemist/vpm.json",
+  "author": "spjinx",
+  "packages": {
+    "com.castlemist.unity": {
+      "versions": {
+        "0.6.1": {
+          "name": "com.castlemist.unity",
+          "displayName": "Castlemist",
+          "version": "0.6.1",
+          "unity": "2022.3",
+          "description": "Brings Castlemist exports (Guild Wars 2 models, maps and NPCs) into Unity: importers, GW2 shaders and the Castlemist > Start Here window.",
+          "dependencies": {
+            "com.unity.ugui": "1.0.0",
+            "com.unity.postprocessing": "3.4.0"
+          },
+          "author": {
+            "name": "spjinx",
+            "url": "https://github.com/spjinx/castlemist"
+          },
+          "license": "MIT",
+          "documentationUrl": "https://spjinx.github.io/castlemist/unity/setup/",
+          "changelogUrl": "https://spjinx.github.io/castlemist/release-notes/",
+          "url": "https://github.com/spjinx/castlemist/releases/download/v0.6.1/com.castlemist.unity-0.6.1.zip",
+          "zipSHA256": "8a6faf85989939915b88827dc95bf8378bd012b33dea23f9d5748fb379a7ce73"
+        }
+      }
+    },
+    "com.castlemist.avatar": {
+      "versions": {
+        "0.6.1": {
+          "name": "com.castlemist.avatar",
+          "displayName": "Castlemist Avatar",
+          "version": "0.6.1",
+          "unity": "2022.3",
+          "description": "Castlemist character exports as Unity humanoids with the GW2 animator, and the VRChat avatar steps. Add the Castlemist package first.",
+          "dependencies": {
+            "com.castlemist.unity": "0.6.1"
+          },
+          "vpmDependencies": {
+            "com.castlemist.unity": "0.6.1"
+          },
+          "author": {
+            "name": "spjinx",
+            "url": "https://github.com/spjinx/castlemist"
+          },
+          "license": "MIT",
+          "documentationUrl": "https://spjinx.github.io/castlemist/unity/avatars/",
+          "changelogUrl": "https://spjinx.github.io/castlemist/release-notes/",
+          "url": "https://github.com/spjinx/castlemist/releases/download/v0.6.1/com.castlemist.avatar-0.6.1.zip",
+          "zipSHA256": "4a2606e1441d2be7e9463cbd40555545886f1663fc6dccbc0aaadbd49e4953e8"
+        }
+      }
+    }
+  }
+}

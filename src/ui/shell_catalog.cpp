@@ -325,7 +325,7 @@ uint32_t Catalog::first_row_of_kind(Kind k) const {
 
 std::shared_ptr<const Catalog> build_catalog(std::vector<CatalogInput> rows,
                                              const std::unordered_map<uint32_t, std::string>& asset_paths,
-                                             bool indexed) {
+                                             bool indexed, int clue_revision) {
     auto c = std::make_shared<Catalog>();
     c->indexed = indexed;
     // The index's rows come in base-id order already (load_catalog_from_index): sorted
@@ -337,7 +337,14 @@ std::shared_ptr<const Catalog> build_catalog(std::vector<CatalogInput> rows,
                rows.end());
 
     std::unordered_set<uint32_t> rigs_with_animation_sets;
-    for (const CatalogInput& e : rows) {
+    for (CatalogInput& e : rows) {
+        // Before r5, meshes lacked clip facts and an animation bank with materials
+        // could be just an import list (axm vs aixm). Keep these at the parent
+        // until rebuilt. Inline skeletons still have an unambiguous category.
+        if (clue_revision < db::kModelAnimationClueRevision && e.container == "MODL") {
+            const auto has = [&](char part) { return e.fact.find(part) != std::string::npos; };
+            if (has('g') || (has('a') && has('m') && !has('s'))) e.fact.clear();
+        }
         // All banks that reference an external rig without a mesh or inline skeleton
         // contribute the rig, including the materials lists that only import clips.
         if (e.rig_file_id && e.geom && e.fact.find('a') != std::string::npos &&
@@ -554,17 +561,13 @@ std::shared_ptr<const Catalog> load_catalog_from_index(const std::function<void(
          }),
          "texture sizes");
 
-    // An old index can still provide r4 facts, but only r5 distinguishes animated meshes.
-    const bool has_animation_facts =
-        db::clue_revision_of(db::status().clue_provenance) >= db::kModelAnimationClueRevision;
+    const int clue_revision = db::clue_revision_of(db::status().clue_provenance);
     step("Reading what each entry holds", 0.55f);
     at = 0;
     must(db::load_entry_facts([&](uint32_t base, const char* kind, uint32_t w, uint32_t h) {
              CatalogInput* e = find(base);
              if (!e) return;
              e->fact = kind ? kind : "";
-             if (!has_animation_facts && e->container == "MODL" && e->fact.find('g') != std::string::npos)
-                 e->fact.clear();
              if (w && h) {
                  e->width = w;
                  e->height = h;
@@ -596,7 +599,7 @@ std::shared_ptr<const Catalog> load_catalog_from_index(const std::function<void(
 
     if (!unchanged()) throw IndexChangedWhileRead();
     step("Building categories", 0.90f);
-    auto c = build_catalog(std::move(rows), paths, true);
+    auto c = build_catalog(std::move(rows), paths, true, clue_revision);
     if (!unchanged()) throw IndexChangedWhileRead();
     if (source) *source = read;
     step("Ready", 1.0f);

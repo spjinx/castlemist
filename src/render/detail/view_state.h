@@ -23,10 +23,13 @@
     X(g_post_exp_env) X(g_nrmTex) X(g_nrmRTV) X(g_nrmSRV) X(g_lightTex) X(g_lightRTV)             \
     X(g_lightSRV) X(g_nrmVs) X(g_nrmPs) X(g_lightVs) X(g_lightPs) X(g_lightCB)                    \
     X(g_lightprepass_on) X(g_vs) X(g_ps) X(g_il) X(g_hiVs) X(g_hiPs) X(g_highlight_submesh)       \
+    X(g_cbyVs) X(g_cbyPs) X(g_cby_tried) X(g_color_by) X(g_color_by_serial) X(g_island_ranges)    \
+    X(g_island_lookup) X(g_islands_tried) X(g_island_srv)                                         \
     X(g_cb) X(g_samp) X(g_rsSolid) X(g_rsWire) X(g_rsCullFront) X(g_rsCullBack) X(g_dss)          \
     X(g_dssNoWrite) X(g_blendOpaque) X(g_blendAlpha) X(g_vb) X(g_ib) X(g_cpu_verts)               \
-    X(g_vb_skinned) X(g_qpc_start) X(g_cloth) X(g_cloth_enabled) X(g_cloth_rest) X(g_cloth_lod0)  \
-    X(g_cloth_work) X(g_vb_cloth) X(g_cloth_wind) X(g_cloth_pieces) X(g_cloth_file_active)        \
+    X(g_vb_skinned) X(g_qpc_start) X(g_time_pin) X(g_cloth) X(g_cloth_enabled) X(g_cloth_rest)    \
+    X(g_cloth_lod0) X(g_cloth_work) X(g_vb_cloth) X(g_cloth_wind) X(g_cloth_pieces)               \
+    X(g_cloth_file_active)                                                                        \
     X(g_vb_clothproxy) X(g_ib_clothproxy) X(g_cloth_hide_mat) X(g_render_verts_per_mat)           \
     X(g_mats) X(g_subs) X(g_has_model) X(g_lod_levels) X(g_lod_level) X(g_lod_side_by_side)       \
     X(g_lod_stats) X(g_copy_offset_x) X(g_lod_cells) X(g_lod_saved) X(g_game_mats)                \

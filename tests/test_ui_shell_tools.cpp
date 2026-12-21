@@ -17,6 +17,8 @@
 #include "castlemist/ui/shell_npc.h"
 #include "castlemist/ui/shell_tools.h"
 #include "detail/app_state.h"
+#include "detail/tool_worker.h"
+#include "detail/unity_export.h"
 
 #include <windows.h>
 
@@ -24,6 +26,7 @@
 #include <cmath>
 #include <filesystem>
 #include <fstream>
+#include <future>
 #include <regex>
 #include <set>
 #include <sstream>
@@ -129,6 +132,28 @@ std::vector<uint32_t> group_keys(const shell::NpcTool& t) {
 }
 
 } // namespace
+
+CM_TEST(shell_tools, unity_shutdown_drains_tasks_and_queued_jobs_without_ui_callbacks) {
+    using namespace castlemist::ui;
+    auto& worker = unity_worker();
+    std::promise<void> release;
+    const auto ready = release.get_future().share();
+    std::atomic<int> finished{0};
+    auto task = [&]() -> ToolWorker::Done {
+        ready.wait();
+        ++finished;
+        return [] {};  // queued to a UI thread that has already stopped pumping
+    };
+    worker.run(task);  // model / avatar
+    worker.post(0, {}, [&](Gw2Dat*) { return task(); });  // NPC
+    worker.post(0, {}, [&](Gw2Dat*) { return task(); });
+    const int pending = worker.pending();
+    release.set_value();
+    wait_unity_export();
+    CHECK_EQ(pending, 3);
+    CHECK_EQ(finished.load(), 3);
+    CHECK_EQ(worker.pending(), 0);
+}
 
 // ---- the control mapping ---------------------------------------------------------------
 

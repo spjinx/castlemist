@@ -246,6 +246,23 @@ void load_model_asset_paths(const std::function<void(uint32_t, const char*)>& cb
 /// returns the first nonzero link in manifest baseId and row order.
 std::optional<uint32_t> model_collision_file_id(uint32_t model_file_id);
 
+/// One model per base id, even for repeated slots or aliases of either file.
+/// material_file_id is the actual reference in the model, for matching its meshes.
+struct MaterialModel {
+    uint32_t base_id = 0;
+    uint32_t file_id = 0;
+    uint32_t material_file_id = 0;
+    uint32_t texture_count = 0;
+    // Other slots in the same model can name this AMAT by a different file ID.
+    std::vector<uint32_t> other_material_ids;
+};
+
+/// Mesh-bearing models first, then the most textured uses. No value when the index
+/// cannot answer (including pre-revision-6 indexes). Call on a worker.
+/// On failure, @p why is empty for an absent or older index, otherwise it describes the error.
+std::optional<std::vector<MaterialModel>> material_models(uint32_t material_base_id,
+                                                          std::string* why = nullptr);
+
 // ---- the clue tables (index_builder.h ClueReader): clues for name guesses.
 // Through the same gate as the data queries, and empty unless status().clue_tables.
 //

@@ -207,3 +207,119 @@ CM_TEST(dds, decode_rgba8_rejects_bcn_and_truncated_pixels) {
                                  std::vector<uint8_t>(12, 0));
     CHECK_FALSE(castlemist::dds::decode_rgba8(shortf.data(), shortf.size(), w, h, rgba));
 }
+
+// ---------------------------------------------------------------------------
+// parse_texture_2d / rgba8_mip: the stored mip chain. The cases follow upstream
+// castlemist 3f7674e's gw2bgfx selftest (Ridwan Hidayatullah, MIT).
+// ---------------------------------------------------------------------------
+
+namespace {
+
+void put_at(std::vector<uint8_t>& v, size_t offset, uint32_t x) {
+    for (size_t i = 0; i < 4; ++i) v[offset + i] = uint8_t(x >> (8 * i));
+}
+
+/// A 2x2 A8R8G8B8 DDS with two mips and a padded top level: 12-byte rows
+/// (two texels + four bytes of padding), then the 1x1 level.
+std::vector<uint8_t> make_padded_bgra_chain() {
+    std::vector<uint8_t> b(128 + 24 + 4, 0);
+    put_at(b, 0, 0x20534444);   // "DDS "
+    put_at(b, 4, 124);
+    put_at(b, 8, 0x8);          // DDSD_PITCH
+    put_at(b, 12, 2);           // height
+    put_at(b, 16, 2);           // width
+    put_at(b, 20, 12);          // pitch
+    put_at(b, 28, 2);           // mips
+    put_at(b, 76, 32);
+    put_at(b, 80, 0x41);        // DDPF_RGB | DDPF_ALPHAPIXELS
+    put_at(b, 88, 32);
+    put_at(b, 92, 0x00FF0000u);
+    put_at(b, 96, 0x0000FF00u);
+    put_at(b, 100, 0x000000FFu);
+    put_at(b, 104, 0xFF000000u);
+    put_at(b, 128, 0x3FFF0000u); // red, alpha 63
+    put_at(b, 132, 0x800000FFu); // blue, alpha 128
+    put_at(b, 140, 0xFF00FF00u); // green on the next row
+    put_at(b, 152, 0x120000FFu); // blue in mip 1, alpha 18
+    return b;
+}
+
+} // namespace
+
+CM_TEST(dds, texture_2d_reads_a_padded_bgra_mip_chain) {
+    const auto b = make_padded_bgra_chain();
+    const auto t = castlemist::dds::parse_texture_2d(b.data(), b.size());
+    CHECK(t.has_value());
+    if (!t) return;
+    CHECK_EQ(t->mips.size(), size_t{2});
+    CHECK_FALSE(t->block_compressed);
+    CHECK_FALSE(t->force_opaque);
+    CHECK(castlemist::dds::rgba8_mip(b.data(), b.size(), *t, 0) ==
+          (std::vector<uint8_t>{255, 0, 0, 63, 0, 0, 255, 128, 0, 255, 0, 255, 0, 0, 0, 0}));
+    // The lower mip starts after the PADDED top-level rows.
+    CHECK(castlemist::dds::rgba8_mip(b.data(), b.size(), *t, 1) == (std::vector<uint8_t>{0, 0, 255, 18}));
+    CHECK(castlemist::dds::rgba8_mip(b.data(), b.size(), *t, 2).empty());
+}
+
+// X8R8G8B8: DDPF_RGB without DDPF_ALPHAPIXELS. The alpha mask and the fourth
+// bytes are left set; the flag alone says there is no alpha, so it samples opaque.
+CM_TEST(dds, texture_2d_x8_without_the_alpha_flag_is_opaque) {
+    auto b = make_padded_bgra_chain();
+    put_at(b, 80, 0x40);
+    const auto t = castlemist::dds::parse_texture_2d(b.data(), b.size());
+    CHECK(t.has_value());
+    if (!t) return;
+    CHECK(t->force_opaque);
+    CHECK_EQ(t->pixel_flags, 0x40u);
+    const auto m0 = castlemist::dds::rgba8_mip(b.data(), b.size(), *t, 0);
+    CHECK(m0 == (std::vector<uint8_t>{255, 0, 0, 255, 0, 0, 255, 255, 0, 255, 0, 255, 0, 0, 0, 255}));
+    // Named: CHECK_EQ binds a reference, which would outlive a temporary vector.
+    const auto m1 = castlemist::dds::rgba8_mip(b.data(), b.size(), *t, 1);
+    CHECK_EQ(m1.size(), size_t{4});
+    if (m1.size() != 4) return;
+    CHECK_EQ(m1[3], uint8_t{255});
+
+    // decode_rgba8 (top mip, packed rows) follows the same rule.
+    const std::vector<uint8_t> px = {1, 2, 3, 4};
+    auto x = make_rgb32_dds(1, 1, 0x00FF0000u, 0x0000FF00u, 0x000000FFu, 0xFF000000u, px);
+    put_at(x, 80, 0x40);
+    uint32_t w = 0, h = 0;
+    std::vector<uint8_t> rgba;
+    CHECK(castlemist::dds::decode_rgba8(x.data(), x.size(), w, h, rgba));
+    CHECK(rgba == (std::vector<uint8_t>{3, 2, 1, 255}));
+}
+
+CM_TEST(dds, texture_2d_rejects_a_truncated_chain_and_a_short_pitch) {
+    auto b = make_padded_bgra_chain();
+    CHECK_FALSE(castlemist::dds::parse_texture_2d(b.data(), b.size() - 1).has_value());
+    put_at(b, 20, 4);   // pitch below one row of two texels
+    CHECK_FALSE(castlemist::dds::parse_texture_2d(b.data(), b.size()).has_value());
+}
+
+// BC1 below 4x4 still takes whole blocks per level: 4x4 then 2x2, 8 bytes each.
+CM_TEST(dds, texture_2d_bc1_mips_use_whole_blocks) {
+    auto b = make_padded_bgra_chain();
+    put_at(b, 8, 0x80000);      // DDSD_LINEARSIZE
+    put_at(b, 12, 4);
+    put_at(b, 16, 4);
+    put_at(b, 20, 8);
+    put_at(b, 80, 0x4);         // DDPF_FOURCC
+    put_at(b, 84, 0x31545844);  // "DXT1"
+    b.resize(128 + 16);
+    const auto t = castlemist::dds::parse_texture_2d(b.data(), b.size());
+    CHECK(t.has_value());
+    if (!t) return;
+    CHECK(t->block_compressed);
+    CHECK_EQ(t->mips.size(), size_t{2});
+    CHECK_EQ(t->mips[0].row_pitch, size_t{8});
+    CHECK_EQ(t->mips[1].offset, size_t{136});
+    CHECK_EQ(t->mips[1].row_pitch, size_t{8});
+    CHECK(castlemist::dds::rgba8_mip(b.data(), b.size(), *t, 0).empty());
+}
+
+// A cube map is not a 2D texture: left to bgfx's own loader.
+CM_TEST(dds, texture_2d_rejects_a_cube_map) {
+    auto b = make_padded_bgra_chain();
+    put_at(b, 112, 0x0000FE00u);  // caps2: CUBEMAP | all faces
+    CHECK_FALSE(castlemist::dds::parse_texture_2d(b.data(), b.size()).has_value());
+}

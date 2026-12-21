@@ -6,6 +6,7 @@
 //
 //   JPEG      libjpeg-turbo 3.2.0  ->  WIC  ->  stb_image
 //   WebP      libwebp 1.6.0        ->  (no fallback: stb has no WebP decoder)
+//   AVIF      libavif + dav1d (first frame)
 //   PNG       WIC                  ->  stb_image        [see note]
 //   BMP/GIF/TIFF/TGA/PSD  WIC      ->  stb_image
 //
@@ -13,8 +14,7 @@
 // on this toolchain, so PNG currently uses WIC (the OS decoder) then stb. Drop a
 // zlib in and libpng can be added to the front of the PNG chain the same way.
 //
-// Libraries are built once into third_party/lib/{libjpegturbo,libwebpdec}.a --
-// see the build recipe note in the castlemist memory entry.
+// CMake builds the reference libraries from the sources pinned in the externals lock.
 
 #include <cstddef>
 #include <cstdint>
@@ -42,11 +42,19 @@ bool is_gif(const uint8_t* d, size_t n);
 /// RIFF....WEBP -- GW2 stores a number of UI images this way.
 bool is_webp(const uint8_t* d, size_t n);
 
+/// AVIF major or compatible brand in an ISO file type box.
+bool is_avif(const uint8_t* d, size_t n);
+inline constexpr uint32_t kMaxAvifPixels = 16u << 20;
+/// Probe without the preview limits. If libavif itself rejects the dimensions,
+/// report that separately from a missing or invalid header.
+bool avif_size(const uint8_t* d, size_t n, uint32_t& width, uint32_t& height, bool* too_large = nullptr);
+
 /// True for any still-image container this module can attempt.
 bool is_image(const uint8_t* d, size_t n);
 
 /// Decode to RGBA8888 using the priority chain above. std::nullopt when every
-/// applicable decoder declined the buffer.
+/// applicable decoder declined the buffer. The AVIF preview also caps input at 64 MiB,
+/// dimensions at 8192 per side and pixel count at 16,777,216.
 std::optional<Image> decode(const uint8_t* d, size_t n, uint32_t max_dimension = UINT32_MAX);
 
 /// Human summary of the compiled-in decoders (shown in the info panel / about).

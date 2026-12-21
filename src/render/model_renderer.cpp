@@ -102,7 +102,9 @@ static void render_game_copy(ID3D11Buffer* vbUse) {
     // to be needed to make anything visible at all.
     g_game_vals[kDims].assign({1.0f / std::max(1, g_w), 1.0f / std::max(1, g_h), (float)g_w, (float)g_h});
     // Wall-clock time for animated material effects (scrolling lava/energy, etc.).
+    // set_time_pin replaces it with a fixed time, for shots that must match pixel for pixel.
     double tsec = g_qpc_freq.QuadPart ? double(now_qpc() - g_qpc_start.QuadPart) / g_qpc_freq.QuadPart : 0.0;
+    if (g_time_pin >= 0.0f) tsec = g_time_pin;
     float tf = static_cast<float>(tsec);
     g_game_vals[kTime].assign({tf, tf, tf, tf});
 
@@ -281,6 +283,7 @@ void render() {
         LARGE_INTEGER now; QueryPerformanceCounter(&now);
         double dt = g_qpc_freq.QuadPart ? double(now.QuadPart - g_qpc_last.QuadPart) / g_qpc_freq.QuadPart : 0.0;
         g_qpc_last = now;
+        if (g_time_pin >= 0.0f) dt = 0.0;   // set_time_pin: time stands still
         // Real clips wrap at their duration.
         float dur = g_clips[g_clip_index].duration;
         if (dur > 1e-4f) {
@@ -299,6 +302,7 @@ void render() {
         if (g_fx_qpc_init && g_qpc_freq.QuadPart)
             fdt = static_cast<float>(double(now.QuadPart - g_fx_qpc_last.QuadPart) / g_qpc_freq.QuadPart);
         g_fx_qpc_last = now; g_fx_qpc_init = true;
+        if (g_time_pin >= 0.0f) fdt = 0.0f;   // set_time_pin: time stands still
         update_particles(fdt);
     }
 
@@ -363,7 +367,14 @@ void render() {
     float lightMode = g_light_follow ? 1.0f : 0.0f;   // 1 => envLight uses the camera headlight
     const float bf[4] = {0, 0, 0, 0};
 
-    if (hasMesh) {
+    // The colour-by debug view replaces the mesh draw in every display mode, straight to
+    // the backbuffer: the Shader path's HDR target and relight would shift its colours
+    // off the legend's. Off (the default) this is one comparison a frame. Shaders that do
+    // not compile, or UV islands that cannot be built, leave the ordinary draw, and the
+    // legend says the colouring is unavailable.
+    if (hasMesh && g_color_by != ColorBy::Off && color_by_drawable()) {
+        render_color_by(view, proj, L, wire);
+    } else if (hasMesh) {
     if (useGame) {
         // CPU-skin once (the game VS take pre-skinned verts); the same buffer feeds
         // both the light pre-pass and the material draw so their geometry matches.
@@ -671,6 +682,8 @@ void save_screenshot(const char* path) {
     FILE* f = std::fopen(path, "wb");
     if (f) { std::fwrite(bmp.data(), 1, bmp.size(), f); std::fclose(f); }
 }
+
+void set_time_pin(float seconds) { g_time_pin = seconds < 0.0f ? -1.0f : seconds; }
 
 // ==========================================================================
 // Gizmo public API

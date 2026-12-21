@@ -276,6 +276,25 @@ CM_TEST(web_pak, damaged_tables_are_refused) {
     CHECK_FALSE(web::read_pak(v9.data(), v9.size()).ok);
 }
 
+CM_TEST(web_pak, chromium_text_keeps_its_pack_kind) {
+    using K = web::PakKind;
+    auto kind = [](const std::string& s) {
+        return web::sniff_resource(reinterpret_cast<const uint8_t*>(s.data()), s.size());
+    };
+    CHECK(kind(R"(import*as e from"./bindings.js";const css=":root {color:red;display:flex;padding:4px;}";)") == K::JavaScript);
+    CHECK(kind("Open in new tab") == K::Plain);
+    CHECK(kind("create, start, open, make, new") == K::Plain);
+    CHECK(kind("/* Chromium */\n.cr-dialog-container { display: var(--layout); color: var(--text); }") == K::Css);
+    CHECK(kind("{\n // extension manifest\n \"name\": \"x\"\n}") == K::Json);
+    // A long BSD notice can dwarf the stylesheet that follows it.
+    const std::string notice = "/* Redistribution and use in source and binary forms " + std::string(1024, ' ') + "*/\n";
+    CHECK(kind(notice + ":root { color: red; }") == K::Css);
+    CHECK(kind("# Audit usage of navigator.userAgent\n") == K::Documentation);
+    CHECK(kind("See <a href=\"$1\">details</a>") == K::Html);
+    CHECK(kind("Share files. <a>Learn more</a>") == K::Html);
+    CHECK(kind("Access to <span jscontent=\"hostName\"></span> was denied") == K::Plain);
+}
+
 CM_TEST(web_pak, resource_kinds_come_from_the_bytes) {
     auto kind = [](const std::string& s) {
         const Bytes b = bytes(s);
@@ -283,18 +302,23 @@ CM_TEST(web_pak, resource_kinds_come_from_the_bytes) {
     };
     CHECK(kind("{\n  \"name\": \"x\"\n}") == web::PakKind::Json);
     CHECK(kind("[1, 2]") == web::PakKind::Json);
-    CHECK(kind("<?xml version=\"1.0\"?>\n<svg xmlns=\"http://www.w3.org/2000/svg\"></svg>") == web::PakKind::Svg);
-    CHECK(kind("<svg viewBox=\"0 0 1 1\"/>") == web::PakKind::Svg);
+    CHECK(kind("<?xml version=\"1.0\"?>\n<svg xmlns=\"http://www.w3.org/2000/svg\"></svg>") == web::PakKind::Xml);
+    CHECK(kind("<svg viewBox=\"0 0 1 1\"/>") == web::PakKind::Xml);
     CHECK(kind("<!-- Copyright -->\n<!doctype html><html></html>") == web::PakKind::Html);
     CHECK(kind("<style>p { color: red }</style><div><svg></svg></div>") == web::PakKind::Html);
     CHECK(kind("/* Copyright */\n.a { display: flex; padding: 4px; }\n@media (x) { .b { margin: 0; } }") == web::PakKind::Css);
     CHECK(kind("// Copyright\n'use strict';\nconst x = () => { return this.y; };") == web::PakKind::JavaScript);
-    CHECK(kind("Chromium") == web::PakKind::Text);
-    CHECK(kind("en-US,en") == web::PakKind::Text);
+    CHECK(kind("Chromium") == web::PakKind::Plain);
+    CHECK(kind("en-US,en") == web::PakKind::Plain);
     const Bytes bin = {0x08, 0x32, 0x15, 0x0A, 0x00, 0x01};
     CHECK(web::sniff_resource(bin.data(), bin.size()) == web::PakKind::Binary);
     const Bytes webp = {'R', 'I', 'F', 'F', 0, 0, 0, 0, 'W', 'E', 'B', 'P'};
     CHECK(web::sniff_resource(webp.data(), webp.size()) == web::PakKind::Webp);
+    // An AVIF compatible brand is enough even when the primary brand is mif1.
+    const Bytes avif = {0, 0, 0, 20, 'f', 't', 'y', 'p', 'm', 'i', 'f', '1',
+                        0, 0, 0, 0, 'a', 'v', 'i', 'f'};
+    CHECK(web::sniff_resource(avif.data(), avif.size()) == web::PakKind::Avif);
+    CHECK(web::sniff_resource(avif.data(), avif.size() - 1) == web::PakKind::Binary);
     const Bytes woff2 = {'w', 'O', 'F', '2', 0, 1, 0, 0};
     CHECK(web::sniff_resource(woff2.data(), woff2.size()) == web::PakKind::Font);
     const Bytes ttf = {0, 1, 0, 0, 0, 0x0F, 0, 0, 0, 0, 0, 0};
@@ -783,7 +807,14 @@ CM_TEST(web_pak, a_utf16_pack_sniffs_its_texts_as_utf16) {
     CHECK(web::sniff_resource(json.data(), json.size(), nullptr, 2) == web::PakKind::Json);
     CHECK(web::sniff_resource(json.data(), json.size(), nullptr, 1) == web::PakKind::Binary);
     const Bytes hello = utf16("Hello");
-    CHECK(web::sniff_resource(hello.data(), hello.size(), nullptr, 2) == web::PakKind::Text);
+    CHECK(web::sniff_resource(hello.data(), hello.size(), nullptr, 2) == web::PakKind::Plain);
+    const Bytes xml = utf16("<svg/>");
+    CHECK(web::sniff_resource(xml.data(), xml.size(), nullptr, 2) == web::PakKind::Xml);
+    // Preserve supplementary characters when converting for the classifier.
+    Bytes doc = utf16("# Heading\n");
+    put16(doc, 0xD83D);
+    put16(doc, 0xDE00);
+    CHECK(web::sniff_resource(doc.data(), doc.size(), nullptr, 2) == web::PakKind::Documentation);
     // An unpaired surrogate is not text.
     Bytes bad = utf16("ab");
     bad.push_back(0x00);

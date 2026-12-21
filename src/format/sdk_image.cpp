@@ -8,6 +8,8 @@
 #include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <memory>
+#include <avif/avif.h>
 #include <csetjmp>
 
 // ---- original reference libraries ------------------------------------------
@@ -173,6 +175,65 @@ std::optional<Image> decode_webp(const uint8_t* d, size_t n, uint32_t max_dimens
     return out;
 }
 
+// --- AVIF ------------------------------------------------------------------
+// The AV1 frame can disagree with the container. libavif passes imageSizeLimit
+// through to dav1d, bounding both before frame allocation. Also check the
+// dimensions again after decoding and before allocating the RGBA surface.
+using AvifDecoder = std::unique_ptr<avifDecoder, decltype(&avifDecoderDestroy)>;
+
+AvifDecoder parse_avif(const uint8_t* d, size_t n, std::optional<uint32_t> limit, bool* too_large = nullptr) {
+    if (too_large) *too_large = false;
+    AvifDecoder decoder(nullptr, avifDecoderDestroy);
+    if (!d || limit == 0 || n > (size_t(64) << 20)) return decoder;
+    decoder.reset(avifDecoderCreate());
+    if (!decoder) return decoder;
+    decoder->maxThreads = 1;
+    decoder->ignoreExif = decoder->ignoreXMP = AVIF_TRUE;
+    // A header probe never calls NextImage. Let the viewer see oversized
+    // dimensions, up to libavif's mandatory pixel-count ceiling.
+    decoder->imageDimensionLimit = limit ? std::min(*limit, 8192u) : 0;
+    if (limit)
+        decoder->imageSizeLimit = std::min(kMaxAvifPixels,
+            decoder->imageDimensionLimit * decoder->imageDimensionLimit);
+    decoder->imageCountLimit = 1024;
+    if (avifDecoderSetIOMemory(decoder.get(), d, n) != AVIF_RESULT_OK ||
+        avifDecoderParse(decoder.get()) != AVIF_RESULT_OK) {
+        // libavif 1.4.2 uses the same parse error for bad boxes and its hard
+        // size limit. The diagnostic distinguishes them for items, tracks and grids.
+        if (too_large) *too_large = std::strstr(decoder->diag.error, "dimensions are too large") != nullptr;
+        decoder.reset();
+    }
+    return decoder;
+}
+
+std::optional<Image> decode_avif(const uint8_t* d, size_t n, uint32_t limit) {
+    auto decoder = parse_avif(d, n, limit);
+    if (!decoder || avifDecoderNextImage(decoder.get()) != AVIF_RESULT_OK) return std::nullopt;
+    // Preview the coded frame. Rotation (irot), mirroring (imir) and cropping
+    // (clap) are metadata that neither libavif nor this viewer applies.
+    const avifImage* frame = decoder->image;
+    if (!frame->width || !frame->height || frame->width > decoder->imageDimensionLimit ||
+        frame->height > decoder->imageDimensionLimit ||
+        uint64_t(frame->width) * frame->height > decoder->imageSizeLimit)
+        return std::nullopt;
+
+    Image out;
+    out.width = frame->width;
+    out.height = frame->height;
+    out.rgba.resize(size_t(out.width) * out.height * 4);
+    avifRGBImage rgb{};
+    avifRGBImageSetDefaults(&rgb, frame);
+    rgb.format = AVIF_RGB_FORMAT_RGBA;
+    rgb.depth = 8;
+    rgb.pixels = out.rgba.data();
+    rgb.rowBytes = out.width * 4;
+    if (avifImageYUVToRGB(frame, &rgb) != AVIF_RESULT_OK) return std::nullopt;
+    out.hasAlpha = frame->alphaPlane != nullptr;
+    out.format = "AVIF";
+    out.decoder = std::string("libavif ") + avifVersion() + " (dav1d)";
+    return out;
+}
+
 // --- WIC (OS decoder) --------------------------------------------------------
 std::optional<Image> decode_wic(const uint8_t* d, size_t n, const char* label, uint32_t max_dimension) {
     auto w = castlemist::wic::decode(d, n, max_dimension);
@@ -231,13 +292,30 @@ bool is_webp(const uint8_t* d, size_t n) {
     return n >= 12 && std::memcmp(d, "RIFF", 4) == 0 && std::memcmp(d + 8, "WEBP", 4) == 0;
 }
 
+bool is_avif(const uint8_t* d, size_t n) {
+    if (!d || n < 16 || std::memcmp(d + 4, "ftyp", 4) != 0) return false;
+    const avifROData data{d, n};
+    return avifPeekCompatibleFileType(&data) != AVIF_FALSE;
+}
+
+bool avif_size(const uint8_t* d, size_t n, uint32_t& width, uint32_t& height, bool* too_large) {
+    auto decoder = parse_avif(d, n, std::nullopt, too_large);
+    if (!decoder) return false;
+    width = decoder->image->width;
+    height = decoder->image->height;
+    return width && height;
+}
+
 bool is_image(const uint8_t* d, size_t n) {
     if (!d || n < 8) return false;
-    return is_png(d, n) || is_jpeg(d, n) || is_webp(d, n) || is_bmp(d, n) || is_gif(d, n);
+    return is_png(d, n) || is_jpeg(d, n) || is_webp(d, n) || is_bmp(d, n) || is_gif(d, n) ||
+           is_avif(d, n);
 }
 
 std::optional<Image> decode(const uint8_t* d, size_t n, uint32_t max_dimension) {
     if (!d || n < 8) return std::nullopt;
+
+    if (is_avif(d, n)) return decode_avif(d, n, max_dimension);
 
     // WebP: only libwebp can do this (WIC needs an optional OS codec pack, stb
     // has no WebP support at all), so there's nothing to fall back to.
@@ -263,7 +341,8 @@ std::optional<Image> decode(const uint8_t* d, size_t n, uint32_t max_dimension) 
 
 std::string decoder_versions() {
     return std::string("JPEG: libjpeg-turbo ") + LIBJPEG_TURBO_VERSION +
-           "  |  WebP: libwebp 1.6.0  |  PNG/BMP/GIF: WIC  |  fallback: stb_image";
+           "  |  WebP: libwebp 1.6.0  |  AVIF: libavif " + avifVersion() +
+           " (dav1d)  |  PNG/BMP/GIF: WIC  |  fallback: stb_image";
 }
 
 } // namespace castlemist::img

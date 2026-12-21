@@ -66,6 +66,7 @@ struct VrchatOptions {
     std::string blender_exe;  // empty: find_blender(); none found -> .glb only
     std::string script;       // empty: the configured or bundled castlemist_vrchat.py
     bool save_blend = true;   // false: no .blend beside the .fbx (an export into a Unity project)
+    const std::atomic<bool>* cancel = nullptr;  // stop Blender when closing the app
 };
 
 struct VrchatReport {

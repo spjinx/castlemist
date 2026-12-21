@@ -379,6 +379,7 @@ std::string web_hex_dump(const uint8_t* d, size_t n, size_t limit) {
 
 bool probe_image_size(const uint8_t* d, size_t n, uint32_t& width, uint32_t& height) {
     width = height = 0;
+    if (img::is_avif(d, n)) return img::avif_size(d, n, width, height);
     auto be16 = [&](size_t at) { return uint32_t(d[at]) << 8 | d[at + 1]; };
     auto be32 = [&](size_t at) { return be16(at) << 16 | be16(at + 2); };
     auto le16 = [&](size_t at) { return uint32_t(d[at]) | uint32_t(d[at + 1]) << 8; };
@@ -425,11 +426,15 @@ bool probe_image_size(const uint8_t* d, size_t n, uint32_t& width, uint32_t& hei
 
 bool web_decode_image(const uint8_t* d, size_t n, ImagePixels& out, std::string& why) {
     uint32_t w = 0, h = 0;
-    if (!probe_image_size(d, n, w, h)) {
-        why = "the image header does not say its size";
+    const bool avif = img::is_avif(d, n);
+    bool too_large = false;
+    const bool sized = avif ? img::avif_size(d, n, w, h, &too_large) : probe_image_size(d, n, w, h);
+    if (!sized) {
+        why = too_large ? "the image is too large to decode" : "the image header does not say its size";
         return false;
     }
-    if (w > kMaxWebImageDimension || h > kMaxWebImageDimension) {
+    if (w > kMaxWebImageDimension || h > kMaxWebImageDimension ||
+        (avif && uint64_t(w) * h > img::kMaxAvifPixels)) {
         why = "the image declares " + std::to_string(w) + " × " + std::to_string(h) + " pixels, more than this viewer decodes";
         return false;
     }
@@ -446,14 +451,8 @@ bool web_decode_image(const uint8_t* d, size_t n, ImagePixels& out, std::string&
 }
 
 TextLang pak_text_lang(web::PakKind kind) {
-    switch (kind) {
-        case web::PakKind::JavaScript: return TextLang::JavaScript;
-        case web::PakKind::Css: return TextLang::Css;
-        case web::PakKind::Json: return TextLang::Json;
-        case web::PakKind::Html:
-        case web::PakKind::Svg: return TextLang::Markup;
-        default: return TextLang::Plain;
-    }
+    if (!web::pak_kind_is_text(kind)) return TextLang::Plain;
+    return text_language(static_cast<core::TextKind>(kind));
 }
 
 // ----------------------------------------------------------------- bridge --

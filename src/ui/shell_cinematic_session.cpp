@@ -263,7 +263,10 @@ struct CinematicSession::Impl : std::enable_shared_from_this<CinematicSession::I
         });
     }
 
-    void job_play(uint64_t g, uint64_t p, uint32_t voiceId) {
+    /// The player's playback generation now (0 with no player to ask).
+    uint64_t player_generation() const { return env.player.generation ? env.player.generation() : 0; }
+
+    void job_play(uint64_t g, uint64_t p, uint32_t voiceId, uint64_t pg) {
         if (stale(g) || play.load() != p) return;
         std::string codec, why;
         bool ok = ensure_source();
@@ -278,11 +281,14 @@ struct CinematicSession::Impl : std::enable_shared_from_this<CinematicSession::I
         }
         if (stale(g) || play.load() != p) return;
         if (ok && muted.load()) std::fill(pcm->samples.begin(), pcm->samples.end(), int16_t{0});
-        post(g, [this, p, ok, why, codec, pcm](CinematicState& s) {
+        post(g, [this, p, ok, why, codec, pcm, pg](CinematicState& s) {
             if (play.load() != p) return;
             CinePlayback& b = s.playback;
             b.loading = false;
             ++b.serial;
+            // The entry it was asked for was replaced since (a selection, a loose file,
+            // another archive): the player is the new entry's now, and stays so.
+            if (player_generation() != pg) return;
             if (!ok) {
                 b.error = why;
                 return;
@@ -370,6 +376,7 @@ void CinematicSession::play_voice(uint32_t voiceId, const std::string& label) {
     i.release_clip();
     const uint64_t g = i.gen.load();
     const uint64_t p = ++i.play;
+    const uint64_t pg = i.player_generation();
     CinePlayback& b = i.state.playback;
     const uint64_t serial = b.serial + 1;
     b = CinePlayback{};
@@ -378,7 +385,7 @@ void CinematicSession::play_voice(uint32_t voiceId, const std::string& label) {
     b.voiceId = voiceId;
     b.label = label;
     ++i.state.serial;
-    i.submit([impl = impl_, g, p, voiceId] { impl->job_play(g, p, voiceId); },
+    i.submit([impl = impl_, g, p, voiceId, pg] { impl->job_play(g, p, voiceId, pg); },
              [impl = impl_, g, p](const std::string& why) {
                  impl->post(g, [impl, p, why](CinematicState& s) {
                      if (impl->play.load() != p) return;
@@ -432,6 +439,7 @@ CinematicSession::Env cinematic_session_env(const std::string& datPath, uint32_t
     env.player.playing = [] { return castlemist::snd::is_playing(); };
     env.player.position = [] { return castlemist::snd::position_seconds(); };
     env.player.duration = [] { return castlemist::snd::duration_seconds(); };
+    env.player.generation = [] { return castlemist::snd::playback_generation(); };
     return env;
 }
 

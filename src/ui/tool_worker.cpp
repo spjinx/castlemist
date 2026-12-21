@@ -27,6 +27,7 @@ struct ToolWorker::State {
     };
     std::mutex m;
     std::condition_variable cv;
+    std::condition_variable idle;
     std::deque<Item> queue;
     std::deque<Done> done;
     HWND wnd = nullptr;   // null once the ToolWorker is gone
@@ -37,6 +38,7 @@ struct ToolWorker::State {
     void finish(Done d) {
         std::lock_guard<std::mutex> lock(m);
         --active;
+        if (!active && queue.empty()) idle.notify_all();
         if (!wnd) return;   // d is destroyed here, unrun
         if (d) done.push_back(std::move(d));
         PostMessageW(wnd, WM_APP_TOOL_DONE, 0, 0);   // also when d is empty: pending() changed
@@ -147,6 +149,11 @@ void ToolWorker::kill_timer(UINT_PTR id) {
 int ToolWorker::pending() const {
     std::lock_guard<std::mutex> lock(state_->m);
     return static_cast<int>(state_->queue.size()) + state_->active;
+}
+
+void ToolWorker::wait_idle() {
+    std::unique_lock<std::mutex> lock(state_->m);
+    state_->idle.wait(lock, [&] { return !state_->active && state_->queue.empty(); });
 }
 
 // One result at a time, each outside the lock: a Done may post new work, and may

@@ -1,21 +1,20 @@
-# The Unity packages as Package Manager tarballs (2026-12-19, Unity onboarding U2):
+# The Unity packages as Package Manager tarballs and VPM (VCC / ALCOM) zips (2026-12-19, Unity onboarding U2;
+# v0.6.1: VPM zips, one script for both):
 #
 #   cmake --build --preset release --target unity_packages
 #
-# writes <build>/unity/com.castlemist.unity-<version>.tgz and com.castlemist.avatar-<version>.tgz
-# (UnityPackage.cmake). The release zip carries them in tools/unity/ beside the folders, which still work when
-# copied into Assets. Not part of the default build.
-set(_cm_unity_out "${CMAKE_BINARY_DIR}/unity")
-set(_cm_unity_cmds)
-foreach (_cm_pkg Castlemist CastlemistAvatar)
-    list(APPEND _cm_unity_cmds
-        COMMAND "${CMAKE_COMMAND}" "-DSRC=${PROJECT_SOURCE_DIR}/tools/unity/${_cm_pkg}" "-DOUT_DIR=${_cm_unity_out}"
-                "-DVERSION=${PROJECT_VERSION}" -P "${PROJECT_SOURCE_DIR}/cmake/UnityPackage.cmake")
-endforeach()
-add_custom_target(unity_packages
-    COMMAND "${CMAKE_COMMAND}" -E make_directory "${_cm_unity_out}"
-    ${_cm_unity_cmds}
-    COMMENT "Unity Package Manager tarballs in ${_cm_unity_out}"
-    VERBATIM)
-unset(_cm_unity_cmds)
-unset(_cm_unity_out)
+# writes <build>/unity/com.castlemist.unity-<version>.tgz and .zip, and the same for com.castlemist.avatar
+# (tools/unity/make_vpm.py --no-listing). The release zip carries the tarballs in tools/unity/ beside the folders,
+# which still work when copied into Assets; the VPM zips are uploaded to the GitHub release by hand. The VPM listing
+# (docs/vpm.json) is updated by running make_vpm.py without --no-listing at release time. Not part of the default
+# build; skipped without a Python 3 interpreter.
+find_package(Python3 COMPONENTS Interpreter QUIET)
+if (Python3_Interpreter_FOUND)
+    add_custom_target(unity_packages
+        COMMAND "${Python3_EXECUTABLE}" "${PROJECT_SOURCE_DIR}/tools/unity/make_vpm.py"
+                --out "${CMAKE_BINARY_DIR}/unity" --version "${PROJECT_VERSION}" --no-listing
+        COMMENT "Unity Package Manager tarballs and VPM zips in ${CMAKE_BINARY_DIR}/unity"
+        VERBATIM)
+else()
+    message(STATUS "unity_packages: no Python 3 interpreter, target not added")
+endif()

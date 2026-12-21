@@ -20,6 +20,9 @@ namespace castlemist::ui {
 // path for Data Status. Every caller that checks for an index then sees none.
 void reject_open_index() {
     g_app->rejected_index_path = castlemist::db::path();
+    // A temporary close for publication has no rejection reason.
+    g_app->rejected_index_reason.clear();
+    castlemist::db::usable_for_archive(&g_app->rejected_index_reason);
     castlemist::db::close();
     g_app->index_loaded = false;
     g_app->index_meta.clear();
@@ -189,6 +192,7 @@ void finish_open_index(HWND hwnd, bool silent) {
         return;
     }
     g_app->rejected_index_path.clear();
+    g_app->rejected_index_reason.clear();
     // The entry on show gains its index sections (sizes, chunks, texture mip levels).
     refresh_entry_info();
     // Review R20 #12: "stamped complete" is what the file says about itself; only

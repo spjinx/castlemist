@@ -13,6 +13,7 @@
 #include "detail/app_state.h"
 #include "detail/index_build.h"
 #include "detail/setup_locations.h"
+#include "detail/unity_export.h"
 #include "detail/map_window.h"
 #include "detail/map_window_loader.h"
 
@@ -623,6 +624,53 @@ int run(HINSTANCE hInstance, int cmd_show) {
                 castlemist::render::set_show_skeleton(false); // isolate the MESH
                 castlemist::render::set_animation(-1);
                 castlemist::render::save_screenshot(dump_path("shot_bind.bmp").c_str());
+                // Debug: GW2_COLORBY=1 shoots the colour-by debug view in Shader mode with
+                // the shaders' Time pinned to 0 s: two ordinary shots first
+                // (shot_colorby_shading_a/b.bmp, which must match each other), one per mode
+                // (shot_colorby_submesh/material/island.bmp), the island mode with the LOD
+                // row (shot_colorby_row_island.bmp), then off again (shot_colorby_off.bmp,
+                // which must match shot_colorby_shading_a.bmp byte for byte). Each mode's
+                // legend, as the shell asks for it (kColorByLegendRows), alone and with the
+                // LOD row, goes to colorby.txt. Before shot_shader.bmp, which scripts wait for.
+                if (std::getenv("GW2_COLORBY")) {
+                    namespace r = castlemist::render;
+                    r::set_mode(r::RenderMode::GameShader);
+                    r::set_time_pin(0.0f);
+                    r::save_screenshot(dump_path("shot_colorby_shading_a.bmp").c_str());
+                    r::save_screenshot(dump_path("shot_colorby_shading_b.bmp").c_str());
+                    FILE* lg = std::fopen(dump_path("colorby.txt").c_str(), "w");
+                    const struct {
+                        r::ColorBy by;
+                        const char* name;
+                    } modes[] = {{r::ColorBy::Submesh, "submesh"}, {r::ColorBy::Material, "material"},
+                                 {r::ColorBy::UvIsland, "island"}};
+                    auto legend = [&](const char* name, const char* where) {
+                        if (!lg) return;
+                        const std::vector<r::ColorByRow> rows = r::color_by_legend(r::kColorByLegendRows);
+                        std::fprintf(lg, "== %s, %s (%zu rows)\n", name, where, rows.size());
+                        for (const r::ColorByRow& row : rows) {
+                            if (row.swatch)
+                                std::fprintf(lg, "%5u #%02x%02x%02x %s\n", row.index, row.r, row.g, row.b, row.name.c_str());
+                            else
+                                std::fprintf(lg, "              %s\n", row.name.c_str());
+                        }
+                    };
+                    for (const auto& m : modes) {
+                        r::set_color_by(m.by);
+                        r::save_screenshot(dump_path((std::string("shot_colorby_") + m.name + ".bmp").c_str()).c_str());
+                        legend(m.name, "shown level");
+                        r::set_lod_side_by_side(true);
+                        if (m.by == r::ColorBy::UvIsland)
+                            r::save_screenshot(dump_path("shot_colorby_row_island.bmp").c_str());
+                        legend(m.name, "LOD row");
+                        r::set_lod_side_by_side(false);
+                    }
+                    r::set_color_by(r::ColorBy::Off);
+                    r::save_screenshot(dump_path("shot_colorby_off.bmp").c_str());
+                    if (lg) std::fclose(lg);
+                    r::set_time_pin(-1.0f);
+                    r::set_mode(g_app->model_mode);
+                }
                 // Debug: GW2_GAMESHOT=1 also draws the entry on the "Game 1:1" bgfx
                 // surface (same GW2_ORBIT) and writes shot_game11.bmp.
                 if (std::getenv("GW2_GAMESHOT") && g_app->hwnd_model_bgfx &&
@@ -1207,6 +1255,10 @@ void startup_autoload(HWND hwnd, bool mapwin_hook) {
 }
 
 int shutdown_tail(int exit_code) {
+    // Even the forced exit below must not interrupt replacements between the
+    // first file move and the marker update. No UI callbacks are needed here.
+    cancel_unity_export();
+    wait_unity_export();
     // The guess worker was stopped and joined in WM_DESTROY; again here (a no-op
     // then) so no return path below can reach static teardown with it running.
     stop_name_guesses();
@@ -1233,7 +1285,8 @@ int shutdown_tail(int exit_code) {
     }
     const bool workers_done = map_workers_done && setup_workers_done && shared_jobs_done;
     // A world or skybox export is cancelled (WM_CLOSE asked first) and given a
-    // moment to stop, one deadline for both; a world export still inside
+    // moment to stop. Unity worlds wait through their marker update even
+    // past this deadline. An ordinary world export still inside
     // load_world or Blender's last file cannot be, so the process ends below
     // without CRT teardown, which also closes Blender's kill-on-close job
     // (review I5). A skybox export stops at its next file or wait for a held

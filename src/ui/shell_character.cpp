@@ -32,6 +32,7 @@
 #include "castlemist/ripper/character_export.h"
 #include "castlemist/ripper/face_morphs.h"
 #include "castlemist/ripper/look.h"
+#include "castlemist/ripper/thumbnail.h"
 #include "castlemist/ripper/vrchat.h"
 #include "castlemist/ui/model_surface.h"
 #include "castlemist/ui/shell_tools.h"
@@ -902,6 +903,9 @@ void RipperTool::load_preview() {
                        rp::AssemblyReport report;
                        try {
                            report = rp::assemble_character_model(manifest, dat, *model, opt);
+                           // The view draws no emissive textures: the glow (colour, intensity) goes onto the
+                           // diffuse here, so its slider shows. The exports keep it apart.
+                           rp::glow_into_diffuse(*model);
                            fit_model_bounds(*model);   // an assembled model comes without its bounds
                        } catch (const std::exception& e) {
                            report.ok = false;

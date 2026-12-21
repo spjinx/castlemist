@@ -68,7 +68,9 @@ const std::string& last_status() { return kUnavailable; }
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <map>
+#include <memory>
 #include <set>
 #include <span>
 #include <vector>
@@ -83,6 +85,7 @@ const std::string& last_status() { return kUnavailable; }
 #include "castlemist/extract/entry_extractor.h"
 #include "castlemist/extract/material_edit.h"
 #include "castlemist/extract/model_lod_view.h"
+#include "castlemist/format/dds.h"
 #include "castlemist/format/struct_template.h"
 #include "castlemist/native/cmp_decompress_method0.hpp"
 #include "castlemist/native/granny_clips.hpp"
@@ -96,6 +99,7 @@ const std::string& last_status() { return kUnavailable; }
 #include "gr_fvf.h"
 #include "gr_token.h"
 #include "gw2bgfx_order.h"
+#include "gw2bgfx_trace.h"
 #include "gw2bgfx_uniforms.h"
 #include "reversed_twins.h"
 
@@ -240,6 +244,9 @@ struct Draw {
     std::vector<int16_t> vsClip, psClip;
     /// @}
 
+    /// The geoset this draw came from (its index in the MODL's geoset list), for
+    /// the CASTLEMIST_BGFX_TRACE dump.
+    uint32_t meshIndex = 0;
     /// This geoset's MODL material index -- the same numbering
     /// ModelMaterialCPU::index uses, so bake_model_textures() can group draws
     /// by material and write results back into the right exporter slot.
@@ -488,9 +495,48 @@ struct State {
     /// anything else is reported and ignored. Here, < 0 = not pinned: the wall clock.
     float pinnedTime = -1.0f;
 
+    /// CASTLEMIST_BGFX_TRACE=<name>: a one-frame dump of the Game 1:1 draws, appended to
+    /// <name> in the temp folder (a value that is not a plain file name gets the default
+    /// name; gw2bgfx_trace.h). Opened by set_model() (and by a resize), closed once render() has
+    /// written one frame, so a load leaves its texture and selection lines followed by
+    /// the first frame's submits. Null when the variable is unset (see openTrace for the cost).
+    std::unique_ptr<std::FILE, decltype(&std::fclose)> trace{nullptr, &std::fclose};
+
     std::string status;
 };
 State g;
+
+// The draw trace, after upstream castlemist 3f7674e (Ridwan Hidayatullah, MIT):
+// shader pair, state, texture sources, sampler flags and uniform values of one
+// frame, so a Game 1:1 draw can be read against the client's. GW2BGFX_TRACE
+// tests the file before it evaluates its arguments, so with the variable unset
+// a call costs one pointer test. Not literally free: the variable is read at each
+// load and resize, and a draw keeps its mesh index and sampler sources either way.
+void openTrace() {
+    if (g.trace) return;
+    const wchar_t* value = _wgetenv(L"CASTLEMIST_BGFX_TRACE");
+    if (!value || !*value) return;
+    // The variable only turns the trace on; the file is always in the temp folder
+    // (gw2bgfx_trace.h), so the environment cannot aim the append anywhere else.
+    std::error_code ec;
+    const std::filesystem::path dir = std::filesystem::temp_directory_path(ec);
+    if (ec) return;
+    const std::filesystem::path path = dir / castlemist::render::gw2bgfx_trace_filename(value);
+    g.trace.reset(_wfopen(path.c_str(), L"a"));
+}
+
+[[gnu::format(gnu_printf, 1, 2)]] void traceWrite(const char* format, ...) {
+    va_list args;
+    va_start(args, format);
+    std::vfprintf(g.trace.get(), format, args);
+    va_end(args);
+    std::fflush(g.trace.get());   // one frame of lines: kept even if the process is killed before it closes
+}
+
+#define GW2BGFX_TRACE(...)                    \
+    do {                                      \
+        if (g.trace) traceWrite(__VA_ARGS__); \
+    } while (0)
 
 std::vector<uint8_t> decomp(Gw2Dat& dat, uint32_t idx) {
     const MftData& e = dat.mft_data_list[idx];
@@ -547,6 +593,7 @@ void setUniformValue(bgfx::UniformHandle h, const BgfxBlobUniform& u, const std:
 }
 
 void destroyDraws() {
+    g.trace.reset();
     for (Draw& d : g.draws) {
         if (bgfx::isValid(d.vb)) bgfx::destroy(d.vb);
         if (bgfx::isValid(d.ib)) bgfx::destroy(d.ib);
@@ -911,6 +958,16 @@ void set_atlas_textures(const ModelTextureCPU* diffuse, const ModelTextureCPU* n
 bool set_model(Gw2Dat& dat, uint32_t mft_index, std::string& error) {
     if (!g.inited) { error = "bgfx surface not initialised"; return false; }
     destroyDraws();
+    openTrace();
+    // A load that fails (any return false, or a throw) closes the trace again; only a
+    // load that succeeds leaves it open for render() to finish and close.
+    struct CloseTraceUnlessLoaded {
+        bool loaded = false;
+        ~CloseTraceUnlessLoaded() {
+            if (!loaded) g.trace.reset();
+        }
+    } traceGuard;
+    GW2BGFX_TRACE("model MFT row %u\n", mft_index);
 
     auto tplPtr = castlemist::tpl::get_or_auto_load();
     if (!tplPtr) {
@@ -1062,12 +1119,69 @@ bool set_model(Gw2Dat& dat, uint32_t mft_index, std::string& error) {
                 std::vector<uint8_t> bytes = decomp(dat, (uint32_t)row);
                 // A plain DDS in the archive -- the material cubemaps (Twilight's
                 // 221582/221585 are DXT1 cubes) ship this way, not as ATEX.
-                // bimg parses the container, cube faces and mips included.
+                //
+                // An uncompressed 32-bit 2D one is copied to RGBA8 here, its stored
+                // mips first: bimg takes an X8R8G8B8 / X8B8G8R8 file (DDPF_RGB without
+                // DDPF_ALPHAPIXELS) as BGRA8, so its padding byte would reach the shader
+                // as alpha. dds::parse_texture_2d decides opacity from the flags, as the
+                // format says (upstream castlemist 3f7674e). Aurene's Fang's 1200316
+                // (meshes 1 and 3) is such a file, but its padding bytes are all 255 in
+                // the 2026-12 archive: its frame is the same either way.
                 if (bytes.size() >= 4 && std::memcmp(bytes.data(), "DDS ", 4) == 0) {
+                    if (const std::optional<castlemist::dds::DdsTexture2D> dds =
+                            castlemist::dds::parse_texture_2d(bytes.data(), bytes.size());
+                        dds && !dds->block_compressed) {
+                        const int w = (int)dds->info.width, ht = (int)dds->info.height;
+                        h = bgfx::createTexture2D((uint16_t)w, (uint16_t)ht, true, 1, bgfx::TextureFormat::RGBA8,
+                                                  BGFX_SAMPLER_MIN_ANISOTROPIC | BGFX_SAMPLER_MAG_ANISOTROPIC |
+                                                      (dds->srgb ? BGFX_TEXTURE_SRGB : 0));
+                        if (bgfx::isValid(h)) {
+                            // The file's own mips, then box halves past where the chain stops,
+                            // as the ATEX path below.
+                            std::vector<uint8_t> prev;
+                            int prevW = 0, prevH = 0, pw = w, ph = ht;
+                            for (uint8_t lvl = 0;; ++lvl) {
+                                std::vector<uint8_t> cur = castlemist::dds::rgba8_mip(bytes.data(), bytes.size(), *dds, lvl);
+                                if (cur.empty()) cur = boxHalve(prev, prevW, prevH);   // level 0 is always stored
+                                bgfx::updateTexture2D(h, 0, lvl, 0, 0, (uint16_t)pw, (uint16_t)ph,
+                                                      bgfx::copy(cur.data(), (uint32_t)cur.size()));
+                                if (pw == 1 && ph == 1) break;
+                                prev = std::move(cur);
+                                prevW = pw;
+                                prevH = ph;
+                                pw = pw > 1 ? pw >> 1 : 1;
+                                ph = ph > 1 ? ph >> 1 : 1;
+                            }
+                        }
+                        if (g.trace) {
+                            // The fourth byte as stored in the top level: what bimg handed the
+                            // shader as alpha before, and what force_opaque now replaces.
+                            const castlemist::dds::DdsMip& m0 = dds->mips.front();
+                            int lo = 255, hi = 0;
+                            for (uint32_t y = 0; y < m0.height; ++y)
+                                for (uint32_t x = 0; x < m0.width; ++x) {
+                                    const int a = bytes[m0.offset + y * m0.row_pitch + x * 4 + 3];
+                                    lo = std::min(lo, a);
+                                    hi = std::max(hi, a);
+                                }
+                            traceWrite("  texture file %u row %zu DDS %ux%u stored mips %zu pixel flags 0x%X alpha mask 0x%X"
+                                       " fourth byte %d..%d -> RGBA8%s%s%s\n",
+                                       fileId, row, dds->info.width, dds->info.height, dds->mips.size(), dds->pixel_flags,
+                                       dds->alpha_mask, lo, hi, dds->force_opaque ? ", opaque (X8)" : ", stored alpha",
+                                       dds->srgb ? ", sRGB" : "", bgfx::isValid(h) ? "" : " -- upload failed, white stand-in");
+                        }
+                        if (!bgfx::isValid(h)) h = g.texWhite;
+                        g.texByFileId[fileId] = h;
+                        return h;
+                    }
                     bgfx::TextureInfo info{};
                     h = bgfx::createTexture(bgfx::copy(bytes.data(), (uint32_t)bytes.size()),
                                             BGFX_SAMPLER_MIN_ANISOTROPIC | BGFX_SAMPLER_MAG_ANISOTROPIC, 0, &info);
                     if (bgfx::isValid(h) && info.cubeMap) g.cubeTextures.insert(h.idx);
+                    GW2BGFX_TRACE("  texture file %u row %zu DDS via bimg %ux%u%s mips %u format %d%s\n", fileId, row,
+                                  (unsigned)info.width, (unsigned)info.height, info.cubeMap ? " cube" : "",
+                                  (unsigned)info.numMips, (int)info.format,
+                                  bgfx::isValid(h) ? "" : " -- upload failed, white stand-in");
                     if (!bgfx::isValid(h)) h = g.texWhite;
                     g.texByFileId[fileId] = h;
                     return h;
@@ -1105,9 +1219,19 @@ bool set_model(Gw2Dat& dat, uint32_t mft_index, std::string& error) {
                         }
                     }
                 }
-            } catch (const std::exception&) { /* fall through to the stand-in */ }
+                GW2BGFX_TRACE("  texture file %u row %zu ATEX %s %dx%d stored mips %zu -> RGBA8\n", fileId, row,
+                              t.fmt_name.c_str(), im.width, im.height, t.mips.size());
+            } catch (const std::exception& e) {
+                // Falls through to the stand-in.
+                GW2BGFX_TRACE("  texture file %u row %zu failed: %s\n", fileId, row, e.what());
+            }
+        } else {
+            GW2BGFX_TRACE("  texture file %u has no archive entry\n", fileId);
         }
-        if (!bgfx::isValid(h)) h = g.texWhite;
+        if (!bgfx::isValid(h)) {
+            GW2BGFX_TRACE("  texture file %u uses the white stand-in\n", fileId);
+            h = g.texWhite;
+        }
         g.texByFileId[fileId] = h;
         return h;
     };
@@ -1129,6 +1253,8 @@ bool set_model(Gw2Dat& dat, uint32_t mft_index, std::string& error) {
                                                       bgfx::TextureFormat::RGBA8,
                                                       BGFX_SAMPLER_MIN_ANISOTROPIC | BGFX_SAMPLER_MAG_ANISOTROPIC);
         if (bgfx::isValid(h)) uploadWithMips(h, *src);
+        GW2BGFX_TRACE("  texture %s = composite atlas stand-in %dx%d (fileId %u)%s\n", role.c_str(), src->width,
+                      src->height, src->fileId, bgfx::isValid(h) ? "" : " -- upload failed");
         g.texByFileId[key] = h;
         return h;
     };
@@ -1150,15 +1276,19 @@ bool set_model(Gw2Dat& dat, uint32_t mft_index, std::string& error) {
 
     for (size_t gi = 0; gi < geosets.size(); ++gi) {
         const mdl::GeosetRaw& gs = geosets[gi];
-        if (gs.vertexBytes.empty() || gs.indices.empty()) { ++skipped; continue; }
+        auto skip = [&](const char* why) {
+            ++skipped;
+            GW2BGFX_TRACE(" mesh %zu material %u skipped: %s\n", gi, gs.materialIndex, why);
+        };
+        if (gs.vertexBytes.empty() || gs.indices.empty()) { skip("empty geometry"); continue; }
 
         bgfx::VertexLayout layout = grFvfBuildVertexLayout(gs.fvf);
-        if (!grFvfStrideMatches(gs.fvf, layout)) { ++skipped; continue; }
+        if (!grFvfStrideMatches(gs.fvf, layout)) { skip("vertex stride mismatch"); continue; }
 
         const mdl::Material* mat = nullptr;
         for (const auto& m : model.materials)
             if (m.index == gs.materialIndex) { mat = &m; break; }
-        if (!mat) { ++skipped; continue; }
+        if (!mat) { skip("material missing"); continue; }
 
         auto ai = amatByMaterial.find(gs.materialIndex);
         if (ai == amatByMaterial.end()) {
@@ -1175,9 +1305,12 @@ bool set_model(Gw2Dat& dat, uint32_t mft_index, std::string& error) {
             ai = amatByMaterial.emplace(gs.materialIndex, std::move(pkg)).first;
         }
         const AmatPackage& pkg = ai->second;
-        if (!pkg.ok()) { ++skipped; continue; }
+        if (!pkg.ok()) { skip(pkg.error.c_str()); continue; }
 
         const int tech = amatSelectTechnique(pkg, maxQuality);
+        GW2BGFX_TRACE(" mesh %zu material %u AMAT file %u technique %d requested token 0x%llX fvf 0x%X\n", gi,
+                      gs.materialIndex, (unsigned)mat->materialFile, tech, (unsigned long long)effectToken,
+                      (unsigned)gs.fvf);
 
         // Skinning needs BOTH halves of the vertex feed: `GR_FVF_WEIGHTS` (4 x
         // uint8 normalized) and `GR_FVF_GROUP` (4 x uint8 RAW slot indices).
@@ -1239,6 +1372,11 @@ bool set_model(Gw2Dat& dat, uint32_t mft_index, std::string& error) {
         for (const auto& [passIdx, sel] : amatSelectPasses(pkg, tech, effectToken, variant)) {
             const AmatShaderBinary& vsBin = pkg.shaders[sel.vertexShaderIndex].dx11Shader;
             const AmatShaderBinary& psBin = pkg.shaders[sel.pixelShaderIndex].dx11Shader;
+            GW2BGFX_TRACE("  pass %u effect token 0x%llX%s VS %u PS %u variant %u pass flags 0x%X render state 0x%016llX\n",
+                          passIdx, (unsigned long long)sel.effect->token,
+                          sel.matchedMaterialToken ? "" : " (fallback)", sel.vertexShaderIndex,
+                          sel.pixelShaderIndex, sel.variant, sel.effect->shaderPassFlags,
+                          (unsigned long long)sel.effect->renderState);
 
             // Every uniform the pair declares gets its host handle first (reserveUniform):
             // a load that runs out stops here, before bgfx parses a shader into an invalid one.
@@ -1265,21 +1403,33 @@ bool set_model(Gw2Dat& dat, uint32_t mft_index, std::string& error) {
             if (bgfx::isValid(vsh) && bgfx::isValid(fsh)) d.program = bgfx::createProgram(vsh, fsh, false);
             if (bgfx::isValid(vsh)) bgfx::destroy(vsh);
             if (bgfx::isValid(fsh)) bgfx::destroy(fsh);
-            if (!bgfx::isValid(d.program)) { ++brokenPasses; continue; }
+            if (!bgfx::isValid(d.program)) {
+                GW2BGFX_TRACE("  pass %u not built: shader or program creation failed\n", passIdx);
+                ++brokenPasses;
+                continue;
+            }
 
             // Which registers the pixel shader declares as cubes -- read from its
             // DXBC, since GW2's blobs leave the uniform texInfo at 0.
             const auto psDims = dxbcResourceDimensions(psBin.data);
             for (const auto& s : psBin.samplers) {
                 bgfx::TextureHandle h = BGFX_INVALID_HANDLE;
+                // What feeds the slot, for the trace: the material's file, or which engine stand-in.
+                const char* source = "white 2D stand-in";
+                uint32_t fileId = 0;
                 if (s.textureIndex < mat->textures.size()) {
                     const auto& mt = mat->textures[s.textureIndex];
-                    if (mt.fileId == 0) h = atlasTexture(mt.token);
+                    fileId = mt.fileId;
+                    source = "material";
+                    if (mt.fileId == 0) {
+                        h = atlasTexture(mt.token);
+                        if (bgfx::isValid(h)) source = "composite atlas";
+                    }
                     if (!bgfx::isValid(h)) h = loadTexture(mt.fileId);
                 }
-                else if (s.textureIndex == 35)             h = g.texFarDepth;   // scene depth / stipple
-                else if (s.textureSlot == 13)              h = g.texCube;
-                else if (s.textureSlot == 14)              h = g.texLightBuf; // gSs14: see texLightBuf's own doc comment
+                else if (s.textureIndex == 35)             h = g.texFarDepth, source = "far depth R32F";   // scene depth / stipple
+                else if (s.textureSlot == 13)              h = g.texCube, source = "grey cube stand-in";
+                else if (s.textureSlot == 14)              h = g.texLightBuf, source = "light buffer stand-in"; // gSs14: see texLightBuf's own doc comment
                 else                                       h = g.texWhite;
                 // Match the view to what the shader declares at this register: a
                 // TextureCube slot only ever gets a cube (the stand-in grey cube
@@ -1290,8 +1440,22 @@ bool set_model(Gw2Dat& dat, uint32_t mft_index, std::string& error) {
                 const bool slotIsCube = dim != psDims.end() && dim->second == kDxbcTextureCube;
                 const bool slotIsFlat = dim != psDims.end() && dim->second != kDxbcTextureCube;
                 const bool texIsCube = h.idx == g.texCube.idx || g.cubeTextures.count(h.idx) != 0;
-                if (slotIsCube && !texIsCube) h = g.texCube;
-                else if (slotIsFlat && texIsCube) h = g.texWhite;
+                if (slotIsCube && !texIsCube) h = g.texCube, source = "grey cube stand-in (cube slot)";
+                else if (slotIsFlat && texIsCube) h = g.texWhite, source = "white 2D stand-in (2D slot)";
+                if (g.trace) {
+                    const bool stand = h.idx == g.texWhite.idx || h.idx == g.texCube.idx ||
+                                       h.idx == g.texLightBuf.idx || h.idx == g.texFarDepth.idx;
+                    const uint32_t amatFlags =
+                        s.stateIndex < pkg.samplerStates.size() ? pkg.samplerStates[s.stateIndex] : 0;
+                    // Every texture made from a file samples anisotropic (the bgfx creation
+                    // flags); the 1x1 engine stand-ins keep bgfx's default, 0.
+                    traceWrite("  PS slot %u texture index %u %s%s file %u%s sampler 0x%X AMAT sampler state %u = 0x%X\n",
+                               (unsigned)s.textureSlot, (unsigned)s.textureIndex, source,
+                               std::strcmp(source, "material") == 0 && h.idx == g.texWhite.idx ? " (failed: white)" : "",
+                               fileId, g.cubeTextures.count(h.idx) ? " cube" : "",
+                               stand ? 0u : (unsigned)(BGFX_SAMPLER_MIN_ANISOTROPIC | BGFX_SAMPLER_MAG_ANISOTROPIC),
+                               (unsigned)s.stateIndex, amatFlags);
+                }
                 d.textures.emplace_back((uint8_t)s.textureSlot, h);
             }
 
@@ -1399,6 +1563,7 @@ bool set_model(Gw2Dat& dat, uint32_t mft_index, std::string& error) {
             if (skinned) { d.boneSlots = boneSlots; ++g.skinnedDraws; }
             else if (rigidBone >= 0) ++g.rigidDraws;
 
+            d.meshIndex = (uint32_t)gi;
             d.materialIndex = gs.materialIndex;
             d.passIndex = passIdx;
             d.vertexBytes = gs.vertexBytes;
@@ -1449,10 +1614,13 @@ bool set_model(Gw2Dat& dat, uint32_t mft_index, std::string& error) {
                 if (d.pairedIndexCount > 0 && d.pairedIndexCount + 3 <= d.indexCount)
                     d.ibSplit = bgfx::createIndexBuffer(bgfx::copy(indices.data(), (uint32_t)(indices.size() * 2)));
             }
+            GW2BGFX_TRACE("  pass %u draw state 0x%016llX two-sided 0x%016llX %u indices (%u in reversed pairs)%s%s\n",
+                          passIdx, (unsigned long long)d.state, (unsigned long long)d.stateTwoSided, d.indexCount,
+                          d.pairedIndexCount, skinned ? " skinned" : "", rigidBone >= 0 ? " rigid" : "");
             g.draws.push_back(std::move(d));
             drew = true;
         }
-        if (!drew) ++skipped;
+        if (!drew) skip("no pass built");
     }
 
     if (g.draws.empty()) {
@@ -1474,7 +1642,11 @@ bool set_model(Gw2Dat& dat, uint32_t mft_index, std::string& error) {
         const std::vector<bool> shown = castlemist::extract::lod_view_default_shown(flags);
         for (size_t i = 0; i < g.draws.size(); ++i) {
             g.draws[i].hidden = !shown[i];
-            if (g.draws[i].hidden) ++hiddenDraws;
+            if (g.draws[i].hidden) {
+                ++hiddenDraws;
+                GW2BGFX_TRACE(" mesh %u pass %u hidden: LOD stand-in (mesh flags 0x%X)\n", g.draws[i].meshIndex,
+                              g.draws[i].passIndex, g.draws[i].meshFlags);
+            }
         }
     }
     // The submission order, fixed now (gw2bgfx_order.h). Both cull variants of a draw share
@@ -1505,8 +1677,10 @@ bool set_model(Gw2Dat& dat, uint32_t mft_index, std::string& error) {
                          std::to_string(g.rigidDraws) + " rigid, " +
                          std::to_string(g.clips.size()) + " clips").c_str());
     g.status = buf;
+    GW2BGFX_TRACE(" loaded: %s\n", buf);
     if (!g.clipFaults.empty())   // e.g. "; 1 malformed clip(s): clip 0x... (bank 77): tg0.tt3.ori.data: ..."
         g.status += "; " + std::to_string(g.clipFaults.size()) + " malformed clip(s): " + g.clipFaults.front();
+    traceGuard.loaded = true;
     return true;
 }
 
@@ -1514,13 +1688,18 @@ void render() {
     if (!g.inited) return;
 
     if (g.sizeDirty) {
+        openTrace();   // a resize dumps its first frame too
         bgfx::reset((uint32_t)g.width, (uint32_t)g.height, kResetFlags);
         g.sizeDirty = false;
     }
     bgfx::setViewRect(0, 0, 0, uint16_t(g.width), uint16_t(g.height));
     bgfx::touch(0);
 
-    if (g.draws.empty()) { bgfx::frame(); return; }
+    if (g.draws.empty()) {
+        g.trace.reset();
+        bgfx::frame();
+        return;
+    }
 
     // The camera does not move: it sits back along -Z with a plain +Y up, and
     // the trackball turns the model instead (see State::rot). That is what
@@ -1541,6 +1720,8 @@ void render() {
     const float aspect = float(g.width) / float(g.height > 0 ? g.height : 1);
     bx::mtxProj(proj, 60.0f, aspect, zn, zf, bgfx::getCaps()->homogeneousDepth);
     bx::mtxMul(viewProj, view, proj);
+    GW2BGFX_TRACE(" frame viewport %dx%d near %g far %g two-sided %s time %s\n", g.width, g.height, zn, zf,
+                  g.forceTwoSided ? "forced" : "per material", g.pinnedTime >= 0.0f ? "pinned" : "wall clock");
 
     float worldView[16];
     bx::mtxMul(worldView, g.world, view);
@@ -1664,16 +1845,51 @@ void render() {
             std::memcpy(drawWorldViewT, worldViewT, sizeof drawWorldViewT);
         }
 
-        auto setAll = [&](const std::vector<BgfxBlobUniform>& list, const std::vector<int16_t>& clipCodes) {
+        if (g.trace) {
+            const bool split = g.forceTwoSided && d.pairedIndexCount > 0 && bgfx::isValid(d.ibSplit);
+            const bool allPaired = g.forceTwoSided && d.pairedIndexCount > 0 && !split;
+            const uint64_t st = g.forceTwoSided && !allPaired ? d.stateTwoSided : d.state;
+            traceWrite(" submit view 0 mesh %u material %u pass %u state 0x%016llX write 0x%llX depth 0x%llX"
+                       " cull 0x%llX blend 0x%llX equation 0x%llX alpha ref %llu%s\n",
+                       d.meshIndex, d.materialIndex, d.passIndex, (unsigned long long)st,
+                       (unsigned long long)(st & BGFX_STATE_WRITE_MASK),
+                       (unsigned long long)(st & BGFX_STATE_DEPTH_TEST_MASK),
+                       (unsigned long long)(st & BGFX_STATE_CULL_MASK),
+                       (unsigned long long)(st & BGFX_STATE_BLEND_MASK),
+                       (unsigned long long)(st & BGFX_STATE_BLEND_EQUATION_MASK),
+                       (unsigned long long)((st & BGFX_STATE_ALPHA_REF_MASK) >> BGFX_STATE_ALPHA_REF_SHIFT),
+                       split ? " (reversed pairs drawn with the material's own cull)" : "");
+        }
+
+        auto setAll = [&](const char* stage, const std::vector<BgfxBlobUniform>& list,
+                          const std::vector<int16_t>& clipCodes) {
             for (size_t ui = 0; ui < list.size(); ++ui) {
                 const BgfxBlobUniform& u = list[ui];
-                if (u.isSampler()) continue;
+                if (u.isSampler()) {
+                    // A pixel sampler with no texture bound, or a vertex sampler (this view binds none).
+                    if (g.trace && (stage[0] == 'V' || std::none_of(d.textures.begin(), d.textures.end(),
+                                                                    [&](const auto& t) { return t.first == u.regIndex; })))
+                        traceWrite("  %s unresolved sampler %s slot %u\n", stage, u.name.c_str(), (unsigned)u.regIndex);
+                    continue;
+                }
                 bgfx::UniformHandle h = uniformFor(u);
-                if (!bgfx::isValid(h)) continue;
-                if (u.name == "ViewProjection") { bgfx::setUniform(h, viewProjT); continue; }
-                if (u.name == "World")          { bgfx::setUniform(h, drawWorldT); continue; }
-                if (u.name == "WorldView")      { bgfx::setUniform(h, drawWorldViewT); continue; }
-                if (u.name == "View")           { bgfx::setUniform(h, viewT); continue; }
+                if (!bgfx::isValid(h)) {
+                    GW2BGFX_TRACE("  %s uniform %s byte %u has no handle\n", stage, u.name.c_str(), (unsigned)u.regIndex);
+                    continue;
+                }
+                // Each branch below traces the value it picked (traceVec / traceMat).
+                auto traceVec = [&](const char* source, const float* v) {
+                    if (g.trace)
+                        traceWrite("  %s %s byte %u %s (%g,%g,%g,%g)\n", stage, u.name.c_str(), (unsigned)u.regIndex,
+                                   source, v[0], v[1], v[2], v[3]);
+                };
+                auto traceMat = [&](const char* source) {
+                    GW2BGFX_TRACE("  %s %s byte %u %s\n", stage, u.name.c_str(), (unsigned)u.regIndex, source);
+                };
+                if (u.name == "ViewProjection") { bgfx::setUniform(h, viewProjT); traceMat("camera matrix"); continue; }
+                if (u.name == "World")          { bgfx::setUniform(h, drawWorldT); traceMat("draw world matrix"); continue; }
+                if (u.name == "WorldView")      { bgfx::setUniform(h, drawWorldViewT); traceMat("draw world-view matrix"); continue; }
+                if (u.name == "View")           { bgfx::setUniform(h, viewT); traceMat("camera matrix"); continue; }
                 // The engine's bone palette: `mat4 grbones[255]`, global param
                 // index 115 (GrGetGlobalParamIndex, table at 0x141BF9660). Read
                 // straight off the client's own embedded shaders, whose uniform
@@ -1722,11 +1938,14 @@ void render() {
                         bx::mtxTranspose(m, combined);
                     }
                     bgfx::setUniform(h, palette.data(), num);
+                    GW2BGFX_TRACE("  %s grbones byte %u palette of %u (%s)\n", stage, (unsigned)u.regIndex, (unsigned)num,
+                                  posed ? "posed" : "bind pose");
                     continue;
                 }
                 if (u.name == "CameraPosition") {
                     const float v[4] = {parkedEye[0], parkedEye[1], parkedEye[2], 1.0f};
                     bgfx::setUniform(h, v);
+                    traceVec("camera", v);
                     continue;
                 }
                 // (1/w, 1/h, w, h), reciprocals first -- measured, see
@@ -1735,12 +1954,14 @@ void render() {
                 if (u.name == "ScreenDims") {
                     const float sd[4] = {1.0f / float(g.width), 1.0f / float(g.height), float(g.width), float(g.height)};
                     bgfx::setUniform(h, sd);
+                    traceVec("viewport", sd);
                     continue;
                 }
                 if (u.name == "Time") {
                     const float t = g.pinnedTime >= 0.0f ? g.pinnedTime : float(GetTickCount64() % 100000) * 0.001f;
                     const float v[4] = {t, t, t, t};
                     bgfx::setUniform(h, v);
+                    traceVec(g.pinnedTime >= 0.0f ? "pinned time" : "frame time", v);
                     continue;
                 }
                 // The clip's value wins over a live edit and the material's own, as in the
@@ -1754,18 +1975,32 @@ void render() {
                         const float a[4] = {1, 0, clipFrame->uvOffset[n][0], 0};
                         const float b[4] = {0, 1, clipFrame->uvOffset[n][1], 0};
                         bgfx::setUniform(h, code < 8 ? a : b);
+                        traceVec("clip UV transform", code < 8 ? a : b);
                         continue;
                     }
                     if ((size_t)(code - 16) < clipFrame->consts.size()) {
                         bgfx::setUniform(h, clipFrame->consts[(size_t)(code - 16)].value);
+                        traceVec("clip constant", clipFrame->consts[(size_t)(code - 16)].value);
                         continue;
                     }
                 }
                 setUniformValue(h, u, d.matConsts);
+                if (g.trace) {
+                    // The source gw2bgfx_uniform_value took it from, in its own order.
+                    const castlemist::render::Gw2bgfxUniformValue v = castlemist::render::gw2bgfx_uniform_value(
+                        u.name, u.num, g.overrides, d.matConsts, kEngineUniforms);
+                    const char* source = g.overrides.count(u.name)      ? "override"
+                                         : d.matConsts.count(u.name)    ? "material"
+                                         : kEngineUniforms.count(u.name) ? "engine default"
+                                                                         : "UNRESOLVED (zeros)";
+                    if (v.num > 1) traceWrite("  %s %s byte %u %s, %u elements\n", stage, u.name.c_str(),
+                                              (unsigned)u.regIndex, source, (unsigned)v.num);
+                    else traceVec(source, v.data);
+                }
             }
         };
-        setAll(d.vsU, d.vsClip);
-        setAll(d.psU, d.psClip);
+        setAll("VS", d.vsU, d.vsClip);
+        setAll("PS", d.psU, d.psClip);
 
         for (size_t i = 0; i < d.textures.size(); ++i) {
             const uint8_t slot = d.textures[i].first;
@@ -1801,6 +2036,7 @@ void render() {
     }
 
     bgfx::frame();
+    g.trace.reset();   // one frame per load or resize
 }
 
 // ============================================================================

@@ -321,6 +321,19 @@ CM_TEST(mft_list, failed_preview_can_be_opened_again) {
     CHECK(r.start(39));
 }
 
+// A loose file opened while a row's extraction runs invalidates the request: that row's
+// result is then discarded, not shown over the file.
+CM_TEST(mft_list, a_loose_file_discards_the_extraction_in_flight) {
+    PreviewRequest r;
+    CHECK(r.start(39));
+    const uint64_t row = r.generation;
+    r.invalidate();                                    // open_loose_file_path
+    CHECK_FALSE(r.in_flight);
+    const ExtractedEntry entry;
+    CHECK(settle_extract_result(r, row, true, entry, false) == ExtractDone::Discard);
+    CHECK(r.start(39));                                // the row opens again afterwards
+}
+
 namespace {
 
 /// The main window's PIMG preview as WM_APP_EXTRACT_DONE leaves it: the "Full atlas" checkbox

@@ -311,6 +311,10 @@ struct AudioPlayer {
     std::function<bool()> playing;
     std::function<double()> position;
     std::function<double()> duration;        ///< of the clip it holds
+    /// The player's playback generation (snd::playback_generation), read when a sound
+    /// is asked for: a decode that comes back under another is not started. Unset, no
+    /// check.
+    std::function<uint64_t()> generation;
 };
 
 /// @brief Reads what the audio viewers show, one worker thread behind the UI.

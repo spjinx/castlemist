@@ -228,8 +228,8 @@ std::vector<DataRow> evaluate(const Inputs& in) {
         Verdict clues = castlemist::db::judge_index_clues(meta);
         if (clues.state == Freshness::Stale && !in.dat_loaded && clues.detail.rfind("Rebuild ", 0) == 0)
             clues.detail = "Choose Gw2.dat and rebuild " + clues.detail.substr(8);
-        rows.push_back(row(L"Name-guess clues", L"Name guesses, related models and the category tree", in.index_path,
-                           clues,
+        rows.push_back(row(L"Name-guess clues", L"Name guesses, material previews and the category tree",
+                           in.index_path, clues,
                            clues.state == Freshness::Stale ? DataFix::BuildIndex : DataFix::None));
         rows.back().item = DataItem::NameGuessClues;
     }

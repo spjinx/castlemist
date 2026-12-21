@@ -9,6 +9,8 @@
 
 #include <commctrl.h>
 
+#include "castlemist/core/text.h"
+
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
@@ -40,6 +42,7 @@ const std::vector<ClassicControl> kClassic = {
     {CM_CTL(hwnd_submesh_combo), "submesh list (All submeshes)", C::Submesh, nullptr},
     {CM_CTL(hwnd_lod_combo), "LOD list", C::Lod, nullptr},
     {CM_CTL(hwnd_lod_side), "Side by side", C::LodSideBySide, nullptr},
+    {CM_CTL(hwnd_color_by), "colour-by list (Colour: shading, by submesh, material, UV island)", C::ColorBy, nullptr},
     // Model: textures and materials
     {CM_CTL(hwnd_tex_fullres), "Full-res tex", C::TexFullRes, nullptr},
     {CM_CTL(hwnd_tex_reduced), "Reduced tex", C::TexReduced, nullptr},
@@ -130,7 +133,7 @@ const Meta kMeta[kControlCount] = {
     {"Mute", ControlKind::Toggle},           {"Subtitles", ControlKind::Toggle},
     {"Audio track", ControlKind::Choice},    {"Clip", ControlKind::Choice},
     {"Position", ControlKind::Slider},       {"Volume", ControlKind::Slider},
-    {"Time", ControlKind::Label},
+    {"Time", ControlKind::Label},            {"Colour by", ControlKind::Choice},
 };
 
 HWND window_of(Control c) {
@@ -278,6 +281,27 @@ std::wstring info_text() { return g_app && g_app->hwnd_info ? text_of(g_app->hwn
 
 std::wstring preview_text() {
     return g_app && g_app->hwnd_text_preview ? text_of(g_app->hwnd_text_preview) : std::wstring();
+}
+
+std::vector<ColorLegendRow> color_legend() {
+    std::vector<ColorLegendRow> out;
+    // The Game 1:1 surface draws with its own renderer: the colours listed are not on it.
+    if (g_app && g_app->bgfx_view_active) return out;
+    for (const castlemist::render::ColorByRow& c : castlemist::render::color_by_legend(castlemist::render::kColorByLegendRows)) {
+        ColorLegendRow r;
+        r.r = c.r;
+        r.g = c.g;
+        r.b = c.b;
+        r.swatch = c.swatch;   // false for "N more" and for "colouring unavailable"
+        r.text = castlemist::core::utf8_label(c.name, 160, L"");
+        out.push_back(std::move(r));
+    }
+    return out;
+}
+
+uint64_t color_legend_generation() {
+    // Constant while the mode is off (color_by_generation), so the shell's poll then costs nothing.
+    return castlemist::render::color_by_generation() * 2 + (g_app && g_app->bgfx_view_active ? 1 : 0);
 }
 
 // ------------------------------------------------------------ inspector --

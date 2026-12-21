@@ -188,7 +188,7 @@ void inspect(std::vector<Command>& t) {
                     "gw2dat_cli content --dat Gw2.dat --namespaces",
                     {dat(), req(sw("namespaces", "List the content namespaces (the only mode).")),
                      sw("verify-names", "Check candidate names against the namespaces' hashes."),
-                     choice("name-source", "combined|schema|name-guess|strings|word-list", "Where candidate names come from (needs --verify-names).",
+                     choice("name-source", "combined|schema|name-guess|devtools|strings|word-list", "Where candidate names come from (needs --verify-names).",
                             "combined"),
                      f("word-list", V::InFile, "<file>", "Extra candidate words, one per line (with --name-source combined or word-list)."),
                      sw("literal-words", "Try the words as written, without their case and separator variants."),

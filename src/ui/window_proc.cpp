@@ -700,6 +700,14 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) 
                              reinterpret_cast<HMENU>(ID_LOD_SIDE_BY_SIDE), g_hinstance, nullptr);
         SendMessageW(g_app->hwnd_lod_side, BM_SETCHECK,
                      castlemist::render::lod_side_by_side() ? BST_CHECKED : BST_UNCHECKED, 0);
+        // The "Colour by" debug view (castlemist/render/model_renderer.h, set_color_by), in
+        // ColorBy order. Off until picked; it stays on across models.
+        g_app->hwnd_color_by =
+            CreateWindowExW(0, L"COMBOBOX", L"", WS_CHILD | CBS_DROPDOWNLIST | WS_VSCROLL, 0, 0, 0, 0, hwnd,
+                            reinterpret_cast<HMENU>(ID_COLOR_BY), g_hinstance, nullptr);
+        for (const wchar_t* item : {L"Colour: shading", L"Colour by submesh", L"Colour by material", L"Colour by UV island"})
+            SendMessageW(g_app->hwnd_color_by, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(item));
+        SendMessageW(g_app->hwnd_color_by, CB_SETCURSEL, static_cast<WPARAM>(castlemist::render::color_by()), 0);
         // Hover help for the main window's buttons (only "Side by side" has any yet).
         g_app->hwnd_tooltip = CreateWindowExW(WS_EX_TOPMOST, TOOLTIPS_CLASSW, nullptr,
                                               WS_POPUP | TTS_ALWAYSTIP | TTS_NOPREFIX, CW_USEDEFAULT, CW_USEDEFAULT,
@@ -720,6 +728,11 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) 
                     L"what each level drops. The status bar names the copies left to right.\n"
                     L"Off for a model with one level, or whose levels all draw the same triangles; "
                     L"off again when you open another model.");
+        add_tooltip(g_app->hwnd_color_by,
+                    L"Colour by: draws each submesh, material or UV island in its own flat colour instead of "
+                    L"its shading, in any display mode, to see where one ends and the next begins. A mirrored "
+                    L"UV half is an island of its own. The shell's Inspect panel lists what each colour is. "
+                    L"Not on the Game 1:1 surface.");
         add_tooltip(g_app->hwnd_pimg_full,
                     L"Full atlas: draws every page of this paged-image atlas, including the solid-colour "
                     L"pages around its textured part (a filler border in some atlases), so the picture gets "
@@ -1117,18 +1130,8 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) 
             // Live time readout while dragging; commit the seek when the thumb settles.
             SetWindowTextW(g_app->hwnd_audio_time,
                            (castlemist::core::format_mmss(target) + L" / " + castlemist::core::format_mmss(dur)).c_str());
-            if (code != TB_THUMBTRACK) {
-                // Scrubbing before pressing Play: load the selected clip first, so the
-                // bar acts as "start here" rather than doing nothing.
-                if (castlemist::snd::duration_seconds() <= 0) {
-                    const auto& clips = active_audio_entry().audio_clips;
-                    int sel = audio_selected_index();
-                    if (sel >= 0 && sel < static_cast<int>(clips.size()))
-                        castlemist::snd::play(clips[sel].data.data(), clips[sel].data.size());
-                }
-                if (castlemist::snd::seek(target))
-                    SetTimer(g_app->hwnd_main, TIMER_AUDIO, 100, nullptr);
-            }
+            if (code != TB_THUMBTRACK && audio_seek_to(target))
+                SetTimer(g_app->hwnd_main, TIMER_AUDIO, 100, nullptr);
             return 0;
         }
         // Video seek bar: same pattern, but in FRAMES. The actual BinkGoto only
@@ -1466,6 +1469,14 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) 
                 InvalidateRect(g_app->hwnd_model, nullptr, FALSE);
             }
             return 0;
+        case ID_COLOR_BY:
+            if (HIWORD(wparam) == CBN_SELCHANGE) {
+                const int pick = static_cast<int>(SendMessageW(g_app->hwnd_color_by, CB_GETCURSEL, 0, 0));
+                if (pick >= 0 && pick <= static_cast<int>(castlemist::render::ColorBy::UvIsland))
+                    castlemist::render::set_color_by(static_cast<castlemist::render::ColorBy>(pick));
+                InvalidateRect(g_app->hwnd_model, nullptr, FALSE);
+            }
+            return 0;
         case ID_LOD_SIDE_BY_SIDE: {
             const bool on = SendMessageW(g_app->hwnd_lod_side, BM_GETCHECK, 0, 0) == BST_CHECKED;
             castlemist::render::set_lod_side_by_side(on);
@@ -1715,7 +1726,7 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) 
             return 0;
         case ID_AUDIO_COMBO:
             if (HIWORD(wparam) == CBN_SELCHANGE) {
-                castlemist::snd::stop();
+                castlemist::snd::unload();  // another sound: a scrub loads it, not the last one
                 KillTimer(g_app->hwnd_main, TIMER_AUDIO);
                 g_app->audio_seek_dragging = false;
                 update_audio_info(audio_selected_index());
@@ -1828,9 +1839,12 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) 
         // before the job object, an orphaned Blender: ask first (review I5).
         // A skybox export likewise (R24 M1): it may be waiting out a file
         // another program holds.
-        if (world_export_running() || skybox_export_running()) {
+        if (world_export_running() || skybox_export_running() || unity_export_running()) {
             const wchar_t* q =
-                world_export_running()
+                unity_export_running()
+                    ? L"A Unity export is still running.\n\nQuit anyway? Castlemist will stop Blender "
+                      L"and wait for any file updates to finish before closing."
+                : world_export_running()
                     ? L"A world export is still running.\n\nQuit anyway? The export stops and its folder "
                       L"is left incomplete (no manifest.json, or no .fbx files if Blender was "
                       L"converting)."
@@ -1840,6 +1854,7 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) 
             if (a != IDYES) return 0;
             cancel_world_export();
             cancel_skybox_export();
+            cancel_unity_export();
         }
         if (defer_close_for_index(hwnd)) return 0;
         DestroyWindow(hwnd);

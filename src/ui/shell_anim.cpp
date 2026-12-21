@@ -86,7 +86,15 @@ void anim_show_host(const std::shared_ptr<ModelPreview>& host) {
     // The "Game 1:1" view loads an entry by its own archive row, which the host is
     // not: the D3D11 view is the one that can show it.
     if (g_app->bgfx_view_active) set_model_mode(g_app->model_mode);
-    apply_extracted_entry(g_app->current_mft_index, std::move(e));
+    // A loose file stays loose: apply_extracted_entry forgets the path (it is made
+    // for archive rows), and without it the next host would fail the session's
+    // current-entry check and a name refresh would bring back the archive row's
+    // header. The inspector names the file again, as open_loose_file_path left it.
+    const uint32_t row = g_app->current_mft_index;
+    if (g_app->keep_loose_across([&] { apply_extracted_entry(row, std::move(e)); })) {
+        castlemist::info::show_loose_info(g_app->hwnd_info, g_app->current_entry(), g_app->loose_path,
+                                          g_app->loose_bytes);
+    }
     // A rig without a mesh is only visible as its bones.
     if (host->meshes.empty() && castlemist::render::has_skeleton()) {
         g_app->show_skeleton = true;

@@ -343,6 +343,7 @@ constexpr UINT_PTR ID_LOD_COMBO = 2063;
 constexpr UINT_PTR ID_TEX_REDUCED = 2064;
 constexpr UINT_PTR ID_LOD_SIDE_BY_SIDE = 2242;  // single model: every LOD level in a row
 constexpr UINT_PTR ID_ANIM_SEEK = 2243;         // model view: animation scrub trackbar (permille of the clip)
+constexpr UINT_PTR ID_COLOR_BY = 2245;          // model view: the "Colour by" debug view list
 constexpr UINT_PTR ID_PIMG_FULL_ATLAS = 2244;   // image view: "Full atlas" for a PIMG atlas preview
 constexpr UINT_PTR ID_EFFECTS_TOGGLE = 2065;
 constexpr UINT_PTR ID_LIGHT_SLIDER = 2081;   // model light intensity trackbar
@@ -622,6 +623,7 @@ struct AppState {
     // revision) is closed, so nothing mistakes "no answer" for "no entries"; its path
     // is kept so Data Status can still show it and offer the rebuild.
     std::wstring rejected_index_path;
+    std::string rejected_index_reason;
     std::vector<std::string> idx_type_names, idx_cont_names;
     std::unordered_map<uint32_t, uint32_t> index_meta;
     // Real decompressed size per base_id, straight from the index. base_ids are
@@ -632,6 +634,33 @@ struct AppState {
     std::unordered_map<uint32_t, std::wstring> index_asset_paths;  // model baseId -> developer path
     bool has_loaded_entry = false; // current_entry reflects a *completed* extraction, safe to export
     std::wstring loose_path;       // the file current_entry came from, when it is not an archive entry
+    uint64_t loose_bytes = 0;      // that file's size on disk, for the inspector
+    /// The loose file's identity: path and size go and come back together.
+    struct LooseFile {
+        std::wstring path;
+        uint64_t bytes = 0;
+    };
+    void set_loose(LooseFile f) {
+        loose_path = std::move(f.path);
+        loose_bytes = loose_path.empty() ? 0 : f.bytes;
+    }
+    void clear_loose() { set_loose({}); }
+    /// Runs @p apply (which re-applies the entry and so forgets a loose file) and gives
+    /// the loose file its identity back after it. True when there was one to restore.
+    template <class Apply> bool keep_loose_across(Apply&& apply) {
+        LooseFile kept{std::move(loose_path), loose_bytes};
+        clear_loose();
+        apply();
+        if (kept.path.empty()) return false;
+        set_loose(std::move(kept));
+        return true;
+    }
+    /// The shown entry goes with its archive: nothing loaded, no loose file named.
+    void drop_entry() {
+        set_current_entry({});
+        has_loaded_entry = false;
+        clear_loose();
+    }
 
     // Its generation is bumped on every new selection (and on opening a new archive);
     // a background result is only applied if its snapshot still matches it when it
@@ -752,6 +781,7 @@ struct AppState {
     HWND hwnd_lod_combo = nullptr;     // LOD level selector
     HWND hwnd_tex_reduced = nullptr;   // reduced (half-res) texture toggle
     HWND hwnd_lod_side = nullptr;      // "Side by side": every LOD level in a row
+    HWND hwnd_color_by = nullptr;      // "Colour by" debug view: off / submesh / material / UV island
     HWND hwnd_tooltip = nullptr;       // hover help for the main window's buttons (add_tooltip)
     HWND hwnd_uv_map_btn = nullptr;    // opens the UV map viewer popup
     HWND hwnd_audio_play = nullptr;
@@ -858,6 +888,9 @@ struct AppState {
 };
 
 inline AppState* g_app = nullptr;
+/// Sets g_app as the ui layer sees it. With the layers built as DLLs each module has
+/// its own copy of an inline variable: a test points the layer's at its own state here.
+void bind_app_state(AppState* app);
 /// Set by shell::start_core around the classic window's creation: WM_CREATE copies it
 /// into AppState::embedded.
 inline bool g_start_embedded = false;
@@ -1056,6 +1089,9 @@ void update_audio_info(int sel);
 /// Fill the sound selector for @p clips (empty when there is only one).
 void fill_audio_combo(const std::vector<AudioClipCPU>& clips);
 void update_audio_seek_ui(bool reset);
+/// The seek bar settled on @p target seconds: a sound not yet loaded (nothing played
+/// since its entry or sound was picked) is loaded first, then played from there.
+bool audio_seek_to(double target);
 
 // ---- video_ui.cpp -- the Bink transport, subtitles and cinematic clips
 void update_video_ui(bool reset);
@@ -1093,6 +1129,15 @@ void populate_struct_tree();
 // click without re-parsing anything for tabs the user isn't looking at.
 void populate_struct_tree_if_visible();
 void apply_extracted_entry(uint32_t mft_index, ExtractedEntry&& entry);
+/// Stops the classic pane's audio clip (snd::play) and its seek-bar timer, and lets
+/// the decoded clip go (snd::unload): the entry it came from is being replaced. Moves
+/// the player's playback generation on, so a viewer's clip asked for before is not
+/// started when its decode comes back.
+void stop_audio();
+/// A row's selection starts: the shown entry's sound stops now, then EntryOpened goes
+/// to the shell. Not when the shell drains that event: a loose file applied in
+/// between would lose its own clip's details to it.
+void announce_entry_opened(uint32_t mft_index);
 void on_entry_selected(uint32_t mft_index);
 /// Stops the preview extract in flight, if any (a newly opened archive): its worker drops
 /// it at its next check and posts nothing.
@@ -1132,7 +1177,7 @@ void on_world_export_done(HWND hwnd, LPARAM lparam);
 bool world_export_running();
 /// Asks a running world export to stop (the app is closing; review I5).
 void cancel_world_export();
-/// Waits up to @p ms for the world export thread to finish; true when none runs.
+/// Waits up to @p ms, or through the marker update for a Unity world. True when none runs.
 bool wait_world_export(int ms);
 void do_export_vrchat_model(HWND hwnd);
 void on_vrchat_model_done(HWND hwnd, LPARAM lparam);

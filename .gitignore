@@ -126,3 +126,7 @@ tools/unity/Tests~/obj/
 /docs/.obsidian/cache
 /docs/.obsidian/plugins/
 /api_keys.dpapi
+
+# Transfer profiles hold local paths: only the example is tracked and shipped.
+tools/unity/Castlemist/Editor/TransferTargets/*
+!tools/unity/Castlemist/Editor/TransferTargets/example.json

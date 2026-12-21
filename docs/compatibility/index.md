@@ -27,13 +27,13 @@ adds something. **Not used** means Castlemist doesn't touch it.
 
 ## Defines
 
-Castlemist turns on parts of itself with these defines. Unity sets most of
-them for you when the tool is installed.
+Castlemist turns on parts of itself with these defines. Unity or Castlemist
+sets them for you when the tool is installed.
 
 | Define | Set when | You add it by hand? |
 | --- | --- | --- |
-| `CASTLEMIST_VRC` | VRChat Worlds SDK is installed | **Yes, for UdonSharp.** [How](vrchat-sdk.md#add-castlemist_vrc) |
-| `CASTLEMIST_GMMENU` | Sylan's GM Menu is installed | only if GM Menu is installed. [Why](gm-menu.md#the-define) |
+| `CASTLEMIST_VRC` | VRChat Worlds SDK is installed | no, Castlemist adds it. [More](vrchat-sdk.md#the-castlemist_vrc-define) |
+| `CASTLEMIST_GMMENU` | Sylan's GM Menu is installed | no, Castlemist adds it. [More](gm-menu.md#the-define) |
 | `CASTLEMIST_VRC_AVATARS` | VRChat Avatars SDK is installed | no |
 | `CASTLEMIST_VRCFURY` | VRCFury is installed | no |
 | `CASTLEMIST_PPV2` | Post Processing is installed | no |

@@ -24,17 +24,19 @@ to do with Castlemist's own import.
 
 ## Set it up
 
-You need all of these, or it won't compile:
+It only works when you have both of these:
 
-- MicroSplat (`JBooth.MicroSplat`), with the `__MICROSPLAT__` define;
-- the [VRChat Worlds SDK](vrchat-sdk.md).
+- MicroSplat (`JBooth.MicroSplat`), which adds the `__MICROSPLAT__` define
+- the [VRChat Worlds SDK](vrchat-sdk.md), which adds `VRC_SDK_VRCSDK3`
 
-Copy the `MicroSplatVRC` folder into your `Assets`.
+Copy the `MicroSplatVRC` folder into your `Assets`. If one of them is
+missing, the fix still compiles but does nothing.
 
 ## Known problems
 
-- Without MicroSplat or the VRChat SDK, it breaks your project with compile
-  errors. Delete the folder.
+- Copies from before 0.6.1 don't compile without MicroSplat and the VRChat
+  SDK. If you see errors about `JBooth.MicroSplat` or `MicroSplatFix`, replace
+  the folder with the current one, or delete it.
 - It refuses to run on your editable scene, only the build copy. That is on
   purpose.
 

@@ -14,6 +14,10 @@ The game has a small web browser inside it. Its files are under
 
 ![A resource pack: its files by kind, with one picture open](../../assets/v060/web-formats.png)
 
+Resource packs show the first frame of AVIF images. Text filters use the same
+names as the rest of the browser. Look under **xml** for SVG and **plain** for
+unformatted text.
+
 ## Fonts
 
 Fonts are under **Fonts**: TrueType, WOFF, EOT and the game's bitmap fonts.

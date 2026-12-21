@@ -21,11 +21,15 @@ int material_doc_kind() {
     return 0;
 }
 
+std::string material_index_error() {
+    return g_app ? g_app->rejected_index_reason : std::string{};
+}
+
 MaterialDocEntry material_doc_entry() {
     MaterialDocEntry e;
     e.kind = material_doc_kind();
     if (!e.kind) return e;
-    e.base = g_app->current_mft_index + 1;
+    e.dat_path = g_app->data_gw2.file_info.file_path;
     e.bytes = std::make_shared<const std::vector<uint8_t>>(g_app->current_entry().decompressed);
     return e;
 }

@@ -33,6 +33,8 @@ public:
 
     /// Another entry started loading: let go of the one on show.
     void entry_opened();
+    void close();
+    void index_changed();
     /// The classic pane applied an entry: open it here if it is a material file.
     void entry_applied(uint32_t base);
     /// The loop is ending: stop the worker.
@@ -72,6 +74,8 @@ private:
     std::shared_ptr<slint::VectorModel<AmatInfoItem>> right_ = std::make_shared<slint::VectorModel<AmatInfoItem>>();
 
     uint64_t serial_seen_ = ~0ull;
+    std::shared_ptr<const cm::MaterialModels> models_seen_;
+    std::shared_ptr<const std::vector<uint8_t>> preview_seen_, cube_seen_;
     std::vector<cm::MaterialShaderRow> all_rows_;   ///< every shader's row
     std::vector<int> rows_;                         ///< the shaders the filter keeps
     std::string filter_;

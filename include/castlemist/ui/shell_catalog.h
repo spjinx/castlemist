@@ -9,7 +9,7 @@
 /// into Animation and Meshes, Sounds by codec, and so on. An entry's Kind is decided
 /// from the index alone: its type, container and magic, whether it has a GEOM chunk,
 /// and the facts the index builder records (castlemist::db entry_facts, clue revision
-/// 4). An index from before the facts still gets the whole tree; the entries that need
+/// 4, refined for models in revision 5). Older indexes still get the tree. Entries that need
 /// a fact stay in their parent category until the index is updated.
 ///
 /// The catalogue is built once per index (or archive, without one) on a worker
@@ -159,7 +159,7 @@ std::string type_label(const CatalogInput& e, Kind k);
 /// With @p indexed false every row lands in "All entries" only.
 std::shared_ptr<const Catalog> build_catalog(std::vector<CatalogInput> rows,
                                              const std::unordered_map<uint32_t, std::string>& asset_paths,
-                                             bool indexed);
+                                             bool indexed, int clue_revision = db::kModelAnimationClueRevision);
 
 /// Where a catalogue came from, kept beside it until the window publishes it.
 struct CatalogSource {

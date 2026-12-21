@@ -285,7 +285,7 @@ int main(int argc, char** argv) {
         int tech = amatSelectTechnique(pkg, maxQuality, &quality);
         static const char* kQualityName[] = {"invalid", "low", "medium", "high", "ultra"};
         std::printf("    AMAT baseId %u: %zu shaders, %zu techniques, %zu sampler states\n",
-                    fnBase - 1, pkg.shaders.size(), pkg.techniques.size(), pkg.samplerStates.size());
+                    fnBase, pkg.shaders.size(), pkg.techniques.size(), pkg.samplerStates.size());
         std::printf("    technique %d (%s) of %zu\n", tech,
                     (quality >= 0 && quality <= 4) ? kQualityName[quality] : "?",
                     pkg.techniques.size());

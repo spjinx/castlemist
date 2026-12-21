@@ -568,7 +568,7 @@ namespace Castlemist
                 ctx.MapRoot = scene.GetRootGameObjects().FirstOrDefault(g => g.name == "GW2_" + mapId);
                 if (ctx.MapRoot == null) return "ERROR: the active scene has no root GW2_" + mapId;
                 ctx.ExportRoot = Path.GetDirectoryName(scene.path).Replace('\\', '/');
-                ctx.PackageDir = (ctx.Target.PackageDir ?? "E:/cm_stage/transfer/{map}_{target}").Replace("{map}", mapId.ToString(CultureInfo.InvariantCulture)).Replace("{target}", target);
+                ctx.PackageDir = ctx.Target.PackageFolder(mapId.ToString(CultureInfo.InvariantCulture));
                 string mapName = TransferTarget.Str(ctx.Map, "mapName") ?? System.Text.RegularExpressions.Regex.Replace(Path.GetFileName(ctx.ExportRoot), @"^map_\d+_", "");
                 ctx.AssetDir = ctx.ExportRoot + "/Transfer/" + target;
                 ctx.KitFolder = (TransferTarget.Str(ctx.Map, "kitFolder") ?? "Assets/" + target + "/{Map}Kit").Replace("{Map}", mapName);

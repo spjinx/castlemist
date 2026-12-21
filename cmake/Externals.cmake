@@ -15,6 +15,7 @@
 #   ext::glm        header-only  glm                           (cloth solver maths)
 #   ext::jpegturbo  static       libjpeg-turbo 3.2.0           (JPEG)
 #   ext::webp       static       libwebp 1.6.0 decoder         (WebP)
+#   ext::avif       static       libavif + dav1d              (AVIF)
 #   ext::sqlite     static       SQLite amalgamation           (the dat index)
 #   ext::xatlas     static       xatlas UV atlas generator     (glTF atlas bake)
 #   ext::imgui      static       Dear ImGui 1.91.8 + Win32/DX11 (the Materials window)
@@ -121,6 +122,62 @@ add_library(ext_webp STATIC ${_webp_srcs})
 target_include_directories(ext_webp PUBLIC "${_webp_root}" "${_webp_root}/src")
 set_target_properties(ext_webp PROPERTIES C_STANDARD 11 POSITION_INDEPENDENT_CODE ON)
 add_library(ext::webp ALIAS ext_webp)
+
+# ---------------------------------------------------------- AVIF (decode only) --
+
+set(CASTLEMIST_AVIF_DIR "${_ext}" CACHE PATH "Root containing libavif and dav1d")
+set(_dav "${CASTLEMIST_AVIF_DIR}/dav1d-1.5.5")
+set(_avif "${CASTLEMIST_AVIF_DIR}/libavif-1.4.2")
+_castlemist_require("${_dav}/include/dav1d/dav1d.h" "dav1d")
+_castlemist_require("${_avif}/include/avif/avif.h" "libavif")
+
+# dav1d src/meson.build, portable C on MinGW x64. Build the pixel kernels once
+# for 8-bit and once for 10/12-bit samples. No Meson, NASM or runtime DLL.
+set(_dav_config "${CMAKE_CURRENT_BINARY_DIR}/dav1d")
+file(GENERATE OUTPUT "${_dav_config}/config.h" CONTENT [=[
+#define ARCH_X86 1
+#define ARCH_X86_64 1
+#define CONFIG_8BPC 1
+#define CONFIG_16BPC 1
+#define CONFIG_LOG 0
+#define HAVE_ASM 0
+#define HAVE_C11_GENERIC 1
+#define HAVE_UNISTD_H 1
+#define HAVE_IO_H 1
+#define HAVE_SYS_TYPES_H 1
+#define TRIM_DSP_FUNCTIONS 0
+#define ENDIANNESS_BIG 0
+]=])
+file(GENERATE OUTPUT "${_dav_config}/vcs_version.h" CONTENT [=[
+#define DAV1D_VERSION "1.5.5"
+]=])
+file(GLOB _dav_sources "${_dav}/src/*.c")
+file(GLOB _dav_templates "${_dav}/src/*_tmpl.c")
+list(REMOVE_ITEM _dav_sources ${_dav_templates})
+add_library(ext_dav1d STATIC ${_dav_sources} "${_dav}/src/win32/thread.c")
+foreach(bits 8 16)
+    add_library(ext_dav1d_${bits} OBJECT ${_dav_templates})
+    target_compile_definitions(ext_dav1d_${bits} PRIVATE BITDEPTH=${bits})
+    target_sources(ext_dav1d PRIVATE $<TARGET_OBJECTS:ext_dav1d_${bits}>)
+endforeach()
+foreach(target ext_dav1d ext_dav1d_8 ext_dav1d_16)
+    target_include_directories(${target} PRIVATE "${_dav_config}" "${_dav}" "${_dav}/include")
+    target_compile_definitions(${target} PRIVATE NDEBUG)
+    set_target_properties(${target} PROPERTIES C_STANDARD 11)
+endforeach()
+
+# Only the dav1d codec and the built-in colour conversion and scaling paths.
+file(GLOB _avif_sources "${_avif}/src/*.c" "${_avif}/third_party/libyuv/source/*.c")
+list(FILTER _avif_sources EXCLUDE REGEX "/(codec_[^/]+|write)[.]c$")
+add_library(ext_avif STATIC ${_avif_sources} "${_avif}/src/codec_dav1d.c")
+target_compile_definitions(ext_avif PRIVATE AVIF_CODEC_DAV1D=1 NDEBUG)
+target_include_directories(ext_avif PUBLIC "${_avif}/include"
+    PRIVATE "${_dav}/include" "${_avif}/third_party/libyuv/include")
+target_link_libraries(ext_avif PRIVATE ext_dav1d)
+set_target_properties(ext_avif PROPERTIES C_STANDARD 11)
+add_library(ext::avif ALIAS ext_avif)
+configure_file("${_avif}/LICENSE" "${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/licenses/libavif/LICENSE" COPYONLY)
+configure_file("${_dav}/COPYING" "${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/licenses/dav1d/COPYING" COPYONLY)
 
 # ------------------------------------------------------------------- xatlas --
 #

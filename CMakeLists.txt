@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.21)
 
 project(castlemist
-    VERSION     0.6.0
+    VERSION     0.6.1
     DESCRIPTION "Guild Wars 2 .dat explorer (Win32 + Direct3D 11)"
     LANGUAGES   C CXX
 )
@@ -121,7 +121,7 @@ castlemist_add_layer(native DEPS castlemist::core ext::json)
 castlemist_add_layer(fx     DEPS castlemist::core)
 
 castlemist_add_layer(format DEPS castlemist::core castlemist::native
-                                 ext::jpegturbo ext::webp ext::stb
+                                 ext::jpegturbo ext::webp ext::avif ext::stb
                                  windowscodecs ole32 oleaut32 uuid)
 
 # character talks to the public GW2 API (WinHTTP) and resolves a character's

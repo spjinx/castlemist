@@ -99,6 +99,7 @@ void install_loaded_dat(HWND hwnd, Gw2Dat&& fresh, const wchar_t* path) {
     show_loading(false, 0);
 
     stop_video();
+    stop_audio();  // a clip of the old archive's entry stops with it
     // The Texture Gallery lists the old archive's base ids and would open them in the
     // new one: it closes (its workers joined) before the swap.
     close_texture_gallery();
@@ -106,8 +107,9 @@ void install_loaded_dat(HWND hwnd, Gw2Dat&& fresh, const wchar_t* path) {
     // generation before it opens an id picked from rows it has not yet replaced.
     shell::next_archive_generation();
     g_app->data_gw2 = std::move(fresh);
-    g_app->set_current_entry({});
-    g_app->has_loaded_entry = false;
+    // A loose file shown before goes too: its path would otherwise bring its details
+    // back at the next names refresh.
+    g_app->drop_entry();
     g_app->dat_loaded = true;
     on_archive_installed();
 
@@ -169,7 +171,7 @@ void do_open_loose_file(HWND hwnd) {
     // the user typed, and raw MFT dumps usually have none at all.
     ofn.lpstrFilter =
         L"Textures (ATEX family, DDS)\0*.atex;*.attx;*.atec;*.atep;*.ateu;*.atet;*.ctex;*.dds\0"
-        L"Images\0*.png;*.jpg;*.jpeg;*.bmp;*.webp\0"
+        L"Images\0*.png;*.jpg;*.jpeg;*.bmp;*.webp;*.avif\0"
         L"Video (Bink)\0*.bik;*.bk2\0"
         L"All Files\0*.*\0";
     ofn.lpstrFile = path;
@@ -214,9 +216,14 @@ bool open_loose_file_path(HWND hwnd, const wchar_t* path) {
     // inside apply_extracted_entry resolve to baseId 0, which never matches.
     PreviewKind kind = entry.kind;
     size_t shown = entry.decompressed.size();
+    // An archive extraction still in flight is for the row shown before: its result
+    // must not replace this file (WM_APP_EXTRACT_DONE discards an older generation).
+    g_app->preview_request.invalidate();
+    cancel_preview_extract();
+    show_loading(false, 0);
     apply_extracted_entry(UINT32_MAX, std::move(entry));
     // The inspector names this file; nothing of the last archive entry stays.
-    g_app->loose_path = path;
+    g_app->set_loose({path, file_bytes});
     castlemist::info::show_loose_info(g_app->hwnd_info, g_app->current_entry(), g_app->loose_path, file_bytes);
 
     const wchar_t* name = wcsrchr(path, L'\\');
@@ -937,6 +944,7 @@ struct WorldExportMsg {
 
 /// Only one world export at a time (it reads the whole map, then runs Blender).
 std::atomic<bool> g_world_export_running{false};
+bool g_world_export_unity = false;  // set and read on the UI thread
 /// Set when the app closes during an export (review I5): export_world_folder
 /// stops at its next model / cell / stage, and Blender is terminated.
 std::atomic<bool> g_world_export_cancel{false};
@@ -950,7 +958,7 @@ void cancel_world_export() { g_world_export_cancel = true; }
 bool wait_world_export(int ms) {
     const auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(ms);
     while (g_world_export_running.load()) {
-        if (std::chrono::steady_clock::now() >= until) return false;
+        if (!g_world_export_unity && std::chrono::steady_clock::now() >= until) return false;
         std::this_thread::sleep_for(std::chrono::milliseconds(20));
     }
     return true;
@@ -1095,6 +1103,7 @@ void start_world_export(HWND hwnd, const WorldInputs& in, const std::string& dir
 
     g_world_export_cancel = false;
     opts.cancel = &g_world_export_cancel;
+    g_world_export_unity = unity.has_value();
     g_world_export_running = true;
     set_export_enabled(g_app->has_loaded_entry);   // greys the menu item while it runs
     std::thread([hwnd, tpl, datPath, fileId, dirUtf8, opts, unity]() {

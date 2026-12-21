@@ -36,6 +36,20 @@ std::string unity_blender_why(const std::string& said) {
     return "Blender failed (its log is in the folder)";
 }
 
+void unity_check_fbx(eg::UnityExportSummary& s, bool requested, bool made, const std::string& log) {
+    s.fbx = made;
+    if (made || !s.ok) return;
+    s.fbxWhy = unity_blender_why(log);
+    if (!requested) return;
+    // The stage (including Blender's log) will be discarded. Keep the actual reason,
+    // without pointing the user to a file that will no longer exist.
+    s.ok = false;
+    if (log.starts_with("Blender not found")) s.fbxWhy = "Blender wasn't found. Install Blender and try again.";
+    else s.fbxWhy = log.substr(0, log.find(" (log: "));
+    s.error = "Couldn't create the Unity .fbx. " + s.fbxWhy;
+    if (s.replaced) s.error += "\nYour last export is unchanged.";
+}
+
 bool unity_avatar_can_commit(bool replacing, bool animatorMade, const std::string& animatorError, std::string& why) {
     if (!replacing || animatorMade || animatorError == "not asked") return true;
     // The new avatar without its moves beside the old export's .animator.json would not
@@ -72,10 +86,9 @@ eg::UnityExportSummary export_unity_model(const ModelPreview& model, const eg::U
     }
     s.ok = r.ok;
     s.error = r.error;
-    s.fbx = !r.fbx.empty();
-    if (!s.fbx) s.fbxWhy = unity_blender_why(r.blender);
+    unity_check_fbx(s, vrc.blender_exe != "-", !r.fbx.empty(), r.blender);
     eg::unity_add_texture_issues(s, r.missingTextures);
-    if (r.ok) eg::unity_apply_commit(s, eg::commit_unity_export(t, claim));
+    if (s.ok) eg::unity_apply_commit(s, eg::commit_unity_export(t, claim));
     else eg::abandon_unity_export(t, claim);
     if (detail) *detail = std::move(r);
     return s;
@@ -91,8 +104,7 @@ eg::UnityExportSummary export_unity_avatar(const character::CharacterManifest& m
     AvatarExportReport r = export_vrchat_avatar(manifest, dat_path, to_utf8(claim.writeTo), options, vrc, stances);
     s.ok = r.vrchat.ok;
     s.error = r.vrchat.error;
-    s.fbx = !r.vrchat.fbx.empty();
-    if (!s.fbx) s.fbxWhy = unity_blender_why(r.vrchat.blender);
+    unity_check_fbx(s, true, !r.vrchat.fbx.empty(), r.vrchat.blender);
     s.animator = !r.animator.empty();
     s.animatorWhy = r.animator_error;
     if (std::string why; s.ok && !unity_avatar_can_commit(t.exists, s.animator, r.animator_error, why)) {

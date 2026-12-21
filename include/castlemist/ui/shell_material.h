@@ -25,7 +25,11 @@
 
 #include <nlohmann/json_fwd.hpp>
 
+#include "castlemist/db/index_db.h"
 #include "castlemist/extract/material_view.h"
+#include "castlemist/ui/shell_image.h"
+
+struct ModelPreview;
 
 namespace castlemist::ui::shell {
 
@@ -110,12 +114,21 @@ std::vector<MaterialInfoRow> material_shader_right(const castlemist::extract::Am
 
 // ---------------------------------------------------------------- session --
 
+using MaterialModels = std::vector<db::MaterialModel>;
+
 struct MaterialState {
     uint32_t base = 0;           ///< the entry on show (0: none or a loose file)
     bool loading = false;
     std::string error;           ///< why it did not read
     std::shared_ptr<const castlemist::extract::AmatView> doc;
-    uint64_t serial = 0;         ///< grows with every change
+    uint64_t serial = 0;         ///< document changes, independent of the preview
+    std::shared_ptr<const MaterialModels> models;  ///< null if the index cannot answer
+    std::string usage;
+    int preview_row = -1;
+    bool previewing = false;
+    ImagePixels preview;
+    ImagePixels cube;  ///< selected model's diffuse texture on a sample cube
+    std::string preview_note;
 };
 
 class MaterialSession {
@@ -124,6 +137,10 @@ public:
         std::function<void(std::function<void()>)> post;             ///< runs the call on the UI thread
         std::function<std::shared_ptr<const nlohmann::json>()> tpl;  ///< the struct template (worker)
         std::function<void()> changed;                               ///< UI thread: the state changed
+        // Optional overrides for tests. By default the worker uses the open index
+        // and its own archive source. Each loaded model belongs to the session.
+        std::function<std::optional<MaterialModels>(uint32_t)> models;
+        std::function<std::shared_ptr<ModelPreview>(uint32_t)> load;
     };
     explicit MaterialSession(Env env);
     ~MaterialSession();
@@ -131,7 +148,13 @@ public:
     MaterialSession& operator=(const MaterialSession&) = delete;
 
     const MaterialState& state() const;
-    void open(uint32_t base, std::shared_ptr<const std::vector<uint8_t>> bytes);
+    void open(uint32_t base, std::shared_ptr<const std::vector<uint8_t>> bytes, std::string dat_path = {});
+    /// A row of state().models. A newer pick or entry supersedes any pending result.
+    void preview(int row);
+    /// Requery model references without replacing the open shader document.
+    void refresh_models();
+    /// Cancel pending work while waiting to learn whether the next entry is another AMAT.
+    void entry_pending();
     void close();
     /// Waits until the worker has nothing left to do (tests).
     void drain();
@@ -149,9 +172,11 @@ private:
 int material_doc_kind();
 struct MaterialDocEntry {
     int kind = 0;
-    uint32_t base = 0;
+    std::string dat_path;
     std::shared_ptr<const std::vector<uint8_t>> bytes;
 };
 MaterialDocEntry material_doc_entry();
+/// The UI may already have closed an index rejected for the current archive.
+std::string material_index_error();
 
 } // namespace castlemist::ui::shell

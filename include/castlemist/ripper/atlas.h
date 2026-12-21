@@ -69,9 +69,17 @@ struct AtlasRegion {
 };
 
 /// The rects of `set` containing the (already wrapped) UV points, ignoring
-/// rects hit by fewer than 1% of them (stray vertices on a border); anchor =
-/// their top-left. Empty when no rect is hit.
-AtlasRegion region_for(const composite::BlitRectSet& set, const std::vector<std::pair<float, float>>& uvs);
+/// rects hit by fewer than 1% of them (stray vertices). With `seam_px` > 0
+/// (the character's face and body parts: kSeamPx): most-hit rect first, and a
+/// further rect counts only its points more than `seam_px` from the rects
+/// already taken (seam vertices on or just past a border). With 0 every rect
+/// past the 1% counts, so a piece exported alone keeps a thin strip it really
+/// has. Anchor = their top-left. Empty when no rect is hit.
+AtlasRegion region_for(const composite::BlitRectSet& set, const std::vector<std::pair<float, float>>& uvs,
+                       float seam_px = 0.0f);
+
+/// region_for's seam distance for the character's own parts (face, hair, body).
+inline constexpr float kSeamPx = 8.0f;
 
 /// Where a texture `w` x `h` atlas pixels big starts for rects anchored at
 /// (x, y): there, moved back as far as it takes to stay inside the atlas -- a

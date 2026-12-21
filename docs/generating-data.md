@@ -222,6 +222,14 @@ re-resolved from the new template without reading the archive. A finished
 `<out>.working` waiting to be published is published, not rebuilt, when its
 revision and provenance match the request.
 
+**Material references.** Clue revision 6 adds `model_materials`. Run **Build index**
+with a struct template to upgrade a previous index. The first upgrade re-reads
+entries with outdated clues and reuses other unchanged entries. The AMAT overview
+lists models by distinct base ID across all file ID aliases. Its textured thumbnail
+shows meshes using the material in permutation 0, with the same diffuse shading as
+the composite viewer. A cube shows a sample of the selected model's diffuse texture
+when available. Open the model for the full 3D view.
+
 **Name-guess clues.** With a template, a build also records which textures each
 model's materials use (`model_textures`) and which models each map places, and how
 often (`map_models`), and reads the collision model manifest (`cmaC`) into
@@ -295,6 +303,7 @@ file_ids(file_id PK, base_id)
 chunks(base_id, seq, fourcc, version, struct_variant, chunk_size)
 meta(key, value)              -- 'dat_path' is the archive it was built from
 clue_reads(base_id PK, status, fingerprint, provenance)  -- each MODL, mapc and cmaC: 0 ok, 1 unsupported, 2 failed
+model_materials(base_id, slot, material_file_id, texture_count) -- PK (model base_id, slot)
 model_textures(base_id, texture_file_id)        -- a model's material textures (permutation 0)
 map_models(base_id, model_file_id, placements)  -- a map's props, by model
 manifest_models(base_id, ordinal, model_file_id, collision_file_id, asset_path)

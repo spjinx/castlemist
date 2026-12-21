@@ -22,6 +22,7 @@
 
 #include <windows.h>
 
+#include <cstdint>
 #include <string>
 #include <vector>
 
@@ -54,6 +55,8 @@ enum class Control : int {
     AudioPlay, AudioStop, AudioSound, AudioSeek, AudioTime,
     // Video
     VideoPlay, VideoStop, VideoLoop, VideoMute, VideoSubs, VideoTrack, VideoClip, VideoSeek, VideoVolume, VideoTime,
+    // Model: the colour-by debug view (appended, so no other control's number moves)
+    ColorBy,
     Count,
     None = -1  ///< classic_controls(): a decoration with no function of its own
 };
@@ -106,6 +109,20 @@ bool bare();
 std::wstring info_text();
 /// The classic text surface's text (a map's world summary, a text entry, ...).
 std::wstring preview_text();
+
+/// One row of the model view's colour-by legend (render::color_by_legend).
+struct ColorLegendRow {
+    uint8_t r = 0, g = 0, b = 0;
+    bool swatch = true;   ///< false for the closing "N more" line, or "colouring unavailable"
+    std::wstring text;    ///< "mesh 0 (mat1, 2080 tris)", "material 1 - meshes 0, 2", "island 4 - mesh 1, 96 tris"
+};
+/// The colour-by legend for what the model view draws now, every copy of the LOD row
+/// included (render::color_by_legend: at most 64 rows and a "N more" line); empty while
+/// it shows shading, and on the Game 1:1 surface.
+std::vector<ColorLegendRow> color_legend();
+/// Changes whenever color_legend() may have (a mode, model, LOD level or LOD row change,
+/// or the Game 1:1 surface coming or going).
+uint64_t color_legend_generation();
 
 /// The info inspector: the info pane's text in sections of key/value rows.
 struct InfoRow {

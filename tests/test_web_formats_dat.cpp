@@ -14,6 +14,7 @@
 
 #include "castlemist/db/archive_identity.h"
 #include "castlemist/db/index_db.h"
+#include "castlemist/format/sdk_image.h"
 #include "castlemist/format/web_icu.h"
 #include "castlemist/format/web_pak.h"
 #include "castlemist/format/web_swf.h"
@@ -33,9 +34,14 @@ namespace {
 constexpr const char* kMeasuredRevision =
     "cmrev1:823655:1129291:a9b50cc672fff79d1c3cd4a0366736d2862865d161771e4a3bf01bb6c6e03868";
 
+// AVIF census and text resource ids from the four packs in the 2026-12-20 archive.
+constexpr const char* kPackRevision =
+    "cmrev1:823656:1129292:38e3a3ad91429d8f813903aff156363bf9be686a9c3ed30a38adb61f44b54ef0";
+
 struct WebEntries {
     std::map<std::string, std::vector<uint32_t>> bases;   ///< index type -> base ids
     bool measured = false;
+    bool pack_measured = false;
 };
 
 Gw2Dat& web_dat() {
@@ -76,7 +82,8 @@ const WebEntries& web_entries(Gw2Dat& dat) {
                 castlemist::db::bind_archive("");
                 castlemist::db::close();
                 e.measured = revision == kMeasuredRevision;
-                if (!e.measured) std::fprintf(stderr, "  (archive %s is not the measured one: exact counts not checked)\n", revision.c_str());
+                e.pack_measured = revision == kPackRevision;
+                if (!e.measured) std::fprintf(stderr, "  (archive %s differs from the original web census)\n", revision.c_str());
                 state = 1;
             }
         }
@@ -158,12 +165,44 @@ CM_TEST(web_formats_dat, icu_data_lists_every_item_and_its_bundles_read) {
     }
 }
 
+CM_TEST(web_formats_dat, chromium_pack_text_kinds_match_the_measured_resources) {
+    Gw2Dat& dat = web_dat();
+    if (!web_entries(dat).pack_measured) SKIP("resource ids are specific to the 2026-12-20 archive");
+    if (!web::brotli_available()) SKIP("pack text needs the Brotli decoder");
+
+    using K = web::PakKind;
+    auto check_pack = [&](uint32_t base, const std::map<uint16_t, K>& expected) {
+        const auto d = entry(dat, base);
+        auto pak = web::read_pak(d.data(), d.size());
+        CHECK(pak.ok);
+        if (!pak.ok) return;
+        web::classify_pak(pak, d.data(), d.size());
+        std::map<uint16_t, K> actual;
+        for (const auto& resource : pak.entries) actual.emplace(resource.id, resource.kind);
+        for (const auto& [id, kind] : expected) {
+            const auto it = actual.find(id);
+            if (it == actual.end() || it->second != kind)
+                std::fprintf(stderr, "    pack %u id %u: expected %s, got %s\n", base, unsigned(id),
+                             web::pak_kind_label(kind), it == actual.end() ? "missing" : web::pak_kind_label(it->second));
+            CHECK(it != actual.end() && it->second == kind);
+        }
+    };
+    check_pack(2798, {{1096, K::Plain}, {5564, K::Plain}, {27586, K::Plain},
+                      {5418, K::Html}, {6518, K::Html}, {24559, K::Plain}});
+    check_pack(2809, {{37740, K::JavaScript}, {37726, K::JavaScript},
+                      {27835, K::Plain}, {37729, K::Plain},
+                      {36453, K::Css}, {18298, K::Css},
+                      {12598, K::Json}, {19101, K::Json},
+                      {31445, K::Css}, {31458, K::Css}, {37803, K::Documentation}});
+}
+
 CM_TEST(web_formats_dat, resource_packs_list_and_classify_every_resource) {
     Gw2Dat& dat = web_dat();
     const WebEntries& e = web_entries(dat);
     const auto it = e.bases.find("pak");
     CHECK(it != e.bases.end() && !it->second.empty());
     if (it == e.bases.end()) return;
+    size_t avifs = 0, with_alpha = 0;
     std::printf("    brotli: %s\n", web::brotli_status().c_str());
     for (uint32_t base : it->second) {
         const std::vector<uint8_t> d = entry(dat, base);
@@ -177,7 +216,21 @@ CM_TEST(web_formats_dat, resource_packs_list_and_classify_every_resource) {
         const double classify_ms = ms_since(t1);
         std::map<std::string, size_t> kinds;
         size_t gz = 0, br = 0, notes = 0, failed = 0;
-        for (const web::PakEntry& x : p.entries) {
+        for (size_t i = 0; i < p.entries.size(); ++i) {
+            const auto& x = p.entries[i];
+            if (x.kind == web::PakKind::Avif && x.alias_of < 0) {
+                const auto u = web::pak_resource(p, d.data(), d.size(), i);
+                CHECK(u.ok);
+                const auto image = castlemist::img::decode(u.bytes.data(), u.bytes.size(), 8192);
+                CHECK(image.has_value());
+                if (image) {
+                    CHECK_EQ(image->format, std::string("AVIF"));
+                    CHECK_EQ(image->rgba.size(), size_t(image->width) * image->height * 4);
+                    CHECK(image->width && image->height);
+                    ++avifs;
+                    if (image->hasAlpha) ++with_alpha;
+                }
+            }
             ++kinds[web::pak_kind_label(x.kind)];
             if (x.alias_of >= 0) continue;
             if (x.packing == web::Packing::Gzip) ++gz;
@@ -197,6 +250,11 @@ CM_TEST(web_formats_dat, resource_packs_list_and_classify_every_resource) {
         // Gzip always unpacks; brotli when the decoder is there.
         CHECK_EQ(failed, size_t(0));
         if (!web::brotli_available() && br > 0) std::printf("      (brotli resources stay binary: no decoder)\n");
+    }
+    std::printf("    Decoded %zu AVIF resources, %zu with alpha\n", avifs, with_alpha);
+    if (e.pack_measured && web::brotli_available()) {
+        CHECK_EQ(avifs, size_t(47));
+        CHECK_EQ(with_alpha, size_t(19));
     }
     if (e.measured) {
         // The big pack (2026-12-16): 1,941 resources and 14 aliases.

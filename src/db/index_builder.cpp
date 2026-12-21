@@ -88,6 +88,7 @@ struct EntryResult {
     bool clue_read = false;  // the clue reader ran: a clue_reads row is written
     ClueRead clue_status = ClueRead::Failed;
     std::vector<uint32_t> textures;
+    std::vector<ModelMaterialClue> materials;
     std::vector<std::pair<uint32_t, uint32_t>> placements;
     std::vector<ManifestModelClue> manifest_models;
     std::string fact_kind;                  // entry_facts (EntryClues::kind, width, height)
@@ -320,7 +321,7 @@ void read_clues(const ClueReader& reader, const std::vector<uint8_t>& bytes, con
                           c.links.end());
             if (c.textures.size() > kMaxClueTextures || c.placements.size() > kMaxCluePlacements ||
                 c.manifest_models.size() > kMaxClueManifestModels || c.links.size() > kMaxClueLinks ||
-                c.kind.size() > kMaxClueKindBytes) {
+                c.materials.size() > kMaxClueMaterials || c.kind.size() > kMaxClueKindBytes) {
                 r.clue_status = ClueRead::Failed;
                 return;
             }
@@ -333,6 +334,7 @@ void read_clues(const ClueReader& reader, const std::vector<uint8_t>& bytes, con
                 path_bytes += model.asset_path.size();
             }
             r.textures = std::move(c.textures);
+            r.materials = std::move(c.materials);
             r.placements = std::move(c.placements);
             r.manifest_models = std::move(c.manifest_models);
             r.fact_kind = std::move(c.kind);
@@ -343,6 +345,7 @@ void read_clues(const ClueReader& reader, const std::vector<uint8_t>& bytes, con
     } catch (...) {
         r.clue_status = ClueRead::Failed;
         r.textures.clear();
+        r.materials.clear();
         r.placements.clear();
         r.manifest_models.clear();
         r.fact_kind.clear();
@@ -1313,7 +1316,7 @@ bool count_uncovered_textures(Db& d, const std::string& revision, int64_t& uncov
 }
 
 bool verify_candidate_schema(Db& d, bool clue_tables, bool has_manifest_table, bool texture_tables,
-                             bool fact_tables) {
+                             bool fact_tables, bool material_table) {
     struct Table {
         const char* name;
         const char* columns;
@@ -1350,12 +1353,16 @@ bool verify_candidate_schema(Db& d, bool clue_tables, bool has_manifest_table, b
                              "fingerprint,provenance FROM texture_metadata LIMIT 0"},
         {"texture_mips", "SELECT base_id,level,width,height,flags,surface_bytes FROM texture_mips LIMIT 0"},
     };
+    static constexpr Table materials[] = {
+        {"model_materials", "SELECT base_id,slot,material_file_id,texture_count FROM model_materials LIMIT 0"},
+    };
     static constexpr Table facts[] = {
         {"entry_facts", "SELECT base_id,kind,width,height FROM entry_facts LIMIT 0"},
         {"entry_links", "SELECT base_id,file_id,tag FROM entry_links LIMIT 0"},
     };
     return verify(core) && (!clue_tables || verify(clues)) && (!has_manifest_table || verify(manifest)) &&
-           (!texture_tables || verify(textures)) && (!fact_tables || verify(facts));
+           (!texture_tables || verify(textures)) && (!fact_tables || verify(facts)) &&
+           (!material_table || verify(materials));
 }
 
 ProbeResult validate_candidate(const fs::path& p, const BuildTestHooks* hooks, const std::atomic<bool>* cancel,
@@ -1423,7 +1430,17 @@ ProbeResult validate_candidate(const fs::path& p, const BuildTestHooks* hooks, c
         return out;
     }
     const bool texture_tables = !g.texture_tables.empty();
-    if (!verify_candidate_schema(d, g.clue_tables, has_manifest_table != 0, texture_tables, fact_tables) ||
+    const bool materials = g.clue_tables && clue_revision_of(g.clue_provenance) >= kModelMaterialClueRevision;
+    int64_t has_materials = 0;
+    if (materials && !d.scalar_int("SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='model_materials'",
+                                   has_materials, "candidate_schema"))
+        return failure();
+    if (materials && !has_materials) {
+        out.kind = Probe::Damaged;
+        out.why = "the index is missing model_materials for its clue revision";
+        return out;
+    }
+    if (!verify_candidate_schema(d, g.clue_tables, has_manifest_table != 0, texture_tables, fact_tables, materials) ||
         !d.scalar(verify_rows ? "PRAGMA integrity_check(1)" : "PRAGMA quick_check(1)", integrity,
                   "candidate_integrity"))
         return failure();
@@ -1733,6 +1750,8 @@ BuildResult publish_working(const Paths& P, const std::string& dat_path, const B
 
 // A matching read record cannot stand in for a lost table. Invalidate it before
 // creating the table on resume, or in the same transaction as copying the record.
+constexpr const char* kForgetMaterialReads =
+    "DELETE FROM main.clue_reads WHERE base_id IN (SELECT base_id FROM main.entries WHERE container='MODL');";
 constexpr const char* kForgetManifestReads =
     "DELETE FROM main.clue_reads WHERE base_id IN (SELECT base_id FROM main.entries WHERE container='cmaC');";
 /// The same for the fact tables: without them no clue read stands, whatever it claims.
@@ -1763,6 +1782,15 @@ bool init_schema(Db& w) {
                 " provenance TEXT);"
                 "CREATE TABLE IF NOT EXISTS model_textures(base_id INTEGER, texture_file_id INTEGER);"
                 "CREATE TABLE IF NOT EXISTS map_models(base_id INTEGER, model_file_id INTEGER, placements INTEGER);",
+                "schema"))
+        return false;
+    int64_t materials = 0;
+    if (!w.scalar_int("SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='model_materials'",
+                      materials, "schema") ||
+        (!materials && !w.exec(kForgetMaterialReads, "schema")) ||
+        !w.exec("CREATE TABLE IF NOT EXISTS model_materials(base_id INTEGER, slot INTEGER,"
+                " material_file_id INTEGER, texture_count INTEGER, PRIMARY KEY(base_id,slot)) WITHOUT ROWID;"
+                "CREATE INDEX IF NOT EXISTS ix_model_materials_file ON model_materials(material_file_id);",
                 "schema"))
         return false;
     // The fact tables (index_builder.h, EntryClues::kind and links), clue rows like the
@@ -1950,6 +1978,15 @@ void seed_working(Db& w, const fs::path& out) {
                             "seed");
         else if (ok)
             ok = probe.exec(kForgetManifestReads, "seed");
+        int64_t materials = 0;
+        if (ok && clue_tables == 3 && clue_fp == 2)
+            ok = probe.scalar_int("SELECT COUNT(*) FROM src.sqlite_master WHERE type='table' AND name='model_materials'",
+                                  materials, "seed");
+        if (ok && materials)
+            ok = probe.exec("INSERT INTO main.model_materials(base_id,slot,material_file_id,texture_count) "
+                            "SELECT base_id,slot,material_file_id,texture_count FROM src.model_materials;", "seed");
+        else if (ok)
+            ok = probe.exec(kForgetMaterialReads, "seed");
         // The fact tables, when the published index has them. One that does not was
         // read by a clue revision from before them, so its rows are all read again
         // anyway (adopt_working()); if it claims otherwise its reads are forgotten.
@@ -2066,7 +2103,7 @@ struct Adopted {
 std::string delete_rows_in(const char* temp_table) {
     std::string out;
     for (const char* t : {"entries", "chunks", "clue_reads", "model_textures", "map_models", "manifest_models",
-                          "entry_facts", "entry_links", "texture_metadata", "texture_mips"})
+                          "model_materials", "entry_facts", "entry_links", "texture_metadata", "texture_mips"})
         out += std::string("DELETE FROM ") + t + " WHERE base_id IN (SELECT base_id FROM temp." + temp_table + ");";
     return out;
 }
@@ -2102,8 +2139,9 @@ bool adopt_working(Db& w, const ArchiveIdentity& id, const std::string& dat_path
         const RowReuse reuse = row_reuse(g.parser_version, want.parser);
         if (reuse == RowReuse::None) {
             if (!w.exec("DELETE FROM entries; DELETE FROM chunks; DELETE FROM clue_reads; DELETE FROM model_textures;"
-                        "DELETE FROM map_models; DELETE FROM manifest_models; DELETE FROM entry_facts;"
-                        "DELETE FROM entry_links; DELETE FROM texture_metadata; DELETE FROM texture_mips;",
+                        "DELETE FROM model_materials; DELETE FROM map_models; DELETE FROM manifest_models;"
+                        "DELETE FROM entry_facts; DELETE FROM entry_links; DELETE FROM texture_metadata;"
+                        "DELETE FROM texture_mips;",
                         "adopt"))
                 return false;
             a.wiped = true;
@@ -2233,6 +2271,8 @@ bool complete_generation(Db& w, const Gw2Dat& dat, const ArchiveIdentity& id, co
                      ";DELETE FROM entry_facts WHERE base_id NOT IN " + clue_entries +
                      ";DELETE FROM entry_links WHERE base_id NOT IN (SELECT base_id FROM entries"
                      " WHERE type = 'packfile' AND container IN ('AFNT','txtm','MODL'));"
+                     "DELETE FROM model_materials WHERE base_id NOT IN (SELECT base_id FROM entries"
+                     " WHERE type = 'packfile' AND container = 'MODL');"
                      "DELETE FROM model_textures WHERE base_id NOT IN (SELECT base_id FROM entries"
                      " WHERE type = 'packfile' AND container = 'MODL');"
                      "DELETE FROM map_models WHERE base_id NOT IN (SELECT base_id FROM entries"
@@ -2345,7 +2385,7 @@ size_t payload_bytes(const EntryResult& r) {
     size_t n = sizeof(EntryResult) + r.magic.size() + r.type.size() + r.container.size() + r.error.size() +
                r.fingerprint.size() + r.file_ids.size() * sizeof(uint32_t) + r.textures.size() * sizeof(uint32_t) +
                r.placements.size() * sizeof(r.placements[0]) + r.fact_kind.size() +
-               r.links.size() * sizeof(ClueLink);
+               r.links.size() * sizeof(ClueLink) + r.materials.size() * sizeof(ModelMaterialClue);
     for (const ChunkInfo& c : r.chunks) n += sizeof(ChunkInfo) + c.fourcc.size() + c.variant.size();
     for (const auto& model : r.manifest_models) n += sizeof(model) + model.asset_path.size();
     n += r.texture.fourcc.size() + r.texture.error.size() + r.texture.mips.size() * sizeof(MipInfo);
@@ -2405,6 +2445,7 @@ struct RowWriter {
     const std::string clue_prov;     // Provenance::clue
     const std::string texture_prov;  // Provenance::texture
     Stmt ins_entry, del_chunks, ins_chunk;
+    Stmt del_materials, ins_material;
     Stmt del_clue_read, del_textures, del_placements, del_manifest_models, del_fact, del_links;
     Stmt ins_clue_read, ins_texture, ins_placement, ins_manifest_model, ins_fact, ins_link;
     Stmt del_texture_meta, del_texture_mips, ins_texture_meta, ins_texture_mip;
@@ -2420,6 +2461,9 @@ struct RowWriter {
                          "VALUES(?,?,?,?,?,?)",
                          ins_chunk, "prepare") &&
                w.prepare("DELETE FROM clue_reads WHERE base_id=?", del_clue_read, "prepare") &&
+               w.prepare("DELETE FROM model_materials WHERE base_id=?", del_materials, "prepare") &&
+               w.prepare("INSERT INTO model_materials(base_id,slot,material_file_id,texture_count) VALUES(?,?,?,?)",
+                         ins_material, "prepare") &&
                w.prepare("DELETE FROM model_textures WHERE base_id=?", del_textures, "prepare") &&
                w.prepare("DELETE FROM map_models WHERE base_id=?", del_placements, "prepare") &&
                w.prepare("DELETE FROM manifest_models WHERE base_id=?", del_manifest_models, "prepare") &&
@@ -2495,11 +2539,11 @@ struct RowWriter {
     /// its fingerprint and provenance) and the payload rows are written in one batch
     /// transaction; each insert is its own checked site ("insert_clue_read",
     /// "insert_clue_texture", "insert_clue_placement", "insert_clue_manifest_model",
-    /// "insert_clue_fact", "insert_clue_link") so the tests can fail between them.
+    /// "insert_clue_fact", "insert_clue_link", "insert_clue_material") for failure injection.
     bool write_clues(const EntryResult& r) {
         if (!is_clue_entry(r.type, r.container)) return true;
         for (Stmt* del : {&del_clue_read, &del_textures, &del_placements, &del_manifest_models, &del_fact,
-                          &del_links}) {
+                          &del_links, &del_materials}) {
             sqlite3_reset(del->st);
             Binds d;
             d(sqlite3_bind_int64(del->st, 1, r.base_id));
@@ -2514,6 +2558,15 @@ struct RowWriter {
             b(sqlite3_bind_text(ins_clue_read.st, 3, r.fingerprint.c_str(), -1, SQLITE_TRANSIENT));
             b(sqlite3_bind_text(ins_clue_read.st, 4, clue_prov.c_str(), -1, SQLITE_TRANSIENT));
             if (!w.bound(b, "bind_clues") || !w.done(ins_clue_read, "insert_clue_read")) return false;
+        }
+        for (const ModelMaterialClue& m : r.materials) {
+            sqlite3_reset(ins_material.st);
+            Binds b;
+            b(sqlite3_bind_int64(ins_material.st, 1, r.base_id));
+            b(sqlite3_bind_int64(ins_material.st, 2, m.slot));
+            b(sqlite3_bind_int64(ins_material.st, 3, m.material_file_id));
+            b(sqlite3_bind_int64(ins_material.st, 4, m.texture_count));
+            if (!w.bound(b, "bind_clues") || !w.done(ins_material, "insert_clue_material")) return false;
         }
         for (uint32_t t : r.textures) {
             sqlite3_reset(ins_texture.st);

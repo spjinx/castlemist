@@ -4241,8 +4241,8 @@ void cmd_content(const Args& a) {
     const std::string source = has(a, "name-source") ? a.at("name-source") : "combined";
     const bool combined = source == "combined";
     if (!combined && source != "schema" && source != "name-guess" &&
-        source != "strings" && source != "word-list") {
-        fail("--name-source must be combined, schema, name-guess, strings or word-list");
+        source != "devtools" && source != "strings" && source != "word-list") {
+        fail("--name-source must be combined, schema, name-guess, devtools, strings or word-list");
     }
     if (source == "word-list" && !word_list) fail("--name-source word-list requires --word-list");
     if (word_list && !combined && source != "word-list")
@@ -4279,6 +4279,7 @@ void cmd_content(const Args& a) {
                     : std::span<const cs::ContentTypeInfo>{});
             }
             if (combined || source == "name-guess") ex::add_namespace_guess_words(words);
+            if (combined || source == "devtools") words.add_devtool_words();
             for (const auto& label : labels) {
                 if (words.limited()) break;
                 words.add(label);

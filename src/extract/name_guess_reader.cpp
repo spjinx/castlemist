@@ -163,7 +163,7 @@ public:
     // L2: never Ok with none). A nonempty array with a null pointer, or a root field
     // past its chunk: Malformed. More distinct textures than max_clue_textures:
     // OverBudget, as soon as they are seen (M4).
-    void read_textures(std::set<uint32_t>& out) {
+    void read_textures(std::set<uint32_t>& out, std::vector<db::ModelMaterialClue>* materials) {
         out.clear();
         const Chunk* c = find("MODL");
         if (!c) return;
@@ -182,14 +182,20 @@ public:
         const std::string mat_type = element_type(*mats, mat_size);
         const Span ms = span_at(perm + mats->offset, static_cast<uint64_t>(ptr_), lim_.max_meshes);
         const Field* texs = field(mat_type, "textures");
-        if (!texs) return;
+        const Field* file = materials ? field(mat_type, "filename") : nullptr;
+        if (!texs && !file) return;
         std::string tex_type;  // looked up once a material lists a texture
         uint64_t stride = 0;
         const Field* fname = nullptr;
         for (uint32_t i = 0; i < ms.count; ++i) {
             const size_t m = follow(ms.base + static_cast<size_t>(i) * ptr_);
             if (!m) continue;  // a null material, which the extractor skips too
-            if (u32(m + texs->offset) == 0) continue;
+            const uint32_t count = texs ? u32(m + texs->offset) : 0;
+            if (file) {
+                const uint32_t id = filename_at(m + file->offset);
+                if (id) materials->push_back({i, id, count});
+            }
+            if (!count) continue;
             if (tex_type.empty()) {
                 tex_type = element_type(*texs, stride);
                 fname = field(tex_type, "filename");
@@ -785,17 +791,23 @@ GuessRead read_guess_rig_trait(std::span<const uint8_t> modl, const nlohmann::js
     return r;
 }
 
-GuessRead read_model_textures(std::span<const uint8_t> modl, const nlohmann::json& tpl, std::vector<uint32_t>& out,
-                              const GuessReadLimits& limits) {
+static GuessRead read_model_references(std::span<const uint8_t> modl, const nlohmann::json& tpl,
+                                       std::vector<uint32_t>& out, const GuessReadLimits& limits,
+                                       std::vector<db::ModelMaterialClue>* materials) {
     std::set<uint32_t> t;
     const GuessRead r = guarded([&] {
         GuessReader rd(modl, tpl, limits);
         rd.open("MODL");
-        rd.read_textures(t);
+        rd.read_textures(t, materials);
     });
     out.clear();
     if (r == GuessRead::Ok) out.assign(t.begin(), t.end());
     return r;
+}
+
+GuessRead read_model_textures(std::span<const uint8_t> modl, const nlohmann::json& tpl, std::vector<uint32_t>& out,
+                              const GuessReadLimits& limits) {
+    return read_model_references(modl, tpl, out, limits, nullptr);
 }
 
 std::string ModelParts::kind() const {
@@ -1032,7 +1044,7 @@ void read_index_clues(const std::string& type, const std::string& container, con
     }
     GuessRead r = GuessRead::NotModel;
     if (container == "MODL")
-        r = read_model_textures(bytes, tpl, out.textures, index_clue_limits());
+        r = read_model_references(bytes, tpl, out.textures, index_clue_limits(), &out.materials);
     else if (container == "mapc")
         r = read_map_models(bytes, tpl, out.placements, index_clue_limits());
     switch (r) {
@@ -1042,6 +1054,7 @@ void read_index_clues(const std::string& type, const std::string& container, con
     }
     if (out.status != castlemist::db::ClueRead::Ok) {
         out.textures.clear();
+        out.materials.clear();
         out.placements.clear();
         return;
     }

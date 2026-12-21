@@ -766,6 +766,7 @@ namespace Castlemist
             if (sum.doors > 0) Debug.Log("CASTLEMIST doors=" + sum.doors);
             if (sum.mapLights + sum.modelLights > 0) Debug.Log("CASTLEMIST mapLights=" + sum.mapLights + " modelLights=" + sum.modelLights);
             Debug.Log(sum.PlanLine());
+            Debug.Log(sum.CountsLine());
         }
 
         /// An instance's rotation and scale, on top of its prefab root's own: Unity leaves the
@@ -1281,7 +1282,7 @@ namespace Castlemist
                     {
                         ImportSummary s = WorldImporter.Import(path, unityScale, opts);
                         WorldImporter.Log(s);
-                        status = s.PlanLine() + "\n" + (s.probeLine ?? "no probe") + "\n" + (s.terrainCheckLine ?? "") + "\n" + (s.envLine ?? "") + "\n" + s.warnings.Count + " warnings, " + s.errors.Count + " errors (see the Console)";
+                        status = s.PlanLine() + "\n" + s.CountsLine() + "\n" + (s.probeLine ?? "no probe") + "\n" + (s.terrainCheckLine ?? "") + "\n" + (s.envLine ?? "") + "\n" + s.warnings.Count + " warnings, " + s.errors.Count + " errors (see the Console)";
                     }
                     catch (Exception e)
                     {

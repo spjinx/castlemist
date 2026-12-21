@@ -1,0 +1,155 @@
+Gw2.Common.Achievement.Rapid Content
+Gw2.Common.AchievementCategory.Rapid Content
+Gw2.Common.Affinity.Playtime Events
+Gw2.Common.Audio.Global.Map.X06
+Gw2.Common.Chatter.Arch Rebuild Post Scarlet
+Gw2.Common.Chatter.Playtime Events
+Gw2.Common.Chatter.Precursor Crafting
+Gw2.Common.Chatter.Rapid Content
+Gw2.Common.Cinematic.Quest.Intro
+Gw2.Common.Cinematic.Vistas
+Gw2.Common.Conversation.Playtime Events
+Gw2.Common.Conversation.Precursor Crafting
+Gw2.Common.Conversation.Rapid Content
+Gw2.Common.CraftingRecipe.Precursor Crafting
+Gw2.Common.Dialog.Precursor Crafting
+Gw2.Common.Effect.Audio.Event.Halloween
+Gw2.Common.Effect.Audio.Halloween
+Gw2.Common.Effect.Event.Playtime Events
+Gw2.Common.Effect.Event.Valley Arch
+Gw2.Common.Effect.Precursor Crafting
+Gw2.Common.Effect.Rapid Content
+Gw2.Common.Family.Events.Playtime Events
+Gw2.Common.Gadget.Chests
+Gw2.Common.Gadget.Chests.Mastery
+Gw2.Common.Gadget.Desert.Chests
+Gw2.Common.Item.Bundle.Event.Rapid Content
+Gw2.Common.Item.Bundle.Quest.Intro
+Gw2.Common.Item.Event.Playtime Events
+Gw2.Common.Item.Precursor Crafting
+Gw2.Common.Item.Precursor Crafting.Frenzy
+Gw2.Common.Item.Rapid Content
+Gw2.Common.Item.Rapid Content.Crafting
+Gw2.Common.Item.Sunken Chests
+Gw2.Common.Item.Sunken Chests.Effects
+Gw2.Common.Item.Sunken Chests.Skins
+Gw2.Common.Item.Weapon.Rapid Content
+Gw2.Common.Lurk.Rapid Content
+Gw2.Common.Mail.Playtime Events
+Gw2.Common.Mail.Rapid Content
+Gw2.Common.Map.Quest.Intro
+Gw2.Common.MapCinematic.Playtime Events
+Gw2.Common.MapCinematic.Rapid Content
+Gw2.Common.Marker.Holiday.Halloween
+Gw2.Common.Marker.Mastery.Vendors
+Gw2.Common.Marker.Precursor Crafting
+Gw2.Common.Marker.Rapid Content
+Gw2.Common.Mini.Pet.Rapid Content
+Gw2.Common.Progress.Achievement.Rapid Content
+Gw2.Common.Progress.Chests
+Gw2.Common.Progress.Event.Valley Arch
+Gw2.Common.Progress.Jungle.Roots.Chests
+Gw2.Common.Progress.Playtime Events
+Gw2.Common.Progress.Precursor
+Gw2.Common.Progress.Quest.Intro
+Gw2.Common.Progress.Rapid Content
+Gw2.Common.Rapid Content
+Gw2.Common.Reward.Playtime Events
+Gw2.Common.Reward.Precursor Crafting
+Gw2.Common.Reward.Rapid Content
+Gw2.Common.Script.Event.Playtime Events
+Gw2.Common.Script.Precursor Crafting Content
+Gw2.Common.Script.Strike Mission
+Gw2.Common.Script.Sunken Chests
+Gw2.Common.Sector.Intro
+Gw2.Common.Skill.Buff.Arch Rebuild Post Scarlet
+Gw2.Common.Skill.Desert.Chests
+Gw2.Common.Skill.Item.Toy
+Gw2.Common.Skill.Playtime Events
+Gw2.Common.Skill.Precursor Crafting
+Gw2.Common.Skin.Armor.Rapid Content
+Gw2.Common.Skin.Weapon.Content.Toy
+Gw2.Common.Skin.Weapon.Rapid Content
+Gw2.Common.Skin.Weapon.Rewards.Precursor
+Gw2.Common.Species.Desert.Shared
+Gw2.Common.Species.Jungle.Shared
+Gw2.Common.Species.Precursor
+Gw2.Common.Species.Sunken Chests
+Gw2.Common.Team.Rapid Content
+Gw2.Common.Toy
+Gw2.Common.Toy.Reward
+Gw2.Common.Toy.Reward.Buffs
+Gw2.Common.Toy.Reward.Bundles
+Gw2.Common.Transformation.Precursor Crafting
+Gw2.Common.Transformation.Rapid Content
+Gw2.Common.Trigger.Playtime Events
+Gw2.Common.Trigger.Rapid Content
+Gw2.Common.Trigger.Strike Mission
+Gw2.World.Tyria.Alpine.Cascades._Dialog
+Gw2.World.Tyria.Alpine.Hall.X06 Story
+Gw2.World.Tyria.Alpine.Hall.X06 Story._Dialog
+Gw2.World.Tyria.Alpine.Slope.X06 Story
+Gw2.World.Tyria.Alpine.Slope.X06 Story._Dialog
+Gw2.World.Tyria.Desert.Archipelago._Dialog
+Gw2.World.Tyria.Desert.River.Race._Dialog
+Gw2.World.Tyria.Desert.Torment.Race._Dialog
+Gw2.World.Tyria.Jade.Forest
+Gw2.World.Tyria.Jade.Forest.Audio
+Gw2.World.Tyria.Jade.Forest.Audio.Areas
+Gw2.World.Tyria.Jade.Forest.Audio.Areas.Music
+Gw2.World.Tyria.Jade.Forest.Audio.Areas.Story
+Gw2.World.Tyria.Jade.Forest.Audio.Events
+Gw2.World.Tyria.Jade.Forest.Events
+Gw2.World.Tyria.Jade.Forest.Story
+Gw2.World.Tyria.Jade.Forest._Dialog
+Gw2.World.Tyria.Jade.Sea.Events.Container._Dialog
+Gw2.World.Tyria.Jade.Sea._Dialog
+Gw2.World.Tyria.Jade.Sea._Dialog.Ambient
+Gw2.World.Tyria.Jade.Sea._Dialog.Events
+Gw2.World.Tyria.Magic.Coast._Dialog
+Gw2.World.Tyria.Magic.Coast._Dialog.Events
+Gw2.World.Tyria.Magic.Forest
+Gw2.World.Tyria.Magic.Forest.Audio
+Gw2.World.Tyria.Magic.Forest.Audio.Areas
+Gw2.World.Tyria.Magic.Forest.Audio.Events
+Gw2.World.Tyria.Magic.Forest.Audio.Events.Music
+Gw2.World.Tyria.Magic.Forest.Events
+Gw2.World.Tyria.Magic.Forest.Story
+Gw2.World.Tyria.Magic.Forest._Dialog
+Gw2.World.Tyria.Magic.Forest._Dialog.Events
+Gw2.World.Tyria.Magic.Forest._Dialog.Puzzle
+Gw2.World.Tyria.Raid.E1R4.Precursor Crafting
+Gw2.World.Tyria.Sky.Rise._Dialog
+Gw2.World.Tyria.Sky.Rise._Dialog.Story
+Gw2.World.Tyria.Sky.Tower._Dialog
+Gw2.World.Tyria.Sky.Tower._Dialog.Story
+Gw2.World.Tyria.Valley.Arch Rebuild Post Scarlet
+Gw2.World.Tyria.Valley.Arch Rebuild Post Scarlet.Audio
+Gw2.World.Tyria.Valley.Arch Rebuild Post Scarlet.Audio.Event
+Gw2.World.Tyria.Valley.Arch Rebuild Post Scarlet.Raid
+Gw2.World.Tyria.Valley.Arch Rebuild Post Scarlet.Raid.Dialog
+Gw2.World.Tyria.Valley.Arch Rebuild Post Scarlet.Season One Recap
+Gw2.World.Tyria.Valley.Arch Rebuild Post Scarlet.Story
+Gw2.World.Tyria.Valley.Arch Rebuild Post Scarlet.Story.Desert
+Gw2.World.Tyria.Valley.Arch Rebuild Post Scarlet.X06 Story
+Gw2.World.Tyria.Valley.Arch Rebuild Post Scarlet.X06 Story.Ch00A
+Gw2.World.Tyria.Valley.Arch Rebuild Post Scarlet.X06 Story.Ch00A._Dialog
+Gw2.World.Tyria.Valley.Arch Rebuild Post Scarlet.X06 Story.Ch01B
+Gw2.World.Tyria.Valley.Arch Rebuild Post Scarlet.X06 Story.Ch01B._Dialog
+Gw2.World.Tyria.Valley.Divinity.X06 Story
+Gw2.World.Tyria.Valley.Divinity.X06 Story._Dialog
+Gw2.World.Tyria.Valley.Divinity._Dialog
+Gw2.World.Tyria.Valley.Port._Dialog
+Gw2.World.Tyria.Wetland.Complex.X06 Story
+Gw2.World.Tyria.Wetland.Complex.X06 Story._Dialog
+Gw2.World.Tyria.Wetland.Grove.X06 Story
+Gw2.World.Tyria.Wetland.Grove.X06 Story._Dialog
+Gw2.World.Tyria.Wild.Delta._Dialog
+Gw2.World.Tyria.Wild.Delta._Dialog.Events
+Gw2.World.Tyria.Wild.Island._Dialog
+Gw2.World.Tyria.Wild.Island._Dialog.Events
+Gw2.World.Tyria.Wild.Maw._Dialog
+Gw2.World.Tyria.Wild.Maw._Dialog.Events
+Gw2.World.Tyria.Wild.Ruins._Dialog
+Gw2.World.Tyria.Wild.Titan.Audio.Areas.Cave
+Gw2.World.Tyria.Wild.Titan._Dialog

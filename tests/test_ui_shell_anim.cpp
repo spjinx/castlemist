@@ -828,4 +828,16 @@ CM_TEST(shell_anim, session_plays_a_graph_sequence_on_the_machines_model) {
     CHECK_EQ(h.s().clip_name, std::string("walk"));
 }
 
+// The host model goes up only for the entry on show: an archive entry the list also
+// selected, or a loose file, which the list's old selection does not name.
+CM_TEST(shell_anim, a_loose_file_is_current_whatever_the_list_selected) {
+    CHECK(shell::anim_entry_current(42, 42, 42, false));
+    CHECK_FALSE(shell::anim_entry_current(42, 42, 7, false));   // another row is selected
+    CHECK_FALSE(shell::anim_entry_current(42, 7, 42, false));   // the pane moved on
+    CHECK(shell::anim_entry_current(0, 0, 42, true));           // a loose file after row 42
+    CHECK(shell::anim_entry_current(0, 0, 0, true));
+    CHECK_FALSE(shell::anim_entry_current(0, 0, 42, false));    // no loose file on show
+    CHECK_FALSE(shell::anim_entry_current(0, 42, 42, true));
+}
+
 } // namespace

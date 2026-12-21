@@ -450,11 +450,36 @@ dotnet run --project tools/unity/Tests~ -- <export dir>   # Unity-free planner a
   installed (copy `Castlemist` into `Assets` first, then add Unity UI and Post
   Processing): Unity UI code needs `CASTLEMIST_UGUI`, Post Processing code
   `CASTLEMIST_PPV2`, both asmdef version defines.
-- **Unity package tarballs:** `cmake --build --preset release --target
-  unity_packages` writes `build/release/unity/com.castlemist.unity-<version>.tgz`
-  and `com.castlemist.avatar-<version>.tgz` (`cmake/UnityPackage.cmake`; each
-  file gets a `.meta` with a fixed GUID). The release zip carries them in
-  `tools/unity/`. Check one with Package Manager's **Add package from
+- **Unity package tarballs and VPM zips:** `python tools/unity/make_vpm.py`
+  writes `build/release/unity/com.castlemist.unity-<version>.tgz` and `.zip`,
+  the same for `com.castlemist.avatar`, and adds the version to the VPM listing
+  `docs/vpm.json` (published at `https://spjinx.github.io/castlemist/vpm.json`;
+  a released version is never rewritten). Each file gets a `.meta` with a fixed
+  GUID. `cmake --build --preset release --target unity_packages` makes the same
+  archives without touching the listing; `make_vpm.py --check docs/vpm.json`
+  validates the listing (the docs workflow runs it). At release, run
+  `make_vpm.py --verify docs/vpm.json build/release/unity`: it passes only on
+  complete, consistent outputs. Both zips must be there and match the listing;
+  the tarballs may both be missing (a zip-only upload), but one alone fails, and
+  each must hold the same files as its zip (same names under `package/`, each
+  once, same kind, same bytes). Then upload both `.zip` files by
+  hand to the GitHub release `v<version>` (the listing's URLs point there).
+  No workflow builds or uploads them. Transfer profiles with your own paths go
+  in `<project>/UserSettings/Castlemist/TransferTargets`; only
+  `TransferTargets/example.json` ships (nothing else in that folder or its
+  subfolders, in any letter case, whatever git ignores). `make_vpm.py` builds
+  in a new staging folder and changes `build/release/unity` and the listing
+  only when the listing accepts the new archives. A destination that is a
+  folder, or one that would change and is read-only or held open, stops it
+  first, with nothing changed (the checks only look; no file is renamed, so
+  names keep their letter case). Then
+  each changed file is replaced in one step, the listing last; files with the
+  same bytes are left alone. It never moves or deletes a file it did not make
+  (no backups, no `.old` files). This is not all or none: if a replacement
+  still fails or you press Ctrl+C, it lists which files are new and which are
+  old, and keeps the staging folder. `--verify` fails while the zips, tarballs
+  and listing do not agree, and passes again once a rerun completes the set.
+  The `make_vpm` ctest checks all of this. The release zip carries the tarballs in `tools/unity/`. Check one with Package Manager's **Add package from
   tarball...** in a fresh project. The avatar package depends on
   `com.castlemist.unity` (same version), so add the Castlemist tarball first;
   added alone, Package Manager refuses it. Install orders to check: core only;

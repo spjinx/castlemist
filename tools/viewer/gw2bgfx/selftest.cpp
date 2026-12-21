@@ -76,6 +76,12 @@ static void testToken() {
     CHECK(tokenEncode32("xotile") == 833957328u, "got 0x%08X", tokenEncode32("xotile"));
     CHECK(tokenEncode32("prjfall") == 0u, "got 0x%08X", tokenEncode32("prjfall"));
     CHECK(tokenEncode32("zotile") == 0u, "got 0x%08X", tokenEncode32("zotile"));
+
+    // A trailing 'a' is digit 0 and adds nothing, so `layera` and `layer` share a
+    // token (from upstream castlemist 3f7674e). Which spelling a shader means is
+    // canonicalTokenName23's job, not the encoder's.
+    CHECK(tokenEncode32("layera") == 0x30453DACu && tokenEncode32("layer") == 0x30453DACu,
+          "got 0x%08X / 0x%08X", tokenEncode32("layera"), tokenEncode32("layer"));
 }
 
 // ---------------------------------------------------------------------------

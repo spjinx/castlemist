@@ -105,6 +105,218 @@ namespace Castlemist.Tests
 
         static int Main(string[] args)
         {
+            // v0.6.1: CASTLEMIST_VRC / CASTLEMIST_GMMENU in Player defines follow the packages; nothing else moves.
+            Run("defines.merge", () =>
+            {
+                var add = new List<string>();
+                var drop = new List<string>();
+                var owned = new HashSet<string>();
+                Check(DefineRules.Merge("FOO;BAR", true, false, owned, add, drop) == "FOO;BAR;CASTLEMIST_VRC", "add vrc");
+                Check(string.Join(",", add) == "CASTLEMIST_VRC" && drop.Count == 0, "added list");
+                Check(owned.SetEquals(new[] { "CASTLEMIST_VRC" }), "added is owned");
+                Check(DefineRules.Merge("", true, true, new HashSet<string>()) == "CASTLEMIST_VRC;CASTLEMIST_GMMENU", "both into empty");
+                Check(DefineRules.Merge(null, false, false, new HashSet<string>()) == null, "null stays");
+                // Already right (spaces and order kept): null, so no set and no recompile.
+                Check(DefineRules.Merge("CASTLEMIST_GMMENU; X ;CASTLEMIST_VRC", true, true, new HashSet<string>()) == null, "unchanged");
+                // Removed only when Castlemist added it.
+                var ownBoth = new HashSet<string> { "CASTLEMIST_VRC", "CASTLEMIST_GMMENU" };
+                Check(DefineRules.Merge("A;CASTLEMIST_VRC;B;CASTLEMIST_GMMENU", true, false, ownBoth) == "A;CASTLEMIST_VRC;B", "drop owned gm");
+                Check(ownBoth.SetEquals(new[] { "CASTLEMIST_VRC" }), "dropped is not owned");
+                Check(DefineRules.Merge("CASTLEMIST_VRC;CASTLEMIST_VRC_AVATARS;CASTLEMIST_GMMENU", false, false,
+                                        new HashSet<string> { "CASTLEMIST_VRC", "CASTLEMIST_GMMENU" }) == "CASTLEMIST_VRC_AVATARS", "drop both, keep avatars");
+                Check(DefineRules.Merge("CASTLEMIST_VRC_AVATARS", false, false, new HashSet<string>()) == null, "lookalike untouched");
+                // The user's own symbols stay, even with the package gone.
+                var none = new HashSet<string>();
+                Check(DefineRules.Merge("A;CASTLEMIST_VRC;CASTLEMIST_GMMENU", false, false, none) == null, "user's defines kept");
+                Check(none.Count == 0, "user's defines not owned");
+                // Already there by hand: not taken over, so still kept later.
+                var mine = new HashSet<string>();
+                Check(DefineRules.Merge("CASTLEMIST_VRC", true, false, mine) == null && mine.Count == 0, "present, not owned");
+                // The user took ours out: no longer owned; a null owned set never removes.
+                var gone = new HashSet<string> { "CASTLEMIST_GMMENU" };
+                Check(DefineRules.Merge("A", false, false, gone) == null && gone.Count == 0, "stale ownership dropped");
+                Check(DefineRules.Merge("CASTLEMIST_VRC", false, false, null) == null, "no owned set: nothing removed");
+                // Idempotent: a second run on the result changes nothing.
+                var twice = new HashSet<string>();
+                string once = DefineRules.Merge("X", true, true, twice);
+                Check(once != null && DefineRules.Merge(once, true, true, twice) == null, "second run is a no-op");
+            });
+            // Fix round 2: DefineRules.Sync over a fake Player settings + tracking file that can fail on cue.
+            string[] targets = { "Standalone", "Android", "iPhone" };
+            Run("defines.sync_round_trip", () =>
+            {
+                var h = new FakeDefineHost(targets);
+                h.Defines["Standalone"] = "USER";
+                Check(DefineRules.Sync(h, targets, true, false), "added");
+                Check(h.All("CASTLEMIST_VRC") && h.Defines["Standalone"] == "USER;CASTLEMIST_VRC", "vrc everywhere " + h.Defines["Standalone"]);
+                Check(h.Ledger != null && !h.Ledger.Contains("_VRC adding") && h.Ledger.Contains("Android CASTLEMIST_VRC"), "owned recorded:\n" + h.Ledger);
+                int writes = h.Writes;
+                Check(!DefineRules.Sync(h, targets, true, false) && h.Writes == writes, "second run changes and writes nothing");
+                Check(DefineRules.Sync(h, targets, false, false), "removed");
+                Check(h.None("CASTLEMIST_VRC") && h.Defines["Standalone"] == "USER" && h.Ledger == null, "clean: " + h.Ledger);
+                Check(h.Warnings.Count == 0, "no warnings: " + string.Join(" | ", h.Warnings));
+            });
+            Run("defines.sync_interrupted_add", () =>
+            {
+                // The reviewer's case: the Android setter throws after Standalone got the symbol.
+                var h = new FakeDefineHost(targets) { FailSet = "Android" };
+                DefineRules.Sync(h, targets, true, false);
+                Check(h.Defines["Standalone"] == "CASTLEMIST_VRC" && h.Defines["Android"] == "" && h.Defines["iPhone"] == "", "partial");
+                Check(h.Ledger.Contains("Standalone CASTLEMIST_VRC") && !h.Ledger.Contains("_VRC adding"), "Standalone owned:\n" + h.Ledger);
+                Check(h.Warnings.Any(w => w.Contains("could not set Android")), "warned");
+                h.FailSet = null;                       // retry with the SDK, then uninstall it
+                Check(DefineRules.Sync(h, targets, true, false) && h.All("CASTLEMIST_VRC"), "retry");
+                Check(DefineRules.Sync(h, targets, false, false) && h.None("CASTLEMIST_VRC") && h.Ledger == null, "uninstall leaves nothing");
+                // The editor stops after the intent is written (the outcome write fails, as a crash would leave it).
+                var c = new FakeDefineHost(targets) { FailWriteAfter = 1 };
+                DefineRules.Sync(c, targets, true, false);
+                Check(c.Ledger.Contains("Standalone CASTLEMIST_VRC adding"), "intent left:\n" + c.Ledger);
+                Check(c.Defines["Standalone"] == "CASTLEMIST_VRC" && c.Defines["Android"] == "", "stopped after Standalone");
+                c.FailWriteAfter = -1;
+                // SDK gone before the next run. The set may have happened or the user may have typed it in since: the
+                // two look the same, so it is kept as the user's, with a warning, and never removed.
+                DefineRules.Sync(c, targets, false, false);
+                Check(c.Defines["Standalone"] == "CASTLEMIST_VRC" && c.Ledger == null, "unclear add kept " + c.Ledger);
+                Check(c.Warnings.Any(w => w.Contains("interrupted") && w.Contains("CASTLEMIST_VRC in Standalone")), "unclear add warned");
+                // An intent whose symbol is not there: dropped, and the retry adds, owns and later removes it.
+                var e = new FakeDefineHost(targets) { Ledger = "Standalone CASTLEMIST_VRC adding\n" };
+                e.Defines["Standalone"] = "USER";
+                Check(DefineRules.Sync(e, targets, true, false) && e.All("CASTLEMIST_VRC") && !e.Ledger.Contains("_VRC adding"), "absent add retried\n" + e.Ledger);
+                Check(DefineRules.Sync(e, targets, false, false) && e.None("CASTLEMIST_VRC") && e.Defines["Standalone"] == "USER" && e.Ledger == null,
+                      "retried add owned and removed " + e.Ledger);
+                Check(e.Warnings.Count == 0, "no warnings: " + string.Join(" | ", e.Warnings));
+            });
+            Run("defines.sync_interrupted_add_manual", () =>
+            {
+                // Fix round 3, the reviewer's case: the editor stops inside the setter, before it applies anything,
+                // leaving "<target> <symbol> adding". The user then types the symbol in by hand. Whether the package is
+                // gone at the next start or removed later, the user's symbol stays. Both symbols, both orders.
+                foreach (string sym in new[] { DefineRules.Vrc, DefineRules.GmMenu })
+                    foreach (bool presentOnRestart in new[] { false, true })
+                    {
+                        string what = sym + (presentOnRestart ? " package present on restart" : " package gone on restart");
+                        bool vrc = presentOnRestart && sym == DefineRules.Vrc, gm = presentOnRestart && sym == DefineRules.GmMenu;
+                        var h = new FakeDefineHost(targets) { Ledger = "Standalone " + sym + " adding\n" };
+                        h.Defines["Standalone"] = "USER;" + sym;
+                        DefineRules.Sync(h, targets, vrc, gm);
+                        Check(h.Defines["Standalone"] == "USER;" + sym, what + ": kept " + h.Defines["Standalone"]);
+                        Check(h.Ledger == null || !h.Ledger.Contains("Standalone " + sym), what + ": not owned\n" + h.Ledger);
+                        Check(h.Warnings.Any(w => w.Contains("interrupted") && w.Contains(sym + " in Standalone")), what + ": warned");
+                        if (presentOnRestart)
+                        {
+                            Check(DefineRules.Symbols(h.Defines["Android"]).Contains(sym), what + ": other targets added");
+                            DefineRules.Sync(h, targets, false, false);      // now uninstall it
+                            Check(h.Defines["Standalone"] == "USER;" + sym, what + ": kept after uninstall " + h.Defines["Standalone"]);
+                            Check(h.Defines["Android"] == "" && h.Defines["iPhone"] == "", what + ": ours removed elsewhere");
+                            Check(h.Warnings.Any(w => w.Contains(sym + " is in Scripting Define Symbols for Standalone")), what + ": told how to remove it");
+                        }
+                    }
+                // The warning is not lost when this run stops at its first write after settling.
+                var f = new FakeDefineHost(targets) { Ledger = "Standalone CASTLEMIST_VRC adding\n", FailWriteAfter = 0 };
+                f.Defines["Standalone"] = "CASTLEMIST_VRC";
+                DefineRules.Sync(f, targets, true, false);
+                Check(f.Warnings.Any(w => w.Contains("interrupted") && w.Contains("CASTLEMIST_VRC in Standalone")), "warned before the write");
+            });
+            Run("defines.sync_interrupted_remove", () =>
+            {
+                // The reviewer's case: all owned, Android throws while removing; the user puts Standalone's back by hand.
+                var h = new FakeDefineHost(targets);
+                DefineRules.Sync(h, targets, true, false);
+                h.FailSet = "Android";
+                DefineRules.Sync(h, targets, false, false);
+                Check(h.Defines["Standalone"] == "" && h.Defines["Android"] == "CASTLEMIST_VRC", "partial");
+                Check(!h.Ledger.Contains("Standalone") && h.Ledger.Contains("Android CASTLEMIST_VRC\n") && !h.Ledger.Contains("_VRC removing"),
+                      "Android still owned, Standalone not:\n" + h.Ledger);
+                h.FailSet = null;
+                h.Defines["Standalone"] = "CASTLEMIST_VRC";      // the user's own now
+                DefineRules.Sync(h, targets, false, false);
+                Check(h.Defines["Standalone"] == "CASTLEMIST_VRC" && h.Defines["Android"] == "" && h.Defines["iPhone"] == "", "user's kept, ours removed");
+                Check(h.Warnings.Any(w => w.Contains("CASTLEMIST_VRC is in Scripting Define Symbols for Standalone")), "told how to remove it");
+                // A crash after "removing" was written, with the symbol still there: unclear, kept as the user's, with a warning.
+                var c = new FakeDefineHost(targets) { Ledger = "Android CASTLEMIST_VRC removing\n" };
+                c.Defines["Android"] = "X;CASTLEMIST_VRC";
+                DefineRules.Sync(c, targets, false, false);
+                Check(c.Defines["Android"] == "X;CASTLEMIST_VRC" && c.Ledger == null, "kept " + c.Ledger);
+                Check(c.Warnings.Any(w => w.Contains("interrupted") && w.Contains("CASTLEMIST_VRC in Android")), "unclear warned");
+                // ... and with it gone, the removal is simply done.
+                var d = new FakeDefineHost(targets) { Ledger = "Android CASTLEMIST_VRC removing\n" };
+                Check(DefineRules.Sync(d, targets, false, false) == false && d.Ledger == null && d.Warnings.Count == 0, "done");
+            });
+            Run("defines.sync_setter_ignored", () =>
+            {
+                // Fix round 4, the reviewer's case: a setter that returns normally but leaves the list as it was.
+                var h = new FakeDefineHost(targets);
+                foreach (string t in targets) h.Defines[t] = "USER";
+                Check(DefineRules.Sync(h, targets, true, false) && h.All("CASTLEMIST_VRC"), "all owned");
+                h.Ignore.Add("Android");
+                Check(DefineRules.Sync(h, targets, false, false), "the others took effect");
+                Check(h.Defines["Standalone"] == "USER" && h.Defines["iPhone"] == "USER" && h.Defines["Android"] == "USER;CASTLEMIST_VRC", "Android kept it");
+                Check(h.Ledger != null && h.Ledger.Contains("\nAndroid CASTLEMIST_VRC\n") && !h.Ledger.Contains("_VRC removing"),
+                      "still owned, nothing pending:\n" + h.Ledger);
+                Check(h.Warnings.Count == 1 && h.Warnings[0].Contains("did not apply") && h.Warnings[0].Contains("Android") &&
+                      h.Warnings[0].Contains("CASTLEMIST_VRC not removed") && h.Warnings[0].Contains("tries again"), "warned: " + string.Join(" | ", h.Warnings));
+                // Still ignored: nothing took effect, so no change is reported, and it warns again.
+                Check(!DefineRules.Sync(h, targets, false, false) && h.Warnings.Count == 2, "no change reported, warned again");
+                Check(h.Ledger.Contains("\nAndroid CASTLEMIST_VRC\n"), "still owned");
+                // The retry, once the setter works: only ours goes, USER stays.
+                h.Ignore.Clear();
+                Check(DefineRules.Sync(h, targets, false, false) && h.Defines["Android"] == "USER" && h.Ledger == null, "retried: " + h.Defines["Android"]);
+                Check(h.Warnings.Count == 2, "no more warnings");
+                // A no-op add: nothing owned, nothing reported, a warning; the next sync adds it.
+                var a = new FakeDefineHost(targets);
+                a.Defines["Standalone"] = "USER";
+                foreach (string t in targets) a.Ignore.Add(t);
+                Check(!DefineRules.Sync(a, targets, true, false) && a.None("CASTLEMIST_VRC") && a.Ledger == null, "no-op add: nothing owned");
+                Check(a.Warnings.Count(w => w.Contains("did not apply") && w.Contains("CASTLEMIST_VRC not added")) == 3, "no-op add warned per target");
+                a.Ignore.Clear();
+                Check(DefineRules.Sync(a, targets, true, false) && a.All("CASTLEMIST_VRC") && a.Defines["Standalone"] == "USER;CASTLEMIST_VRC", "add retried");
+            });
+            Run("defines.sync_file_failures", () =>
+            {
+                // The first intent can't be written: nothing is set. Writes come back: the retry does it all.
+                var h = new FakeDefineHost(targets) { FailWriteAfter = 0 };
+                Check(!DefineRules.Sync(h, targets, true, false) && h.None("CASTLEMIST_VRC"), "nothing set without the intent");
+                Check(h.Warnings.Any(w => w.Contains("could not write")), "warned");
+                h.FailWriteAfter = -1;
+                Check(DefineRules.Sync(h, targets, true, false) && h.All("CASTLEMIST_VRC"), "retry");
+                Check(DefineRules.Sync(h, targets, false, false) && h.None("CASTLEMIST_VRC"), "and back");
+                // A file that can't be read, or doesn't parse, stops it: never taken as empty.
+                var r = new FakeDefineHost(targets) { FailRead = true };
+                r.Defines["Standalone"] = "CASTLEMIST_VRC";
+                Check(!DefineRules.Sync(r, targets, false, true) && r.Defines["Standalone"] == "CASTLEMIST_VRC" && r.Defines["Android"] == "" && r.Writes == 0, "read failure");
+                Check(r.Warnings.Any(w => w.Contains("could not read")), "read warned");
+                var g = new FakeDefineHost(targets) { Ledger = "Standalone CASTLEMIST_VRC\nhalf a li\n" };
+                g.Defines["Standalone"] = "CASTLEMIST_VRC";
+                Check(!DefineRules.Sync(g, targets, false, false) && g.Defines["Standalone"] == "CASTLEMIST_VRC" && g.Writes == 0, "garbled");
+                // The previous format (owned lines only, CRLF) still reads.
+                var o = new FakeDefineHost(targets) { Ledger = "# old\r\nStandalone CASTLEMIST_VRC\r\n" };
+                o.Defines["Standalone"] = "A;CASTLEMIST_VRC";
+                Check(DefineRules.Sync(o, targets, false, false) && o.Defines["Standalone"] == "A", "old format");
+                // The atomic replace, on disk: new file, replaced file, no temp file left.
+                string dir = Path.Combine(Path.GetTempPath(), "cm_defines_" + Guid.NewGuid().ToString("N"));
+                Directory.CreateDirectory(dir);
+                try
+                {
+                    string f = Path.Combine(dir, "CastlemistDefines.txt");
+                    // Someone else's file at the old fixed temp name, and a folder at another .tmp name: never touched.
+                    File.WriteAllText(f + ".tmp", "sentinel");
+                    Directory.CreateDirectory(f + ".x.tmp");
+                    DefineRules.WriteFileAtomic(f, "one\n");
+                    DefineRules.WriteFileAtomic(f, "two\n");
+                    Check(File.ReadAllText(f) == "two\n" && Directory.GetFiles(dir).Length == 2, "replaced");
+                    Check(File.ReadAllText(f + ".tmp") == "sentinel" && Directory.Exists(f + ".x.tmp"), "foreign .tmp kept");
+                    if (Path.DirectorySeparatorChar == '\\')
+                    {
+                        // The file held open (Windows): the replace fails, the old file stays whole, and only this
+                        // write's own temp file is cleaned up.
+                        using (new FileStream(f, FileMode.Open, FileAccess.Read, FileShare.None))
+                            Throws<IOException>(() => DefineRules.WriteFileAtomic(f, "three\n"), null);
+                        Check(File.ReadAllText(f) == "two\n", "old kept on failure");
+                        Check(Directory.GetFiles(dir).Length == 2 && File.ReadAllText(f + ".tmp") == "sentinel", "only its own temp removed");
+                    }
+                }
+                finally { Directory.Delete(dir, true); }
+            });
             // R13-4: Refresh Open World Scene In Place against a repartitioned export.
             Run("cells.topology", () =>
             {
@@ -586,6 +798,11 @@ namespace Castlemist.Tests
                 var s = new ImportSummary { materials = 4, prefabs = 3, controllers = 1, cells = 1, instances = 4, colliders = 1, terrainColliders = 1, water = 1, lights = 1, skybox = 0, foliageTrees = 2, foliagePatches = 2, lodPrefabs = 3, lodTreePrefabs = 1, lodOverrides = 1 };
                 // The world_manifest_plan ctest's expected line for the fixture, verbatim.
                 Check(s.PlanLine() == MeshPlan, s.PlanLine());
+                // v0.6.1: the importer-only counts go on their own line and never change the PLAN line.
+                s.riggedStatic = 2;
+                s.constantClips = 5;
+                Check(s.PlanLine() == MeshPlan, "extra counts in PLAN: " + s.PlanLine());
+                Check(s.CountsLine() == "IMPORT riggedStatic=2 constantClips=5", s.CountsLine());
             });
             Run("lods.screen_height", () =>
             {
@@ -678,9 +895,14 @@ namespace Castlemist.Tests
                 Check(q.terrain == TerrainMode.Mesh && q.foliage == FoliageMode.ColliderTrees && q.distance == 0.5f && q.density == 1f, "quest");
                 Check(ImportOptions.ParseTerrain("terrain") == TerrainMode.UnityTerrain && ImportOptions.ParseFoliage("colliders") == FoliageMode.ColliderTrees, "parse");
                 Throws<ArgumentException>(() => ImportOptions.ParseFoliage("some"), "foliage must be");
-                Check(ImportOptions.ParseShader("castlemist") == ShaderMode.Castlemist && new ImportOptions().shader == ShaderMode.Poiyomi, "shader");
-                Check(!new ImportOptions().ToString().Contains("shader") &&
-                      new ImportOptions { shader = ShaderMode.Castlemist }.ToString().EndsWith(" shader=castlemist"), "shader in the options line");
+                // 2026-11-19: Castlemist is the default shader; Poiyomi is the one left out of the options line
+                // (the line as before Castlemist's shaders), Castlemist is spelled out.
+                Check(ImportOptions.ParseShader("castlemist") == ShaderMode.Castlemist && ImportOptions.ParseShader("poiyomi") == ShaderMode.Poiyomi &&
+                      new ImportOptions().shader == ShaderMode.Castlemist, "shader");
+                Check(new ImportOptions().ToString().EndsWith(" shader=castlemist"), "default shader in the options line");
+                Check(new ImportOptions { shader = ShaderMode.Castlemist }.ToString().EndsWith(" shader=castlemist"), "castlemist in the options line");
+                Check(!new ImportOptions { shader = ShaderMode.Poiyomi }.ToString().Contains("shader"), "poiyomi not in the options line");
+                Check(ImportOptions.Name(ShaderMode.Poiyomi) == "poiyomi" && ImportOptions.Name(ShaderMode.Castlemist) == "castlemist", "names");
                 Throws<ArgumentException>(() => ImportOptions.ParseShader("toon"), "shader must be");
                 var skip = new ImportOptions { skipModels = " 3132765, 12;7\t" }.SkipModelIds();
                 Check(skip.SetEquals(new long[] { 3132765, 12, 7 }), "skip models parse");
@@ -1649,5 +1871,43 @@ namespace Castlemist.Tests
             Console.WriteLine(passed + " passed, " + failed + " failed");
             return failed == 0 ? 0 : 1;
         }
+    }
+    /// Player settings and the tracking file for DefineRules.Sync, in memory, failing on cue.
+    sealed class FakeDefineHost : IDefineHost
+    {
+        public readonly Dictionary<string, string> Defines = new Dictionary<string, string>();
+        public string Ledger;
+        public string FailSet;          // this target's setter throws
+        public readonly HashSet<string> Ignore = new HashSet<string>();   // these targets' setters do nothing
+        public bool FailRead;
+        public int FailWriteAfter = -1; // writes after this many succeed fail (-1: never)
+        public int Writes;
+        public readonly List<string> Warnings = new List<string>();
+
+        public FakeDefineHost(IEnumerable<string> targets) { foreach (string t in targets) Defines[t] = ""; }
+
+        public string LedgerName => "CastlemistDefines.txt";
+        public string GetDefines(string target) { return Defines[target]; }
+        public void SetDefines(string target, string defines)
+        {
+            if (target == FailSet) throw new InvalidOperationException("setter failed");
+            if (Ignore.Contains(target)) return;       // returns normally, changes nothing
+            Defines[target] = defines;
+        }
+        public string ReadLedger()
+        {
+            if (FailRead) throw new IOException("access denied");
+            return Ledger;
+        }
+        public void WriteLedger(string text)
+        {
+            if (FailWriteAfter >= 0 && Writes >= FailWriteAfter) throw new IOException("write denied");
+            ++Writes;
+            Ledger = text;
+        }
+        public void Warn(string message) { Warnings.Add(message); }
+
+        public bool All(string s) { return Defines.Values.All(v => DefineRules.Symbols(v).Contains(s)); }
+        public bool None(string s) { return Defines.Values.All(v => !DefineRules.Symbols(v).Contains(s)); }
     }
 }
