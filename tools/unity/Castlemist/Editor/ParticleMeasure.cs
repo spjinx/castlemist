@@ -121,9 +121,14 @@ namespace Castlemist
             rows.Clear();
             message = "";
             var systems = new List<ParticleSystem>();
+            var modelOf = new Dictionary<ParticleSystem, Transform>();
             foreach (GameObject go in selection)
-                systems.AddRange(go.GetComponentsInChildren<ParticleSystem>(true)
-                                   .Where(p => p.name.StartsWith(ParticleEffects.ObjectPrefix, StringComparison.Ordinal)));
+                foreach (ParticleSystem p in go.GetComponentsInChildren<ParticleSystem>(true)
+                                               .Where(p => p.name.StartsWith(ParticleEffects.ObjectPrefix, StringComparison.Ordinal)))
+                {
+                    systems.Add(p);
+                    modelOf[p] = go.transform;
+                }
             if (systems.Count == 0) { message = "Select a model instance that has GW2 FX particle systems."; return; }
             if (reference.Length == 0) reference = GuessReference(selection[0]);
 
@@ -140,7 +145,7 @@ namespace Castlemist
             int idle = 0;
             foreach (ParticleSystem ps in systems)
             {
-                var row = new Row { name = ps.name.Substring(ParticleEffects.ObjectPrefix.Length), unity = Simulate(ps) };
+                var row = new Row { name = ps.name.Substring(ParticleEffects.ObjectPrefix.Length), unity = Simulate(ps, modelOf[ps]) };
                 if (row.unity[0] == 0f && row.unity[1] == 0f) { row.name += "  (not playing: on demand or never visible)"; ++idle; }
                 if (refEmitters != null && cloudStart != null &&
                     ParticleEffects.ParseName(ps.name, out string _, out int ci, out int ei) && ci >= 0 && ci < cloudStart.Count)
@@ -191,8 +196,13 @@ namespace Castlemist
         }
 
         /// Runs @p ps for 4 s in edit mode with seed 1 and gathers the same numbers as fxsim.
-        static float[] Simulate(ParticleSystem ps)
+        /// Particles live in the system's own space; fxsim counts in the model's units, so
+        /// distance, speed and size are multiplied by the system's scale over the model's
+        /// (joint x transform without file flags 0x4, 1 with it).
+        static float[] Simulate(ParticleSystem ps, Transform model)
         {
+            float unit = ps.transform.lossyScale.magnitude / Mathf.Max(model != null ? model.lossyScale.magnitude : 1f, 1e-6f);
+            if (!(unit > 0f) || float.IsInfinity(unit)) unit = 1f;
             bool autoSeed = ps.useAutoRandomSeed;
             uint seed = ps.randomSeed;
             ps.Stop(false, ParticleSystemStopBehavior.StopEmittingAndClear);
@@ -218,10 +228,10 @@ namespace Castlemist
                 for (int k = 0; k < alive; ++k)
                 {
                     ParticleSystem.Particle p = buf[k];
-                    dist.Add(p.position.magnitude);
+                    dist.Add(p.position.magnitude * unit);
                     if (last.TryGetValue(p.randomSeed, out Vector3 before))
                     {
-                        speedSum += (p.position - before).magnitude / Dt;
+                        speedSum += (p.position - before).magnitude * unit / Dt;
                         ++speedN;
                     }
                     seen[p.randomSeed] = p.position;
@@ -229,7 +239,7 @@ namespace Castlemist
                     if (Mathf.Abs(t - 0.5f) <= 0.125f)
                     {
                         alphaSum += p.GetCurrentColor(ps).a / 255f;
-                        sizeSum += (stretched ? p.GetCurrentSize3D(ps).y : p.GetCurrentSize(ps)) * 0.5f;   // GW2 sizes are half-sizes
+                        sizeSum += (stretched ? p.GetCurrentSize3D(ps).y : p.GetCurrentSize(ps)) * 0.5f * unit;   // GW2 sizes are half-sizes
                         ++midN;
                     }
                 }

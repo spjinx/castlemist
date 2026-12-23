@@ -612,6 +612,39 @@ CM_TEST(particle_preview, the_materials_blend_changes_the_picture) {
     CHECK(a.rgba != m.rgba);
 }
 
+// A material that blends by SrcAlpha gets the colour as it is, because the blend
+// applies the alpha. It then draws what a premultiplied material (One, InvSrcAlpha) draws. It
+// used to be multiplied by alpha twice and came out far too dark (84108's dust).
+CM_TEST(particle_preview, an_alpha_blend_counts_the_alpha_once) {
+    auto scene_with = [](uint64_t state, bool doubled) {
+        ModelPreview m = steady_model();
+        for (int k = 0; k < 3; ++k)
+            m.emitters[0].colorBegin[0][k] = m.emitters[0].colorBegin[1][k] = m.emitters[0].colorEnd[0][k] =
+                m.emitters[0].colorEnd[1][k] = 0.25f;
+        m.materials[0].hasRenderState = true;
+        m.materials[0].renderState = state;
+        m.materials[0].colourTimesTwo = doubled;
+        return pv::make_scene(m, 1);
+    };
+    const auto alpha = scene_with(state_of(5, 6), false);          // SrcAlpha, InvSrcAlpha
+    const auto premultiplied = scene_with(state_of(2, 6), false);  // One, InvSrcAlpha
+    const auto doubled = scene_with(state_of(5, 6), true);         // the shader writes 2 x texture x colour
+    CHECK(alpha->emitters[0].blend.src == pv::Factor::SrcAlpha);
+    CHECK_NEAR(alpha->emitters[0].blend.colour_gain, 1.0f, 1e-6f);
+    CHECK_NEAR(doubled->emitters[0].blend.colour_gain, 2.0f, 1e-6f);
+    const std::vector<fxsim::Particle> parts = run_for(*alpha, 30);
+    const pv::Camera cam;
+    pv::Image a, p, d;
+    pv::RenderStats st;
+    pv::render(*alpha, parts, cam, {}, plain_options(), 120, 90, a, st);
+    pv::render(*premultiplied, parts, cam, {}, plain_options(), 120, 90, p, st);
+    pv::render(*doubled, parts, cam, {}, plain_options(), 120, 90, d, st);
+    CHECK(a.rgba == p.rgba);
+    uint64_t sum_a = 0, sum_d = 0;
+    for (size_t i = 0; i < a.rgba.size(); ++i) { sum_a += a.rgba[i]; sum_d += d.rgba[i]; }
+    CHECK(sum_d > sum_a);
+}
+
 CM_TEST(particle_preview, caps_keep_a_heavy_frame_cheap) {
     const auto scene = pv::make_scene(steady_model(), 1);
     const std::vector<fxsim::Particle> parts = run_for(*scene, 40);

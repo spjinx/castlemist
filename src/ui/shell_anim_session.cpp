@@ -11,7 +11,9 @@
 /// The host map (which models use which animation files: about 950 bank files to
 /// read, seconds) is built once per session on a thread of its own, with its own
 /// archive handle. A file with a rig of its own shows at once and gets its list of
-/// models when the map is ready; only a file with no rig waits for it.
+/// models when the map is ready; only a file with no rig waits for it. A job that needs
+/// the map is put aside and queued again when it is there (defer_until_map), so the
+/// worker stays free for the next click.
 
 #include "castlemist/ui/shell_anim.h"
 
@@ -41,6 +43,14 @@ using Bytes = std::shared_ptr<const std::vector<uint8_t>>;
 /// How many other models a sequence picked from the list tries for its clip: each
 /// one is a model file read (the directory cache keeps six).
 constexpr size_t kSequenceModelTries = 5;
+
+constexpr const char* kNotOpen = "The archive or the struct template did not open.";
+constexpr const char* kLooking = "Looking for a model with a clip for ";
+
+/// Takes the note of a search away that no one waits for any more.
+void done_looking(AnimState& s) {
+    if (s.status.rfind(kLooking, 0) == 0) s.status.clear();
+}
 
 std::string token_label(uint64_t tok) {
     std::string s = cm::labelName64(tok);
@@ -122,6 +132,7 @@ struct AnimSession::Impl : std::enable_shared_from_this<AnimSession::Impl> {
 
     std::atomic<uint64_t> gen{0};   // the entry on show
     std::atomic<uint64_t> play{0};  // the clip asked for
+    std::atomic<uint64_t> tree{0};  // the blend tree asked for
 
     // ---- the worker ----
     std::thread thread;
@@ -146,7 +157,7 @@ struct AnimSession::Impl : std::enable_shared_from_this<AnimSession::Impl> {
     } cur;
     uint64_t curGen = 0;  // the generation `cur` was opened for
 
-    // The host map and its thread. `mapState` and `hostMap` are guarded by mapM while
+    // The host map and its thread. `mapState`, `mapWaiters` and `hostMap` are guarded by mapM while
     // Building; once Done the map is only read.
     enum class MapState { None, Building, Done, Failed };
     std::thread mapThread;
@@ -154,11 +165,14 @@ struct AnimSession::Impl : std::enable_shared_from_this<AnimSession::Impl> {
     std::condition_variable mapCv;
     MapState mapState = MapState::None;
     std::optional<ex::AnimHostMap> hostMap;
+    std::vector<std::function<void()>> mapWaiters;  // jobs that go on when the map is there
     // The host on show for `cur`.
     std::shared_ptr<ModelPreview> host;
     uint32_t hostFile = 0;
     bool hostSelf = false;
     bool hostShown = false;  // a host result (also "none") was posted for `cur`
+    uint64_t hostTurn = 0;     // counts the host searches: a later one replaces one put aside
+    bool hostPending = false;  // the search for `cur` waits for the map
 
     struct Dir {
         uint32_t file = 0;
@@ -319,12 +333,25 @@ struct AnimSession::Impl : std::enable_shared_from_this<AnimSession::Impl> {
                 // Queued before the state can be seen: whoever saw the map finish also
                 // finds this job in the worker's queue (drain()).
                 submit([this] { job_candidates(); });
+                for (auto& job : mapWaiters) submit(std::move(job));
+                mapWaiters.clear();
             }
             mapCv.notify_all();
         });
     }
 
-    /// Waits for the map thread, whatever it ends with.
+    /// Puts @p job aside until the map thread ends, whatever it ends with. The caller
+    /// returns then: the worker has other work to do. @p job checks for itself whether it is
+    /// still wanted.
+    /// @return false when there is no map to wait for; @p job is not taken.
+    bool defer_until_map(std::function<void()> job) {
+        std::lock_guard<std::mutex> lock(mapM);
+        if (mapState != MapState::Building) return false;
+        mapWaiters.push_back(std::move(job));
+        return true;
+    }
+
+    /// Waits for the map thread, whatever it ends with. Not for the worker.
     void wait_host_map() {
         std::unique_lock<std::mutex> lock(mapM);
         mapCv.wait(lock, [this] { return mapState != MapState::Building; });
@@ -372,7 +399,11 @@ struct AnimSession::Impl : std::enable_shared_from_this<AnimSession::Impl> {
 
     // ------------------------------------------------------- kind 1: a file --
 
-    void resolve_file_host(uint64_t g, uint32_t picked) {
+    /// Finds the model that shows the file, posts it, and goes on with @p then. Without a
+    /// pick and a rig of its own that is when the map is there, in a job of its own.
+    void resolve_file_host(uint64_t g, uint32_t picked, std::function<void()> then) {
+        const uint64_t turn = ++hostTurn;
+        hostPending = false;
         const ex::AnimFileView& view = *cur.file;
         const bool own_rig = view.hasSkeleton || view.externalSkeleton != 0 || view.hasGeometry;
         std::vector<uint32_t> order;
@@ -383,13 +414,16 @@ struct AnimSession::Impl : std::enable_shared_from_this<AnimSession::Impl> {
         } else if (own_rig) {
             self = true;  // at once; the models that use the file follow (job_candidates)
         } else {
-            if (!host_map_ready() && cur.graphBase)
+            if (defer_until_map([this, g, turn, then] {
+                    if (!stale(g) && hostTurn == turn) resolve_file_host(g, 0, then);
+                })) {
+                hostPending = true;
                 post(g, [](AnimState& s) {
                     s.host_searching = true;
                     s.status = "Looking up the models that use this file";
                 });
-            wait_host_map();
-            if (stale(g)) return;
+                return;
+            }
             order = known_hosts();
             if (order.empty() && cur.remembered) order.push_back(cur.remembered);
         }
@@ -414,6 +448,14 @@ struct AnimSession::Impl : std::enable_shared_from_this<AnimSession::Impl> {
                                    : "No model is known for this clip. Pick one to see it play.";
         }
         post_host(g, picked != 0 && h != nullptr, known_hosts(), std::move(status));
+        then();
+    }
+
+    /// Nothing more to load for the click @p p.
+    void post_idle(uint64_t g, uint64_t p) {
+        post(g, [p, self = this](AnimState& s) {
+            if (self->play.load() == p) s.busy = false;
+        });
     }
 
     void finish_clip(uint64_t g, uint64_t p, ex::AnimClipLoad load, int index, std::string name,
@@ -459,6 +501,7 @@ struct AnimSession::Impl : std::enable_shared_from_this<AnimSession::Impl> {
             s.events = events;
             s.busy = false;
             s.error.clear();
+            if (!s.blend_busy) done_looking(s);
             ++s.clip_serial;
         });
     }
@@ -468,7 +511,22 @@ struct AnimSession::Impl : std::enable_shared_from_this<AnimSession::Impl> {
             if (self->play.load() != p) return;
             s.busy = false;
             s.error = why;
+            if (!s.blend_busy) done_looking(s);
         });
+    }
+
+    void job_play_clip(uint64_t g, uint64_t p, int index) {
+        if (stale(g) || play.load() != p) return;
+        if (!ensure_source()) {
+            fail_clip(g, p, kNotOpen);
+            return;
+        }
+        if (hostPending) {  // the clip is fitted to the model: after the search, which is queued before this
+            const auto again = [this, g, p, index] { job_play_clip(g, p, index); };
+            if (!defer_until_map(again)) submit(again);
+            return;
+        }
+        fetch_file_clip(g, p, index);
     }
 
     void fetch_file_clip(uint64_t g, uint64_t p, int index) {
@@ -499,24 +557,23 @@ struct AnimSession::Impl : std::enable_shared_from_this<AnimSession::Impl> {
         hostFile = 0;
         hostSelf = false;
         hostShown = false;
+        hostPending = false;
         auto view = std::make_shared<ex::AnimFileView>(ex::read_anim_file(*cur.bytes, *tpl));
         cur.file = view;
         if (stale(g)) return;
-        post(g, [view](AnimState& s) {
+        const uint64_t p = play.load();
+        post(g, [view, p, self = this](AnimState& s) {
             s.file = view;
             s.loading = false;
-            s.busy = view->hasAnim;
+            if (self->play.load() == p) s.busy = view->hasAnim;  // else a click has its own say
             if (!view->isModel) s.error = "This file did not read as a model.";
         });
         if (!view->isModel) return;
-        resolve_file_host(g, picked);
-        if (stale(g)) return;
         // A file that is one clip shows it at once; a bank waits for a click.
-        if (view->clips.size() == 1) {
-            fetch_file_clip(g, play.load(), 0);
-        } else {
-            post(g, [](AnimState& s) { s.busy = false; });
-        }
+        resolve_file_host(g, picked, [this, g, p, one = view->clips.size() == 1] {
+            if (one) fetch_file_clip(g, p, 0);
+            else post_idle(g, p);
+        });
     }
 
     // ------------------------------------------------------ kind 2: the graph --
@@ -536,6 +593,7 @@ struct AnimSession::Impl : std::enable_shared_from_this<AnimSession::Impl> {
         hostFile = 0;
         hostSelf = false;
         hostShown = false;
+        hostPending = false;
         auto graph = std::make_shared<ex::AnimGraphView>(ex::read_anim_graph(*cur.bytes, *tpl));
         cur.graph = graph;
         if (stale(g)) return;
@@ -548,7 +606,11 @@ struct AnimSession::Impl : std::enable_shared_from_this<AnimSession::Impl> {
     }
 
     void job_play_sequence(uint64_t g, uint64_t p, SequencePlay q, uint32_t picked) {
-        if (stale(g) || play.load() != p || !cur.graph || !ensure_source()) return;
+        if (stale(g) || play.load() != p) return;
+        if (!cur.graph || !ensure_source()) {
+            fail_clip(g, p, kNotOpen);
+            return;
+        }
         const ex::AnimGraphView& graph = *cur.graph;
         const std::vector<uint32_t> bound = q.machine >= 0 ? anim_machine_models(graph, q.machine) : std::vector<uint32_t>();
         uint32_t model = picked;
@@ -593,10 +655,15 @@ struct AnimSession::Impl : std::enable_shared_from_this<AnimSession::Impl> {
             }
             if (idx < 0) {
                 start_host_map();
-                if (!host_map_ready())
-                    post(g, [what](AnimState& s) { s.status = "Looking for a model with a clip for " + what; });
-                wait_host_map();
-                if (stale(g) || play.load() != p) return;
+                if (defer_until_map([this, g, p, q, picked] {
+                        if (play.load() == p) job_play_sequence(g, p, q, picked);
+                        else post(g, [](AnimState& s) { if (!s.busy && !s.blend_busy) done_looking(s); });
+                    })) {
+                    post(g, [what, p, self = this](AnimState& s) {
+                        if (self->play.load() == p) s.status = kLooking + what;
+                    });
+                    return;
+                }
                 tried = 0;
                 for (size_t k = 0; idx < 0 && host_map_ready() && k < graph.set.models.size(); ++k) {
                     const uint32_t other = graph.set.models[k].modelFileId;
@@ -630,24 +697,183 @@ struct AnimSession::Impl : std::enable_shared_from_this<AnimSession::Impl> {
         }
         // The sequence chunk's entry for this clip: by the clip's own name, then the
         // template with its stance filled in, then the template as it is.
-        std::vector<ex::AnimEvent> extra;
-        const uint64_t names[3] = {info.token & 0x0FFFFFFFFFFFFFFFull, castlemist::ripper::fill_stance(q.sequence, q.stance), q.sequence};
+        finish_clip(g, p, std::move(*load), -1, info.name,
+                    sequence_extra({info.token & 0x0FFFFFFFFFFFFFFFull, castlemist::ripper::fill_stance(q.sequence, q.stance), q.sequence},
+                                   q.variant));
+    }
+
+    /// What the graph's sequence chunk keys on a clip: the first of @p names it has.
+    std::vector<ex::AnimEvent> sequence_extra(const std::vector<uint64_t>& names, int variant) {
+        const ex::AnimGraphView& graph = *cur.graph;
         for (uint64_t n : names) {
             const auto it = graph.sequenceIndex.find(n);
             if (it == graph.sequenceIndex.end()) continue;
             const cm::AnimSequence& s = graph.extras.sequences[it->second];
             if (s.animationData.empty()) break;
             size_t v = 0;
-            if (q.variant >= 0 && static_cast<size_t>(q.variant) < s.animationData.size()) {
-                v = static_cast<size_t>(q.variant);
+            if (variant >= 0 && static_cast<size_t>(variant) < s.animationData.size()) {
+                v = static_cast<size_t>(variant);
             } else {
                 for (size_t i = 0; i < s.animationData.size(); ++i)
                     if (s.animationData[i].token == 0) { v = i; break; }
             }
-            extra = ex::sequence_events(s.animationData[v]);
-            break;
+            return ex::sequence_events(s.animationData[v]);
         }
-        finish_clip(g, p, std::move(*load), -1, info.name, std::move(extra));
+        return {};
+    }
+
+    // ------------------------------------------------- the proposed blend tree --
+
+    void job_blend(uint64_t g, uint64_t b, uint64_t sequence, uint32_t picked, char stance) {
+        if (stale(g) || tree.load() != b) return;
+        auto blend = std::make_shared<AnimBlend>();
+        std::shared_ptr<const ex::AnimFileView> view = cur.file;
+        const auto give_up = [&](std::string why) {
+            post(g, [b, self = this, why = std::move(why)](AnimState& s) {
+                if (self->tree.load() != b) return;
+                s.blend_busy = false;
+                s.error = why;
+                done_looking(s);
+            });
+        };
+        if (!ensure_source() || (cur.kind == 2 && !cur.graph)) {
+            give_up(kNotOpen);
+            return;
+        }
+        if (cur.kind == 2) {
+            const ex::AnimGraphView& graph = *cur.graph;
+            const std::vector<uint32_t> bound = sequence ? anim_sequence_models(graph, sequence) : std::vector<uint32_t>();
+            std::vector<uint32_t> order;
+            if (picked) {
+                order.push_back(picked);
+            } else {
+                if (hostShown && host) order.push_back(hostFile);
+                order.insert(order.end(), bound.begin(), bound.begin() + std::min(bound.size(), kSequenceModelTries));
+                if (cur.remembered) order.push_back(cur.remembered);
+                if (!graph.set.models.empty()) order.push_back(graph.set.models.front().modelFileId);
+            }
+            // The first that can play the sequence, else the first that loads.
+            std::optional<Dir> found;
+            bool fits = false;
+            const auto try_model = [&](uint32_t m) {
+                const Dir* d = m ? directory(m) : nullptr;
+                if (!d) return;
+                fits = !sequence || castlemist::ripper::find_clip(sequence, d->tokens, stance) >= 0;
+                if (!found || fits) found = *d;
+            };
+            for (size_t k = 0; k < order.size() && !fits; ++k) {
+                try_model(order[k]);
+                if (stale(g) || tree.load() != b) return;
+            }
+            // No machine plays it on them: one of the file's models that has a clip for it.
+            if (!fits && !picked) {
+                start_host_map();
+                if (defer_until_map([this, g, b, sequence, picked, stance] {
+                        if (tree.load() == b) job_blend(g, b, sequence, picked, stance);
+                        else post(g, [](AnimState& s) { if (!s.busy && !s.blend_busy) done_looking(s); });
+                    })) {
+                    post(g, [b, self = this, what = anim_sequence_label(sequence)](AnimState& s) {
+                        if (self->tree.load() == b) s.status = kLooking + what;
+                    });
+                    return;
+                }
+                size_t tried = 0;
+                for (size_t k = 0; !fits && host_map_ready() && k < graph.set.models.size() && tried < kSequenceModelTries; ++k) {
+                    const uint32_t m = graph.set.models[k].modelFileId;
+                    const auto it = hostMap->tokens.find(m);
+                    if (it == hostMap->tokens.end() || castlemist::ripper::find_clip(sequence, it->second, stance) < 0) continue;
+                    ++tried;
+                    try_model(m);
+                    if (stale(g) || tree.load() != b) return;
+                }
+            }
+            if (!found) {
+                give_up(picked ? "Model file " + std::to_string(picked) + " did not load." : "No model is known for this graph. Pick one.");
+                return;
+            }
+            show_graph_host(g, found->file, *found, picked != 0, bound, anim_stances(found->tokens));
+            if (stale(g) || tree.load() != b) return;
+            blend->model = found->file;
+            // The directory skips the clips' curves, and with them the lengths of the file's own.
+            view = found->view->ownClips > 1 ? std::make_shared<const ex::AnimFileView>(ex::read_anim_file(*found->bytes, *tpl)) : found->view;
+            if (view->clips.size() != found->view->clips.size()) view = found->view;
+        }
+        if (!view) {
+            give_up("This file did not read as a model.");
+            return;
+        }
+        const uint32_t model = blend->model;
+        blend = std::make_shared<AnimBlend>(*anim_blend_of(*view));
+        blend->model = model;
+        post_blend(g, b, blend, false);
+        // An import names its clips and their lengths, not their speeds: those are in the
+        // bank itself. One bank per job, so that a click on a clip does not wait for all.
+        if (!view->imports.empty()) submit([this, g, b, blend, view] { job_blend_speeds(g, b, blend, view, 0); });
+    }
+
+    void post_blend(uint64_t g, uint64_t b, std::shared_ptr<const AnimBlend> blend, bool update) {
+        post(g, [b, self = this, blend = std::move(blend), update](AnimState& s) {
+            if (self->tree.load() != b) return;
+            s.blend = blend;
+            s.blend_busy = false;
+            if (!update && s.kind == 2) {  // a file's list asks for the speeds by itself: what the host said stays
+                s.error.clear();
+                s.status.clear();
+            }
+        });
+    }
+
+    void job_blend_speeds(uint64_t g, uint64_t b, std::shared_ptr<AnimBlend> blend, std::shared_ptr<const ex::AnimFileView> view, size_t import) {
+        if (stale(g) || tree.load() != b || !source || !tpl) return;
+        const uint32_t bank = view->imports[import];
+        const auto wants = [&](size_t i) { return view->clips[i].bankFileId == bank && view->clips[i].token; };
+        bool any = false, changed = false;
+        for (size_t i = 0; i < view->clips.size() && !any; ++i) any = wants(i);
+        if (any) {
+            const std::vector<uint8_t> bytes = source->read_file(bank);
+            if (!bytes.empty()) {
+                std::unordered_map<uint64_t, float> speeds;
+                for (const ex::AnimClipInfo& c : ex::read_anim_file(bytes, *tpl, /*decode=*/false).clips)
+                    if (c.ownIndex >= 0 && c.moveSpeed > 0) speeds.emplace(c.token, c.moveSpeed);
+                if (!speeds.empty()) {
+                    // The tree on show is read on the UI thread: change a copy.
+                    auto next = std::make_shared<AnimBlend>(*blend);
+                    for (size_t i = 0; i < view->clips.size(); ++i)
+                        if (wants(i))
+                            if (const auto it = speeds.find(view->clips[i].token); it != speeds.end()) next->clips[i].speed = it->second, changed = true;
+                    if (changed) blend = std::move(next);
+                }
+            }
+        }
+        if (stale(g) || tree.load() != b) return;
+        if (changed) post_blend(g, b, blend, true);
+        if (++import < view->imports.size()) submit([this, g, b, blend, view, import] { job_blend_speeds(g, b, blend, view, import); });
+    }
+
+    void job_play_blend(uint64_t g, uint64_t p, uint32_t model, uint64_t token, int index, std::string name) {
+        if (stale(g) || play.load() != p) return;
+        if (!cur.graph || !ensure_source()) {
+            fail_clip(g, p, kNotOpen);
+            return;
+        }
+        const Dir* dir = directory(model);
+        if (stale(g) || play.load() != p) return;
+        if (!dir || static_cast<size_t>(index) >= dir->view->clips.size()) {
+            fail_clip(g, p, "Model file " + std::to_string(model) + " did not load.");
+            return;
+        }
+        const Dir d = *dir;  // the cache may move while the clip loads
+        const ex::AnimClipInfo& info = d.view->clips[static_cast<size_t>(index)];
+        show_graph_host(g, model, d, false, {}, anim_stances(d.tokens));
+        if (stale(g) || play.load() != p) return;
+        std::string err;
+        auto load = ex::fetch_anim_clip(*d.bytes, *tpl, reader(), {info.token, info.ownIndex, info.bankFileId}, &err);
+        if (stale(g) || play.load() != p) return;
+        if (!load) {
+            fail_clip(g, p, "Clip " + name + ": " + err);
+            return;
+        }
+        finish_clip(g, p, std::move(*load), -1, info.name, sequence_extra({token & 0x0FFFFFFFFFFFFFFFull}, -1));
     }
 
     void show_graph_host(uint64_t g, uint32_t model, const Dir& d, bool picked, const std::vector<uint32_t>& bound,
@@ -682,7 +908,7 @@ AnimSession::~AnimSession() {
         impl_->stop = true;
     }
     impl_->cv.notify_all();
-    // The map thread first: the worker may be waiting for it.
+    // The map thread first: it queues jobs for the worker when it ends.
     if (impl_->mapThread.joinable()) impl_->mapThread.join();
     if (impl_->thread.joinable()) impl_->thread.join();
 }
@@ -772,10 +998,7 @@ void AnimSession::play_clip(int index) {
     i.state.busy = true;
     i.state.error.clear();
     ++i.state.serial;
-    i.submit([impl = impl_, g, p, index] {
-        if (impl->stale(g) || impl->play.load() != p || !impl->ensure_source()) return;
-        impl->fetch_file_clip(g, p, index);
-    });
+    i.submit([impl = impl_, g, p, index] { impl->job_play_clip(g, p, index); });
     if (i.env.changed) i.env.changed();
 }
 
@@ -799,6 +1022,39 @@ void AnimSession::play_sequence(uint64_t sequence, int machine, bool loops, char
     if (i.env.changed) i.env.changed();
 }
 
+void AnimSession::build_blend(uint64_t sequence) {
+    Impl& i = *impl_;
+    if ((i.state.kind != 1 || !i.state.file) && (i.state.kind != 2 || !i.state.graph)) return;
+    const uint64_t g = i.gen.load();
+    const uint64_t b = ++i.tree;
+    i.state.blend_busy = true;
+    ++i.state.serial;
+    i.submit([impl = impl_, g, b, sequence, picked = i.pick] { impl->job_blend(g, b, sequence, picked, 'u'); });
+    if (i.env.changed) i.env.changed();
+}
+
+void AnimSession::play_blend_clip(int index) {
+    Impl& i = *impl_;
+    const std::shared_ptr<const AnimBlend> blend = i.state.blend;
+    if (!blend || index < 0 || static_cast<size_t>(index) >= blend->clips.size()) return;
+    if (i.state.kind == 1) {
+        play_clip(index);  // the tree lists the file's own clips, in its order
+        return;
+    }
+    if (i.state.kind != 2) return;
+    const uint64_t g = i.gen.load();
+    const uint64_t p = ++i.play;
+    i.last_sequence = {};
+    i.state.busy = true;
+    i.state.error.clear();
+    ++i.state.serial;
+    const castlemist::ripper::BlendClip& c = blend->clips[static_cast<size_t>(index)];
+    i.submit([impl = impl_, g, p, model = blend->model, token = c.token, index, name = c.name] {
+        impl->job_play_blend(g, p, model, token, index, name);
+    });
+    if (i.env.changed) i.env.changed();
+}
+
 void AnimSession::pick_host(uint32_t fileId) {
     Impl& i = *impl_;
     if (i.state.kind == 0) return;
@@ -813,10 +1069,10 @@ void AnimSession::pick_host(uint32_t fileId) {
                            : (i.state.file && i.state.file->clips.size() == 1 ? 0 : -1);
         i.submit([impl = impl_, g, p, fileId, replay] {
             if (impl->stale(g) || !impl->cur.file || !impl->ensure_source()) return;
-            impl->resolve_file_host(g, fileId);
-            if (impl->stale(g)) return;
-            if (replay >= 0) impl->fetch_file_clip(g, p, replay);
-            else impl->post(g, [](AnimState& s) { s.busy = false; });
+            impl->resolve_file_host(g, fileId, [impl = impl.get(), g, p, replay] {
+                if (replay >= 0) impl->fetch_file_clip(g, p, replay);
+                else impl->post_idle(g, p);
+            });
         });
     } else if (i.last_sequence.set) {
         i.submit([impl = impl_, g, p, q = i.last_sequence, fileId] {
@@ -824,6 +1080,9 @@ void AnimSession::pick_host(uint32_t fileId) {
             impl->job_play_sequence(g, p, q, fileId);
         });
     } else {
+        i.submit([impl = impl_, g] {
+            if (!impl->stale(g)) impl->hostShown = false;
+        });
         i.state.busy = false;
     }
     if (i.env.changed) i.env.changed();
@@ -871,6 +1130,8 @@ void AnimSession::load_all_clips() {
             });
             return;
         }
+        ++impl->hostTurn;  // no model is looked for any more
+        impl->hostPending = false;
         impl->host = full;
         impl->hostFile = 0;
         impl->hostSelf = true;

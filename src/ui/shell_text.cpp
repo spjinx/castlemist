@@ -237,12 +237,14 @@ TextLang text_language(core::TextKind kind) {
     switch (kind) {
         case core::TextKind::ActionScript: return TextLang::ActionScript;
         case core::TextKind::Css: return TextLang::Css;
-        case core::TextKind::Html:
-        case core::TextKind::Xml: return TextLang::Markup;
+        case core::TextKind::Documentation: return TextLang::Documentation;
+        case core::TextKind::Html: return TextLang::Html;
         case core::TextKind::JavaScript: return TextLang::JavaScript;
         case core::TextKind::Json: return TextLang::Json;
         case core::TextKind::Php: return TextLang::Php;
-        default: return TextLang::Plain;
+        case core::TextKind::License: return TextLang::License;
+        case core::TextKind::Xml: return TextLang::Xml;
+        default: return TextLang::Text;
     }
 }
 

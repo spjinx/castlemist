@@ -260,7 +260,7 @@ None of these enter `key_input`: a material's key is the same with or without th
     uniforms. Because they only bend positions, a VS output that is also position-derived
     counts as geometry.
 - **Sum-of-products expansion.** It expands only subtrees that mix lighting and material leaves,
-  with a budget of 256 terms. Three of the 31 AMATs sampled still hit the budget
+  with a budget of 4096 terms. Six of the 4,287 recipes the archive's models use still hit it
   (`expansionCapped`), and their emission confidence is `unknown`.
 - **Control flow.** Loops (the local-light loop in some VS) and switches are unions, so a
   loop-carried value has the leaves of one iteration.

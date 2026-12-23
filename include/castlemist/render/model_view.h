@@ -73,4 +73,28 @@ float camera_fov_y();
 void set_grid_under_feet(bool on);
 bool grid_under_feet();
 
+/// The home view: what a model opens with and "Reset" goes back to. reset_view() looks along the
+/// model's up axis (the archive's models stand along -Z), which shows a character as the top of
+/// its head; this stands the model up, turns it a little and steps back until all of it is in a
+/// frame of @p aspect (width / height). Without a model only the angle is set.
+void home_view(float aspect);
+
+/// The home view's turn about the screen's vertical, radians.
+inline constexpr float kHomeTurn = 0.45f;
+
+/// Whether a model of this size (model axes) opens a quarter turn further, on its side: a hand-held
+/// thing stored so that the front view shows its thin end, as a sword along Y or a shield flat in X.
+/// Bigger things and flat ones (a rug) open from the front. Both model views follow it.
+inline bool opens_on_its_side(float x, float y, float z) {
+    const float xz = x > z ? x : z, yz = y < z ? y : z;
+    if (xz > 150.0f || y > 150.0f || !(xz > 0.0f)) return false;
+    return y >= 3.0f * xz || x <= 0.45f * yz;
+}
+
+/// How far above it the home view looks at a model of this size from, radians: 0, but for one that
+/// lies flat (a rug, a bow stored on its side), which is a line when seen level.
+inline float home_look_down(float x, float y, float z) {
+    return z > 0.0f && z < 0.1f * (x < y ? x : y) ? 0.7f : 0.0f;
+}
+
 } // namespace castlemist::render

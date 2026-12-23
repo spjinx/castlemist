@@ -16,10 +16,13 @@
 
 #include <nlohmann/json.hpp>
 
+#include <atomic>
+#include <chrono>
 #include <functional>
 #include <memory>
 #include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
 
 using namespace anim_fixture;
@@ -41,7 +44,8 @@ CM_TEST(shell_anim, clip_rows_say_what_each_clip_is) {
     CHECK_EQ(rows[0].name, std::string("idle"));
     CHECK(rows[0].loaded);
     CHECK_EQ(rows[0].detail, std::string("2.00 s") + kDot + "4 frames" + kDot + "7 bones");
-    CHECK_EQ(rows[0].flags, std::string("additive") + kDot + "2 variants" + kDot + "move speed 1.25" + kDot + "6 events");
+    CHECK_EQ(rows[0].flags, std::string("additive") + kDot + "2 variants" + kDot + "6 events");
+    CHECK_EQ(rows[0].speed, shell::anim_speed_label(1.25f));
     CHECK(rows[0].tip.rfind("Token 0x", 0) == 0);
 
     CHECK_EQ(rows[1].name, std::string("walk"));
@@ -60,6 +64,7 @@ CM_TEST(shell_anim, clip_rows_say_what_each_clip_is) {
     CHECK_EQ(some.size(), size_t(1));
     if (!some.empty()) CHECK_EQ(some[0].clip, 2);
     CHECK(shell::anim_clip_rows(v, "nothing-like-it").empty());
+    CHECK_EQ(shell::anim_filter_summary(some, v.clips.size()), std::string("1 of 3 clips"));
 
     CHECK_EQ(shell::anim_file_summary(v), std::string("2 animations of its own, 1 from 1 imported bank, 1 compound"));
 
@@ -485,6 +490,7 @@ struct FakeArchive {
     std::mutex m;
     int hosts_built = 0, full_built = 0, base_reads = 0;
     bool host_fails = false;
+    std::atomic<bool> hold{false};  // the graph file, which only the host map reads, does not come yet
 
     struct Source final : shell::AnimSource {
         FakeArchive& a;
@@ -494,6 +500,7 @@ struct FakeArchive {
             return a.files.reader()(id);
         }
         std::vector<uint8_t> read_base(uint32_t base) override {
+            while (a.hold) std::this_thread::sleep_for(std::chrono::milliseconds(1));
             std::lock_guard<std::mutex> lock(a.m);
             ++a.base_reads;
             return base == a.anic_base ? a.anic : std::vector<uint8_t>();
@@ -541,9 +548,22 @@ struct Harness {
         env.changed = [this] { ++changes; };
         session = std::make_unique<shell::AnimSession>(std::move(env));
     }
+    ~Harness() { archive.hold = false; }  // before the session joins its threads
     /// Lets the worker finish, then applies what it posted.
     void settle() {
         session->drain();
+        pump();
+    }
+    /// Applies what is posted until @p done, while the host map may still be held.
+    bool pump_until(const std::function<bool()>& done) {
+        for (int i = 0; i < 5000; ++i) {
+            pump();
+            if (done()) return true;
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        return false;
+    }
+    void pump() {
         std::vector<std::function<void()>> run;
         {
             std::lock_guard<std::mutex> lock(m);
@@ -841,3 +861,309 @@ CM_TEST(shell_anim, a_loose_file_is_current_whatever_the_list_selected) {
 }
 
 } // namespace
+
+// ----------------------------------------------------- proposed blend tree --
+
+namespace {
+shell::AnimBlend blend_of(const std::vector<std::pair<const char*, float>>& clips) {
+    shell::AnimBlend b;
+    for (const auto& [name, speed] : clips) {
+        castlemist::ripper::BlendClip c;
+        c.token = tok(name);
+        c.name = cm::labelName64(c.token);
+        c.seconds = 0.8f;
+        c.speed = speed;
+        b.clips.push_back(c);
+    }
+    b.tree = castlemist::ripper::propose_blend_tree(b.clips);
+    return b;
+}
+const shell::AnimGraphRow* row_of(const std::vector<shell::AnimGraphRow>& rows, const std::string& text) {
+    for (const shell::AnimGraphRow& r : rows)
+        if (r.text == text) return &r;
+    return nullptr;
+}
+} // namespace
+
+// Stance by stance, as the tree groups them, each clip with its direction and its speed.
+CM_TEST(shell_anim, clip_rows_are_grouped_by_stance_with_direction_and_speed) {
+    ex::AnimFileView v;
+    for (const auto& [name, speed] : std::vector<std::pair<const char*, float>>{
+             {"chaira", 0.f}, {"wgmrun    f", 220.f}, {"ugmrun    l", 200.f}, {"ugmidle", 0.f}}) {
+        ex::AnimClipInfo c;
+        c.token = tok(name);
+        c.name = cm::labelName64(c.token);
+        c.moveSpeed = speed;
+        v.clips.push_back(c);
+    }
+    auto rows = shell::anim_clip_rows(v, "");
+    std::vector<int> clips;
+    std::vector<std::string> heads;
+    for (const auto& r : rows) {
+        clips.push_back(r.clip);
+        if (r.clip < 0) heads.push_back(r.name + ", " + r.detail);
+    }
+    CHECK_EQ(heads.size(), size_t(3));
+    if (heads.size() != 3) return;
+    const castlemist::ripper::BlendNode tree = shell::anim_blend_of(v)->tree;
+    CHECK_EQ(tree.children.size(), size_t(3));
+    for (size_t i = 0; i < 3 && i < tree.children.size(); ++i) CHECK(heads[i].rfind(tree.children[i].name + ", ", 0) == 0);
+    CHECK_EQ(heads[0], std::string("Unarmed, 2 clips"));
+    CHECK_EQ(heads[2], std::string("Other, 1 clip"));
+    CHECK(clips == std::vector<int>({-1, 2, 3, -1, 1, -1, 0}));
+    CHECK_EQ(rows[1].direction, std::string("Left"));
+    CHECK_EQ(rows[1].speed, std::string("5.1 m/s"));
+    CHECK_EQ(rows[2].direction, std::string());
+    CHECK_EQ(rows[2].speed, std::string());
+
+    // A filter leaves out the stances without a match, and their headings.
+    rows = shell::anim_clip_rows(v, "run");
+    CHECK_EQ(shell::anim_filter_summary(rows, v.clips.size()), std::string("2 of 4 clips"));   // headings are no clips
+    CHECK_EQ(rows.size(), size_t(4));
+
+    // An imported clip's speed comes with the tree, once its bank is read.
+    shell::AnimBlend b = *shell::anim_blend_of(v);
+    v.clips[1].moveSpeed = 0;
+    CHECK_EQ(shell::anim_clip_rows(v, "wgmrun")[1].speed, std::string());
+    CHECK_EQ(shell::anim_clip_rows(v, "wgmrun", &b)[1].speed, std::string("5.6 m/s"));
+}
+
+// A model with meshes lists its clips; one with the rest clip alone has none to list.
+CM_TEST(shell_anim, a_model_with_meshes_and_clips_has_a_list) {
+    ModelPreview m;
+    m.animClips.resize(1);
+    m.animClips[0].duration = 1.0f;
+    m.animClipTokens = {shell::kAnimRestClipToken};
+    CHECK(shell::anim_model_clips(m) == nullptr);   // no meshes
+    m.meshes.resize(1);
+    CHECK(shell::anim_model_clips(m) == nullptr);   // the rest clip only
+    m.animClips.resize(3);
+    m.animClips[1].duration = 0.8f;
+    m.animClipTokens.push_back(tok("ugmrun    f"));
+    m.animClipMoveSpeed = {0.f, 210.f};             // shorter than the clips: no speed for the last
+    m.animClipBank = {0, 0, 77};
+    const auto v = shell::anim_model_clips(m);
+    CHECK(v != nullptr);
+    if (!v) return;
+    CHECK_EQ(v->clips.size(), size_t(3));
+    CHECK_EQ(v->ownClips, size_t(2));
+    CHECK(v->imports == std::vector<uint32_t>({77}));
+    CHECK_EQ(v->clips[1].moveSpeed, 210.0f);
+    CHECK_EQ(shell::anim_model_clips_summary(*v), std::string("3 clips, 1 from other files"));
+    bool run = false;
+    for (const auto& r : shell::anim_clip_rows(*v, "")) run |= r.clip == 1 && r.direction == "Forward" && r.speed == "5.3 m/s";
+    CHECK(run);
+}
+
+CM_TEST(shell_anim, blend_rows_show_length_speed_and_what_a_filter_asks_for) {
+    const shell::AnimBlend b = blend_of({{"ugmrun    f", 210}, {"ugmrun    l", 200}, {"ugmwalk   f", 80}, {"ugmidle", 0}, {"chaira", 0},
+                                         {"wgmrun    f", 220}, {"ugaslash", 0}});
+    // Open at first: the unarmed stance's moves.
+    const std::set<uint64_t> open = shell::anim_blend_open(b);
+    std::vector<shell::AnimGraphRow> rows = shell::anim_blend_rows(b, "", open);
+    const shell::AnimGraphRow* run = row_of(rows, "ugmrun    f");
+    CHECK(run != nullptr);
+    if (!run) return;
+    CHECK(run->kind == shell::AnimNodeKind::Clip && run->playable && !run->expandable);
+    CHECK_EQ(run->clip, 0);
+    CHECK_EQ(run->detail, std::string("Forward") + kDot + "0.80 s" + kDot + "5.3 m/s");
+    CHECK_EQ(run->depth, 3);
+    const shell::AnimGraphRow* moving = row_of(rows, "Moving");
+    CHECK(moving && moving->kind == shell::AnimNodeKind::Group && moving->expanded && !moving->playable);
+    if (moving) CHECK_EQ(moving->detail, std::string("3 clips") + kDot + "2.0-5.3 m/s" + kDot + "by speed");
+    CHECK(row_of(rows, "wgmrun    f") == nullptr);  // its stance is closed
+    CHECK(row_of(rows, "Other") != nullptr);
+    CHECK_EQ(rows.back().text, std::string("Other"));
+    std::set<uint64_t> keys;
+    for (const shell::AnimGraphRow& r : rows) CHECK(keys.insert(r.key).second);
+    // All closed: the stances and Other.
+    CHECK_EQ(shell::anim_blend_rows(b, "", {}).size(), size_t(3));
+
+    // A name opens what leads to it; a group's name keeps its own arrow.
+    rows = shell::anim_blend_rows(b, "SLASH", {});
+    CHECK_EQ(rows.size(), size_t(3));
+    CHECK_EQ(rows.back().text, std::string("ugaslash"));
+    rows = shell::anim_blend_rows(b, "standing", {});
+    CHECK_EQ(rows.back().text, std::string("Standing"));
+    // A sequence's template finds the clips it can play, in every stance.
+    rows = shell::anim_blend_rows(b, shell::anim_sequence_label(tok("ugmrun    f") & ~uint64_t(0x1F)), {});
+    CHECK(row_of(rows, "ugmrun    f") && row_of(rows, "wgmrun    f"));
+    CHECK(!row_of(rows, "ugmrun    l") && !row_of(rows, "ugmwalk   f"));
+    CHECK(shell::anim_blend_rows(b, "?zzz", {}).empty());
+
+    CHECK_EQ(shell::anim_blend_summary(b), std::string("7 clips, 6 in groups, 1 in Other"));
+    CHECK_EQ(shell::anim_blend_summary(b, "SLASH"), std::string("1 of 7 clips"));
+    CHECK_EQ(shell::anim_blend_summary(b, "?zzz"), std::string("0 of 7 clips"));
+}
+
+CM_TEST(shell_anim, session_builds_the_tree_of_a_file_and_plays_from_it) {
+    Harness h;
+    h.session->build_blend(0);  // nothing is open: nothing to do
+    CHECK_FALSE(h.s().blend_busy);
+    h.session->open_file(8, {kModelFile}, Harness::bytes(model_file()), h.archive.anic_base, 0);
+    h.settle();
+    h.session->build_blend(0);
+    CHECK(h.s().blend_busy);
+    h.settle();
+    CHECK_FALSE(h.s().blend_busy);
+    CHECK(h.s().blend != nullptr);
+    if (!h.s().blend) return;
+    CHECK_EQ(h.s().blend->model, 0u);
+    CHECK_EQ(h.s().blend->clips.size(), h.s().file->clips.size());
+    for (size_t i = 0; i < h.s().blend->clips.size(); ++i) {
+        CHECK_EQ(h.s().blend->clips[i].name, h.s().file->clips[i].name);
+        CHECK(!castlemist::ripper::blend_path(h.s().blend->tree, static_cast<int>(i)).empty());
+    }
+    h.session->play_blend_clip(1);
+    h.settle();
+    CHECK_EQ(h.s().clip_index, 1);
+    CHECK_EQ(h.s().clip_name, h.s().blend->clips[1].name);
+    const uint64_t serial = h.s().clip_serial;
+    h.session->play_blend_clip(99);
+    h.session->play_blend_clip(-1);
+    h.settle();
+    CHECK_EQ(h.s().clip_serial, serial);
+    // Another entry lets go of it.
+    h.session->open_file(9, {kBankFile}, Harness::bytes(bank_file()), h.archive.anic_base, 0);
+    CHECK(h.s().blend == nullptr);
+    h.settle();
+    CHECK(h.s().blend == nullptr);
+}
+
+// The host map takes a minute on the real archive: what waits for it must not hold up
+// anything else.
+CM_TEST(shell_anim, session_stays_free_while_a_tree_waits_for_the_host_map) {
+    Harness h;
+    h.archive.hold = true;
+    const auto looking = [&] { return h.s().status.find("Looking for a model") == 0; };
+    h.session->open_graph(500, Harness::bytes(anic_file()), 0);
+    CHECK(h.pump_until([&] { return h.s().graph != nullptr; }));
+    h.session->build_blend(tok("zzzz"));  // no model has it: the map is asked
+    CHECK(h.pump_until(looking));
+    CHECK(h.s().blend_busy);
+
+    // A sequence plays meanwhile, and the tree still waits.
+    h.session->play_sequence(tok("idle"), -1, true, 'u', -1);
+    CHECK(h.pump_until([&] { return h.s().clip != nullptr; }));
+    CHECK(h.s().blend_busy && h.s().blend == nullptr);
+    // A newer tree takes the older one's place, and its note goes.
+    h.session->build_blend(0);
+    CHECK(h.pump_until([&] { return h.s().blend != nullptr; }));
+    CHECK_FALSE(h.s().blend_busy);
+    CHECK_FALSE(looking());
+
+    // A sequence that waits gives way to a click on a clip.
+    h.session->play_sequence(tok("zzzz"), -1, true, 'u', -1);
+    CHECK(h.pump_until(looking));
+    const uint64_t serial = h.s().clip_serial;
+    h.session->play_blend_clip(0);
+    CHECK(h.pump_until([&] { return h.s().clip_serial > serial; }));
+    CHECK_FALSE(looking());
+    CHECK_FALSE(h.s().busy);
+
+    // Another entry opens, with a tree on its way. It has no rig, so its model comes later.
+    h.session->build_blend(tok("zzzz"));
+    CHECK(h.pump_until(looking));
+    h.session->open_file(900, {kClipFile}, Harness::bytes(clip_file()), 0, kModelFile);
+    CHECK(h.pump_until([&] { return h.s().file != nullptr && h.s().host_searching; }));
+
+    // The map comes: the file has its model, and nothing of what was dropped shows up.
+    h.archive.hold = false;
+    h.settle();
+    CHECK_EQ(h.s().kind, 1);
+    CHECK_EQ(h.s().host_file, kModelFile);
+    CHECK_EQ(h.s().clip_name, std::string("clip"));
+    CHECK(h.s().blend == nullptr);
+    CHECK_EQ(h.s().status, std::string());
+}
+
+CM_TEST(shell_anim, session_goes_on_with_what_waited_when_the_host_map_is_there) {
+    // A clip file with no rig, clicked while its model is looked for.
+    Harness h;
+    h.archive.hold = true;
+    h.session->open_file(900, {kClipFile}, Harness::bytes(clip_file()), h.archive.anic_base, 0);
+    CHECK(h.pump_until([&] { return h.s().host_searching; }));
+    h.session->play_clip(0);
+    h.archive.hold = false;
+    h.settle();
+    CHECK_FALSE(h.s().host_searching);
+    CHECK_FALSE(h.s().busy);
+    CHECK_EQ(h.s().host_file, kModelFile);
+    CHECK(h.s().clip != nullptr);
+    CHECK_EQ(h.s().fit.matched, 2);  // it was fitted to the model that was found
+
+    // A model picked during the search stays, and shows at once.
+    Harness p;
+    p.archive.hold = true;
+    p.session->open_file(900, {kClipFile}, Harness::bytes(clip_file()), p.archive.anic_base, 0);
+    CHECK(p.pump_until([&] { return p.s().host_searching; }));
+    p.session->pick_host(kModelFile);
+    CHECK(p.pump_until([&] { return p.s().clip != nullptr; }));
+    CHECK(p.s().host_picked && !p.s().host_searching);
+    const uint64_t host = p.s().host_serial;
+    p.archive.hold = false;
+    p.settle();
+    CHECK(p.s().host_picked);
+    CHECK_EQ(p.s().host_serial, host);
+
+    // A tree that waited for the map is built when it is there.
+    Harness t;
+    t.archive.hold = true;
+    t.session->open_graph(500, Harness::bytes(anic_file()), 0);
+    CHECK(t.pump_until([&] { return t.s().graph != nullptr; }));
+    t.session->build_blend(tok("zzzz"));
+    CHECK(t.pump_until([&] { return !t.s().status.empty() && t.s().blend_busy; }));
+    t.archive.hold = false;
+    t.settle();
+    CHECK(t.s().blend != nullptr && !t.s().blend_busy);
+    CHECK_EQ(t.s().status, std::string());
+
+    // The session may go while something still waits.
+    Harness gone;
+    gone.archive.hold = true;
+    gone.session->open_file(900, {kClipFile}, Harness::bytes(clip_file()), gone.archive.anic_base, 0);
+    CHECK(gone.pump_until([&] { return gone.s().host_searching; }));
+}
+
+CM_TEST(shell_anim, session_builds_the_graphs_tree_on_a_model_that_plays_the_sequence) {
+    Harness h;
+    h.session->open_graph(500, Harness::bytes(anic_file()), 0);
+    h.settle();
+    h.session->build_blend(tok("idle") & ~uint64_t(0x1F));
+    h.settle();
+    CHECK(h.s().blend != nullptr);
+    if (!h.s().blend) return;
+    CHECK_EQ(h.s().blend->model, kModelFile);
+    CHECK_EQ(h.s().host_file, kModelFile);        // its model is on show, at rest
+    CHECK(h.s().clip == nullptr);
+    int walk = -1;
+    for (size_t i = 0; i < h.s().blend->clips.size(); ++i)
+        if (h.s().blend->clips[i].name == "walk") walk = static_cast<int>(i);
+    CHECK(walk >= 0);
+    const int built = h.archive.hosts_built;
+    h.session->play_blend_clip(walk);
+    CHECK(h.s().busy);
+    h.settle();
+    CHECK_EQ(h.s().clip_name, std::string("walk"));
+    CHECK_EQ(h.archive.hosts_built, built);       // the same model, not built again
+
+    // A newer clip and a newer tree replace the older ones.
+    h.session->play_blend_clip(walk);
+    h.session->play_blend_clip(0);
+    h.settle();
+    CHECK_EQ(h.s().clip_name, h.s().blend->clips[0].name);
+
+    // No model has it: the tree is there all the same, for the clips there are.
+    h.session->build_blend(tok("zzzz"));
+    h.settle();
+    CHECK(h.s().blend != nullptr && !h.s().blend_busy);
+    CHECK_EQ(h.s().status, std::string());
+
+    // A picked model that does not load is said, and the older tree stays.
+    h.session->clear_clip();
+    h.session->pick_host(404);
+    h.session->build_blend(0);
+    h.settle();
+    CHECK(h.s().error.find("404") != std::string::npos);
+    CHECK_FALSE(h.s().blend_busy);
+}

@@ -17,6 +17,7 @@
 
 #include <filesystem>
 #include <fstream>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -57,6 +58,49 @@ std::vector<uint8_t> make_dxbc(const std::vector<uint32_t>& shex) {
     std::memcpy(d.data() + 24, &total, 4);
     return d;
 }
+
+// ---- hand-made programs: one instruction whose destination is also a source ----
+
+dxbc::Operand reg(uint32_t type, uint32_t n, const char* swizzle, uint8_t modifier = 0) {
+    dxbc::Operand o;
+    o.type = type;
+    o.numComponents = 4;
+    o.selMode = 1;
+    o.dims = 1;
+    o.idx[0] = n;
+    o.modifier = modifier;
+    for (size_t c = 0; c < 4; ++c) o.swz[c] = uint8_t(std::string("xyzw").find(swizzle[c]));
+    return o;
+}
+dxbc::Operand to(uint32_t type, uint32_t n, uint8_t mask) {
+    dxbc::Operand o = reg(type, n, "xyzw");
+    o.selMode = 0;
+    o.mask = mask;
+    return o;
+}
+dxbc::Operand r(uint32_t n, const char* swizzle, uint8_t modifier = 0) { return reg(dxbc::kOpTemp, n, swizzle, modifier); }
+dxbc::Operand rdst(uint32_t n, uint8_t mask) { return to(dxbc::kOpTemp, n, mask); }
+dxbc::Instruction ins(uint32_t opcode, std::vector<dxbc::Operand> ops) {
+    dxbc::Instruction i;
+    i.opcode = opcode;
+    i.ops = std::move(ops);
+    return i;
+}
+enum : uint8_t { X = 1, Y = 2, Z = 4, W = 8, XYZW = 15 };
+
+/// r0 = v0, r1 = v1, then `body`, then o0 = r0, o1 = r1. The values of "o0.x o0.y ..." as text.
+struct Ran {
+    dxbc::Program p;
+    std::unique_ptr<dxbc::Slice> s;
+    explicit Ran(std::vector<dxbc::Instruction> body) {
+        p.ok = p.complete = true;
+        for (uint32_t n = 0; n < 2; ++n) p.code.push_back(ins(dxbc::kMov, {rdst(n, XYZW), reg(dxbc::kOpInput, n, "xyzw")}));
+        for (auto& i : body) p.code.push_back(std::move(i));
+        for (uint32_t n = 0; n < 2; ++n) p.code.push_back(ins(dxbc::kMov, {to(dxbc::kOpOutput, n, XYZW), r(n, "xyzw")}));
+        s = std::make_unique<dxbc::Slice>(p);
+    }
+    std::string o(uint32_t n, int c) const { return s->expr(s->output(n, c)); }
+};
 
 }  // namespace
 
@@ -186,6 +230,84 @@ CM_TEST(dxbc_ir, operand_length_mismatch_is_unhandled) {
     const dxbc::Program p = dxbc::decode(d.data(), d.size());
     CHECK(!p.complete);
     CHECK(!p.unhandled.empty());
+}
+
+// An instruction reads all its sources before it writes: a register that is both source and
+// destination gives every component its OLD value. One test per shape of instruction.
+CM_TEST(dxbc_slice_same_register, mov_swaps_and_copies) {
+    const Ran swap({ins(dxbc::kMov, {rdst(0, X | Y), r(0, "yxxx")})});   // mov r0.xy, r0.yxxx
+    CHECK_EQ(swap.o(0, 0), std::string("v0.y"));
+    CHECK_EQ(swap.o(0, 1), std::string("v0.x"));
+    CHECK_EQ(swap.o(0, 2), std::string("v0.z"));
+
+    const Ran turn({ins(dxbc::kMov, {rdst(0, XYZW), r(0, "wxyz", 1)})});   // mov r0, -r0.wxyz
+    CHECK_EQ(turn.o(0, 0), std::string("-(v0.w)"));
+    CHECK_EQ(turn.o(0, 1), std::string("-(v0.x)"));
+    CHECK_EQ(turn.o(0, 3), std::string("-(v0.z)"));
+}
+
+CM_TEST(dxbc_slice_same_register, mad_and_mul_with_the_destination_as_source) {
+    // mad r0.xyz, r0.xxxx, r1.xyzx, r0.yyyy
+    const Ran mad({ins(dxbc::kMad, {rdst(0, X | Y | Z), r(0, "xxxx"), r(1, "xyzx"), r(0, "yyyy")})});
+    CHECK_EQ(mad.o(0, 0), std::string("mad(v0.x,v1.x,v0.y)"));
+    CHECK_EQ(mad.o(0, 1), std::string("mad(v0.x,v1.y,v0.y)"));
+    CHECK_EQ(mad.o(0, 2), std::string("mad(v0.x,v1.z,v0.y)"));
+    CHECK_EQ(mad.o(0, 3), std::string("v0.w"));
+
+    const Ran mul({ins(dxbc::kMul, {rdst(0, XYZW), r(0, "xxxx"), r(0, "xyzw")})});   // mul r0, r0.x, r0
+    CHECK_EQ(mul.o(0, 3), std::string("mul(v0.x,v0.w)"));
+}
+
+CM_TEST(dxbc_slice_same_register, masks_with_gaps_and_the_compare_and_select_forms) {
+    // The mask is y,w: component y takes swizzle place 1, w takes place 3.
+    const Ran gap({ins(dxbc::kAdd, {rdst(0, Y | W), r(0, "xwxy"), r(1, "xyzw")})});
+    CHECK_EQ(gap.o(0, 0), std::string("v0.x"));
+    CHECK_EQ(gap.o(0, 1), std::string("add(v0.w,v1.y)"));
+    CHECK_EQ(gap.o(0, 3), std::string("add(v0.y,v1.w)"));
+
+    // movc r0.xy, r0.xxxx, r1.xyxx, r0.yxxx
+    const Ran sel({ins(dxbc::kMovc, {rdst(0, X | Y), r(0, "xxxx"), r(1, "xyxx"), r(0, "yxxx")})});
+    CHECK_EQ(sel.o(0, 0), std::string("movc(v0.x,v1.x,v0.y)"));
+    CHECK_EQ(sel.o(0, 1), std::string("movc(v0.x,v1.y,v0.x)"));
+}
+
+// These never went wrong (all sources were read first already); they must stay so.
+CM_TEST(dxbc_slice_same_register, dot_products_and_samples) {
+    const Ran dp({ins(dxbc::kDp3, {rdst(0, X | Y | Z), r(0, "xyzx"), r(0, "xyzx")})});
+    for (int c = 0; c < 3; ++c) CHECK_EQ(dp.o(0, c), std::string("dp3(v0.x,v0.y,v0.z,v0.x,v0.y,v0.z)"));
+
+    const Ran tex({ins(dxbc::kSample, {rdst(0, X | Y), r(0, "yxxx"), reg(dxbc::kOpResource, 3, "xyzw"),
+                                       reg(dxbc::kOpSampler, 3, "xyzw")})});
+    for (int c = 0; c < 2; ++c) {
+        const dxbc::Node& t = tex.s->nodes[size_t(tex.s->output(0, c))];
+        CHECK(t.kind == dxbc::NodeKind::Tex && t.coords.size() >= 2);
+        CHECK_EQ(tex.s->expr(t.coords[0]), std::string("v0.y"));
+        CHECK_EQ(tex.s->expr(t.coords[1]), std::string("v0.x"));
+    }
+}
+
+// Two destinations: neither the other components nor the second destination see the first's result.
+CM_TEST(dxbc_slice_same_register, two_destinations) {
+    const auto sources = [](const Ran& x, uint32_t n, int c) {
+        std::string s;
+        for (const int k : x.s->nodes[size_t(x.s->output(n, c))].kids) s += (s.empty() ? "" : " ") + x.s->expr(k);
+        return s;
+    };
+    const Ran sc({ins(dxbc::kSincos, {rdst(0, X | Y), rdst(1, X | Y), r(0, "yxxx")})});   // sincos r0.xy, r1.xy, r0.yxxx
+    CHECK_EQ(sources(sc, 0, 0), std::string("v0.y"));
+    CHECK_EQ(sources(sc, 0, 1), std::string("v0.x"));
+    CHECK_EQ(sources(sc, 1, 0), std::string("v0.y"));
+    CHECK_EQ(sources(sc, 1, 1), std::string("v0.x"));
+
+    const Ran div({ins(dxbc::kUdiv, {rdst(0, X), rdst(1, X), r(0, "xxxx"), r(1, "xxxx")})});   // udiv r0.x, r1.x, r0.x, r1.x
+    CHECK_EQ(sources(div, 0, 0), std::string("v0.x v1.x"));
+    CHECK_EQ(sources(div, 1, 0), std::string("v0.x v1.x"));
+
+    // swapc r0.xy, r1.xy, r0.zzzz, r0.xyxx, r1.xyxx
+    const Ran sw({ins(dxbc::kSwapc, {rdst(0, X | Y), rdst(1, X | Y), r(0, "zzzz"), r(0, "xyxx"), r(1, "xyxx")})});
+    CHECK_EQ(sources(sw, 0, 1), std::string("v0.z v0.y v1.y"));
+    CHECK_EQ(sources(sw, 1, 0), std::string("v0.z v0.x v1.x"));
+    CHECK_EQ(sources(sw, 1, 1), std::string("v0.z v0.y v1.y"));
 }
 
 // The dead firs' branch cards (AMAT 3374291): the colour PS discards on t0.a with the

@@ -2,6 +2,17 @@
 
 The examples use `$dat` and `$tpl` from [the basics](index.md#the-basics).
 
+## List the maps
+
+`maps` lists every map with its id, file, name and type. It needs the index.
+
+```powershell
+.\gw2dat_cli.exe maps --dat $dat --index gw2_index.db --name queensdale
+```
+
+`--lang fr`, `de`, `es` or `zh` gives the names in another language.
+`--file-id 192711` lists only the maps on that file.
+
 ## Export a world
 
 `world-export` writes a whole map as a folder for Unity or Blender, like
@@ -22,6 +33,7 @@ Keep the folder path short. Useful options:
 | `--sky-approx` | also bake the approximate sky (a guess) |
 | `--no-collision` | leave out collision meshes |
 | `--no-sounds` | leave out sounds |
+| `--no-map-sounds` | leave out only the prop and weather sounds |
 | `--no-fbx` | skip the Blender step |
 | `--max-texture N` | largest texture side, 64 to 4096 (default 512) |
 | `--out <file.glb>` | the whole map as one `.glb` instead of a folder |
@@ -60,7 +72,9 @@ Writes the folder `skies\map_187611`. Options: `--name`, `--size <face px>`,
 .\gw2dat_cli.exe terrain-splats --dat $dat --file-id 1151420 --template $tpl --out-dir splats
 ```
 
-Writes a map's ground layers and blend weights as pictures.
+Writes a map's ground layers and blend weights as pictures. `layers.json`
+says how often a layer repeats across one chunk: 8 on most chunks. A tile
+lists its chunks that use another number.
 
 **See also:** [Map Window](../using/tools/map-window.md),
 [Maps and skies](../using/viewers/maps.md).

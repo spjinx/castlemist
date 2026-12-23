@@ -39,14 +39,17 @@ void create_targets() {
     // the game: its material pass writes to a B8G8R8A8 target, so material output is
     // CLAMPED to [0,1] on write. Keeping float headroom here (it was RGBA16F) and
     // recovering it with a tonemap is what made the preview diverge -- the game has no
-    // such headroom and no tonemap. See kGameLightDecode in state.h.
+    // such headroom and no tonemap. See kGameLightDecode in state.h. A float target also
+    // took a colour below 0: the energy planes of the haunted door 499261 (AMAT 45571) came
+    // out as a dark purple ball, taking green away where the game adds nothing.
     g_sceneTex.Reset(); g_sceneRTV.Reset(); g_sceneSRV.Reset();
+    g_behindTex.Reset(); g_behindRTV.Reset(); g_behindSRV.Reset();
     D3D11_TEXTURE2D_DESC cd{};
     cd.Width = static_cast<UINT>(g_w);
     cd.Height = static_cast<UINT>(g_h);
     cd.MipLevels = 1;
     cd.ArraySize = 1;
-    cd.Format = DXGI_FORMAT_R16G16B16A16_FLOAT; // headroom for the exposure/knee pass
+    cd.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
     cd.SampleDesc.Count = 1;
     cd.Usage = D3D11_USAGE_DEFAULT;
     cd.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
@@ -129,6 +132,9 @@ bool init_pipeline() {
             SUCCEEDED(D3DCompile(shaders::kPost, std::strlen(shaders::kPost), nullptr, nullptr, nullptr, "PSPost", "ps_5_0", 0, 0, &pps, &perr)) &&
             SUCCEEDED(g_dev->CreateVertexShader(pvs->GetBufferPointer(), pvs->GetBufferSize(), nullptr, &g_postVS)) &&
             SUCCEEDED(g_dev->CreatePixelShader(pps->GetBufferPointer(), pps->GetBufferSize(), nullptr, &g_postPS))) {
+            ComPtr<ID3DBlob> bps;
+            if (SUCCEEDED(D3DCompile(shaders::kPost, std::strlen(shaders::kPost), nullptr, nullptr, nullptr, "PSBehind", "ps_5_0", 0, 0, &bps, &perr)))
+                g_dev->CreatePixelShader(bps->GetBufferPointer(), bps->GetBufferSize(), nullptr, &g_behindPS);
             D3D11_BUFFER_DESC pd{};
             pd.Usage = D3D11_USAGE_DYNAMIC;
             pd.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
@@ -192,7 +198,7 @@ bool init_pipeline() {
     dsk.DepthEnable = FALSE; // skeleton always visible, drawn over the mesh
     g_dev->CreateDepthStencilState(&dsk, &g_dssNoDepth);
 
-    // Skeleton overlay pipeline (position-only line list).
+    // Skeleton overlay pipeline (coloured line list).
     ComPtr<ID3DBlob> lvsb, lpsb, lerr;
     if (SUCCEEDED(D3DCompile(shaders::kLine, std::strlen(shaders::kLine), nullptr, nullptr, nullptr, "VSLine", "vs_5_0", 0, 0,
                              &lvsb, &lerr)) &&
@@ -202,8 +208,9 @@ bool init_pipeline() {
         g_dev->CreatePixelShader(lpsb->GetBufferPointer(), lpsb->GetBufferSize(), nullptr, &g_linePs);
         const D3D11_INPUT_ELEMENT_DESC lil[] = {
             {"POSITION", 0, DXGI_FORMAT_R32G32B32_FLOAT, 0, 0, D3D11_INPUT_PER_VERTEX_DATA, 0},
+            {"COLOR", 0, DXGI_FORMAT_R32G32B32_FLOAT, 0, 12, D3D11_INPUT_PER_VERTEX_DATA, 0},
         };
-        g_dev->CreateInputLayout(lil, 1, lvsb->GetBufferPointer(), lvsb->GetBufferSize(), &g_lineIl);
+        g_dev->CreateInputLayout(lil, 2, lvsb->GetBufferPointer(), lvsb->GetBufferSize(), &g_lineIl);
     }
 
     // "Which submesh is selected" wireframe overlay. kHighlight's VSIn is
@@ -252,6 +259,7 @@ bool init_pipeline() {
     rt.BlendOpAlpha = D3D11_BLEND_OP_ADD;
     rt.RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL;
     g_dev->CreateBlendState(&ba, &g_blendAlpha);
+    init_glass_pipeline();
 
     // ---- light pre-pass shaders + sun/ambient cbuffer (Option 2 lighting) ----
     if (const char* e = std::getenv("GW2_LIGHTPREPASS")) g_lightprepass_on = std::atoi(e) != 0;
@@ -289,6 +297,9 @@ bool init_pipeline() {
             SUCCEEDED(D3DCompile(shaders::kParticle, std::strlen(shaders::kParticle), nullptr, nullptr, nullptr, "PSPart", "ps_5_0", 0, 0, &ppsb, &perr))) {
             g_dev->CreateVertexShader(pvsb->GetBufferPointer(), pvsb->GetBufferSize(), nullptr, &g_partVs);
             g_dev->CreatePixelShader(ppsb->GetBufferPointer(), ppsb->GetBufferSize(), nullptr, &g_partPs);
+            ComPtr<ID3DBlob> psb2;
+            if (SUCCEEDED(D3DCompile(shaders::kParticle, std::strlen(shaders::kParticle), nullptr, nullptr, nullptr, "PSPartStraight", "ps_5_0", 0, 0, &psb2, &perr)))
+                g_dev->CreatePixelShader(psb2->GetBufferPointer(), psb2->GetBufferSize(), nullptr, &g_partPsStraight);
             D3D11_INPUT_ELEMENT_DESC il[] = {
                 {"POSITION", 0, DXGI_FORMAT_R32G32B32_FLOAT,    0, 0,  D3D11_INPUT_PER_VERTEX_DATA, 0},
                 {"TEXCOORD", 0, DXGI_FORMAT_R32G32_FLOAT,       0, 12, D3D11_INPUT_PER_VERTEX_DATA, 0},
@@ -326,7 +337,7 @@ bool init_pipeline() {
 
 ComPtr<ID3D11ShaderResourceView> make_srv(const std::vector<uint8_t>& px, int w, int h) {
     ComPtr<ID3D11ShaderResourceView> out;
-    if (px.empty() || w <= 0 || h <= 0) return out;
+    if (w <= 0 || h <= 0 || px.size() < static_cast<size_t>(w) * static_cast<size_t>(h) * 4) return out;
     D3D11_TEXTURE2D_DESC td{};
     td.Width = static_cast<UINT>(w);
     td.Height = static_cast<UINT>(h);
@@ -423,13 +434,27 @@ bool initialize(HWND target_window) {
 }
 
 void shutdown() {
+    // Everything made on the device goes here, while the device and the driver are still up:
+    // what is left to static destructors can call into a driver that is already unloading (a
+    // DLL build). After upstream castlemist 52ac1a6 (Ridwan Hidayatullah, MIT). A handle added
+    // to detail/state.h goes here too; tests/test_render_device_release.cpp counts what is left.
+    if (g_ctx) g_ctx->ClearState();   // unbinds everything, so the resets below really free it
     clear_model();
+    clear_scene();
+    release_material_preview();
+    g_gizVb.Reset(); g_giz_vert_cap = 0;
+    g_gizIl.Reset(); g_gizPs.Reset(); g_gizVs.Reset();
+    g_partVb.Reset(); g_partVbCap = 0;
+    g_partCb.Reset(); g_partIl.Reset(); g_partPs.Reset(); g_partPsStraight.Reset(); g_partVs.Reset();
+    g_blendAdd.Reset(); g_softDisc.Reset();
+    g_island_srv.Reset();
     g_bonePaletteSRV.Reset();
     g_bonePalette.Reset();
     g_bone_cap = 0;
     g_lineIl.Reset(); g_linePs.Reset(); g_lineVs.Reset(); g_dssNoDepth.Reset();
     g_hiVs.Reset(); g_hiPs.Reset();
     g_cbyVs.Reset(); g_cbyPs.Reset(); g_cby_tried = false;
+    release_glass_pipeline();
     g_blendAlpha.Reset(); g_blendOpaque.Reset();
     g_dssNoWrite.Reset(); g_dss.Reset();
     g_rsWire.Reset(); g_rsSolid.Reset(); g_rsCullFront.Reset(); g_rsCullBack.Reset();
@@ -438,8 +463,13 @@ void shutdown() {
     g_lightCB.Reset(); g_lightPs.Reset(); g_lightVs.Reset(); g_nrmPs.Reset(); g_nrmVs.Reset();
     g_lightSRV.Reset(); g_lightRTV.Reset(); g_lightTex.Reset();
     g_nrmSRV.Reset(); g_nrmRTV.Reset(); g_nrmTex.Reset();
+    g_nvVs.Reset(); g_nvMapPs.Reset(); g_nvWorldPs.Reset(); g_nv_tried = false;
+    g_nvDepthSRV.Reset(); g_nvDepth.Reset(); g_cutCB.Reset();
     g_sceneSRV.Reset(); g_sceneRTV.Reset(); g_sceneTex.Reset(); g_post_ready = false;
-    g_dsv.Reset(); g_rtv.Reset(); g_swap.Reset(); g_ctx.Reset(); g_dev.Reset();
+    g_behindSRV.Reset(); g_behindRTV.Reset(); g_behindTex.Reset(); g_behindPS.Reset();
+    g_dsv.Reset(); g_rtv.Reset(); g_swap.Reset();
+    if (g_ctx) g_ctx->Flush();   // D3D11 frees what was released only when the context is flushed
+    g_ctx.Reset(); g_dev.Reset();
     g_hwnd = nullptr;
 }
 

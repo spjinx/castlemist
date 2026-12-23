@@ -268,9 +268,9 @@ json write_unity_terrain(const UnityTerrainInput& in, const std::string& dirUtf8
         }
         // WP07: the holes PNG split into what it is made of. Padding: quads outside the map's chunk grid.
         // Map holes: hole tiles of the map's own chunks (TerrainChunk::holes), written alone to
-        // <tile>_maphole.png (white = no map hole, black = map hole, row 0 north). The rule that made them
-        // (tile code 2|3 in a chunk with chunkFlags & 6) is UNPROVEN, so every map hole is "rule-derived,
-        // unconfirmed": GW2Porting cuts them, the terrain-project transfer skips them by default.
+        // <tile>_maphole.png (white = no map hole, black = map hole, row 0 north). They are the whole chunks
+        // the client leaves out (chunkFlags & 6, read from the client): rule "READ", status
+        // "client-rule". GW2Porting cuts them; the terrain-project transfer still skips them by default.
         size_t paddingTiles = 0, mapHoleTiles = 0;
         std::map<std::pair<int, int>, size_t> holeChunks;   // (cx, cy) -> map hole tiles in this tile
         std::vector<uint8_t> mapHolePx(size_t(q) * q, 255);
@@ -300,7 +300,7 @@ json write_unity_terrain(const UnityTerrainInput& in, const std::string& dirUtf8
                               {"chunkFlags", ci < t.chunkFlags.size() ? json(t.chunkFlags[ci]) : json(nullptr)}});
             }
             mapHoles = {{"png", "terrain/" + name}, {"tiles", mapHoleTiles}, {"chunks", hc},
-                        {"rule", "UNPROVEN"}, {"status", "rule-derived-unconfirmed"}};
+                        {"rule", "READ"}, {"status", "client-rule"}};
         }
 
         // Albedo: the block's cells, pixel-exact; padded chunks mid-grey (the bake's default).

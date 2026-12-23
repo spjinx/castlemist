@@ -64,7 +64,7 @@ public:
     HWND window(cm::Popup p) const { return window_at(static_cast<int>(p)); }
     HWND notice_window() const { return window_at(kNotice); }
     std::wstring notice_text() const { return notices_.empty() ? std::wstring() : notices_.front().text; }
-    /// The notice's OK (a question's close: no).
+    /// The notice's OK, or the close of a question (Notice::closed, else no).
     void dismiss_notice();
     /// A question's Yes (true) or No (false).
     void answer_notice(bool yes);
@@ -94,6 +94,7 @@ private:
         unsigned type = 0;
         std::wstring yes, no;               ///< a question's buttons (empty: a notice)
         std::function<void(bool)> answer;   ///< a question's answer
+        std::function<void()> closed;       ///< the question was closed (unset: that is a no)
     };
 
     HWND window_at(int w) const { return shown_[static_cast<size_t>(w)] ? hwnd_[static_cast<size_t>(w)] : nullptr; }

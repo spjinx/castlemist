@@ -14,6 +14,7 @@
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
+#include <cwchar>
 #include <cwctype>
 
 namespace castlemist::ui::shell {
@@ -42,7 +43,9 @@ const std::vector<ClassicControl> kClassic = {
     {CM_CTL(hwnd_submesh_combo), "submesh list (All submeshes)", C::Submesh, nullptr},
     {CM_CTL(hwnd_lod_combo), "LOD list", C::Lod, nullptr},
     {CM_CTL(hwnd_lod_side), "Side by side", C::LodSideBySide, nullptr},
-    {CM_CTL(hwnd_color_by), "colour-by list (Colour: shading, by submesh, material, UV island)", C::ColorBy, nullptr},
+    {CM_CTL(hwnd_color_by), "colour-by list (Colour: shading, by submesh, material, UV island, normals)", C::ColorBy, nullptr},
+    {CM_CTL(hwnd_alpha_cutoff), "alpha cutoff slider", C::AlphaCutoff, nullptr},
+    {CM_CTL(hwnd_alpha_cutoff_reset), "Own cutoff", C::AlphaCutoffReset, nullptr},
     // Model: textures and materials
     {CM_CTL(hwnd_tex_fullres), "Full-res tex", C::TexFullRes, nullptr},
     {CM_CTL(hwnd_tex_reduced), "Reduced tex", C::TexReduced, nullptr},
@@ -59,6 +62,9 @@ const std::vector<ClassicControl> kClassic = {
     {CM_CTL(hwnd_light_gw2rig), "GW2 rig", C::LightGw2Rig, nullptr},
     {CM_CTL(hwnd_light_follow), "Follow cam", C::LightFollow, nullptr},
     {CM_CTL(hwnd_light_angle), "headlight angle slider", C::LightAngle, nullptr},
+    {CM_CTL(hwnd_rig_turn), "light turn slider", C::RigTurn, nullptr},
+    {CM_CTL(hwnd_rig_height), "light height slider", C::RigHeight, nullptr},
+    {CM_CTL(hwnd_rig_reset), "Game light", C::RigReset, nullptr},
     // Model: transform
     {CM_CTL(hwnd_gizmo_move), "Move", C::GizmoMove, nullptr},
     {CM_CTL(hwnd_gizmo_rotate), "Rotate", C::GizmoRotate, nullptr},
@@ -134,6 +140,9 @@ const Meta kMeta[kControlCount] = {
     {"Audio track", ControlKind::Choice},    {"Clip", ControlKind::Choice},
     {"Position", ControlKind::Slider},       {"Volume", ControlKind::Slider},
     {"Time", ControlKind::Label},            {"Colour by", ControlKind::Choice},
+    {"Alpha cutoff", ControlKind::Slider},   {"Own value", ControlKind::Button},
+    {"Light turn", ControlKind::Slider},     {"Light height", ControlKind::Slider},
+    {"Reset light", ControlKind::Button},
 };
 
 HWND window_of(Control c) {
@@ -151,6 +160,9 @@ std::wstring text_of(HWND h) {
 }
 
 bool is_mode(Control c) { return c == C::ModeFull || c == C::ModePlain || c == C::ModeWire || c == C::ModeShader; }
+
+/// The Direct3D 11 view's own; Game 1:1 draws neither.
+bool off_in_game_view(Control c) { return g_app->bgfx_view_active && (c == C::Grid || c == C::Skeleton); }
 
 void notify_parent(HWND h, WORD code) {
     SendMessageW(GetParent(h), WM_COMMAND, MAKEWPARAM(GetDlgCtrlID(h), code), reinterpret_cast<LPARAM>(h));
@@ -187,7 +199,10 @@ ControlState control_state(Control c, bool with_items) {
             s.checked = !g_app->bgfx_view_active && g_app->model_mode == m;
         } else {
             s.checked = SendMessageW(h, BM_GETCHECK, 0, 0) == BST_CHECKED;
+            if (c == C::ModeGame) s.text = g_app->game_view_note;   // why it is greyed out
         }
+        if (off_in_game_view(c)) s.checked = s.enabled = false;   // the classic check stays, for the way back
+        if (c == C::VideoSubs) s.text = g_app->video_subs.view().note;  // why it is greyed out
         break;
     case ControlKind::Choice: {
         auto item_at = [h](int i) {
@@ -209,6 +224,12 @@ ControlState control_state(Control c, bool with_items) {
     case ControlKind::Slider:
         s.value = static_cast<int>(SendMessageW(h, TBM_GETPOS, 0, 0));
         s.max = static_cast<int>(SendMessageW(h, TBM_GETRANGEMAX, 0, 0));
+        if (c == C::RigTurn || c == C::RigHeight) s.text = std::to_wstring(s.value - s.max / 2) + L"\u00b0";
+        if (c == C::AlphaCutoff) {
+            namespace r = castlemist::render;
+            s.text = cutoff_note(!g_app->bgfx_view_active && g_app->model_mode == r::RenderMode::GameShader,
+                                 r::alpha_cutoff_state(), static_cast<float>(s.value) / 100.0f, r::alpha_cutoff() < 0.0f);
+        }
         break;
     case ControlKind::Label:
     case ControlKind::Button:
@@ -220,7 +241,9 @@ ControlState control_state(Control c, bool with_items) {
 
 void control_click(Control c) {
     const HWND h = window_of(c);
-    if (!h || !IsWindowEnabled(h)) return;
+    if (!h || !IsWindowEnabled(h) || off_in_game_view(c)) return;
+    // The display modes are a choice of one: a click on the one that is on changes nothing.
+    if ((is_mode(c) || c == C::ModeGame) && control_state(c, false).checked) return;
     const LONG style = GetWindowLongW(h, GWL_STYLE) & BS_TYPEMASK;
     if (style == BS_AUTOCHECKBOX) {
         SendMessageW(h, BM_SETCHECK, SendMessageW(h, BM_GETCHECK, 0, 0) == BST_CHECKED ? BST_UNCHECKED : BST_CHECKED, 0);
@@ -366,8 +389,15 @@ std::vector<InfoSection> parse_info(const std::wstring& text) {
             const auto words = std::count(key.begin(), key.end(), L' ') + 1;
             keyed = words <= 6 && key.find(L'=') == std::wstring::npos;
         }
-        if (keyed) current().rows.push_back({trim(t.substr(0, cut)), trim(t.substr(std::min(t.size(), cut + 1)))});
-        else current().rows.push_back({L"", t});
+        if (keyed) {
+            InfoRow row{trim(t.substr(0, cut)), trim(t.substr(std::min(t.size(), cut + 1))), 0};
+            // The two rows append_model_info writes for a model's sound scripts.
+            if (row.key == L"Sound script" || row.key == L"Also uses the shared script")
+                if (const size_t f = row.value.find(L"file "); f != std::wstring::npos)
+                    row.file = static_cast<uint32_t>(std::wcstoul(row.value.c_str() + f + 5, nullptr, 10));
+            current().rows.push_back(std::move(row));
+        }
+        else current().rows.push_back({L"", t, 0});
     }
     out.erase(std::remove_if(out.begin(), out.end(), [](const InfoSection& s) { return s.rows.empty(); }), out.end());
     return out;

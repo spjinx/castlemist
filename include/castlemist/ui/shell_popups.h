@@ -50,9 +50,10 @@ struct PopupHost {
     /// @p type is MessageBoxW's, for the icon.
     std::function<void(const std::wstring& text, const std::wstring& caption, unsigned type)> notice;
     /// A yes/no question (popup_ask): the notice's window with @p yes and @p no for its
-    /// buttons; @p answer gets true for yes, false for no or a close. Unset: a message box.
+    /// buttons; @p answer gets true for yes, false for no. A close calls @p closed when it is
+    /// set, else @p answer with false. Unset: a message box.
     std::function<void(const std::wstring& text, const std::wstring& caption, const std::wstring& yes,
-                       const std::wstring& no, std::function<void(bool)> answer)>
+                       const std::wstring& no, std::function<void(bool)> answer, std::function<void()> closed)>
         ask;
 };
 /// One host; an empty one (no present) clears it.
@@ -114,6 +115,7 @@ inline constexpr int kLogLabel = -4, kOutput = 2127, kClose = 2128;
 } // namespace td_ctl
 namespace bs_ctl {
 inline constexpr int kNote = -1, kList = 2139, kAll = 2140, kNone = 2141, kOk = 2142, kCancel = 2143;
+inline constexpr int kLightLabel = -2, kLightNone = 2144, kLightGame = 2145;
 } // namespace bs_ctl
 namespace sp_ctl {
 inline constexpr int kNote = -1, kBlack = 2400, kWhite = 2401, kSkirt = 2402;

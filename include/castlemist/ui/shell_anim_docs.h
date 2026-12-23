@@ -197,6 +197,7 @@ struct AnimDocEntry {
     uint32_t base = 0;
     std::shared_ptr<const std::vector<uint8_t>> bytes;  ///< a copy of the decompressed entry
     std::shared_ptr<const nlohmann::json> tpl;          ///< the struct template loaded now (may be null)
+    std::string dat_path;                               ///< the archive open now, where an emote's models are
 };
 AnimDocEntry anim_doc_entry();
 /// True when @p s already holds (or is reading) @p e for document generation @p doc,

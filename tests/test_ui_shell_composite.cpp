@@ -298,7 +298,8 @@ CM_TEST(shell_composite, the_overview_names_versions_and_draws_each_atlas) {
     CHECK_NEAR(atlases[0].rects[0].h, 0.5f, 1e-6f);
     CHECK_EQ(atlases[0].rects[3].label, std::string("3"));
     CHECK(atlases[0].rects[3].tip.find("(896, 768)") != std::string::npos);
-    CHECK(atlases[0].rects[3].tip.find("slot 2 (UNPROVEN)") != std::string::npos);
+    CHECK(atlases[0].rects[3].tip.find("slot 2: boot overlap") != std::string::npos);
+    CHECK(atlases[0].rects[3].tip.find("UNPROVEN") == std::string::npos);
     CHECK(atlases[1].rects[0].tip.find("slot") == std::string::npos);
     CHECK_EQ(atlases[1].facts, std::string("512 \xC3\x97 512 \xC2\xB7 1 rect"));
 }

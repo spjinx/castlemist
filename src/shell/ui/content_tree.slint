@@ -1,0 +1,479 @@
+// The object tree (view kind 68): every content object of the archive in its folders,
+// two filters, and what is known about the row picked.
+//
+// Everything shown comes from the ObjectTree global, which C++ fills
+// (src/shell/shell_content_tree.cpp over castlemist/ui/shell_content_tree.h). The tree is
+// one flat list of the open rows, so only the rows on screen are made.
+
+import { ListView } from "std-widgets.slint";
+import { Theme, Glyph } from "theme.slint";
+import { ScrollThumb, SearchBox, ProgressBar, IconButton } from "widgets.slint";
+
+export struct ObjectTreeRow {
+    folder: bool,
+    type: string,       // "Skill", "" for a folder
+    name: string,
+    proven: bool,       // the name is known, not a code
+    count: string,      // a folder's objects
+    depth: int,
+    can-open: bool,
+    open: bool,
+    dim: bool,          // only here for one of its parts
+}
+
+export struct ObjectTreeField {
+    label: string,
+    value: string,
+    link: bool,
+}
+
+export struct ObjectTreeFile {
+    id: string,
+    name: string,
+    note: string,
+    link: bool,         // the archive has the file
+}
+
+export global ObjectTree {
+    in property <bool> loading;
+    in property <float> progress: -1;           // 0..1; < 0 not known
+    in property <string> progress-text;         // "Pack 12 of 32"
+    in property <string> error;
+    in property <bool> ready;
+
+    in-out property <string> type-text;
+    in-out property <string> name-text;
+    in-out property <int> show-mode;            // 0 all, 1 known folders, 2 known names
+    in property <string> file-note;             // "Uses file 12345", "" for no file filter
+    in property <string> summary;
+    in property <string> empty-note;
+
+    in property <[ObjectTreeRow]> rows;
+    in-out property <int> current: -1;
+    in-out property <length> scroll-y;
+    in-out property <length> list-height;       // the list sets it; C++ scrolls by it
+    out property <length> row-h: 24px;
+
+    in property <bool> has-detail;
+    in property <string> detail-type;
+    in property <string> detail-name;
+    in property <bool> detail-proven;
+    in property <[ObjectTreeField]> fields;
+    in property <string> files-title;           // "Files it uses (3)"
+    in property <[ObjectTreeFile]> files;
+    in property <string> files-note;            // "The first 200 are listed."
+
+    in-out property <int> focus-rows;           // counts up: the rows take the keys
+    callback filter-edited();
+    callback show-picked(int);
+    callback clear-file();
+    callback retry();
+    callback row-clicked(int);
+    callback row-toggled(int);
+    callback key(int);                          // TreeKey's numbers; 8: Enter
+    callback field-opened(int);
+    callback file-opened(int);
+}
+
+component ShowTab inherits Rectangle {
+    in property <string> text;
+    in property <int> mode;
+    property <bool> current: ObjectTree.show-mode == root.mode;
+    height: 24px;
+    width: t.preferred-width + 16px;
+    border-radius: 12px;
+    background: root.current ? Theme.accent.with-alpha(0.22) : touch.has-hover ? Theme.hover : Theme.raised;
+    accessible-role: tab;
+    accessible-label: root.text;
+    accessible-item-selected: root.current;
+    accessible-action-default => { touch.clicked(); }
+    t := Text {
+        text: root.text;
+        color: root.current ? Theme.accent : Theme.text;
+        font-size: Theme.small;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+    touch := TouchArea {
+        clicked => {
+            ObjectTree.show-mode = root.mode;
+            ObjectTree.show-picked(root.mode);
+        }
+    }
+}
+
+// Down from a filter box goes to the rows.
+global BoxKeys {
+    public function press(e: KeyEvent) -> EventResult {
+        if e.text == Key.DownArrow {
+            ObjectTree.focus-rows += 1;
+            if ObjectTree.current < 0 { ObjectTree.key(1); }
+            return accept;
+        }
+        return reject;
+    }
+}
+
+component TypeBox inherits SearchBox {
+    placeholder: "Type: Skill, 106";
+    text <=> ObjectTree.type-text;
+    edited(t) => { ObjectTree.filter-edited(); }
+    key(e) => { BoxKeys.press(e) }
+}
+
+component NameBox inherits SearchBox {
+    placeholder: "Name, folder or code";
+    text <=> ObjectTree.name-text;
+    edited(t) => { ObjectTree.filter-edited(); }
+    key(e) => { BoxKeys.press(e) }
+}
+
+component Filters inherits Rectangle {
+    in property <bool> narrow;
+    VerticalLayout {
+        padding: 8px;
+        padding-bottom: 4px;
+        spacing: 6px;
+        if !root.narrow : HorizontalLayout {
+            spacing: 6px;
+            TypeBox { horizontal-stretch: 1; preferred-width: 0px; }
+            NameBox { horizontal-stretch: 2; preferred-width: 0px; }
+        }
+        if root.narrow : TypeBox { }
+        if root.narrow : NameBox { }
+        HorizontalLayout {
+            spacing: 6px;
+            alignment: start;
+            ShowTab { text: "All"; mode: 0; }
+            ShowTab { text: "Known folders"; mode: 1; }
+            ShowTab { text: "Known names"; mode: 2; }
+        }
+        if ObjectTree.file-note != "" : HorizontalLayout {
+            alignment: start;
+            Rectangle {
+                height: 26px;
+                border-radius: 13px;
+                border-width: 1px;
+                border-color: Theme.accent;
+                background: Theme.selected;
+                HorizontalLayout {
+                    padding-left: 10px;
+                    Text {
+                        text: ObjectTree.file-note;
+                        color: Theme.accent;
+                        font-size: Theme.small;
+                        vertical-alignment: center;
+                        overflow: elide;
+                    }
+                    IconButton {
+                        width: 26px;
+                        height: 26px;
+                        glyph: Glyph.dismiss;
+                        tip: "Show all objects again";
+                        clicked => { ObjectTree.clear-file(); }
+                    }
+                }
+            }
+        }
+        Text {
+            text: ObjectTree.summary;
+            color: Theme.muted;
+            font-size: 11px;
+            overflow: elide;
+        }
+    }
+}
+
+component Tree inherits Rectangle {
+    in property <bool> narrow;
+    property <length> step: root.narrow ? 8px : 14px;
+    property <int> focus-rows: ObjectTree.focus-rows;
+    changed focus-rows => { keys.focus(); }
+    keys := FocusScope {
+        key-pressed(e) => {
+            if e.modifiers.control || e.modifiers.alt { return reject; }
+            if e.text == Key.UpArrow { ObjectTree.key(0); return accept; }
+            if e.text == Key.DownArrow { ObjectTree.key(1); return accept; }
+            if e.text == Key.PageUp { ObjectTree.key(2); return accept; }
+            if e.text == Key.PageDown { ObjectTree.key(3); return accept; }
+            if e.text == Key.Home { ObjectTree.key(4); return accept; }
+            if e.text == Key.End { ObjectTree.key(5); return accept; }
+            if e.text == Key.LeftArrow { ObjectTree.key(6); return accept; }
+            if e.text == Key.RightArrow { ObjectTree.key(7); return accept; }
+            if e.text == Key.Return { ObjectTree.key(8); return accept; }
+            reject
+        }
+        list := ListView {
+            vertical-scrollbar-policy: always-off;
+            horizontal-scrollbar-policy: always-off;
+            accessible-label: "Content objects";
+            content-y <=> ObjectTree.scroll-y;
+            changed visible-height => { ObjectTree.list-height = self.visible-height; }
+            init => { ObjectTree.list-height = self.visible-height; }
+            for r[i] in ObjectTree.rows : Rectangle {
+                height: ObjectTree.row-h;
+                background: i == ObjectTree.current ? Theme.selected : touch.has-hover ? Theme.hover : transparent;
+                accessible-role: list-item;
+                accessible-label: (r.folder ? "Folder " + r.name + ", " + r.count + " objects" : r.type + " " + r.name) +
+                    (r.can-open ? (r.open ? ", open" : ", closed") : "");
+                accessible-item-selected: i == ObjectTree.current;
+                accessible-item-index: i;
+                accessible-action-default => { ObjectTree.row-clicked(i); }
+                accessible-action-expand => { ObjectTree.row-toggled(i); }
+                touch := TouchArea {
+                    clicked => {
+                        keys.focus();
+                        ObjectTree.row-clicked(i);
+                    }
+                    double-clicked => { ObjectTree.row-toggled(i); }
+                }
+                Rectangle {
+                    x: 0;
+                    width: 2px;
+                    background: i == ObjectTree.current ? Theme.accent : transparent;
+                }
+                HorizontalLayout {
+                    padding-left: 6px + min(r.depth, 12) * root.step;
+                    padding-right: 14px;
+                    spacing: 5px;
+                    Rectangle {
+                        width: 16px;
+                        if r.can-open : Text {
+                            text: r.open ? Glyph.chevron-down : Glyph.chevron-right;
+                            font-family: Theme.icons;
+                            font-size: 9px;
+                            color: Theme.muted;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                        }
+                        if r.can-open : TouchArea {
+                            clicked => {
+                                keys.focus();
+                                ObjectTree.row-toggled(i);
+                            }
+                        }
+                    }
+                    if !r.folder : Text {
+                        text: r.type;
+                        horizontal-stretch: 0;
+                        max-width: root.narrow ? 84px : 220px;
+                        min-width: 0px;
+                        overflow: elide;
+                        color: Theme.muted;
+                        opacity: r.dim ? 0.6 : 1;
+                        font-size: Theme.small;
+                        vertical-alignment: center;
+                    }
+                    Text {
+                        horizontal-stretch: 1;
+                        min-width: 0px;
+                        text: r.name;
+                        color: r.proven ? Theme.text : Theme.muted;
+                        opacity: r.dim ? 0.6 : 1;
+                        font-size: Theme.body;
+                        font-italic: !r.proven;
+                        vertical-alignment: center;
+                        overflow: elide;
+                    }
+                    if r.folder : Text {
+                        text: r.count;
+                        color: Theme.muted;
+                        font-size: 11px;
+                        vertical-alignment: center;
+                    }
+                }
+            }
+        }
+    }
+    if ObjectTree.rows.length == 0 && ObjectTree.empty-note != "" : Text {
+        x: 16px;
+        width: parent.width - 32px;
+        text: ObjectTree.empty-note;
+        color: Theme.muted;
+        font-size: Theme.body;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+        wrap: word-wrap;
+    }
+    ScrollThumb {
+        x: parent.width - self.width - 1px;
+        height: parent.height;
+        content-y <=> list.content-y;
+        content-height: list.content-height;
+        visible-height: list.visible-height;
+    }
+}
+
+component LinkRow inherits Text {
+    callback open;
+    color: touch.has-hover ? Theme.accent.brighter(25%) : Theme.accent;
+    font-size: Theme.small;
+    wrap: word-wrap;
+    accessible-role: button;
+    accessible-label: root.text;
+    accessible-action-default => { root.open(); }
+    touch := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.open(); }
+    }
+}
+
+component Detail inherits Rectangle {
+    background: Theme.panel;
+    if !ObjectTree.has-detail : Text {
+        x: 16px;
+        width: parent.width - 32px;
+        text: "Click an object to see what is known about it.";
+        color: Theme.muted;
+        font-size: Theme.small;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+        wrap: word-wrap;
+    }
+    if ObjectTree.has-detail : flick := Flickable {
+        content-width: self.width;
+        content-height: col.preferred-height;
+        col := VerticalLayout {
+            width: flick.width;
+            padding: 12px;
+            padding-right: 16px;
+            spacing: 5px;
+            alignment: start;
+            Text {
+                text: ObjectTree.detail-type;
+                color: Theme.muted;
+                font-size: Theme.small;
+                overflow: elide;
+            }
+            Text {
+                text: ObjectTree.detail-name;
+                color: ObjectTree.detail-proven ? Theme.text : Theme.muted;
+                font-size: Theme.title;
+                font-weight: 600;
+                font-italic: !ObjectTree.detail-proven;
+                wrap: word-wrap;
+            }
+            for f[i] in ObjectTree.fields : VerticalLayout {
+                if f.label != "" : Text {
+                    text: f.label;
+                    color: Theme.muted;
+                    font-size: 11px;
+                }
+                if f.link : LinkRow {
+                    text: f.value;
+                    open => { ObjectTree.field-opened(i); }
+                }
+                if !f.link : Text {
+                    text: f.value;
+                    color: Theme.text;
+                    font-size: Theme.small;
+                    wrap: word-wrap;
+                }
+            }
+            if ObjectTree.files-title != "" : Text {
+                text: ObjectTree.files-title;
+                color: Theme.text;
+                font-size: Theme.body;
+                font-weight: 600;
+            }
+            for f[i] in ObjectTree.files : VerticalLayout {
+                if f.link : LinkRow {
+                    text: "File " + f.id + (f.name == "" ? "" : "  " + f.name);
+                    open => { ObjectTree.file-opened(i); }
+                }
+                if !f.link : Text {
+                    text: "File " + f.id + "  (not in this archive)";
+                    color: Theme.muted;
+                    font-size: Theme.small;
+                    wrap: word-wrap;
+                }
+                if f.note != "" : Text {
+                    text: f.note;
+                    color: Theme.muted;
+                    font-size: 11px;
+                    overflow: elide;
+                }
+            }
+            if ObjectTree.files-note != "" : Text {
+                text: ObjectTree.files-note;
+                color: Theme.muted;
+                font-size: 11px;
+                wrap: word-wrap;
+            }
+        }
+        ScrollThumb {
+            x: flick.width - self.width - 1px;
+            y: -flick.content-y;
+            height: flick.height;
+            content-y <=> flick.content-y;
+            content-height: flick.content-height;
+            visible-height: flick.height;
+        }
+    }
+}
+
+component Wait inherits Rectangle {
+    VerticalLayout {
+        alignment: center;
+        spacing: 10px;
+        padding: 16px;
+        Text {
+            text: ObjectTree.error != "" ? ObjectTree.error : "Reading the game's content list";
+            color: ObjectTree.error != "" ? Theme.warning : Theme.text;
+            font-size: Theme.body;
+            horizontal-alignment: center;
+            wrap: word-wrap;
+        }
+        if ObjectTree.error == "" : HorizontalLayout {
+            alignment: center;
+            ProgressBar { progress: ObjectTree.progress; }
+        }
+        if ObjectTree.error == "" : Text {
+            text: ObjectTree.progress-text;
+            color: Theme.muted;
+            font-size: Theme.small;
+            horizontal-alignment: center;
+            wrap: word-wrap;
+        }
+        if ObjectTree.error != "" : Rectangle {
+            height: 24px;
+            Text {
+                text: "Try again";
+                color: again.has-hover ? Theme.accent.brighter(25%) : Theme.accent;
+                font-size: Theme.body;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+            }
+            accessible-role: button;
+            accessible-label: "Try again";
+            accessible-action-default => { again.clicked(); }
+            again := TouchArea {
+                mouse-cursor: pointer;
+                clicked => { ObjectTree.retry(); }
+            }
+        }
+    }
+}
+
+export component ObjectTreeCard inherits Rectangle {
+    /// Little room: the detail goes under the tree and the two filters under each other.
+    /// Set by the shell from the body's width, never from this card's own (a layout loop).
+    in property <bool> narrow;
+    background: Theme.bg;
+    if !ObjectTree.ready : Wait { }
+    if ObjectTree.ready && !root.narrow : HorizontalLayout {
+        VerticalLayout {
+            horizontal-stretch: 1;
+            Filters { }
+            Tree { vertical-stretch: 1; }
+        }
+        Rectangle { width: 1px; background: Theme.hairline; }
+        Detail { width: 320px; }
+    }
+    if ObjectTree.ready && root.narrow : VerticalLayout {
+        Filters { narrow: true; }
+        Tree { narrow: true; vertical-stretch: 3; min-height: 72px; preferred-height: 72px; }
+        Rectangle { height: 1px; background: Theme.hairline; }
+        Detail { vertical-stretch: 2; min-height: 60px; preferred-height: 60px; }
+    }
+}

@@ -37,7 +37,7 @@ bool read(const std::vector<uint8_t>& d, std::vector<VariantRecord>& out) {
         if (cnt == 0) return true;
         size_t first = 0;
         if (!target(r, root + 4, root, end, first)) return false;
-        const size_t stride = 4 + aps;   // {dword textId; array_ptr variantTextIds}
+        const size_t stride = 4 + aps;   // {dword textId; array_ptr variantVoiceIds}
         if (first > end || cnt > (end - first) / stride) return false;
         std::vector<VariantRecord> rows;
         rows.reserve(cnt);   // bounded by the chunk: cnt * stride <= end - first

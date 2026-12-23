@@ -12,6 +12,7 @@
 #pragma once
 
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <cstdint>
 #include <functional>
@@ -63,6 +64,17 @@ public:
         s_->next = nullptr;
     }
 
+    /// For the end of the app: nothing more is run, and the job in hand gets up to
+    /// @p ms to stop. False when it is still running (static teardown must not follow).
+    bool finish(int ms) {
+        std::unique_lock<std::mutex> lock(s_->m);
+        s_->stop = true;
+        s_->wanted->store(UINT64_MAX);
+        s_->next = nullptr;
+        s_->cv.notify_all();
+        return s_->cv.wait_for(lock, std::chrono::milliseconds(ms), [&] { return !s_->started || s_->ended; });
+    }
+
     ~LatestJobRunner() {
         std::lock_guard<std::mutex> lock(s_->m);
         s_->stop = true;
@@ -80,6 +92,7 @@ private:
         uint64_t next_id = 0;
         bool started = false;
         bool stop = false;
+        bool ended = false;   // the thread is past its last job
         void run() {
             for (;;) {
                 Job job;
@@ -87,7 +100,11 @@ private:
                 {
                     std::unique_lock<std::mutex> lock(m);
                     cv.wait(lock, [&] { return stop || next != nullptr; });
-                    if (stop) return;
+                    if (stop) {
+                        ended = true;
+                        cv.notify_all();
+                        return;
+                    }
                     job = std::move(next);
                     next = nullptr;
                     id = next_id;

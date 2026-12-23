@@ -87,6 +87,81 @@ is the *research narrative* + the unfinished threads.
   - The real-data census (`pimg_dat.solid_colour_pages_across_every_atlas`) checks both
     modes on every atlas: no page outside the full extent; the crop equals the textured
     rectangle, leaves out exactly the outer solid pages and reports them all.
+- **Large maps are shown whole, page by page (2026-12-21).** Before, an atlas
+  with more than 300 textured pages had every n-th page decoded into a ≤2048 px
+  picture: the Tyria map (fileId 97460, base 763745) came out as dots on black.
+  - **Survey** (archive build 823656, `pimg_paged_dat.survey_of_every_atlas`; 3,313 PIMG
+    files, 3,298 with pages):
+    - Layers: 3,009 atlases have one, 289 have two (274 = 512 px DXT5 + 512 px DXT1,
+      15 = BC7 + BC7). **A second layer is not a lower-resolution level**: it has the same
+      page size and its own pages (8,534 pages of layer 1 against 74,376 of layer 0). No
+      atlas has more than two. `rawDims`/`rawFormat` are 0 everywhere and no atlas has
+      `rawPages`.
+    - Page sizes: 512×512 everywhere except 636 atlases of 1024×1024 DXT5. Formats: DXT5
+      (2,361 + 636), DXT1 (12), BC7 (15), DXT5+DXT1 (274).
+    - Size: 609 atlases are larger than 2048 px on a side (156 of them two-layer), 298
+      larger than 8192, 197 larger than 16384. **20 have 300 or more textured pages**: the
+      ones the old preview could not draw. No atlas of 2048 px or less has that many.
+    - **The page textures have no smaller mips**: of 823 sampled across those 20, none has
+      more than one mip and all are exactly page-sized. A smaller view has to be averaged
+      down from the full pages.
+    - The Tyria map: 80×112 pages of 512 px DXT1 = 40,960×57,344, 8,958 textured + 2 solid.
+      The same 5:7 shape exists as separate files at lower sizes: base 744933 (40×56
+      pages), 763729 (20×28) and five 5×7 files (164557, 191111, 280008, 284402, 376862).
+      They are not used as lower levels: nothing in the files links them, and they may be
+      other versions of the map.
+  - **Shape** (`extract/pimg_paged.h`): an atlas larger than 2048 px on a side is also
+    handed on as a `PagedImage`: the page grid, each page already located in the archive
+    (offset, size, compressed), so a loader needs only the archive's path.
+    **A cell keeps every page it has**, in the order `composite_pimg` draws them: the
+    solid ones, then the textured ones, each in file order, blended one over the other
+    with the same function (`paged_blend`). 155 large atlases have cells with two
+    textures; keeping one page a cell (the first version) lost alpha or a whole layer
+    there (bases 224420, 767069, 225776). Level L draws a page at `page >> L` px; pages
+    are always read whole and averaged down, colour weighed by alpha.
+  - **Limits** (a damaged file must not ask for gigabytes): a page of at most 2048 px a
+    side, at most 2^19 cells, and at most 12 million pixels at the coarsest level. Real
+    files: 512 and 1024 px pages, 27,738 cells at most. Past them an atlas is not paged
+    (`PagedImage::within_limits`) and the composed preview shows as before.
+  - **Viewer** (`ui/shell_paged.h`, `ImageHub::set_paged`): a small picture of the whole
+    map (the finest level of at most 4096 px a side and 12 million pixels; Tyria: 32 px a
+    page, 2560×3584) fills in coarse to fine, each page's mean colour standing in until it
+    is read. A worker thread draws it for the channel buttons; the UI thread only swaps it
+    in. Zoomed in past that, 512 px pieces for what is on screen are loaded on worker
+    threads (half the PC's threads, 2 to 12) and drawn over it. The level is picked for
+    zoom × the screen's scale factor, so 150 % scaling is sharp. Leaving the entry drops
+    the loader: its threads stop and a late piece has no slot to go to. A page that cannot
+    be read is drawn as a dark red crossed block and counted in the toolbar label. Rotate
+    is off for a paged map (pieces are placed by the grid).
+  - **Memory** for one map on show: **cached pieces are capped at 128 MB**
+    (`kPagedCacheBytes`), least recently seen dropped first, never one the view needs. A
+    view that would need more than the cap is drawn one level coarser (1024 px pages in a
+    3000×1900 pane at 51 %: 35 pieces of 4 MB, so level 1 is drawn). The pieces on show
+    are also held as the images drawn: as much again for those. The overview is at most
+    48 MB (Tyria 37 MB), held twice (the loader's and the image drawn), a third time for a
+    moment when a fresh one replaces it. Each worker holds a page or two (1 to 4 MB each)
+    and the piece it builds.
+  - **Preview of the 20 largest** (`composite_pimg`): no textures are decoded any more,
+    only solid pages are painted (`ExtractedEntry::pimg_pages_deferred`); the map view
+    replaces it. The classic pane and `GW2_PIMGTEST` therefore show those 20 as blank.
+    Every other atlas, paged or not, composes exactly as before
+    (`pimg_paged_dat.small_atlases_are_composed_as_before`, hashes from the build before),
+    and the map view of one draws what that preview draws
+    (`pimg_paged_dat.cells_with_two_pages_are_drawn_as_the_composed_preview`).
+  - **Save picture…** (paged maps only): a menu of every level with its pixel size. Up to
+    40 million pixels it is one PNG; larger is cut into parts of at most 4096 px, between
+    pages, named `_rNN_cNN`. Tyria at full size is 10×14 = 140 parts. Parts already in the
+    folder are asked about once. Each file is written whole or not at all
+    (`sky::write_png`, `core::write_atomic`), a failed write is an error, and names may
+    hold any character. The button reads **Cancel save** while a save runs; a stopped
+    save says how many pictures it wrote. Only the PNG encoding of the part in hand
+    cannot be cut short, so closing the app does not wait for it.
+  - **Measured** (this PC, Debug build, 97460): extraction 1.7 s; first whole picture
+    0.11 s after; every page read 4.5 s; the test program peaked at 408 MB, of which
+    155 MB was there before the map opened (the archive's file table). Per page at -O2:
+    read 0.7 ms, inflate 0.55 ms, BC decode 0.65 ms.
+  - **Left out:** a disk cache; using the sibling lower-size files; rotate; one single
+    file for a full-size export.
 
 ### cntc (content datastore) — summary text preview
 - Container `cntc`, PF v5, single chunk `Main` = **`PackContent`**. `parse_cntc_summary`

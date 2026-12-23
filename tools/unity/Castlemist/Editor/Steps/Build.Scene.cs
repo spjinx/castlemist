@@ -59,8 +59,7 @@ namespace Castlemist
                         go.transform.localPosition = V(i.T);
                         Place(go, prefab, new Quaternion((float)i.R[0], (float)i.R[1], (float)i.R[2], (float)i.R[3]), (float)i.S);
                         // Task 15b: OVERRIDE_LOD placements get their own heights on the instance.
-                        if (i.Lod != null && LodGroups.Override(go, i.Lod)) sum.lodOverrides++;
-                        foreach (LODGroup klg in go.GetComponentsInChildren<LODGroup>(true)) Performance.KeepNear(klg, Performance.KeepNearMetres);   // at its placed scale
+                        if (LodGroups.Placed(go, i.Lod)) sum.lodOverrides++;
                         RuntimeAnimatorController ac;
                         if (i.Clip != null && controllers.TryGetValue(i.Model + "\n" + i.Clip, out ac))
                         {

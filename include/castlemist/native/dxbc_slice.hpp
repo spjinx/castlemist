@@ -470,6 +470,12 @@ private:
             if (ins.ops.empty()) { note(approximated, nm ? nm : "?"); continue; }
 
             // ---- data instructions ----
+            // An instruction reads every source component before it writes any: in
+            // `mad r0.xy, r0.xxxx, ...` the y takes the OLD r0.x. So results wait here until all
+            // of them are made.
+            struct Result { const Operand* dst; int comp; int node; };
+            std::vector<Result> results;
+            auto writeResults = [&] { for (const Result& w : results) write(*w.dst, w.comp, w.node, st); };
             const bool isSamp = (o >= kSample && o <= kSampleB) || o == kGather4 || o == kGather4C ||
                                 o == kGather4Po || o == kGather4PoC || o == kLd || o == kLdMs;
             if (isSamp) {
@@ -530,9 +536,10 @@ private:
                     for (int c : dstComps(d)) {
                         std::vector<int> kids;
                         for (size_t k = firstSrc; k < ins.ops.size(); ++k) kids.push_back(read(ins.ops[k], c, st, I));
-                        write(d, c, op(o | (uint32_t(dd) << 16), kids, ins.saturate, I), st);
+                        results.push_back({&d, c, op(o | (uint32_t(dd) << 16), kids, ins.saturate, I)});
                     }
                 }
+                writeResults();
                 continue;
             }
             if (o >= 163 && o <= 189) {  // UAV / raw / structured loads, stores and atomics
@@ -559,8 +566,9 @@ private:
                     node = op(o, kids, ins.saturate, I);
                     nodes[size_t(node)].approximate = !componentWise;
                 }
-                write(d, c, node, st);
+                results.push_back({&d, c, node});
             }
+            writeResults();
         }
         for (auto& kv : st.outs) outputs[kv.first] = kv.second;
     }

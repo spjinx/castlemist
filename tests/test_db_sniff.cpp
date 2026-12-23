@@ -180,6 +180,74 @@ CM_TEST(sniff_payload, raw_asnd_codec) {
     CHECK_EQ(sniff_payload(bytes(a)).container, std::string(""));
 }
 
+CM_TEST(sniff_payload, id3_can_tag_an_asnd_with_a_whole_mp3) {
+    // PF ASND v2, 64-bit pointers: root at 28, audioData at root + 52.
+    auto pf = bytes(std::string("PF\x05\0\0\0\x0c\0ASNDASND", 16));
+    pf.resize(104);
+    put16le(pf, 20, 2);
+    put16le(pf, 22, 16);
+    const auto frames = mpeg(4);
+    put32le(pf, 80, uint32_t(frames.size()));
+    put32le(pf, 84, 20);
+    pf.insert(pf.end(), frames.begin(), frames.end());
+    put32le(pf, 16, uint32_t(pf.size() - 20));
+    const auto tagged = id3(4086, pf);
+    CHECK_EQ(type_of(tagged), std::string("mp3"));
+    const auto clips = castlemist::audio::extract(tagged.data(), tagged.size());
+    CHECK_EQ(clips.size(), size_t(1));
+    if (!clips.empty()) {
+        CHECK_EQ(clips.front().offset, size_t(4096 + 104));
+        CHECK(clips.front().data == frames);
+    }
+    CHECK_EQ(type_of(id3(12, id3(12, pf))), std::string("binary"));
+    pf.pop_back();
+    CHECK_EQ(type_of(id3(12, pf)), std::string("binary"));
+    put32le(pf, 16, uint32_t(pf.size() - 20));
+    put32le(pf, 80, uint32_t(frames.size() - 1));
+    CHECK_EQ(type_of(id3(12, pf)), std::string("binary"));
+}
+
+// The tagged sound is untrusted bytes: cut anywhere, or with a count or pointer that
+// reaches past the end, it is never audio and nothing reads outside the payload (the
+// copies are exactly as long as the cut, so a sanitizer run sees an overread).
+CM_TEST(sniff_payload, a_cut_or_lying_tagged_asnd_is_never_audio) {
+    auto pf = bytes(std::string("PF\x05\0\0\0\x0c\0ASNDASND", 16));
+    pf.resize(104);
+    put16le(pf, 20, 2);
+    put16le(pf, 22, 16);
+    const auto frames = mpeg(4);
+    put32le(pf, 80, uint32_t(frames.size()));
+    put32le(pf, 84, 20);
+    pf.insert(pf.end(), frames.begin(), frames.end());
+    put32le(pf, 16, uint32_t(pf.size() - 20));
+    const auto whole = id3(30, pf);
+    CHECK_EQ(type_of(whole), std::string("mp3"));
+    for (size_t n = 0; n < whole.size(); ++n) {
+        const std::vector<uint8_t> cut(whole.begin(), whole.begin() + static_cast<std::ptrdiff_t>(n));
+        CHECK(type_of(cut) != std::string("mp3"));
+        for (const auto& c : castlemist::audio::extract(cut.data(), cut.size()))
+            CHECK(c.offset <= cut.size() && c.data.size() <= cut.size() - c.offset);
+    }
+    // The count, the pointer and the chunk size, each far too large.
+    for (const size_t at : {size_t(80), size_t(84), size_t(16)}) {
+        auto lie = pf;
+        put32le(lie, at, 0x7FFFFFF0u);
+        const auto t = id3(30, lie);
+        CHECK_EQ(type_of(t), std::string("binary"));
+        for (const auto& c : castlemist::audio::extract(t.data(), t.size()))
+            CHECK(c.offset <= t.size() && c.data.size() <= t.size() - c.offset);
+    }
+    // A tag whose size runs past the payload, and one that ends exactly at its end.
+    auto longTag = whole;
+    longTag[6] = 0x7F;
+    CHECK_EQ(type_of(longTag), std::string("binary"));
+    CHECK(castlemist::audio::detail::id3Size(longTag.data(), longTag.size()) == 0);
+    const auto bare = id3(30, {});
+    CHECK_EQ(castlemist::audio::detail::id3Size(bare.data(), bare.size()), bare.size());
+    CHECK_EQ(type_of(bare), std::string("binary"));
+    CHECK(castlemist::audio::extract(bare.data(), bare.size()).empty());
+}
+
 CM_TEST(sniff_payload, bink_ogg_and_mp3) {
     CHECK_EQ(type_of(bink("KB2j")), std::string("bink"));
     CHECK_EQ(type_of(bink("BIKi")), std::string("bink"));

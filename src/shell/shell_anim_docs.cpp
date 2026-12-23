@@ -28,10 +28,10 @@ const char kSeqNote[] =
     "step types and flags are shown as stored: what they mean is UNPROVEN.";
 const char kEmoteNote[] =
     "One row per model with its own timing for this emote. Intro, loop and outro in milliseconds; no loop is a "
-    "one-shot. The start offset is shown as stored (UNPROVEN).";
+    "one-shot. The start offset is shown as stored (UNPROVEN). Click a bar to play it below.";
 const char kBoneNote[] =
-    "Region and bone names are the file's token names. Flags, min and max are shown as stored; whether rotate, scale "
-    "and translate are the change at the slider's end is UNPROVEN.";
+    "A bone changes by its values times its region's value, within its min and max. Assumed: a size that "
+    "stays on one bone does not move the bones after it.";
 
 std::string grouped(size_t n) {
     std::string s = std::to_string(n);
@@ -47,6 +47,8 @@ AnimDocsViewer::~AnimDocsViewer() { shutdown(); }
 
 void AnimDocsViewer::shutdown() {
     move_rest_.stop();
+    emote_player_.reset();
+    bone_player_.reset();
     session_.reset();
     alive_.reset();
 }
@@ -74,6 +76,13 @@ void AnimDocsViewer::wire() {
     v.on_card_play([this](int card) { play_card(card); });
     v.on_open_graph([this] { show_graph(true); });
     v.on_emote_open([this](int row) { open_emote_row(row); });
+    emote_player_ = std::make_unique<EmotePlayer>(app_);
+    v.on_emote_play([this](int row) { play_emote_row(row); });
+    v.on_emote_play_toggled([this] { emote_player_->toggle_play(); });
+    v.on_emote_loop_toggled([this] { emote_player_->toggle_loop(); });
+    v.on_emote_view_reset([this] { emote_player_->reset_view(); });
+    bone_player_ = std::make_unique<BonePlayer>(app_);
+    v.on_open_tree([this] { open_tree(); });
 
     cm::AnimDocsSession::Env env = cm::anim_docs_session_env();
     const std::weak_ptr<bool> alive = alive_;
@@ -98,6 +107,8 @@ void AnimDocsViewer::entry_opened() {
     cm::set_anim_sequences_3d(false);
     move_rest_.stop();
     pending_row_ = -1;
+    if (emote_player_) emote_player_->leave();
+    if (bone_player_) bone_player_->close();
     if (session_) session_->close();
 }
 
@@ -120,6 +131,8 @@ void AnimDocsViewer::open_current() {
     filter_.clear();
     shown_ = -1;
     playing_card_ = -1;
+    dat_path_ = e.dat_path;
+    tpl_ = e.tpl;
     const auto& v = app_.ui->global<AnimDocsView>();
     v.set_filter("");
     v.set_current(-1);
@@ -164,6 +177,21 @@ void AnimDocsViewer::sync() {
             it.translate = ss(r.translate);
             bones.push_back(it);
         }
+    }
+    if (emote_player_) {
+        // The bodies come from the archive and the template this file was read with.
+        EmotePlayer::Archive from;
+        if (s.kind == 2 && s.emotes && s.emotes->ok) {
+            from.dat_path = dat_path_;
+            from.tpl = s.tpl;
+            for (const castlemist::model::EmoteAnimation& e : s.emotes->emotes)
+                for (const castlemist::model::EmoteAnimation::Timing& t : e.timings) from.models.push_back(t.modelFileId);
+        }
+        emote_player_->open(std::move(from));
+    }
+    if (bone_player_) {
+        if (s.kind == 3 && s.bones && s.bones->ok) bone_player_->open(s.base, *s.bones, dat_path_, tpl_);
+        else bone_player_->close();
     }
     bone_model_->set_vector(std::move(bones));
     v.set_summary(ss(summary));
@@ -235,6 +263,8 @@ void AnimDocsViewer::set_filter(const std::string& text) {
         for (size_t i = 0; i < emote_rows_.size(); ++i)
             if (emote_rows_[i].emote == shown_) row = static_cast<int>(i);
     v.set_current(row);
+    // The filter hides the emote on show: the page asks for a pick, so nothing plays.
+    if (row < 0 && emote_player_) emote_player_->stop();
 }
 
 void AnimDocsViewer::click_item(int row) {
@@ -252,6 +282,7 @@ void AnimDocsViewer::show_item(int item) {
     const cm::AnimDocsState& s = session_->state();
     const auto& v = app_.ui->global<AnimDocsView>();
     shown_ = item;
+    if (emote_player_) emote_player_->stop();
     playing_card_ = -1;
     cards_.clear();
     emote_variants_.clear();
@@ -371,11 +402,39 @@ void AnimDocsViewer::play_card(int card) {
     app_.anim->show_sequence(sequence, variant);
 }
 
+void AnimDocsViewer::open_tree() {
+    if (!session_ || !can_play()) return;
+    const cm::AnimDocsState& s = session_->state();
+    if (s.kind != 1 || !s.sequences || shown_ < 0 || static_cast<size_t>(shown_) >= s.sequences->sequences.size()) return;
+    const uint64_t sequence = s.sequences->sequences[static_cast<size_t>(shown_)].sequence;
+    show_graph(true);
+    app_.anim->show_tree(sequence);
+}
+
 void AnimDocsViewer::open_emote_row(int row) {
     if (row < 0 || static_cast<size_t>(row) >= emote_variants_.size()) return;
     const uint32_t file = emote_variants_[static_cast<size_t>(row)].file;
     const uint32_t base = file ? cm::base_of_file_id(file) : 0;
     if (base) app_.open_base(base);
+}
+
+void AnimDocsViewer::play_emote_row(int row) {
+    if (!session_ || !emote_player_ || row < 0 || static_cast<size_t>(row) >= emote_variants_.size()) return;
+    const cm::AnimDocsState& s = session_->state();
+    if (s.kind != 2 || !s.emotes || shown_ < 0 || static_cast<size_t>(shown_) >= s.emotes->emotes.size()) return;
+    const castlemist::model::EmoteAnimation& e = s.emotes->emotes[static_cast<size_t>(shown_)];
+    if (static_cast<size_t>(row) >= e.timings.size()) return;
+    cm::EmoteAsk ask;
+    ask.token = e.token;
+    ask.timing = e.timings[static_cast<size_t>(row)];  // a row per timing, in its order
+    ask.graph_base = app_.anim ? app_.anim->graph_base() : 0;
+    const cm::EmoteVariantRow& r = emote_variants_[static_cast<size_t>(row)];
+    emote_player_->play(row, ask, r.intro + r.loop + r.outro);
+}
+
+void AnimDocsViewer::place_view() {
+    if (emote_player_) emote_player_->place_view();
+    if (bone_player_) bone_player_->place_view();
 }
 
 } // namespace castlemist::shell

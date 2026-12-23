@@ -1,5 +1,5 @@
 /// @file
-/// @brief The shell's audio viewers (ui/audio.slint): a voice bank index (ABIX) and a
+/// @brief The shell's audio viewers (ui/audio.slint): a voice bank index (ABIX), a bank (ABNK) and a
 ///        sound script (AMSP), with the player of the classic window.
 ///
 /// One AudioViewer per App. It owns the loading session (castlemist/ui/shell_audio.h,
@@ -35,7 +35,7 @@ public:
 
     /// Another entry started loading: let go of the one on show.
     void entry_opened();
-    /// The classic pane applied an entry: open it here if it is a bank index or a script.
+    /// The classic pane applied an entry: open it here if it is a bank, bank index or script.
     void entry_applied(uint32_t base);
     /// The loop is ending: stop the timers, the sound and the worker.
     void shutdown();
@@ -46,14 +46,22 @@ public:
     void click_bank(int row);
     void toggle_hide_encrypted();
     void play_sound(int row);
-    void export_sound(int row);
+    void export_sound(const cm::BankSoundRow& sound);
     void select_script_tab(int tab);
+    /// Picks a ground of a script with step sounds (row of ground_choices(); 0 = all):
+    /// the Sounds tab then lists that ground's steps, and one of them plays.
+    void select_ground(int ground);
+    const std::vector<cm::ScriptGroundChoice>& ground_choices() const { return grounds_; }
     void set_script_filter(const std::string& text);
     void click_row(int row);
     void toggle_row(int row);
     void play_row(int row);
     void export_row(int row);
     void open_row(int row);
+    /// The line "Also uses the shared script": lists that script's sounds (it clears the
+    /// filter and the ground) and says which row they start at, or -1; and opens its file.
+    int show_shared(int shared);
+    void open_shared(int shared);
     void toggle_play();
     void stop();
     void seek(float position, bool final);
@@ -98,6 +106,8 @@ private:
     cm::AudioTuning file_tuning(int sound, uint32_t fileId) const;
     void open_file_entry(uint32_t fileId);
     std::string file_label(uint32_t fileId) const;
+    /// What a sound number of the rows names (cm::script_sound_at).
+    cm::ScriptSoundAt sound_at(int sound) const;
 
     App& app_;
     std::unique_ptr<cm::AudioSession> session_;
@@ -110,12 +120,14 @@ private:
     std::shared_ptr<slint::VectorModel<AudioSoundItem>> sounds_ = std::make_shared<slint::VectorModel<AudioSoundItem>>();
     std::shared_ptr<slint::VectorModel<AudioTabItem>> script_tab_items_ = std::make_shared<slint::VectorModel<AudioTabItem>>();
     std::shared_ptr<slint::VectorModel<AudioRowItem>> row_items_ = std::make_shared<slint::VectorModel<AudioRowItem>>();
+    std::shared_ptr<slint::VectorModel<slint::SharedString>> shared_items_ = std::make_shared<slint::VectorModel<slint::SharedString>>();
+    std::shared_ptr<slint::VectorModel<AudioTabItem>> ground_items_ = std::make_shared<slint::VectorModel<AudioTabItem>>();
 
     // What was last pushed, so a state change only redoes what it touched.
     const void* index_seen_ = nullptr;
     const void* presence_seen_ = nullptr;
     const void* script_seen_ = nullptr;
-    uint64_t bank_seen_ = 0, facts_seen_ = 0, playback_seen_ = 0;
+    uint64_t bank_seen_ = 0, facts_seen_ = 0, playback_seen_ = 0, shared_seen_ = 0;
     int kind_seen_ = -1;
     bool loading_seen_ = false;
 
@@ -125,6 +137,8 @@ private:
     std::string bank_filter_;
     int language_ = 0;                     ///< the tab
     int bank_row_ = -1;
+    cm::BankColumn sort_column_ = cm::BankColumn::Slot;
+    bool descending_ = false;
     bool hide_encrypted_ = false;
     std::vector<cm::BankSoundRow> sound_rows_;
     slint::Timer bank_rest_;
@@ -134,6 +148,9 @@ private:
     std::vector<cm::ScriptTabInfo> script_tabs_;
     int script_tab_ = 0;
     std::string script_filter_;
+    std::vector<cm::ScriptGroundChoice> grounds_;   ///< "All" first; empty for a script with no steps
+    int ground_ = 0;
+    void show_grounds();                   ///< the ground choice is on the Sounds tab only
     std::set<uint64_t> expanded_;
     std::vector<cm::ScriptRow> rows_;
     int row_ = -1;

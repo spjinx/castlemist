@@ -63,6 +63,8 @@ namespace Castlemist
         public bool haze = true, fog = true, ambient = true, post = true, lightVolumes = true, reflectionProbes = true, occlusion = true;
         /// GW2 cloth materials on Castlemist/GW2 Tessellated (the wave subdivided; PC only).
         public bool tessellateCloth = true;
+        /// The export's prop sounds and weather sounds (audio/map_sounds.json) as AudioSources.
+        public bool propSounds = true;
         /// Baked reflection probe resolution (128 or 256 make sense).
         public int reflectionResolution = 256;
         /// Light Volume voxels per cell at most (each volume also stays <= 1 voxel per unit).
@@ -197,7 +199,8 @@ namespace Castlemist
                    density.ToString("R", CultureInfo.InvariantCulture) + " distance=" + distance.ToString("R", CultureInfo.InvariantCulture) +
                    (shader == ShaderMode.Poiyomi ? "" : " shader=" + Name(shader)) +   // Poiyomi: the line as before
                    (SkipModelIds().Count == 0 ? "" : " skip=" + string.Join(",", SkipModelIds().OrderBy(x => x))) +
-                   (EnvNames.All(Env) ? "" : " noEnv=" + string.Join(",", EnvNames.Where(e => !Env(e))));   // all on: the line as before
+                   (EnvNames.All(Env) ? "" : " noEnv=" + string.Join(",", EnvNames.Where(e => !Env(e)))) +   // all on: the line as before
+                   (propSounds ? "" : " propSounds=off");
         }
     }
 

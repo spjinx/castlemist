@@ -41,6 +41,7 @@ struct MftListState {
     SizeProvider size_provider;        // real Uncompressed size (from an index DB)
     NameProvider name_provider;        // in-game names (content map + GW2 API)
     AssetPathProvider asset_path_provider;  // developer paths from the collision manifest
+    ContentFolderProvider folder_provider;  // content folder names proven by their hash
     GuessProvider guess_provider;      // guessed names, for rows with no in-game name
     GuessShownPeek guess_shown;        // custom draw: does the row's Name cell show a guess
     AgeProvider age_provider;          // Era / First seen columns (immutable AssetAges)
@@ -149,7 +150,7 @@ void apply_string_sort(MftListState& state, int column, bool ascending) {
     });
 }
 
-enum class NameTier : uint8_t { Api, AssetPath, Guess, Blank };
+enum class NameTier : uint8_t { Api, AssetPath, Guess, Folder, Blank };
 
 // The Name cell's marker for an asset-path name: the path's leaf, not a game name,
 // so it must not read like one ("~ " marks a guess the same way). The full path is
@@ -165,8 +166,10 @@ std::wstring asset_leaf(const std::wstring& path) {
     return leaf.empty() ? path : leaf;
 }
 
-// `full_path`, when given, receives the asset path an AssetPath name was taken from:
-// the one pointer the provider returned, checked, so a caller never asks again.
+// `full_path`, when given, receives the asset path an AssetPath name was taken from, or a
+// Folder's whole dotted name: the one pointer the provider returned, checked, so a caller
+// never asks again. The folder is last: it shows only while nothing better is known, so
+// asking for the guess first (which starts it) lets the guess replace it.
 NameTier row_name(const MftListState& state, const MftBaseIdData& e, bool fetch, std::wstring& text,
                   std::wstring* full_path = nullptr) {
     const bool api = state.name_provider && state.name_provider(e.file_id, fetch, text);
@@ -180,12 +183,19 @@ NameTier row_name(const MftListState& state, const MftBaseIdData& e, bool fetch,
     }
     if (!api && state.guess_provider && state.guess_provider(e.base_id, fetch, text) && !text.empty())
         return NameTier::Guess;
+    if (state.folder_provider) {
+        if (const ContentFolderName* name = state.folder_provider(e.file_id); name && !name->label.empty()) {
+            text = name->label;
+            if (full_path) *full_path = name->full;
+            return NameTier::Folder;
+        }
+    }
     if (!api) text.clear();
     return NameTier::Blank;
 }
 
 // Name (9): each shown row's name worked out once, then sorted by tier (API name,
-// asset path, guess, blank), then A-Z or Z-A within each tier. Blanks retain
+// asset path, guess, folder, blank), then A-Z or Z-A within each tier. Blanks retain
 // archive order in either direction. Only what is already known
 // counts: nothing is fetched or guessed for the sort. The order is a snapshot: a
 // name or guess that arrives later is drawn where its row already is, and the rows
@@ -232,7 +242,8 @@ void apply_sort(MftListState& state) {
     }
     if (column == 9) {
         std::sort(state.display_order.begin(), state.display_order.end());  // stable base for the unnamed
-        if (state.name_provider || state.asset_path_provider || state.guess_provider) apply_name_sort(state, ascending);
+        if (state.name_provider || state.asset_path_provider || state.folder_provider || state.guess_provider)
+            apply_name_sort(state, ascending);
         return;
     }
     if ((column == 7 || column == 8) && state.meta_provider) {
@@ -347,7 +358,7 @@ void fill_disp_info(MftListState& state, NMLVDISPINFOW& info) {
         std::wstring name;
         const NameTier tier = row_name(state, base_entry, true, name);
         if (tier == NameTier::Guess) name = L"~ " + name;
-        else if (tier == NameTier::AssetPath) name = kAssetNameMarker + name;
+        else if (tier == NameTier::AssetPath || tier == NameTier::Folder) name = kAssetNameMarker + name;
         wcsncpy(info.item.pszText, name.c_str(), static_cast<size_t>(info.item.cchTextMax) - 1);
         info.item.pszText[info.item.cchTextMax - 1] = L'\0';
         break;
@@ -675,6 +686,14 @@ void set_asset_path_provider(HWND listview, AssetPathProvider provider) {
     }
 }
 
+void set_content_folder_provider(HWND listview, ContentFolderProvider provider) {
+    MftListState* state = get_state(listview);
+    if (state != nullptr) {
+        state->folder_provider = std::move(provider);
+        InvalidateRect(listview, nullptr, FALSE);
+    }
+}
+
 void set_guess_provider(HWND listview, GuessProvider provider, GuessShownPeek shown) {
     MftListState* state = get_state(listview);
     if (state != nullptr) {
@@ -727,6 +746,7 @@ RowNameTier row_name_of(HWND listview, uint32_t base_id, bool fetch, std::wstrin
     case NameTier::Api: return RowNameTier::Api;
     case NameTier::AssetPath: return RowNameTier::AssetPath;
     case NameTier::Guess: return RowNameTier::Guess;
+    case NameTier::Folder: return RowNameTier::Folder;
     case NameTier::Blank: break;
     }
     // The name provider answers an ellipsis while a request for the name is out.
@@ -804,16 +824,17 @@ LRESULT handle_notify(HWND listview, NMHDR* notify) {
     }
 
     if (notify->code == LVN_GETINFOTIPW) {
-        // A row named by its asset path: the full path, which the cell shortens to its leaf.
+        // A row named by its asset path or content folder: the whole name, which the cell shortens.
         auto* tip = reinterpret_cast<NMLVGETINFOTIPW*>(notify);
-        if (tip->pszText && tip->cchTextMax > 0 && state->asset_path_provider && tip->iItem >= 0 &&
+        if (tip->pszText && tip->cchTextMax > 0 && (state->asset_path_provider || state->folder_provider) && tip->iItem >= 0 &&
             static_cast<size_t>(tip->iItem) < row_count(*state)) {
             const size_t base_index = row_to_base_index(*state, tip->iItem);
             if (base_index < state->data_gw2->mft_base_id_data_list.size()) {
                 const MftBaseIdData& e = state->data_gw2->mft_base_id_data_list[base_index];
                 std::wstring name, path;
-                if (row_name(*state, e, false, name, &path) == NameTier::AssetPath) {
-                    const std::wstring text = L"Asset path: " + path;
+                const NameTier tier = row_name(*state, e, false, name, &path);
+                if (tier == NameTier::AssetPath || tier == NameTier::Folder) {
+                    const std::wstring text = (tier == NameTier::Folder ? L"Content folder: " : L"Asset path: ") + path;
                     wcsncpy(tip->pszText, text.c_str(), static_cast<size_t>(tip->cchTextMax) - 1);
                     tip->pszText[tip->cchTextMax - 1] = L'\0';
                 }

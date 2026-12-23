@@ -9,6 +9,7 @@
 //     Animator's object (WorldImporter.WithConstants calls it for every clip it copies);
 //   * SetupInstance puts one AudioSource per sound under "GW2 Sounds" and the player on the
 //     instance root; a prop without an Animator plays its idle trigger's sounds at Start.
+//     A sound with a "bone" (2026-12-22) gets its AudioSource on that bone instead.
 // UNPROVEN, castlemist's stand-ins: the envelope as a custom rolloff over (inputOffset + inputScale)
 // metres x DistanceScale with its points' values as the gain, ending silent, at most MaxDistance;
 // sounds with no envelope roll off linearly DefaultMinDistance..DefaultMaxDistance (2026-10-25: the
@@ -28,6 +29,8 @@ namespace Castlemist
     public static class GW2Sounds
     {
         public const string GroupName = "GW2 Sounds";
+        /// The name a sound's object starts with when it sits on a bone, not under GroupName.
+        public const string BonePrefix = "GW2 Sound ";
         /// GW2 audio distance units to metres (UNPROVEN: GW2's AudioSettings distanceScale not read).
         public const float DistanceScale = 1f;
         public const float DefaultMinDistance = 3f, DefaultMaxDistance = 25f, MaxDistance = 60f;
@@ -45,6 +48,8 @@ namespace Castlemist
             /// paired with an "n…" copy everyone else hears) -- an avatar plays one copy for everyone
             public string Category;
             public float Delay;   // s, initialDelay's low end
+            /// The joint the sound sits on ("actionpoint:Mouth"), or null: at the model's origin (2026-12-22).
+            public string Bone;
             public Dictionary<string, object> Rolloff;   // null: none
         }
 
@@ -91,6 +96,7 @@ namespace Castlemist
                 Range(s, "pitch", out snd.PitchMin, out snd.PitchMax);
                 snd.Loop = Num(s, "loopMode", 0) != 0;
                 snd.Category = Str(s, "category");
+                snd.Bone = Str(s, "bone");
                 List<object> dl = List(s, "initialDelay");
                 if (dl.Count > 0 && dl[0] is double d0) snd.Delay = (float)d0;
                 if (dl.Count >= 2 && dl[0] is double dmin && dl[1] is double dmax) { snd.DelayMin = (float)dmin; snd.DelayMax = (float)dmax; }
@@ -149,6 +155,10 @@ namespace Castlemist
             if (player == null || sc == null || sc.Sounds.Count == 0) return false;
             Transform old = inst.transform.Find(GroupName);
             if (old != null) UnityEngine.Object.DestroyImmediate(old.gameObject);
+            // the sources an earlier setup put on bones; a model nested in this one keeps its own
+            foreach (AudioSource a in inst.GetComponentsInChildren<AudioSource>(true))
+                if (a != null && a.gameObject.name.StartsWith(BonePrefix, StringComparison.Ordinal) && !InNested(a.transform, inst.transform, player))
+                    UnityEngine.Object.DestroyImmediate(a.gameObject);
             var group = new GameObject(GroupName);
             group.transform.SetParent(inst.transform, false);
             GameObjectUtility.SetStaticEditorFlags(group, 0);
@@ -168,7 +178,12 @@ namespace Castlemist
             {
                 Sound s = sc.Sounds[i];
                 var go = new GameObject("Sound " + i + " " + s.Name);
-                go.transform.SetParent(group.transform, false);
+                // 2026-12-22: a sound with an offset bone sits on that bone (a voice at the mouth, a creak at
+                // the saddle). No bone, or a bone this rig lacks: under "GW2 Sounds" at the origin, as before.
+                Transform bone = s.Bone != null ? FindDeep(inst.transform, s.Bone, player) : null;
+                if (bone != null) go.name = BonePrefix + i + " " + s.Name;
+                else if (s.Bone != null) warnings.Add("sounds: " + inst.name + ": no bone " + s.Bone + " for " + s.Name);
+                go.transform.SetParent(bone != null ? bone : group.transform, false);
                 GameObjectUtility.SetStaticEditorFlags(go, 0);
                 var src = go.AddComponent<AudioSource>();
                 src.playOnAwake = false;
@@ -213,8 +228,10 @@ namespace Castlemist
             SceneSetup.SetField(comp, "pitchMax", pitchMax);
             SceneSetup.SetField(comp, "loop", loop);
             SceneSetup.SetField(comp, "startSounds", start.ToArray());
+            // The player measures from the root, a source on a bone sits away from it.
             float reach = 0f;
-            foreach (AudioSource a in sources) reach = Mathf.Max(reach, a.maxDistance);
+            foreach (AudioSource a in sources)
+                reach = Mathf.Max(reach, Vector3.Distance(inst.transform.position, a.transform.position) + a.maxDistance);
             SceneSetup.SetField(comp, "cullDistance", reach + 5f);
             SceneSetup.CopyProxyToUdon(comp);
             return true;
@@ -258,6 +275,27 @@ namespace Castlemist
                 max = (float)Math.Max(rnd[0], rnd[1]);
             }
             else if (v != 0) min = max = v;
+        }
+
+        /// True when @p t sits in a model below @p root that has its own sound player.
+        static bool InNested(Transform t, Transform root, Type player)
+        {
+            for (; t != null && t != root; t = t.parent)
+                if (t.GetComponent(player) != null) return true;
+            return false;
+        }
+
+        /// The transform @p name at or below @p t, not looking into a nested model with its own sound player.
+        static Transform FindDeep(Transform t, string name, Type player)
+        {
+            if (t.name == name) return t;
+            foreach (Transform c in t)
+            {
+                if (c.GetComponent(player) != null) continue;
+                Transform f = FindDeep(c, name, player);
+                if (f != null) return f;
+            }
+            return null;
         }
 
         static string Str(Dictionary<string, object> d, string k) { object v; return d.TryGetValue(k, out v) ? v as string : null; }

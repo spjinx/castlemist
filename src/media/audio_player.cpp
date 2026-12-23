@@ -279,6 +279,74 @@ bool is_playing() {
     return g_hwo != nullptr && !g_done.load();
 }
 
-void shutdown() { stop(); }
+// ---- voices ----------------------------------------------------------------
+
+namespace {
+
+/// A sound on its own device. It never moves: the callback and waveOut hold its address.
+struct Voice {
+    HWAVEOUT out = nullptr;
+    WAVEHDR hdr{};
+    std::vector<int16_t> pcm;
+    std::atomic<bool> done{false};
+    ~Voice() {
+        if (!out) return;
+        waveOutReset(out);
+        if (hdr.dwFlags & WHDR_PREPARED) waveOutUnprepareHeader(out, &hdr, sizeof hdr);
+        waveOutClose(out);
+    }
+};
+std::vector<std::unique_ptr<Voice>> g_voices;   // oldest first
+
+void CALLBACK voice_cb(HWAVEOUT, UINT msg, DWORD_PTR voice, DWORD_PTR, DWORD_PTR) {
+    if (msg == WOM_DONE) reinterpret_cast<Voice*>(voice)->done.store(true);
+}
+
+void drop_finished_voices() {
+    std::erase_if(g_voices, [](const std::unique_ptr<Voice>& v) { return v->done.load(); });
+}
+
+} // namespace
+
+bool play_voice(Pcm&& pcm) {
+    drop_finished_voices();
+    if (!fit_for_playback(pcm)) return false;
+    const uint64_t bytes = static_cast<uint64_t>(pcm.samples.size()) * sizeof(int16_t);
+    if (bytes > MAXDWORD) return false;
+    if (g_voices.size() >= kMaxVoices) g_voices.erase(g_voices.begin());
+    auto v = std::make_unique<Voice>();
+    v->pcm = std::move(pcm.samples);
+    WAVEFORMATEX wf{};
+    wf.wFormatTag = WAVE_FORMAT_PCM;
+    wf.nChannels = static_cast<WORD>(pcm.channels);
+    wf.nSamplesPerSec = pcm.sampleRate;
+    wf.wBitsPerSample = 16;
+    wf.nBlockAlign = static_cast<WORD>(wf.nChannels * 2);
+    wf.nAvgBytesPerSec = wf.nSamplesPerSec * wf.nBlockAlign;
+    if (waveOutOpen(&v->out, WAVE_MAPPER, &wf, reinterpret_cast<DWORD_PTR>(voice_cb), reinterpret_cast<DWORD_PTR>(v.get()),
+                    CALLBACK_FUNCTION) != MMSYSERR_NOERROR) {
+        v->out = nullptr;
+        return false;
+    }
+    v->hdr.lpData = reinterpret_cast<LPSTR>(v->pcm.data());
+    v->hdr.dwBufferLength = static_cast<DWORD>(bytes);
+    if (waveOutPrepareHeader(v->out, &v->hdr, sizeof v->hdr) != MMSYSERR_NOERROR ||
+        waveOutWrite(v->out, &v->hdr, sizeof v->hdr) != MMSYSERR_NOERROR)
+        return false;
+    g_voices.push_back(std::move(v));
+    return true;
+}
+
+size_t voices_playing() {
+    drop_finished_voices();
+    return g_voices.size();
+}
+
+void stop_voices() { g_voices.clear(); }
+
+void shutdown() {
+    stop();
+    stop_voices();
+}
 
 } // namespace castlemist::snd

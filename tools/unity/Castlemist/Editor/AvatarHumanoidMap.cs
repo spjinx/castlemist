@@ -90,6 +90,20 @@ namespace Castlemist.Avatar
             return (dot > slash ? fbxPath.Substring(0, dot) : fbxPath) + ".avatar.json";
         }
 
+        /// True for the manifest of a plain model export ("kind": "model"): a creature
+        /// or NPC model whose rig is a humanoid, its bones under their GW2 names and its size in
+        /// GW2 inches. It stays Generic until the owner picks Castlemist > Make Humanoid
+        /// (GW2ModelHumanoid). False for an avatar's manifest and for anything that is no manifest.
+        public static bool IsModelManifest(string json)
+        {
+            object parsed;
+            try { parsed = MiniJson.Parse(json); }
+            catch (FormatException) { return false; }
+            return parsed is Dictionary<string, object> doc &&
+                   doc.TryGetValue("format", out object fmt) && fmt as string == "castlemist-avatar" &&
+                   doc.TryGetValue("kind", out object kind) && kind as string == "model";
+        }
+
         /// The manifest's humanoid bones, in HumanBodyBones order.
         public static List<HumanoidBone> FromManifest(string json)
         {
@@ -132,6 +146,28 @@ namespace Castlemist.Avatar
                 throw new AvatarImportException("required humanoid bone" + (missing.Length > 1 ? "s " : " ") +
                                                 string.Join(", ", missing) + " missing from the manifest's humanoid map");
             return Known.Where(byHuman.ContainsKey).Select(k => byHuman[k]).ToList();
+        }
+
+        /// The unmapped bones between two mapped ones (a pelvis under the hips, a middle spine
+        /// joint), in the pose's order. Unity's Humanoid holds them still, whatever the clip or its
+        /// mask says; every other unmapped bone goes on moving.
+        public static List<string> HeldStill(IList<SkeletonEntry> pose, IEnumerable<HumanoidBone> map)
+        {
+            var human = new HashSet<string>(map.Select(b => b.Bone));
+            var parent = new Dictionary<string, string>();
+            foreach (SkeletonEntry e in pose) parent[e.Name] = e.Parent;
+            var held = new HashSet<string>();
+            foreach (string h in human)
+            {
+                var way = new List<string>();
+                string p = h;
+                for (int i = 0; i < pose.Count && parent.TryGetValue(p, out p) && !string.IsNullOrEmpty(p); ++i)
+                {
+                    if (human.Contains(p)) { held.UnionWith(way); break; }
+                    way.Add(p);
+                }
+            }
+            return pose.Select(e => e.Name).Where(held.Contains).Distinct().ToList();
         }
 
         /// Every mapped bone must be exactly one transform of the model (Unity matches by name).
@@ -199,22 +235,36 @@ namespace Castlemist.Avatar
             return h.ToString("x16");
         }
 
+        /// userData token of a plain model: the key of the transform paths its clip masks were made
+        /// from (PathsKey), so a re-export with other bones gets new masks.
+        public const string MaskTag = "castlemist-humanoid-mask:";
+
         /// The pose key recorded in an importer's userData, or null.
-        public static string ReadPoseTag(string userData)
+        public static string ReadPoseTag(string userData) => ReadTag(userData, PoseTag);
+
+        /// userData with the pose key recorded; every other token is kept as it was.
+        public static string WritePoseTag(string userData, string key) => WriteTag(userData, PoseTag, key);
+
+        /// The value of a "<tag><value>" token in an importer's userData, or null.
+        public static string ReadTag(string userData, string tag)
         {
             foreach (string t in (userData ?? "").Split(' '))
-                if (t.StartsWith(PoseTag, StringComparison.Ordinal) && t.Length > PoseTag.Length) return t.Substring(PoseTag.Length);
+                if (t.StartsWith(tag, StringComparison.Ordinal) && t.Length > tag.Length) return t.Substring(tag.Length);
             return null;
         }
 
-        /// userData with the pose key recorded; every other token is kept as it was.
-        public static string WritePoseTag(string userData, string key)
+        /// userData with the token written; every other token is kept as it was.
+        public static string WriteTag(string userData, string tag, string value)
         {
             string ud = userData ?? "";
-            var m = Regex.Match(ud, "(?<=^| )" + Regex.Escape(PoseTag) + "[^ ]*");
-            if (m.Success) return ud.Substring(0, m.Index) + PoseTag + key + ud.Substring(m.Index + m.Length);
-            return ud.Length == 0 ? PoseTag + key : ud + " " + PoseTag + key;
+            var m = Regex.Match(ud, "(?<=^| )" + Regex.Escape(tag) + "[^ ]*");
+            if (m.Success) return ud.Substring(0, m.Index) + tag + value + ud.Substring(m.Index + m.Length);
+            return ud.Length == 0 ? tag + value : ud + " " + tag + value;
         }
+
+        /// The key of a model's transform paths, in any order.
+        public static string PathsKey(IEnumerable<string> paths) =>
+            PoseKey(paths.OrderBy(p => p, StringComparer.Ordinal).Select(p => new SkeletonEntry { Name = p }).ToList());
 
         /// Which pose to write (rules 1-5 above), and why, for the report. `hips` is the transform
         /// mapped as Hips. Entry 0 is the root ("<model>(Clone)").

@@ -11,6 +11,7 @@
 #include "test_framework.h"
 
 #include "audio_view_fixture.h"
+#include "sound_fields_fixture.h"
 
 #include "castlemist/core/write_atomic.h"
 #include "castlemist/media/audio_tune.h"
@@ -184,7 +185,7 @@ CM_TEST(shell_audio, the_script_has_tabs_with_counts) {
     }
 }
 
-CM_TEST(shell_audio, every_sound_is_named_with_category_files_volume_and_pitch) {
+CM_TEST(shell_audio, every_sound_is_named_with_category_files_and_how_it_plays) {
     const ex::SoundScriptView v = sample_script_view();
     shell::ScriptRowOptions o;
     auto rows = shell::script_rows(v, o);
@@ -193,18 +194,15 @@ CM_TEST(shell_audio, every_sound_is_named_with_category_files_volume_and_pitch) 
     CHECK_EQ(rows[0].name, std::string("death"));
     CHECK_EQ(rows[0].chip, std::string("voicegut"));
     CHECK_EQ(rows[0].a, std::string("2 files"));
-    CHECK_EQ(rows[0].b, "volume 0.35 " + kDash + " 1");
-    CHECK_EQ(rows[0].c, std::string("pitch 1"));
+    CHECK_EQ(rows[0].b, shell::script_sound_words(v.sounds[0]));
+    CHECK(rows[0].c.empty());
     CHECK(rows[0].playable);
     CHECK(rows[0].expandable);
     CHECK_FALSE(rows[0].expanded);
-    CHECK(rows[0].tip.find("UNPROVEN") != std::string::npos);
-    CHECK_EQ(rows[1].b, std::string("volume 0.2"));
-    CHECK_EQ(rows[1].c, "pitch 0.9 " + kDash + " 1.15");
     CHECK_EQ(rows[2].name, std::string("ambient"));
     CHECK_EQ(rows[2].a, std::string("0 files"));
     CHECK_FALSE(rows[2].playable);
-    CHECK_EQ(rows[2].b, "volume envelope 0.25 " + kDash + " 0.75");
+    CHECK_EQ(shell::script_param_label("volume", v.sounds[2].volume), "volume envelope 0.25 " + kDash + " 0.75");
 
     // Open: its files, with what is known of each, then its stored fields.
     std::map<uint32_t, shell::ScriptFileFacts> facts;
@@ -224,9 +222,16 @@ CM_TEST(shell_audio, every_sound_is_named_with_category_files_volume_and_pitch) 
     o.file_name = [](uint32_t id) { return id == 101 ? std::string("death_01") : std::string(); };
     o.expanded.insert(shell::script_row_key(shell::ScriptRowKind::Sound, 0));
     rows = shell::script_rows(v, o);
-    CHECK_EQ(rows.size(), size_t(6));   // death, its 2 files, its fields, fidget, ambient
-    if (rows.size() != 6) return;
+    CHECK_EQ(rows.size(), size_t(8));   // death, its volume, pitch, 2 files and fields, fidget, ambient
+    if (rows.size() != 8) return;
     CHECK(rows[0].expanded);
+    CHECK(rows[1].kind == shell::ScriptRowKind::Field);
+    CHECK_EQ(rows[1].name, std::string("volume"));
+    CHECK_EQ(rows[1].a, "0.35 " + kDash + " 1");
+    CHECK_EQ(rows[1].item, 0);
+    CHECK_EQ(rows[2].name, std::string("pitch"));
+    CHECK_EQ(rows[2].a, std::string("1"));
+    rows.erase(rows.begin() + 1, rows.begin() + 3);
     CHECK(rows[1].kind == shell::ScriptRowKind::File);
     CHECK_EQ(rows[1].name, std::string("file 101  death_01"));
     CHECK_EQ(rows[1].a, std::string("MP3  1.50 s  mono"));
@@ -241,7 +246,7 @@ CM_TEST(shell_audio, every_sound_is_named_with_category_files_volume_and_pitch) 
 
     o.expanded.insert(shell::script_row_key(shell::ScriptRowKind::Fields, 0));
     rows = shell::script_rows(v, o);
-    CHECK(rows.size() > size_t(6));
+    CHECK(rows.size() > size_t(8));
     CHECK(find_row(rows, shell::ScriptRowKind::Field, "name") != nullptr);
 
     // The filter takes a name or a category.
@@ -502,6 +507,39 @@ std::shared_ptr<const std::vector<uint8_t>> shared(std::vector<uint8_t> b) {
 }
 
 } // namespace
+
+CM_TEST(shell_audio, standalone_bank_sort_keeps_play_and_export_bound_to_the_voice) {
+    Harness h;
+    h.session->open_bank(789, shared(sample_bank()));
+    h.settle();
+    CHECK_EQ(h.s().kind, 3);
+    CHECK_FALSE(h.s().bank_loading);
+    CHECK(h.s().bank_view && h.s().bank_view->ok);
+    if (!h.s().bank_view) return;
+    const auto& bank = *h.s().bank_view;
+    const auto rows = shell::bank_sound_rows(bank, {}, true, shell::BankColumn::Length);
+    CHECK_EQ(rows.size(), size_t(3));
+    if (rows.size() != 3) return;
+    CHECK_EQ(rows[0].voice, std::string("123"));
+    CHECK_EQ(rows[0].length, std::string("1.25 s"));
+    CHECK_EQ(rows[1].length, std::string("2.00 s"));
+    CHECK_EQ(rows[2].length, std::string("unknown"));
+    CHECK_EQ(rows[0].format, std::string("MP3"));
+    CHECK_EQ(rows[0].sound, 2);
+    const auto sizes = shell::bank_sound_rows(bank, {}, false, shell::BankColumn::Size, true);
+    CHECK_EQ(sizes.front().voice, std::string("123"));
+    CHECK_EQ(sizes.front().size, shell::audio_size_label(mp3(5).size()));
+    h.session->play_bank_sound(rows[0].sound, "voice 123");
+    h.settle();
+    CHECK(h.s().playback.ready);
+    CHECK_EQ(h.s().playback.bytes, uint64_t(mp3(5).size()));
+    const auto out = std::filesystem::temp_directory_path() / "cm_test_standalone_voice.mp3";
+    h.session->export_bank_sound(rows[0].sound, out.wstring());
+    h.settle();
+    CHECK_FALSE(h.s().notice_is_error);
+    CHECK_EQ(std::filesystem::file_size(out), uintmax_t(mp3(5).size()));
+    std::filesystem::remove(out);
+}
 
 CM_TEST(shell_audio, the_session_reads_an_index_and_the_bank_picked) {
     Harness h;
@@ -802,6 +840,181 @@ CM_TEST(shell_audio, a_script_sound_plays_at_its_volume_and_pitch) {
     CHECK_EQ(h.player.last.size(), plain * 2);
     CHECK_EQ(h.lastMaxSamples.load(), castlemist::snd::kMaxDecodedSamples / 2);
     CHECK(!h.player.seeks.empty() && h.player.seeks.back() == 0.3);
+}
+
+// The shape of a script sound (2026-12-22): the start offset comes off the file before
+// first pass only (a loop then plays whole passes), then the fades over the whole.
+CM_TEST(shell_audio, a_script_sound_plays_with_its_start_loop_and_fades) {
+    Harness h;
+    h.archive.files[101] = asnd(mp3(3), 2.0f);
+    h.session->open_script(1, shared(sample_script()));
+    h.settle();
+    h.session->play_file(101, "death");
+    h.settle();
+    const size_t plain = h.player.last.size();   // one sample a frame at 100 Hz
+    CHECK(plain > 400);
+
+    shell::AudioTuning t;
+    t.start = 1.0f;     // 100 frames
+    t.plays = 3;
+    t.fadeIn = 0.5f;    // 50 frames
+    t.fadeOut = 1.0f;   // 100 frames
+    h.session->play_file(101, "death", t);
+    h.settle();
+    CHECK(h.s().playback.ready);
+    const std::vector<int16_t>& out = h.player.last;
+    CHECK_EQ(out.size(), plain * 3 - 100);
+    if (out.size() != plain * 3 - 100) return;
+    CHECK_EQ(out.front(), int16_t(0));
+    CHECK(out[25] > 0 && out[25] < 7);
+    CHECK_EQ(out[50], int16_t(7));
+    CHECK_EQ(out[out.size() / 2], int16_t(7));      // the seams between the repeats are not faded
+    CHECK_EQ(out[plain - 100], int16_t(7));
+    CHECK_EQ(out.back(), int16_t(0));
+    CHECK(out[out.size() - 50] > 0 && out[out.size() - 50] < 7);
+    CHECK_EQ(h.s().playback.tuning.plays, 3);
+    CHECK_EQ(h.s().playback.plays, 3);
+    CHECK(std::fabs(h.s().playback.seconds - static_cast<double>(out.size()) / 100.0) < 1e-9);
+
+    // Twice the rate: the second of start offset is a second of the file, so it is
+    // taken off before the clip is halved.
+    shell::AudioTuning fast;
+    fast.pitch = 2.0f;
+    fast.start = 1.0f;
+    h.session->play_file(101, "death", fast);
+    h.settle();
+    CHECK_EQ(h.player.last.size(), castlemist::snd::pitched_frames(plain - 100, 2.0));
+    // An offset past the end wraps to a place in one pass, whatever the loop.
+    fast.plays = 2;
+    fast.start = static_cast<float>(plain) / 100.0f + 1.0f;
+    h.session->play_file(101, "death", fast);
+    h.settle();
+    CHECK_EQ(h.player.last.size(), castlemist::snd::pitched_frames(plain, 2.0) * 2 - 50);
+
+    // A plays count out of range is held to the preview's limit, and never below one.
+    shell::AudioTuning wild;
+    wild.plays = 1000000;
+    h.session->play_file(101, "death", wild);
+    h.settle();
+    // ... and no pass is added once the preview is a minute long.
+    const size_t fill = (static_cast<size_t>(shell::kPreviewLoopSeconds * 100.0) + plain - 1) / plain;
+    const size_t passes = std::min(static_cast<size_t>(shell::kPreviewLoopsMax), fill);
+    CHECK_EQ(h.player.last.size(), plain * passes);
+    CHECK_EQ(h.s().playback.plays, static_cast<int>(passes));
+    CHECK_EQ(h.s().playback.tuning.plays, 1000000);   // the wish stays, so a retune compares right
+    wild.plays = -4;
+    h.session->play_file(101, "death", wild);
+    h.settle();
+    CHECK_EQ(h.player.last.size(), plain);
+}
+
+namespace {
+
+/// A script with sounds @p names (file firstFile + index each) and references @p refs.
+std::vector<uint8_t> named_script(const std::vector<const char*>& names, uint32_t firstFile,
+                                  const std::vector<std::pair<const char*, uint32_t>>& refs) {
+    sound_fixture::Script s(33, static_cast<uint32_t>(names.size()));
+    for (uint32_t i = 0; i < names.size(); ++i) {
+        s.token(i, "name", names[i]);
+        s.files(i, {firstFile + i});
+    }
+    if (!refs.empty()) s.refs(refs);
+    return s.finish();
+}
+
+} // namespace
+
+// "Also uses the shared script": read behind the script itself, and only what read.
+CM_TEST(shell_audio, the_session_reads_the_shared_scripts_a_script_uses) {
+    Harness h;
+    h.customTpl = std::make_shared<const nlohmann::json>(sound_fixture::soundTemplate(33));
+    const std::vector<uint8_t> own = named_script({"bark", "growl"}, 100, {{"subskill", 700}, {"rootanims", 701}, {"root", 702}, {"catroot", 703}, {"rootanim", 704}, {"deerroot", 705}});
+    h.archive.files[700] = named_script({"slash"}, 200, {});
+    h.archive.files[701] = named_script({"bark", "step", "jump"}, 300, {});
+    h.archive.files[702] = {1, 2, 3, 4};         // no script
+    h.archive.files[704] = own;                  // the script itself
+    h.archive.unreadable = {705};                // 703 is missing, 705 throws
+    const uint64_t before = h.s().shared_serial;
+    h.session->open_script(1, shared(own));
+    h.settle();
+    CHECK(h.s().script && h.s().script->ok);
+    CHECK(h.s().error.empty());
+    CHECK(h.s().shared_serial > before);
+    CHECK_EQ(h.s().shared.size(), size_t(1));
+    if (h.s().shared.size() != 1) return;
+    const shell::SharedScript& sh = h.s().shared[0];
+    CHECK_EQ(sh.name, std::string("rootanims"));
+    CHECK_EQ(sh.fileId, 701u);
+    CHECK_EQ(shell::shared_script_label(sh), std::string("Also uses the shared script rootanims  \xC2\xB7  3 sounds"));
+
+    // One number names a sound of either script.
+    const ex::SoundScriptView* mine = h.s().script.get();
+    shell::ScriptSoundAt at = shell::script_sound_at(mine, h.s().shared, 1);
+    CHECK(at && at.script == mine && at.index == 1 && at.shared == nullptr);
+    at = shell::script_sound_at(mine, h.s().shared, shell::shared_sound_id(0, 2));
+    CHECK(at && at.script == sh.view.get() && at.shared == &sh);
+    if (at) CHECK_EQ(at.sound().label, std::string("jump"));
+    for (int bad : {-1, 2, shell::shared_sound_id(0, 3), shell::shared_sound_id(1, 0)})
+        CHECK_FALSE(static_cast<bool>(shell::script_sound_at(mine, h.s().shared, bad)));
+
+    // Its sounds are a group of their own after the script's, with a row that opens the file.
+    shell::ScriptRowOptions o;
+    o.shared = h.s().shared;
+    auto rows = shell::script_rows(*mine, o);
+    CHECK_EQ(rows.size(), size_t(3));
+    if (rows.size() != 3) return;
+    CHECK(rows[2].kind == shell::ScriptRowKind::SharedScript);
+    CHECK_EQ(rows[2].name, std::string("rootanims"));
+    CHECK_EQ(rows[2].a, std::string("3 sounds"));
+    CHECK_EQ(rows[2].fileId, 701u);
+    CHECK(rows[2].link);
+    CHECK(rows[2].expandable);
+    const uint64_t group = rows[2].key;
+    const int step = shell::shared_sound_id(0, 1);
+    o.expanded = {group, shell::script_row_key(shell::ScriptRowKind::Sound, step)};
+    rows = shell::script_rows(*mine, o);
+    CHECK_EQ(rows.size(), size_t(10));   // 2 own, the group, bark, step, its volume, pitch, file, fields, jump
+    if (rows.size() != 10) return;
+    CHECK_EQ(rows[4].name, std::string("step"));
+    CHECK_EQ(rows[4].depth, 1);
+    CHECK_EQ(rows[4].sound, step);
+    CHECK_EQ(rows[7].fileId, 301u);
+    CHECK_EQ(rows[7].item, step);
+    CHECK_EQ(rows[7].depth, 2);
+    // A sound both have says which one likely plays.
+    CHECK(rows[3].tip.find("likely plays instead (guess)") != std::string::npos);
+    CHECK(rows[4].tip.find("likely plays instead") == std::string::npos);
+    CHECK(rows[0].key != rows[3].key);
+    // The filter looks in the group too, and hides it when nothing matches.
+    o.filter = "jum";
+    rows = shell::script_rows(*mine, o);
+    CHECK_EQ(rows.size(), size_t(2));
+    o.filter = "growl";
+    CHECK_EQ(shell::script_rows(*mine, o).size(), size_t(1));
+    // Another tab, or a chosen ground, lists the script's own things only.
+    o.filter.clear();
+    o.ground = "snd";
+    CHECK(shell::script_rows(*mine, o).empty());
+
+    // Another entry: the shared scripts of the old one are gone.
+    const uint64_t seen = h.s().shared_serial;
+    h.session->open_script(2, shared(named_script({"bark"}, 100, {{"subskill", 700}})));
+    CHECK(h.s().shared.empty());
+    CHECK(h.s().shared_serial > seen);
+    h.settle();
+    CHECK(h.s().shared.empty());   // nothing linked, nothing shown
+}
+
+// An archive that does not answer leaves the script on show, with no error and no claim.
+CM_TEST(shell_audio, a_shared_script_that_fails_to_read_shows_nothing) {
+    Harness h;
+    h.customTpl = std::make_shared<const nlohmann::json>(sound_fixture::soundTemplate(33));
+    h.archive.throws = true;
+    h.session->open_script(1, shared(named_script({"bark"}, 100, {{"rootanims", 701}})));
+    h.settle();
+    CHECK(h.s().script && h.s().script->ok);
+    CHECK(h.s().error.empty());
+    CHECK(h.s().shared.empty());
 }
 
 CM_TEST(shell_audio, a_file_row_resumes_only_the_clip_of_its_own_sound) {
@@ -1331,4 +1544,8 @@ CM_TEST(shell_audio, the_registry_gives_the_audio_documents_their_viewers) {
     f.kind = PreviewKind::Audio;
     f.audio_doc = 0;
     CHECK_EQ(std::string(shell::pick_viewer(f).id), std::string("audio"));
+    f.audio_doc = 3;
+    CHECK_EQ(std::string(shell::pick_viewer(f).id), std::string("audio.bank"));
+    CHECK_EQ(shell::view_kind_of("audio.bank", f, false), 44);
+    CHECK(shell::pick_viewer(f).host == shell::ViewerHost::SlintCard);
 }

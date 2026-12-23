@@ -4,6 +4,7 @@
 
 #include <cstdint>
 #include <optional>
+#include <span>
 #include <vector>
 
 namespace castlemist::extract {
@@ -53,5 +54,19 @@ std::optional<CinematicTracks> parse_cscn_tracks(const std::vector<uint8_t>& blo
 
 CinematicGroupKind cscn_group_kind(int version, uint8_t type);
 const char* cscn_group_label(CinematicGroupKind kind);
+
+/// Inferences about TrackData.type only. PropertyData has a separate namespace.
+struct CinematicChannel {
+    const char* label = "unknown";
+    const char* confidence = "unknown";
+};
+CinematicChannel cinematic_channel(int version, uint8_t group, uint8_t track,
+                                   bool synchronized_light = false);
+
+/// Plot diagnostics only. Keys must be stably sorted by time. Hold endpoints,
+/// take the last key at a tie and return zero for an empty track.
+enum class CinematicTangents { Normalized, PerSecond };
+double cinematic_curve_at(std::span<const CinematicCurveKey> keys, double time, CinematicTangents units);
+float cinematic_flag_at(std::span<const CinematicFlagKey> keys, double time);
 
 } // namespace castlemist::extract

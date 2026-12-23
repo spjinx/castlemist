@@ -73,7 +73,8 @@ TextEntry text_entry() {
     // as they are. Anything else of kind Text is a summary it wrote.
     out.raw = castlemist::core::looks_like_text(e.decompressed);
     out.textpack = !out.raw && (castlemist::core::is_packfile(e.decompressed, "txtv") ||
-                                castlemist::core::is_packfile(e.decompressed, "txtV"));
+                                castlemist::core::is_packfile(e.decompressed, "txtV") ||
+                                castlemist::core::is_packfile(e.decompressed, "txtm"));
     if (out.raw || out.textpack)
         out.bytes = e.decompressed;
     if (!out.raw)

@@ -1,0 +1,586 @@
+// The Game Content viewer (cntc): the content types, the objects of the type picked,
+// and the object picked as rows of label, value and meaning.
+//
+// Everything shown comes from the ContentView global, which C++ fills
+// (src/shell/shell_content.cpp over castlemist/ui/shell_content.h); every click goes back
+// through its callbacks. The card takes the whole preview body. A file link opens the
+// file itself in the preview, so there is no viewer of files here.
+//
+// Wide: three columns. Narrow: one at a time (ContentView.step), with a way back.
+
+import { ListView } from "std-widgets.slint";
+import { Theme, Glyph } from "theme.slint";
+import { Badge, ScrollThumb, SearchBox, TextButton } from "widgets.slint";
+
+export struct ContentTypeItem {
+    label: string,
+    count: string,
+    known: bool,
+    note: string,       // "name not checked", ""
+}
+
+export struct ContentObjectItem {
+    title: string,
+    game-name: bool,    // the title is a real name, not a code name or a number
+    note: string,       // "ID 6506 · 2 files"
+}
+
+export struct ContentFieldItem {
+    kind: int,          // 0 heading, 1 fact, 2 file, 3 object, 4 not understood
+    label: string,
+    value: string,
+    note: string,
+    badge: string,      // a file's type
+    badge-cat: int,
+    link: bool,
+}
+
+export global ContentView {
+    in property <string> progress;              // "Reading the content files: 3 of 32", ""
+    in property <string> error;
+    in property <bool> ready;                   // something is read
+    in-out property <int> step;                 // narrow: 0 types, 1 objects, 2 object
+
+    in property <string> scope-label;           // "All files", "This file"
+    in property <bool> scope-all;
+    in property <bool> scope-choice;            // there is more than one file to show
+
+    in property <[ContentTypeItem]> types;
+    in-out property <int> current-type: -1;
+    in-out property <length> type-y;
+
+    in property <string> list-title;            // "Skin", "Type 301"
+    in property <string> list-count;            // "12,345", "20 found", "Listing…"
+    in-out property <string> search;
+    in property <bool> by-name;
+    in property <[ContentObjectItem]> objects;
+    in-out property <int> current-object: -1;
+    in-out property <length> list-y;
+    in property <string> list-empty;            // why the list has no rows
+
+    in property <bool> has-object;
+    in property <string> title;
+    in property <bool> title-game-name;
+    in property <string> subtitle;              // "Skin · ID 6506"
+    in property <[ContentFieldItem]> fields;
+    in-out property <int> current-field: -1;
+    in-out property <length> field-y;
+    in property <string> picked;                // the picked row in full
+    in property <string> status;                // the last action's outcome
+
+    callback scope-toggled();
+    callback type-clicked(int);
+    callback search-edited(string);
+    callback sort-toggled();
+    callback object-clicked(int);
+    callback field-clicked(int);
+    callback field-open(int);
+    callback copy-picked();
+}
+
+component Small inherits Text {
+    color: Theme.muted;
+    font-size: 11px;
+    vertical-alignment: center;
+    overflow: elide;
+}
+
+component LinkCell inherits Rectangle {
+    in property <string> text;
+    in property <string> tip;
+    callback clicked;
+    min-width: 20px;
+    preferred-width: t.preferred-width;
+    accessible-role: button;
+    accessible-label: root.tip;
+    accessible-action-default => { root.clicked(); }
+    t := Text {
+        width: parent.width;
+        height: parent.height;
+        text: root.text;
+        font-size: Theme.body;
+        vertical-alignment: center;
+        overflow: elide;
+        color: touch.has-hover ? Theme.accent.brighter(25%) : Theme.accent;
+    }
+    touch := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+}
+
+// ------------------------------------------------------------- the types --
+
+component TypeList inherits Rectangle {
+    property <length> row-h: 28px;
+    background: Theme.panel;
+    function move-to(row: int) {
+        if ContentView.types.length == 0 { return; }
+        ContentView.current-type = clamp(row, 0, ContentView.types.length - 1);
+        if ContentView.current-type * root.row-h < -list.content-y {
+            list.content-y = -ContentView.current-type * root.row-h;
+        } else if (ContentView.current-type + 1) * root.row-h > -list.content-y + list.visible-height {
+            list.content-y = -((ContentView.current-type + 1) * root.row-h - list.visible-height);
+        }
+        ContentView.type-clicked(ContentView.current-type);
+    }
+    VerticalLayout {
+        Rectangle {
+            height: 34px;
+            HorizontalLayout {
+                padding-left: 12px;
+                padding-right: 6px;
+                Text {
+                    horizontal-stretch: 1;
+                    text: "Types";
+                    color: Theme.text;
+                    font-size: Theme.body;
+                    font-weight: 600;
+                    vertical-alignment: center;
+                    overflow: elide;
+                }
+                if ContentView.scope-choice : TextButton {
+                    y: 3px;
+                    text: ContentView.scope-label;
+                    active: ContentView.scope-all;
+                    tip: ContentView.scope-all ? "Show only the objects of this file" : "Show the objects of every content file";
+                    clicked => { ContentView.scope-toggled(); }
+                }
+            }
+        }
+        keys := FocusScope {
+            vertical-stretch: 1;
+            key-pressed(e) => {
+                if e.text == Key.UpArrow { root.move-to(ContentView.current-type - 1); return accept; }
+                if e.text == Key.DownArrow { root.move-to(ContentView.current-type + 1); return accept; }
+                if e.text == Key.Home { root.move-to(0); return accept; }
+                if e.text == Key.End { root.move-to(ContentView.types.length - 1); return accept; }
+                reject
+            }
+            list := ListView {
+                vertical-scrollbar-policy: always-off;
+                horizontal-scrollbar-policy: always-off;
+                accessible-label: "Content types";
+                content-y <=> ContentView.type-y;
+                for t[i] in ContentView.types : Rectangle {
+                    height: root.row-h;
+                    background: i == ContentView.current-type ? Theme.selected : touch.has-hover ? Theme.hover : transparent;
+                    accessible-role: list-item;
+                    accessible-label: t.label + ", " + t.count + (t.note == "" ? "" : ", " + t.note);
+                    accessible-item-selected: i == ContentView.current-type;
+                    accessible-item-index: i;
+                    accessible-action-default => { touch.clicked(); }
+                    touch := TouchArea {
+                        clicked => {
+                            keys.focus();
+                            ContentView.current-type = i;
+                            ContentView.type-clicked(i);
+                            ContentView.step = 1;
+                        }
+                    }
+                    Rectangle {
+                        x: 0;
+                        width: 2px;
+                        background: i == ContentView.current-type ? Theme.accent : transparent;
+                    }
+                    HorizontalLayout {
+                        padding-left: 12px;
+                        padding-right: 14px;
+                        spacing: 8px;
+                        Text {
+                            horizontal-stretch: 1;
+                            text: t.note == "" ? t.label : t.label + " (?)";
+                            color: t.known ? Theme.text : Theme.muted;
+                            font-size: Theme.body;
+                            vertical-alignment: center;
+                            overflow: elide;
+                        }
+                        Small { text: t.count; horizontal-stretch: 0; }
+                    }
+                }
+            }
+            ScrollThumb {
+                x: parent.width - self.width - 1px;
+                height: parent.height;
+                content-y <=> list.content-y;
+                content-height: list.content-height;
+                visible-height: list.visible-height;
+            }
+        }
+        if ContentView.progress != "" : Rectangle {
+            height: 24px;
+            Small { x: 12px; width: parent.width - 24px; text: ContentView.progress; }
+        }
+    }
+}
+
+// ----------------------------------------------------------- the objects --
+
+component ObjectList inherits Rectangle {
+    in property <bool> narrow;
+    property <length> row-h: 42px;
+    function move-to(row: int) {
+        if ContentView.objects.length == 0 { return; }
+        ContentView.current-object = clamp(row, 0, ContentView.objects.length - 1);
+        if ContentView.current-object * root.row-h < -list.content-y {
+            list.content-y = -ContentView.current-object * root.row-h;
+        } else if (ContentView.current-object + 1) * root.row-h > -list.content-y + list.visible-height {
+            list.content-y = -((ContentView.current-object + 1) * root.row-h - list.visible-height);
+        }
+    }
+    VerticalLayout {
+        Rectangle {
+            height: 34px;
+            HorizontalLayout {
+                padding-left: root.narrow ? 4px : 12px;
+                padding-right: 6px;
+                spacing: 8px;
+                if root.narrow : TextButton {
+                    y: 3px;
+                    glyph: Glyph.back;
+                    text: "Types";
+                    clicked => { ContentView.step = 0; }
+                }
+                Text {
+                    text: ContentView.list-title;
+                    color: Theme.text;
+                    font-size: Theme.body;
+                    font-weight: 600;
+                    vertical-alignment: center;
+                    overflow: elide;
+                }
+                Small { horizontal-stretch: 1; text: ContentView.list-count; }
+                TextButton {
+                    y: 3px;
+                    text: ContentView.by-name ? "By name" : "By ID";
+                    tip: ContentView.by-name ? "Sorted by name. Click to sort by ID." : "Sorted by ID. Click to sort by name.";
+                    clicked => { ContentView.sort-toggled(); }
+                }
+            }
+        }
+        HorizontalLayout {
+            padding-left: 10px;
+            padding-right: 10px;
+            padding-bottom: 6px;
+            SearchBox {
+                placeholder: "Name, ID or text";
+                text <=> ContentView.search;
+                edited(t) => { ContentView.search-edited(t); }
+            }
+        }
+        keys := FocusScope {
+            vertical-stretch: 1;
+            key-pressed(e) => {
+                if e.text == Key.UpArrow || e.text == Key.DownArrow || e.text == Key.Home || e.text == Key.End {
+                    root.move-to(e.text == Key.UpArrow ? ContentView.current-object - 1
+                                 : e.text == Key.DownArrow ? ContentView.current-object + 1
+                                 : e.text == Key.Home ? 0 : ContentView.objects.length - 1);
+                    ContentView.object-clicked(ContentView.current-object);
+                    return accept;
+                }
+                reject
+            }
+            list := ListView {
+                vertical-scrollbar-policy: always-off;
+                horizontal-scrollbar-policy: always-off;
+                accessible-label: "Objects";
+                content-y <=> ContentView.list-y;
+                for o[i] in ContentView.objects : Rectangle {
+                    height: root.row-h;
+                    background: i == ContentView.current-object ? Theme.selected : touch.has-hover ? Theme.hover : transparent;
+                    accessible-role: list-item;
+                    accessible-label: o.title + ", " + o.note;
+                    accessible-item-selected: i == ContentView.current-object;
+                    accessible-item-index: i;
+                    accessible-action-default => { touch.clicked(); }
+                    touch := TouchArea {
+                        clicked => {
+                            keys.focus();
+                            ContentView.current-object = i;
+                            ContentView.object-clicked(i);
+                            ContentView.step = 2;
+                        }
+                    }
+                    Rectangle {
+                        x: 0;
+                        width: 2px;
+                        background: i == ContentView.current-object ? Theme.accent : transparent;
+                    }
+                    VerticalLayout {
+                        padding-left: 12px;
+                        padding-right: 14px;
+                        padding-top: 4px;
+                        padding-bottom: 4px;
+                        Text {
+                            text: o.title;
+                            color: o.game-name ? Theme.text : Theme.muted;
+                            font-size: Theme.body;
+                            vertical-alignment: center;
+                            overflow: elide;
+                        }
+                        Small { text: o.note; }
+                    }
+                }
+            }
+            if ContentView.objects.length == 0 : Text {
+                x: 12px;
+                width: parent.width - 24px;
+                y: 12px;
+                text: ContentView.list-empty;
+                color: Theme.muted;
+                font-size: Theme.small;
+                wrap: word-wrap;
+            }
+            ScrollThumb {
+                x: parent.width - self.width - 1px;
+                height: parent.height;
+                content-y <=> list.content-y;
+                content-height: list.content-height;
+                visible-height: list.visible-height;
+            }
+        }
+    }
+}
+
+// ------------------------------------------------------------ the object --
+
+// Compact: the note goes under the value. Else a column of its own, the same place in
+// every row.
+component FieldRow inherits Rectangle {
+    in property <ContentFieldItem> f;
+    in property <bool> compact;
+    callback open;
+    property <bool> quiet: root.f.kind == 4;
+    property <length> label-w: root.compact ? 112px : 150px;
+    VerticalLayout {
+        padding-left: 16px;
+        padding-right: 16px;
+        padding-top: root.compact ? 3px : 0px;
+        padding-bottom: root.compact ? 3px : 0px;
+        HorizontalLayout {
+            spacing: 10px;
+            Text {
+                width: root.label-w;
+                text: root.f.label;
+                color: Theme.muted;
+                font-size: root.quiet ? 11px : Theme.small;
+                vertical-alignment: center;
+                overflow: elide;
+            }
+            Rectangle {
+                min-width: 0px;
+                preferred-width: 0px;
+                horizontal-stretch: 3;
+                HorizontalLayout {
+                    spacing: 10px;
+                    alignment: root.f.link ? start : stretch;
+                    if root.f.link : LinkCell {
+                        text: root.f.value;
+                        tip: "Open " + root.f.label + ", " + root.f.value;
+                        clicked => { root.open(); }
+                    }
+                    if !root.f.link : Text {
+                        horizontal-stretch: 1;
+                        text: root.f.value;
+                        color: root.quiet ? Theme.muted : Theme.text;
+                        font-size: root.quiet ? 11px : Theme.body;
+                        vertical-alignment: center;
+                        overflow: elide;
+                    }
+                    if root.f.badge != "" : VerticalLayout {
+                        alignment: center;
+                        Badge { text: root.f.badge; cat: root.f.badge-cat; }
+                    }
+                }
+            }
+            if !root.compact : Small {
+                min-width: 0px;
+                preferred-width: 0px;
+                horizontal-stretch: 2;
+                text: root.f.note;
+            }
+        }
+        if root.compact && root.f.note != "" : HorizontalLayout {
+            padding-left: root.label-w + 10px;
+            Small { text: root.f.note; }
+        }
+    }
+}
+
+component ObjectBody inherits Rectangle {
+    in property <bool> narrow;
+    in property <bool> compact;
+    property <length> row-h: root.compact ? 42px : 28px;
+    function move-to(row: int) {
+        if ContentView.fields.length == 0 { return; }
+        ContentView.current-field = clamp(row, 0, ContentView.fields.length - 1);
+        if ContentView.current-field * root.row-h < -list.content-y {
+            list.content-y = -ContentView.current-field * root.row-h;
+        } else if (ContentView.current-field + 1) * root.row-h > -list.content-y + list.visible-height {
+            list.content-y = -((ContentView.current-field + 1) * root.row-h - list.visible-height);
+        }
+        ContentView.field-clicked(ContentView.current-field);
+    }
+    VerticalLayout {
+        Rectangle {
+            height: 58px;
+            HorizontalLayout {
+                padding-left: root.narrow ? 4px : 16px;
+                padding-right: 16px;
+                spacing: 8px;
+                if root.narrow : TextButton {
+                    y: 15px;
+                    glyph: Glyph.back;
+                    text: "List";
+                    clicked => { ContentView.step = 1; }
+                }
+                VerticalLayout {
+                    horizontal-stretch: 1;
+                    alignment: center;
+                    spacing: 2px;
+                    Text {
+                        text: ContentView.title;
+                        color: ContentView.title-game-name ? Theme.text : Theme.muted;
+                        font-size: Theme.title;
+                        font-weight: 600;
+                        overflow: elide;
+                    }
+                    Small { text: ContentView.subtitle; }
+                }
+            }
+            Rectangle { y: parent.height - 1px; height: 1px; background: Theme.hairline; }
+        }
+        keys := FocusScope {
+            vertical-stretch: 1;
+            key-pressed(e) => {
+                if e.text == Key.UpArrow { root.move-to(ContentView.current-field - 1); return accept; }
+                if e.text == Key.DownArrow { root.move-to(ContentView.current-field + 1); return accept; }
+                if e.text == Key.Home { root.move-to(0); return accept; }
+                if e.text == Key.End { root.move-to(ContentView.fields.length - 1); return accept; }
+                if e.text == Key.Return { ContentView.field-open(ContentView.current-field); return accept; }
+                reject
+            }
+            list := ListView {
+                vertical-scrollbar-policy: always-off;
+                horizontal-scrollbar-policy: always-off;
+                accessible-label: "Fields";
+                content-y <=> ContentView.field-y;
+                for item[i] in ContentView.fields : Rectangle {
+                    height: root.row-h;
+                    background: item.kind == 0 ? transparent
+                              : i == ContentView.current-field ? Theme.selected : touch.has-hover ? Theme.hover : transparent;
+                    accessible-role: list-item;
+                    accessible-label: item.label + (item.value == "" ? "" : ": " + item.value) + (item.badge == "" ? "" : ", " + item.badge) + (item.note == "" ? "" : ", " + item.note);
+                    accessible-item-selected: i == ContentView.current-field;
+                    accessible-item-index: i;
+                    accessible-action-default => { ContentView.field-open(i); }
+                    touch := TouchArea {
+                        clicked => {
+                            keys.focus();
+                            ContentView.current-field = i;
+                            ContentView.field-clicked(i);
+                        }
+                        double-clicked => { ContentView.field-open(i); }
+                    }
+                    if item.kind == 0 : Text {
+                        x: 16px;
+                        width: parent.width - 32px;
+                        height: parent.height;
+                        text: item.label;
+                        color: Theme.text;
+                        font-size: Theme.small;
+                        font-weight: 600;
+                        vertical-alignment: root.compact ? center : bottom;
+                        overflow: elide;
+                    }
+                    if item.kind != 0 : FieldRow {
+                        f: item;
+                        compact: root.compact;
+                        open => {
+                            ContentView.current-field = i;
+                            ContentView.field-open(i);
+                        }
+                    }
+                }
+            }
+            ScrollThumb {
+                x: parent.width - self.width - 1px;
+                height: parent.height;
+                content-y <=> list.content-y;
+                content-height: list.content-height;
+                visible-height: list.visible-height;
+            }
+        }
+        // The picked row in full: a long text is cut in the list.
+        if ContentView.picked != "" || ContentView.status != "" : Rectangle {
+            height: 48px;
+            background: Theme.panel;
+            Rectangle { y: 0; height: 1px; background: Theme.hairline; }
+            HorizontalLayout {
+                padding-left: 16px;
+                padding-right: 8px;
+                spacing: 8px;
+                Text {
+                    horizontal-stretch: 1;
+                    text: ContentView.status != "" ? ContentView.status : ContentView.picked;
+                    color: ContentView.status != "" ? Theme.warning : Theme.text;
+                    font-size: Theme.small;
+                    vertical-alignment: center;
+                    wrap: word-wrap;
+                    overflow: elide;
+                }
+                if ContentView.picked != "" : TextButton {
+                    y: 10px;
+                    text: "Copy";
+                    tip: "Copy this row";
+                    clicked => { ContentView.copy-picked(); }
+                }
+            }
+        }
+    }
+}
+
+component ObjectDetail inherits Rectangle {
+    in property <bool> narrow;
+    in property <bool> compact;
+    if !ContentView.has-object : Text {
+        x: 24px;
+        width: parent.width - 48px;
+        text: "Pick an object to see what is in it.";
+        color: Theme.muted;
+        font-size: Theme.body;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+        wrap: word-wrap;
+    }
+    if ContentView.has-object : ObjectBody { narrow: root.narrow; compact: root.compact; }
+}
+
+export component ContentCard inherits Rectangle {
+    /// Too little room for three columns. Set by the shell from the body's width, not
+    /// from this card's own, so no layout loop.
+    in property <bool> narrow;
+    /// Three columns, but the fields' is too tight for the notes beside the values.
+    in property <bool> compact;
+    background: Theme.bg;
+    if !ContentView.ready : Text {
+        x: 24px;
+        width: parent.width - 48px;
+        text: ContentView.error != "" ? ContentView.error : "Reading the content files…";
+        color: Theme.muted;
+        font-size: Theme.body;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+        wrap: word-wrap;
+    }
+    if ContentView.ready && !root.narrow : HorizontalLayout {
+        TypeList { width: 212px; }
+        Rectangle { width: 1px; background: Theme.hairline; }
+        ObjectList { width: 300px; }
+        Rectangle { width: 1px; background: Theme.hairline; }
+        ObjectDetail { horizontal-stretch: 1; compact: root.compact; }
+    }
+    if ContentView.ready && root.narrow && ContentView.step == 0 : TypeList { }
+    if ContentView.ready && root.narrow && ContentView.step == 1 : ObjectList { narrow: true; }
+    if ContentView.ready && root.narrow && ContentView.step == 2 : ObjectDetail { narrow: true; compact: true; }
+}

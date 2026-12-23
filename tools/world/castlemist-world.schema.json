@@ -19,6 +19,8 @@
         "fileId": { "type": "integer", "minimum": 0 },
         "bounds": { "description": "parm rect x0, y0, x1, y1 in map space, or null.",
                     "type": ["array", "null"], "items": { "type": "number" }, "minItems": 4, "maxItems": 4 },
+        "name": { "description": "Optional: the map's in-game name in English, from the archive's own text (docs/research/gw2-map-names.md). Left out when the archive has none; never a guess.", "type": "string" },
+        "nameMapId": { "description": "With name: the map id the name belongs to (one map file can serve several maps).", "type": "integer", "minimum": 0 },
         "apiMapIds": { "description": "WP13 (optional): GW2 API map ids: the content objects' dataIds, then the --api-map-id values (one map file can serve several API maps, e.g. story instances).", "type": "array", "items": { "type": "integer", "minimum": 0 } },
         "apiMapIdsFromCli": { "description": "WP13 (optional): the --api-map-id values.", "type": "array", "items": { "type": "integer", "minimum": 0 } },
         "contentObjects": {
@@ -60,7 +62,7 @@
           "additionalProperties": false,
           "required": ["perMetre", "status", "source", "unityScale"],
           "properties": {
-            "perMetre": { "description": "Map units per metre: UNPROVEN, so null.", "type": ["number", "null"] },
+            "perMetre": { "description": "Map units per metre: 39.37 (one map unit is one inch; the game's audio scale, docs/research/gw2-world-frame.md §1.3). null in exports before 2026-12-22, which called it UNPROVEN.", "type": ["number", "null"] },
             "status": { "$ref": "#/$defs/status" },
             "source": { "type": "string" },
             "unityScale": {
@@ -162,8 +164,31 @@
         "chunkSize": { "type": "array", "items": { "type": "number" }, "minItems": 2, "maxItems": 2 },
         "segments": { "type": "integer", "minimum": 0 },
         "region": { "description": "Inclusive chunk rect cx0, cy0, cx1, cy1.", "$ref": "#/$defs/int4" },
+        "groundRepeats": {
+          "description": "Optional (2026-12-22): how often the ground textures repeat across one chunk, for the chunks that do not store the common number. The game reads it per chunk (the terrain material's tiling[1]; docs/research/gw2-world-materials.md §1.6). default: the common number (settings.groundRepeatsPerChunk, 8). chunks [{chunk [cx, cy], repeats (0, 1, 2 or 4; 0 = one texel over the whole chunk; also `default` itself when only the first layer differs), firstLayerRepeats (only when the chunk's first layer repeats differently)}]. Absent: every chunk repeats `default` 8 times, which is also how every export before 2026-12-22 was baked. The baked cell textures already hold the result; importers need not read this.",
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["default", "chunks"],
+          "properties": {
+            "default": { "type": "number", "minimum": 0 },
+            "source": { "type": "string" },
+            "chunks": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["chunk", "repeats"],
+                "properties": {
+                  "chunk": { "type": "array", "items": { "type": "integer", "minimum": 0 }, "minItems": 2, "maxItems": 2 },
+                  "repeats": { "type": "number", "minimum": 0 },
+                  "firstLayerRepeats": { "type": "number", "minimum": 0 }
+                }
+              }
+            }
+          }
+        },
         "holes": {
-          "description": "WP07 (optional): the terrain hole diagnostics. rule / ruleStatus 'UNPROVEN' (tile code 2|3 in a chunk with chunkFlags & 6, docs/research/gw2-terrain-to-unity.md §1.6); read (the rule ran) and why (when not); noise (flagged chunks left solid as noise, R13-1); chunks [{chunk [cx, cy], tiles, chunkFlags, status 'rule-derived-unconfirmed'}]; holeChunks, holeTiles; chunkFlagsHistogram [{flags, chunks}]; tileCodes / tileCodesInFlaggedChunks (tiles per 2-bit code 0..3); transferDefault 'skip' (the terrain-project transfer leaves rule-derived holes out unless confirmed).",
+          "description": "WP07 (optional): the terrain hole diagnostics. rule / ruleStatus 'READ' (a whole chunk with chunkFlags & 6: the client does not draw it (bit 2) and gives it no terrain collider (bit 4), docs/research/gw2-terrain-to-unity.md §1.6; exports before 2026-12-21 say 'UNPROVEN' and cut tile code 2|3 in such a chunk); read (the rule ran) and why (when not); noise (older exports only); chunks [{chunk [cx, cy], tiles, chunkFlags, status 'client-rule'}]; holeChunks, holeTiles; chunkFlagsHistogram [{flags, chunks}]; tileCodes / tileCodesInFlaggedChunks (tiles per 2-bit surface code 0..3, diagnostics); transferDefault 'skip' (the terrain-project transfer leaves map holes out unless told otherwise).",
           "type": "object",
           "additionalProperties": false,
           "required": ["rule", "ruleStatus", "read", "chunks", "holeChunks", "holeTiles", "transferDefault"],
@@ -194,7 +219,7 @@
             "tileCodesInFlaggedChunks": { "type": "array", "items": { "type": "integer", "minimum": 0 }, "minItems": 4, "maxItems": 4 },
             "transferDefault": { "type": "string", "enum": ["skip", "transfer"] },
             "noise": {
-              "description": "R13-1 (optional, present only when non-zero): flagged chunks whose rule mask was judged scattered noise and left solid, decided per chunk (an inference from Comosus, Lion's Arch, Janthir and Spirit Vale, not a known client rule); basis says how.",
+              "description": "Exports before 2026-12-21 only (the old tile rule's R13-1 noise filter); no longer written.",
               "type": "object",
               "additionalProperties": false,
               "required": ["chunks", "tiles"],
@@ -761,7 +786,7 @@
       }
     },
     "audio": {
-      "description": "WP13 (optional): the map's audio. present / version (audi chunk), ambient {daySurface, dayUnderwater, nightSurface, nightUnderwater: {script, source 'audi' | 'contentObject', contentObject, field} or null}, regions [{guid, regionType, overrideMode, sourceDay, ambientDay, sourceNight, ambientNight, interior, exteriorVolume, priority, points, unityPoints, map, unity, orientation, fadeBand, height, radius, flags}], regionTools, deps [{fileId, flags}], scripts {<script>: {sidecar (audio/<script>/<script>_sounds.json, the model sidecar format) or null, sounds, read, depth, musicCue, scriptRefs [{name, script}], handlers [{name, byteCodeBytes}]}}, envTokens [{block, index, name, tokens [{id, name}]}], settings {script, present, playlists, musicConditions} or null, distanceScale, music [{playlist, token, index, when 'day' | 'night' | 'always', resolvedBy 'musicCue' | 'handlerToken' | 'namePair', status, files [{fileId, path (music/<playlist>/<fileId>.<ext>) or null, weight, volume}], initialSilence, intervalSilence, maxPlayLength, fadeIn, fadeOut, volume, iterateMode, flags}], surfaces (surf, report-only) or null, status 'UNPROVEN', note.",
+      "description": "WP13 (optional): the map's audio. present / version (audi chunk), ambient {daySurface, dayUnderwater, nightSurface, nightUnderwater: {script, source 'audi' | 'contentObject', contentObject, field} or null}, regions [{guid, regionType, overrideMode, sourceDay, ambientDay, sourceNight, ambientNight, interior, exteriorVolume, priority, points, unityPoints, map, unity, orientation, fadeBand, height, radius, flags}], regionTools, deps [{fileId, flags}], scripts {<script>: {sidecar (audio/<script>/<script>_sounds.json, the model sidecar format) or null, sounds, read, depth, musicCue, scriptRefs [{name, script}], handlers [{name, byteCodeBytes}]}}, envTokens [{block, index, name, tokens [{id, name, script (the weather sound script of content type 266, 0 when none; only when the content packs were read)}]}], mapSounds (below), settings {script, present, playlists, musicConditions} or null, distanceScale, music [{playlist, token, index, when 'day' | 'night' | 'always', resolvedBy 'musicCue' | 'handlerToken' | 'namePair', status, files [{fileId, path (music/<playlist>/<fileId>.<ext>) or null, weight, volume}], initialSilence, intervalSilence, maxPlayLength, fadeIn, fadeOut, volume, iterateMode, flags}], surfaces (surf, report-only) or null, status 'UNPROVEN', note.",
       "type": ["object", "null"],
       "additionalProperties": false,
       "required": ["present", "ambient", "regions", "scripts", "music", "status"],
@@ -774,6 +799,23 @@
         "deps": { "type": "array", "items": { "type": "object" } },
         "scripts": { "type": "object" },
         "envTokens": { "type": "array", "items": { "type": "object" } },
+        "mapSounds": {
+          "description": "Optional: the prop and weather sounds, or null when none were written. file (audio/map_sounds.json: format 'castlemist-map-sounds', scripts, emitters, weather, counts) or null, emitters (props that play a sound), silentEmitters, scripts, weather, weatherUnknown, files (sound files under audio/map_sounds, each once), filesMissing, bytes, status.",
+          "type": ["object", "null"],
+          "required": ["file", "emitters", "files", "status"],
+          "properties": {
+            "file": { "type": ["string", "null"] },
+            "emitters": { "$ref": "#/$defs/count" },
+            "silentEmitters": { "$ref": "#/$defs/count" },
+            "scripts": { "$ref": "#/$defs/count" },
+            "weather": { "$ref": "#/$defs/count" },
+            "weatherUnknown": { "$ref": "#/$defs/count" },
+            "files": { "$ref": "#/$defs/count" },
+            "filesMissing": { "$ref": "#/$defs/count" },
+            "bytes": { "$ref": "#/$defs/count" },
+            "status": { "type": "string" }
+          }
+        },
         "settings": { "type": ["object", "null"] },
         "distanceScale": { "type": "number" },
         "music": { "type": "array", "items": { "type": "object" } },
@@ -781,6 +823,16 @@
         "status": { "type": "string" },
         "note": { "type": "string" }
       }
+    },
+    "missingTextureCount": { "description": "Optional, with missingTextures: how many.", "$ref": "#/$defs/count" },
+    "missingTextureSummary": {
+      "description": "Optional, with missingTextures: one line saying how many are missing, and why.",
+      "type": "string"
+    },
+    "missingTextures": {
+      "description": "Optional: textures a material names that could not be written, one entry each: modelFileId, material, materialIndex, role, fileId (null when the material names no file), reason.",
+      "type": "array",
+      "items": { "type": "object" }
     },
     "decals": {
       "description": "WP13 (optional; only with a dcal chunk): version, count (decals in the chunk), written (nodes in cell glbs, listed in cells[].decals), storedMeshes, extentsBoxes, outsideCells, propIdsMatched / propIdsUnmatched (propIds found / not found among the prp2 guids), status 'UNPROVEN', note.",
@@ -1065,6 +1117,8 @@
         "id": { "description": "c<cx0>_<cy0>_<w>x<h> or c_all.", "type": "string" },
         "chunks": { "description": "Inclusive chunk rect cx0, cy0, cx1, cy1; null for c_all.",
                     "type": ["array", "null"], "items": { "type": "integer" }, "minItems": 4, "maxItems": 4 },
+        "terrain": { "description": "Optional (2026-12-21): false when every chunk of the cell is a hole (terrain.holes), so the cell's glb has no Terrain node.",
+                     "type": "boolean" },
         "rect": { "$ref": "#/$defs/vec4" },
         "origin": { "description": "Rect centre, z 0: the Cell node's translation (map space).", "$ref": "#/$defs/vec3" },
         "glb": { "type": "string" },
@@ -1132,7 +1186,7 @@
         "holes": { "description": "Every quad not drawn: padding past the chunk grid and the map's own hole tiles (black).", "type": ["string", "null"] },
         "paddingTiles": { "description": "WP07 (optional): quads of this tile past the map's chunk grid.", "type": "integer", "minimum": 0 },
         "mapHoles": {
-          "description": "WP07 (optional): the map's own hole tiles in this tile, without padding: png (terrain/<tile>_maphole.png, black = map hole, row 0 north), tiles, chunks [{chunk [cx, cy], tiles, chunkFlags}], rule 'UNPROVEN', status 'rule-derived-unconfirmed'; null when none.",
+          "description": "WP07 (optional): the map's own hole tiles in this tile, without padding: png (terrain/<tile>_maphole.png, black = map hole, row 0 north), tiles, chunks [{chunk [cx, cy], tiles, chunkFlags}], rule 'READ', status 'client-rule' (older exports: 'UNPROVEN', 'rule-derived-unconfirmed'); null when none.",
           "type": ["object", "null"],
           "additionalProperties": false,
           "required": ["png", "tiles", "chunks", "rule", "status"],

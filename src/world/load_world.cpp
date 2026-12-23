@@ -448,10 +448,6 @@ WorldScene load_world(Gw2Dat& dat, uint32_t mapFileId, const nlohmann::json& tpl
     for (std::string& line : absent_chunk_warnings(chunks)) w.warnings.push_back(std::move(line));
     for (std::string& line : unread_chunk_warnings(chunks)) w.warnings.push_back(std::move(line));
 
-    w.warnings.push_back(
-        "units: map units per metre are UNPROVEN; coordinates are kept as stored (nothing in the template "
-        "names a unit; proof: the code that writes fAvatarPosition into the MumbleLink view with its factor, "
-        "or a measured in-game distance; note §1.3)");
     return w;
 }
 

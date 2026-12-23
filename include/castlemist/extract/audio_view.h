@@ -27,14 +27,17 @@
 ///     name of a sound of the script, at such a place). A handler is linked to the
 ///     sounds of its script whose name occurs that way, and the link is UNPROVEN:
 ///     what the code does with the name was not read from the client.
-///   - What a marker's `type`, a sound's `flags` and the mode bytes mean is UNPROVEN;
-///     they are shown as stored.
+///   - What a marker's `type` and a sound's `flags` mean is UNPROVEN; they are shown as
+///     stored. The mode bytes have names where ArenaNet's audio tool shows one
+///     (ScriptEnum: each name says whether it is proven or a guess; 2026-12-22).
 
 #pragma once
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include <nlohmann/json_fwd.hpp>
@@ -137,11 +140,62 @@ SoundFileInfo read_sound_file(const uint8_t* data, size_t size, std::vector<uint
 
 // ------------------------------------------------------- sound script (AMSP) --
 
+/// A stored number with the name Castlemist shows for it. `guess` true: the name is a
+/// GUESS (the value is common and the tool shows that label, but no file ties the two);
+/// false: the name was read off ArenaNet's audio tool next to this exact stored value
+/// (script 84846, the "sails" / "fabric" script of the tool's screenshots). `text` is
+/// never empty: a value with no name reads as its number.
+struct ScriptEnum {
+    int value = 0;
+    std::string text;
+    bool guess = true;
+    bool named = false;   ///< `text` is a name, not just the number
+};
+/// @name The enum fields of a sound, by name
+/// What the full scan of 21,201 scripts (2026-12-22) found, and what is proven, is in
+/// docs/research/gw2-sound-scripts.md.
+/// @{
+ScriptEnum script_loop_mode(int v);          ///< 0 "No looping", 1 "Looping" (0 is a guess: the shipped files and the tool's picture disagree)
+ScriptEnum script_position_mode(int v);      ///< 0 "World relative" (proven); 1, 2 guesses
+ScriptEnum script_channel_priority(int v);   ///< 2 "Normal priority" (proven); 0, 1, 3, 4 guesses
+ScriptEnum script_param_type(int v);         ///< 0 "Simple", 1 "Randomized", 2 "Envelope" (all proven)
+ScriptEnum script_envelope_input(int v);     ///< 1 "Target distance" (proven); the rest guesses
+ScriptEnum script_bias(int v);               ///< 0..4: no names known, every one a guess
+/// @}
+
+/// RangeData: Min, Max and the tool's "Bias" (the byte the template names `min` again).
+struct ScriptRange {
+    float lo = 0.0f, hi = 0.0f;
+    int bias = 0;
+    bool set() const { return lo != 0.0f || hi != 0.0f; }
+};
+
+/// An envelope: output over input, as stored.
+struct ScriptEnvelope {
+    int inputType = 0;
+    std::string input;          ///< the named value that drives it ("timeofday"); "" = none
+    float inputScale = 1.0f, inputOffset = 0.0f, outputScale = 1.0f, outputOffset = 0.0f;
+    std::vector<std::pair<float, float>> points;   ///< (offset, value)
+    bool legacy = false;        ///< read from the pre-version-30 fields (a guess that they mean the same)
+};
+
 /// A parameter the engine may fix, draw at random or drive by an envelope.
 struct ScriptParam {
     int type = 0;            ///< 0 a value, 1 random between lo and hi, 2 an envelope; as stored
     float lo = 0.0f, hi = 0.0f;
     int points = 0;          ///< envelope points
+    float value = 0.0f;      ///< the stored `value` (type 0)
+    int bias = 0;            ///< the random value range's Bias
+    ScriptRange time;        ///< the random time range ("Time Min / Max", seconds) and its Bias
+    bool random = false;     ///< the random block is stored (whatever `type` says)
+    bool envelope = false;   ///< the envelope block is stored
+    ScriptEnvelope env;
+};
+
+/// One curve of a sound's attenuation block, by its template name ("lowPass").
+struct ScriptCurve {
+    std::string name;
+    ScriptParam param;
 };
 
 struct ScriptFile {
@@ -168,6 +222,21 @@ struct ScriptSound {
     uint32_t loopCount = 1, flags = 0;
     int loopMode = 0, playbackMode = 0, fileIterateMode = 0;
     std::vector<ScriptField> fields;   ///< every scalar field of the MetaSoundData
+    // ---- 2026-12-22: the fields skipped before, as stored ----
+    uint64_t bone = 0;                 ///< offsetBone: a skeleton name, lower case; 0 = none
+    std::string boneLabel;             ///< "mouth", "spine03"
+    int positionMode = 0, channelPriority = 0, channelMode = 0;
+    uint32_t channelMax = 0;
+    float channelFadeIn = 0.0f, channelFadeOut = 0.0f;
+    float positionOffset[3] = {0.0f, 0.0f, 0.0f};
+    ScriptRange positionAngle, positionRange;   ///< "Offset Angle" (degrees), "Offset Range"
+    ScriptRange startOffset;                    ///< seconds into the file
+    ScriptRange playLength, replayDelay, initialDelay, repeatCount, repeatTime;
+    int repeatTimeFrom = 0;
+    ScriptParam pan;
+    float doppler = 0.0f;
+    std::vector<ScriptCurve> curves;   ///< the attenuation curves the file's version has; empty without attenuation
+    std::string endCueLabel;
 };
 
 struct ScriptMarker {
@@ -189,7 +258,8 @@ struct ScriptHandler {
     std::string label;
     uint32_t flags = 0;
     std::vector<uint8_t> code;   ///< the byteCode, not decoded
-    /// Sounds of this script whose name occurs in `code` as a token literal. UNPROVEN.
+    /// Sounds of this script whose name occurs in `code` as a token literal, or as two
+    /// literals joined ("l" + "footlgsnd"). UNPROVEN.
     std::vector<int> sounds;
 };
 
@@ -215,6 +285,86 @@ struct ScriptPlaylist {
     int iterateMode = 0;
 };
 
+// ---------------------------------------------------------- shared scripts --
+
+struct SoundScriptView;
+/// True for the name a script gives the script it shares with others of its kind:
+/// "rootanims", "rootanim", "root", "catroot": the word "root" first or last. 1,431 of
+/// 21,201 scripts have such a reference, and every one names a sound script
+/// (docs/research/gw2-sound-scripts.md, "Shared scripts").
+bool script_shared_name(const std::string& refName);
+/// The references of @p script to shared scripts, in its order, each file once.
+std::vector<ScriptReference> script_shared_refs(const SoundScriptView& script);
+
+// --------------------------------------------------------------- footsteps --
+//
+// A script picks its step sound by the ground. Two ways of naming are in the archive
+// (docs/research/gw2-sound-scripts.md, "Footsteps"):
+//
+//   - a creature's own script: handlers `foot<size><ground>` ("footlgsnd"), each playing
+//     the sound `l` + its name for the player's own character and `n` + its name for
+//     everyone else;
+//     (the `l` / `n` can be missing, an `f` / `r` can follow the size, and a two-digit
+//     number can end the name: "footsmsnd", "lfootlgfwad", "lfootlgwad01");
+//   - the shared footstep script (file 13211): sounds `<ground><foot><action>`
+//     ("sndhdwkhl": sand, foot type "hd", walk, heel) and `<ground>slide`.
+//
+// The model below is read off the sounds' names. The names of the grounds are plain
+// where the word is sure and the raw word where it is not.
+
+/// A word of a step name with what it means. `sure` false: `name` is the raw word.
+struct ScriptWord {
+    std::string word;   ///< "snd"
+    std::string name;   ///< "Sand"; the word itself when not sure
+    bool sure = false;
+};
+/// A ground word ("snd", "wdh") or a terrain word ("sand01") by name.
+ScriptWord script_ground(const std::string& word);
+/// A step size: "sm" Small, "md" Medium, "lg" Large.
+ScriptWord script_step_size(const std::string& word);
+/// A step action: "wkhl" Walk, heel; "rnto" Run, toe; "jump", "land", "slide".
+ScriptWord script_step_action(const std::string& word);
+
+/// One step sound: a sound of the script and what its name says of it.
+struct ScriptStep {
+    int sound = -1;        ///< index into the script's sounds
+    std::string ground;    ///< "snd"
+    std::string size;      ///< "sm", "md", "lg"; "" when the name has none
+    std::string part;      ///< "f" or "r" after the size ("lfootlgfwad"), raw: front / rear is a guess; "" when none
+    std::string foot;      ///< the foot type word, "hd", "pw"; "" when the name has none
+    std::string action;    ///< "wkhl", "slide"; "" when the name has none
+    char who = 0;          ///< 'l' the player's own character, 'n' everyone else, 0 not said
+    int handler = -1;      ///< the `foot<size><ground>` handler of this script, or -1
+};
+/// A line of a handler's terrain table: the map's terrain word and the ground it picks.
+struct ScriptTerrain {
+    std::string terrain;   ///< "sand01", "stn"; "" = no terrain
+    std::string ground;    ///< "snd"
+};
+struct ScriptFootsteps {
+    std::vector<std::string> grounds;   ///< the ground words that have a step, in the script's order
+    std::vector<std::string> sizes, feet, actions;
+    std::vector<ScriptStep> steps;      ///< in the script's order
+    /// Terrain word to ground, read from the handlers' byte code by a fixed byte pattern.
+    /// UNPROVEN: the byte code is not decoded.
+    std::vector<ScriptTerrain> terrain;
+    /// The script's own properties that pick a step: "" when it has none.
+    std::string footType, surfaceType, armorType, sizeType, materialType, blingType;
+    bool empty() const { return steps.empty(); }
+};
+/// The step sounds among @p soundNames (a script's sound names, by index).
+ScriptFootsteps script_footsteps(const std::vector<std::string>& soundNames);
+/// Adds the terrain lines of a handler's byte code to @p out (none twice, at most 64).
+/// Reads only the fixed pattern "terrain equals word, then ground is word"; any other
+/// code adds nothing. Never reads outside @p code.
+void script_terrain_lines(const std::vector<uint8_t>& code, std::vector<ScriptTerrain>& out);
+/// The step to play on @p ground: index into `steps`, or -1. Of the steps on that
+/// ground it takes the one that fits best: @p size / @p foot / @p action when given
+/// ("" = any), else the script's own foot type, the player's own sound before the
+/// others', a walk before the rest.
+int script_step_for(const ScriptFootsteps& steps, const std::string& ground, const std::string& size = std::string(),
+                    const std::string& foot = std::string(), const std::string& action = std::string());
+
 struct SoundScriptView {
     bool ok = false;
     std::string error;
@@ -227,6 +377,7 @@ struct SoundScriptView {
     std::vector<ScriptHandler> handlers;
     std::vector<ScriptReference> references;
     std::vector<ScriptProperty> properties;
+    ScriptFootsteps footsteps;             ///< its step sounds by ground; empty() when it has none
     std::vector<ScriptField> fields;       ///< the script's own fields (ScriptFileData)
     bool audioSettings = false;            ///< it carries the global audio settings
     std::vector<ScriptField> settings;     ///< their own fields (AudioSettingsData)
@@ -241,6 +392,18 @@ struct SoundScriptView {
 /// Reads the AMSP chunk of @p bytes with struct template @p tpl. `ok` false with
 /// `error` when it is no sound script or the template has no layout for its version.
 SoundScriptView read_sound_script(const std::vector<uint8_t>& bytes, const nlohmann::json& tpl);
+
+/// A shared script a script gets to, read.
+struct SharedSoundScript {
+    ScriptReference from;          ///< the reference that names it: label and file
+    std::vector<uint8_t> bytes;
+    SoundScriptView view;          ///< ok
+};
+/// @brief The shared scripts of @p own (@p ownBytes): those it names, then those they name
+///        (110 scripts have a chain of two or three), each file once and never @p own itself.
+/// @param read decompressed bytes by fileId; empty or a throw = left out.
+std::vector<SharedSoundScript> read_shared_scripts(const SoundScriptView& own, const std::vector<uint8_t>& ownBytes,
+                                                   const std::function<std::vector<uint8_t>(uint32_t)>& read, const nlohmann::json& tpl);
 
 /// A token64 as the engine prints it (castlemist::model::labelName64), "" for 0.
 std::string script_token_label(uint64_t token);

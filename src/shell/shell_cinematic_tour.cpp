@@ -43,6 +43,9 @@ public:
         log << std::unitbuf;
         app.cinematic->set_muted(true);
         log << "playback muted (the samples are zeroed before they reach the device)\n";
+        // The tour switches to the movie and back: none of that is the user's choice.
+        cm::set_cinematic_movie_store({});
+        log << "the Movie choice is kept in memory only (the saved one is not read or written)\n";
         fit_on_screen();
         wait_until([this] { return app.cat && app.cat->indexed && !app.list_busy; },
                    [this] {
@@ -221,7 +224,8 @@ private:
                 const auto& lines = app.cinematic->line_rows();
                 log << "  dialogue: " << lines.size() << " lines\n";
                 for (size_t i = 0; i < lines.size() && i < 40; ++i)
-                    log << "    " << lines[i].time << " | " << lines[i].style << " | " << lines[i].voice << " | " << lines[i].text << "\n";
+                    log << "    " << lines[i].time << " | " << lines[i].style << " | " << lines[i].voice << " | " << (lines[i].speaker.empty() ? "-" : lines[i].speaker)
+                        << " | " << lines[i].text << "\n";
                 int play = -1;
                 for (size_t i = 0; i < lines.size(); ++i)
                     if (lines[i].playable) {

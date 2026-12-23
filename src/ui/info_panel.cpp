@@ -141,6 +141,14 @@ void append_image_info(std::wstring& text, const ExtractedEntry& entry) {
 }
 
 void append_model_info(std::wstring& text, const ExtractedEntry& entry) {
+    if (entry.collision) {
+        // A model's collision file: the file's own facts, not the drawn stand-in's.
+        text += L"\r\n--- Model collision ---\r\n";
+        for (const auto& f : castlemist::extract::collision_facts(entry.collision->data))
+            text += std::wstring(f.name.begin(), f.name.end()) + L": " + std::wstring(f.value.begin(), f.value.end()) + L"\r\n";
+        text += L"Sizes are in the model's units: a stored point (x, y, z) is drawn at (32x, 32y, -32z).\r\n";
+        return;
+    }
     if (!entry.model) {
         text += L"\r\n--- Model ---\r\n"
                 L"Detected a .modl packfile, but no struct template is loaded.\r\n"
@@ -160,6 +168,23 @@ void append_model_info(std::wstring& text, const ExtractedEntry& entry) {
              L"Bounding radius: %.2f\r\n",
              m.meshes.size(), m.materials.size(), m.textures.size(), m.totalVerts, m.totalTris, m.radius);
     text += buf;
+
+    // Its sounds: the script's own, then each shared script's (shell::parse_info links both).
+    for (size_t i = 0; i < m.soundGroups.size(); ++i) {
+        const ModelSoundGroup& g = m.soundGroups[i];
+        text += i == 0 ? L"\r\n--- Sounds ---\r\nSound script: " : L"\r\n--- Shared sounds ---\r\nAlso uses the shared script: ";
+        if (!g.name.empty()) text += castlemist::core::from_ascii(g.name) + L", ";
+        text += L"file " + std::to_wstring(g.fileId) + L", ";
+        text += g.sounds.empty() ? std::wstring(L"no sounds of its own")
+                                 : std::to_wstring(g.sounds.size()) + (g.sounds.size() == 1 ? L" sound" : L" sounds");
+        text += L"\r\n";
+        constexpr size_t kNames = 40;
+        std::wstring names;
+        for (size_t k = 0; k < g.sounds.size() && k < kNames; ++k)
+            names += (k ? L", " : L"") + castlemist::core::from_ascii(g.sounds[k].empty() ? std::string("(no name)") : g.sounds[k]);
+        if (g.sounds.size() > kNames) names += L" and " + std::to_wstring(g.sounds.size() - kNames) + L" more";
+        if (!names.empty()) text += L"    " + names + L"\r\n";
+    }
 
     // Skeleton (bind pose) + embedded-animation summary.
     text += L"\r\n--- Skeleton / Animation ---\r\n";

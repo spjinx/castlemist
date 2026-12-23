@@ -6,10 +6,14 @@
 #include <algorithm>
 #include <cctype>
 #include <cstring>
+#include <filesystem>
+#include <memory>
+#include <mutex>
 #include <unordered_map>
 
 #include "castlemist/core/bytes.h"
 #include "castlemist/extract/content_names.h"
+#include "castlemist/format/content_objects.h"
 
 #include <set>
 #include "castlemist/core/packfile.h"
@@ -23,11 +27,11 @@ namespace castlemist::extract {
 // asset, so we parse the header into a readable summary + a sample of the codenames.
 std::wstring parse_cntc_summary(const std::vector<uint8_t>& d) {
     if (d.size() < 12 || d[0] != 'P' || d[1] != 'F' || std::memcmp(d.data() + 8, "cntc", 4) != 0) return {};
-    auto rd16 = [&](size_t p) -> uint32_t { return (p + 2 <= d.size()) ? (uint32_t)(d[p] | (d[p + 1] << 8)) : 0; };
+    auto rd16 = [&](size_t p) -> uint32_t { return (d.size() >= 2 && p <= d.size() - 2) ? (uint32_t)(d[p] | (d[p + 1] << 8)) : 0; };
     auto rd32 = [&](size_t p) -> uint32_t {
-        return (p + 4 <= d.size()) ? (d[p] | (d[p + 1] << 8) | (d[p + 2] << 16) | ((uint32_t)d[p + 3] << 24)) : 0;
+        return (d.size() >= 4 && p <= d.size() - 4) ? (d[p] | (d[p + 1] << 8) | (d[p + 2] << 16) | ((uint32_t)d[p + 3] << 24)) : 0;
     };
-    auto rd64 = [&](size_t p) -> int64_t { if (p + 8 > d.size()) return 0; int64_t v = 0; std::memcpy(&v, d.data() + p, 8); return v; };
+    auto rd64 = [&](size_t p) -> int64_t { if (d.size() < 8 || p > d.size() - 8) return 0; int64_t v = 0; std::memcpy(&v, d.data() + p, 8); return v; };
     // Locate the Main chunk.
     size_t pos = rd16(6);
     while (pos + 16 <= d.size() && std::memcmp(d.data() + pos, "Main", 4) != 0) {
@@ -126,7 +130,7 @@ std::wstring parse_cntc_summary(const std::vector<uint8_t>& d) {
             if (rel == 0) continue;
             size_t sp = (size_t)(ep + rel);
             std::wstring name;
-            for (size_t q = sp; q + 2 <= d.size() && name.size() < 120; q += 2) {
+            for (size_t q = sp; q < d.size() && q + 2 <= d.size() && name.size() < 120; q += 2) {
                 wchar_t ch = (wchar_t)(d[q] | (d[q + 1] << 8)); if (!ch) break; name += ch;
             }
             s += L"  " + name + L"\r\n";
@@ -135,18 +139,53 @@ std::wstring parse_cntc_summary(const std::vector<uint8_t>& d) {
     return s;
 }
 
-// Collect the unique external asset fileIds a cntc content blob references. Each
-// `fileIndices` fixup {u32 relocOffset} marks a spot in the content byte-array that
-// holds a raw fileId (verified: they resolve to textures/models). Returns up to `cap`
-// unique ids.
-std::vector<uint32_t> cntc_referenced_asset_ids(const std::vector<uint8_t>& d, size_t cap) {
+// Every file slot of a content object holds an INDEX into the one fileRefs table, which
+// only the root pack carries (format/content_map.cpp measured it: read as file ids the
+// slots are a random mix, through the table every skin's first slot is a model). The
+// table of @p pack itself when it has one, else the archive's root pack's, read once per
+// archive file and kept. Empty when neither is there.
+std::shared_ptr<const std::vector<uint32_t>> cntc_shared_file_refs(const std::vector<uint8_t>& pack,
+                                                                   const std::string& dat_path) {
+    using Refs = std::vector<uint32_t>;
+    static const auto none = std::make_shared<const Refs>();
+    if (auto own = cschema::parse_content_file_refs(pack); own && !own->empty())
+        return std::make_shared<const Refs>(std::move(*own));
+    if (dat_path.empty()) return none;
+    static std::mutex mutex;
+    static std::string cached_for;
+    static std::shared_ptr<const Refs> cached;
+    // The archive may be patched in place under the same path.
+    std::error_code ec;
+    const std::filesystem::path file(dat_path);
+    const auto bytes = std::filesystem::file_size(file, ec);
+    const auto written = std::filesystem::last_write_time(file, ec).time_since_epoch().count();
+    const std::string key = dat_path + "|" + std::to_string(bytes) + "|" + std::to_string(written);
+    std::lock_guard<std::mutex> lock(mutex);
+    if (cached && key == cached_for) return cached;
+    // A failure is kept too: trying again reads the whole archive table for nothing.
+    cached = none;
+    cached_for = key;
+    try {
+        Gw2Dat dat;
+        load_dat_file(dat, dat_path);
+        auto refs = cschema::parse_content_file_refs(load_modl_bytes_by_fileid(dat, cschema::CONTENT_ROOT_FILE_ID));
+        if (refs) cached = std::make_shared<const Refs>(std::move(*refs));
+    } catch (const std::exception&) {
+    }
+    return cached;
+}
+
+// The unique files a cntc content blob references, at most `cap`: each `fileIndices`
+// fixup {u32 relocOffset} marks a slot, resolved through @p file_refs (above).
+std::vector<uint32_t> cntc_referenced_asset_ids(const std::vector<uint8_t>& d, size_t cap,
+                                                const std::vector<uint32_t>& file_refs) {
     std::vector<uint32_t> out;
     if (d.size() < 12 || std::memcmp(d.data() + 8, "cntc", 4) != 0) return out;
-    auto rd16 = [&](size_t p) -> uint32_t { return (p + 2 <= d.size()) ? (uint32_t)(d[p] | (d[p + 1] << 8)) : 0; };
+    auto rd16 = [&](size_t p) -> uint32_t { return (d.size() >= 2 && p <= d.size() - 2) ? (uint32_t)(d[p] | (d[p + 1] << 8)) : 0; };
     auto rd32 = [&](size_t p) -> uint32_t {
-        return (p + 4 <= d.size()) ? (d[p] | (d[p + 1] << 8) | (d[p + 2] << 16) | ((uint32_t)d[p + 3] << 24)) : 0;
+        return (d.size() >= 4 && p <= d.size() - 4) ? (d[p] | (d[p + 1] << 8) | (d[p + 2] << 16) | ((uint32_t)d[p + 3] << 24)) : 0;
     };
-    auto rd64 = [&](size_t p) -> int64_t { if (p + 8 > d.size()) return 0; int64_t v = 0; std::memcpy(&v, d.data() + p, 8); return v; };
+    auto rd64 = [&](size_t p) -> int64_t { if (d.size() < 8 || p > d.size() - 8) return 0; int64_t v = 0; std::memcpy(&v, d.data() + p, 8); return v; };
     size_t pos = rd16(6);
     while (pos + 16 <= d.size() && std::memcmp(d.data() + pos, "Main", 4) != 0) {
         uint32_t csz = rd32(pos + 4); size_t next = pos + 8 + csz; if (next <= pos) return out; pos = next;
@@ -155,13 +194,15 @@ std::vector<uint32_t> cntc_referenced_asset_ids(const std::vector<uint8_t>& d, s
     size_t base = pos + 16;
     auto arr = [&](int i, size_t& off) { size_t p = base + 4 + (size_t)i * 12; off = (size_t)((p + 4) + rd64(p + 4)); return rd32(p); };
     size_t fidxOff, contentOff;
-    uint32_t fidxCount = arr(6, fidxOff);  // fileIndices
+    const uint32_t fidxCount = static_cast<uint32_t>(std::min<size_t>(arr(6, fidxOff), d.size() / 4));  // fileIndices
     arr(10, contentOff);                   // content byte-array start
     std::set<uint32_t> seen;
     for (uint32_t i = 0; i < fidxCount && out.size() < cap; ++i) {
         uint32_t reloc = rd32(fidxOff + (size_t)i * 4);
-        uint32_t fid = rd32(contentOff + reloc);
-        if (fid > 40000 && fid < 0xFFFFFF && seen.insert(fid).second) out.push_back(fid);
+        if (contentOff > d.size() || contentOff + reloc + 4 > d.size()) continue;
+        const uint32_t index = rd32(contentOff + reloc);
+        const uint32_t fid = index < file_refs.size() ? file_refs[index] : 0;
+        if (fid && seen.insert(fid).second) out.push_back(fid);
     }
     return out;
 }
@@ -170,18 +211,23 @@ std::vector<uint32_t> cntc_referenced_asset_ids(const std::vector<uint8_t>& d, s
 // Parse a cntc content blob into its content OBJECTS (item/skin/outfit/...) with
 // the asset fileIds each references, for the master->child content browser. Same
 // layout as cntc_referenced_asset_ids: indexEntries (offset@+4) -> objects, each
-// with contentType@+16, id@+20, and fileIndices relocs inside [o,next) as assets.
+// with contentType@+16, id@+20, and fileIndices relocs inside [o,next) as assets,
+// resolved through @p file_refs.
+// The code name is NOT found that way: it comes from the object's name field, through
+// the one reader in format/content_objects.cpp, because the name's slot can lie after
+// another object. Only one pack is at hand here, so the reader's untyped rule is used.
 // Only objects with >=1 asset are returned, sorted by (type, id) so the master
 // list groups by kind. Capped at `cap` objects.
-std::vector<ContentObject> parse_cntc_objects(const std::vector<uint8_t>& d, size_t cap) {
+std::vector<ContentObject> parse_cntc_objects(const std::vector<uint8_t>& d, size_t cap,
+                                              const std::vector<uint32_t>& file_refs) {
     std::vector<ContentObject> out;
     const size_t n = d.size();
     if (n < 16 || std::memcmp(d.data() + 8, "cntc", 4) != 0) return out;
-    auto rd16 = [&](size_t p) -> uint32_t { return (p + 2 <= n) ? (uint32_t)(d[p] | (d[p + 1] << 8)) : 0; };
+    auto rd16 = [&](size_t p) -> uint32_t { return (n >= 2 && p <= n - 2) ? (uint32_t)(d[p] | (d[p + 1] << 8)) : 0; };
     auto rd32 = [&](size_t p) -> uint32_t {
-        return (p + 4 <= n) ? (d[p] | (d[p + 1] << 8) | (d[p + 2] << 16) | ((uint32_t)d[p + 3] << 24)) : 0;
+        return (n >= 4 && p <= n - 4) ? (d[p] | (d[p + 1] << 8) | (d[p + 2] << 16) | ((uint32_t)d[p + 3] << 24)) : 0;
     };
-    auto rd64 = [&](size_t p) -> int64_t { if (p + 8 > n) return 0; int64_t v; std::memcpy(&v, d.data() + p, 8); return v; };
+    auto rd64 = [&](size_t p) -> int64_t { if (n < 8 || p > n - 8) return 0; int64_t v; std::memcpy(&v, d.data() + p, 8); return v; };
     size_t pos = rd16(6);
     while (pos + 8 <= n && std::memcmp(d.data() + pos, "Main", 4) != 0) {
         size_t next = pos + 8 + rd32(pos + 4);
@@ -199,6 +245,13 @@ std::vector<ContentObject> parse_cntc_objects(const std::vector<uint8_t>& d, siz
     uint32_t ieCnt = arr(3, ieOff), fiCnt = arr(6, fiOff), siCnt = arr(7, siOff),
              stCnt = arr(9, stOff), cCnt = arr(10, cOff);
     if (!ieCnt || !cCnt || cOff >= n) return out;
+    // A damaged count must not size the arrays below: no more entries than bytes for them.
+    auto fits = [&](uint32_t count, size_t off, size_t each) {
+        return off >= n ? 0u : static_cast<uint32_t>(std::min<size_t>(count, (n - off) / each));
+    };
+    ieCnt = fits(ieCnt, ieOff, 16);
+    fiCnt = fits(fiCnt, fiOff, 4);
+    siCnt = fits(siCnt, siOff, 4);
 
     // PackContentIndexEntry (16 bytes), field order confirmed against the client's
     // own reflection table + value distribution over all 32549 entries of a live
@@ -206,18 +259,19 @@ std::vector<ContentObject> parse_cntc_objects(const std::vector<uint8_t>& d, siz
     // NOT at content+16 (that offset only coincidentally agrees for some objects --
     // 6573 distinct values there vs 103 clean type values here, with 35=Item and
     // 64=Skill dominating exactly as expected).
-    struct IE { uint32_t off, type; };
+    struct IE { uint32_t off, type, row; };
     std::vector<IE> ies;
     ies.reserve(ieCnt);
     for (uint32_t i = 0; i < ieCnt; ++i) {
         size_t e = ieOff + (size_t)i * 16;
-        ies.push_back({rd32(e + 4), rd32(e)});
+        ies.push_back({rd32(e + 4), rd32(e), i});
     }
-    std::sort(ies.begin(), ies.end(), [](const IE& a, const IE& b) { return a.off < b.off; });
+    std::stable_sort(ies.begin(), ies.end(), [](const IE& a, const IE& b) { return a.off < b.off; });
+    const auto rows = cschema::read_content_objects_untyped(d);
 
     // fileIndices / stringIndices fixups: each is a u32 offset into the content
     // blob marking a field to relocate. Those falling inside an object's byte range
-    // belong to that object (assets / its codename).
+    // belong to that object (assets / its readable labels).
     std::vector<uint32_t> fi, si;
     fi.reserve(fiCnt);
     for (uint32_t i = 0; i < fiCnt; ++i) fi.push_back(rd32(fiOff + (size_t)i * 4));
@@ -234,7 +288,7 @@ std::vector<ContentObject> parse_cntc_objects(const std::vector<uint8_t>& d, siz
         if (rel == 0) return {};
         size_t sp = (size_t)(ep + rel);
         std::string s;
-        for (size_t q = sp; q + 2 <= n && s.size() < 96; q += 2) {
+        for (size_t q = sp; q < n && q + 2 <= n && s.size() < 96; q += 2) {
             uint32_t ch = d[q] | (d[q + 1] << 8);
             if (!ch) break;
             s += (ch < 0x80) ? (char)ch : '?';   // codenames are ASCII in practice
@@ -254,22 +308,26 @@ std::vector<ContentObject> parse_cntc_objects(const std::vector<uint8_t>& d, siz
         }
         for (auto f = std::lower_bound(fi.begin(), fi.end(), o);
              f != fi.end() && *f < nextOff && obj.assets.size() < 16; ++f) {
-            uint32_t v = rd32(cOff + *f);
-            if (v > 0 && v < 0xFFFFFF) obj.assets.push_back(v);
+            const uint32_t index = rd32(cOff + *f);
+            const uint32_t fid = index < file_refs.size() ? file_refs[index] : 0;
+            if (fid) obj.assets.push_back(fid);
         }
-        // Every string field in range, split by SHAPE (not position -- the slug is
-        // frequently not the first string): the "xxxxx.yyyyy" slug is the object's
-        // id, everything else is a readable, shared parameter/condition label.
+        if (rows && ies[k].row < rows->size()) {
+            auto name = cschema::content_code_name(*rows, ies[k].row);
+            (name.from_root ? obj.owner_name : obj.name) = std::move(name.text);
+        }
+        // The strings in range are the readable, shared parameter/condition labels.
+        // A code name in range is some object's name (this one's, or the name of the
+        // object this one is a part of), so it is not a label.
         for (auto s = std::lower_bound(si.begin(), si.end(), o);
              s != si.end() && *s < nextOff; ++s) {
             std::string str = codename(rd32(cOff + *s));
-            if (str.empty()) continue;
-            if (obj.name.empty() && is_content_slug(str)) obj.name = std::move(str);
-            else if (obj.labels.size() < 12) obj.labels.push_back(std::move(str));
+            if (str.empty() || is_content_slug(str)) continue;
+            if (obj.labels.size() < 12) obj.labels.push_back(std::move(str));
         }
         // Keep anything identifiable: an object with an id or a readable label is
         // worth listing even with no previewable asset (it says what the data IS).
-        if (!obj.assets.empty() || !obj.name.empty() || !obj.labels.empty())
+        if (!obj.assets.empty() || !obj.name.empty() || !obj.owner_name.empty() || !obj.labels.empty())
             out.push_back(std::move(obj));
         if (out.size() >= cap) break;
     }
@@ -325,27 +383,6 @@ bool is_content_slug(const std::string& s) {
     return true;
 }
 
-// Human label for a GW2 content type number. Callers format unknowns as "Type N".
-const char* content_type_name(uint32_t type) {
-    // Item/Outfit/Skin/Minipet are IDA-verified (CONTENT_TYPE_* asserts in the
-    // client). Other labels through 66 come from the T3D content browser,
-    // cross-checked against the constants for 35/51/48.
-    switch (type) {
-    case 0: return "Achievement";
-    case 1: return "Achievement Category";
-    case 12: return "Crafting Recipe";
-    case 27: return "Guild Upgrade";
-    case 35: return "Item";
-    case 45: return "Map";
-    case 48: return "Minipet";
-    case 51: return "Outfit";
-    case 64: return "Skill";
-    case 66: return "Skin";
-    // In the 32 cntc packs checked, all 5 "Visibility Channel" and 141 "Gadget"
-    // parameter references resolve to these index-entry types. The type at +16
-    // from each label's string fixup agrees with the pointer target at +24.
-    case 143: return "Visibility Channel";
-    case 199: return "Gadget";
-    default: return nullptr;
-    }
-}
+// Human label for a GW2 content type number; the table is the format layer's, which the
+// command line reads too. Unknown types fall back to "Type N" (cschema::content_type_label).
+const char* content_type_name(uint32_t type) { return castlemist::cschema::known_content_type_name(type); }

@@ -11,6 +11,7 @@
 #include <unordered_map>
 
 #include "castlemist/npc/tokens.h"
+#include "castlemist/ripper/atlas.h"
 
 namespace castlemist::ui::shell {
 namespace {
@@ -220,7 +221,11 @@ std::vector<AtlasView> composite_atlases(const cmp::Composite& comp) {
             v.tip = "rect " + v.label + kSep + "(" + std::to_string(r.x0) + ", " + std::to_string(r.y0) + ") " + kDash +
                     " (" + std::to_string(r.x1) + ", " + std::to_string(r.y1) + ")";
             const int slot = composite_rect_slot(set, k);
-            if (slot >= 0) v.tip += std::string(kSep) + "slot " + std::to_string(slot) + " (UNPROVEN)";
+            if (slot >= 0) {
+                v.tip += std::string(kSep) + "slot " + std::to_string(slot);
+                if (const char* name = castlemist::ripper::atlas_slot_name(static_cast<size_t>(slot)))
+                    v.tip += std::string(": ") + name;
+            }
             a.rects.push_back(std::move(v));
         }
         out.push_back(std::move(a));

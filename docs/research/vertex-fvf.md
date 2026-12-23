@@ -323,7 +323,7 @@ Asked by EXT1 item 6: two outside parsers (rustbrowser, redux; gw2formats lineag
 **after the UVs**, while castlemist swaps bits 26-28 into the Position/Normal slots (§4.7) and has no
 decoder for 24, 25 and 29. Before trusting either layout: which shipped meshes set those bits?
 
-**Method.** `gw2dat_cli fvf-census` (ran, debug build of branch `cm/fvf-terrain-census`, live
+**Method.** `gw2dat_cli fvf-census` (ran, debug build, live
 `Gw2.dat`, a copy of the index rebuilt 2026-12-16, in ten `--offset/--count` slices merged by hand).
 It walks every `MODL` entry in the index and lists every vertex buffer undecoded
 (`Extractor::vertexBuffers`): each GEOM mesh's `PackVertexType` and each `clothData` piece's proxy

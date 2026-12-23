@@ -13,12 +13,14 @@
 #include "castlemist/npc/tokens.h"
 #include "castlemist/npc/unity_folder.h"
 #include "character.h"
+#include "ripper_real_data.h"
 
 #include <chrono>
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
 #include <initializer_list>
+#include <iterator>
 #include <string>
 #include <vector>
 
@@ -865,6 +867,7 @@ CM_TEST(npc_look, a_type_13_helm_is_worn_when_the_look_has_no_type_11_helm) {
     CHECK_EQ(a->manifest.pieces.size(), size_t(2));
     CHECK_EQ(a->manifest.pieces[1].slot, std::string("Helm"));
     CHECK_EQ(a->manifest.pieces[1].skin_token, pack_name("helmx"));
+    CHECK(a->options.painted_skin);   // and paints his face, as in game
     bool noted = false;
     for (const std::string& n : a->notes) noted = noted || n.find("type 13") != std::string::npos;
     CHECK(noted);
@@ -1058,4 +1061,47 @@ CM_TEST(npc_look, physique_none_is_silent_and_out_of_range_is_a_note) {
         for (const std::string& n : big->notes) found = found || n == "physique 28: not in composite";
         CHECK(found);
     }
+}
+
+// NPC 16265: a human in full armor and a mask that paints the face. The export keeps the body under the armor
+// unless asked not to, and the face keeps its paint either way.
+CM_TEST(npc_body_dat, the_whole_body_is_kept_unless_hidden_and_the_face_keeps_its_paint) {
+    const char* path = castlemist::test_ripper::real_dat();
+    Gw2Dat dat;
+    load_dat_file(dat, path);
+    NpcRecord n = make_npc(16265, 0, "humanmale");
+    n.looks = {{"humanmale", 534829807346ull}};
+
+    auto find = [](const ModelPreview& m, const std::string& name) -> const ModelMeshCPU* {
+        for (const ModelMeshCPU& mesh : m.meshes)
+            if (mesh.meshName == name) return &mesh;
+        return nullptr;
+    };
+    const auto whole = castlemist::npc::npc_model(dat, n, 0, true);
+    CHECK(whole.model != nullptr);
+    if (!whole.model) return;
+    const ModelMeshCPU *chest = find(*whole.model, "Body_Chest"), *face = find(*whole.model, "Face");
+    CHECK(chest && chest->partNote && chest->partNote->coveredBy == "Coat");
+    if (chest) CHECK_EQ(whole.model->materials.at(chest->materialIndex).materialName, std::string("BodyAtlas"));
+    CHECK(face && face->partNote && face->partNote->paintedMaterial.empty());
+    if (face) CHECK_EQ(whole.model->materials.at(face->materialIndex).materialName, std::string("CharacterAtlas"));
+
+    const auto game = castlemist::npc::npc_model(dat, n);
+    CHECK(game.model != nullptr);
+    if (game.model) CHECK(find(*game.model, "Body_Chest") == nullptr);
+
+    // The same for the files: the default keeps it, the option leaves it out.
+    const std::filesystem::path dir = std::filesystem::temp_directory_path() / "cm_test_npc_whole_body";
+    for (const bool hide : {false, true}) {
+        std::filesystem::remove_all(dir);
+        castlemist::npc::ExportOptions options;
+        options.hide_covered_body = hide;
+        const auto res = castlemist::npc::export_npc(dat, n, dir, options);
+        CHECK(res.ok);
+        std::ifstream in(res.folder / "body.glb", std::ios::binary);
+        const std::string glb((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+        CHECK(!glb.empty());
+        CHECK_EQ(glb.find("Body_Chest") != std::string::npos, !hide);
+    }
+    std::filesystem::remove_all(dir);
 }

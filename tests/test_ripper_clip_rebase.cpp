@@ -7,6 +7,8 @@
 #include "test_framework.h"
 
 #include "research_synthetic.h"
+#include "ripper_physique_before.h"
+#include "ripper_physique_rule.h"
 
 #include "castlemist/exportgltf/gltf_export.h"
 #include "castlemist/native/gw2model.hpp"
@@ -166,25 +168,73 @@ ModelPreview humanoid() {
     return mp;
 }
 
-// Bone-scale records on joints that fold (Spine02), keep (HipL, ShoulderL) and only scale (Spine03).
-castlemist::composite::BoneScalePreset physique() {
+castlemist::composite::BoneScaleSub sub(const char* bone, std::array<float, 9> v, uint8_t flag = 0) {
+    castlemist::composite::BoneScaleSub s;
+    s.bone = castlemist::model::tokenizeBoneName(bone);
+    s.flag = flag;
+    s.min = -1;
+    s.max = 1;
+    s.values = v;
+    return s;
+}
+
+castlemist::composite::BoneScalePreset preset_of(std::vector<castlemist::composite::BoneScaleSub> subs) {
     castlemist::composite::BoneScaleGroup g;
     g.weight = 1;
-    auto sub = [](const char* bone, std::array<float, 9> v) {
-        castlemist::composite::BoneScaleSub s;
-        s.bone = castlemist::model::tokenizeBoneName(bone);
-        s.min = -1;
-        s.max = 1;
-        s.values = v;
-        return s;
-    };
-    g.subs.push_back(sub("bone:Spine02", {0, 6, 0, 0, 0, 0, 0, 0.3f, -0.5f}));
-    g.subs.push_back(sub("bone:HipL", {4, 0, -3, 0, 0, 0, 0.6f, 0, 0}));
-    g.subs.push_back(sub("bone:ShoulderL", {0, 0, 8, 0, 0, 0, 0.2f, 0.1f, 0}));
-    g.subs.push_back(sub("bone:Spine03", {0, 0, 0, 0.1f, 0.1f, 0.1f, 0, 0, 0}));
+    g.subs = std::move(subs);
     castlemist::composite::BoneScalePreset p;
-    p.groups.push_back(g);
+    p.groups.push_back(std::move(g));
     return p;
+}
+
+// Bone-scale records on joints that fold (Spine02), keep (HipL, ShoulderL) and only scale (Spine03).
+// Spine03's size reaches the joints under it, or with `kept` (flag 1) stays its own.
+castlemist::composite::BoneScalePreset physique(bool kept = false) {
+    return preset_of({sub("bone:Spine02", {0, 6, 0, 0, 0, 0, 0, 0.3f, -0.5f}), sub("bone:HipL", {4, 0, -3, 0, 0, 0, 0.6f, 0, 0}),
+                      sub("bone:ShoulderL", {0, 0, 8, 0, 0, 0, 0.2f, 0.1f, 0}),
+                      sub("bone:Spine03", {0, 0, 0, 0.1f, 0.1f, 0.1f, 0, 0, 0}, kept ? 1 : 0)});
+}
+
+// Two vertices near every joint, each wholly that joint's.
+void add_probe(ModelPreview& m) {
+    ModelMeshCPU mesh;
+    mesh.hasSkin = true;
+    for (uint32_t j = 0; j < m.joints.size(); ++j)
+        for (int i = 0; i < 2; ++i) {
+            GVertex v{};
+            v.px = m.joints[j].pos[0] + (i ? -1.5f : 2.0f);
+            v.py = m.joints[j].pos[1] + (i ? 2.5f : 1.0f);
+            v.pz = m.joints[j].pos[2] + (i ? 1.0f : -3.0f);
+            v.ny = 1.0f;
+            v.bidx[0] = j;
+            v.bwt[0] = 1.0f;
+            mesh.vertices.push_back(v);
+        }
+    m.meshes.push_back(mesh);
+}
+
+namespace rule = castlemist::test_ripper::rule;
+
+// How far the exported character (`m`, its clip `clip` at `t`) is from the viewer's rule on the
+// animated skeleton it was authored for: per joint, its origin and its two probe vertices.
+struct RuleGap {
+    std::vector<double> origin, vertex;
+};
+RuleGap rule_gap(const ModelPreview& authored, const ModelPreview& m, const castlemist::composite::BoneScalePreset& p, size_t clip,
+                 float t) {
+    const std::vector<rule::Xform> game = rule::worlds(authored.joints, rule::deltas(authored, p),
+                                                       rule::pose_locals(authored.joints, clip_world_pose(authored, clip, t)));
+    const std::vector<JointMatrix> posed = clip_world_pose(m, clip, t);
+    std::vector<rule::Xform> exported(posed.size());
+    for (size_t j = 0; j < posed.size(); ++j) exported[j] = rule::from_rows(posed[j]);
+    const auto got = rule::skinned(m, exported), want = rule::skinned(authored, game);
+    RuleGap gap;
+    for (size_t j = 0; j < posed.size(); ++j) {
+        gap.origin.push_back(rule::distance({exported[j].t[0], exported[j].t[1], exported[j].t[2]}, {game[j].t[0], game[j].t[1], game[j].t[2]}));
+        const size_t at = got.size() - posed.size() * 2 + j * 2;  // the probe is the last mesh
+        gap.vertex.push_back(std::max(rule::distance(got[at], want[at]), rule::distance(got[at + 1], want[at + 1])));
+    }
+    return gap;
 }
 
 M4 to_m4(const JointMatrix& m) {
@@ -532,11 +582,12 @@ CM_TEST(clip_rebase, moving_clip_keeps_world_transforms_after_folding) {
 }
 
 // A physique moves each joint in its own frame: the animated local follows the bind's delta.
+// (Sizes kept to their bones here; one that carries also stretches places: the tests below.)
 CM_TEST(clip_rebase, physique_applies_its_delta_before_the_animated_local) {
     const ModelPreview authored = humanoid();
     ModelPreview m = authored;
     ClipRebaseReport r;
-    CHECK(apply_physique(m, physique(), &r) > 0);
+    CHECK(apply_physique(m, physique(true), &r) > 0);
     CHECK(r.holds());
     CHECK(r.baked > 0);
     for (float t : times_of(m, kMove)) {
@@ -547,6 +598,108 @@ CM_TEST(clip_rebase, physique_applies_its_delta_before_the_animated_local) {
             CHECK(rotation_error(to_m4(got[j]), want[j]) <= kClipRebaseRotationTolerance);
         }
     }
+}
+
+// A physique with no size that carries leaves the model and its clips byte for byte as the rule
+// before gave them (ripper_physique_before.h).
+CM_TEST(clip_rebase, physique_without_a_carried_size_keeps_its_bytes) {
+    ModelPreview m = humanoid(), was = humanoid();
+    add_probe(m);
+    add_probe(was);
+    ClipRebaseReport r, r_was;
+    CHECK(apply_physique(m, physique(true), &r) > 0);
+    CHECK(castlemist::test_ripper::before::apply_physique(was, physique(true), &r_was) > 0);
+    CHECK_EQ(r.baked, r_was.baked);
+    CHECK(r.baked > 0);
+    for (size_t j = 0; j < m.joints.size(); ++j) {
+        CHECK(std::memcmp(m.joints[j].invWorld, was.joints[j].invWorld, sizeof m.joints[j].invWorld) == 0);
+        CHECK(std::memcmp(m.joints[j].localPos, was.joints[j].localPos, sizeof m.joints[j].localPos) == 0);
+        CHECK(std::memcmp(m.joints[j].localQuat, was.joints[j].localQuat, sizeof m.joints[j].localQuat) == 0);
+    }
+    CHECK(std::memcmp(m.meshes.back().vertices.data(), was.meshes.back().vertices.data(), m.meshes.back().vertices.size() * sizeof(GVertex)) == 0);
+    for (size_t c = 0; c < m.animClips.size(); ++c) {
+        CHECK_EQ(m.animClips[c].tracks.size(), was.animClips[c].tracks.size());
+        for (size_t k = 0; k < m.animClips[c].tracks.size(); ++k) {
+            CHECK(m.animClips[c].tracks[k].name == was.animClips[c].tracks[k].name);
+            CHECK(m.animClips[c].tracks[k].pos.controls == was.animClips[c].tracks[k].pos.controls);
+            CHECK(m.animClips[c].tracks[k].ori.controls == was.animClips[c].tracks[k].ori.controls);
+            CHECK(m.animClips[c].tracks[k].sca.controls == was.animClips[c].tracks[k].sca.controls);
+        }
+    }
+}
+
+// Even sizes that carry (x = y = z), with turns, moves and a kept size beside them: at every
+// sample of the moving clip the exported character -- unit-scale bones, the sizes baked into the
+// vertices and the joints' places -- is the viewer's rule on the animated skeleton.
+CM_TEST(clip_rebase, an_even_carried_size_plays_the_games_shape) {
+    ModelPreview authored = humanoid();
+    add_probe(authored);
+    const castlemist::composite::BoneScalePreset p =
+        preset_of({sub("bone:Spine03", {0, 0, 5, 0.25f, 0.25f, 0.25f, 0, 0.2f, 0}), sub("bone:ShoulderL", {0, 0, 0, -0.1f, -0.1f, -0.1f, 0, 0, 0}),
+                   sub("bone:COG", {0, 0, 0, 0.05f, 0.05f, 0.05f, 0, 0, 0}), sub("bone:HipL", {3, 0, 0, 0.3f, 0, -0.2f, 0.4f, 0, 0}, 1)});
+    ModelPreview m = authored;
+    ClipRebaseReport r;
+    CHECK_EQ(apply_physique(m, p, &r), size_t{4});
+    CHECK(r.holds());
+    CHECK(r.baked > 0);
+    CHECK(r.stretched > 0);  // joints that only move further out keep their curves
+    for (const ModelJoint& j : m.joints)  // unit-scale bones
+        for (int a = 0; a < 3; ++a) CHECK_NEAR(double(j.invWorld[a * 4]) * j.invWorld[a * 4] + double(j.invWorld[a * 4 + 1]) * j.invWorld[a * 4 + 1] + double(j.invWorld[a * 4 + 2]) * j.invWorld[a * 4 + 2], 1.0, 1e-5);
+    double moved = 0;
+    for (size_t clip : {kRest, kMove})
+        for (float t : times_of(m, clip)) {
+            const RuleGap gap = rule_gap(authored, m, p, clip, t);
+            for (size_t j = 0; j < m.joints.size(); ++j) {
+                CHECK(gap.origin[j] <= kClipRebasePositionTolerance);
+                CHECK(gap.vertex[j] <= 2e-3);
+            }
+            // The clip is not the bind pose, and the sizes are no detail: against the model as it came.
+            const std::vector<JointMatrix> plain = clip_world_pose(authored, clip, t), sized = clip_world_pose(m, clip, t);
+            for (size_t j = 0; j < m.joints.size(); ++j) moved = std::max(moved, position_error(to_m4(plain[j]), to_m4(sized[j])));
+        }
+    CHECK(moved > 2.0);
+}
+
+// An uneven size that carries. The bones keep unit scale, so: every joint's origin is where the
+// rule puts it at every sample; the rest clip is the rule's shape exactly; so is every vertex
+// whose joint has no uneven size above it. A joint that turns under the uneven size keeps the
+// stretch of its bind pose, where the game shears it: those vertices are off, by less than the
+// stretch's spread times their reach.
+CM_TEST(clip_rebase, an_uneven_carried_size_keeps_every_joint_in_its_place) {
+    ModelPreview authored = humanoid();
+    add_probe(authored);
+    const castlemist::composite::BoneScalePreset p = preset_of({sub("bone:Spine03", {0, 0, 0, 0.3f, 0, -0.2f, 0, 0, 0})});
+    ModelPreview m = authored;
+    ClipRebaseReport r;
+    CHECK_EQ(apply_physique(m, p, &r), size_t{1});
+    CHECK(r.holds());
+    const int spine03 = index_of(authored, "bone:Spine03");
+    std::vector<char> under(authored.joints.size(), 0);  // strictly under Spine03
+    for (size_t j = 0; j < authored.joints.size(); ++j) {
+        const int parent = authored.joints[j].parent;
+        under[j] = parent >= 0 && (parent == spine03 || under[static_cast<size_t>(parent)]);
+    }
+    double sheared = 0;
+    for (size_t clip : {kRest, kMove})
+        for (float t : times_of(m, clip)) {
+            const RuleGap gap = rule_gap(authored, m, p, clip, t);
+            for (size_t j = 0; j < m.joints.size(); ++j) {
+                CHECK(gap.origin[j] <= kClipRebasePositionTolerance);
+                if (clip == kRest || !under[j]) CHECK(gap.vertex[j] <= 2e-3);
+                else sheared = std::max(sheared, gap.vertex[j]);
+            }
+        }
+    CHECK(sheared > 0.05);        // it is there, and
+    CHECK(sheared < 0.5 * 3.75);  // within the stretch's spread (1.3 against 0.8) times the probe's reach (3.75)
+    // A joint under the uneven size whose parent turns gets its place keyed, though its own track
+    // is constant or missing.
+    bool keyed = false;
+    for (const gr::Track& t : m.animClips[kMove].tracks)
+        if (t.name == "bone:ElbowL") {
+            const std::vector<float>& c = t.pos.controls;
+            for (size_t k = 3; k < c.size(); ++k) keyed = keyed || std::fabs(c[k] - c[k % 3]) > 1e-3f;
+        }
+    CHECK(keyed);
 }
 
 // What the writer cannot carry (a shear from folding a joint scaled unevenly under a turned child)

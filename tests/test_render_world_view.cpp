@@ -707,6 +707,14 @@ CM_TEST(world_view, prepared_add_matches_preview_add) {
     v.add_models(std::vector<WorldModelLoad>{WorldModelLoad{0, cube, nullptr}});
     CHECK_EQ(v.stats().modelsLoaded, 0);
     CHECK_EQ(v.stats().modelsFailed, 1);
+
+    // A model with no mesh (particles only) is neither loaded onto the GPU nor failed.
+    v.set_world(props_scene());
+    const auto bare = std::make_shared<const ModelPreview>();
+    v.add_models(std::vector<WorldModelLoad>{WorldModelLoad{0, bare, prepare_world_model_shared(*bare, false)}});
+    CHECK_EQ(v.stats().modelsLoaded, 0);
+    CHECK_EQ(v.stats().modelsFailed, 0);
+    CHECK_EQ(v.stats().modelsEmpty, 1);
 }
 
 // ---- Task 8: the texture cache ----

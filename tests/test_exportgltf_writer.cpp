@@ -11,6 +11,7 @@
 #include "test_framework.h"
 
 #include "internal.h"
+#include "stb_image.h"
 
 #include "castlemist/exportgltf/sound_export.h"
 #include "castlemist/exportgltf/world_export.h"
@@ -292,6 +293,52 @@ CM_TEST(exportgltf, particle_sidecar_written_for_model_with_effects) {
 
     CHECK_EQ(doc["effectLights"].size(), size_t(1));
     CHECK_NEAR(doc["effectLights"][0]["intensity"].get<double>(), 2.0, 1e-9);
+}
+
+// A cloud on a material whose shader reads the scene behind it (ModelMaterialCPU::sceneDistortion)
+// is a screen distortion whatever its emitters' colours say: the importer skips those.
+CM_TEST(exportgltf, particle_sidecar_flags_a_scene_distortion_material) {
+    ModelPreview model = make_quad_with_effects();
+    CHECK(!model.clouds.empty());
+    CHECK(model.clouds[0].materialIndex < model.materials.size());
+    model.materials[model.clouds[0].materialIndex].sceneDistortion = true;
+    fs::path dir = make_temp_dir("particles_distort");
+    GltfExportResult result = export_model_gltf(model, (dir / "fx.glb").string());
+    CHECK(result.ok);
+    std::ifstream in(result.particlesJsonPath);
+    json doc = json::parse(in);
+    for (const json& e : doc["clouds"][0]["emitters"]) CHECK_EQ(e["isDistortion"].get<bool>(), true);
+}
+
+// Each emitter says which way its bone points and how big it is in the bind pose (`joint`,
+// 3x3 row-major), so the Unity importer can send spawn offsets and speeds through it. An
+// emitter on no bone has no `joint`; every older key is still there.
+CM_TEST(exportgltf, particle_sidecar_carries_each_emitters_joint) {
+    ModelPreview model = make_quad_with_effects();
+    ModelJoint bone;
+    bone.name = "fxBone";
+    bone.localQuat[2] = 0.70710678f; bone.localQuat[3] = 0.70710678f;   // a quarter turn about Z
+    bone.localScale[0] = bone.localScale[4] = bone.localScale[8] = 2.0f;
+    model.joints = {bone};
+    model.emitters[0].boneJoint = 0;
+    model.emitters[1].boneJoint = -1;
+    model.clouds[0].boneJoint = -1;
+    fs::path dir = make_temp_dir("particles_joint");
+    const std::string path = castlemist::exportgltf::write_particle_sidecar(model, {0}, (dir / "fx.glb").string());
+    CHECK(!path.empty());
+    if (path.empty()) return;
+    std::ifstream in(path);
+    json doc = json::parse(in);
+    const json& onBone = doc["clouds"][0]["emitters"][0];
+    CHECK_EQ(onBone["bone"].get<std::string>(), std::string("fxBone"));
+    CHECK(onBone.contains("joint"));
+    if (onBone.contains("joint")) {
+        const float want[9] = {0, -2, 0, 2, 0, 0, 0, 0, 2};
+        CHECK_EQ(onBone["joint"].size(), size_t(9));
+        for (size_t k = 0; k < 9 && k < onBone["joint"].size(); ++k) CHECK_NEAR(onBone["joint"][k].get<double>(), want[k], 1e-5);
+    }
+    CHECK(onBone.contains("spawnRadius"));   // the old keys keep their place
+    CHECK(!doc["clouds"][0]["emitters"][1].contains("joint"));
 }
 
 // D: castlemist's reference particle statistics go beside the sidecar (seed 1, 4 s at 1/60 s),
@@ -620,6 +667,46 @@ CM_TEST(exportgltf, glowmask_is_the_emissive_map_tinted_by_the_glow) {
     CHECK(g.doc["meshes"][0]["primitives"][0]["attributes"].contains("TEXCOORD_2"));
 }
 
+// A multiply (AMAT 16091, the eyelashes: DST_COLOR, ZERO) leaves what is behind white as it is:
+// a see-through base colour, no white card and no glow. The face's own texture stays apart.
+CM_TEST(exportgltf, multiply_becomes_a_see_through_base_colour) {
+    ModelPreview model = make_effect_quad();
+    ModelTextureCPU& tex = model.textures[0];
+    tex.width = 4;
+    tex.height = 1;
+    tex.rgba = {255, 255, 255, 255, 128, 128, 128, 255, 200, 100, 50, 255, 0, 0, 0, 255};
+    ModelMaterialCPU& lash = model.materials[0];
+    lash.hasRenderState = true;
+    lash.emissiveTex = 0;
+    fs::path dir = make_temp_dir("multiply");
+    auto card = [&](uint64_t state) {
+        lash.renderState = state;
+        const fs::path path = dir / "lash.glb";
+        CHECK(export_model_gltf(model, path.string()).ok);
+        ParsedGlb g = parse_glb(read_bytes(path));
+        const json& m = g.doc["materials"][0];
+        CHECK_EQ(m["alphaMode"].get<std::string>(), std::string("BLEND"));
+        CHECK(!m.contains("emissiveTexture"));
+        const size_t t = m["pbrMetallicRoughness"]["baseColorTexture"]["index"].get<size_t>();
+        const json& image = g.doc["images"][g.doc["textures"][t]["source"].get<size_t>()];
+        CHECK_EQ(image["name"].get<std::string>(), std::string("42_multiply"));
+        const json& bv = g.doc["bufferViews"][image["bufferView"].get<size_t>()];
+        int w = 0, h = 0, comp = 0;
+        stbi_uc* px = stbi_load_from_memory(g.bin.data() + bv.value("byteOffset", size_t(0)),
+                                            bv["byteLength"].get<int>(), &w, &h, &comp, 4);
+        CHECK(px != nullptr && w == 4 && h == 1);
+        std::vector<int> out(px, px + 16);
+        stbi_image_free(px);
+        return out;
+    };
+    CHECK(card(0x1919000) == (std::vector<int>{0, 0, 0, 0, 0, 0, 0, 127, 187, 62, 0, 205, 0, 0, 0, 255}));
+    // Twice the product (DST_COLOR, SRC_COLOR): half grey is what changes nothing.
+    CHECK(card(0x3939000) == (std::vector<int>{0, 0, 0, 0, 0, 0, 0, 0, 255, 165, 0, 155, 0, 0, 0, 255}));
+    // Behind - colour (ONE, ONE, reverse subtract; no preset has it): black changes nothing.
+    CHECK(card(0x22222000 | (uint64_t(2) << 31)) ==
+          (std::vector<int>{0, 0, 0, 255, 0, 0, 0, 128, 0, 128, 191, 200, 0, 0, 0, 0}));
+}
+
 CM_TEST(exportgltf, embedded_images_are_named_after_their_file_id) {
     ModelPreview model = make_effect_quad();
     fs::path dir = make_temp_dir("names");
@@ -629,6 +716,11 @@ CM_TEST(exportgltf, embedded_images_are_named_after_their_file_id) {
     ParsedGlb g = parse_glb(read_bytes(glbPath));
     CHECK_EQ(g.doc["images"][0]["name"].get<std::string>(), std::string("42"));
     CHECK_EQ(g.doc["images"][1]["name"].get<std::string>(), std::string("42_emissive"));
+
+    model.textures[0].fileId = 0x20000009u;   // a bake's glow of material 9
+    CHECK(export_model_gltf(model, glbPath.string()).ok);
+    g = parse_glb(read_bytes(glbPath));
+    CHECK_EQ(g.doc["images"][0]["name"].get<std::string>(), std::string("baked_glow_mat9"));
 }
 
 CM_TEST(exportgltf, skinning_weights_sum_to_vertex_count) {

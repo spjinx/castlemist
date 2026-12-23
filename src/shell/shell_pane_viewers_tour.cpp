@@ -18,6 +18,7 @@
 #include "image_view.h"
 #include "shell_app.h"
 #include "shell_win32.h"
+#include "shell_textpack.h"
 #include "text_view.h"
 
 #include <algorithm>
@@ -30,6 +31,7 @@
 #include <sstream>
 
 #include "castlemist/ui/shell_catalog.h"
+#include "castlemist/ui/theme.h"
 
 namespace castlemist::shell {
 namespace {
@@ -340,9 +342,28 @@ private:
 
     void look(std::function<void()> done) {
         if (app.view_kind == 20) return look_image(std::move(done));
+        if (app.view_kind == 21 && app.pane_viewers->packs().active()) return look_pack(std::move(done));
         if (app.view_kind == 21) return look_text(std::move(done));
         log << "  not one of the shell's viewers (kind " << app.view_kind << ")\n";
         shot("other", done);
+    }
+
+    // A text pack (txtm, txtv, txtV) shows in its own view: its first page, as it stands
+    // once the speakers are read (wait_settled covers them).
+    void look_pack(std::function<void()> done) {
+        const cm::PackPage& p = app.pane_viewers->packs().page();
+        size_t plays = 0, encrypted = 0, speakers = 0;
+        for (const cm::PackRow& r : p.rows) {
+            if (r.enabled) ++plays;
+            if (r.line == L"Text is encrypted") ++encrypted;
+            if (!r.speaker_dim && !r.speaker.empty()) ++speakers;
+        }
+        log << "  text pack: " << (p.manifest ? "manifest" : p.variants ? "variants" : "voices") << ", "
+            << cm::pack_summary(p) << ", languages " << p.languages.size() << ", rows " << p.rows.size() << " ("
+            << encrypted << " encrypted, " << plays << " with a button on, " << speakers << " with a speaker)";
+        if (!p.note.empty()) log << ", note \"" << p.note << "\"";
+        log << "\n";
+        shot("textpack", done);
     }
 
     void report_image() {
@@ -404,6 +425,96 @@ private:
         log << ", worker " << static_cast<int>(tm.work_ms) << " ms, then " << static_cast<int>(tm.wait_ms)
             << " ms to the UI thread\n";
     }
+    // Keys as the window gets them: @p mods held around @p key.
+    void press(const slint::SharedString& key, std::vector<slint::SharedString> mods = {}) {
+        slint::Window& w = app.ui->window();
+        for (const auto& m : mods) w.dispatch_key_press_event(m);
+        w.dispatch_key_press_event(key);
+        w.dispatch_key_release_event(key);
+        for (const auto& m : mods) w.dispatch_key_release_event(m);
+    }
+    void type(std::string_view text) {
+        for (const char c : text) press(slint::SharedString(std::string_view(&c, 1)));
+    }
+    void report_find(const char* what, bool ok) {
+        const auto f = app.ui->global<TextViews>().get_finds()->row_data(PaneViewers::kTextSlot);
+        const cm::TextFinder* s = app.pane_viewers->texts().finder(PaneViewers::kTextSlot);
+        log << "  search, " << what << ": \"" << (f ? str(f->status) : "") << "\", row " << (f ? f->row : -1)
+            << ", columns " << (f ? f->col : -1) << "-" << (f ? f->end_col : -1) << ", scan " << (s ? s->last_ms() : 0)
+            << " ms: " << (ok ? "ok" : "WRONG") << "\n";
+    }
+    // The search bar by its keys: Ctrl+F on the text, a word typed, the match before
+    // (round to the last one), whole words, Esc; then Ctrl+F is the file search's again.
+    void look_find(std::function<void()> done) {
+        const auto& views = app.ui->global<TextViews>();
+        const cm::TextFinder& find = *app.pane_viewers->texts().finder(PaneViewers::kTextSlot);
+        namespace key = slint::platform::key_codes;
+        const slint::SharedString ctrl(key::Control), shift(key::Shift), alt(key::Alt), enter(key::Return),
+            escape(key::Escape);
+        if (app.pane_viewers->texts().row_count(PaneViewers::kTextSlot) == 0) return done();
+        // The focus as a click on the text gives it.
+        const float scale = app.ui->window().scale_factor();
+        const auto size = app.ui->window().size();
+        const slint::LogicalPosition at({static_cast<float>(size.width) / scale - app.ui->get_preview_width() * 0.7f,
+                                         static_cast<float>(size.height) / scale / 2});
+        app.ui->window().dispatch_pointer_press_event(at, slint::PointerEventButton::Left);
+        app.ui->window().dispatch_pointer_release_event(at, slint::PointerEventButton::Left);
+        press("f", {ctrl});
+        report_find("Ctrl+F on the text", views.get_find_open());
+        type("return");
+        settle([=, this, &views, &find] {
+            const int any = static_cast<int>(find.matches()->size());
+            report_find("typed \"return\"", str(views.get_find_text()) == "return" && find.active());
+            shot("text-find", [=, this, &views, &find] {
+                const int from = find.current();
+                press(enter, {shift});
+                report_find("Shift+Enter", any == 0 || find.current() == (from + any - 1) % any);
+                shot("text-find-back", [=, this, &views, &find] { look_find_light([=, this, &views, &find] {
+                    press("w", {alt});
+                    settle([=, this, &views, &find] {
+                        report_find("Alt+W", views.get_find_word() && static_cast<int>(find.matches()->size()) <= any);
+                        press("w", {alt});
+                        press(escape);
+                        const bool closed = !views.get_find_open();
+                        settle([=, this, &views, &find] {
+                            report_find("Esc", closed && !find.active() && find.matches()->empty());
+                            press("f", {ctrl});   // the text has the focus again
+                            const bool again = views.get_find_open();
+                            press(escape);
+                            app.ui->invoke_focus_list();
+                            press("f", {ctrl});
+                            report_find("Ctrl+F again, then on the file list", again && !views.get_find_open());
+                            views.set_find_text("");
+                            settle(done);
+                        });
+                    });
+                }); });
+            });
+        });
+    }
+    // The same bar in the light theme (never saved), then in the pane a 1080 px window leaves.
+    void look_find_light(std::function<void()> done) {
+        const auto mode = castlemist::ui::g_theme_mode;
+        castlemist::ui::apply_theme(castlemist::ui::ThemeMode::Light);
+        app.apply_palette();
+        shot("text-find-light", [this, mode, done] {
+            castlemist::ui::apply_theme(mode, castlemist::ui::g_theme_custom_accent);
+            app.apply_palette();
+            const float width = app.ui->get_preview_width();
+            const bool inspector = app.ui->get_inspector_open();
+            app.ui->set_inspector_open(false);
+            app.ui->set_preview_width(430.0f);
+            shot("text-find-narrow", [this, width, inspector, done] {
+                app.ui->set_preview_width(width);
+                app.ui->set_inspector_open(inspector);
+                settle(done);
+            });
+        });
+    }
+    /// Slint's changes reach the hub first, then wait_settled().
+    void settle(std::function<void()> then) {
+        wait_ms(200, [this, then = std::move(then)] { wait_settled(then); });
+    }
     void look_text(std::function<void()> done) {
         report_text();
         const auto& views = app.ui->global<TextViews>();
@@ -415,7 +526,7 @@ private:
                     report_text();
                     shot("text-wrapped", [this, &views, done] {
                         views.set_wrap(false);
-                        wait_ms(200, [this, done] { wait_settled(done); });
+                        wait_ms(200, [this, done] { wait_settled([this, done] { look_find(done); }); });
                     });
                 });
             });

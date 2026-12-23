@@ -19,7 +19,8 @@ Drag the lines between the panes to resize them.
 ## The category tree (left)
 
 The game's files, sorted into groups: Models, Textures, Maps, Sounds, Texts,
-Materials, Cinematics and more. Click a group to list its files. It needs the
+Materials, Cinematics and more. Each group has its own icon. Click a group to
+list its files. It needs the
 [index](../get-started/first-run.md).
 
 ## The file list
@@ -67,6 +68,7 @@ It shows what Castlemist is doing. On the right, **Data: up to date** or
 | --- | --- |
 | Go back / forward | Alt+Left / Alt+Right |
 | Search | Ctrl+F |
+| Search in a text file | click the text, then Ctrl+F |
 | Command palette | Ctrl+K |
 | Open a map in the Map Window | Ctrl+M |
 | All shortcuts | **Help > Keyboard shortcuts** |

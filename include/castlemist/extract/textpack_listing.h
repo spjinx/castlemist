@@ -18,7 +18,7 @@ namespace castlemist::extract {
 inline constexpr wchar_t kListingHeading = L'\x1E';
 
 /// @brief @p blob's records, one block each: a heading line ("textId 123456"), then
-///        what the record holds (the voice id, or each variant textId), with the line
+///        what the record holds (the voice id, or each variant voice id), with the line
 ///        each textId stands for when the string tables are loaded.
 ///
 /// The same checked readers as the classic summary (pf_summary.cpp

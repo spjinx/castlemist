@@ -3,6 +3,7 @@
 ///        `<stem>_sounds.json` and its sound files (see sound_export.h).
 #include "castlemist/exportgltf/sound_export.h"
 
+#include "castlemist/extract/audio_view.h"
 #include "castlemist/native/gw2_audio.hpp"
 #include "castlemist/world/anim.h"
 
@@ -45,6 +46,46 @@ json param_json(const cm::SoundParam& p) {
             {"envelope", p.hasEnvelope ? envelope_json(p.envelope) : json(nullptr)}};
 }
 
+// {min, max, bias}: the bias is the byte the template names `min` a second time.
+json range_json(const cm::SoundRange& r) { return {r.min, r.max, r.bias}; }
+
+// A parameter whole (2026-12-22): param_json plus what it leaves out. The keys `volume`,
+// `pitch` and `rolloff` keep param_json / envelope_json, so files written before read the same.
+json param_full_json(const cm::SoundParam& p) {
+    json j = param_json(p);
+    if (p.hasRandom) {
+        j["randomBias"] = p.randomValue.bias;
+        j["randomTime"] = range_json(p.randomTime);
+    }
+    if (p.hasEnvelope) {
+        j["envelope"]["inputParameter"] = p.envelope.inputParameter ? json(cm::labelName64(p.envelope.inputParameter)) : json(nullptr);
+        if (p.envelope.legacy) j["envelope"]["legacy"] = true;
+    }
+    return j;
+}
+
+// What a sound carries beyond the keys of 2026-10-25, under `more` (see sound_export.h).
+json more_json(const cm::MetaSound& m) {
+    json j = {{"channel", {{"priority", m.channelPriority}, {"max", m.channelMax}, {"mode", m.channelMode},
+                           {"fadeIn", m.channelFadeIn}, {"fadeOut", m.channelFadeOut}}},
+              {"startOffset", range_json(m.startTimeOffset)},
+              {"repeat", {{"count", range_json(m.repeatCount)}, {"time", range_json(m.repeatTime)}, {"from", m.repeatTimeFrom}}},
+              {"bias", {{"playLength", m.playLengthBias}, {"replayDelay", m.replayDelayBias}, {"initialDelay", m.initialDelayBias}}},
+              {"position", {{"mode", m.positionMode}, {"offset", {m.positionOffset[0], m.positionOffset[1], m.positionOffset[2]}},
+                            {"angle", range_json(m.positionOffsetAngle)}, {"range", range_json(m.positionRange)}}},
+              {"volume", param_full_json(m.volume)}, {"pitch", param_full_json(m.pitch)}, {"pan", param_full_json(m.pan)}};
+    if (m.hasAttenuation) {
+        json c = json::object();
+        if (m.attenuationData.hasDoppler) c["doppler"] = m.attenuationData.doppler;
+        for (int k = 0; k < cm::kSoundCurveCount; ++k)
+            if (m.attenuationData.has[k]) c[cm::soundCurveField(k)] = param_full_json(m.attenuationData.curve[k]);
+        j["curves"] = std::move(c);
+    } else {
+        j["curves"] = nullptr;
+    }
+    return j;
+}
+
 } // namespace
 
 namespace {
@@ -81,8 +122,23 @@ std::string write_audio_file(uint32_t fileId, const std::function<std::vector<ui
     return write_audio_file(fileId, readFile, folderUtf8, warnings, std::string());
 }
 
+int sound_bone_joint(const ModelPreview& model, uint64_t boneToken) {
+    if (!boneToken) return -1;
+    // The engine keys a bone on its leaf name's token ("bone:Spine03" and "spine03" pack
+    // alike, case and prefix gone): the same compare. A `bone:` joint wins over an
+    // `actionpoint:` one of the same leaf, else the first in skeleton order.
+    int found = -1;
+    for (size_t i = 0; i < model.joints.size(); ++i) {
+        const std::string& n = model.joints[i].name;
+        if (n.empty() || cm::tokenizeBoneName(n) != boneToken) continue;
+        if (n.rfind("bone:", 0) == 0 || n.find(":bone:") != std::string::npos) return static_cast<int>(i);
+        if (found < 0) found = static_cast<int>(i);
+    }
+    return found;
+}
+
 json sound_sidecar_json(const ModelPreview& model, const cm::SoundScript& script, uint32_t scriptId,
-                        const std::map<uint32_t, std::string>& audioPaths) {
+                        const std::map<uint32_t, std::string>& audioPaths, std::vector<std::string>* warnings) {
     json sounds = json::array();
     for (const cm::MetaSound& m : script.sounds) {
         json files = json::array();
@@ -102,6 +158,19 @@ json sound_sidecar_json(const ModelPreview& model, const cm::SoundScript& script
                           {"initialDelay", {m.initialDelay[0], m.initialDelay[1]}},
                           {"loopMode", m.loopMode}, {"loopCount", m.loopCount}, {"playbackMode", m.playbackMode},
                           {"fileIterateMode", m.fileIterateMode}, {"flags", m.flags}});
+        json& so = sounds.back();
+        so["more"] = more_json(m);
+        // A sound on a bone (2026-12-22). A sound without one gets neither key, and sits
+        // where it sat before: at the model's origin.
+        if (m.offsetBone) {
+            const std::string word = cm::labelName64(m.offsetBone);
+            const int joint = sound_bone_joint(model, m.offsetBone);
+            so["boneWord"] = word;
+            so["bone"] = joint >= 0 ? json(model.joints[static_cast<size_t>(joint)].name) : json(nullptr);
+            if (joint < 0 && warnings)
+                warnings->push_back("sound " + cm::detokenizeName64(m.name) + ": bone \"" + word +
+                                    "\" is not in this skeleton; the sound stays at the model's origin");
+        }
     }
     json triggers = json::array();
     for (const cm::SoundTrigger& t : script.triggers) {
@@ -118,14 +187,42 @@ json sound_sidecar_json(const ModelPreview& model, const cm::SoundScript& script
     return {{"script", scriptId}, {"volume", script.volume}, {"sounds", sounds}, {"triggers", triggers}, {"handlers", handlers}};
 }
 
+json sound_footsteps_json(const cm::SoundScript& script, const std::vector<std::vector<uint8_t>>& handlerCode) {
+    namespace ex = castlemist::extract;
+    std::vector<std::string> names;
+    names.reserve(script.sounds.size());
+    for (const cm::MetaSound& m : script.sounds) names.push_back(cm::labelName64(m.name));
+    ex::ScriptFootsteps f = ex::script_footsteps(names);
+    if (f.empty()) return nullptr;
+    for (const std::vector<uint8_t>& code : handlerCode) ex::script_terrain_lines(code, f.terrain);
+    json grounds = json::array(), steps = json::array(), terrain = json::array();
+    for (const std::string& g : f.grounds) {
+        const ex::ScriptWord w = ex::script_ground(g);
+        grounds.push_back({{"word", g}, {"name", w.sure ? json(w.name) : json(nullptr)}});
+    }
+    for (const ex::ScriptStep& st : f.steps) {
+        const cm::MetaSound& m = script.sounds[static_cast<size_t>(st.sound)];
+        steps.push_back({{"sound", tok(m.name)}, {"name", names[static_cast<size_t>(st.sound)]}, {"ground", st.ground},
+                         {"size", st.size}, {"part", st.part}, {"foot", st.foot}, {"action", st.action},
+                         {"who", st.who == 'l' ? "own" : st.who == 'n' ? "others" : ""}});
+    }
+    for (const ex::ScriptTerrain& t : f.terrain) terrain.push_back({{"terrain", t.terrain}, {"ground", t.ground}});
+    return {{"grounds", grounds}, {"steps", steps}, {"terrain", terrain}};
+}
+
 std::string write_model_sounds(const ModelPreview& model, const std::function<std::vector<uint8_t>(uint32_t)>& readFile,
                                const json& tpl, const std::string& folderUtf8, const std::string& stem,
                                std::vector<std::string>& warnings) {
     if (!model.soundScript) return {};
     const std::vector<uint8_t> bytes = readFile(model.soundScript);
     cm::SoundScript script;
+    std::vector<std::vector<uint8_t>> handlerCode;
     try {
-        if (!bytes.empty()) script = cm::Extractor(bytes, tpl).parseSoundScript();
+        if (!bytes.empty()) {
+            cm::Extractor ex(bytes, tpl);
+            script = ex.parseSoundScript();
+            for (auto& h : ex.parseScriptLinks().handlerCode) handlerCode.push_back(std::move(h.second));
+        }
     } catch (const std::exception& e) {
         warnings.push_back("sound script " + std::to_string(model.soundScript) + ": " + e.what());
         return {};
@@ -134,20 +231,49 @@ std::string write_model_sounds(const ModelPreview& model, const std::function<st
         warnings.push_back("sound script " + std::to_string(model.soundScript) + " did not read");
         return {};
     }
-    if (script.sounds.empty()) return {};
+    // The scripts it shares with others of its kind. 72 models have all their sounds there.
+    struct Shared {
+        const castlemist::extract::ScriptReference* from;
+        cm::SoundScript script;
+    };
+    const std::vector<castlemist::extract::SharedSoundScript> reached =
+        castlemist::extract::read_shared_scripts(castlemist::extract::read_sound_script(bytes, tpl), bytes, readFile, tpl);
+    std::vector<Shared> shared;
+    for (const castlemist::extract::SharedSoundScript& s : reached) {
+        try {
+            cm::SoundScript r = cm::Extractor(s.bytes, tpl).parseSoundScript();
+            if (r.present && !r.sounds.empty()) shared.push_back({&s.from, std::move(r)});
+        } catch (const std::exception& e) {
+            warnings.push_back("shared sound script " + std::to_string(s.from.fileId) + ": " + e.what());
+        }
+    }
+    if (script.sounds.empty() && shared.empty()) return {};
     const fs::path folder = fs::u8path(folderUtf8);
     std::map<uint32_t, std::string> paths;
     std::set<uint32_t> seen;
     const std::u8string soundsU8 = (folder / "sounds").u8string();
-    for (const cm::MetaSound& m : script.sounds)
-        for (const cm::SoundFile& f : m.files) {
-            if (!seen.insert(f.fileId).second) continue;
-            const std::string name =
-                write_audio_file(f.fileId, readFile, std::string(soundsU8.begin(), soundsU8.end()), warnings, "sounds/");
-            if (!name.empty()) paths[f.fileId] = "sounds/" + name;
-        }
+    const auto write_files = [&](const cm::SoundScript& of) {
+        for (const cm::MetaSound& m : of.sounds)
+            for (const cm::SoundFile& f : m.files) {
+                if (!seen.insert(f.fileId).second) continue;
+                const std::string file =
+                    write_audio_file(f.fileId, readFile, std::string(soundsU8.begin(), soundsU8.end()), warnings, "sounds/");
+                if (!file.empty()) paths[f.fileId] = "sounds/" + file;
+            }
+    };
+    write_files(script);
+    for (const Shared& s : shared) write_files(s.script);
     const std::string name = stem + "_sounds.json";
-    const std::string text = sound_sidecar_json(model, script, model.soundScript, paths).dump(1);
+    json root = sound_sidecar_json(model, script, model.soundScript, paths, &warnings);
+    // Footsteps by ground: only a script with step sounds gets the key.
+    if (json steps = sound_footsteps_json(script, handlerCode); !steps.is_null()) root["footsteps"] = std::move(steps);
+    // Apart from the script's own sounds: a reader that plays every loop must not start a library's.
+    for (const Shared& s : shared) {
+        json part = sound_sidecar_json(model, s.script, s.from->fileId, paths);
+        part["name"] = s.from->label;
+        root["shared"].push_back(std::move(part));
+    }
+    const std::string text = root.dump(1);
     if (!write_bytes(folder / name, std::vector<uint8_t>(text.begin(), text.end()))) {
         warnings.push_back("cannot write " + name);
         return {};

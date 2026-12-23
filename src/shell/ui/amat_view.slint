@@ -1,6 +1,9 @@
 // The material viewer (AMAT): the material's facts, its techniques with their
 // effects, and every shader it holds.
 //
+// The overview also lists the models that use the material and previews it on one of
+// them, a sphere, a box or a flat square.
+//
 // Left: "Overview" and the shader list (index, stage, instruction count, the effects
 // that use it), with a filter. Right: the overview (summary, texture slots, header
 // facts, and each technique's effects with their render state, pixel shader and
@@ -86,9 +89,13 @@ export global AmatView {
     in property <string> usage;
     in property <[string]> models;
     in property <int> preview-row: -1;
-    in property <image> preview;
-    in property <image> cube;
-    in property <string> preview-note;
+    in property <bool> has-models;
+    in property <bool> can-preview;             // false: only picture-note to show
+    in property <int> shape;                    // ui::shell::MaterialShape: 0 model, 1 sphere, 2 box, 3 flat
+    in property <image> picture;
+    in property <string> picture-label;         // how it was drawn; "" with no picture
+    in property <string> picture-note;          // why there is no picture
+    callback pick-shape(int);
     callback preview-model(int);
     callback open-model(int);
 
@@ -452,92 +459,195 @@ component TreeList inherits Rectangle {
     }
 }
 
-component ModelUsage inherits Rectangle {
-    clip: true;
-    HorizontalLayout {
-        padding-left: 16px;
-        padding-right: 16px;
-        spacing: 8px;
-        VerticalLayout {
-            horizontal-stretch: 1;
-            Text {
-                height: 26px;
-                text: AmatView.usage;
-                color: Theme.text;
-                font-size: Theme.body;
-                font-weight: 600;
-                vertical-alignment: center;
-                overflow: elide;
-            }
-            if AmatView.models.length > 0 : ListView {
-                accessible-label: "Models using this material";
-                horizontal-scrollbar-policy: always-off;
-                for label[i] in AmatView.models : Rectangle {
-                    height: 28px;
-                    background: i == AmatView.preview-row ? Theme.selected : transparent;
-                    HorizontalLayout {
-                        Rectangle {
-                            horizontal-stretch: 1;
-                            background: link.has-hover ? Theme.hover : transparent;
-                            accessible-role: button;
-                            accessible-label: "Open " + label;
-                            accessible-action-default => { AmatView.open-model(i); }
-                            Text {
-                                x: 4px;
-                                width: parent.width - 4px;
-                                text: label;
-                                color: Theme.accent;
-                                font-size: Theme.small;
-                                vertical-alignment: center;
-                                overflow: elide;
-                            }
-                            link := TouchArea {
-                                mouse-cursor: pointer;
-                                clicked => { AmatView.open-model(i); }
-                            }
-                        }
-                        Rectangle {
-                            width: 64px;
-                            background: pick.has-hover ? Theme.hover : transparent;
-                            accessible-role: button;
-                            accessible-label: "Preview " + label;
-                            accessible-action-default => { AmatView.preview-model(i); }
-                            Text {
-                                text: "Preview";
-                                color: Theme.text;
-                                font-size: Theme.small;
-                                vertical-alignment: center;
-                                horizontal-alignment: center;
-                            }
-                            pick := TouchArea {
-                                mouse-cursor: pointer;
-                                clicked => { AmatView.preview-model(i); }
-                            }
-                        }
+// The models that use the material. A click on a name opens it; "Preview" shows it here.
+component ModelList inherits Rectangle {
+    ListView {
+        width: parent.width;
+        height: parent.height;
+        accessible-label: "Models using this material";
+        horizontal-scrollbar-policy: always-off;
+        for label[i] in AmatView.models : Rectangle {
+            height: 28px;
+            background: i == AmatView.preview-row ? Theme.selected : transparent;
+            HorizontalLayout {
+                Rectangle {
+                    horizontal-stretch: 1;
+                    background: link.has-hover ? Theme.hover : transparent;
+                    accessible-role: button;
+                    accessible-label: "Open " + label;
+                    accessible-action-default => { AmatView.open-model(i); }
+                    Text {
+                        x: 4px;
+                        width: parent.width - 4px;
+                        text: label;
+                        color: Theme.accent;
+                        font-size: Theme.small;
+                        vertical-alignment: center;
+                        overflow: elide;
+                    }
+                    link := TouchArea {
+                        mouse-cursor: pointer;
+                        clicked => { AmatView.open-model(i); }
+                    }
+                }
+                Rectangle {
+                    width: 64px;
+                    background: pick.has-hover ? Theme.hover : transparent;
+                    accessible-role: button;
+                    accessible-label: "Preview " + label;
+                    accessible-action-default => { AmatView.preview-model(i); }
+                    Text {
+                        text: "Preview";
+                        color: Theme.text;
+                        font-size: Theme.small;
+                        vertical-alignment: center;
+                        horizontal-alignment: center;
+                    }
+                    pick := TouchArea {
+                        mouse-cursor: pointer;
+                        clicked => { AmatView.preview-model(i); }
                     }
                 }
             }
         }
-        if AmatView.cube.width > 0 : Rectangle {
-            width: min(root.height * 0.65, root.width * 0.20);
-            background: Theme.raised;
-            accessible-role: image;
-            accessible-label: "Model texture on a cube";
-            Image { source: AmatView.cube; image-fit: contain; }
-        }
-        if AmatView.models.length > 0 : Rectangle {
-            width: min(root.height, root.width * 0.32);
-            background: Theme.raised;
-            Image { source: AmatView.preview; image-fit: contain; }
+    }
+}
+
+// The picture with its shape choice above and how it was drawn below.
+component PreviewArea inherits Rectangle {
+    HorizontalLayout {
+        x: 0;
+        y: 0;
+        width: parent.width;
+        height: 26px;
+        spacing: 2px;
+        for name[i] in ["Model", "Sphere", "Box", "Flat"] : Rectangle {
+            property <bool> usable: i > 0 || AmatView.has-models;
+            horizontal-stretch: 1;
+            min-width: 0px;
+            preferred-width: 0px;
+            border-radius: Theme.badge-radius;
+            background: i == AmatView.shape ? Theme.selected : self.usable && touch.has-hover ? Theme.hover : transparent;
+            accessible-role: radio-button;
+            accessible-label: "Preview on: " + name;
+            accessible-checkable: true;
+            accessible-checked: i == AmatView.shape;
+            accessible-enabled: self.usable;
+            accessible-action-default => { if self.usable { AmatView.pick-shape(i); } }
             Text {
-                text: AmatView.preview-note;
-                color: Theme.muted;
+                width: parent.width;
+                height: parent.height;
+                text: name;
+                color: i == AmatView.shape ? Theme.accent : parent.usable ? Theme.text : Theme.muted.with-alpha(0.5);
                 font-size: Theme.small;
-                wrap: word-wrap;
+                font-weight: i == AmatView.shape ? 600 : 400;
                 horizontal-alignment: center;
                 vertical-alignment: center;
+                overflow: elide;
+            }
+            touch := TouchArea {
+                enabled: parent.usable;
+                mouse-cursor: parent.usable ? pointer : default;
+                clicked => { AmatView.pick-shape(i); }
             }
         }
+    }
+    Rectangle {
+        x: 0;
+        y: 30px;
+        width: parent.width;
+        height: max(0px, parent.height - self.y - 20px);
+        border-radius: Theme.badge-radius;
+        clip: true;
+        background: Theme.raised;
+        accessible-role: image;
+        accessible-label: "Material preview. " + AmatView.picture-label + AmatView.picture-note;
+        // An Image without a size is drawn at the picture's own size: always give both.
+        Image {
+            x: 4px;
+            y: 4px;
+            width: max(0px, parent.width - 8px);
+            height: max(0px, parent.height - 8px);
+            source: AmatView.picture;
+            image-fit: contain;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+        }
+        Text {
+            x: 8px;
+            width: parent.width - 16px;
+            height: parent.height;
+            text: AmatView.picture-note;
+            color: Theme.muted;
+            font-size: Theme.small;
+            wrap: word-wrap;
+            overflow: elide;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+        }
+    }
+    Text {
+        x: 0;
+        y: parent.height - 18px;
+        width: parent.width;
+        height: 16px;
+        text: AmatView.picture-label;
+        color: Theme.muted;
+        font-size: 11px;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+        overflow: elide;
+    }
+}
+
+// Side by side when there is room for both, else the picture under the list.
+component ModelUsage inherits Rectangle {
+    in property <length> room;     // what this and the technique table share
+    property <bool> stacked: root.width < 460px;
+    property <length> inner-w: max(0px, root.width - 32px);
+    property <length> rows-h: AmatView.models.length * 28px;
+    property <length> list-h: !AmatView.has-models ? 0px
+        : root.stacked ? min(root.rows-h, clamp(root.height * 0.28, 28px, 112px))
+        : max(0px, root.height - 32px);
+    property <length> picture-w: !AmatView.has-models || root.stacked ? min(root.inner-w, 420px)
+        : clamp(root.height * 1.25, 220px, root.inner-w * 0.55);
+    height: !AmatView.can-preview ? 28px + (AmatView.picture-note == "" ? 0px : reason.preferred-height + 8px)
+        : root.stacked ? clamp(root.room * 0.64, 200px, 400px)
+        : clamp(root.room * 0.5, 130px, 320px);
+    clip: true;
+    Text {
+        x: 16px;
+        y: 0;
+        width: AmatView.can-preview && AmatView.has-models && !root.stacked ? root.inner-w - root.picture-w - 12px : root.inner-w;
+        height: 28px;
+        text: AmatView.usage;
+        color: Theme.text;
+        font-size: Theme.body;
+        font-weight: 600;
+        vertical-alignment: center;
+        overflow: elide;
+    }
+    reason := Text {
+        visible: !AmatView.can-preview;
+        x: 16px;
+        y: 28px;
+        width: root.inner-w;
+        text: AmatView.can-preview ? "" : AmatView.picture-note;
+        color: Theme.muted;
+        font-size: Theme.small;
+        wrap: word-wrap;
+    }
+    if AmatView.has-models : ModelList {
+        x: 16px;
+        y: 28px;
+        width: root.stacked ? root.inner-w : root.inner-w - root.picture-w - 12px;
+        height: root.list-h;
+    }
+    if AmatView.can-preview : PreviewArea {
+        x: AmatView.has-models && !root.stacked ? root.width - 16px - root.picture-w : 16px;
+        y: !AmatView.has-models ? 28px : root.stacked ? 28px + root.list-h + 4px : 4px;
+        width: root.stacked ? root.inner-w : root.picture-w;
+        height: max(0px, root.height - self.y - 4px);
     }
 }
 
@@ -547,7 +657,7 @@ component OverviewPane inherits Rectangle {
         y: 0;
         width: parent.width;
         height: parent.height;
-        VerticalLayout {
+        head := VerticalLayout {
             vertical-stretch: 0;
             padding: 16px;
             padding-bottom: 8px;
@@ -610,7 +720,7 @@ component OverviewPane inherits Rectangle {
         }
         Rectangle { height: 1px; background: Theme.hairline; }
         ModelUsage {
-            height: AmatView.models.length == 0 ? 28px : clamp(root.height * 0.30, 100px, 240px);
+            room: root.height - head.preferred-height;
         }
         Rectangle { height: 1px; background: Theme.hairline; }
         TreeList { vertical-stretch: 1; }

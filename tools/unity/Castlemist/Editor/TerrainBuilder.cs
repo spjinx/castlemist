@@ -148,12 +148,13 @@ namespace Castlemist
             var imp = AssetImporter.GetAtPath(path) as TextureImporter;
             bool gw2 = Shader.Find(GW2TerrainShader) != null;
             TextureImporterType want = gw2 ? TextureImporterType.Default : TextureImporterType.NormalMap;
-            if (imp != null && (imp.textureType != want || imp.maxTextureSize < 4096 || (gw2 && (imp.sRGBTexture || imp.alphaSource != TextureImporterAlphaSource.FromInput))))
+            if (imp != null && (imp.textureType != want || imp.maxTextureSize < 4096 || imp.wrapMode != TextureWrapMode.Clamp || (gw2 && (imp.sRGBTexture || imp.alphaSource != TextureImporterAlphaSource.FromInput))))
             {
                 imp.textureType = want;
                 if (gw2) { imp.sRGBTexture = false; imp.alphaSource = TextureImporterAlphaSource.FromInput; imp.alphaIsTransparency = false; }
                 imp.maxTextureSize = 4096;
                 imp.mipmapEnabled = true;
+                imp.wrapMode = TextureWrapMode.Clamp;   // one tile, edge to edge, as the albedo: repeat drew a line between tiles
                 imp.SaveAndReimport();
             }
             var tex = AssetDatabase.LoadAssetAtPath<Texture2D>(path);

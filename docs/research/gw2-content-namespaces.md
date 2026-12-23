@@ -11,8 +11,11 @@ provenance:
   - Retail Gw2.dat root cntc pack and GV2 namespace census
   - Independent UTF-16LE hash reproduction and parent-index checks
   - YT1 ArenaNet content editor and Maya screenshot transcriptions (2026-12-20)
+  - a recovery run over the pack strings, asset paths and public API names (2026-12-22)
 implementation:
   - src/format/content_names.cpp
+  - src/format/content_namespace_table.cpp
+  - tools/namespace_names/recover.py
   - src/extract/content_names.cpp
   - src/extract/content_store.cpp
   - tools/gw2dat_cli/main.cpp
@@ -119,6 +122,90 @@ It searches a parent's children when the remaining budget can cover every candid
 that keeps the full name at or below 300 UTF-16 units. The preview keeps up to 2,048
 candidates from the schema, name-guess vocabularies, devtools and the first 4,096 strings of the
 listed pack, with a budget of 262,144 child hashes.
+
+## The known-name table
+
+`src/format/content_namespace_table.cpp` holds 5,177 recovered full names, one per line.
+`verify_namespace_names()` tries them before the candidate words: a table name is used
+only for a row whose stored code is the hash of that name, under a parent that is already
+verified. A table that does not parse is refused whole (`known_table_refused`). The table
+is outside the attempt budget, so every caller gets it: the pack summary, the CLI and the
+Game Content viewer's Folder row. `--no-known-names` leaves it out, to measure a word
+source by itself.
+
+| Run on the 36,743-row archive | 0 | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | Total |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| Before: CLI default, 12M | 1 | 2 | 65 | 463 | 504 | 47 | 0 | 0 | 0 | 1,082 |
+| Before: CLI, 32M | 1 | 2 | 65 | 463 | 504 | 308 | 94 | 40 | 1 | 1,478 |
+| After: the table alone, no words | 1 | 2 | 81 | 877 | 1,618 | 1,643 | 662 | 283 | 10 | 5,177 |
+
+By branch: `Gw2.Common` went from 1,185 to 4,344 names and `Gw2.World` from 292 to 832
+(against the 32M run). 31,566 rows are still scrambled.
+
+### How a name got into the table
+
+`tools/namespace_names/recover.py` hashes every word under every named parent
+(`search.cpp`, 1.58 billion hashes, about four minutes) and then accepts a matched row only
+when its parent is accepted and one of these holds:
+
+| Proof | Names | Expected chance matches |
+|---|---:|---:|
+| Found by the schema, name-guess or devtools words alone (807 candidates at most) | 126 | 0.0007 |
+| The row has a matched child of its own (two independent hashes) | 1,465 | 0.009 |
+| The word is trusted: a segment accepted elsewhere, or a numbered pattern (1,905 words) | 1,352 | 0.023 |
+| The word is an API or screenshot name as written, or one whole word of one (13,282 words) | 2,233 | 0.150 |
+
+The expected count is words tried times distinct child codes under the accepted parents
+(12,993) over 2^30. About 0.18 chance matches are expected among the 5,177 names.
+
+The whole list was 697,958 spellings, enough for 8.4 chance matches, so a row matched once
+by a word of no special standing is refused: 348 rows. They include five visible chance
+matches, such as `Gw2.Common.0584590deu` (a voice file name), which the 32M CLI run had
+accepted. 43 names of that run are therefore not in the table; the CLI still finds them
+with its own words.
+
+Word sources: the readable strings of all 32 content packs (26,168), the 9,252 asset paths
+of the collision manifest, the names the CLI had found, 8,147 names from the public
+API (`tools/gw2api/fetch_namespace_names.py`: 42 keyless requests, kept out of the
+repository) and 214 words from ArenaNet's tool screenshots
+(`tools/namespace_names/words/devtools-yt2.txt`). The screenshot words and the
+patterns they suggested added 204 names to the 4,973 found without them, and lost none.
+The patterns are numbered names of kinds already proven (`Ch01B`, `E1R4`,
+`Expansion 3`, `Season 3`, `S4e3`, plurals such as `Bosses`). The `Gw2.Common.Expansion N`
+folders alone hold 1,771 of the names. The encrypted text tables (strs) were not used.
+
+```powershell
+gw2dat_cli cntc-dump --dat $env:GW2_TEST_DAT --index gw2_index.db --out-dir packs
+python -I tools/namespace_names/read_packs.py packs data
+python -I tools/gw2api/fetch_namespace_names.py --cache api
+python -I tools/namespace_names/recover.py --data data --search ns_search.exe --out run `
+  --known curated.txt --plain api/gw2api-names.txt `
+  --plain tools/namespace_names/words/devtools-yt2.txt --words data/strings.txt `
+  --words asset-paths.txt --words earlier-names.txt --patterns `
+  --table src/format/content_namespace_table.cpp
+```
+
+`curated.txt` is the union of the names the CLI verifies with `--no-known-names` and
+`--name-source schema`, `name-guess` and `devtools`.
+
+New words go through `recover.py` into the table, not into the CLI's candidate list: that
+list is capped at 32,768, so a word added there pushes another one out (measured: one
+or two names lost per round). The table has no cap and costs no attempts.
+
+### Object names hash without their namespace
+
+An object's code name is `<namespace code>.<object code>`. In 611,366 of 611,371 code
+names read from the 32 packs the first half is the code of the object's own namespace row.
+The second half is the same hash over the bare object name, with no namespace in front.
+32,394 pack strings and their tokens hit 303 distinct words among the 522,277 distinct
+object codes, against 22 expected by chance: for example `Jade`, `Alpine` and `Regrown`
+in one type-60 folder, and the credits' names in another. Hashing the same words as
+`<namespace>.<word>` gave 4 hits against 1.9 expected. A single object match is weak
+(any word hits some object once in about 2,000 tries), so that run shipped no object names.
+[GW2 content object names](gw2-content-objects.md) proves the rule on API names matched by
+id and ships 29,614 object names in a table keyed by folder. It also found that these
+counts gave 99,928 names to the wrong object (the name slot can lie after a child object);
+by the type table's name field there are 611,363 names and 522,274 distinct codes.
 
 ## Measured coverage with the YT1 screenshot vocabulary
 

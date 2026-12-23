@@ -5,12 +5,22 @@
 /// left-handed, +X east, +Y north, +Z down (up = -Z). Proof in
 /// docs/research/gw2-world-frame.md §1.
 ///
-/// Units per metre are UNPROVEN (§1.3), so there is no kMapUnitsPerMetre and
-/// these conversions change axes only: the output stays in map units.
+/// One map unit is one inch (§1.3): kMapUnitsPerMetre. The conversions below
+/// change axes only: their output stays in map units.
 /// @ingroup world
 #pragma once
 
 namespace castlemist::world {
+
+/// @brief Map units per metre: 39.37, so one map unit is one inch. The game's audio engine
+///        scales world vectors by the float nearest 1 / 39.37 and its settings file stores
+///        `distanceScale` = 39.37 (docs/research/gw2-world-frame.md §1.3).
+inline constexpr double kMapUnitsPerMetre = 39.37;
+
+/// @brief Metres per map unit as the exports write it: 0.0254, the exact inch. The game's
+///        own factor, 1 / kMapUnitsPerMetre, is 0.0254000508: 2 parts in a million more.
+///        The exports keep 0.0254 so that no exported number moves.
+inline constexpr float kMetresPerMapUnit = 0.0254f;
 
 /// @brief Map space -> Unity (left-handed, +Y up, +Z forward = north):
 ///        (x, y, z) -> (x, -z, y). A proper rotation (det +1).

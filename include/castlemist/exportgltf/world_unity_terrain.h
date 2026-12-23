@@ -16,7 +16,7 @@
 /// - `<tile>_maphole.png` (WP07): the same size and rows, the map's own hole tiles
 ///   alone (black; white = not a map hole, padding included); only for tiles that
 ///   have one. The manifest tile's `mapHoles` {png, tiles, chunks [{chunk [cx, cy],
-///   tiles, chunkFlags}], rule "UNPROVEN", status "rule-derived-unconfirmed"} and
+///   tiles, chunkFlags}], rule "READ", status "client-rule"} and
 ///   `paddingTiles` say which is which.
 /// - `<tile>_albedo.png`: the block's cell albedos assembled pixel-exact
 ///   (texelsPerChunk per chunk, row 0 north; padded chunks mid-grey).

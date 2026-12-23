@@ -60,7 +60,7 @@ int find_joint(const ModelPreview& m, const std::string& name) {
     return -1;
 }
 
-// Appends src's textures/materials (indices shifted) and returns the material offset.
+// Appends src's textures, materials and game materials (indices shifted) and returns the material offset.
 uint32_t append_materials(ModelPreview& dst, const ModelPreview& src) {
     const int tex_off = static_cast<int>(dst.textures.size());
     const uint32_t mat_off = static_cast<uint32_t>(dst.materials.size());
@@ -76,6 +76,12 @@ uint32_t append_materials(ModelPreview& dst, const ModelPreview& src) {
             if (ex.texIndex >= 0) ex.texIndex += tex_off;
         m.index += mat_off;
         dst.materials.push_back(std::move(m));
+    }
+    for (GameMaterial g : src.gameMaterials) {
+        g.index += mat_off;
+        for (GameSamplerCPU& s : g.samplers)
+            if (s.gameTex >= 0) s.gameTex += tex_off;
+        dst.gameMaterials.push_back(std::move(g));
     }
     return mat_off;
 }
@@ -248,6 +254,52 @@ size_t merge_into(ModelPreview& dst, const ModelPreview& src) {
         dst.meshes.push_back(std::move(mesh));
     }
     return first;
+}
+
+size_t merge_aligned(ModelPreview& dst, const ModelPreview& src, const std::string& joint) {
+    const int sj = find_joint(src, joint);
+    const int bj = find_joint(dst, joint);
+    if (sj < 0 || bj < 0) return merge_into(dst, src);
+    // Turned and moved, never resized: a joint with a scaled bind (the Springer Kit's holster
+    // made it 20 times wider, 2026-12-21) must not scale the piece.
+    Mat t = attach_transform(src, sj, dst, bj);
+    for (int row = 0; row < 3; ++row) {  // Gram-Schmidt over the three axes
+        double* a = &t[static_cast<size_t>(row) * 4];
+        for (int prev = 0; prev < row; ++prev) {
+            const double* b = &t[static_cast<size_t>(prev) * 4];
+            const double d = a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+            for (int k = 0; k < 3; ++k) a[k] -= d * b[k];
+        }
+        const double len = std::sqrt(a[0] * a[0] + a[1] * a[1] + a[2] * a[2]);
+        if (!(len > 1e-9) || !std::isfinite(len)) return merge_into(dst, src);  // no usable frame
+        for (int k = 0; k < 3; ++k) a[k] /= len;
+    }
+    const Mat from = inverse(load(src.joints[static_cast<size_t>(sj)].invWorld));
+    const Mat to = inverse(load(dst.joints[static_cast<size_t>(bj)].invWorld));
+    for (int k = 0; k < 3; ++k)  // the joint's place in src lands on its place in dst
+        t[12 + static_cast<size_t>(k)] = to[12 + static_cast<size_t>(k)] -
+            (from[12] * t[static_cast<size_t>(k)] + from[13] * t[4 + static_cast<size_t>(k)] + from[14] * t[8 + static_cast<size_t>(k)]);
+    double off = 0;
+    for (int i = 0; i < 16; ++i) off = std::max(off, std::fabs(t[i] - (i % 5 == 0 ? 1.0 : 0.0)));
+    if (off < 1e-4) return merge_into(dst, src);  // already there
+
+    ModelPreview moved = src;
+    const Mat t_inv = inverse(t);
+    for (ModelMeshCPU& mesh : moved.meshes)
+        for (GVertex& v : mesh.vertices) transform_vertex(t, v);
+    // The joints dst lacks move with the geometry; one hung from a joint dst has
+    // gets its local bind from dst's copy of that joint.
+    for (ModelJoint& j : moved.joints) {
+        if (find_joint(dst, j.name) >= 0) continue;
+        const Mat inv_world = mul(t_inv, load(j.invWorld));
+        for (int k = 0; k < 16; ++k) j.invWorld[k] = static_cast<float>(inv_world[k]);
+        const Mat world = inverse(inv_world);
+        for (int k = 0; k < 3; ++k) j.pos[k] = static_cast<float>(world[12 + k]);
+        if (j.parent < 0 || static_cast<size_t>(j.parent) >= src.joints.size()) continue;
+        const int dp = find_joint(dst, src.joints[static_cast<size_t>(j.parent)].name);
+        if (dp >= 0) set_local(j, mul(world, load(dst.joints[static_cast<size_t>(dp)].invWorld)));
+    }
+    return merge_into(dst, moved);
 }
 
 bool attach_rigid(ModelPreview& dst, const ModelPreview& weapon, const std::string& weapon_joint,

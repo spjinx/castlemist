@@ -79,6 +79,11 @@ paths. See
 [index_db.h](../../include/castlemist/db/index_db.h) and
 [mft_listview.cpp](../../src/ui/mft_listview.cpp).
 
+Opening the manifest in the browser shows it as a table: asset path, model, type and
+collision, searched and sorted in place. A file id opens that entry. The table uses the
+same reader as the command below. See
+[shell_tables.cpp](../../src/ui/shell_tables.cpp).
+
 ```powershell
 gw2dat_cli collision-manifest --dat Gw2.dat --index gw2_index.db --template gw2_packfile.json
 ```

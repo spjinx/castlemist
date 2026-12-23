@@ -5,6 +5,8 @@
 
 #include "castlemist/ui/shell_web.h"
 
+#include "detail/shell_dwrite.h"
+
 #include <windows.h>
 
 #include <dwrite_3.h>
@@ -15,16 +17,11 @@
 
 namespace castlemist::ui::shell {
 
-namespace {
-
-uint16_t be16(const uint8_t* p) { return uint16_t(p[0] << 8 | p[1]); }
-uint32_t be32(const uint8_t* p) { return uint32_t(p[0]) << 24 | uint32_t(p[1]) << 16 | uint32_t(p[2]) << 8 | p[3]; }
-
-constexpr size_t kMaxFont = size_t(32) << 20;
+namespace detail {
 
 /// DirectWrite's factory, made once (dwrite.dll is loaded on first use, so the program
 /// does not import it).
-IDWriteFactory5* dwrite() {
+IDWriteFactory5* dwrite_factory5() {
     static IDWriteFactory5* factory = nullptr;
     static std::once_flag once;
     std::call_once(once, [] {
@@ -41,6 +38,17 @@ IDWriteFactory5* dwrite() {
     });
     return factory;
 }
+
+} // namespace detail
+
+namespace {
+
+IDWriteFactory5* dwrite() { return detail::dwrite_factory5(); }
+
+uint16_t be16(const uint8_t* p) { return uint16_t(p[0] << 8 | p[1]); }
+uint32_t be32(const uint8_t* p) { return uint32_t(p[0]) << 24 | uint32_t(p[1]) << 16 | uint32_t(p[2]) << 8 | p[3]; }
+
+constexpr size_t kMaxFont = size_t(32) << 20;
 
 /// A WOFF2 UIntBase128, with overflow and non-minimal values rejected.
 bool base128(const uint8_t* d, size_t n, size_t& at, uint32_t& value) {
@@ -198,6 +206,15 @@ std::string sfnt_family(const uint8_t* d, size_t n, std::string* subfamily) {
         return family;
     }
     return {};
+}
+
+bool web_font_sfnt(const uint8_t* d, size_t n, std::vector<uint8_t>& sfnt, std::string& why) {
+    sfnt.clear();
+    if (!d || n < 12 || n > kMaxFont || (std::memcmp(d, "wOFF", 4) != 0 && std::memcmp(d, "wOF2", 4) != 0)) {
+        why = "not a WOFF font";
+        return false;
+    }
+    return unpack_web_font(d, n, sfnt, why);
 }
 
 bool font_sample_sheet(const uint8_t* d, size_t n, int width, ImagePixels& out, std::string& family, std::string& why) {

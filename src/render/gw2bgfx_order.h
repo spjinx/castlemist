@@ -44,8 +44,21 @@ inline uint8_t gw2bgfx_blend_rank(uint8_t blend, uint8_t alphaRef) {
     return static_cast<uint8_t>((kRank[(blend & 0xf) + (blend != 0 ? 1 : 0)] + (alphaRef != 0 ? 1 : 0)) & 0x3);
 }
 
+/// True for the ranks that are drawn before every blended one: opaque, and opaque with an
+/// alpha test.
+inline bool gw2bgfx_opaque_rank(uint8_t blendRank) { return blendRank < 2; }
+
+/// Where a draw of @p blendRank goes in the order. Glass that samples the scene behind it goes
+/// after everything opaque, which that scene is made of, and before everything blended, which
+/// can be in front of it. The other draws keep their order among themselves, so a model without
+/// glass is drawn as it was.
+inline uint8_t gw2bgfx_order_rank(uint8_t blendRank, bool samplesScene) {
+    if (samplesScene) return 2;
+    return static_cast<uint8_t>(gw2bgfx_opaque_rank(blendRank) ? blendRank : blendRank + 1);
+}
+
 /// The draws' indices in bgfx's default order with the program handle replaced: by @p rank
-/// (gw2bgfx_blend_rank), then by the first index whose @p program is the same as the draw's
+/// (gw2bgfx_blend_rank through gw2bgfx_order_rank), then by the first index whose @p program is the same as the draw's
 /// (any id that is equal exactly when two draws share a program), then by index. A draw
 /// past the end of @p program counts as having a program of its own.
 inline std::vector<uint32_t> gw2bgfx_draw_order(const std::vector<uint8_t>& rank, const std::vector<uint32_t>& program) {

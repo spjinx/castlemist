@@ -9,6 +9,7 @@
 #include <vector>
 
 #include "castlemist/extract/model_types.h"
+#include "castlemist/world/prop_swaps.h"
 #include "castlemist/world/world_scene.h"
 
 #include "detail/math.h"
@@ -77,5 +78,36 @@ float max_column_length(const float w[16]);
 /// unit. Triangles are two-sided. Returns t >= 0, or -1 for no hit, a
 /// singular or non-finite matrix, or an empty model.
 float ray_model_hit(const ModelPreview& m, const float worldColMajor[16], const float o[3], const float d[3]);
+
+/// @brief The view's mesh slots for placements with their own textures.
+///
+/// Slots 0..models-1 are the scene's models as they are; each distinct swap set
+/// (world::prop_swaps) owns one slot after them. A slot past the models draws the
+/// same GPU buffers as its model with other textures, so everything that groups by
+/// mesh index (buckets, game shader groups) keeps identical placements together.
+class PropSwapSlots {
+public:
+    void reset(const castlemist::world::WorldScene& s);
+    /// Models plus swap sets: the size of every per-mesh array.
+    size_t size() const { return models_ + swaps_.sets.size(); }
+    size_t models() const { return models_; }
+    /// The model slot @p slot draws (itself below models()).
+    uint32_t model_of(uint32_t slot) const {
+        return slot < models_ || slot >= size() ? slot : swaps_.sets[slot - models_].model;
+    }
+    /// Model @p m is in: settles which slot each of its sets draws with. A set that
+    /// changes nothing on @p preview's materials draws as the model; two that change
+    /// the same draw with one slot. Returns the slots in use, ascending.
+    std::vector<uint32_t> settle(uint32_t m, const ModelPreview& preview);
+    /// The slot of scene prop @p prop (its model's own before settle()).
+    uint32_t slot_of(uint32_t prop, uint32_t model) const;
+    /// What slot @p slot changes (after settle(): only what counts); nothing for a model's own slot.
+    const castlemist::world::PropSwap& changes(uint32_t slot) const;
+
+private:
+    size_t models_ = 0;
+    castlemist::world::PropSwaps swaps_;
+    std::vector<uint32_t> slot_;   ///< per set, once settled
+};
 
 } // namespace castlemist::render

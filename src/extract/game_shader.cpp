@@ -315,6 +315,8 @@ GameMaterial extract_game_material(Gw2Dat& dat, const nlohmann::json& tpl, const
     out.prepassTextureCutout = set.prepassTextureCutout;
     out.colourDiscard = set.psIndex >= 0 && size_t(set.psIndex) < set.shaders.size() &&
                         set.shaders[size_t(set.psIndex)].hasTextureDiscard;
+    out.colourTimesTwo = set.psIndex >= 0 && size_t(set.psIndex) < set.shaders.size() &&
+                         castlemist::extract::shader_doubles_texture_times_colour(set.shaders[size_t(set.psIndex)].dxbc);
     // Facts from the drawn shaders (shader_recipe.h). Additive: nothing above reads it,
     // and it can never fail the material (build_shader_recipe does not throw).
     try {

@@ -109,19 +109,19 @@ CM_TEST(catalog_facts_dat, the_font_tables_references_are_files_of_the_archive) 
     for (uint32_t f : links) ++tags[tag_of_file(dat, f)];
     for (const auto& [tag, n] : tags) std::printf("    %-8s %zu\n", tag.empty() ? "(none)" : tag.c_str(), n);
     CHECK(std::is_sorted(links.begin(), links.end()));
-    // The scan by encoding (UNPROVEN layout, name_guess.h) also finds values that only
-    // look like references: they resolve to no file, and the catalogue ignores them. The
-    // ones that resolve are the glyph pages, headerless files the sniffer calls binary.
+    // Read by the table's own layout (name_guess.h): every file a slot names is in the
+    // archive, a headerless glyph file the sniffer calls binary.
     size_t resolved = 0;
     for (const auto& [tag, n] : tags) resolved += tag.empty() ? 0 : n;
     CHECK(resolved >= 300);
+    CHECK_EQ(resolved, links.size());
 }
 
 // CASTLEMIST_TEXT_CENSUS=<file>: every text entry's kind and its first bytes, one per
 // line, to judge text_kind()'s rules on the whole archive (needs GW2_TEST_INDEX_DB).
 CM_TEST(catalog_facts_dat, text_census) {
     const char* out_path = std::getenv("CASTLEMIST_TEXT_CENSUS");
-    if (!out_path || !*out_path) SKIP_NO_DATA("set CASTLEMIST_TEXT_CENSUS=<file> to write the census");
+    if (!out_path || !*out_path) SKIP_OPT_IN("set CASTLEMIST_TEXT_CENSUS=<file> to write the census");
     Gw2Dat& dat = facts_dat();
     const char* idx = std::getenv("GW2_TEST_INDEX_DB");
     if (!idx || !*idx) SKIP_NO_DATA("needs GW2_TEST_INDEX_DB");

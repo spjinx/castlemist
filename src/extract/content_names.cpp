@@ -185,7 +185,7 @@ void add_namespace_schema_words(NamespaceCandidates& out,
         }
     };
     add_enum_labels(cschema::ItemType::Weapon);
-    add_enum_labels(cschema::ItemRarity::Ascended);
+    add_enum_labels(cschema::ItemRarity::Legendary);
     add_enum_labels(cschema::ArmorSlot::Shoulders);
     add_enum_labels(cschema::ArmorWeightClass::Heavy);
 }

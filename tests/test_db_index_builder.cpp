@@ -1121,12 +1121,29 @@ CM_TEST(index_generation, a_rebuild_from_parser_version_two_re_reads_only_what_t
     if (selective) CHECK_EQ(entry_text(s.db, 1, "size_stripped"), std::string("123"));  // reused, not re-read
 }
 
-// Only the two sniff-only transitions keep rows across stamped parser versions.
+CM_TEST(index_generation, upgrading_parser_four_rechecks_binary_rows_only) {
+    Sandbox s("tagged_sound");
+    Archive a = v1();
+    a.rows.push_back({"<!DOCTYPE html>\n"});
+    write_archive(s.dat, a);
+    CHECK(s.build().ok());
+    CHECK(exec_on(s.db, "UPDATE meta SET value='4' WHERE key='parser_version'; "
+                        "UPDATE entries SET type='binary' WHERE base_id=7; "
+                        "UPDATE entries SET size_stripped=123 WHERE base_id=4;"));
+    CHECK_EQ(processed_by(s), size_t(2));  // file-id table and the row marked binary
+    CHECK_EQ(entry_text(s.db, 7, "type"), std::string("text"));
+    CHECK_EQ(entry_text(s.db, 4, "size_stripped"), std::string("123"));
+    CHECK_EQ(processed_by(s), size_t(0));
+}
+
+// Only the known sniff-only transitions keep rows across stamped parser versions.
 CM_TEST(index_generation, only_the_known_sniff_upgrades_reuse_rows_across_versions) {
     CHECK(row_reuse("2", "3") == RowReuse::SniffOnly);
     CHECK(row_reuse("2", "4") == RowReuse::None);
     CHECK(row_reuse("3", "4") == RowReuse::SniffOnly);
-    CHECK(row_reuse("4", "5") == RowReuse::None);
+    CHECK(row_reuse("3", "5") == RowReuse::SniffOnly);
+    CHECK(row_reuse("4", "5") == RowReuse::SniffOnly);
+    CHECK(row_reuse("5", "6") == RowReuse::None);
     CHECK(row_reuse("4", "3") == RowReuse::None);
     CHECK(row_reuse("1", "3") == RowReuse::None);
     CHECK(row_reuse("3", "2") == RowReuse::None);
@@ -1980,6 +1997,15 @@ CM_TEST(index_clues, manifest_paths_and_links_survive_index_upgrade_and_replacem
             CHECK(exact_alias.has_value());
             CHECK_EQ(*exact_alias, 126u);
             CHECK(!castlemist::db::model_collision_file_id(8008));
+            // The other way round: a collision file names its model and the path.
+            const auto model = castlemist::db::collision_model_link(123);
+            CHECK(model.has_value());
+            if (model) {
+                CHECK_EQ(model->model_file_id, 8003u);
+                CHECK_EQ(model->asset_path, "Creature" + std::string(1, char(92)) + "Crab.amdl2");
+            }
+            CHECK(!castlemist::db::collision_model_link(8003));   // a model is no collision file
+            CHECK(!castlemist::db::collision_model_link(0));
             CHECK_EQ(paths.size(), size_t{1});
             CHECK_EQ(paths.at(3), "Creature\\Crab.amdl2");
             CHECK(castlemist::db::packfiles_with_chunk("main", 1) == std::vector<uint32_t>{9});
@@ -1989,6 +2015,7 @@ CM_TEST(index_clues, manifest_paths_and_links_survive_index_upgrade_and_replacem
         castlemist::db::bind_archive("other");
         CHECK(castlemist::db::packfiles_with_chunk("main", 1).empty());
         CHECK(!castlemist::db::model_collision_file_id(8003));
+        CHECK(!castlemist::db::collision_model_link(123));
         castlemist::db::close();
         castlemist::db::bind_archive({});
     };

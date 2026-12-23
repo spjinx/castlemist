@@ -20,8 +20,10 @@
 
 #include <memory>
 #include <string>
+#include <vector>
 
-struct ModelPreview;
+#include "castlemist/extract/model_types.h"
+#include "castlemist/ui/preview_controls.h"
 
 namespace castlemist::ui {
 
@@ -53,6 +55,14 @@ public:
     /// @p keep_view: the same subject composed anew (another look, another option), so
     /// the orbit and the zoom stay as the user left them; otherwise the view starts over.
     void set_model(std::shared_ptr<const ModelPreview> model, bool keep_view = false);
+    /// One mesh of the model on show with other vertices (as many as it has).
+    struct MeshVertices {
+        size_t mesh = 0;   ///< index into ModelPreview::meshes
+        std::vector<GVertex> vertices;
+    };
+    /// Draws @p meshes with these vertices from now on (another blend of their blend shapes);
+    /// the view, the clip and the mode stay. False when they do not fit the model on show.
+    bool update_vertices(const std::vector<MeshVertices>& meshes);
     bool has_model() const { return model_ != nullptr; }
     const ModelPreview* model() const { return model_.get(); }
 
@@ -76,6 +86,20 @@ public:
     int clip() const;
     bool playing() const;
     void set_playing(bool on);
+    /// Replaces the model's clips by @p carrier's (no upload; at rest, stopped).
+    void set_clips(const ModelPreview& carrier);
+    /// Poses the model @p seconds into clip @p clip and leaves it there: for a caller
+    /// with a clock of its own. A clip that is not there: the rest pose.
+    void pose_clip(int clip, float seconds);
+    /// Poses the clip on show at @p seconds (wrapped into the clip), paused or not.
+    void seek(float seconds);
+    /// How fast a playing clip runs, 0..8 times real time.
+    void set_speed(float speed);
+    float clip_time() const;
+
+    /// The view's own light (preview_controls.h): every display mode, Shader too.
+    void set_light(const preview::Light& light);
+    const preview::Light& light() const { return light_; }
 
     /// What the view shows, for a status line.
     struct Stats {
@@ -106,9 +130,11 @@ private:
     std::shared_ptr<const ModelPreview> model_;
     float aspect() const;   ///< the client area's width / height
     Mode mode_ = Mode::Full;
+    preview::Light light_;
     bool skeleton_ = false;
     bool dragging_ = false;
     bool ticking_ = false;
+    float speed_ = 1.0f;
     POINT drag_last_{};
     unsigned long long frames_ = 0;
 };

@@ -25,7 +25,7 @@ using TextureLookup = std::function<const CappedTexture*(uint32_t fileId)>;
 ///        decoded or encoded (raw bytes in, raw bytes out).
 struct BakeSettings {
     int texelsPerChunk = 256;
-    float groundRepeats = kGroundRepeatsPerChunk;
+    float groundRepeats = kGroundRepeatsPerChunk;   ///< only for a chunk that stores no repeat (ground_repeats)
     bool srgbColour = true;
 };
 

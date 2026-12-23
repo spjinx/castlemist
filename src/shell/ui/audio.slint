@@ -1,4 +1,4 @@
-// The audio viewers: a voice bank index (ABIX) and a sound script (AMSP).
+// The audio viewers: a voice bank index (ABIX), a bank (ABNK) and a sound script (AMSP).
 //
 // The index: every bank number some language names, filtered by number or file id,
 // with one dot per language (filled: the bank file is in this archive; hollow: the
@@ -6,7 +6,7 @@
 // archive has it, while the lookup runs or after it failed); the selected bank's sounds per
 // language, each with Play and Export. The script: its sounds, triggers, handlers,
 // script references and properties as tabs with counts, every sound playable with
-// its files. Both share one transport bar at the bottom.
+// its files. All share one transport bar at the bottom.
 //
 // Everything shown comes from the AudioView global, which C++ fills
 // (src/shell/shell_audio.cpp over castlemist/ui/shell_audio.h); every click goes
@@ -62,7 +62,7 @@ export struct AudioRowItem {
 }
 
 export global AudioView {
-    // What is open: 1 a voice bank index, 2 a sound script.
+    // What is open: 1 a voice bank index, 2 a sound script, 3 a standalone bank.
     in property <int> kind;
     in property <bool> loading;
     in property <string> error;
@@ -86,13 +86,20 @@ export global AudioView {
     in property <bool> bank-loading;
     in-out property <bool> hide-encrypted;
     in property <[AudioSoundItem]> sounds;
+    in property <int> sort-column;
+    in property <bool> descending;
+    callback sort-sounds(int);
     in-out property <length> sound-scroll-y;
 
     // ---- the sound script ----
     in property <[AudioTabItem]> script-tabs;
     in-out property <int> script-tab: 0;
     in-out property <string> script-filter;
+    in property <[AudioTabItem]> grounds;       // the grounds a script has step sounds for; "All" first
+    in property <int> ground: 0;
+    in property <bool> grounds-shown;           // the Sounds tab of a script with steps
     in property <[AudioRowItem]> rows;
+    in property <[string]> shared-scripts;      // "Also uses the shared script rootanims · 155 sounds"
     in-out property <int> current-row: -1;
     in-out property <length> row-scroll-y;
     in property <string> row-note;              // what the selected row says in full
@@ -134,11 +141,14 @@ export global AudioView {
     callback sound-export(int);
     callback script-tab-selected(int);
     callback script-filter-edited(string);
+    callback ground-selected(int);              // shows that ground's steps and plays one
     callback row-clicked(int);
     callback row-toggled(int);
     callback row-play(int);
     callback row-export(int);
     callback row-open(int);
+    callback shared-show(int) -> int;           // lists that script's sounds; the row they start at, or -1
+    callback shared-open(int);
     callback play-toggled();
     callback stop();
     callback seek(float, bool);                 // position 0..1, let go
@@ -592,9 +602,34 @@ component BankList inherits Rectangle {
     }
 }
 
+component SortHeading inherits Rectangle {
+    in property <int> column;
+    in property <string> label;
+    property <bool> current: AudioView.sort-column == root.column;
+    accessible-role: button;
+    accessible-label: "Sort by " + root.label;
+    accessible-action-default => { AudioView.sort-sounds(root.column); }
+    Text {
+        // Sized, so it starts where its column's values do and can elide.
+        x: 0;
+        width: parent.width;
+        text: root.label + (root.current ? (AudioView.descending ? " \u{2193}" : " \u{2191}") : "");
+        color: tap.has-hover || root.current ? Theme.accent : Theme.muted;
+        font-size: 11px;
+        font-weight: 600;
+        vertical-alignment: center;
+        overflow: elide;
+    }
+    tap := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { AudioView.sort-sounds(root.column); }
+    }
+}
+
 component SoundHeader inherits Rectangle {
     in property <bool> narrow;
     in property <bool> tight;       // the format goes to the row's second line too
+    in property <bool> sized;       // the size has its own column
     height: 28px;
     background: Theme.panel;
     Rectangle { y: parent.height - 1px; height: 1px; background: Theme.hairline; }
@@ -602,11 +637,11 @@ component SoundHeader inherits Rectangle {
         padding-left: root.narrow ? 10px : 14px;
         padding-right: root.narrow ? 10px : 14px;
         spacing: root.narrow ? 6px : 10px;
-        Text { width: root.narrow ? 26px : 34px; text: "#"; color: Theme.muted; font-size: 11px; font-weight: 600; vertical-alignment: center; }
-        Text { width: root.narrow ? 58px : 82px; text: "VOICE ID"; color: Theme.muted; font-size: 11px; font-weight: 600; vertical-alignment: center; overflow: elide; }
-        if !root.tight : Text { width: root.narrow ? 64px : 86px; text: "FORMAT"; color: Theme.muted; font-size: 11px; font-weight: 600; vertical-alignment: center; }
-        Text { width: root.narrow ? 52px : 64px; text: "LENGTH"; color: Theme.muted; font-size: 11px; font-weight: 600; vertical-alignment: center; }
-        if !root.narrow : Text { width: 72px; text: "SIZE"; color: Theme.muted; font-size: 11px; font-weight: 600; vertical-alignment: center; }
+        SortHeading { width: root.narrow ? 26px : 34px; label: "#"; column: 0; }
+        SortHeading { width: root.narrow ? 58px : 82px; label: "VOICE ID"; column: 1; }
+        if !root.tight : SortHeading { width: root.narrow ? 64px : 86px; label: "FORMAT"; column: 2; }
+        SortHeading { width: root.narrow ? 58px : 64px; label: "LENGTH"; column: 3; }
+        if root.sized : SortHeading { width: 72px; label: "SIZE"; column: 4; }
         Text { horizontal-stretch: 1; text: root.narrow ? "" : "LINE"; color: Theme.muted; font-size: 11px; font-weight: 600; vertical-alignment: center; }
         Rectangle { width: 52px; }
     }
@@ -615,56 +650,58 @@ component SoundHeader inherits Rectangle {
 component SoundTable inherits Rectangle {
     in property <bool> narrow;
     in property <bool> tight;       // the format goes to the row's second line too
+    in property <bool> sized;       // the size has its own column
     list := ListView {
         vertical-scrollbar-policy: always-off;
         horizontal-scrollbar-policy: always-off;
         accessible-label: "Sounds of the bank";
         content-y <=> AudioView.sound-scroll-y;
         for s[i] in AudioView.sounds : Rectangle {
-            // Narrow: the size and the line go under the row.
-            height: root.narrow ? 44px : 30px;
+            // Narrow: the line, and what has no column, go under the row.
+            property <bool> second-line: root.narrow && (!root.sized || root.tight || s.note != "");
+            height: second-line ? 44px : 30px;
             background: s.playing ? Theme.selected : touch.has-hover ? Theme.hover : transparent;
             accessible-role: list-item;
             accessible-label: "Slot " + s.slot + ", voice " + s.voice + ", " + s.format + ", " + s.length + ", " + s.size + ". " + s.note;
             accessible-action-default => { if s.playable { AudioView.sound-play(i); } }
             touch := TouchArea { double-clicked => { if s.playable { AudioView.sound-play(i); } } }
             VerticalLayout {
-              padding-top: root.narrow ? 3px : 0px;
-              padding-bottom: root.narrow ? 4px : 0px;
+              padding-top: second-line ? 3px : 0px;
+              padding-bottom: second-line ? 4px : 0px;
               HorizontalLayout {
                 padding-left: root.narrow ? 10px : 14px;
                 padding-right: root.narrow ? 10px : 14px;
                 spacing: root.narrow ? 6px : 10px;
-                height: root.narrow ? 22px : 30px;
+                height: second-line ? 22px : 30px;
                 Text { width: root.narrow ? 26px : 34px; text: s.slot; color: Theme.muted; font-size: Theme.small; font-family: "Consolas"; vertical-alignment: center; }
                 Text { width: root.narrow ? 58px : 82px; text: s.voice; color: s.muted ? Theme.muted : Theme.text; font-size: Theme.small; font-family: "Consolas"; vertical-alignment: center; overflow: elide; }
                 if !root.tight : Text { width: root.narrow ? 64px : 86px; text: s.format; color: s.muted ? Theme.warning : Theme.text; font-size: Theme.small; vertical-alignment: center; overflow: elide; }
-                Text { width: root.narrow ? 52px : 64px; text: s.length; color: Theme.muted; font-size: Theme.small; font-family: "Consolas"; vertical-alignment: center; }
-                if !root.narrow : Text { width: 72px; text: s.size; color: Theme.muted; font-size: Theme.small; font-family: "Consolas"; vertical-alignment: center; }
+                Text { width: root.narrow ? 58px : 64px; text: s.length; color: Theme.muted; font-size: Theme.small; font-family: "Consolas"; vertical-alignment: center; }
+                if root.sized : Text { width: 72px; text: s.size; color: Theme.muted; font-size: Theme.small; font-family: "Consolas"; vertical-alignment: center; }
                 Text { horizontal-stretch: 1; text: root.narrow ? "" : s.note; color: s.muted ? Theme.muted : Theme.text; font-size: Theme.small; vertical-alignment: center; overflow: elide; }
                 HorizontalLayout {
                     width: 52px;
                     spacing: 4px;
                     alignment: end;
                     if s.playable : RowGlyph {
-                        y: root.narrow ? 0px : 4px;
+                        y: second-line ? 0px : 4px;
                         glyph: s.playing ? VGlyph.pause : VGlyph.play;
                         lit: s.playing;
                         tip: "Play voice " + s.voice;
                         clicked => { AudioView.sound-play(i); }
                     }
                     if s.exportable : RowGlyph {
-                        y: root.narrow ? 0px : 4px;
+                        y: second-line ? 0px : 4px;
                         glyph: Glyph.export;
                         tip: "Export voice " + s.voice;
                         clicked => { AudioView.sound-export(i); }
                     }
                 }
               }
-              if root.narrow : Text {
+              if second-line : Text {
                 x: 10px + 26px + 6px;
                 width: parent.width - 52px;
-                text: (root.tight ? s.format + "  \u{00B7}  " : "") + s.size + (s.note == "" ? "" : "  \u{00B7}  " + s.note);
+                text: (root.tight ? s.format + "  \u{00B7}  " : "") + (root.sized ? s.note : s.size + (s.note == "" ? "" : "  \u{00B7}  " + s.note));
                 color: Theme.muted;
                 font-size: 11px;
                 vertical-alignment: center;
@@ -696,11 +733,14 @@ component SoundTable inherits Rectangle {
 }
 
 component IndexView inherits Rectangle {
-    // Narrow: the bank's table puts the size and the spoken line on a second line.
-    property <bool> narrow: root.width < 900px;
-    property <length> bank-w: root.narrow ? clamp(root.width * 0.34, 150px, 240px) : 260px;
+    // Narrow: the bank's table puts the spoken line on a second line.
+    property <bool> standalone: AudioView.kind == 3;
+    property <bool> narrow: root.width < (root.standalone ? 600px : 900px);
+    property <length> bank-w: root.standalone ? 0px : root.narrow ? clamp(root.width * 0.34, 150px, 240px) : 260px;
     // Tight (a ~420 px preview leaves the table ~270): the format joins the second line.
     property <bool> tight: root.width - root.bank-w < 330px;
+    // The narrow columns with a size column need ~390 px.
+    property <bool> sized: !root.narrow || root.width - root.bank-w >= 400px;
     HorizontalLayout {
         // Placed, not sized from its content: its widths follow the card's.
         x: 0;
@@ -708,7 +748,7 @@ component IndexView inherits Rectangle {
         width: parent.width;
         height: parent.height;
         // The banks.
-        Rectangle {
+        if !root.standalone : Rectangle {
             width: root.bank-w;
             background: Theme.panel;
             Rectangle { x: parent.width - 1px; width: 1px; background: Theme.hairline; }
@@ -719,7 +759,7 @@ component IndexView inherits Rectangle {
                     padding-bottom: 6px;
                     spacing: 6px;
                     SearchBox {
-                        placeholder: "Bank number or file ID";
+                        placeholder: root.bank-w < 220px ? "Bank or ID" : "Bank number or file ID";
                         text <=> AudioView.bank-filter;
                         edited(t) => { AudioView.bank-filter-edited(t); }
                     }
@@ -760,7 +800,7 @@ component IndexView inherits Rectangle {
         // The bank picked.
         VerticalLayout {
             horizontal-stretch: 1;
-            TabStrip {
+            if !root.standalone : TabStrip {
                 tabs: AudioView.languages;
                 current: AudioView.language;
                 compact: root.narrow;
@@ -818,8 +858,8 @@ component IndexView inherits Rectangle {
                 Rectangle { horizontal-stretch: 1; }
               }
             }
-            SoundHeader { narrow: root.narrow; tight: root.tight; }
-            SoundTable { vertical-stretch: 1; narrow: root.narrow; tight: root.tight; }
+            SoundHeader { narrow: root.narrow; tight: root.tight; sized: root.sized; }
+            SoundTable { vertical-stretch: 1; narrow: root.narrow; tight: root.tight; sized: root.sized; }
         }
     }
 }
@@ -839,6 +879,11 @@ component RowList inherits Rectangle {
             list.content-y = -((AudioView.current-row + 1) * root.row-h - list.visible-height);
         }
         AudioView.row-clicked(AudioView.current-row);
+    }
+    // Row @row at the top of the list, or as near as the list's end lets it.
+    public function show-row(row: int) {
+        if row < 0 { return; }
+        list.content-y = -max(0px, min(row * root.row-h, AudioView.rows.length * root.row-h - list.visible-height));
     }
     keys := FocusScope {
         key-pressed(e) => {
@@ -1051,7 +1096,7 @@ component RowList inherits Rectangle {
                         overflow: elide;
                     }
                     Text {
-                        width: 120px;
+                        width: r.c == "" ? 0px : 120px;     // a sound's words use the room
                         text: r.c;
                         color: Theme.muted;
                         font-size: Theme.small;
@@ -1249,7 +1294,7 @@ component ScriptView inherits Rectangle {
             spacing: 10px;
             SearchBox {
                 width: root.narrow ? root.width - 20px : 300px;
-                placeholder: "Filter by name or category";
+                placeholder: "Filter by name, category or bone";
                 text <=> AudioView.script-filter;
                 edited(t) => { AudioView.script-filter-edited(t); }
             }
@@ -1263,19 +1308,72 @@ component ScriptView inherits Rectangle {
                 overflow: elide;
             }
         }
-        RowList { vertical-stretch: 1; narrow: root.narrow; }
-        TuneBar { narrow: root.narrow; }
-        Rectangle {
-            height: AudioView.row-note == "" ? 0px : 40px;
-            clip: true;
-            Rectangle { y: 0; height: 1px; background: Theme.hairline; }
+        // Footsteps: pick a ground to see and hear its steps.
+        if AudioView.grounds-shown : HorizontalLayout {
+            padding-left: 10px;
+            padding-right: 10px;
+            spacing: 4px;
             Text {
-                x: 14px;
-                width: parent.width - 28px;
+                text: "Ground";
+                color: Theme.muted;
+                font-size: Theme.small;
+                vertical-alignment: center;
+            }
+            TabStrip {
+                horizontal-stretch: 1;
+                tabs: AudioView.grounds;
+                current: AudioView.ground;
+                compact: true;
+                lead: 4px;
+                what: "grounds";
+                selected(i) => { AudioView.ground-selected(i); }
+            }
+        }
+        // The scripts this one shares with others: their sounds follow its own in the list.
+        if AudioView.script-tab == 0 : VerticalLayout {
+            for line[i] in AudioView.shared-scripts : HorizontalLayout {
+                padding-left: 12px;
+                padding-right: 8px;
+                spacing: 4px;
+                height: 28px;
+                Text {
+                    horizontal-stretch: 1;
+                    text: line;
+                    color: Theme.text;
+                    font-size: Theme.small;
+                    vertical-alignment: center;
+                    overflow: elide;
+                }
+                ToolButton {
+                    text: "Show";
+                    tip: "Show its sounds in the list";
+                    height: 24px;
+                    y: 2px;
+                    clicked => { rows.show-row(AudioView.shared-show(i)); }
+                }
+                ToolButton {
+                    glyph: VGlyph.open;
+                    text: "Open";
+                    tip: "Open the shared script";
+                    height: 24px;
+                    y: 2px;
+                    clicked => { AudioView.shared-open(i); }
+                }
+            }
+        }
+        rows := RowList { vertical-stretch: 1; narrow: root.narrow; }
+        TuneBar { narrow: root.narrow; }
+        // As tall as its text: a long description wraps instead of being cut.
+        if AudioView.row-note != "" : Rectangle { height: 1px; background: Theme.hairline; }
+        if AudioView.row-note != "" : VerticalLayout {
+            vertical-stretch: 0;
+            padding: 6px;
+            padding-left: 14px;
+            padding-right: 14px;
+            Text {
                 text: AudioView.row-note;
                 color: Theme.muted;
                 font-size: 11px;
-                vertical-alignment: center;
                 wrap: word-wrap;
             }
         }
@@ -1295,7 +1393,7 @@ export component AudioDocCard inherits Rectangle {
                 text: AudioView.loading ? "" : AudioView.error;
                 error: !AudioView.loading;
             }
-            if !AudioView.loading && AudioView.error == "" && AudioView.kind == 1 : IndexView { }
+            if !AudioView.loading && AudioView.error == "" && (AudioView.kind == 1 || AudioView.kind == 3) : IndexView { }
             if !AudioView.loading && AudioView.error == "" && AudioView.kind == 2 : ScriptView { }
         }
         Transport { }

@@ -8,6 +8,7 @@
 
 #include "castlemist/character/fetch.h"
 #include "castlemist/character/resolver.h"
+#include "castlemist/format/composite.h"
 
 #include <nlohmann/json.hpp>
 #include <string>
@@ -37,7 +38,36 @@ struct FakeAssets : AssetLookup {
         if (it == item_skins.end()) return std::nullopt;
         return it->second;
     }
+    std::map<uint32_t, std::vector<ManifestDye>> backs;
+    std::vector<ManifestDye> back_dyes(uint32_t skin_id) const override {
+        auto it = backs.find(skin_id);
+        return it == backs.end() ? std::vector<ManifestDye>{} : it->second;
+    }
+    std::map<uint32_t, std::vector<uint32_t>> outfits;
+    std::vector<uint32_t> outfit_skins(uint32_t id) const override {
+        auto it = outfits.find(id);
+        return it == outfits.end() ? std::vector<uint32_t>{} : it->second;
+    }
+    // Every skin: channels 0, 1 and 3, whose shift for a material has that material's number as its hue.
+    std::vector<castlemist::cmap::SkinDye> outfit_dyes(uint32_t skin_id) const override {
+        std::vector<castlemist::cmap::SkinDye> out;
+        for (uint32_t slot : {0u, 1u, 3u}) {
+            castlemist::cmap::SkinDye d{slot, skin_id * 10 + slot, {}};
+            for (size_t m = 0; m < 4; ++m) d.shifts[m].hue = static_cast<float>(m);
+            out.push_back(d);
+        }
+        return out;
+    }
 };
+
+ManifestDye own_dye(int slot, uint32_t color, float hue) {
+    ManifestDye d;
+    d.slot = slot;
+    d.color_id = color;
+    d.material = "cloth";
+    d.shift = DyeShift{0, 1, hue, 1, 1};
+    return d;
+}
 
 CharacterCore core(const char* race = "Human", const char* gender = "Male") {
     return CharacterCore{"Tester", race, gender, "Warrior", 80};
@@ -202,6 +232,122 @@ CM_TEST(resolver, collect_ids_dedup_sorted) {
     s.id = 300;
     s.dye_default = {DyeSlot{12, "cloth"}, DyeSlot{3, "metal"}};
     CHECK(collect_color_ids(t, {{300, s}}) == (std::vector<uint32_t>{3, 7, 12}));
+}
+
+// /v2/skins gives no dye_slots for backs: the skin's own dyes come from the dat, and a dye the player chose for a
+// channel still wins.
+CM_TEST(resolver, a_back_item_wears_the_chosen_dyes_else_its_own) {
+    FakeAssets a;
+    a.skins[10084] = {2478807, 2478835};
+    a.backs[10084] = {own_dye(0, 137, 180), own_dye(1, 315, 40), own_dye(3, 67, 20)};
+    EquipmentEntry e = entry(9, 10084);
+    e.slot = "Backpack";
+    ApiSkin s;
+    s.id = 10084;
+    s.type = "Back";
+    ApiColor chosen;
+    chosen.id = 12;
+    chosen.name = "Sky";
+    chosen.rgb["cloth"] = {1, 2, 3};
+    chosen.shift["cloth"] = DyeShift{0, 1, 77, 1, 1};
+
+    CHECK(collect_color_ids(one(e), {{10084, s}}, &a) == (std::vector<uint32_t>{67, 137, 315}));
+    auto m = resolve_character(core("Norn", "Female"), one(e), {}, {{10084, s}}, {}, a);
+    CHECK_EQ(m.pieces[0].dyes.size(), size_t{3});
+    CHECK_EQ(m.pieces[0].dyes[0].color_id, 137u);
+    CHECK(m.pieces[0].dyes[0].shift && m.pieces[0].dyes[0].shift->hue == 180.0f);   // no API colour needed
+
+    e.dyes = {std::nullopt, 12u, std::nullopt, 500u};   // 500: a colour nobody knows
+    m = resolve_character(core("Norn", "Female"), one(e), {}, {{10084, s}}, {{12, chosen}}, a);
+    CHECK_EQ(m.pieces[0].dyes.size(), size_t{3});
+    CHECK_EQ(m.pieces[0].dyes[0].color_id, 137u);
+    CHECK_EQ(m.pieces[0].dyes[1].color_id, 12u);
+    CHECK_EQ(m.pieces[0].dyes[1].color_name, std::string("Sky"));
+    CHECK(m.pieces[0].dyes[1].shift && m.pieces[0].dyes[1].shift->hue == 77.0f);
+    CHECK_EQ(m.pieces[0].dyes[2].color_id, 500u);
+    CHECK_FALSE(m.pieces[0].dyes[2].shift.has_value());   // not the default colour's
+
+    // A skin the API does not know keeps the chosen dye too.
+    const auto unknown = resolve_character(core("Norn", "Female"), one(e), {}, {}, {{12, chosen}}, a);
+    CHECK_EQ(unknown.pieces[0].dyes.size(), size_t{3});
+    CHECK_EQ(unknown.pieces[0].dyes[1].color_id, 12u);
+
+    // A saved manifest with no dyes gets the skin's own; one with dyes, and any other slot, stays.
+    CharacterManifest old = m;
+    add_back_dyes(old, a);
+    CHECK_EQ(old.pieces[0].dyes[1].color_id, 12u);
+    old.pieces[0].dyes.clear();
+    ManifestPiece coat = old.pieces[0];
+    coat.slot = "Coat";
+    old.pieces.push_back(coat);
+    add_back_dyes(old, a);
+    CHECK_EQ(old.pieces[0].dyes.size(), size_t{3});
+    CHECK(old.pieces[1].dyes.empty());
+}
+
+CM_TEST(resolver, an_outfit_goes_over_the_armor_in_the_races_own_pieces) {
+    namespace cp = castlemist::composite;
+    cp::Composite comp;
+    const auto piece = [](cp::CompositeRace& r, uint64_t token, uint8_t type, uint32_t mesh, uint32_t dye_flags) {
+        cp::CompositeFileData fd;
+        fd.token = token;
+        fd.type = type;
+        fd.mesh_base = mesh;
+        fd.dye_flags = dye_flags;
+        fd.mask_dye = {1, 1, 1, 0};   // no channel 4
+        r.file_data[token] = fd;
+    };
+    cp::CompositeRace male, female;
+    male.name = "CharrMale";
+    female.name = "CharrFemale";
+    for (size_t i = 0; i < 9; ++i) female.variant_ref_race |= static_cast<uint64_t>("charrmale"[i] - 'a' + 1) << (5 * i);
+    piece(male, 0xC, 9, 100, 0x9);        // channel 1 leather, channel 2 metal
+    piece(male, 0xD, 13, 101, 0);
+    piece(female, 0xD, 11, 201, 0x3);     // channel 1 fur
+    comp.races = {male, female};
+    FakeAssets a;
+    a.outfits[7] = {71, 70, 72};          // the helm first, then the coat, then leggings no race has
+    a.outfits[8] = {71};                  // no coat
+    a.tokens = {{70, 0xC}, {71, 0xD}, {72, 0xE}};
+
+    CHECK(outfit_pieces(7, comp, "HumanMale", a).empty());
+    CHECK(outfit_pieces(8, comp, "CharrMale", a).empty());
+    CHECK(outfit_pieces(9, comp, "CharrMale", a).empty());
+    const std::vector<ManifestPiece> o = outfit_pieces(7, comp, "CharrFemale", a);
+    for (const ManifestPiece& p : o) CHECK_EQ(p.skin_name, std::string("outfit_7"));
+    CHECK_EQ(outfit_pieces(7, comp, "CharrFemale", a, "Ninja Outfit").front().skin_name, std::string("Ninja Outfit"));
+    CHECK_EQ(o.size(), size_t{2});
+    CHECK_EQ(o[0].slot, std::string("Coat"));
+    CHECK_EQ(o[0].skin_id, 70u);
+    CHECK_EQ(o[0].file_ids[0], 100u);     // the male's: she has none of her own
+    CHECK_EQ(o[1].slot, std::string("Helm"));
+    CHECK_EQ(o[1].file_ids[0], 201u);     // her own
+    CHECK_EQ(o[0].dyes.size(), size_t{2});
+    CHECK_EQ(o[0].dyes[0].color_id, 700u);
+    CHECK_EQ(o[0].dyes[0].material, std::string("leather"));
+    CHECK(o[0].dyes[0].shift && o[0].dyes[0].shift->hue == 1.0f);
+    CHECK_EQ(o[0].dyes[1].material, std::string("metal"));
+    CHECK_EQ(o[1].dyes[0].material, std::string("fur"));
+
+    const auto slots = [&](bool helm) {
+        CharacterManifest m;
+        for (const char* s : {"HelmAquatic", "Helm", "Shoulders", "Coat", "Gloves", "Leggings", "Boots", "Backpack", "WeaponA1"}) {
+            ManifestPiece p;
+            p.slot = s;
+            m.pieces.push_back(p);
+        }
+        wear_outfit(m, o, helm);
+        std::string out;
+        for (const ManifestPiece& p : m.pieces) out += p.slot + (p.skin_id ? "* " : " ");
+        return out;
+    };
+    CHECK_EQ(slots(true), std::string("HelmAquatic Backpack WeaponA1 Coat* Helm* "));
+    CHECK_EQ(slots(false), std::string("HelmAquatic Backpack WeaponA1 Coat* "));
+    CharacterManifest m;
+    m.pieces.resize(1);
+    m.pieces[0].slot = "Coat";
+    wear_outfit(m, {}, true);             // no outfit: as it is
+    CHECK_EQ(m.pieces.size(), size_t{1});
 }
 
 CM_TEST(resolver, header_fields_copied) {

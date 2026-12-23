@@ -85,8 +85,8 @@ drag-and-drop is done by the Slint window (a geometric hit test on the slot and 
 A `MessageBoxW` of the main window with only an OK button is now `popup_notice`: in the shell a
 small Slint window with the message, queued when several come at once. Message boxes that ask a
 question (four in `file_ops.cpp`) and the D3D start-up failures in `window_proc.cpp` are still
-`MessageBoxW`. `cm/slint-dialogs` adds `dialog_ask` for questions inside a dialog; once both
-branches are merged the four questions can use the same prompt.
+`MessageBoxW`. The dialogs work adds `dialog_ask` for questions inside a dialog; once both are
+in, the four questions can use the same prompt.
 
 ## 6. The preview pane's stock controls
 
@@ -101,7 +101,7 @@ shell's embedded pane:
 - the tree, the texture list and the hex view lose their sunken edge; edits keep theirs;
 - splitters are the pane's background with a hairline instead of the system's shadow grey.
 
-The scroll bars of these controls are still the system's; `cm/slint-dialogs` covers them with thin
+The scroll bars of these controls are still the system's; the dialogs work covers them with thin
 ones (`thin_scroll.cpp`), which applies to these controls once merged.
 
 ## 7. Tests and the tour

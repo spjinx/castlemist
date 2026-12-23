@@ -88,7 +88,8 @@ First get the NPC's folder into `Assets`. Either:
 
     Change the `Gw2.dat` path to yours, and `1234` to the NPC's id. The
     command prints a `"folder"` line. Copy that folder into your map's export
-    folder in `Assets`.
+    folder in `Assets`. The body under the armor comes along. Add
+    `--hide-under-armor` to leave it out.
 
 Then:
 

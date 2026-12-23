@@ -57,6 +57,7 @@ void render_cloth_proxy(const Mat4& model, const Mat4& mvp, const Vec3& L) {
     g_ctx->OMSetBlendState(g_blendOpaque.Get(), bf0, 0xffffffff);
     bool textured = (g_mode == RenderMode::Full);
     for (const auto& r : g_cloth.proxyRanges()) {
+        if (!material_parts_shown(r.materialIndex)) continue;   // hidden with the part it stands for
         const MaterialGPU* mat = (r.materialIndex < g_mats.size()) ? &g_mats[r.materialIndex] : nullptr;
         CB cb{}; cb.exposure = g_light_intensity; cb.model = model; cb.mvp = mvp;
         cb.lx = L.x; cb.ly = L.y; cb.lz = L.z;

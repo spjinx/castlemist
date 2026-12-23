@@ -3,8 +3,11 @@
 
 #include <windows.h>
 
+#include <memory>
 #include <string>
+#include <vector>
 
+#include "castlemist/native/BinaryParser.h"
 #include "castlemist/native/ParsedNode.h"
 
 /// A native SysTreeView32-backed panel that shows the currently selected
@@ -29,17 +32,39 @@ void register_class(HINSTANCE instance);
 /// Creates the tree view child control.
 HWND create(HWND parent, HINSTANCE instance, int control_id, int x, int y, int width, int height);
 
-/// Populates the tree from an already-parsed node tree (see BinaryParser::parse).
-/// Replaces any previous contents. A null root clears the tree.
+/// The most children one step shows: opening a node, then each click on its
+/// "Show 1,000 more" line. The control tells every accessibility listener about
+/// every row it adds or drops, up to 1 ms each: 20 000 rows froze the window for
+/// seconds when they were shown and again when the entry was left.
+constexpr size_t kRowsPerStep = 1000;
+
+/// A node's row text: `name : type = value  @0xOFFSET (N bytes)` for a leaf,
+/// `name : type  [children]  @0xOFFSET (N bytes)` otherwise.
+std::wstring row_label(const ParsedNode& node);
+
+/// One row under an opened node.
+struct LevelRow {
+    std::wstring label;
+    ParsedNode* node = nullptr;  ///< Null for the "Show 1,000 more" line.
+    bool has_children = false;   ///< Whether the row gets an expand glyph.
+};
+
+/// The rows one step shows under `node`, in order: kRowsPerStep children from
+/// number `from` on, then the "Show 1,000 more (N left)" line when it has more.
+/// Reads those children through `file` when they are not built yet
+/// (ParsedFile::expand); a null `file` shows the ones already built.
+std::vector<LevelRow> level_rows(ParsedFile* file, ParsedNode& node, size_t from = 0);
+
+/// Populates the tree from a file opened level by level (ParsedFile::open).
+/// Replaces any previous contents. A null file clears the tree.
 ///
 /// Lazy: only the root and its immediate children are materialized as real
 /// tree items up front (that's the "category" level -- PF header, chunks,
-/// etc). Any node that itself has children gets a single placeholder child
-/// so the expand glyph shows up; the real grandchildren are only inserted
-/// when the user actually expands that node (see handle_notify), so opening
-/// a huge entry (tens of thousands of leaves) is instant instead of walking
-/// the whole tree on selection.
-void set_tree(HWND hwnd, const ParsedNodePtr& root);
+/// etc). A node that itself has children only says so (the expand glyph); they
+/// are read and inserted when the user actually expands that node (see
+/// handle_notify), so opening a huge entry (millions of leaves) is instant
+/// instead of walking the whole file on selection.
+void set_tree(HWND hwnd, const std::shared_ptr<ParsedFile>& file);
 
 /// Forwards WM_NOTIFY messages addressed to the struct tree control so it can
 /// lazily populate a node's children the first time it's expanded

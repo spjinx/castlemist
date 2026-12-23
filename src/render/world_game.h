@@ -32,6 +32,7 @@
 
 #include "castlemist/extract/model_types.h"
 #include "castlemist/render/world_prep.h"
+#include "castlemist/world/prop_swaps.h"
 
 #include "detail/game_uniforms.h"
 #include "detail/math.h"
@@ -68,10 +69,16 @@ struct GameMatWorld {
     /// one of the targets WorldView fills (5 scene depth, 6 scene colour
     /// copy, 7 water reflection; draw_water). -1 = unbound.
     uint32_t texFile[16] = {};
+    /// The model's own texture where a placement swapped it (build_swap), used when the
+    /// swap's texture failed to decode; 0 elsewhere.
+    uint32_t ownFile[16] = {};
     int8_t global[16];
     /// Per-draw textures that are neither a cached fileId nor a stand-in (a
     /// terrain chunk's solid page, a flat normal): (slot, view), bound last.
     std::vector<std::pair<int, Microsoft::WRL::ComPtr<ID3D11ShaderResourceView>>> fixedSrv;
+    /// PS slots (bit k = slot k) sampled clamped, not wrapped: a terrain chunk's
+    /// pages (game_terrain_role_clamps).
+    uint16_t clampSlots = 0;
     /// The cbuffers: their bytes with every static uniform and material
     /// constant in place, and where the GameDyn values go.
     struct Dyn { uint16_t off; GameDyn var; uint8_t vec4s; };
@@ -96,6 +103,15 @@ struct GameMatWorld {
     int bonesOff = -1;   ///< grbones' byte offset in vsSkinBase
     int bonesMax = 0;    ///< palette entries the shader declares (255 in every traced one)
     bool skinWanted = false;
+    /// The skin's `blint` in psBase (-1: none) and the texture that masks what it scales:
+    /// solid white masks nothing, and settle() then holds blint down (detail/backlight_hold.h).
+    int blintOff = -1;
+    int blintSlot = 0;       ///< the PS slot of that texture
+    float blintOwn = 0;      ///< blint as the material has it
+    /// Where a placement's own shader values go: each uniform the engine does not fill,
+    /// by its token name. Shared by the copies build_swap makes.
+    struct ConstAt { std::string name; int off; enum : uint8_t { Vs, Ps, VsSkin } in; };
+    std::shared_ptr<const std::vector<ConstAt>> constAt;
     bool ok = false;
     GameMatWorld() { for (auto& g : global) g = -1; }
 };
@@ -109,6 +125,7 @@ struct GameModelWorld {
     /// (game_mesh_skin_kind; bone = the Rigid submesh's bone, -1 otherwise).
     struct Sub {
         uint32_t first = 0, count = 0, mat = 0;
+        int mesh = -1;   ///< the mesh's number in the model file (ModelMeshCPU::sourceIndex)
         GameSkinKind kind = GameSkinKind::Static;
         int bone = -1;
     };
@@ -116,7 +133,7 @@ struct GameModelWorld {
     /// each mesh's index set k clamped to the sets it has (mesh_bake.cpp flatten's
     /// packing, so the game pass and the Materials look agree on a LOD).
     std::vector<std::vector<Sub>> lodSubs;
-    std::vector<GameMatWorld> mats;   ///< by ModelMaterialCPU::index
+    std::vector<GameMatWorld> mats;   ///< by position, as ModelMeshCPU::materialIndex
     UINT stride = sizeof(GVertex);    ///< sizeof(GameTerrainVtx) for a terrain slot
     State state = State::NoData;
     bool built = false;               ///< build() ran (Ready or NoShader)
@@ -157,10 +174,12 @@ public:
     /// (trace_terrain_game_material): material sampler at position j binds
     /// @p posOverride[j] when set, else @p posFileIds[j] from the texture
     /// cache (0: grey). One LOD; the vertices @p verts and the chunk's index
-    /// buffer @p ib (@p ibCount indices, shared, not copied). NoShader when
+    /// buffer @p ib (@p ibCount indices, shared, not copied). The positions whose
+    /// @p posRoles is a page are sampled clamped. NoShader when
     /// the material fails to build or its VS reads past GameTerrainVtx.
     void build_terrain(ID3D11Device* dev, uint32_t slot, const GameMaterial& c, const std::vector<uint32_t>& posFileIds,
                        const std::vector<Microsoft::WRL::ComPtr<ID3D11ShaderResourceView>>& posOverride,
+                       const std::vector<castlemist::world::TerrainTexRole>& posRoles,
                        const std::vector<GameTerrainVtx>& verts, ID3D11Buffer* ib, uint32_t ibCount,
                        const GameVals& vals);
     /// Terrain slot @p slot's state: NoData before build_terrain, Waiting
@@ -182,6 +201,14 @@ public:
     /// meshes. NoShader when any submesh's material has no usable game
     /// shader (the whole model then falls back).
     void build(ID3D11Device* dev, uint32_t m, const ModelPreview& preview, const GameVals& vals);
+    /// Slot @p slot (below the terrain) becomes model @p base, already built, with the
+    /// textures and shader values of a placement's @p changes: the same buffers and
+    /// shaders. NoShader when @p base is. Nothing before @p base is built.
+    void build_swap(uint32_t slot, uint32_t base, const ModelPreview& preview, const castlemist::world::PropSwap& changes);
+    /// Whether slot @p slot is still to be made by build_swap from the built @p base.
+    bool needs_swap(uint32_t slot, uint32_t base) const {
+        return slot < terrainBase_ && base < terrainBase_ && models_[base].built && !models_[slot].built;
+    }
     /// The frame's camera values (call once per frame before draw_instance).
     void begin_frame(const GameFrame& f) { frame_ = f; }
     /// Binds the shared sampler on slots 0-15 and the topology.
@@ -305,6 +332,7 @@ private:
     std::unordered_map<size_t, Microsoft::WRL::ComPtr<ID3D11Buffer>> vsCb_, psCb_;
     Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> grey_, envCube_, white_, farDepth_;
     Microsoft::WRL::ComPtr<ID3D11SamplerState> sampler_, clamp_;
+    uint16_t clampBound_ = 0;   ///< the clampSlots of the samplers bound now (bind_common: 0)
     // The water slot.
     GameModelWorld water_;
     Microsoft::WRL::ComPtr<ID3D11InputLayout> waterIl_;

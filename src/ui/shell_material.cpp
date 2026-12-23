@@ -4,6 +4,7 @@
 #include "castlemist/ui/shell_material.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cctype>
 #include <condition_variable>
@@ -16,6 +17,7 @@
 #include <nlohmann/json.hpp>
 
 #include "castlemist/native/amat_texture_role.h"
+#include "castlemist/render/material_preview.h"
 #include "castlemist/ripper/thumbnail.h"
 #include "castlemist/ui/shell_composite.h"
 
@@ -308,43 +310,98 @@ std::vector<MaterialInfoRow> material_shader_right(const ex::AmatView& doc, int 
 
 namespace {
 
-ImagePixels thumbnail(const ModelPreview& model, int size, bool alpha_test = true) {
-    auto view = ripper::three_quarter_top_view();
-    view.alpha_test = alpha_test;
+constexpr int kPictureSize = 512;
+constexpr int kShaderTextureMax = 1024;   // plenty for a picture this size, and quick to upload
+
+const char kGameShaderLabel[] = "Drawn with the game shader";
+const char kSimpleLabel[] = "Simple look: color texture only";
+
+ImagePixels thumbnail(const ModelPreview& model, ripper::ThumbnailView view) {
     view.background = {0, 0, 0, 0};
-    auto img = ripper::render_thumbnail(model, size, view);
+    auto img = ripper::render_thumbnail(model, kPictureSize, view);
     for (size_t i = 3; i < img.px.size(); i += 4)
         if (img.px[i])
             return {img.w, img.h, std::make_shared<const std::vector<uint8_t>>(std::move(img.px)), "mesh"};
     return {};
 }
 
-// The AMAT defines slots. The selected model supplies the actual texture.
-// Draw the three faces visible from three_quarter_top_view, each with the full UV square.
-ImagePixels sample_cube(ModelPreview& model, uint32_t slot) {
+/// The model's parts that use the material. Every model is framed by the same rule: what
+/// is drawn fills the picture.
+ImagePixels model_picture(const ModelPreview& model) {
+    auto view = ripper::three_quarter_top_view();
+    view.frame_drawn = true;
+    return thumbnail(model, view);
+}
+
+/// The diffuse texture of material @p slot alone on a shape. The AMAT defines slots; the
+/// selected model supplies the actual texture. Leaves the shape as model's only mesh.
+ImagePixels shape_picture(ModelPreview& model, uint32_t slot, ex::PreviewShape shape) {
     model.meshes.clear();
-    auto& mesh = model.meshes.emplace_back();
-    mesh.materialIndex = slot;
-    for (int axis = 0; axis < 3; ++axis) {
-        const auto start = static_cast<uint32_t>(mesh.vertices.size());
-        for (int corner = 0; corner < 4; ++corner) {
-            GVertex v{};
-            v.u = static_cast<float>(corner & 1);
-            v.v = static_cast<float>(corner >> 1);
-            v.px = axis == 0 ? 0.f : v.u;
-            v.py = axis == 1 ? 0.f : axis == 0 ? 1.f - v.u : v.v;
-            v.pz = axis == 2 ? 0.f : v.v;
-            v.nx = axis == 0 ? -1.f : 0.f;
-            v.ny = axis == 1 ? -1.f : 0.f;
-            v.nz = axis == 2 ? -1.f : 0.f;
-            mesh.vertices.push_back(v);
-        }
-        for (uint32_t i : {0u, 1u, 2u, 2u, 1u, 3u}) mesh.indices.push_back(start + i);
+    model.meshes.push_back(ex::preview_shape_mesh(shape));
+    model.meshes.back().materialIndex = slot;
+    // The shapes stand on +Z: from the front, a little to the side and from above.
+    auto view = shape == ex::PreviewShape::Flat ? ripper::view_along({0, 1, 0}, {0, 0, 1})
+                                                : ripper::view_along({0.5f, 0.75f, -0.5f}, {0, 0, 1});
+    view.alpha_test = false;  // show the entire atlas, including masked texels
+    return thumbnail(model, view);
+}
+
+ex::PreviewShape preview_shape(MaterialShape shape) {
+    switch (shape) {
+        case MaterialShape::Box: return ex::PreviewShape::Box;
+        case MaterialShape::Flat: return ex::PreviewShape::Flat;
+        default: return ex::PreviewShape::Sphere;
     }
-    return thumbnail(model, 192, false);  // show the entire atlas, including masked texels
+}
+
+/// Keeps only the textures the shader samples, at most kShaderTextureMax a side.
+void trim_textures(MaterialShader& s) {
+    std::set<int> used;
+    for (const GameSamplerCPU& b : s.material.samplers) used.insert(b.gameTex);
+    for (size_t t = 0; t < s.textures.textures.size(); ++t) {
+        ModelTextureCPU& tex = s.textures.textures[t];
+        if (!used.contains(static_cast<int>(t))) {
+            tex = {};   // the indices of the others must not move
+            continue;
+        }
+        while (std::max(tex.width, tex.height) > kShaderTextureMax &&
+               tex.rgba.size() >= static_cast<size_t>(tex.width) * tex.height * 4) {
+            const int w = std::max(1, tex.width / 2), h = std::max(1, tex.height / 2);
+            std::vector<uint8_t> half(static_cast<size_t>(w) * h * 4);
+            for (int y = 0; y < h; ++y)
+                for (int x = 0; x < w; ++x)
+                    for (size_t c = 0; c < 4; ++c) {
+                        unsigned sum = 2;
+                        for (const int yy : {2 * y, std::min(2 * y + 1, tex.height - 1)})
+                            for (const int xx : {2 * x, std::min(2 * x + 1, tex.width - 1)})
+                                sum += tex.rgba[(static_cast<size_t>(yy) * tex.width + xx) * 4 + c];
+                        half[(static_cast<size_t>(y) * w + x) * 4 + c] = static_cast<uint8_t>(sum / 4);
+                    }
+            tex.rgba = std::move(half);
+            tex.width = w;
+            tex.height = h;
+        }
+    }
+}
+
+/// More than one colour: a shader that needs what only the game has can leave the
+/// picture blank.
+bool shows_something(const std::vector<uint8_t>& rgba) {
+    for (size_t i = 4; i + 3 < rgba.size(); i += 4)
+        for (size_t c = 0; c < 3; ++c)
+            if (std::abs(rgba[i + c] - rgba[c]) > 3) return true;
+    return false;
 }
 
 } // namespace
+
+bool material_shader_usable(const MaterialShader& shader, bool from_model) {
+    if (!shader.material.ok) return false;
+    return std::ranges::none_of(shader.material.samplers, [&](const GameSamplerCPU& s) {
+        if (s.engineRole || s.gameTex >= 0) return false;   // the renderer stands in for the engine's own
+        return !from_model || s.role == "diffuse";
+    });
+}
 
 struct MaterialSession::Impl : std::enable_shared_from_this<MaterialSession::Impl> {
     Env env;
@@ -361,6 +418,7 @@ struct MaterialSession::Impl : std::enable_shared_from_this<MaterialSession::Imp
         bool refresh = false;
         int row = -1;
         bool automatic = false;
+        bool bare = false;   // no model uses the material: its shader alone
     };
     std::mutex m;
     std::condition_variable cv;
@@ -375,6 +433,78 @@ struct MaterialSession::Impl : std::enable_shared_from_this<MaterialSession::Imp
     std::shared_ptr<CompositeSource> source;
     bool refresh_pending = false;
 
+    // The shapes the game shader drew (UI thread), by PreviewShape: made when first
+    // shown, kept until the shader changes. Tried and invalid: it could not.
+    struct Drawn {
+        bool tried = false;
+        ImagePixels pixels;
+    };
+    std::array<Drawn, 3> drawn;
+
+    const ImagePixels& shader_picture(ex::PreviewShape shape) {
+        Drawn& d = drawn[static_cast<size_t>(shape)];
+        if (d.tried) return d.pixels;
+        d.tried = true;
+        std::vector<uint8_t> rgba;
+        const std::array<float, 3> back = env.backdrop ? env.backdrop() : std::array<float, 3>{0.17f, 0.18f, 0.20f};
+        const bool ok = env.draw ? env.draw(*state.shader, shape, kPictureSize, rgba)
+                                 : render::render_material_preview(state.shader->material, state.shader->textures,
+                                                                   kPictureSize, rgba, shape, back);
+        if (ok && shows_something(rgba))
+            d.pixels = {kPictureSize, kPictureSize, std::make_shared<const std::vector<uint8_t>>(std::move(rgba)), "shader"};
+        return d.pixels;
+    }
+
+    void clear_pictures() {
+        state.preview = state.sphere = state.cube = state.flat = {};
+        state.preview_note.clear();
+        state.shader.reset();
+        state.shading = false;
+        drawn = {};
+    }
+
+    // Decides the one picture on show. UI thread, before every env.changed().
+    void compose() {
+        state.has_models = state.models && !state.models->empty();
+        state.shown = state.shape;
+        if (!state.has_models && state.shader && state.shown == MaterialShape::Model) state.shown = MaterialShape::Sphere;
+        state.can_preview = state.has_models || state.shader;
+        MaterialPicture p;
+        if (state.shown == MaterialShape::Model) {
+            p.pixels = state.preview;
+        } else {
+            if (state.shader) p.pixels = shader_picture(preview_shape(state.shown));
+            p.game_shader = p.pixels.valid();
+            if (!p.game_shader && !state.shading)
+                p.pixels = state.shown == MaterialShape::Sphere ? state.sphere
+                           : state.shown == MaterialShape::Box  ? state.cube
+                                                                : state.flat;
+        }
+        if (p.pixels.valid()) p.label = p.game_shader ? kGameShaderLabel : kSimpleLabel;
+        else if (state.previewing || state.shading) p.note = "Drawing...";
+        else if (state.has_models)
+            p.note = state.shown == MaterialShape::Model || !state.preview.valid()
+                         ? state.preview_note
+                         : "This model has no color texture for this material.";
+        else if (state.shader) p.note = "This material cannot be drawn without a model.";
+        else if (state.models) p.note = "No model uses this material, so there are no textures to preview it with.";
+        else if (state.doc) p.note = "The preview needs a model that uses this material.";
+        state.picture = std::move(p);
+    }
+
+    // Another entry: everything goes but the shape picked.
+    void reset_state() {
+        const MaterialShape shape = state.shape;
+        state = MaterialState{};
+        state.shape = shape;
+        drawn = {};
+    }
+
+    void changed() {
+        compose();
+        if (env.changed) env.changed();
+    }
+
     void refresh() {
         if (!state.base) return;
         if (state.loading) {
@@ -386,15 +516,13 @@ struct MaterialSession::Impl : std::enable_shared_from_this<MaterialSession::Imp
         state.usage = "Looking up models...";
         state.preview_row = -1;
         state.previewing = false;
-        state.preview = {};
-        state.cube = {};
-        state.preview_note.clear();
+        clear_pictures();
         {
             std::lock_guard<std::mutex> lk(m);
             jobs.push_back({++gen, state.base, {}, source, {}, true});
         }
         cv.notify_all();
-        if (env.changed) env.changed();
+        changed();
     }
 
     void pick(int row, bool automatic) {
@@ -402,9 +530,7 @@ struct MaterialSession::Impl : std::enable_shared_from_this<MaterialSession::Imp
         if (row == state.preview_row && state.preview.valid()) return;
         state.preview_row = row;
         state.previewing = true;
-        state.preview = {};
-        state.cube = {};
-        state.preview_note = "Rendering...";
+        clear_pictures();
         {
             std::lock_guard<std::mutex> lk(m);
             jobs.push_back({++gen, state.base, {}, source, state.models, false, row, automatic});
@@ -412,8 +538,54 @@ struct MaterialSession::Impl : std::enable_shared_from_this<MaterialSession::Imp
         cv.notify_all();
     }
 
+    // No model to show it on: see whether the material's own shader can do without one.
+    void pick_bare() {
+        if (!state.doc || !state.base || !(env.shader || source)) return;
+        state.shading = true;
+        {
+            std::lock_guard<std::mutex> lk(m);
+            Job job;
+            job.gen = ++gen;
+            job.base = state.base;
+            job.source = source;
+            job.bare = true;
+            jobs.push_back(std::move(job));
+        }
+        cv.notify_all();
+    }
+
+    // The worker's second step: the game shaders of the material the pictures show, with
+    // the textures @p model already decoded. Nothing to show for it is no error.
+    void load_shader(const Job& job, uint32_t model_file, uint32_t index, ModelPreview* model) {
+        std::shared_ptr<MaterialShader> shader;
+        try {
+            if (env.shader) {
+                shader = env.shader(model_file, index, job.base);
+            } else if (job.source) {
+                shader = std::make_shared<MaterialShader>();
+                if (model) shader->textures.textures = std::move(model->textures);
+                shader->material = job.source->game_material(model_file, index, job.base, shader->textures);
+            }
+            if (shader && !material_shader_usable(*shader, model_file != 0)) shader.reset();
+            if (shader) trim_textures(*shader);
+        } catch (const std::exception&) {
+            shader.reset();
+        }
+        if (!env.post || gen != job.gen) return;
+        env.post([self = weak_from_this(), g = job.gen, shader] {
+            auto s = self.lock();
+            if (!s || s->dead || g != s->gen) return;
+            s->state.shading = false;
+            s->state.shader = shader;
+            s->drawn = {};
+            s->changed();
+        });
+    }
+
     void render(const Job& job) {
-        ImagePixels pixels, cube;
+        ImagePixels pixels, sphere, cube, flat;
+        std::shared_ptr<ModelPreview> shown;   // the model on show, and the material it shows
+        uint32_t shown_index = 0;
         int selected = job.row;
         // Try a few alternatives for the initial view. An explicit choice stays put.
         const int end = std::min(static_cast<int>(job.models->size()), job.row + (job.automatic ? 4 : 1));
@@ -431,12 +603,8 @@ struct MaterialSession::Impl : std::enable_shared_from_this<MaterialSession::Imp
                            std::ranges::find(use.other_material_ids, id) == use.other_material_ids.end();
                 });
                 if (model->meshes.empty()) continue;
-                auto image = thumbnail(*model, 448);
+                auto image = model_picture(*model);
                 if (!image.valid()) continue;
-                if (!pixels.valid()) {
-                    pixels = image;
-                    selected = i;
-                }
                 // Prefer a textured example over a plain mesh on the first open.
                 const auto textured = std::find_if(model->meshes.begin(), model->meshes.end(),
                     [&](const ModelMeshCPU& mesh) {
@@ -444,29 +612,40 @@ struct MaterialSession::Impl : std::enable_shared_from_this<MaterialSession::Imp
                         return t >= 0 && static_cast<size_t>(t) < model->textures.size() &&
                                !model->textures[t].rgba.empty();
                     });
-                if (textured != model->meshes.end()) {
-                    cube = sample_cube(*model, textured->materialIndex);
-                    if (cube.valid()) {
-                        pixels = image;
-                        selected = i;
-                        break;
+                const bool has_texture = textured != model->meshes.end();
+                if (!pixels.valid() || has_texture) {
+                    const uint32_t slot = (has_texture ? textured : model->meshes.begin())->materialIndex;
+                    pixels = image;
+                    selected = i;
+                    shown = model;
+                    shown_index = model->materials[slot].index;
+                    if (has_texture) {
+                        sphere = shape_picture(*model, slot, ex::PreviewShape::Sphere);
+                        cube = shape_picture(*model, slot, ex::PreviewShape::Box);
+                        flat = shape_picture(*model, slot, ex::PreviewShape::Flat);
                     }
                 }
+                if (has_texture) break;
             } catch (const std::exception&) {
                 // A single unreadable model does not invalidate the material or its list.
             }
         }
         if (!env.post || gen != job.gen) return;
-        env.post([self = weak_from_this(), g = job.gen, pixels, cube, selected] {
+        const bool shading = shown && (env.shader || job.source);
+        env.post([self = weak_from_this(), g = job.gen, pixels, sphere, cube, flat, selected, shading] {
             auto s = self.lock();
             if (!s || s->dead || g != s->gen) return;
             s->state.previewing = false;
             s->state.preview = pixels;
+            s->state.sphere = sphere;
             s->state.cube = cube;
+            s->state.flat = flat;
+            s->state.shading = shading;
             s->state.preview_row = selected;
             s->state.preview_note = pixels.valid() ? "" : "No visible mesh for this material.";
-            if (s->env.changed) s->env.changed();
+            s->changed();
         });
+        if (shading) load_shader(job, (*job.models)[static_cast<size_t>(selected)].file_id, shown_index, shown.get());
     }
 
     void run() {
@@ -480,7 +659,8 @@ struct MaterialSession::Impl : std::enable_shared_from_this<MaterialSession::Imp
                 jobs.clear();
                 ++in_hand;
             }
-            if (job.models) render(job);
+            if (job.bare) load_shader(job, 0, 0, nullptr);
+            else if (job.models) render(job);
             else read(job);
             {
                 std::lock_guard<std::mutex> lk(m);
@@ -540,8 +720,9 @@ struct MaterialSession::Impl : std::enable_shared_from_this<MaterialSession::Imp
                 else if (!lookup_error.empty()) s->state.usage = lookup_error;
                 else if (s->state.base) s->state.usage = "Build index to see models using this material.";
                 else s->state.usage = "Open this material in Gw2.dat to see its models.";
-                s->pick(0, true);
-                if (s->env.changed) s->env.changed();
+                if (models && !models->empty()) s->pick(0, true);
+                else s->pick_bare();
+                s->changed();
             });
         }
     }
@@ -567,7 +748,7 @@ const MaterialState& MaterialSession::state() const { return impl_->state; }
 
 void MaterialSession::open(uint32_t base, std::shared_ptr<const std::vector<uint8_t>> bytes, std::string dat_path) {
     const uint64_t g = ++impl_->gen;
-    impl_->state = MaterialState{};
+    impl_->reset_state();
     impl_->refresh_pending = false;
     if (dat_path != impl_->dat_path) {
         impl_->dat_path = std::move(dat_path);
@@ -583,12 +764,22 @@ void MaterialSession::open(uint32_t base, std::shared_ptr<const std::vector<uint
         impl_->jobs.push_back({g, base, std::move(bytes), impl_->source, {}});
     }
     impl_->cv.notify_all();
-    if (impl_->env.changed) impl_->env.changed();
+    impl_->changed();
 }
 
 void MaterialSession::preview(int row) {
     impl_->pick(row, false);
-    if (impl_->env.changed) impl_->env.changed();
+    impl_->changed();
+}
+
+void MaterialSession::set_shape(MaterialShape shape) {
+    impl_->state.shape = shape;
+    impl_->changed();
+}
+
+void MaterialSession::backdrop_changed() {
+    impl_->drawn = {};
+    if (impl_->state.shader) impl_->changed();
 }
 
 void MaterialSession::refresh_models() { impl_->refresh(); }
@@ -606,9 +797,9 @@ void MaterialSession::entry_pending() {
         std::lock_guard<std::mutex> lk(impl_->m);
         impl_->jobs.clear();
     }
-    impl_->state = MaterialState{};
+    impl_->reset_state();
     impl_->state.serial = g * 2;
-    if (impl_->env.changed) impl_->env.changed();
+    impl_->changed();
 }
 
 void MaterialSession::drain() {

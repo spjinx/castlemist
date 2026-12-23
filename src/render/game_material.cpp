@@ -3,6 +3,8 @@
 
 #include "detail/state.h"
 
+#include "detail/backlight_hold.h"
+#include "detail/game_light_axes.h"
 #include "detail/game_uniforms.h"
 #include "castlemist/extract/material_edit.h"
 #include "castlemist/native/gw2model.hpp"
@@ -323,6 +325,7 @@ UINT game_sem_off(const char* s, UINT idx) {
     if (!std::strcmp(s, "TEXCOORD")) return 48 + 8 * (idx > 7 ? 7 : idx);
     if (!std::strcmp(s, "BLENDINDICES")) return 112;
     if (!std::strcmp(s, "BLENDWEIGHT")) return 128;
+    if (!std::strcmp(s, "COLOR")) return offsetof(GVertex, col);
     return 0;
 }
 
@@ -356,6 +359,9 @@ bool game_input_layout(const std::vector<uint8_t>& vsDXBC, std::vector<std::stri
             e.Format = pd.ComponentType == D3D_REGISTER_COMPONENT_UINT32 ? DXGI_FORMAT_R32G32B32A32_UINT
                        : pd.ComponentType == D3D_REGISTER_COMPONENT_SINT32 ? DXGI_FORMAT_R32G32B32A32_SINT
                                                                             : DXGI_FORMAT_R32G32B32A32_FLOAT;
+        // Four bytes, in the file's own order (B, G, R, A) as Game 1:1 uploads them; GVertex
+        // holds them as R, G, B, A.
+        if (sem[i] == "COLOR") e.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
         e.AlignedByteOffset = game_sem_off(sem[i].c_str(), pd.SemanticIndex);
         e.InputSlotClass = D3D11_INPUT_PER_VERTEX_DATA;
         il.push_back(e);
@@ -363,6 +369,20 @@ bool game_input_layout(const std::vector<uint8_t>& vsDXBC, std::vector<std::stri
     return true;
 }
 
+
+// A tool preview's own light (g_ambient, g_sun_scale): the SH ambient and the sun
+// colour scaled. 1 and 1 (the main view's) change nothing.
+static void scale_preview_light(GameVals& vals) {
+    const float amb = std::clamp(g_ambient, 0.0f, 3.0f), sun = std::clamp(g_sun_scale, 0.0f, 4.0f);
+    if (amb == 1.0f && sun == 1.0f) return;
+    for (const char* n : {"shRed", "shGreen", "shBlue"})
+        if (auto it = vals.find(n); it != vals.end())
+            for (float& v : it->second) v *= amb;
+    if (auto it = vals.find("shSunColor"); it != vals.end())
+        for (size_t k = 0; k < 3 && k < it->second.size(); ++k) it->second[k] *= sun;
+}
+
+bool preview_rig_lights() { return g_preview_rig && !g_env_rig_active && !g_scene_mode; }
 
 void apply_env_uniforms() {
     auto put = [&](const char* n, std::initializer_list<float> f) { g_game_vals[n] = std::vector<float>(f); };
@@ -381,10 +401,15 @@ void apply_env_uniforms() {
     // the client sends its own preview window, verified against a capture rather
     // than dialled in by eye.
     //
-    // The vectors go in unconverted: these uniforms are GW2 world space (Z-up),
-    // which is the same space the map path below already feeds r.sunDir in.
-    if (g_preview_rig && !g_env_rig_active && !g_scene_mode) {
+    // The rig is in game axes (up is -Z). World here holds the home view's turn too, which
+    // stands the model up in the camera's space (up is +Y), so the lights are turned the same way.
+    if (preview_rig_lights()) {
         PreviewRigUniforms u = eval_preview_rig(lit);
+        for (float* v : {u.shRed, u.shGreen, u.shBlue, u.shSun, u.shSunData, u.backlightDir}) {
+            const float game[4] = {v[0], v[1], v[2], v[3]};
+            game_light_to_view(game, v);
+            if (!g_light_follow) turn_light(g_rig_turn, v);
+        }
         // Headlight: same override as the map path -- swing the key light to a
         // camera-relative direction so an orbited model keeps its front lit. The SH
         // ambient (fills/rims/bounce) stays as the rig built it.
@@ -399,6 +424,7 @@ void apply_env_uniforms() {
         put4("BacklightDirection", u.backlightDir);
         put("SunColor", {0, 0, 0, 0});
         put("SunDirection", {-u.shSun[0], -u.shSun[1], -u.shSun[2], 0}); // travel dir
+        scale_preview_light(g_game_vals);
         return;
     }
 
@@ -410,6 +436,7 @@ void apply_env_uniforms() {
     // lit from the front. Map scenes keep their real env sun.
     if (g_light_follow && !g_scene_mode) { Vec3 t = headlight_toward(); sd[0] = t.x; sd[1] = t.y; sd[2] = t.z; }
     game_map_env_uniforms(g_game_vals, r, sd, lit);
+    if (!g_scene_mode) scale_preview_light(g_game_vals);
 }
 
 // The map-scene rig as the forward materials read it (detail/game_uniforms.h).
@@ -502,6 +529,8 @@ void game_base_uniforms(GameVals& vals, float lit) {
     // matching decode is 1.0 and `buffer * decode` lands on the same physical light
     // as the game's 0.245 * 4.0. The other three lanes are the game's own values.
     put("LightBuffer", {kLightBufferEncode * 0.25f, kLightBufferDecode * lit, 1.0f / 128.0f, 128.0f});
+    // Character shaders pass the light through this curve: left unset they draw black.
+    put("CharLightCurve", {kCharLightCurve[0], kCharLightCurve[1], kCharLightCurve[2], kCharLightCurve[3]});
     put("fxclr", {1, 1, 1, 1});                        // stipple-fade visibility (0 = discards all)
     put("StippleDensity", {0, 0, 0, 0}); put("StencilId", {0, 0, 0, 0});
     // Paired with ScreenDims in the deferred light-buffer fetch:
@@ -565,6 +594,43 @@ bool has_scrolling_materials() {
     return (g_scene_mode && g_scene_shown) ? g_scene_game_scrolls : (g_game_any_ok && g_game_scrolls);
 }
 
+namespace {
+
+int blint_offset(const std::vector<GameShaderUniform>& us) {
+    for (const auto& u : us)
+        if (u.name == "blint") return u.byteOff;
+    return -1;
+}
+
+// The material's `blint` when nothing masks its back light (detail/backlight_hold.h), else 0.
+float unmasked_blint(const GameMaterial& c, const ModelPreview& model) {
+    const int at = blint_offset(c.psUniforms);
+    if (at < 0 || std::none_of(c.psUniforms.begin(), c.psUniforms.end(),
+                               [](const auto& u) { return u.name == "BacklightColor"; }))
+        return 0.0f;
+    const GameSamplerCPU* last = nullptr;   // the material's own texture in the highest slot
+    for (const auto& s : c.samplers)
+        if (s.engineRole == 0 && (!last || s.slot > last->slot)) last = &s;
+    if (!last || !backlight_mask_slot(last->slot) || last->gameTex < 0 ||
+        last->gameTex >= static_cast<int>(model.textures.size()))
+        return 0.0f;
+    const ModelTextureCPU& t = model.textures[last->gameTex];
+    if (!solid_white_mask(t.rgba, t.width, t.height)) return 0.0f;
+    for (const auto& k : c.psConsts)
+        if (k.byteOff == at) return k.value[0];
+    return 0.0f;
+}
+
+// Holds that value down; one the Material editor set instead stays as set.
+void hold_blint(GameMatGPU& g) {
+    if (g.heldBlint <= kHeldBlint) return;
+    const int at = blint_offset(g.psU);
+    for (auto& k : g.psConsts)
+        if (k.byteOff == at && k.value[0] == g.heldBlint) k.value[0] = kHeldBlint;
+}
+
+} // namespace
+
 // Builds ONE GameMatGPU from a GameMaterial (game DXBC VS+PS, input layout from
 // the VS reflection, DYNAMIC cbuffers, one SRV per PS sampler slot). Shared by the
 // single-model path (build_game_materials) and the map-scene path
@@ -573,7 +639,8 @@ bool has_scrolling_materials() {
 // exposure (the scene path passes null -- it uses the shared exposure). Returns
 
 bool build_one_game_mat(const GameMaterial& c, const ModelPreview& model, GameMatGPU& g,
-                        double* albLumSum, double* albWSum) {
+                        double* albLumSum, double* albWSum,
+                        std::vector<ComPtr<ID3D11ShaderResourceView>>* uploaded) {
     if (!c.ok || c.vsDXBC.empty() || c.psDXBC.empty()) return false;
     if (FAILED(g_dev->CreateVertexShader(c.vsDXBC.data(), c.vsDXBC.size(), nullptr, &g.vs))) return false;
     if (FAILED(g_dev->CreatePixelShader(c.psDXBC.data(), c.psDXBC.size(), nullptr, &g.ps))) return false;
@@ -613,6 +680,8 @@ bool build_one_game_mat(const GameMaterial& c, const ModelPreview& model, GameMa
             game_clip_const_slots(c.vsUniforms, c.psUniforms, tokens, g.clipConstSlots);
             break;
         }
+    g.heldBlint = unmasked_blint(c, model);
+    hold_blint(g);
     g.vcb =game_build_cb(g.vsU, g.vsCB, g_game_vals, g.vsConsts);
     g.pcb = game_build_cb(g.psU, g.psCB, g_game_vals, g.psConsts);
 
@@ -628,11 +697,17 @@ bool build_one_game_mat(const GameMaterial& c, const ModelPreview& model, GameMa
             int lv = 110;
             if (const char* e = std::getenv("GW2_GLOBALLIT")) { int v = std::atoi(e); if (v >= 0 && v <= 255) lv = v; }
             g.srv[s.slot] = make_solid(static_cast<uint8_t>(lv), static_cast<uint8_t>(lv), static_cast<uint8_t>(lv), 255);
-            g.lightSlots |= static_cast<uint16_t>(1u << s.slot); // deferred light buffer (gSs14)
+            // Role 36 is the scene behind the surface, any other the deferred light buffer (gSs14).
+            (s.engineRole == 36 ? g.sceneSlots : g.lightSlots) |= static_cast<uint16_t>(1u << s.slot);
         }
         else if (s.gameTex >= 0 && s.gameTex < static_cast<int>(model.textures.size())) {
             const auto& t = model.textures[s.gameTex];
-            g.srv[s.slot] = make_srv(t.rgba, t.width, t.height);
+            // One upload per texture when the caller keeps them (a character's materials share its atlas).
+            ComPtr<ID3D11ShaderResourceView> srv;
+            if (uploaded) srv = (*uploaded)[static_cast<size_t>(s.gameTex)];
+            if (!srv) srv = make_srv(t.rgba, t.width, t.height);
+            if (uploaded) (*uploaded)[static_cast<size_t>(s.gameTex)] = srv;
+            g.srv[s.slot] = srv;
             // Whether the prepass alpha-tests ss0 is decided by the GAME'S OWN prepass
             // shader (c.prepassTextureCutout), not by looking at the texture. The alpha
             // histogram cannot tell a coverage mask from a gloss map -- both are
@@ -698,10 +773,8 @@ void build_game_materials(const ModelPreview& model) {
     if (!g_dev || model.gameMaterials.empty()) return;
     setup_game_uniforms();
 
-    uint32_t maxIdx = 0;
-    for (const auto& m : model.materials) maxIdx = std::max(maxIdx, m.index);
-    for (const auto& gm : model.gameMaterials) maxIdx = std::max(maxIdx, gm.index);
-    g_game_mats.resize(maxIdx + 1);
+    // By position, as build_materials: gameMaterials runs parallel to materials.
+    g_game_mats.resize(model.gameMaterials.size());
 
     // Auto-exposure accumulator: mean luminance of the DIFFUSE (slot 0) textures,
     // alpha-weighted (transparent texels don't count). GW2 uses histogram auto-
@@ -709,15 +782,16 @@ void build_game_materials(const ModelPreview& model) {
     // 1925381) doesn't blow out to a glaring white under the fixed exposure that's
     // tuned for dark models. See the exposure calc after the material loop.
     double albLumSum = 0.0, albWSum = 0.0;
+    std::vector<ComPtr<ID3D11ShaderResourceView>> uploaded(model.textures.size());
 
     for (const auto& c : model.gameMaterials) {
         GameMatGPU g;
-        if (!build_one_game_mat(c, model, g, &albLumSum, &albWSum)) continue;
-        if (c.index < g_game_mats.size()) {
-            g_game_scrolls = g_game_scrolls || game_mat_scrolls(g);
-            g_game_mats[c.index] = std::move(g);
-            g_game_any_ok = true;
-        }
+        if (!build_one_game_mat(c, model, g, &albLumSum, &albWSum, &uploaded)) continue;
+        prepare_debug_shaders(c, g);
+        g.index = c.index;
+        g_game_scrolls = g_game_scrolls || game_mat_scrolls(g);
+        g_game_mats[static_cast<size_t>(&c - model.gameMaterials.data())] = std::move(g);
+        g_game_any_ok = true;
     }
 
     // Albedo-adaptive exposure, OFF by default now.
@@ -746,10 +820,14 @@ void build_game_materials(const ModelPreview& model) {
 
 
 bool set_game_material_constants(const GameMaterial& mat) {
-    if (mat.index >= g_game_mats.size() || !g_game_mats[mat.index].ok) return false;
-    g_game_mats[mat.index].vsConsts = mat.vsConsts;
-    g_game_mats[mat.index].psConsts = mat.psConsts;
-    return true;
+    for (GameMatGPU& g : g_game_mats) {
+        if (!g.ok || g.index != mat.index) continue;
+        g.vsConsts = mat.vsConsts;
+        g.psConsts = mat.psConsts;
+        hold_blint(g);
+        return true;
+    }
+    return false;
 }
 
 void build_scene_game_materials(const std::vector<ModelPreview>& models) {
@@ -762,19 +840,14 @@ void build_scene_game_materials(const std::vector<ModelPreview>& models) {
         if (sm.gameOk) continue;
         const ModelPreview& mp = models[i];
         if (mp.gameMaterials.empty()) continue;
-        uint32_t maxIdx = 0;
-        for (const auto& m : mp.materials) maxIdx = std::max(maxIdx, m.index);
-        for (const auto& gm : mp.gameMaterials) maxIdx = std::max(maxIdx, gm.index);
         sm.gameMats.clear();
-        sm.gameMats.resize(maxIdx + 1);
+        sm.gameMats.resize(mp.gameMaterials.size());   // by position, as build_game_materials
         for (const auto& c : mp.gameMaterials) {
             GameMatGPU g;
             if (!build_one_game_mat(c, mp, g, nullptr, nullptr)) continue;
-            if (c.index < sm.gameMats.size()) {
-                g_scene_game_scrolls = g_scene_game_scrolls || game_mat_scrolls(g);
-                sm.gameMats[c.index] = std::move(g);
-                sm.gameOk = true;
-            }
+            g_scene_game_scrolls = g_scene_game_scrolls || game_mat_scrolls(g);
+            sm.gameMats[static_cast<size_t>(&c - mp.gameMaterials.data())] = std::move(g);
+            sm.gameOk = true;
         }
     }
 }

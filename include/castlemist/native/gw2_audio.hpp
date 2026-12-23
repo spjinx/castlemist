@@ -317,14 +317,19 @@ inline bool mp3StreamAt(const uint8_t* b, size_t n, size_t from) {
     const FrameChain c = mp3Chain(b, n, from, 1 << 30, true);
     return c.frames != 0 && mp3TailAt(b, n, c.end);
 }
-// An ID3v2 tag at b[0] (sane version, synchsafe size) followed by a whole MPEG stream: the
-// stream's codec (mpegLayerCodec), or CODEC_UNKNOWN.
-inline Codec id3Mp3(const uint8_t* b, size_t n) {
-    if (n < 10 || !match(b, n, 0, "ID3", 3) || b[3] < 2 || b[3] > 4 || b[4] == 0xFF) return CODEC_UNKNOWN;
-    if ((b[6] | b[7] | b[8] | b[9]) & 0x80) return CODEC_UNKNOWN;
+// Size including the header and optional v2.4 footer. A malformed tag cannot
+// supply a trustworthy start for either an MPEG stream or a wrapped ASND.
+inline size_t id3Size(const uint8_t* b, size_t n) {
+    if (n < 10 || !match(b, n, 0, "ID3", 3) || b[3] < 2 || b[3] > 4 || b[4] == 0xFF) return 0;
+    if ((b[6] | b[7] | b[8] | b[9]) & 0x80) return 0;
     size_t tag = 10 + ((size_t(b[6]) << 21) | (size_t(b[7]) << 14) | (size_t(b[8]) << 7) | size_t(b[9]));
-    if (b[5] & 0x10) tag += 10;   // footer present
-    return tag < n && mp3StreamAt(b, n, tag) ? mpegLayerCodec(b, tag) : CODEC_UNKNOWN;
+    if (b[3] == 4 && (b[5] & 0x10)) tag += 10;
+    return tag <= n ? tag : 0;
+}
+
+inline Codec id3Mp3(const uint8_t* b, size_t n) {
+    const size_t tag = id3Size(b, n);
+    return tag && tag < n && mp3StreamAt(b, n, tag) ? mpegLayerCodec(b, tag) : CODEC_UNKNOWN;
 }
 // The Ogg page checksum (CRC-32, polynomial 0x04C11DB7, not reflected, initial 0).
 inline uint32_t oggCrc(const uint8_t* b, size_t n, size_t crcAt) {
@@ -1270,15 +1275,18 @@ inline std::vector<Clip> extract(const uint8_t* b, size_t n) {
         std::fprintf(stderr, "[audio] ABNK struct walk failed (%s); falling back to the signature scan\n", w.error.c_str());
         return recoverClips(b, n);
     }
-    if (pf && std::memcmp(b + 8, "ASND", 4) == 0) {
+    // Some entries tag the packfile itself. Keep the offset relative to the
+    // original entry and exclude any non-audio bytes following the ASND span.
+    const size_t tag = detail::id3Size(b, n);
+    if (n - tag >= 12 && !std::memcmp(b + tag, "PF", 2) && !std::memcmp(b + tag + 8, "ASND", 4)) {
         AsndInfo a; std::string why;
-        if (parseAsnd(b, n, a, &why)) {
+        if (parseAsnd(b + tag, n - tag, a, &why)) {
             if (a.whole()) {
                 Clip c;
                 c.name = "sound";
                 c.codec = a.codec;
-                c.offset = a.audioOff;
-                c.data.assign(b + a.audioOff, b + a.audioOff + a.audioLen);
+                c.offset = tag + a.audioOff;
+                c.data.assign(b + c.offset, b + c.offset + a.audioLen);
                 clips.push_back(std::move(c));
             }
             return clips;   // empty: encrypted, unsupported or no audioData

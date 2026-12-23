@@ -22,6 +22,7 @@
 #include "castlemist/db/catalog_facts.h"
 #include "castlemist/db/index_builder.h"
 #include "castlemist/format/collision_manifest.h"
+#include "castlemist/format/font_files.h"
 #include "castlemist/native/cmp_decompress_method0.hpp"
 #include "castlemist/native/gw2_audio.hpp"  // parseAsnd
 #include "castlemist/native/gw2model.hpp"  // labelName64
@@ -844,6 +845,18 @@ std::vector<uint32_t> read_font_links(std::span<const uint8_t> afnt, size_t max_
     auto u16 = [&](size_t p) { return static_cast<uint32_t>(d[p] | (d[p + 1] << 8)); };
     auto u32 = [&](size_t p) { return u16(p) | (u16(p + 2) << 16); };
     if (n < 12 || d[0] != 'P' || d[1] != 'F' || std::memcmp(d + 8, "AFNT", 4) != 0) return {};
+    // The table's own fields first (format/font_files.h, docs/research/gw2-fonts.md): the
+    // files its fonts' slots name, and nothing that only looks like a reference. The
+    // scan below stays for a table in a layout that reader does not know.
+    if (const format::font::AfntTable table = format::font::read_afnt(d, n); table.ok && !table.fonts.empty()) {
+        std::set<uint32_t> named;
+        for (const format::font::AfntFont& f : table.fonts)
+            for (uint32_t id : f.files)
+                if (id) named.insert(id);
+        if (named.size() > max_links) return {};  // more distinct ones than a clue holds: Failed
+        if (failed) *failed = false;
+        return {named.begin(), named.end()};
+    }
     // Each chunk's data, as core::chunks() walks them: a 16-byte chunk header (fourcc,
     // then the size of what follows that size field), the data up to the chunk's end.
     // The packfile header's size is at byte 6. A chunk that runs past the payload is
@@ -931,7 +944,10 @@ std::string asnd_kind(const std::vector<uint8_t>& bytes) {
 } // namespace
 
 std::vector<std::pair<uint32_t, uint32_t>> read_text_manifest_files(const std::vector<uint8_t>& txtm,
-                                                                     size_t max_files, bool* failed) {
+                                                                     size_t max_files, bool* failed,
+                                                                     TextManifest* manifest) {
+    TextManifest result;
+    if (manifest) *manifest = {};
     if (failed) *failed = true;
     std::vector<std::pair<uint32_t, uint32_t>> out;
     castlemist::core::PackfileHeader h;
@@ -975,20 +991,26 @@ std::vector<std::pair<uint32_t, uint32_t>> read_text_manifest_files(const std::v
     size_t langs = 0, slots = 0;
     uint32_t nl = 0;
     if (end == 0 || !array(begin + 4, stride, langs, nl) || nl > kMaxTextPackLanguages) return {};
+    result.per_file = r.u32(begin);
+    if (manifest) result.files.resize(nl);
     for (uint32_t l = 0; l < nl; ++l) {
         size_t names = 0;
         uint32_t nf = 0;
         if (!array(langs + size_t(l) * stride, ptr, names, nf)) return {};
         if (nf > max_files - std::min(slots, max_files)) return {};  // over budget: Failed
         slots += nf;
+        if (manifest) result.files[l].resize(nf);
         for (uint32_t j = 0; j < nf; ++j) {
             // A null filename, or one pointing outside the chunk, is skipped; the reference
             // (two 16-bit words) is decoded from the checked target.
             size_t to = 0;
             if (!target(names + size_t(j) * ptr, 4, to)) continue;
-            if (const uint32_t f = castlemist::core::decode_fileref(r.u16(to), r.u16(to + 2))) out.emplace_back(f, l);
+            const uint32_t f = castlemist::core::decode_fileref(r.u16(to), r.u16(to + 2));
+            if (f) out.emplace_back(f, l);
+            if (manifest) result.files[l][j] = f;
         }
     }
+    if (manifest) *manifest = std::move(result);
     if (failed) *failed = false;
     return out;
 }

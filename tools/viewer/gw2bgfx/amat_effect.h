@@ -218,14 +218,15 @@ int amatSelectTechnique(const AmatPackage& pkg, int maxQuality, int* outQuality 
 /// So asking for variant 2 on a skinned mesh binds a shader that never reads the
 /// palette, and the model draws in bind pose no matter what is uploaded.
 ///
-/// What variants 2/4 actually are is NOT settled here. `0x80` is
-/// `GR_FVF_TANGENT_FRAME` if this word is the geoset's GrFvf, which would make
-/// them the packed-tangent-frame feeds -- consistent, but not confirmed, so the
-/// names below stay descriptive of the evidence rather than of the guess.
+/// Variant 2 is the packed-tangent-frame feed of a rigid mesh: `0x80` is the
+/// geoset's `GR_FVF_TANGENT_FRAME`. Confirmed 2026-12-21 by disassembling the
+/// vertex shaders of 271 AMATs (700 random models): every variant 1 and 2 that
+/// reads NORMAL / TANGENT / BITANGENT starts with `2 * v.zyx - 1`, and every
+/// variant 0 reads them as they are. Variant 4 (instanced) was not looked at.
 enum GrVsVariant : uint32_t {
     kVsPlain            = 0, ///< No weights+indices, no 0x80.
     kVsSkinned          = 1, ///< Weights + indices: the feed that reads `grbones`.
-    kVsFlag80           = 2, ///< 0x80 set (tangent frame, unconfirmed), not instanced.
+    kVsFlag80           = 2, ///< 0x80 set (packed tangent frame), not instanced.
     kVsPlainInstanced   = 3,
     kVsFlag80Instanced  = 4,
 };

@@ -2,6 +2,10 @@
 /// @brief Uploading a ModelPreview or a scene (set_scene) to the GPU, plus the LOD/submesh selectors.
 
 #include "detail/state.h"
+#include "reversed_twins.h"
+#include "detail/effect_alpha.h"
+
+#include "castlemist/extract/clip_material_anim.h"
 
 #include <algorithm>
 #include <cmath>
@@ -12,10 +16,49 @@
 
 namespace castlemist::render {
 
+namespace {
+
+// g_ibTwins and SubMesh::lodPaired, from the packed buffers set_model uploads.
+void build_twin_indices(const std::vector<GVertex>& verts, std::vector<uint32_t> indices) {
+    const auto position = [&](uint32_t i) { return std::array<float, 3>{verts[i].px, verts[i].py, verts[i].pz}; };
+    const auto influence = [&](uint32_t i) {
+        CornerInfluence w{0, 0, 0, 0};
+        size_t n = 0;
+        for (int k = 0; k < 4; ++k) {
+            const uint32_t w8 = static_cast<uint32_t>(std::lround(std::clamp(verts[i].bwt[k], 0.0f, 1.0f) * 255.0f));
+            if (w8) w[n++] = (verts[i].bidx[k] << 8) | w8;
+        }
+        std::sort(w.begin(), w.begin() + static_cast<std::ptrdiff_t>(n));
+        return w;
+    };
+    bool any = false;
+    for (SubMesh& s : g_subs) {
+        s.lodPaired.clear();
+        for (const auto& [start, count] : s.lodRanges) {
+            const auto at = indices.begin() + start;
+            std::vector<uint32_t> range(at, at + count);
+            s.lodPaired.push_back(static_cast<UINT>(partitionReversedTwins(range, position, influence)));
+            any |= s.lodPaired.back() > 0;
+            std::copy(range.begin(), range.end(), at);
+        }
+    }
+    if (!any) return;
+    D3D11_BUFFER_DESC bd{};
+    bd.Usage = D3D11_USAGE_IMMUTABLE;
+    bd.BindFlags = D3D11_BIND_INDEX_BUFFER;
+    bd.ByteWidth = static_cast<UINT>(indices.size() * sizeof(uint32_t));
+    D3D11_SUBRESOURCE_DATA sd{};
+    sd.pSysMem = indices.data();
+    if (FAILED(g_dev->CreateBuffer(&bd, &sd, &g_ibTwins))) g_ibTwins.Reset();   // drawn undivided then
+}
+
+} // namespace
+
 void clear_model() {
     clear_effects();
     g_vb.Reset();
     g_ib.Reset();
+    g_ibTwins.Reset();
     g_vb_skinned.Reset();
     g_cpu_verts.clear();
     g_vb_cloth.Reset();
@@ -49,11 +92,13 @@ void clear_model() {
     g_skin_ok = false;
     g_highlight_submesh = -1;
     clear_color_by_model();   // the mode stays; the islands were this model's
+    g_alpha_cutoff = -1.0f;   // the next model starts with its own
     g_lod_levels.clear();
     g_lod_cells.clear();
     g_lod_stats.clear();
     g_lod_saved.clear();
     g_lod_level = 0;
+    g_parts = castlemist::extract::PartVisibility{};
     // NOTE: the map scene is deliberately NOT torn down here. Previewing a model
     // used to destroy a loaded map, so going back to the map meant re-extracting
     // and re-uploading the whole thing. Model and scene are independent now:
@@ -61,31 +106,66 @@ void clear_model() {
     // is displaying when both are live.
 }
 
-// Reconstruction materials (indexed by material.index): textures + blend state.
+// Reconstruction materials, by position in model.materials as meshes name them
+// (ModelMeshCPU::materialIndex; the file's own numbers can skip): textures + blend state.
 void build_materials(const ModelPreview& model) {
     g_mats.clear();
-    uint32_t maxIdx = 0;
-    for (const auto& m : model.materials) maxIdx = std::max(maxIdx, m.index);
-    g_mats.resize(model.materials.empty() ? 0 : maxIdx + 1);
+    // One upload per texture, however many materials share it (a character's atlas).
+    struct Uploaded { ComPtr<ID3D11ShaderResourceView> full, half; };
+    std::vector<Uploaded> uploaded(model.textures.size());
+    auto upload = [&](int tex) -> const Uploaded& {
+        Uploaded& u = uploaded[static_cast<size_t>(tex)];
+        const auto& t = model.textures[static_cast<size_t>(tex)];
+        if (!u.full) u.full = make_srv(t.rgba, t.width, t.height);
+        if (!u.half) u.half = make_srv_half(t.rgba, t.width, t.height);
+        return u;
+    };
     for (const auto& m : model.materials) {
         MaterialGPU g;
         for (int k = 0; k < 4; ++k) g.tint[k] = m.tint[k];
-        g.isEffect = m.isEffect;
         g.kind = m.kind;
-        if (m.diffuseTex >= 0 && m.diffuseTex < static_cast<int>(model.textures.size())) {
-            const auto& t = model.textures[m.diffuseTex];
-            g.srv = make_srv(t.rgba, t.width, t.height);
-            g.srvReduced = make_srv_half(t.rgba, t.width, t.height);
-            g.cutout = t.hasCutout;
+        g.flat = m.flat;
+        // A flat colour is a tool's, not the file's: no effect, fade, gate or glass (below) of the
+        // material behind it may change or hide it.
+        const bool own = m.flat == ModelMaterialCPU::Flat::None;
+        if (own) {
+            const EffectLook look = effect_look(m);
+            std::copy_n(look.tint, 4, g.tint);
+            g.hidden = look.hidden;
+            g.gateBlack = look.gateBlack;
+            g.isEffect = m.isEffect;
+            g.effectMode = effect_alpha_mode(m);
+        }
+        if (own && (m.isEffect || !m.hasRenderState)) {
+            auto plan = castlemist::extract::build_clip_material_plan(
+                model.animClipUvs, model.animClipConsts, castlemist::extract::rest_clip_index(model.animClips), m.materialId, {});
+            if (!plan.rest.consts.empty())
+                g.watched = std::make_shared<const WatchedMaterial>(WatchedMaterial{m, std::move(plan)});
+        }
+        // The diffuse, or the specular map of a surface whose diffuse is black all over.
+        if (const int base = material_base_texture(m, model.textures); base >= 0) {
+            g.srv = upload(base).full;
+            g.srvReduced = upload(base).half;
+            g.cutout = base == m.diffuseTex && model.textures[static_cast<size_t>(base)].hasCutout;
         }
         if (!m.isEffect && m.normalTex >= 0 && m.normalTex < static_cast<int>(model.textures.size())) {
-            const auto& t = model.textures[m.normalTex];
-            g.srvNormal = make_srv(t.rgba, t.width, t.height);
-            g.srvNormalReduced = make_srv_half(t.rgba, t.width, t.height);
+            g.srvNormal = upload(m.normalTex).full;
+            g.srvNormalReduced = upload(m.normalTex).half;
         }
-        if (m.hasRenderState) g.blend = make_blend_state_from_bgfx(m.renderState);
-        if (m.index < g_mats.size()) g_mats[m.index] = std::move(g);
+        if (m.hasRenderState) {
+            g.blend = make_blend_state_from_bgfx(m.renderState);
+            g.partStraight = ((m.renderState >> 12) & 0xf) == 5;   // bgfx source factor SrcAlpha
+            g.partGain = m.sceneDistortion ? -1.0f : m.colourTimesTwo ? 2.0f : 1.0f;   // -1: sprites not drawn
+        }
+        g_mats.push_back(std::move(g));
     }
+    // gameMaterials runs parallel to materials.
+    for (size_t i = 0; i < model.gameMaterials.size() && i < g_mats.size(); ++i)
+        if (g_mats[i].flat == ModelMaterialCPU::Flat::None) {
+            g_mats[i].glass = build_glass(model.gameMaterials[i], model);
+            if (!g_mats[i].glass.on && i < model.materials.size())
+                g_mats[i].glass = build_gate(model.gameMaterials[i], model.materials[i], model);
+        }
 }
 
 void refresh_model_materials(const ModelPreview& model) {
@@ -96,8 +176,11 @@ void refresh_model_materials(const ModelPreview& model) {
 
 // Animated world transform of a bone: p_model = lin * p_local + pos (column-vec).
 
+uint64_t model_generation() { return g_model_generation; }
+
 void set_model(const ModelPreview& model) {
     clear_model();
+    ++g_model_generation;
     // Side by side is about one model's levels: a newly opened model starts with one level
     // shown, whatever the last model was left at (the UI unchecks its button to match).
     g_lod_side_by_side = false;
@@ -129,6 +212,7 @@ void set_model(const ModelPreview& model) {
         SubMesh s;
         s.matIndex = m.materialIndex;
         s.hasSkin = m.hasSkin;
+        s.discarded = m.uvDiscarded;
         // Submesh centroid (model space), for the game-shader transparent sort.
         double cx = 0, cy = 0, cz = 0;
         for (const auto& v : m.vertices) { cx += v.px; cy += v.py; cz += v.pz; }
@@ -137,14 +221,21 @@ void set_model(const ModelPreview& model) {
             s.center[1] = static_cast<float>(cy / m.vertices.size());
             s.center[2] = static_cast<float>(cz / m.vertices.size());
         }
-        verts.insert(verts.end(), m.vertices.begin(), m.vertices.end());
+        if (m.morphs.empty()) {
+            verts.insert(verts.end(), m.vertices.begin(), m.vertices.end());
+        } else {
+            const std::vector<GVertex> shaped = shaped_vertices(m);
+            verts.insert(verts.end(), shaped.begin(), shaped.end());
+        }
         // Pack LOD0 then each extra LOD contiguously into the shared index buffer,
         // recording a (start,count) range per LOD. All LODs index the same verts.
         auto packLod = [&](const std::vector<uint32_t>& src) {
             UINT start = static_cast<UINT>(indices.size());
             for (uint32_t i : src) indices.push_back(voff + i);
             s.lodRanges.emplace_back(start, static_cast<UINT>(indices.size()) - start);
+            s.lodVerts.push_back(castlemist::extract::lod_view_set_vertices(src, m.vertices.size()));
         };
+        s.uvSets = castlemist::extract::mesh_uv_sets(m.fvf);
         packLod(m.indices);                       // LOD0
         for (uint32_t i : m.indices) lod0idx.push_back(voff + i);   // cloth uses LOD0 topology
         for (const auto& lod : m.lodIndices)      // LOD1..N (skip empty ones so they don't blank the mesh)
@@ -166,6 +257,7 @@ void set_model(const ModelPreview& model) {
     }
     bool hasMesh = !verts.empty() && !indices.empty();
     if (!hasMesh) g_subs.clear();
+    init_parts(model);
     init_lod_view();   // stand-ins hidden, LOD 0 shown (a stand-ins-only model: its stand-in)
     // The same levels from the model's own index lists (lod_view_meshes is g_subs' rule).
     g_lod_stats = castlemist::extract::lod_view_level_stats(model);
@@ -183,6 +275,7 @@ void set_model(const ModelPreview& model) {
         bd.ByteWidth = static_cast<UINT>(indices.size() * sizeof(uint32_t));
         sd.pSysMem = indices.data();
         if (FAILED(g_dev->CreateBuffer(&bd, &sd, &g_ib))) { clear_model(); return; }
+        if (!model.gameMaterials.empty()) build_twin_indices(verts, indices);
 
         build_materials(model);
 
@@ -247,6 +340,7 @@ void set_model(const ModelPreview& model) {
     g_has_model = true;
     build_game_materials(model); // real bgfx DXBC shaders for the "Shader" mode; no-op with no materials
     build_skeleton(model);       // mesh-independent: bind pose + clips from model.joints/animClips
+    update_parts();              // at rest now that the clips are in
     capture_effects(model);      // baked particle clouds + effect lights; no-op with none
     // Skinning is possible whenever there's an inline rig (palette is dynamic).
     g_skin_ok = hasMesh && !g_joints.empty() && g_bonePaletteSRV;
@@ -267,6 +361,30 @@ void set_model(const ModelPreview& model) {
     reset_view();
 }
 
+bool update_vertices(size_t first, const GVertex* vertices, size_t count) {
+    // g_cloth_rest is every vertex as uploaded; g_cpu_verts the same, of a rigged model.
+    if (!g_dev || !g_ctx || !g_vb || !vertices || first > g_cloth_rest.size() || count > g_cloth_rest.size() - first) return false;
+    if (count == 0) return true;
+    std::copy_n(vertices, count, g_cloth_rest.begin() + static_cast<std::ptrdiff_t>(first));
+    if (g_cpu_verts.size() == g_cloth_rest.size())
+        std::copy_n(vertices, count, g_cpu_verts.begin() + static_cast<std::ptrdiff_t>(first));
+    D3D11_BUFFER_DESC bd{};
+    g_vb->GetDesc(&bd);
+    if (bd.Usage == D3D11_USAGE_DEFAULT) {
+        const UINT size = sizeof(GVertex);
+        const D3D11_BOX box{static_cast<UINT>(first) * size, 0, 0, static_cast<UINT>(first + count) * size, 1, 1};
+        g_ctx->UpdateSubresource(g_vb.Get(), 0, &box, vertices, 0, 0);
+        return true;
+    }
+    // Uploaded immutable, as every model is: from its first change on, a buffer that can be written.
+    bd.Usage = D3D11_USAGE_DEFAULT;
+    D3D11_SUBRESOURCE_DATA sd{};
+    sd.pSysMem = g_cloth_rest.data();
+    ComPtr<ID3D11Buffer> vb;
+    if (FAILED(g_dev->CreateBuffer(&bd, &sd, &vb))) return false;
+    g_vb = vb;
+    return true;
+}
 
 bool upload_scene_model(const ModelPreview& model, SceneModelGPU& out) {
     if (!g_dev || model.meshes.empty()) return false;
@@ -281,6 +399,7 @@ bool upload_scene_model(const ModelPreview& model, SceneModelGPU& out) {
         verts.insert(verts.end(), m.vertices.begin(), m.vertices.end());
         for (uint32_t i : m.indices) indices.push_back(voff + i);
         s.indexCount = static_cast<UINT>(indices.size()) - s.indexStart;
+        if (m.materialIndex >= model.materials.size() && !model.materials.empty()) continue;   // an editor helper
         if (s.indexCount) out.subs.push_back(s);
     }
     if (verts.empty() || indices.empty()) return false;
@@ -307,13 +426,12 @@ bool upload_scene_model(const ModelPreview& model, SceneModelGPU& out) {
     sd.pSysMem = indices.data();
     if (FAILED(g_dev->CreateBuffer(&bd, &sd, &out.ib))) return false;
 
-    uint32_t maxIdx = 0;
-    for (const auto& m : model.materials) maxIdx = std::max(maxIdx, m.index);
-    out.mats.resize(model.materials.empty() ? 0 : maxIdx + 1);
+    out.mats.clear();   // by position, as build_materials
     for (const auto& m : model.materials) {
         MaterialGPU g;
         for (int k = 0; k < 4; ++k) g.tint[k] = m.tint[k];
         g.isEffect = m.isEffect;
+        g.flat = m.flat;
         g.kind = m.kind;
         if (m.diffuseTex >= 0 && m.diffuseTex < static_cast<int>(model.textures.size())) {
             const auto& t = model.textures[m.diffuseTex];
@@ -324,8 +442,12 @@ bool upload_scene_model(const ModelPreview& model, SceneModelGPU& out) {
             const auto& t = model.textures[m.normalTex];
             g.srvNormal = make_srv(t.rgba, t.width, t.height);
         }
-        if (m.hasRenderState) g.blend = make_blend_state_from_bgfx(m.renderState);
-        if (m.index < out.mats.size()) out.mats[m.index] = std::move(g);
+        if (m.hasRenderState) {
+            g.blend = make_blend_state_from_bgfx(m.renderState);
+            g.partStraight = ((m.renderState >> 12) & 0xf) == 5;   // bgfx source factor SrcAlpha
+            g.partGain = m.sceneDistortion ? -1.0f : m.colourTimesTwo ? 2.0f : 1.0f;   // -1: sprites not drawn
+        }
+        out.mats.push_back(std::move(g));
     }
     out.ok = true;
     return true;

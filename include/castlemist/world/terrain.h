@@ -49,7 +49,8 @@ Terrain build_terrain(const castlemist::model::Extractor::MapTerrain& t, std::ve
 
 /// @brief The one terrain-hole decision every consumer uses: true when tile (@p i, @p j) of @p c (column i
 ///        from the west edge, row j from the north edge, 0 .. samples - 2) is a hole (TerrainChunk::holes;
-///        build_terrain decides, per chunk). The map window's terrain draw, its walking and picking
+///        build_terrain decides, per chunk: the client leaves out whole chunks, by chunkFlags & 6, never
+///        single tiles). The map window's terrain draw, its walking and picking
 ///        index (CollisionIndex::build), the world cell meshes, the Unity terrain hole PNGs, the single-glb
 ///        world export and the manifest's hole counts all ask this, so none of them can disagree.
 inline bool terrain_tile_is_hole(const TerrainChunk& c, int i, int j) {

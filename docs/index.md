@@ -14,8 +14,8 @@ It only reads your own game. It ships none of the game's files.
 
 ![Castlemist with game names in the file list](assets/v060/main-window.png)
 
-**New in 0.6:** a new main window, many new viewers, a Unity package with a
-Start Here window, and this site. [Read the release notes](release-notes/v0.6.0.md).
+**New in 0.6.2:** armor sets, a prop list for maps, map names, sound tables and
+a better Game 1:1. [Read the release notes](release-notes/v0.6.2.md).
 
 ## Where to go
 

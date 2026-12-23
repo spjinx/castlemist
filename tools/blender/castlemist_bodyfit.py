@@ -1437,6 +1437,9 @@ back_dyes += [0] * (4 - len(back_dyes))
 def dye_entry(m):
     # a material GW2 dyes in its shader: c = lerp(c, rows_i . (c, 1), dyemask_i) per channel
     if 'gw2_hsmntb' not in m.keys(): return None
+    if 'gw2_dyebaked' in m.keys():   # the export put the dyes into the base colour: a second pass would dye them again
+        if any(back_dyes): print('BACK_DYES ignored for', m.name, '- the export already has its dyes. Pick them in the character manifest.')
+        return None
     i = next((i for i in range(12) if m.get('gw2_extraTex%d_role' % i) == 'dyemask'), None)
     if i is None: return None
     mask = save_part_image(m['gw2_extraTex%d_fileId' % i])

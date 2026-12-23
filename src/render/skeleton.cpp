@@ -98,8 +98,10 @@ void ensure_bone_palette(size_t bones) {
     g_bone_cap = static_cast<UINT>(bones);
 }
 
-// Fills the dynamic line buffer from the current pose (bone segments + joint
-// crosses). Cheap enough to run every frame during playback.
+// Fills the dynamic line buffer from the current pose. A bone is a green cross with a line
+// to the nearest bone above it; an attach point is an orange cross alone (some stand far off
+// the body, and a line to each would cover it); a helper node, when shown, is a grey cross
+// with its line. Cheap enough to run every frame during playback.
 void rebuild_skel_lines() {
     if (!g_has_skeleton || !g_skelVb || g_joints.empty()) return;
     std::vector<BoneXform> W;
@@ -107,17 +109,30 @@ void rebuild_skel_lines() {
     const float cross = (g_radius > 1e-3f ? g_radius : 1.0f) * 0.012f;
     std::vector<LineVtx> verts;
     verts.reserve(W.size() * 8);
+    using castlemist::extract::RigNodeKind;
+    const auto kind = [](size_t i) { return i < g_joint_kinds.size() ? g_joint_kinds[i] : RigNodeKind::Bone; };
+    const auto drawn = [&](size_t i) { return kind(i) == RigNodeKind::Bone || (kind(i) == RigNodeKind::Helper && g_show_skel_helpers); };
     for (size_t i = 0; i < W.size(); ++i) {
+        const RigNodeKind k = kind(i);
+        if (k == RigNodeKind::Helper && !g_show_skel_helpers) continue;
+        static constexpr float kColors[3][3] = {{0.20f, 1.0f, 0.35f}, {1.0f, 0.62f, 0.18f}, {0.60f, 0.64f, 0.70f}};
+        const float* c = kColors[static_cast<size_t>(k)];
+        const auto put = [&](float x, float y, float z) { verts.push_back({x, y, z, c[0], c[1], c[2]}); };
         const float* p = W[i].pos;
-        int par = g_joints[i].parent;
-        if (par >= 0 && par < static_cast<int>(W.size())) {
-            const float* pp = W[par].pos;
-            verts.push_back({pp[0], pp[1], pp[2]});
-            verts.push_back({p[0], p[1], p[2]});
+        if (k != RigNodeKind::Attach) {
+            int par = g_joints[i].parent;
+            // A parent comes before its children in the file; the bound stops a bad file's loop.
+            for (size_t steps = 0; steps < W.size() && par >= 0 && par < static_cast<int>(W.size()) && !drawn(static_cast<size_t>(par)); ++steps)
+                par = g_joints[static_cast<size_t>(par)].parent;
+            if (par >= 0 && par < static_cast<int>(W.size())) {
+                const float* pp = W[static_cast<size_t>(par)].pos;
+                put(pp[0], pp[1], pp[2]);
+                put(p[0], p[1], p[2]);
+            }
         }
-        verts.push_back({p[0] - cross, p[1], p[2]}); verts.push_back({p[0] + cross, p[1], p[2]});
-        verts.push_back({p[0], p[1] - cross, p[2]}); verts.push_back({p[0], p[1] + cross, p[2]});
-        verts.push_back({p[0], p[1], p[2] - cross}); verts.push_back({p[0], p[1], p[2] + cross});
+        put(p[0] - cross, p[1], p[2]); put(p[0] + cross, p[1], p[2]);
+        put(p[0], p[1] - cross, p[2]); put(p[0], p[1] + cross, p[2]);
+        put(p[0], p[1], p[2] - cross); put(p[0], p[1], p[2] + cross);
     }
     g_skel_vert_count = std::min<UINT>(static_cast<UINT>(verts.size()), g_skel_vert_cap);
     if (!g_skel_vert_count) return;
@@ -135,6 +150,7 @@ void build_skeleton(const ModelPreview& model) {
     g_skel_vert_cap = 0;
     g_has_skeleton = false;
     g_joints = model.joints;
+    g_joint_kinds = castlemist::extract::rig_node_kinds(model);
     g_clips = model.animClips;
     g_clip_uvs = model.animClipUvs;
     g_clip_consts = model.animClipConsts;
@@ -170,6 +186,7 @@ void build_skeleton(const ModelPreview& model) {
 // ~0.8 (moody, no white clip) rather than blowing out to a "lamp".
 
 void set_model_clips(const ModelPreview& model) {
+    set_part_clips(model);
     g_clips = model.animClips;
     g_clip_uvs = model.animClipUvs;
     g_clip_consts = model.animClipConsts;
@@ -177,7 +194,16 @@ void set_model_clips(const ModelPreview& model) {
     g_anim_time = 0.0f;
     g_anim_playing = false;
     rebuild_skel_lines();
+    update_parts();
 }
+
+void set_show_skeleton_helpers(bool show) {
+    if (g_show_skel_helpers == show) return;
+    g_show_skel_helpers = show;
+    rebuild_skel_lines();
+}
+bool show_skeleton_helpers() { return g_show_skel_helpers; }
+castlemist::extract::RigNodeCounts skeleton_nodes() { return castlemist::extract::rig_node_counts(g_joint_kinds); }
 
 int animation_count() { return static_cast<int>(g_clips.size()); }
 const char* animation_name(int i) {
@@ -209,7 +235,7 @@ static bool curve_has_motion(const castlemist::granny::Curve& c) {
 // embed many real keyframed clips that actually move the rig.
 // A clip that moves only material state (UVs, constants; clip_material_anim.h) counts too:
 // 564426's SandL slides its tentacles' mask and fades its cloud and poses no bone.
-bool animation_has_motion(int i) {
+static bool clip_moves(int i) {
     if (i < 0 || i >= static_cast<int>(g_clips.size())) return false;
     for (const castlemist::granny::Track& tr : g_clips[i].tracks)
         if (curve_has_motion(tr.ori) || curve_has_motion(tr.pos) || curve_has_motion(tr.sca))
@@ -220,12 +246,14 @@ bool animation_has_motion(int i) {
     return castlemist::extract::clip_material_has_motion(c < g_clip_uvs.size() ? g_clip_uvs[c] : kNoUvs,
                                                          c < g_clip_consts.size() ? g_clip_consts[c] : kNoConsts);
 }
+// So does a clip that only shows and hides parts.
+bool animation_has_motion(int i) { return clip_moves(i) || g_parts.clip_toggles(i, animation_duration(i), g_fxSim != nullptr); }
 int first_motion_animation() {
     // Prefer a substantial clip: the static "zeropose" can carry a couple of
     // barely-varying curves over its ~1-frame (0.033s) duration, so require both
     // real motion and a non-trivial length to land on an actual animation.
     for (int i = 0; i < static_cast<int>(g_clips.size()); ++i)
-        if (g_clips[i].duration > 0.15f && animation_has_motion(i)) return i;
+        if (g_clips[i].duration > 0.15f && clip_moves(i)) return i;
     // Fallback: any clip with motion regardless of length.
     for (int i = 0; i < static_cast<int>(g_clips.size()); ++i)
         if (animation_has_motion(i)) return i;
@@ -239,10 +267,12 @@ void set_animation(int clip_index) {
     g_anim_time = 0.0f;
     QueryPerformanceCounter(&g_qpc_last);
     rebuild_skel_lines();
+    update_parts();
 }
 void set_anim_time(float seconds) {
     g_anim_time = seconds;
     rebuild_skel_lines();
+    update_parts();
 }
 float anim_time() { return g_anim_time; }
 void set_playing(bool playing) {
@@ -250,6 +280,8 @@ void set_playing(bool playing) {
     if (playing) QueryPerformanceCounter(&g_qpc_last);
 }
 bool is_playing() { return g_anim_playing; }
+void set_playback_speed(float factor) { g_playback_speed = std::clamp(factor, 0.05f, 8.0f); }
+float playback_speed() { return g_playback_speed; }
 
 
 bool cpu_skin_into(ID3D11Buffer* dst) {

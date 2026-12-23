@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.21)
 
 project(castlemist
-    VERSION     0.6.1
+    VERSION     0.6.2
     DESCRIPTION "Guild Wars 2 .dat explorer (Win32 + Direct3D 11)"
     LANGUAGES   C CXX
 )
@@ -195,6 +195,10 @@ add_custom_target(castlemist_build_commit
 add_dependencies(castlemist_ripper castlemist_build_commit)
 target_include_directories(castlemist_ripper PRIVATE "${CMAKE_BINARY_DIR}/generated/ripper")
 
+# armor: the game's armor skins grouped into sets (pure, on the content map's facts), and a
+# set dressed on a race body through the ripper's assembler. No window code.
+castlemist_add_layer(armor DEPS castlemist::ripper castlemist::character castlemist::format ext::json)
+
 # render reads exportgltf's material rules (profile_for, alpha_tested,
 # decode_blend) so the map view's prop alpha modes match the glTF export.
 # exportgltf is CPU-only and never depends back on render.
@@ -227,7 +231,7 @@ endif()
 # dwmapi is *not* linked -- DwmSetWindowAttribute is resolved with GetProcAddress
 # so the exe still starts on a Windows without it.
 castlemist_add_layer(ui     DEPS castlemist::render castlemist::db castlemist::extract
-                                 castlemist::exportgltf castlemist::character castlemist::ripper castlemist::npc
+                                 castlemist::exportgltf castlemist::character castlemist::ripper castlemist::npc castlemist::armor
                                  castlemist::skillfx ext::imgui comctl32 comdlg32 shell32 user32 gdi32 advapi32 uxtheme)
 
 
@@ -294,12 +298,40 @@ if (CASTLEMIST_SHELL_BUILT)
     # The shell sits on top of ui and reaches the classic application only through
     # castlemist/ui/shell_*.h.
     castlemist_add_layer(shell STATIC DEPS castlemist::ui Slint::Slint ext::stb)
-    slint_target_sources(castlemist_shell src/shell/ui/shell.slint EDITION 1.19)
+    # Shown in the About box.
+    target_compile_definitions(castlemist_shell PRIVATE CASTLEMIST_VERSION_STRING="${PROJECT_VERSION}")
+    # The category icons go into the program, not the paths of this machine's files.
+    set_property(TARGET castlemist_shell PROPERTY SLINT_EMBED_RESOURCES embed-files)
+    # shell.slint becomes one 22 MB .cpp, which sits alone at the end of every
+    # Debug build. Debug asks Slint for several smaller files so they compile side
+    # by side. Other build types keep the single file: Slint's docs say splitting
+    # costs the optimiser some visibility. 0 here means "leave Slint's default".
+    set(_cm_shell_units_default 0)
+    if (CMAKE_BUILD_TYPE STREQUAL "Debug")
+        set(_cm_shell_units_default 8)
+    endif()
+    set(CASTLEMIST_SLINT_SHELL_UNITS "${_cm_shell_units_default}" CACHE STRING
+        "How many .cpp files Slint writes for shell.slint (0 = Slint's default, one)")
+    set(_cm_shell_units_arg "")
+    if (CASTLEMIST_SLINT_SHELL_UNITS GREATER 1)
+        set(_cm_shell_units_arg COMPILATION_UNITS ${CASTLEMIST_SLINT_SHELL_UNITS})
+    endif()
+    slint_target_sources(castlemist_shell src/shell/ui/shell.slint EDITION 1.19 ${_cm_shell_units_arg})
     # The tool windows, in a namespace of their own: both files export Theme.
     slint_target_sources(castlemist_shell src/shell/ui/tools.slint NAMESPACE cmtools EDITION 1.19)
     # The shell's tool windows (src/shell/shell_tools.h), each in a namespace of its own.
     slint_target_sources(castlemist_shell src/shell/ui/map_window_ui.slint NAMESPACE castlemist_map_ui EDITION 1.19)
     slint_target_sources(castlemist_shell src/shell/ui/particle_viewer_ui.slint NAMESPACE castlemist_fx_ui EDITION 1.19)
+
+    # MinGW takes 45-65 minutes to compile the generated shell with -g, about 6
+    # with -O1 -g0. Leave handwritten code at the normal Debug settings.
+    option(CASTLEMIST_SLINT_DEBUG_INFO "Use normal Debug flags for Slint-generated C++" OFF)
+    if (MINGW AND NOT CASTLEMIST_SLINT_DEBUG_INFO)
+        get_target_property(_cm_slint_sources castlemist_shell SOURCES)
+        list(FILTER _cm_slint_sources INCLUDE REGEX "(^|/)slint_generated_[^/]+[.]cpp$")
+        set_property(SOURCE ${_cm_slint_sources} APPEND PROPERTY COMPILE_OPTIONS
+            "$<$<CONFIG:Debug>:-O1;-g0>")
+    endif()
 endif()
 
 file(GLOB_RECURSE APP_SRCS CONFIGURE_DEPENDS "${PROJECT_SOURCE_DIR}/src/app/*.cpp")

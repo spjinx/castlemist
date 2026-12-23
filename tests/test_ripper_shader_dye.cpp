@@ -129,3 +129,31 @@ CM_TEST(shader_dye, set_writes_game_constants_and_bakes_full_mode) {
     CHECK_EQ(m.textures.size(), pristine.textures.size());
     CHECK_EQ(m.materials[0].diffuseTex, 0);
 }
+
+// A back item's manifest dyes: into the diffuse, marked so nothing dyes it twice, and no longer shared as the file's
+// texture (the glTF writer shares images by fileId).
+CM_TEST(shader_dye, manifest_dyes_are_baked_once_and_marked) {
+    ModelPreview m = springer_like();
+    m.textures[0].fileId = 2478781;
+    const ModelPreview raw = m;
+    castlemist::character::ManifestDye d;
+    d.slot = 2;
+    apply_manifest_dyes(m, {});
+    CHECK_EQ(m.textures.size(), raw.textures.size());   // no dyes: as it was
+    d.shift = DyeShift{10, 1.2f, 30, 0.8f, 1.1f};
+    apply_manifest_dyes(m, {d});
+    CHECK_EQ(m.textures.size(), raw.textures.size() + 1);
+    const ModelTextureCPU& t = m.textures[static_cast<size_t>(m.materials[0].diffuseTex)];
+    CHECK_EQ(t.fileId, 0u);
+    CHECK_EQ(int(t.rgba[0]), 200);   // channel 1: not dyed
+    const auto want = apply_dye(red_dye(), {200, 100, 50});
+    CHECK(std::abs(int(t.rgba[4]) - int(want[0])) <= 1);
+    bool marked = false;
+    for (const auto& [name, v] : m.materials[0].namedConstants) marked |= name == "dyebaked" && v == 1.0f;
+    CHECK(marked);
+
+    ModelPreview plain = raw;   // not dyed in the shader: left alone
+    plain.materials[0].namedConstantVectors.clear();
+    apply_manifest_dyes(plain, {d});
+    CHECK_EQ(plain.materials[0].diffuseTex, 0);
+}

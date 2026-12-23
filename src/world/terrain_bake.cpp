@@ -108,12 +108,14 @@ bool bake_chunk_albedo(const TerrainChunk& c, const TextureLookup& tex, const Ba
     };
     const CappedTexture* ground[4] = {};
     int mip[4] = {};
+    float rep[4] = {};   // the chunk's stored repeats per slot (its UV set's tiling); s.groundRepeats where none is stored
     bool any = false;
     for (int k = 0; k < 4; ++k) {
+        rep[k] = ground_repeats(m, k, s.groundRepeats);
         if (static_cast<size_t>(k) < m.textureFileIds.size()) ground[k] = get(m.textureFileIds[k]);
         if (ground[k]) {
             any = true;
-            mip[k] = ground_mip_level(ground[k]->width, s.groundRepeats, T, static_cast<int>(ground[k]->mips.size()));
+            mip[k] = ground_mip_level(ground[k]->width, rep[k], T, static_cast<int>(ground[k]->mips.size()));
         }
     }
     if (!any) return false;
@@ -124,15 +126,15 @@ bool bake_chunk_albedo(const TerrainChunk& c, const TextureLookup& tex, const Ba
     for (int j = 0; j < T; ++j)
         for (int i = 0; i < T; ++i) {
             const float sx = (i + 0.5f) / T, ty = (j + 0.5f) / T;
-            float puv[2], guv[2];
+            float puv[2], guv[4][2];
             page_uv(m, sx, ty, puv);
-            ground_uv(sx, ty, s.groundRepeats, guv);
+            for (int k = 0; k < 4; ++k) ground_uv(sx, ty, rep[k], guv[k]);
             TerrainBlendInput in{};   // an absent slot's texel stays 0: the blend still multiplies it by its 0 weight
             in.picker = picker ? sample_bilinear(*picker, 0, puv[0], puv[1], false, false) : pickerSolid;
             in.modx = modx ? sample_bilinear(*modx, 0, puv[0], puv[1], false, false) : modxSolid;
             for (int k = 0; k < 4; ++k) {
                 in.present[k] = ground[k] != nullptr;
-                if (ground[k]) in.ground[k] = sample_bilinear(*ground[k], mip[k], guv[0], guv[1], true, s.srgbColour);
+                if (ground[k]) in.ground[k] = sample_bilinear(*ground[k], mip[k], guv[k][0], guv[k][1], true, s.srgbColour);
             }
             float alb[3], w[4];
             terrain_blend(in, alb, w);
@@ -162,12 +164,14 @@ bool bake_chunk_normal(const TerrainChunk& c, const TextureLookup& tex, const Ba
     const CappedTexture* ground[4] = {};
     const CappedTexture* normal[4] = {};
     int mip[4] = {}, nmip[4] = {};
+    float rep[4] = {};
     bool anyGround = false, anyNormal = false;
     for (int k = 0; k < 4; ++k) {
+        rep[k] = ground_repeats(m, k, s.groundRepeats);
         if (static_cast<size_t>(k) < m.textureFileIds.size()) ground[k] = get(m.textureFileIds[k]);
         if (static_cast<size_t>(k) < m.normalFileIds.size()) normal[k] = get(m.normalFileIds[k]);
-        if (ground[k]) { anyGround = true; mip[k] = ground_mip_level(ground[k]->width, s.groundRepeats, T, static_cast<int>(ground[k]->mips.size())); }
-        if (normal[k]) { anyNormal = true; nmip[k] = ground_mip_level(normal[k]->width, s.groundRepeats, T, static_cast<int>(normal[k]->mips.size())); }
+        if (ground[k]) { anyGround = true; mip[k] = ground_mip_level(ground[k]->width, rep[k], T, static_cast<int>(ground[k]->mips.size())); }
+        if (normal[k]) { anyNormal = true; nmip[k] = ground_mip_level(normal[k]->width, rep[k], T, static_cast<int>(normal[k]->mips.size())); }
     }
     if (!anyGround || !anyNormal) return false;
     const CappedTexture* picker = get(m.pickerFileId);
@@ -176,22 +180,22 @@ bool bake_chunk_normal(const TerrainChunk& c, const TextureLookup& tex, const Ba
     for (int j = 0; j < T; ++j)
         for (int i = 0; i < T; ++i) {
             const float sx = (i + 0.5f) / T, ty = (j + 0.5f) / T;
-            float puv[2], guv[2];
+            float puv[2], guv[4][2];
             page_uv(m, sx, ty, puv);
-            ground_uv(sx, ty, s.groundRepeats, guv);
+            for (int k = 0; k < 4; ++k) ground_uv(sx, ty, rep[k], guv[k]);
             TerrainBlendInput in{};
             in.picker = picker ? sample_bilinear(*picker, 0, puv[0], puv[1], false, false) : pickerSolid;
             in.modx = modx ? sample_bilinear(*modx, 0, puv[0], puv[1], false, false) : modxSolid;
             for (int k = 0; k < 4; ++k) {
                 in.present[k] = ground[k] != nullptr;
-                if (ground[k]) in.ground[k] = sample_bilinear(*ground[k], mip[k], guv[0], guv[1], true, s.srgbColour);
+                if (ground[k]) in.ground[k] = sample_bilinear(*ground[k], mip[k], guv[k][0], guv[k][1], true, s.srgbColour);
             }
             float alb[3], w[4];
             terrain_blend(in, alb, w);   // the colour's weights (alpha-biased), applied to the normals
             float nx = 0, ny = 0, spec = 0;
             for (int k = 0; k < 4; ++k) {
                 if (!(w[k] > 0) || !normal[k]) continue;   // absent: flat, adds nothing to x / y
-                const BlendTexel n = sample_bilinear(*normal[k], nmip[k], guv[0], guv[1], true, false);
+                const BlendTexel n = sample_bilinear(*normal[k], nmip[k], guv[k][0], guv[k][1], true, false);
                 nx += w[k] * (n.rgba[0] * 2.0f - 1.0f);
                 ny += w[k] * (n.rgba[1] * 2.0f - 1.0f);
                 spec += w[k] * n.rgba[3];

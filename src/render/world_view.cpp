@@ -54,7 +54,9 @@ constexpr double kShaderBuildBudgetMs = 4.0;
 /// shaders (65 of Queensdale's game materials) pass ModelColor from the VS and
 /// compute albedo * ModelColor * 2 (`add r0.xyz, r0, r0` after the multiply),
 /// the "x vertex colour x 2" convention whose neutral is 0.5
-/// (docs/research/gw2-material-channels.md: lerp(0.5, vc, tinter.A) * 2). Left
+/// (docs/research/gw2-material-channels.md: lerp(0.5, vc, tinter.A) * 2). The
+/// alpha has the same neutral: AMAT 75863 and the bark 57715 multiply a layer by
+/// ModelColor.w * 2, so an alpha of 1 drew it twice as bright. Left
 /// at zero, as the main window leaves it, every foliage leaf draws black.
 constexpr float kGameModelColor = 0.5f;
 
@@ -62,6 +64,9 @@ constexpr float kGameModelColor = 0.5f;
 constexpr float kTerrainTint[3] = {0.52f, 0.56f, 0.46f};
 /// Prop albedo (the fly view's LAYER_PROP tint).
 constexpr float kPropTint[3] = {0.78f, 0.76f, 0.72f};
+/// set_highlight: the chosen model, and the one placement the camera went to.
+constexpr float kPickTint[3] = {0.10f, 0.72f, 0.20f};
+constexpr float kPickOneTint[3] = {0.30f, 1.0f, 0.35f};
 constexpr float kCollisionTint[3] = {0.90f, 0.42f, 0.36f};
 constexpr const float (&kWaterTint)[3] = castlemist::world::kFlatWaterTint;
 constexpr float kWaterAlpha = castlemist::world::kFlatWaterAlpha;
@@ -103,7 +108,7 @@ static_assert(sizeof(TerrainVtx) == 20, "TerrainVtx must stay 20 bytes -- the in
 struct ChunkCB {
     float pickerOffset[2]; float pickerScale; float groundRepeats;
     float present[4];
-    float normalMaps; float specPower; float albedoOnly; float _pad;
+    float normalMaps; float specPower; float albedoOnly; float groundRepeats0;
 };
 static_assert(sizeof(ChunkCB) % 16 == 0, "constant buffers are 16-byte multiples");
 
@@ -188,6 +193,10 @@ struct ChunkGPU {
     bool resolved = false;
     float pickerOffset[2] = {0, 0};
     float pickerScale = 0;
+    /// Ground repeats per chunk of UV set 1 and UV set 2 (the chunk's stored tiling, else the
+    /// groundRepeatsPerChunk setting), and of colour slot 0, which a few shaders draw with set 2.
+    float groundRepeats[2] = {castlemist::world::kGroundRepeatsPerChunk, castlemist::world::kGroundRepeatsPerChunk};
+    float groundRepeats0 = castlemist::world::kGroundRepeatsPerChunk;
     uint32_t color[4] = {0, 0, 0, 0}, normal[4] = {0, 0, 0, 0};
     uint32_t picker = 0, picker2 = 0;
     /// 1x1 UNORM pages from pickerSolid / picker2Solid (stored byte order,
@@ -258,6 +267,11 @@ struct WorldView::Impl {
     // Skinned props (kPropSkinned): PSMain textured, PSAo the AO look.
     ComPtr<ID3D11VertexShader> vsSkin;
     ComPtr<ID3D11PixelShader> psSkin, psSkinAo;
+    // The chosen prop model's green (set_highlight): the static and skinned passes' own
+    // vertex shaders, these pixel shaders, and a raster state nudged toward the camera so
+    // it wins over the same surface drawn before.
+    ComPtr<ID3D11PixelShader> psPick, psPickAo, psPickSkin, psPickSkinAo;
+    ComPtr<ID3D11RasterizerState> rsPick;
     ComPtr<ID3D11InputLayout> ilSkin;
     ComPtr<ID3D11Buffer> cbSkin;                  ///< SkinCB (world_draw.cpp), per skinned bucket
     ComPtr<ID3D11Buffer> palette;                 ///< StructuredBuffer<float4x4>, every pose of the frame
@@ -272,12 +286,17 @@ struct WorldView::Impl {
     std::vector<ChunkGPU> chunks;
     std::map<int, GridIB> ibs;   ///< by sample count
 
-    // Props: one MeshGPU per WorldScene::models entry, filled by add_models.
+    // Props: one MeshGPU per WorldScene::models entry, filled by add_models, then
+    // one per distinct texture swap set of the placements (PropSwapSlots).
+    PropSwapSlots swaps;
     std::vector<MeshGPU> models;
     std::vector<uint8_t> modelTried;                             ///< add_models already took it
     std::vector<std::shared_ptr<const ModelPreview>> previews;   ///< kept for picking
     std::vector<InstCPU> props;
     std::vector<std::vector<uint32_t>> instOf;                   ///< model -> indices into props
+    int pickModel = -1, pickProp = -1;                           ///< set_highlight; -1: none
+    std::vector<InstCPU> pickRest, pickOne;                      ///< this frame's highlighted instances
+    InstancedBatch pickBatch, pickSkinBatch;
     // Collision: set_world keeps the CPU copy; ensure_collision() uploads
     // every mesh once, on first show (ruling R8), and releases the copy.
     castlemist::world::Collision colSrc;
@@ -591,20 +610,21 @@ struct WorldView::Impl {
     /// (time()), packed into the palette buffer (spec SkinnedPropPass). Every
     /// instance starts at t = 0 and loops, so instances of a (model, clip)
     /// share it.
-    bool pose_skinned(double t) {
-        const std::vector<std::pair<uint32_t, int>> keys = skinBatch.palette_keys();
+    bool pose_skinned(InstancedBatch& skinned, double t) {
+        const std::vector<std::pair<uint32_t, int>> keys = skinned.palette_keys();
         if (keys.empty()) return false;
         std::vector<float> all, one;
         std::vector<uint32_t> base(keys.size(), 0), count(keys.size(), 0);
         for (size_t k = 0; k < keys.size(); ++k) {
-            const auto [m, c] = keys[k];
+            const auto [slot, c] = keys[k];
+            const uint32_t m = swaps.model_of(slot);
             if (m >= rigs.size() || c < 0 || static_cast<size_t>(c) >= rigs[m].size()) continue;
             pose_palette(rigs[m][static_cast<size_t>(c)], t, one);
             base[k] = static_cast<uint32_t>(all.size() / 16);
             count[k] = static_cast<uint32_t>(one.size() / 16);
             all.insert(all.end(), one.begin(), one.end());
         }
-        skinBatch.set_palettes(base, count);
+        skinned.set_palettes(base, count);
         return upload_palette(all);
     }
 
@@ -720,6 +740,17 @@ struct WorldView::Impl {
         if (!compile(skinSrc.c_str(), "world_prop_skinned", els, 10, vsSkin, psSkin, ilSkin) ||
             !compile_ps(skinSrc.c_str(), "world_prop_skinned", "PSAo", psSkinAo))
             return false;
+        {
+            using world_shaders::pick_source;
+            const std::string tex = pick_source(world_shaders::kPropMat, nullptr),
+                              ao = pick_source(world_shaders::kInstanced, "PSMain"),
+                              skTex = pick_source(skinSrc, nullptr), skAo = pick_source(skinSrc, "PSAo");
+            if (!compile_ps(tex.c_str(), "world_pick", "PSPick", psPick) ||
+                !compile_ps(ao.c_str(), "world_pick_ao", "PSPickAo", psPickAo) ||
+                !compile_ps(skTex.c_str(), "world_pick_skinned", "PSPick", psPickSkin) ||
+                !compile_ps(skAo.c_str(), "world_pick_skinned_ao", "PSPickAo", psPickSkinAo))
+                return false;
+        }
 
         {
             ComPtr<ID3DBlob> vsb, psb, err;
@@ -797,6 +828,9 @@ struct WorldView::Impl {
         rd.CullMode = D3D11_CULL_NONE;   // as the fly view: no winding assumption
         rd.DepthClipEnable = TRUE;
         if (FAILED(dev->CreateRasterizerState(&rd, &rs))) return false;
+        rd.DepthBias = -16;
+        rd.SlopeScaledDepthBias = -1.0f;
+        if (FAILED(dev->CreateRasterizerState(&rd, &rsPick))) return false;
 
         D3D11_DEPTH_STENCIL_DESC dd{};
         dd.DepthEnable = TRUE;
@@ -889,7 +923,8 @@ struct WorldView::Impl {
         c.pickerOffset[0] = g.pickerOffset[0];
         c.pickerOffset[1] = g.pickerOffset[1];
         c.pickerScale = g.pickerScale;
-        c.groundRepeats = mat.groundRepeatsPerChunk;
+        c.groundRepeats = g.groundRepeats[0];
+        c.groundRepeats0 = g.groundRepeats0;
         for (int k = 0; k < 4; ++k) c.present[k] = g.color[k] ? 1.0f : 0.0f;
         c.normalMaps = mat.terrainNormalMaps ? 1.0f : 0.0f;
         c.specPower = mat.terrainSpecPower;
@@ -1020,7 +1055,7 @@ struct WorldView::Impl {
         gameVals["TexTransform2B"] = {0, 1, 0, 0};
         gameVals["TexTransform3A"] = {1, 0, 0, 0};
         gameVals["TexTransform3B"] = {0, 1, 0, 0};
-        gameVals["ModelColor"] = {kGameModelColor, kGameModelColor, kGameModelColor, 1.0f};
+        gameVals["ModelColor"] = {kGameModelColor, kGameModelColor, kGameModelColor, kGameModelColor};
     }
 
     /// Squared reach of the Shader range for an instance (In-game: none).
@@ -1086,15 +1121,17 @@ struct WorldView::Impl {
         int waiting = 0;
         for (const auto& [d2, m] : inRange) {
             const ModelPreview* pv = m < previews.size() ? previews[m].get() : nullptr;
-            if (game.needs_build(m, pv)) {
+            const uint32_t base = swaps.model_of(m);   // a swap set's slot shares its model's build
+            if (game.needs_build(base, pv)) {
                 const double spent =
                     std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
                 if (budgetMs > 0 && spent >= budgetMs) {
                     ++waiting;
                     continue;
                 }
-                game.build(dev.Get(), m, *pv, gameVals);
+                game.build(dev.Get(), base, *pv, gameVals);
             }
+            if (base != m && pv && game.needs_swap(m, base)) game.build_swap(m, base, *pv, swaps.changes(m));
             const GameModelWorld::State st = game.state(m, pv, textures);
             if (st == GameModelWorld::State::Waiting || st == GameModelWorld::State::NoData) ++waiting;
         }
@@ -1211,9 +1248,10 @@ struct WorldView::Impl {
         gameProps_ = static_cast<int>(gameDraw.size()) - st.shaderFoliageGame;
     }
 
-    /// The pose of (@p m, clip @p c) this frame (gamePoses, made on first use),
+    /// The pose of (mesh slot @p slot's model, clip @p c) this frame (gamePoses, made on first use),
     /// or null when the model has no rig for that clip.
-    const std::vector<float>* game_pose(uint32_t m, int c) {
+    const std::vector<float>* game_pose(uint32_t slot, int c) {
+        const uint32_t m = swaps.model_of(slot);
         if (m >= rigs.size() || c < 0 || static_cast<size_t>(c) >= rigs[m].size() || !rigs[m][static_cast<size_t>(c)].clip)
             return nullptr;
         auto [it, fresh] = gamePoses.try_emplace({m, c});
@@ -1341,9 +1379,9 @@ struct WorldView::Impl {
             }
         }
         const std::vector<GameTerrainVtx> verts =
-            game_terrain_vertices(g.samples, pos, nrm, g.pickerOffset, g.pickerScale, mat.groundRepeatsPerChunk);
+            game_terrain_vertices(g.samples, pos, nrm, g.pickerOffset, g.pickerScale, g.groundRepeats[0], g.groundRepeats[1]);
         const auto [ib, count] = chunk_ib(g);
-        game.build_terrain(dev.Get(), slot, *it->second, files, over, verts, ib, count, gameVals);
+        game.build_terrain(dev.Get(), slot, *it->second, files, over, g.posRoles, verts, ib, count, gameVals);
     }
 
     /// Chunk @p g's samples from its vertex buffer, through a staging copy:
@@ -1653,6 +1691,9 @@ struct WorldView::Impl {
         g.pickerOffset[0] = m.pickerOffset[0];
         g.pickerOffset[1] = m.pickerOffset[1];
         g.pickerScale = m.pickerScale;
+        g.groundRepeats[0] = castlemist::world::ground_repeats_of_set(m, 1, mat.groundRepeatsPerChunk);
+        g.groundRepeats[1] = castlemist::world::ground_repeats_of_set(m, 2, mat.groundRepeatsPerChunk);
+        g.groundRepeats0 = castlemist::world::ground_repeats(m, 0, mat.groundRepeatsPerChunk);
         for (size_t k = 0; k < 4; ++k) {
             g.color[k] = k < m.textureFileIds.size() ? m.textureFileIds[k] : 0;
             g.normal[k] = k < m.normalFileIds.size() ? m.normalFileIds[k] : 0;
@@ -1839,6 +1880,57 @@ struct WorldView::Impl {
         }
     }
 
+    /// The chosen model's placements once more, in green, over the finished frame
+    /// (set_highlight): one pass that works for every look, as it depends on none of them.
+    /// @p pm and @p sk are the frame's own prop pipelines. Returns the draw calls.
+    int draw_highlight(const WorldCB& c, const WorldCamera& cam, float farD, const float planes[6][4],
+                       const PropMatPipeline& pm, const PropMatPipeline& sk, size_t& tris) {
+        st.highlighted = 0;
+        if (static_cast<size_t>(pickModel) >= instOf.size()) return 0;
+        pickRest.clear();
+        pickOne.clear();
+        for (uint32_t pi : instOf[static_cast<size_t>(pickModel)])
+            (static_cast<int>(props[pi].source) == pickProp ? pickOne : pickRest).push_back(props[pi]);
+        const bool mats = materials_look();
+        pickBatch.clear();
+        pickSkinBatch.clear();
+        const CullSkin still = mats ? CullSkin::Static : CullSkin::All;
+        int n = pickBatch.cull_into(pickRest, models, kPickTint, 1.0f, cam, farD, planes, still) +
+                pickBatch.cull_into(pickOne, models, kPickOneTint, 1.0f, cam, farD, planes, still);
+        if (mats)
+            n += pickSkinBatch.cull_into(pickRest, models, kPickTint, 1.0f, cam, farD, planes, CullSkin::Skinned) +
+                 pickSkinBatch.cull_into(pickOne, models, kPickOneTint, 1.0f, cam, farD, planes, CullSkin::Skinned);
+        st.highlighted = n;
+        if (n == 0) return 0;
+        upload_world_cb(c);   // the game passes bind buffers of their own
+        bind_terrain_state();
+        ctx->RSSetState(rsPick.Get());
+        int draws = 0, untextured = 0;
+        PropMatPipeline p = pm;
+        p.ao.ps = psPickAo.Get();
+        p.ps = psPick.Get();
+        if (!mats) {
+            draws += pickBatch.draw(dev.Get(), ctx.Get(), p.ao, tris);
+        } else {
+            if (pickBatch.upload(dev.Get(), ctx.Get()))
+                for (int pass : {1, 2}) draws += pickBatch.draw_materials(ctx.Get(), p, pass, tris, untextured);
+            if (pose_skinned(pickSkinBatch, pm.time) && pickSkinBatch.upload(dev.Get(), ctx.Get())) {
+                PropMatPipeline s = sk;
+                s.ao.ps = psPickSkinAo.Get();
+                s.ps = psPickSkin.Get();
+                ctx->VSSetShaderResources(1, 1, paletteSrv.GetAddressOf());
+                for (int pass : {1, 2}) draws += pickSkinBatch.draw_materials(ctx.Get(), s, pass, tris, untextured);
+                ID3D11ShaderResourceView* none = nullptr;
+                ctx->VSSetShaderResources(1, 1, &none);
+                ID3D11Buffer* noVb = nullptr;
+                const UINT zero = 0;
+                ctx->IASetVertexBuffers(2, 1, &noVb, &zero, &zero);
+            }
+        }
+        ctx->RSSetState(rs.Get());
+        return draws;
+    }
+
     void draw(const WorldCamera& cam) {
         LARGE_INTEGER t0, t1;
         QueryPerformanceCounter(&t0);
@@ -1862,6 +1954,7 @@ struct WorldView::Impl {
         st.foliageVisible = st.foliageDraws = st.foliageKtris = st.foliageTiles = st.foliageCapped = 0;
         st.shaderFoliage = 0;
         st.foliageCullMs = 0;
+        st.highlighted = 0;
         const bool gameProps = world_shading_uses_game(shading) && layers[static_cast<int>(WorldLayer::Props)];
         // In-game: the terrain chunks in view whose game material is ready
         // draw with it (and go into the light pre-pass); the rest keep the
@@ -2081,7 +2174,7 @@ struct WorldView::Impl {
         int matUntextured = 0;
         const bool propsUp = matProps && propBatch.upload(dev.Get(), ctx.Get());
         const bool folUp = matProps && folBatch.upload(dev.Get(), ctx.Get());
-        const bool skinUp = matProps && pose_skinned(pm.time) && skinBatch.upload(dev.Get(), ctx.Get());
+        const bool skinUp = matProps && pose_skinned(skinBatch, pm.time) && skinBatch.upload(dev.Get(), ctx.Get());
         if (skinUp) ctx->VSSetShaderResources(1, 1, paletteSrv.GetAddressOf());
         if (propsUp) draws += propBatch.draw_materials(ctx.Get(), pm, 1, tris, matUntextured);
         if (skinUp) draws += skinBatch.draw_materials(ctx.Get(), sk, 1, tris, matUntextured);
@@ -2122,6 +2215,8 @@ struct WorldView::Impl {
             draws += n;
             st.shaderDraws += n;
         }
+
+        if (pickModel >= 0) draws += draw_highlight(c, cam, farD, planes, pm, sk, tris);
 
         draws += st.foliageDraws;
         tris += folTris;
@@ -2214,15 +2309,17 @@ void WorldView::resize(int w, int h) {
 
 void WorldView::set_world(const castlemist::world::WorldScene& s, std::unique_ptr<FoliageGrid> grid) {
     d->chunks.clear();
-    d->models.assign(s.models.size(), MeshGPU{});
+    d->swaps.reset(s);
+    d->models.assign(d->swaps.size(), MeshGPU{});
     d->modelTried.assign(s.models.size(), 0);
-    d->previews.assign(s.models.size(), nullptr);
+    d->previews.assign(d->swaps.size(), nullptr);
     d->rigs.assign(s.models.size(), {});
     d->clipMisses = d->skinMisses = d->clipDecodeFails = 0;
-    d->game.reset(s.models.size(), s.terrain.chunks.size());
+    d->game.reset(d->swaps.size(), s.terrain.chunks.size());
     d->terrAmats.clear();
     d->terrAmatsFailed = 0;
     d->instOf.assign(s.models.size(), {});
+    d->pickModel = d->pickProp = -1;
     d->props.clear();
     d->colSrc = castlemist::world::Collision{};
     d->colPending = false;
@@ -2366,9 +2463,10 @@ void WorldView::add_models(const std::vector<WorldModelLoad>& batch) {
     if (!d->gpu_ok()) return;
     for (const WorldModelLoad& l : batch) {
         const uint32_t m = l.model;
-        if (!l.preview || m >= d->models.size()) { ++d->st.modelsFailed; continue; }
+        if (!l.preview || m >= d->swaps.models()) { ++d->st.modelsFailed; continue; }
         if (d->modelTried[m]) continue;   // loaded, failed, or earlier in this batch
         d->modelTried[m] = 1;
+        if (l.preview->meshes.empty()) { ++d->st.modelsEmpty; continue; }
         if (!l.prep || !upload_mesh(d->dev.Get(), *l.prep, d->models[m])) { ++d->st.modelsFailed; continue; }
         // The material pass's state: each material's diffuse, and its alpha
         // mode for every combination of the texture's flags (read when the
@@ -2385,6 +2483,13 @@ void WorldView::add_models(const std::vector<WorldModelLoad>& batch) {
         }
         ++d->st.modelsLoaded;
         d->previews[m] = l.preview;
+        // The placements with their own textures: the same buffers, other diffuses.
+        for (uint32_t slot : d->swaps.settle(m, *l.preview)) {
+            d->models[slot] = d->models[m];
+            d->previews[slot] = l.preview;
+            swap_diffuses(d->models[slot], *l.preview, d->swaps.changes(slot).blit);
+            ++d->st.swapSets;
+        }
         // Its zone instances: world spheres into the foliage grid (one
         // MeshGPU serves the model's props and zone instances alike).
         if (d->fol && m + 1 < d->fol->modelStart.size()) {
@@ -2407,6 +2512,8 @@ void WorldView::add_models(const std::vector<WorldModelLoad>& batch) {
         for (uint32_t pi : d->instOf[m]) {
             InstCPU& in = d->props[pi];
             place(in, d->models[m]);
+            in.mesh = d->swaps.slot_of(in.source, m);
+            if (in.mesh != m) ++d->st.swappedProps;
             in.clip = -1;
             if (!in.ready || in.animSequence == 0) continue;
             const int c = castlemist::world::resolve_prop_clip(pv.animClipTokens, in.animSequence);
@@ -2461,13 +2568,13 @@ void WorldView::add_models(const std::vector<std::pair<uint32_t, std::shared_ptr
     // prepared overload then creates the buffers serially. Models the view
     // will ignore (out of range, already tried, null) are not prepared.
     std::vector<WorldModelLoad> loads(batch.size());
-    std::vector<uint8_t> seen(d->models.size(), 0);
+    std::vector<uint8_t> seen(d->swaps.models(), 0);
     std::vector<size_t> todo;
     for (size_t i = 0; i < batch.size(); ++i) {
         loads[i].model = batch[i].first;
         loads[i].preview = batch[i].second;
         const uint32_t m = batch[i].first;
-        if (!batch[i].second || m >= d->models.size() || d->modelTried[m] || seen[m]) continue;
+        if (!batch[i].second || m >= d->swaps.models() || d->modelTried[m] || seen[m]) continue;
         seen[m] = 1;
         todo.push_back(i);
     }
@@ -2539,6 +2646,22 @@ int WorldView::pick(int sx, int sy, const WorldCamera& cam) const {
         }
     }
     return best;
+}
+
+void WorldView::set_highlight(int model, int prop) {
+    d->pickModel = model;
+    d->pickProp = model < 0 ? -1 : prop;
+}
+
+bool WorldView::prop_sphere(uint32_t prop, float centre[3], float& radius) const {
+    for (const InstCPU& in : d->props) {
+        if (in.source != prop) continue;
+        if (!in.ready) return false;
+        for (int k = 0; k < 3; ++k) centre[k] = in.centerW[k];
+        radius = in.radiusW;
+        return true;
+    }
+    return false;
 }
 
 bool WorldView::layer(WorldLayer l) const {
@@ -2927,10 +3050,9 @@ std::vector<std::string> WorldView::warnings() const {
                     "instances in their fade band keep the Materials look with castlemist's dither (the game's "
                     "stipple fade, fxclr / StippleDensity, is not traced); no wind");
         w.push_back("in-game: terrain draws with each chunk's lo-res AMAT everywhere (the hi-res switch is UNPROVEN); "
-                    "textures bound by texIndexArray position (UNPROVEN in client code), TexTransform0/1 identity and "
-                    "ground repeats " + std::to_string(static_cast<int>(d->mat.groundRepeatsPerChunk)) +
-                    " per chunk (castlemist's value, UNPROVEN); a chunk whose AMAT trace failed keeps the Materials "
-                    "terrain");
+                    "textures bound by texIndexArray position (UNPROVEN in client code), TexTransform0/1 identity; "
+                    "ground repeats are each chunk's stored number; a chunk whose AMAT trace failed keeps the "
+                    "Materials terrain");
         if (d->terrAmatsFailed > 0)
             w.push_back("in-game: " + std::to_string(d->terrAmatsFailed) +
                         " terrain AMAT(s) failed to trace; their chunks keep the Materials terrain");

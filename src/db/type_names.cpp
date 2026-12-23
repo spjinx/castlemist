@@ -88,6 +88,8 @@ const char* container_type_name(const std::string& container) {
     if (container == "AMSP") return "Sound Script";
     if (container == "PIMG") return "Image Atlas";            // PGTB -> PagedImageTableDataVn
     if (container == "cntc") return "Content Database";
+    if (container == "STAR") return "Star Field";             // the night sky's stars
+    if (container == "AFNT") return "Font Table";             // names the bitmap fonts' glyph files
 
     // Verified against archive bytes by the manifest reader. The template
     // registers "main" v1 under the container key "main".

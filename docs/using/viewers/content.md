@@ -4,16 +4,59 @@
 
 The game's list of items, skins, maps, outfits, skills and more.
 
-![The content browser: a skin, its assets and its model](../../assets/v060/content.png)
+1. Pick a **type** (Item, Skin, Map...). The number beside it says how many
+   there are. A type we have no name for shows its number. **(?)** means the
+   name is not checked.
+2. Pick an **object**. Search by name, ID or text. Click **By ID** to sort by
+   name.
+3. Read its **fields**. Each row has a name, a value and what the value means.
+   Parts nobody understands yet are at the end, in gray.
 
-1. Pick a **type** (Item, Skin, Map...).
-2. Pick an **entry**. It shows its **Name** and **API id**.
-3. Pick one of its **assets** to open it.
+**Blue** values are links:
+
+- A file opens in its own viewer, just as if you picked it in the main list. A
+  model gets all the model views. A sound script gets the player.
+- Another object opens right here.
+
+**Back** takes you to where you were, with the same search and scroll.
+
+The game splits its content into many files. You see the file you picked first.
+Click **This file** to show **All files**. The rest load in the background.
+This uses about half a gigabyte of memory, which is freed two minutes after you
+leave. Links between files need an index: use **File > Build Index DB from .dat...** once.
 
 You can also show the database as XML, and save it with **Save the content
 database as XML...** (in the [command palette](../search.md#the-command-palette)).
 
 Names need the [game names](../names.md) download.
+
+### The object tree
+
+The **Object tree** shows every object in the game's own folders. Open it with
+the **Object tree** button above the game content viewer, or type "object tree" in
+the [command palette](../search.md#the-command-palette). The first time, it
+reads for a few seconds.
+
+| To do this | Do this |
+| --- | --- |
+| Open or close a folder | Double-click it, click its arrow, or press Right or Left |
+| Find a type | Type a word or a number in the **Type** box, like `Skill` or `106` |
+| Find a name | Type part of it in the **Name** box |
+| Hide what has no known name | Pick **Known folders** or **Known names** |
+| See more about an object | Click it |
+| Open a file it uses | Click the file in the object's details |
+
+The number next to a folder is how many objects are in it. Some objects are
+parts of another object. Click the arrow next to the big object to see its
+parts.
+
+The game keeps most names only as a short code. A name in *slanted* gray, like
+`~d2k9M`, is a code and not a real name. Many types only have a number, like
+`Type 106`.
+
+**From a file to its objects:** pick a file in the main list, then type "content
+objects" in the command palette. Once the tree has been read, files that an
+object uses also get a **Show in object tree** button.
 
 ## The content portal (prlt)
 
@@ -29,6 +72,24 @@ game loads for each map.
 ![The content portal: maps, start points and the models they load](../../assets/v060/portal.png)
 
 Click a file ID to open it.
+
+## Model collision table (cmaC)
+
+The **Model Collision** file is under **Manifests**. It lists every model that
+has a collision shape.
+
+| Column | Shows |
+| --- | --- |
+| **Asset** and **Folder** | the model's file name and where the game's makers kept it |
+| **Model** | the model's file ID |
+| **Type** | what kind of model it is, like static or animated |
+| **Collision** | the collision file's ID |
+
+It needs the struct template.
+
+- Click a file ID to open that file.
+- Type in the box to search by path, type or file ID.
+- Click a column heading to sort. Click again to flip the order.
 
 **See also:** [Game names](../names.md),
 [Chat links](../tools/chat-links.md),

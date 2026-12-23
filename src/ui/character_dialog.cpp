@@ -25,6 +25,7 @@
 #include <thread>
 #include <vector>
 
+#include "castlemist/ui/export_jobs.h"
 #include "castlemist/character/fetch.h"
 #include "castlemist/character/key_source.h"
 #include "castlemist/character/key_store.h"
@@ -34,6 +35,7 @@
 #include "castlemist/ripper/assemble.h"
 #include "castlemist/ripper/character_export.h"
 #include "castlemist/ripper/look.h"
+#include "castlemist/ripper/piece_export.h"
 #include "castlemist/ripper/vrchat.h"
 #include "castlemist/ui/shell_tools.h"
 
@@ -73,6 +75,7 @@ HWND g_ch_build_btn = nullptr;
 HWND g_ch_export_btn = nullptr;
 HWND g_ch_assemble_btn = nullptr;
 HWND g_ch_combine_chk = nullptr;
+HWND g_ch_hide_covered_chk = nullptr;
 HWND g_ch_look_btn = nullptr;
 HWND g_ch_vrchat_btn = nullptr;
 
@@ -355,7 +358,8 @@ void open_selected_model() {
         set_status(L"That piece has no model (" + utf8_to_wide(ch::to_string(p.status)) + L").");
         return;
     }
-    uint32_t mesh = p.file_ids[0];
+    const ch::CharacterManifest& worn = g_ch.current->manifest;
+    uint32_t mesh = castlemist::ripper::piece_model_file(p, worn.race + worn.gender);  // a cape: this race's
     for (const auto& [slot, m] : g_ch.exported_mesh)
         if (slot == p.slot && m) mesh = m;  // the race/gender model once an export resolved it
     navigate_to_file_id(mesh);
@@ -467,9 +471,10 @@ void assemble_character_glb() {
             castlemist::ripper::apply_look(opt, look, manifest.race, manifest.gender);
         else {
             opt.face = look.face, opt.hair = look.hair, opt.ears = look.ears, opt.pattern = look.pattern;
-            opt.beard = look.beard;
+            opt.beard = look.beard, opt.physique = look.physique, opt.face_sliders = look.sliders;
         }
     }
+    opt.hide_covered_body = SendMessageW(g_ch_hide_covered_chk, BM_GETCHECK, 0, 0) == BST_CHECKED;
     ++g_ch_request;
     set_busy(true);
     set_status(L"Assembling " + name + L"...");
@@ -501,7 +506,7 @@ castlemist::ripper::AssemblyOptions vrchat_options(const ch::CharacterManifest& 
         castlemist::ripper::apply_look(opt, look, manifest.race, manifest.gender);
     else {
         opt.face = look.face, opt.hair = look.hair, opt.ears = look.ears, opt.pattern = look.pattern;
-        opt.beard = look.beard;
+        opt.beard = look.beard, opt.physique = look.physique, opt.face_sliders = look.sliders;
     }
     return opt;
 }
@@ -537,10 +542,14 @@ void export_vrchat() {
     ++g_ch_request;
     set_busy(true);
     set_status(L"Building the VRChat avatar of " + name + L" (Blender runs in the background)...");
-    std::thread([manifest, dat_path, out, opt]() {
+    const ExportJob job = begin_export_job(ExportOwner::Character, "VRChat export: " + manifest.name, true);
+    std::thread([manifest, dat_path, out, opt, job]() {
         auto* r = new VrchatDone{};
         try {
-            r->report = castlemist::ripper::export_vrchat(manifest, dat_path, out, opt);
+            castlemist::ripper::VrchatOptions vrc;
+            vrc.progress = job.get();
+            vrc.cancel = job->cancel_flag();
+            r->report = castlemist::ripper::export_vrchat(manifest, dat_path, out, opt, vrc);
         } catch (const std::exception& e) {
             r->report.error = std::string("VRChat export failed: ") + e.what();
         }
@@ -715,7 +724,7 @@ LRESULT CALLBACK CharacterWndProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lpa
         drain_posted<AssembleDone>(hwnd, WM_APP_CHAR_ASSEMBLE_DONE);
         g_ch_pending_key.clear();
         g_ch_wnd = g_ch_key_combo = g_ch_char_combo = g_ch_tab_combo = g_ch_table = g_ch_status = g_ch_fetch_btn =
-            g_ch_build_btn = g_ch_export_btn = g_ch_assemble_btn = g_ch_combine_chk = g_ch_look_btn = g_ch_vrchat_btn = nullptr;
+            g_ch_build_btn = g_ch_export_btn = g_ch_assemble_btn = g_ch_combine_chk = g_ch_hide_covered_chk = g_ch_look_btn = g_ch_vrchat_btn = nullptr;
         // T09b-F04: no key outlives the dialog; both are reloaded when it opens again.
         ch::secure_wipe(g_ch.current_key);
         g_ch = RipperState{};
@@ -791,7 +800,8 @@ void open_character_dialog(HWND owner) {
     g_ch_build_btn = mk(L"BUTTON", L"Build map", BS_PUSHBUTTON, 235, H - 84, 90, 28, ID_CH_BUILD_MAP);
     g_ch_export_btn = mk(L"BUTTON", L"Export pieces...", BS_PUSHBUTTON, 330, H - 84, 115, 28, ID_CH_EXPORT);
     g_ch_assemble_btn = mk(L"BUTTON", L"Export character...", BS_PUSHBUTTON, 450, H - 84, 130, 28, ID_CH_ASSEMBLE);
-    g_ch_combine_chk = mk(L"BUTTON", L"Combine into one file", BS_AUTOCHECKBOX, 588, H - 80, 140, 20, ID_CH_COMBINE);
+    g_ch_combine_chk = mk(L"BUTTON", L"Combine into one file", BS_AUTOCHECKBOX, 588, H - 90, 150, 20, ID_CH_COMBINE);
+    g_ch_hide_covered_chk = mk(L"BUTTON", L"Hide body under armor", BS_AUTOCHECKBOX, 588, H - 70, 150, 20, ID_CH_HIDE_COVERED);
     mk(L"BUTTON", L"Close", BS_PUSHBUTTON, W - 106, H - 84, 80, 28, ID_CH_CLOSE);
 
     prepare_api_keys(owner);   // KEY1: any question goes over the visible main window, before this one shows

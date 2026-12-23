@@ -37,6 +37,9 @@ public:
     /// The classic pane applied an entry: open it here if it is an animation file or
     /// the graph. Any other model entry is remembered as "the model last looked at".
     void entry_applied(uint32_t base);
+    /// A model with meshes is on show: its clip list's lit line follows the Clip chooser,
+    /// and the list follows the model's clips (App::viewer_timer, ten times a second).
+    void follow_model();
     /// The loop is ending: stop the timers and the worker.
     void shutdown();
 
@@ -47,6 +50,8 @@ public:
     void toggle_node(int row);
     void set_graph_mode(int mode);
     void set_graph_filter(const std::string& text);
+    /// An animation file's side: its clips as a list (0) or as the proposed blend tree (1).
+    void set_clip_mode(int mode);
     void pick_host(uint32_t fileId, bool remember);
     void set_stance(char stance);
     void toggle_play();
@@ -58,9 +63,12 @@ public:
     /// in the graph's sequences and plays its variant @p variant (-1 the sequence).
     /// Waits for the graph when it is still being read.
     void show_sequence(uint64_t sequence, int variant);
+    /// The sequence cards' "Blend tree": the graph's proposed blend tree, filtered to the
+    /// clips sequence @p sequence can play. Waits for the graph as show_sequence() does.
+    void show_tree(uint64_t sequence);
 
     // ---- state, for the tour ----
-    /// The session's state; null before the first animation entry.
+    /// The session's state, or that of a model's own clips; null before the first of either.
     const cm::AnimState* state() const;
     /// Nothing is loading and the worker has nothing in hand.
     bool settled() const;
@@ -81,11 +89,18 @@ private:
     void wire();
     void ensure_session(const std::string& dat_path);
     void close();
+    void open_model_clips();
+    void close_model_clips();
+    void play_model_clip(int clip);
     void sync();
     void apply_clip();
     void play_full_clip(int clip);
-    void rebuild_clip_rows();
+    void rebuild_clip_rows(bool speeds_only = false);
+    void mark_clip_row();
+    void sync_summary();          ///< the line over the lists: with a filter, how many clips match
     void rebuild_graph_rows();
+    bool tree_on() const;         ///< the side shows the proposed blend tree
+    void sync_tree();
     void push_timeline(const std::vector<castlemist::extract::AnimEvent>& events);
     void push_position();
     void run_clock(bool on);
@@ -116,27 +131,41 @@ private:
     // The clip list.
     std::vector<cm::AnimClipRow> clip_rows_;
     std::string clip_filter_;
-    int full_clip_ = -1;          ///< load_all(): the clip picked from the model's own set
+    int full_clip_ = -1;          ///< load_all() and a model's clips: the one picked from the model's own set
+    const void* speeds_seen_ = nullptr;  ///< the blend whose speeds the list shows
+    slint::Timer speeds_timer_;   ///< the speeds come bank by bank: the list is redone a few times a second at most
     slint::Timer clip_rest_;
     int pending_clip_row_ = -1;
+
+    // A model with meshes and clips of its own: kind 3, no session. The classic
+    // transport under the view plays them; this is only the list and the tree.
+    cm::AnimState model_state_;
+    const void* model_seen_ = nullptr;   ///< the ModelPreview the list was made from
+    size_t model_clips_seen_ = 0;
 
     // The graph.
     std::vector<cm::AnimGraphRow> graph_rows_;
     int graph_mode_ = 0;
     std::string graph_filter_;
     std::set<uint64_t> expanded_;
+    bool clip_tree_ = false;          ///< an animation file shows its blend tree
+    bool tree_asked_ = false;         ///< for this entry, since the tree was last turned on
+    const void* blend_seen_ = nullptr;
+    uint32_t blend_model_ = 0;        ///< the model whose tree is on show
     struct Playing {
         bool set = false;
         cm::AnimNodeKind kind = cm::AnimNodeKind::Note;
         int machine = -1, state = -1, variant = -1;
         uint64_t sequence = 0;
         bool once = false;
+        int clip = -1;            ///< a blend tree clip
     } playing_;
     char stance_ = 'u';
     struct ShowSequence {
         bool set = false;
         uint64_t sequence = 0;
         int variant = -1;
+        bool tree = false;        ///< show_tree()
     } show_sequence_;   ///< show_sequence() asked before the graph was read
 
     // The transport.

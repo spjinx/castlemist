@@ -22,10 +22,10 @@
 namespace castlemist::extract {
 
 // Texture resolution preference. GW2 stores many textures as a full/reduced pair
-// at consecutive MFT indices (baseId B = full resolution, B-1 = the exact-half
-// version, same format). A material may reference EITHER member of the pair, so the
-// "full" texture is sometimes at the resolved index and sometimes one entry above
-// it. When true (default) we load the full-resolution member; when false the reduced
+// at consecutive file ids (F = the exact-half version, F+1 = full resolution, same
+// format; their MFT rows can be anywhere). A material may reference EITHER member of the pair, so the
+// "full" texture is sometimes the file it names and sometimes the next file
+// id. When true (default) we load the full-resolution member; when false the reduced
 // one (faster / less VRAM). Read on the bg thread; set from the UI.
 static std::atomic<bool> g_tex_full_res{true};
 
@@ -90,6 +90,8 @@ static bool peek_mft_header(Gw2Dat& dat, size_t i0, AtexHeader& h, size_t* total
                 if (file.gcount() == static_cast<std::streamsize>(want)) {
                     const bool compressed = e.compression_flag != 0;
                     const auto head = castlemist::cmp::decode_entry(raw, compressed, 16);
+                    // A plain DDS is no ATEX whatever the rest of it holds: no full read to learn that.
+                    if (head.size() >= 4 && std::memcmp(head.data(), "DDS ", 4) == 0) return false;
                     if (parse_atex_header(head.data(), head.size(), h)) {
                         if (totalSize) {
                             *totalSize = compressed
@@ -114,6 +116,53 @@ static bool peek_mft_atex(Gw2Dat& dat, size_t i0, int& w, int& h, std::string& f
     AtexHeader hd;
     if (!peek_mft_header(dat, i0, hd)) return false;
     w = hd.width; h = hd.height; fmt = hd.fmt;
+    return true;
+}
+
+// The header fields of a plain "DDS " entry that the pair rule reads (DDS_HEADER, little endian).
+struct DdsHead {
+    int width = 0, height = 0;
+    uint32_t mips = 0;       ///< dwMipMapCount as stored: 0 or 1 = the top level only
+    uint32_t flags = 0;      ///< ddspf.dwFlags
+    uint32_t fourcc = 0;     ///< ddspf.dwFourCC
+    uint32_t bits = 0;       ///< ddspf.dwRGBBitCount
+    uint32_t mask[4] = {};   ///< R, G, B, A
+    uint32_t caps2 = 0;      ///< cube / volume bits
+};
+
+// Header of an entry's DDS from its first bytes only, as peek_mft_header does for ATEX; any failure
+// of the short read falls back to the full one.
+static bool peek_mft_dds(Gw2Dat& dat, size_t i0, DdsHead& d) {
+    if (i0 >= dat.mft_data_list.size()) return false;
+    const MftData& e = dat.mft_data_list[i0];
+    std::vector<uint8_t> head;
+    try {
+        if (e.size > 8) {
+            const size_t want = std::min<size_t>(e.size, 0x10000);
+            std::vector<uint8_t> raw(want);
+            std::ifstream file(dat.file_info.file_path, std::ios::binary);
+            if (file.is_open()) {
+                file.seekg(static_cast<std::streamoff>(e.offset));
+                file.read(reinterpret_cast<char*>(raw.data()), static_cast<std::streamsize>(want));
+                if (file.gcount() == static_cast<std::streamsize>(want))
+                    head = castlemist::cmp::decode_entry(raw, e.compression_flag != 0, 128);
+            }
+        }
+    } catch (const std::exception&) { head.clear(); }
+    if (head.size() < 128 && !read_mft_atex_bytes(dat, i0, head)) return false;
+    if (head.size() < 128 || std::memcmp(head.data(), "DDS ", 4) != 0) return false;
+    auto u32 = [&](size_t at) { uint32_t v = 0; std::memcpy(&v, head.data() + at, 4); return v; };
+    if (u32(4) != 124 || u32(76) != 32) return false;   // DDS_HEADER and DDS_PIXELFORMAT sizes
+    const uint32_t h = u32(12), w = u32(16);
+    if (w == 0 || h == 0 || w > 16384 || h > 16384) return false;
+    d.height = static_cast<int>(h);
+    d.width = static_cast<int>(w);
+    d.mips = u32(28);
+    d.flags = u32(80);
+    d.fourcc = u32(84);
+    d.bits = u32(88);
+    for (int k = 0; k < 4; ++k) d.mask[k] = u32(92 + 4 * static_cast<size_t>(k));
+    d.caps2 = u32(112);
     return true;
 }
 
@@ -146,9 +195,21 @@ static std::vector<float> coarse_grid(Gw2Dat& dat, size_t i0, int gx, int gy) {
     std::vector<uint8_t> bytes;
     if (!read_mft_atex_bytes(dat, i0, bytes)) return {};
     try {
-        castlemist::atex::Texture t = castlemist::atex::parse(bytes.data(), bytes.size());
-        if (t.mips.empty()) return {};
-        castlemist::atex::Image im = castlemist::atex::decode(t, 0);
+        castlemist::atex::Image im;
+        if (bytes.size() >= 4 && std::memcmp(bytes.data(), "DDS ", 4) == 0) {
+            // A plain 32-bit 2D DDS, read as the views read it (X8 padding = opaque). Any other DDS
+            // gives no grid, so it is never one of a pair.
+            const std::optional<castlemist::dds::DdsTexture2D> dds =
+                castlemist::dds::parse_texture_2d(bytes.data(), bytes.size());
+            if (!dds || dds->block_compressed) return {};
+            im.width = static_cast<int>(dds->info.width);
+            im.height = static_cast<int>(dds->info.height);
+            im.rgba = castlemist::dds::rgba8_mip(bytes.data(), bytes.size(), *dds, 0);
+        } else {
+            castlemist::atex::Texture t = castlemist::atex::parse(bytes.data(), bytes.size());
+            if (t.mips.empty()) return {};
+            im = castlemist::atex::decode(t, 0);
+        }
         if (im.width <= 0 || im.height <= 0 || im.rgba.size() < static_cast<size_t>(im.width) * im.height * 4) return {};
         std::vector<float> sum(static_cast<size_t>(gx) * gy * 4, 0.f), n(static_cast<size_t>(gx) * gy, 0.f);
         for (int y = 0; y < im.height; ++y)
@@ -173,7 +234,7 @@ static std::vector<float> coarse_grid(Gw2Dat& dat, size_t i0, int gx, int gy) {
 // Taking the hexagon as the "full" atlas drew every cell as an opaque square (2026-11-07). Compared
 // on a grid of up to 16 x 16 cell means (mean |diff| per channel, 0..255): real pairs 0..13 (48760,
 // 151449, 151249, 2585044, 58887 / 58894), 58887 / 58890 98 (RGB) and over 200 (alpha).
-static bool same_picture(Gw2Dat& dat, size_t lo, size_t hi) {
+static bool same_picture(Gw2Dat& dat, size_t lo, size_t hi, int w, int h) {   // w, h: the reduced one's size
     static std::mutex m;
     static std::map<std::pair<size_t, size_t>, bool> seen;   // decoded once per pair
     {
@@ -182,9 +243,7 @@ static bool same_picture(Gw2Dat& dat, size_t lo, size_t hi) {
         if (it != seen.end()) return it->second;
     }
     const bool same = [&] {
-        int w = 0, h = 0;
-        std::string f;
-        if (!peek_mft_atex(dat, lo, w, h, f)) return false;
+        if (w <= 0 || h <= 0) return false;
         const int gx = std::min(16, w), gy = std::min(16, h);   // an 8 x 8 texture: 8 x 8 cells, none empty
         const std::vector<float> a = coarse_grid(dat, lo, gx, gy), b = coarse_grid(dat, hi, gx, gy);
         if (a.empty() || a.size() != b.size()) return false;
@@ -200,13 +259,57 @@ static bool same_picture(Gw2Dat& dat, size_t lo, size_t hi) {
     return same;
 }
 
+// The same choice for a plain "DDS " entry. 1,497 DDS files have a DDS of exactly double size at the
+// next fileId (2026-12 archive); compared pixel by pixel (the larger one box-halved, alpha included,
+// X8 padding as opaque) 1,380 of them are the same picture, and those are exactly the ones where the
+// reduced file stores its mip chain and the double-size file stores its top level only -- the full
+// copy is the reduced one's source, stripped of its mips. On same_picture's grid they measure
+// 0..12.3; the 117 others measure 37 and up: 114 are neighbours in a run of single-level interface
+// pictures (3240740 ...), two have the chain on the larger file (196650 another picture; 3004230 a
+// redrawn one, 16 a channel), one is a cube pair (293602). So the rule is that file property, checked
+// from the two headers, and same_picture on top of it as for ATEX. Only the 32-bit layouts
+// dds::parse_texture_2d reads count: the six V8U8 pairs (1601536 ...) stay on the file the material
+// names, since their full copy would reach Game 1:1 through bimg with no mips at all.
+static size_t resolve_dds_index(Gw2Dat& dat, size_t i0, bool wantFull, const DdsHead& d0) {
+    auto plain = [](const DdsHead& d) {   // 32-bit RGB(A), one 2D surface: no fourCC, cube or volume
+        return d.fourcc == 0 && d.bits == 32 && (d.flags & 0x40u) != 0 && (d.caps2 & 0x00200200u) == 0;
+    };
+    if (!plain(d0)) return i0;
+    const bool chain = d0.mips > 1;       // a stored chain: this file can only be the reduced one
+    if (chain && !wantFull) return i0;    // ... and the reduced one is wanted: nothing more to read
+    auto is_pair = [&](size_t lo, const DdsHead& l, size_t hi, const DdsHead& h) {   // lo reduced, hi full
+        return plain(l) && plain(h) && l.mips > 1 && h.mips <= 1 && h.width == 2 * l.width &&
+               h.height == 2 * l.height && l.flags == h.flags &&
+               std::memcmp(l.mask, h.mask, sizeof l.mask) == 0 && consecutive_files(dat, lo, hi) &&
+               same_picture(dat, lo, hi, l.width, l.height);
+    };
+    for (uint32_t fid : get_by_file_id(dat, static_cast<uint32_t>(i0 + 1))) {
+        DdsHead other;
+        if (chain) {
+            const size_t up = find_entry_of_file(dat, fid + 1);
+            if (up != SIZE_MAX && up < dat.mft_data_list.size() && peek_mft_dds(dat, up, other) &&
+                is_pair(i0, d0, up, other))
+                return up;
+        } else if (fid > 1) {
+            const size_t down = find_entry_of_file(dat, fid - 1);
+            if (down != SIZE_MAX && down < dat.mft_data_list.size() && peek_mft_dds(dat, down, other) &&
+                is_pair(down, other, i0, d0))
+                return wantFull ? i0 : down;
+        }
+    }
+    return i0;
+}
+
 static size_t resolve_res_index(Gw2Dat& dat, size_t i0, bool wantFull) {
     int w0, h0; std::string f0;
-    if (!peek_mft_atex(dat, i0, w0, h0, f0)) return i0;
+    if (!peek_mft_atex(dat, i0, w0, h0, f0)) {
+        DdsHead d0;
+        return peek_mft_dds(dat, i0, d0) ? resolve_dds_index(dat, i0, wantFull, d0) : i0;
+    }
     auto is_pair = [&](size_t lo, size_t hi) {  // lo reduced, hi full
         int wl, hl, wh, hh; std::string fl, fh;
         return peek_mft_atex(dat, lo, wl, hl, fl) && peek_mft_atex(dat, hi, wh, hh, fh) && fl == fh &&
-               wh == 2 * wl && hh == 2 * hl && consecutive_files(dat, lo, hi) && same_picture(dat, lo, hi);
+               wh == 2 * wl && hh == 2 * hl && consecutive_files(dat, lo, hi) && same_picture(dat, lo, hi, wl, hl);
     };
     // The sibling by fileId: F+1 is the full copy of F, F-1 the reduced one of F.
     for (uint32_t fid : get_by_file_id(dat, static_cast<uint32_t>(i0 + 1))) {
@@ -318,7 +421,16 @@ bool decode_texture_full_res(Gw2Dat& dat, uint32_t fileId, ModelTextureCPU& out,
         std::string fmt;
         *exact_width = peek_mft_atex(dat, base - 1, w, h, fmt) ? w : 0;
     }
-    if (!decode_mft_atex(dat, resolve_res_index(dat, base - 1, /*wantFull=*/true), out)) return false;
+    const size_t i0 = resolve_res_index(dat, base - 1, /*wantFull=*/true);
+    if (!decode_mft_atex(dat, i0, out)) {
+        // A plain "DDS " entry: the same full copy the views load (resolve_dds_index).
+        std::vector<uint8_t> bytes;
+        if (!read_mft_atex_bytes(dat, i0, bytes) || !decode_dds_bytes(bytes, i0, out)) return false;
+        if (exact_width) {
+            DdsHead d;
+            *exact_width = peek_mft_dds(dat, base - 1, d) ? d.width : 0;
+        }
+    }
     out.fileId = fileId;
     return true;
 }
@@ -353,8 +465,8 @@ bool decode_texture_by_fileid_res(Gw2Dat& dat, uint32_t fileId, ModelTextureCPU&
     }
     size_t i0 = resolve_res_index(dat, base - 1, want_full);
     if (!decode_mft_atex(dat, i0, out)) {
-        std::vector<uint8_t> bytes;   // a plain "DDS " entry (ruling P9)
-        if (!read_mft_atex_bytes(dat, base - 1, bytes) || !decode_dds_bytes(bytes, base - 1, out)) return false;
+        std::vector<uint8_t> bytes;   // a plain "DDS " entry (ruling P9), the member of its pair asked for
+        if (!read_mft_atex_bytes(dat, i0, bytes) || !decode_dds_bytes(bytes, i0, out)) return false;
     }
     out.fileId = fileId;
     return true;
@@ -414,6 +526,14 @@ MissingTextureReason missing_texture_reason(Gw2Dat& dat, uint32_t fileId) {
     const uint32_t base = get_by_base_id(dat, fileId);
     return base == 0 || base - 1 >= dat.mft_data_list.size()
         ? MissingTextureReason::NotInDat : MissingTextureReason::DecodeFailed;
+}
+
+bool castlemist::extract::dds_row_size(Gw2Dat& dat, size_t row, int& w, int& h) {
+    DdsHead d;
+    if (!peek_mft_dds(dat, row, d)) return false;
+    w = static_cast<int>(d.width);
+    h = static_cast<int>(d.height);
+    return true;
 }
 
 size_t texture_entry(Gw2Dat& dat, uint32_t file_id, bool full) {

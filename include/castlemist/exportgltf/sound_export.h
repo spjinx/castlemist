@@ -26,8 +26,44 @@ namespace castlemist::exportgltf {
 ///        loop and playback modes as stored), `triggers[]` (id, name, clip = the model clip
 ///        whose token resolves to it (world::resolve_prop_clip) or null, markers {sound id,
 ///        time, type}) and `handlers[]` (names; their bytecode is not decoded).
+///
+///        2026-12-22, added, nothing above changed:
+///          - `more` on every sound: `channel` {priority, max, mode, fadeIn, fadeOut},
+///            `startOffset`, `repeat` {count, time, from}, `position` {mode, offset, angle,
+///            range}, `bias` {playLength, replayDelay, initialDelay}, `volume` / `pitch` /
+///            `pan` whole (also `randomBias`, `randomTime`, the envelope's `inputParameter`)
+///            and `curves` {doppler, lowPass, highPass, pan3D, reverb, spread3D, volumeA,
+///            volumeB, lfe: the ones the file's version has} or null. A range is
+///            [min, max, bias]. Numbers as stored; names for the modes are in
+///            docs/research/gw2-sound-scripts.md.
+///          - `boneWord` and `bone`, only on a sound that names an offset bone: the word
+///            as stored ("mouth") and the name of the joint it matches
+///            (sound_bone_joint: "actionpoint:Mouth"), or null when the skeleton has
+///            none. A null adds a line to @p warnings; the sound then plays at the
+///            model's origin, as every sound did before.
 nlohmann::json sound_sidecar_json(const ModelPreview& model, const castlemist::model::SoundScript& script,
-                                  uint32_t scriptId, const std::map<uint32_t, std::string>& audioPaths);
+                                  uint32_t scriptId, const std::map<uint32_t, std::string>& audioPaths,
+                                  std::vector<std::string>* warnings = nullptr);
+
+/// The sidecar's `footsteps` block: the script's step sounds by ground, or null for a
+/// script with none (the sidecar then has no such key).
+///   `grounds` [{word, name}]: the ground words with a step ("snd", "Sand"); `name` is
+///             null where the word's meaning is not sure;
+///   `steps`   [{sound, name, ground, size, part, foot, action, who}]: `sound` is the id of a
+///             sound of `sounds`; `who` is "own" (the player's own character), "others"
+///             or ""; `part` is "f", "r" or "" as the name has it (front / rear: a guess);
+///   `terrain` [{terrain, ground}]: the map terrain word that picks each ground, read
+///             from @p handlerCode (the handlers' byte code) by a fixed pattern. UNPROVEN.
+/// See castlemist/extract/audio_view.h (ScriptFootsteps).
+nlohmann::json sound_footsteps_json(const castlemist::model::SoundScript& script,
+                                    const std::vector<std::vector<uint8_t>>& handlerCode);
+
+/// @brief The joint of @p model a sound's offset bone names: the joint whose leaf name
+///        ("bone:Spine03" -> spine03, "actionpoint:Mouth" -> mouth) packs to
+///        @p boneToken (castlemist::model::tokenizeBoneName, as the engine keys bones).
+/// @return An index into ModelPreview::joints, a `bone:` joint before an `actionpoint:`
+///         one; -1 for no token or no such joint.
+int sound_bone_joint(const ModelPreview& model, uint64_t boneToken);
 
 /// @brief Reads @p model's sound script through @p readFile (decompressed dat bytes by fileId;
 ///        empty = missing), writes each sound file's MP3 / Ogg / WAV into `<folder>/sounds/

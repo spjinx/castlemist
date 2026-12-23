@@ -225,8 +225,10 @@ def gw2_sniff(
 ) -> dict[str, Any]:
     """Extract + decompress an entry and report its type/magic/size only.
 
-    Returns `type` (packfile/texture/strs/dds/riff/png/jpeg/binary), the 4-byte
-    `magic`, and for a packfile the `containerType` fourcc (MODL/AMAT/ASND/...).
+    Returns `type` as the index names it (packfile/texture/strs/dds/png/jpeg/webp/
+    bink/mp3/ogg/asnd/text/ttf/exe/dll/.../binary), the 4-byte `magic`, for a
+    packfile the `containerType` fourcc (MODL/AMAT/ASND/...), and the browser's
+    `category`, `label` and file `extension` for it.
     Cheap way to decide which decoder tool to call next.
     """
     try:
@@ -295,11 +297,14 @@ def gw2_decode_texture(
     DXT5, BC7, 3DCX), and mip count. `mip` selects the mip level.
     `complete` is false when only the intact levels of a damaged texture could be read.
 
-    GW2 often stores a texture as a pair at consecutive MFT indices: baseId B =
-    full resolution, baseId B-1 = the half-resolution version (same format,
-    exactly half the dimensions). When that pairing is detected the result adds
-    `isFullResolution: true` and `reducedSibling` {index,width,height}. A fileId
-    always resolves to the full-size baseId B, so this decodes the original.
+    GW2 often stores a texture twice: file F at half resolution and file F+1 at
+    full resolution (same format, same picture). The two MFT rows need not be
+    next to each other. For a paired texture the result adds `isFullResolution`
+    and the other member: `reducedSibling` {index,fileId,width,height} on the
+    full copy, `fullSibling` on the reduced one. A file id names whichever member
+    was asked for; pass the sibling's `fileId` to decode the other size.
+    A plain 32-bit "DDS " texture decodes too (format "DDS") and reports its
+    pair the same way.
     """
     try:
         target = _target_flags(index, file_id, base_id)

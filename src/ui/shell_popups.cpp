@@ -133,13 +133,14 @@ void popup_notice(HWND owner, const std::wstring& text, const wchar_t* caption, 
 }
 
 void popup_ask(HWND owner, const std::wstring& text, const wchar_t* caption, const std::wstring& yes,
-               const std::wstring& no, std::function<void(bool)> answer) {
+               const std::wstring& no, std::function<void(bool)> answer, std::function<void()> closed) {
     if (g_host.ask) {
-        g_host.ask(text, caption ? caption : L"castlemist", yes, no, std::move(answer));
+        g_host.ask(text, caption ? caption : L"castlemist", yes, no, std::move(answer), std::move(closed));
         return;
     }
-    const bool said_yes = MessageBoxW(owner, text.c_str(), caption, MB_ICONQUESTION | MB_YESNO) == IDYES;
-    if (answer) answer(said_yes);
+    const int said = MessageBoxW(owner, text.c_str(), caption, MB_ICONQUESTION | (closed ? MB_YESNOCANCEL : MB_YESNO));
+    if (closed && said != IDYES && said != IDNO) return closed();
+    if (answer) answer(said == IDYES);
 }
 
 namespace shell {
@@ -271,6 +272,9 @@ const std::vector<PopupControl>& popup_controls(Popup p) {
         {bs_ctl::kNone, "Select None", "bs-none", nullptr},
         {bs_ctl::kOk, "Bake Selected", "bs-ok", nullptr},
         {bs_ctl::kCancel, "Cancel", "bs-cancel", nullptr},
+        {bs_ctl::kLightLabel, "Light:", "bs-light-label", nullptr},
+        {bs_ctl::kLightNone, "None (for game engines)", "bs-light-none", nullptr},
+        {bs_ctl::kLightGame, "As in Game 1:1", "bs-light-game", nullptr},
     };
     static const std::vector<PopupControl> kSky = {
         {sp_ctl::kNote, "The game repeats the horizon row below the horizon", "sp-note", nullptr},

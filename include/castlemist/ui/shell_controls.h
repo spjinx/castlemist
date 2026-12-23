@@ -57,6 +57,10 @@ enum class Control : int {
     VideoPlay, VideoStop, VideoLoop, VideoMute, VideoSubs, VideoTrack, VideoClip, VideoSeek, VideoVolume, VideoTime,
     // Model: the colour-by debug view (appended, so no other control's number moves)
     ColorBy,
+    // Model: the Shader view's alpha cutoff (appended likewise)
+    AlphaCutoff, AlphaCutoffReset,
+    // Model: the turn of the game's light, Game 1:1 and Shader (appended likewise)
+    RigTurn, RigHeight, RigReset,
     Count,
     None = -1  ///< classic_controls(): a decoration with no function of its own
 };
@@ -88,7 +92,9 @@ struct ControlState {
     bool checked = false;   ///< toggles; the display-mode buttons: the current mode
     int value = 0;          ///< choice: the selected index (-1: none); slider: the position
     int max = 0;            ///< slider: the top of its range
-    std::wstring text;      ///< labels; choice: the selected item
+    /// Labels; choice: the selected item; the subtitles switch: why it is off; a greyed-out
+    /// Game 1:1: why; the cutoff slider: its value, or why it is greyed out; the light turn and height: degrees.
+    std::wstring text;
     std::vector<std::wstring> items;  ///< choice: every item (with_items only)
 };
 /// @p with_items: a choice's every item too (a menu opens); otherwise only the
@@ -128,6 +134,7 @@ uint64_t color_legend_generation();
 struct InfoRow {
     std::wstring key;    ///< empty for a line that is not "key: value"
     std::wstring value;
+    uint32_t file = 0;   ///< a sound script's file id the row can open ("Sound script: file 29155, ..."); 0 none
 };
 struct InfoSection {
     std::wstring title;  ///< "Archive", "Entry", "Index", or the format's own ("Model", "Texture metadata")

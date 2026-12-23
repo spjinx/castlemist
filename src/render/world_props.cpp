@@ -192,4 +192,56 @@ float ray_model_hit(const ModelPreview& m, const float w[16], const float o[3], 
     return best < 0 ? -1.0f : static_cast<float>(best);
 }
 
+void PropSwapSlots::reset(const castlemist::world::WorldScene& s) {
+    models_ = s.models.size();
+    swaps_ = castlemist::world::prop_swaps(s);
+    slot_.resize(swaps_.sets.size());
+    for (size_t k = 0; k < slot_.size(); ++k) slot_[k] = swaps_.sets[k].model;
+}
+
+namespace {
+
+/// Whether @p c gives one of the model's meshes a value its material does not have already.
+bool changes_constant(const ModelPreview& p, const castlemist::world::PropConstant& c) {
+    for (const ModelMeshCPU& mesh : p.meshes) {
+        if (mesh.sourceIndex < 0 || static_cast<uint32_t>(mesh.sourceIndex) != c.mesh) continue;
+        if (mesh.materialIndex >= p.materials.size()) return false;
+        for (const auto& [name, v] : p.materials[mesh.materialIndex].namedConstantVectors)
+            if (name == c.name) return !std::equal(v.begin(), v.end(), std::begin(c.value));
+        return true;
+    }
+    return false;
+}
+
+} // namespace
+
+std::vector<uint32_t> PropSwapSlots::settle(uint32_t m, const ModelPreview& preview) {
+    std::vector<uint32_t> used;
+    if (m >= swaps_.ofModel.size() || swaps_.ofModel[m].empty()) return used;
+    castlemist::world::BlitSlots all;
+    for (const ModelMaterialCPU& mat : preview.materials) all.insert(all.end(), mat.blitSlots.begin(), mat.blitSlots.end());
+    for (uint32_t k : swaps_.ofModel[m]) {
+        castlemist::world::PropSwap& b = swaps_.sets[k];
+        b.blit = castlemist::world::effective_blit(all, b.blit);
+        std::erase_if(b.constants, [&](const castlemist::world::PropConstant& c) { return !changes_constant(preview, c); });
+        slot_[k] = m;
+        if (b.constants.empty() && b.blit == castlemist::world::PropBlit{}) continue;
+        const auto same = std::find_if(used.begin(), used.end(),
+                                       [&](uint32_t s) { return swaps_.sets[s - models_] == b; });
+        slot_[k] = same != used.end() ? *same : static_cast<uint32_t>(models_ + k);
+        if (slot_[k] == models_ + k) used.push_back(slot_[k]);
+    }
+    return used;
+}
+
+uint32_t PropSwapSlots::slot_of(uint32_t prop, uint32_t model) const {
+    const int32_t k = prop < swaps_.ofProp.size() ? swaps_.ofProp[prop] : -1;
+    return k < 0 ? model : slot_[static_cast<size_t>(k)];
+}
+
+const castlemist::world::PropSwap& PropSwapSlots::changes(uint32_t slot) const {
+    static const castlemist::world::PropSwap kNone{};
+    return slot < models_ || slot >= size() ? kNone : swaps_.sets[slot - models_];
+}
+
 } // namespace castlemist::render

@@ -30,7 +30,7 @@ struct PreparedModel;   // src/render/world_props.h (internal)
 /// only this header) read the same defaults, e.g. `maxTextureSize`;
 /// world_view.h includes this header.
 struct WorldMaterialSettings {
-    float groundRepeatsPerChunk = castlemist::world::kGroundRepeatsPerChunk;   ///< UNPROVEN, note §1.6
+    float groundRepeatsPerChunk = castlemist::world::kGroundRepeatsPerChunk;   ///< only for a chunk that stores no repeat (note §1.6)
     float uvScrollUnitSeconds = 1;    ///< UNPROVEN: offset = frac(scroll * t / unit) on uvIndex, note §4
     bool terrainNormalMaps = true;    ///< UNPROVEN sign: tangent +X east, bitangent = increasing t (south), note §1.2, §2
     float terrainSpecPower = 32;      ///< castlemist's choice: forward stand-in for the light buffer's L.a, note §1.4

@@ -29,11 +29,20 @@
 #include "shell_pane_viewers.h"
 #include "shell_audio.h"
 #include "shell_anim_docs.h"
+#include "shell_content.h"
+#include "shell_content_tree.h"
 #include "shell_portal.h"
 #include "shell_cinematic.h"
 #include "shell_composite.h"
+#include "shell_font.h"
+#include "shell_model_collision.h"
 #include "shell_web.h"
 #include "shell_material.h"
+#include "shell_model_facts.h"
+#include "shell_model_parts.h"
+#include "shell_model_shapes.h"
+#include "shell_model_play.h"
+#include "shell_tables.h"
 #include "shell_popups.h"
 #include "shell_cli.h"
 #include "shell_win32.h"
@@ -41,6 +50,7 @@
 
 #include "castlemist/ripper/avatar_manifest.h"
 #include "castlemist/ui/list_anchor.h"
+#include "castlemist/ui/shell_map_names.h"
 #include "castlemist/shell/application.h"
 
 #include <commctrl.h>
@@ -151,7 +161,7 @@ LRESULT CALLBACK top_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR id, D
 PaletteItem palette_item(const cm::Command& c) {
     PaletteItem it{};
     it.id = ss(std::string_view(c.id));
-    it.title = ss(std::string_view(c.title));
+    it.title = ss(cm::command_title_now(c.id, c.title));
     it.menu = ss(std::string_view(c.menu));
     it.shortcut = ss(std::string_view(c.shortcut));
     return it;
@@ -170,7 +180,9 @@ const char* action_label(std::string_view id) {
     if (id == "view.anim-graph") return "State machines and 3D";
     if (id == "view.anim-sequences") return "Sequence cards";
     if (id == "view.content-xml") return "XML";
-    if (id == "view.content-browser") return "Content browser";
+    if (id == "view.content-browser") return "Game content";
+    if (id == "view.content-tree") return "Object tree";
+    if (id == "go.content-object") return "Show in object tree";
     if (id == "shell.save-content-xml") return "Save XML...";
     if (id == "view.cinematic-movie") return "Movie";
     if (id == "view.cinematic-timeline") return "Timeline";
@@ -190,9 +202,11 @@ std::optional<FileRow> RowsModel::row_data(size_t i) const {
     if (!cat || i >= view->size()) return std::nullopt;
     const uint32_t r = (*view)[i];
     FileRow f{};
-    // The Name cell, from the classic list's providers (API name, then asset path,
-    // then guess). fetch: a shown row may start the work for its name, as a painted
+    // The Name cell, from the classic list's providers (API name, asset path, guess,
+    // content folder). fetch: a shown row may start the work for its name, as a painted
     // row of the classic list does; the name arrives as a NamesChanged event.
+    // A map row on show is what makes the map names worth reading.
+    if (cat->indexed && cat->kind_of_row(r) == cm::Kind::Map) cm::want_map_names();
     const cm::RowName n = cm::row_name(cat->base_id[r], true);
     f.name = ss(n.text);
     f.guess = n.guess;
@@ -201,7 +215,7 @@ std::optional<FileRow> RowsModel::row_data(size_t i) const {
     if (!n.text.empty()) {
         auto [it, fresh] = known.try_emplace(r);
         if (fresh || it->second.text != n.text) {
-            it->second = cm::Name{n.text, n.guess, n.path};
+            it->second = cm::Name{n.text, n.guess, n.path, n.folder};
             known_changed = true;
         }
     }
@@ -415,14 +429,19 @@ int App::run(int show_command) {
     if (anim_docs) anim_docs->shutdown();
     portal_tour.reset();
     if (portal) portal->shutdown();
+    if (content) content->shutdown();
+    if (content_tree) content_tree->shutdown();
     cinematic_tour.reset();
     if (cinematic) cinematic->shutdown();
     composite_tour.reset();
     if (composite) composite->shutdown();
     web_tour.reset();
+    if (model_collision) model_collision->shutdown();
     if (web) web->shutdown();
+    if (fonts) fonts->shutdown();
     material_tour.reset();
     if (material) material->shutdown();
+    if (tables) tables->shutdown();
     popup_tour.reset();
     catalogue_tour.reset();
     popups.reset();
@@ -506,7 +525,19 @@ void App::try_start_core(int show_command) {
     cm::anim_viewer_enable(ctl_ids_ok);
     // The sound script viewer reads a script itself and loads a sound when it plays (shell_audio.h).
     cm::audio_viewer_enable(true);
-    viewer_timer.start(slint::TimerMode::Repeated, milliseconds(100), [this] { refresh_controls(); });
+    viewer_timer.start(slint::TimerMode::Repeated, milliseconds(100), [this] {
+        refresh_controls();
+        if (core_ready && !quitting && ctl_ids_ok && ui->get_has_entry()) {
+            if (anim) anim->follow_model();
+            // 1 a model, 6 and 7 an animation's host.
+            if (model_facts && model_parts && (view_kind == 1 || view_kind == 6 || view_kind == 7)) {
+                model_facts->refresh();
+                model_parts->refresh();
+                model_shapes->refresh();
+            }
+            if (model_play && view_kind == 1) model_play->refresh();
+        }
+    });
     set_window_icon(top);
     SetWindowTextW(top, L"castlemist");
     SetWindowSubclass(top, top_proc, kTopSubclassId, 0);
@@ -601,7 +632,9 @@ void App::wire() {
                  ids.get_light_follow() == static_cast<int>(K::LightFollow) &&
                  ids.get_transform_readout() == static_cast<int>(K::TransformReadout) &&
                  ids.get_img_full_atlas() == static_cast<int>(K::ImgFullAtlas) && ids.get_audio_time() == static_cast<int>(K::AudioTime) &&
-                 ids.get_video_time() == static_cast<int>(K::VideoTime) && ids.get_color_by() == static_cast<int>(K::ColorBy);
+                 ids.get_video_time() == static_cast<int>(K::VideoTime) && ids.get_color_by() == static_cast<int>(K::ColorBy) &&
+                 ids.get_alpha_cutoff_reset() == static_cast<int>(K::AlphaCutoffReset) &&
+                 ids.get_rig_reset() == static_cast<int>(K::RigReset);
     for (int i = 0; i < cm::kControlCount; ++i) {
         ControlItem it{};
         it.label = ss(std::string(cm::control_label(static_cast<K>(i))));
@@ -613,15 +646,24 @@ void App::wire() {
     ui->set_map_tiles(map_tiles);
     ui->set_color_legend(color_legend);
     anim = std::make_shared<AnimViewer>(*this);
+    model_facts = std::make_shared<ModelFactsPanel>(*this);
+    model_parts = std::make_shared<ModelPartsPanel>(*this);
+    model_shapes = std::make_shared<ModelShapesPanel>(*this);
+    model_play = std::make_shared<ModelPlayPanel>(*this);
     pane_viewers = std::make_shared<PaneViewers>(*this);
     pane_viewers->apply_palette(ui->global<Theme>().get_dark());
     audio = std::make_shared<AudioViewer>(*this);
     anim_docs = std::make_shared<AnimDocsViewer>(*this);
     portal = std::make_shared<PortalViewer>(*this);
+    content = std::make_shared<ContentViewer>(*this);
+    content_tree = std::make_shared<ContentTreeViewer>(*this);
     cinematic = std::make_shared<CinematicViewer>(*this);
     composite = std::make_shared<CompositeViewer>(*this);   // after pane_viewers: it takes two image slots
+    model_collision = std::make_shared<ModelCollisionViewer>(*this);
     web = std::make_shared<WebViewer>(*this);   // after pane_viewers: it adds slots to its hubs
+    fonts = std::make_shared<FontViewer>(*this);   // after pane_viewers: it adds an image slot
     material = std::make_shared<MaterialViewer>(*this);
+    tables = std::make_shared<TablesViewer>(*this);
     ui->on_control_click([this](int id) {
         if (id < 0 || id >= cm::kControlCount) return;
         // On the next turn: a click may open a dialog (UV map, Materials) with a loop of its own.
@@ -649,13 +691,21 @@ void App::wire() {
     });
     ui->on_info_copy([this](int i) { copy_info(i); });
     ui->on_info_copy_all([this] { copy_info(-1); });
-    ui->set_about_version(ss("A Guild Wars 2 asset browser. Build " + castlemist::ripper::castlemist_build_commit() +
-                              ".\nUser guide: https://spjinx.github.io/castlemist/"));
+    ui->on_info_open_file([this](int file) {
+        slint::invoke_from_event_loop([this, file] {
+            if (const uint32_t base = file > 0 ? cm::base_of_file_id(static_cast<uint32_t>(file)) : 0) open_base(base);
+        });
+    });
+    ui->set_about_version(ss("Version " CASTLEMIST_VERSION_STRING " (build " + castlemist::ripper::castlemist_build_commit().substr(0, 10) +
+                              "). A Guild Wars 2 asset browser.\nUser guide: https://spjinx.github.io/castlemist/"));
     for (const cm::Command& c : cm::commands()) {
         if (!*c.shortcut) continue;
         shortcut_items->push_back(palette_item(c));
     }
     shortcut_items->push_back(PaletteItem{"", "Show or hide the inspector", "View", "Ctrl+I"});
+    // The text viewer's own (ui/text_view.slint).
+    shortcut_items->push_back(PaletteItem{"", "Search in the text (click the text first)", "Text viewer", "Ctrl+F"});
+    shortcut_items->push_back(PaletteItem{"", "Next match / match before", "Text viewer", "F3 / Shift+F3"});
 
     ui->window().on_close_requested([this] {
         if (!core_ready) return slint::CloseRequestResponse::HideWindow;
@@ -694,7 +744,7 @@ void App::wire() {
             // the rows move when the sort is applied again.
             for (uint32_t r = 0; r < cat->rows(); ++r) {
                 const cm::RowName n = cm::row_name(cat->base_id[r], false);
-                if (!n.text.empty()) rows->known[r] = cm::Name{n.text, n.guess, n.path};
+                if (!n.text.empty()) rows->known[r] = cm::Name{n.text, n.guess, n.path, n.folder};
             }
             rows->known_changed = true;
             ++sort_version;
@@ -739,6 +789,7 @@ void App::wire() {
         cm::set_preview_tab(static_cast<cm::PreviewTab>(std::clamp(t, 0, 3)));
         ui->set_preview_tab(static_cast<int>(cm::preview_tab()));
     });
+    exports.start(ui);
     ui->on_badge_clicked([this] { run_command("tools.data-status"); });
     ui->on_palette_edited([this](slint::SharedString q) { fill_palette(str(q)); });
     ui->on_palette_run([this](slint::SharedString id) {
@@ -848,9 +899,11 @@ void App::on_event(const cm::Event& e) {
         // So does the entry on show: the header, its actions and the status bar's
         // selection named the old archive's.
         clear_entry();
+        if (content_tree) content_tree->archive_changed();
         history.clear();
         history_at = 0;
         history_gen = e.archive_gen;
+        if (content) content->history_cut(0);
         update_history_buttons();
         rebuild_catalog();
         break;
@@ -859,12 +912,24 @@ void App::on_event(const cm::Event& e) {
         // A material may be open while Build index adds its model references.
         if (material && viewer_id == "material.amat" && applied_base)
             material->index_changed();
+        if (content) content->index_changed();
         rebuild_catalog();
         refresh_chips();
         break;
     case cm::EventKind::NamesChanged:
         // Coalesced: names arrive in bursts while the list scrolls.
-        names_timer.start(slint::TimerMode::SingleShot, milliseconds(40), [this] { refresh_visible_names(); });
+        names_timer.start(slint::TimerMode::SingleShot, milliseconds(40), [this] {
+            if (map_names_seen != cm::map_names_serial()) {
+                map_names_seen = cm::map_names_serial();
+                tables->names_changed();
+                portal->names_changed();
+                map_tool_names_changed();
+                // A search that ran before the names came finds the maps now.
+                if (!query.empty() && !cm::is_id_query(query)) request_list();
+            }
+            refresh_visible_names();
+            if (content) content->names_changed();
+        });
         break;
     case cm::EventKind::EntryOpened:
         on_entry_opened(e.mft_index + 1, e.archive_gen);  // gw2dat.h: MFT row = base id - 1
@@ -914,10 +979,12 @@ void App::apply_palette() {
     if (dialogs) dialogs->apply_palette();
     if (popups) popups->apply_palette();
     if (pane_viewers) pane_viewers->apply_palette(p.dark);
+    if (material) material->apply_palette();
 }
 
 void App::sync_host() {
     if (!core_ready || quitting) return;
+    if (anim_docs) anim_docs->place_view();  // the emote card's own 3D view
     if (!ui->get_has_entry() || !ui->get_host_shown() || ui->get_overlay_open()) {
         cm::hide_core();
         return;
@@ -997,7 +1064,7 @@ void App::refresh_info(bool force) {
         for (const cm::InfoSection& s : info_parsed) {
             auto rows = std::make_shared<slint::VectorModel<InfoRow>>();
             for (const cm::InfoRow& r : s.rows) {
-                rows->push_back(InfoRow{ss(to_utf8(r.key)), ss(to_utf8(r.value))});
+                rows->push_back(InfoRow{ss(to_utf8(r.key)), ss(to_utf8(r.value)), static_cast<int>(r.file)});
                 // The texture's size and mip count ("512 x 512  |  10 mip levels").
                 if (mips.empty() && s.title == L"Texture metadata" && r.value.find(L"mip level") != std::wstring::npos)
                     mips = to_utf8(r.value);
@@ -1107,6 +1174,7 @@ void App::on_catalog_result(uint64_t gen, const std::shared_ptr<const cm::Catalo
     catalog_loading = false;
     update_busy();
     if (!c) {
+        if (fonts) fonts->catalog_changed(true);
         ui->set_status_task(ss("The category tree could not be built: " + error));
         return;
     }
@@ -1121,6 +1189,7 @@ void App::on_catalog(std::shared_ptr<const cm::Catalog> c) {
     const bool first = !cat || !cat->indexed;
     const std::vector<std::string> open = cat ? open_paths(*cat, expanded) : std::vector<std::string>{};
     cat = std::move(c);
+    if (fonts) fonts->catalog_changed();   // a glyph file on show finds the font table now
     expanded = initial_expansion(*cat, open, first, kept);
     // The rows on show (and the selection, and the view) stay until the new
     // catalogue's list replaces them in apply_list, which carries the selection and the
@@ -1133,6 +1202,9 @@ void App::on_catalog(std::shared_ptr<const cm::Catalog> c) {
     build_tree();
     ui->set_tree_caption(cat->indexed ? "CATEGORIES" : "CATEGORIES  (NEEDS AN INDEX)");
     ui->set_empty_text("No entries match.");
+    if (tables) tables->catalog_changed();
+    // An entry opened before the index was read: what it is, and a map's name, are known now.
+    if (selected_base && cm::loose_file_path().empty()) refresh_header(selected_base);
     request_list();
 }
 
@@ -1145,6 +1217,7 @@ void App::refresh_tree_row(int) { tree_rows.sync(expanded); }
 
 void App::select_node(int id) {
     if (!cat || id < 0 || id >= static_cast<int>(cat->nodes.size())) return;
+    if (id != node) other_node = true;
     node = id;
     ui->set_current_node(id);
     request_list();
@@ -1166,7 +1239,7 @@ void App::request_list() {
     j.col = sort_col;
     j.ascending = sort_asc;
     j.node = node;
-    j.query = query;
+    j.query = asked_query = query;
     j.names = names;
     j.sort_version = sort_version;
     j.allowed = allowed;
@@ -1214,7 +1287,12 @@ void App::apply_list(ListResult r) {
     v.scroll = static_cast<int64_t>(std::lround(-(scroll_timer.running() ? scroll_target : ui->get_list_scroll_y())));
     v.row_h = static_cast<int>(kRowHeight);
     v.viewport_h = static_cast<int>(ui->get_list_visible_height());
-    const anchor::Result a = anchor::reanchor(keys(rows->cat.get(), old_view), keys(r.cat.get(), *r.view), sel, v);
+    anchor::Result a = anchor::reanchor(keys(rows->cat.get(), old_view), keys(r.cat.get(), *r.view), sel, v);
+    // Another search is another list: it shows from its top, where an exact id is.
+    // So does another category, unless the selected entry is in it.
+    if (anchor::new_search(shown_query, asked_query) || (other_node && a.selected_row < 0)) a.scroll = 0;
+    shown_query = asked_query;
+    other_node = false;
 
     if (rows->cat != r.cat) {
         // Names the rows were given are by row of the catalogue on show.
@@ -1324,12 +1402,14 @@ void App::on_entry_opened(uint32_t base, uint64_t gen) {
         history.clear();
         history_at = 0;
         history_gen = gen;
+        if (content) content->history_cut(0);
     }
     selected_base = base;
     if (history.empty() || history[history_at] != base) {
         if (!history.empty()) history.resize(history_at + 1);
         history.push_back(base);
         history_at = history.size() - 1;
+        if (content) content->history_cut(history_at);
     }
     update_history_buttons();
     ui->set_has_entry(true);
@@ -1362,10 +1442,15 @@ void App::close_viewers() {
     if (audio) audio->entry_opened();
     if (anim_docs) anim_docs->entry_opened();
     if (portal) portal->entry_opened();
+    if (content) content->entry_opened();
+    if (content_tree) content_tree->entry_opened();
     if (cinematic) cinematic->entry_opened();
     if (composite) composite->entry_opened();
+    if (model_collision) model_collision->entry_opened();
     if (web) web->entry_opened();
+    if (fonts) fonts->entry_opened();
     if (material) material->entry_opened();
+    if (tables) tables->entry_opened();
     // The classic pane's own clip (snd::play) is no viewer's: it stopped already, when
     // the selection started (announce_entry_opened) or the archive was installed. Not
     // here: these events are drained later, after a loose file may have been applied.
@@ -1416,10 +1501,15 @@ void App::on_entry_applied(uint32_t base) {
     if (audio) audio->entry_applied(base);
     if (anim_docs) anim_docs->entry_applied(base);
     if (portal) portal->entry_applied(base, view_kind);
+    if (content) content->entry_applied(base, view_kind);
+    if (content_tree) content_tree->entry_applied(view_kind);
     if (cinematic) cinematic->entry_applied(base);
     if (composite) composite->entry_applied(base);
+    if (model_collision) model_collision->entry_applied(base, view_kind);
     if (web) web->entry_applied(base);
+    if (fonts) fonts->entry_applied(base);
     if (material) material->entry_applied(base);
+    if (tables) tables->entry_applied(base, view_kind);
 }
 
 // A file opened from disk: its name and path, not the archive entry shown before it.
@@ -1466,13 +1556,18 @@ void App::refresh_header(uint32_t base) {
             tone = cat->leaf_tone[cat->leaf[r]];
             if (cat->indexed) ids += "   " + cat->path_of_row(r);
             if (cat->indexed) kind_note = cm::kind_note(cat->kind_of_row(r));
+            if (cat->indexed && cat->kind_of_row(r) == cm::Kind::Map) cm::want_map_names();
             if (path.empty()) {
                 auto an = cat->asset_names.find(r);
                 if (an != cat->asset_names.end()) path = an->second.path;
             }
         }
     }
-    if (!path.empty()) ids += "   " + path;
+    // Several maps can share the file or the name: which ones this is. The note has the
+    // developers' word too, so a path that is only that word is not said twice.
+    const std::string maps = files.empty() ? std::string() : cm::map_file_note(cm::map_names(), files.front());
+    if (!path.empty() && (maps.empty() || path != cm::map_names().file_codename(files.front()))) ids += "   " + path;
+    if (!maps.empty()) ids += "   " + maps;
     ui->set_preview_ids(ss(ids));
     ui->set_preview_badge(ss(badge));
     ui->set_preview_badge_cat(tone);
@@ -1495,7 +1590,9 @@ void App::refresh_viewer() {
         refresh_controls();
         refresh_info(true);
     }
-    const std::string key = std::string(v.id) + "|" + summary;
+    // Content objects use this file: a button shows them (known once the object tree was read).
+    const bool in_tree = selected_base != 0 && applied_base == selected_base && content_tree && content_tree->used(applied_base);
+    const std::string key = std::string(v.id) + "|" + summary + (in_tree ? "|tree" : "");
     if (key == viewer_id) return;
     viewer_id = key;
     ui->set_preview_viewer(ss(v.host == cm::ViewerHost::None ? std::string() : v.label));
@@ -1510,18 +1607,21 @@ void App::refresh_viewer() {
         }
         a.push_back(action_item(id, action_label(id)));
     }
+    if (in_tree) a.push_back(action_item("go.content-object", action_label("go.content-object")));
     if (exports) a.push_back(action_item("@export", "Export..."));
     actions->set_vector(std::move(a));
 }
 
 void App::update_history_buttons() {
-    ui->set_can_back(history_at > 0);
-    ui->set_can_forward(history_at + 1 < history.size());
+    // A link followed inside the Game Content viewer is a step too.
+    ui->set_can_back(history_at > 0 || (content && content->can_step(-1)));
+    ui->set_can_forward(history_at + 1 < history.size() || (content && content->can_step(1)));
 }
 
 void App::go_history(int step) {
     // The history names entries of one archive: none is opened in another.
     if (history_gen != archive_seen || history_gen != cm::archive_generation()) return;
+    if (content && content->step(step)) return;
     if (step < 0 && history_at == 0) return;
     if (step > 0 && history_at + 1 >= history.size()) return;
     history_at += step;
@@ -1586,7 +1686,7 @@ void App::refresh_chips() {
         const cm::FilterChoices c = cm::filter_choices(i);
         FilterChip chip{};
         chip.label = kLabels[i];
-        chip.value = c.current >= 0 && c.current < static_cast<int>(c.items.size()) ? ss(c.items[c.current]) : slint::SharedString("All");
+        chip.value = c.current >= 0 && c.current < static_cast<int>(c.items.size()) ? ss(cm::filter_chip_value(kLabels[i], c.items[c.current])) : slint::SharedString("All");
         chip.active = c.current > 0;
         chip.available = c.available && c.items.size() > 1;
         if (static_cast<size_t>(i) >= chips->row_count()) {
@@ -1632,8 +1732,16 @@ bool App::run_shell_command(std::string_view id) {
             ui->set_status_task("Select a map entry first (Maps in the tree), or use Tools > Map Window.");
         return true;
     }
+    if (id == "view.content-tree" || id == "go.content-object") {
+        if (content_tree) id == "go.content-object" ? content_tree->show_file() : content_tree->show();
+        // The tree took the Game content viewer's place: Back and Forward are the window's again.
+        if (content && view_kind != 65) content->entry_applied(applied_base, view_kind);
+        return true;
+    }
     if (id == "view.content-xml" || id == "view.content-browser") {
+        cm::set_content_tree_view(false);
         if (portal) portal->show_content_xml(id == "view.content-xml");
+        if (content) content->entry_applied(applied_base, view_kind);
         return true;
     }
     if (id == "shell.save-content-xml") {
@@ -1681,7 +1789,7 @@ bool App::on_chord(const cm::KeyChord& chord) {
     // Ctrl+I: the inspector beside the viewer (a shell panel, not a classic command).
     if (chord.ctrl && !chord.shift && !chord.alt && (chord.key == "I" || chord.key == "i")) {
         if (!ui->get_has_entry()) return false;
-        ui->set_inspector_open(!ui->get_inspector_open());
+        ui->invoke_toggle_inspector();
         return true;
     }
     const cm::Command* c = cm::command_for_chord(chord);

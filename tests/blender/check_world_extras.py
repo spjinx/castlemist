@@ -7,7 +7,8 @@ UV scroll, and a sky with an equirect (the synthetic export itself has none).
 
 <scratch dir> is replaced by the copy. Prints DARK_DECAL <n>, UV_SCROLL <u> <v>
 (the Mapping location at one second), SKY <image>, SUN <direction> and VARIANTS <n>
-dark=<d> (Task 15d: a dark decal on one of two models sharing a material key), then
+dark=<d> (Task 15d: a dark decal on one of two models sharing a material key), SWAPPED <n>
+(one placement with its own texture), then
 EXTRAS OK, or EXTRAS FAIL <why>.
 """
 import importlib.util
@@ -114,6 +115,36 @@ def main():
     print("VARIANTS %d dark=%d" % (len(of_key), len(dark)))
     if len(of_key) != 2 or len(dark) != 1:
         fails.append("dark-decal variant of a shared key")
+    # One placement swaps its model's colour texture; its neighbours keep the model's own.
+    cell = next(c for c in man["cells"] if c.get("instances"))
+    inst = cell["instances"][0]
+    model = man["models"][inst["model"]]
+    key = model["materialKeys"][0]
+    own = next(os.path.basename(n.image.filepath) for m in bpy.data.materials if m.get(cw.MATERIAL_KEY) == key
+               for n in cw.image_nodes_of(m))
+    shutil.copyfile(os.path.join(scratch, "textures", own), os.path.join(scratch, "textures", "999.png"))
+    path_m = os.path.join(scratch, model["materials"])
+    with open(path_m, "rb") as f:
+        doc = json.loads(f.read().decode("utf-8"))
+    next(e for e in doc["materials"] if e.get("key") == key)["blit"] = {"propmatb": int(os.path.splitext(own)[0])}
+    with open(path_m, "wb") as f:
+        f.write(json.dumps(doc).encode("utf-8"))
+    inst["blit"] = [998, 999]   # propmata names nothing here
+    with open(path, "wb") as f:
+        f.write(json.dumps(man, indent=2).encode("utf-8"))
+    if not cw.import_world(scratch, verify=True):
+        fails.append("verify (texture swap)")
+    drawn = {}
+    for e in bpy.data.objects:
+        if e.instance_type == 'COLLECTION' and "castlemist_prop" in e:
+            files = {os.path.basename(n.image.filepath) for o in e.instance_collection.objects if o.type == 'MESH'
+                     for s in o.material_slots if s.material for n in cw.image_nodes_of(s.material)}
+            drawn[(e["castlemist_cell"], e["castlemist_prop"])] = files
+    at = (cell["id"], inst["prop"])
+    n = sum("999.png" in f for f in drawn.values())
+    print("SWAPPED %d of %d" % (n, len(drawn)))
+    if n != 1 or "999.png" not in drawn[at] or own in drawn[at]:
+        fails.append("texture swap")
     print("EXTRAS OK" if not fails else "EXTRAS FAIL " + ", ".join(fails))
 
 

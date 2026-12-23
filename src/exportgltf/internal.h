@@ -113,8 +113,11 @@ public:
 
     /// @brief Adds an image referenced by `uri` (no bufferView) + texture,
     ///        deduped by fileId exactly as ::add_or_reuse_texture (fileId 0 is
-    ///        never shared). Returns the texture index.
-    int add_texture_uri(uint32_t fileId, const std::string& uri, const std::string& name = {});
+    ///        never shared). Returns the texture index. @p clampToEdge gives it a
+    ///        CLAMP_TO_EDGE sampler (glTF's default repeats): for an image that covers
+    ///        its mesh once, whose edge would otherwise mix in the far side.
+    int add_texture_uri(uint32_t fileId, const std::string& uri, const std::string& name = {},
+                        bool clampToEdge = false);
 
     /// @brief From now on, ::add_or_reuse_texture writes `<dir>/<stem>.png`
     ///        (UTF-8 `dirUtf8`, created on first use) and references it as
@@ -212,6 +215,16 @@ std::vector<uint8_t> encode_png_pixels(int width, int height, int channels, cons
 /// @return The new texture's glTF index, or -1 if `diffuse` has no decoded pixels.
 int bake_effect_emissive_texture(GltfWriter& w, const ModelTextureCPU& diffuse);
 
+/// @brief Whether a blend multiplies the picture behind it (Custom: its nearest preset does).
+bool multiplies(const BlendInfo& blend);
+
+/// @brief The base colour of a multiplying material (AMAT 16091, the eyelashes): glTF has only
+///        alpha blending, where the texture's white ("no change") would be a white card. So
+///        alpha = 1 - the smallest channel, and the rest is the colour: the same picture for a
+///        grey texture, and near it for a coloured one. @p tint is the material's own, worked in.
+/// @return The new texture's glTF index, or -1 if @p colour has no decoded pixels.
+int bake_multiply_texture(GltfWriter& w, const ModelTextureCPU& colour, const BlendInfo& blend, const float tint[4]);
+
 // ==================================================================== materials ==
 
 /// @brief The exported name of a material: the artist's materialName, else
@@ -219,7 +232,8 @@ int bake_effect_emissive_texture(GltfWriter& w, const ModelTextureCPU& diffuse);
 std::string material_name(const ModelMaterialCPU& mat);
 
 /// @brief A material's shader profile and decoded blend -- the one decision
-///        both the .glb's alphaMode and materials.json read.
+///        both the .glb's alphaMode and materials.json read (the .glb alone then makes a
+///        faded material BLEND; materials.json lists the fade under gw2Vectors).
 struct MaterialShading {
     const ShaderProfile* profile = nullptr;
     BlendInfo blend;

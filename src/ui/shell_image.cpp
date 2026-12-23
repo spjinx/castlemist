@@ -12,6 +12,7 @@
 #include <cstring>
 #include <stdexcept>
 
+#include "castlemist/extract/pimg_paged.h"
 #include "castlemist/native/gw2_atex.hpp"
 
 namespace castlemist::ui::shell {
@@ -63,6 +64,9 @@ Reading reading_of(uint32_t f) {
     default: return {};
     }
 }
+
+/// The background choice, one number (image_background_pack).
+const wchar_t kBackgroundPref[] = L"ShellImageBackground";
 
 // The viewer's zoom ladder, ascending.
 const float kLadder[] = {1.0f / 64, 1.0f / 48, 1.0f / 32, 1.0f / 24, 1.0f / 16, 1.0f / 12, 0.125f, 1.0f / 6,
@@ -254,6 +258,18 @@ std::string image_label(int width, int height, const std::string& format) {
     return s;
 }
 
+uint32_t image_background_pack(const ImageBackground& b) {
+    return static_cast<uint32_t>(b.kind) << 24 | (b.rgb & 0xFFFFFFu);
+}
+
+ImageBackground image_background_unpack(std::optional<uint32_t> saved) {
+    if (!saved || (*saved >> 24) > 3) return {};
+    return {static_cast<int>(*saved >> 24), *saved & 0xFFFFFFu};
+}
+
+ImageBackground image_background_load() { return image_background_unpack(read_ui_pref_dword(kBackgroundPref)); }
+void image_background_save(const ImageBackground& b) { write_ui_pref_dword(kBackgroundPref, image_background_pack(b)); }
+
 std::vector<uint8_t> image_checker_tile(int cell, bool dark) {
     cell = std::clamp(cell, 1, 64);
     const int n = cell * 2;
@@ -288,6 +304,12 @@ ImageEntry image_entry() {
     out.atlas = e.is_pimg_atlas;
     out.base = g_app->current_mft_index + 1;
     out.decodable = image_entry_decodable();
+    // A paged map is drawn from its pages: its composed preview is not copied.
+    if (e.pimg_paged && e.pimg_paged->paged()) {
+        out.paged = e.pimg_paged;
+        out.dat_path = g_app->data_gw2.file_info.file_path;
+        return out;
+    }
     if (!out.decodable) return out;
     out.raw.dxgi_format = e.preview_dxgi_format;
     out.raw.width = static_cast<int>(e.preview_width);

@@ -130,6 +130,23 @@ inline uint32_t decode_fileref(uint32_t lo, uint32_t hi) noexcept {
     return static_cast<uint32_t>(0xFF00LL * hi + lo - 0xFF00FF);
 }
 
+/// The four bytes a reference to @p file_id is stored as, for finding one without parsing:
+/// the inverse of decode_fileref. False for 0 and for an id no reference can hold.
+inline bool encode_fileref(uint32_t file_id, uint8_t out[4]) {
+    const uint64_t v = uint64_t{file_id} + 0xFF00FFull;
+    uint64_t hi = v / 0xFF00ull, lo = v % 0xFF00ull;
+    if (lo < 0x100) {   // both halves are at least 0x100
+        lo += 0xFF00;
+        --hi;
+    }
+    if (!file_id || hi > 0xFFFF) return false;
+    out[0] = static_cast<uint8_t>(lo);
+    out[1] = static_cast<uint8_t>(lo >> 8);
+    out[2] = static_cast<uint8_t>(hi);
+    out[3] = static_cast<uint8_t>(hi >> 8);
+    return true;
+}
+
 } // namespace castlemist::core
 
 /// @}

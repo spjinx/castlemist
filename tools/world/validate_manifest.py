@@ -26,11 +26,13 @@ trees file records x 24 bytes; prototype and model indices in range; the
 tiles' tree records equal the foliage records with flag bit 3; and every check
 point inside a tile's real chunks.
 
+audio.mapSounds: its file exists, and so does every sound file it names.
+
 sharedMaterials (Task 15d): every key is 40 lower-case hex digits and listed
 once; each models[].materialKeys has one key per materials.json entry, equal to
 that entry's "key", and every key it names is in the table; each entry's model,
 material, slots and models agree with the models; every file of
-generatedMaps.dir is named by the SHA-1 of its bytes (<sha1>[_<Role>].png) and
+generatedMaps.dir is named by the SHA-1 of its bytes (<sha1>[_<Role>].png, or .dds for a cubemap) and
 their count and bytes are generatedMaps.count and .bytes; and every map file a
 keyed materials.json names exists.
 
@@ -335,6 +337,7 @@ def semantic(m, root):
                 if (cx, cy) not in owner:
                     errors.append("ERROR cells: chunk (%d, %d) of the terrain region is in no cell" % (cx, cy))
 
+    _check_map_sounds(m, root, errors)
     _check_foliage(m, root, models, cells, errors)
     _check_unity_terrain(m, root, models, cells, errors)
     _check_shared_materials(m, root, models, errors)
@@ -352,6 +355,36 @@ def semantic(m, root):
 
 
 HEX = set("0123456789abcdef")
+
+
+def _check_map_sounds(m, root, errors):
+    """audio.mapSounds.file exists, reads, and every sound file and script it names is there."""
+    ms = (m.get("audio") or {}).get("mapSounds")
+    if not isinstance(ms, dict) or not isinstance(ms.get("file"), str):
+        return
+    p = "audio.mapSounds.file"
+    if not _exists(root, ms["file"]):
+        errors.append("ERROR %s: missing file: %s" % (p, ms["file"]))
+        return
+    try:
+        doc = load_json(os.path.join(root, ms["file"]))
+        scripts = doc["scripts"]
+        paths = {f["path"] for sc in scripts.values() for x in sc["sounds"] for f in x["files"] if f["path"] is not None}
+        uses = [("emitters[%d]" % i, e) for i, e in enumerate(doc["emitters"])]
+        uses += [("weather[%d]" % i, e) for i, e in enumerate(doc["weather"])]
+        for where, e in uses:
+            sc = scripts.get(str(e["script"]))
+            have = {x["index"] for x in sc["sounds"]} if sc else set()
+            if not sc or not set(e["play"]) <= have:
+                errors.append("ERROR %s: %s names a sound that is not in scripts" % (p, where))
+    except (OSError, ValueError, KeyError, TypeError, AttributeError) as e:
+        errors.append("ERROR %s: %s did not read: %r" % (p, ms["file"], e))
+        return
+    for rel in sorted(paths):
+        if not _exists(root, rel):
+            errors.append("ERROR %s: missing file: %s" % (p, rel))
+    if len(doc["emitters"]) != ms.get("emitters"):
+        errors.append("ERROR audio.mapSounds.emitters: %s declared, %d in %s" % (ms.get("emitters"), len(doc["emitters"]), ms["file"]))
 
 
 def _is_key(k):
@@ -467,7 +500,8 @@ def _check_shared_materials(m, root, models, errors):
         with open(fp, "rb") as fh:
             for chunk in iter(lambda: fh.read(1 << 20), b""):
                 h.update(chunk)
-        if not (f.endswith(".png") and f[:40] == h.hexdigest() and (len(f) == 44 or f[40] == "_")):
+        # <sha1>[_<Role>].png, or since 2026-10-22 <sha1>_x-<role>.dds (a DDS cubemap, written as stored).
+        if not (f.endswith((".png", ".dds")) and f[:40] == h.hexdigest() and (len(f) == 44 or f[40] == "_")):
             errors.append("ERROR %s/%s: not named by the SHA-1 of its bytes (%s)" % (gm.get("dir"), f, h.hexdigest()))
     if gm.get("count") != n:
         errors.append("ERROR sharedMaterials.generatedMaps.count: %r declared, %d files in %s" % (gm.get("count"), n, gm.get("dir")))

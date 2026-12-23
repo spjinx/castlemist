@@ -34,8 +34,10 @@ void popup_notice(HWND owner, const std::wstring& text, const wchar_t* caption, 
 /// A yes/no question: the shell's own window when it draws them (@p answer runs later,
 /// from the message loop; a close is no), else MessageBoxW with Yes and No (@p answer
 /// runs before this returns). @p yes and @p no label the shell's buttons ("Replace").
+/// With @p closed, a closed question calls that instead of @p answer, and the message box
+/// has a Cancel.
 void popup_ask(HWND owner, const std::wstring& text, const wchar_t* caption, const std::wstring& yes,
-               const std::wstring& no, std::function<void(bool)> answer);
+               const std::wstring& no, std::function<void(bool)> answer, std::function<void()> closed = {});
 
 // ---- the Materials window (shell_materials.cpp): Dear ImGui in the classic
 //      window, a view-model for the shell's own window.

@@ -47,6 +47,15 @@ std::string utf8(const std::wstring& w) {
     return s;
 }
 
+std::wstring wide(const std::string& s) {
+    if (s.empty()) return {};
+    const int n = MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), nullptr, 0);
+    if (n <= 0) return {};
+    std::wstring w(static_cast<size_t>(n), L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), w.data(), n);
+    return w;
+}
+
 std::string hex(uint64_t v) {
     char b[24];
     std::snprintf(b, sizeof b, "#%llx", static_cast<unsigned long long>(v));
@@ -304,34 +313,26 @@ CineStrip cine_paint_track(const ex::CinematicTrackView& t, float from, float to
     c.rect(0, bottom + 0.5f, float(width), bottom + 1.5f, pal.baseline);
 
     // The curve, sampled per column. Its range covers the keys and the samples.
-    std::vector<float> ys;
     if (!t.curveKey.empty()) {
         std::vector<ex::CinematicCurveKey> keys = t.curveKey;
         std::stable_sort(keys.begin(), keys.end(), [](const auto& a, const auto& b) { return a.time < b.time; });
-        auto value_at = [&](float time) {
-            if (time <= keys.front().time) return keys.front().value;
-            if (time >= keys.back().time) return keys.back().value;
-            size_t i = 1;
-            while (i < keys.size() && keys[i].time < time) ++i;
-            const auto& a = keys[i - 1];
-            const auto& b = keys[i];
-            const float dt = b.time - a.time;
-            if (dt <= 1e-6f) return b.value;
-            const float s = (time - a.time) / dt, s2 = s * s, s3 = s2 * s;
-            return (2 * s3 - 3 * s2 + 1) * a.value + (s3 - 2 * s2 + s) * dt * a.outTangent + (-2 * s3 + 3 * s2) * b.value +
-                   (s3 - s2) * dt * b.inTangent;
-        };
-        std::vector<float> vs(static_cast<size_t>(width));
-        float lo = keys.front().value, hi = lo;
-        for (const auto& k : keys) lo = std::min(lo, k.value), hi = std::max(hi, k.value);
+        std::vector<double> vs(static_cast<size_t>(width));
+        double lo = keys.front().value, hi = lo;
+        for (const auto& k : keys) {
+            lo = std::min(lo, double(k.value));
+            hi = std::max(hi, double(k.value));
+        }
         for (int x = 0; x < width; ++x) {
             const float time = from + (to - from) * (x + 0.5f) / width;
-            vs[static_cast<size_t>(x)] = value_at(time);
+            // Provisional. No client frame distinguishes the two tangent units yet.
+            vs[static_cast<size_t>(x)] = ex::cinematic_curve_at(keys, time, ex::CinematicTangents::PerSecond);
             lo = std::min(lo, vs[static_cast<size_t>(x)]);
             hi = std::max(hi, vs[static_cast<size_t>(x)]);
         }
-        if (hi - lo < 1e-6f) lo -= 1.0f, hi += 1.0f;
-        auto y_of = [&](float v) { return bottom - (v - lo) / (hi - lo) * (bottom - top); };
+        auto y_of = [&](double v) {
+            const double y = hi - lo < 1e-6 ? 0.5 : (v - lo) / (hi - lo);
+            return bottom - static_cast<float>(y) * (bottom - top);
+        };
         float prev = y_of(vs[0]);
         for (int x = 0; x < width; ++x) {
             const float y = y_of(vs[static_cast<size_t>(x)]);
@@ -348,11 +349,13 @@ CineStrip cine_paint_track(const ex::CinematicTrackView& t, float from, float to
         float lo = 0.0f, hi = 1.0f;
         for (const auto& k : keys) lo = std::min(lo, k.value), hi = std::max(hi, k.value);
         auto y_of = [&](float v) { return bottom - (v - lo) / (hi - lo) * (bottom - top); };
-        float x0 = 0.0f, y = y_of(keys.front().value);
+        float x0 = 0.0f, y = y_of(ex::cinematic_flag_at(keys, from));
         for (size_t i = 0; i < keys.size(); ++i) {
-            const float x = std::clamp(x_of(keys[i].time, from, to, width), 0.0f, float(width));
+            if (keys[i].time <= from) continue;
+            if (keys[i].time > to) break;
+            const float x = x_of(keys[i].time, from, to, width);
             const float ny = y_of(keys[i].value);
-            if (i > 0) c.rect(x0, y - 0.75f, x, y + 0.75f, pal.flag);
+            c.rect(x0, y - 0.75f, x, y + 0.75f, pal.flag);
             c.rect(x - 0.75f, std::min(y, ny), x + 0.75f, std::max(y, ny) + 0.01f, pal.flag);
             x0 = x;
             y = ny;
@@ -364,11 +367,16 @@ CineStrip cine_paint_track(const ex::CinematicTrackView& t, float from, float to
     return std::move(c.s);
 }
 
-std::vector<CineTrackRow> cine_track_rows(const ex::CinematicGroupView& g) {
+std::vector<CineTrackRow> cine_track_rows(const ex::CinematicGroupView& g, int version, bool hide_empty) {
     std::vector<CineTrackRow> out;
+    const bool synchronized_light = g.lightCurves().has_value();
     for (size_t i = 0; i < g.track.size(); ++i) {
         const auto& t = g.track[i];
+        if (hide_empty && t.curveKey.empty() && t.flagKey.empty() && t.triggerKey.empty()) continue;
         CineTrackRow r;
+        const auto channel = ex::cinematic_channel(version, g.type, t.type, synchronized_light);
+        r.channel = std::string(channel.label);
+        if (r.channel != "unknown") r.channel += " (" + std::string(channel.confidence) + ")";
         r.track = static_cast<int>(i);
         r.name = cine_name(t.name);
         if (r.name.empty()) r.name = "track " + std::to_string(i + 1);
@@ -395,10 +403,56 @@ std::vector<CineTrackRow> cine_track_rows(const ex::CinematicGroupView& g) {
     return out;
 }
 
+std::vector<CineRecordRow> cine_record_rows(const ex::CinematicGroupView& g) {
+    std::vector<CineRecordRow> rows;
+    for (size_t i = 0; i < g.prop.size(); ++i) {
+        const auto& p = g.prop[i];
+        const auto id = "property " + std::to_string(i + 1) + " (type " + std::to_string(p.type) + ")";
+        rows.push_back({"Static " + id, "Value " + std::to_string(p.value), ""});
+        if (p.fileId) rows.push_back({"Reference from " + id, "File " + std::to_string(p.fileId), ""});
+    }
+    for (size_t i = 0; i < g.track.size(); ++i) {
+        const auto& t = g.track[i];
+        const auto id = "Track " + std::to_string(i + 1) + " (type " + std::to_string(t.type) + ")" + kDot;
+        for (const auto& k : t.curveKey)
+            rows.push_back({id + "Curve" + kDot + fmt("%.9g s", k.time), fmt("Value %.9g", k.value),
+                            fmt("In %.9g", k.inTangent) + kDot + fmt("Out %.9g", k.outTangent)});
+        for (const auto& k : t.flagKey)
+            rows.push_back({id + "Flag" + kDot + fmt("%.9g s", k.time), fmt("Value %.9g", k.value), ""});
+        for (const auto& k : t.triggerKey) {
+            std::string flags = "Flags", values = "Values";
+            for (auto f : k.flags) flags += " " + std::to_string(f);
+            for (float v : k.value) values += fmt(" %.9g", v);
+            rows.push_back({id + "Event" + kDot + fmt("%.9g s", k.time) + kDot + flags,
+                            "Token 1 " + std::to_string(k.token1) + kDot + "Token 2 " + std::to_string(k.token2),
+                            values});
+        }
+    }
+    return rows;
+}
+
+std::vector<CineRecordRow> cine_light_swatches(const ex::CinematicGroupView& g) {
+    const auto curves = g.lightCurves();
+    if (!curves) return {};
+    std::vector<CineRecordRow> rows;
+    for (size_t i = 0; i < curves->front().size(); ++i) {
+        uint32_t rgb = 0;
+        std::string values = "7 / 8 / 9";
+        for (const auto curve : *curves) {
+            const auto& k = curve[i];
+            rgb = (rgb << 8) | static_cast<uint32_t>(std::lround(k.value));
+            values += fmt("  %.9g", k.value);
+        }
+        rows.push_back({fmt("Light colour at %.9g s", curves->front()[i].time), values,
+                        "RGB component order uncertain", 0xFF000000u | rgb});
+    }
+    return rows;
+}
+
 std::string cine_group_detail(const ex::CinematicGroupView& g) {
     std::string s = cine_name(g.name);
     if (s.empty()) s = "group";
-    s += std::string(kDot) + cine_kind_label(g) + kDot + count(g.track.size(), "track", "tracks");
+    s += std::string(kDot) + cine_kind_label(g) + " (" + std::to_string(g.type) + ")" + kDot + count(g.track.size(), "track", "tracks");
     if (g.flags) s += std::string(kDot) + "flags " + hex(g.flags).replace(0, 1, "0x");
     if (!g.prop.empty()) s += std::string(kDot) + count(g.prop.size(), "property", "properties");
     return s;
@@ -421,11 +475,23 @@ std::vector<CineLineRow> cine_line_rows(const ex::CinematicView& v, const std::v
         r.voice = l.voiceId ? "voice " + std::to_string(l.voiceId) : std::string();
         r.playable = l.voiceId != 0;
         if (!l.inlineText.empty()) {
-            r.text = utf8(l.inlineText);
+            std::wstring line;
+            r.speaker = utf8(ex::cinematic_speaker(l.inlineText, &line));
+            r.text = utf8(line);
             r.text_known = true;
-        } else if (l.voiceId && voiceText) {
-            r.text = voiceText(l.voiceId);
-            r.text_known = !r.text.empty() && r.text[0] != '(';
+        }
+        // The voice record's text: the line when the scene has none, and the speaker
+        // when the scene's text does not name one.
+        if (l.voiceId && voiceText && (r.text.empty() || r.speaker.empty())) {
+            const std::string spoken = voiceText(l.voiceId);
+            const bool known = !spoken.empty() && spoken[0] != '(';
+            std::wstring line;
+            const std::string speaker = known ? utf8(ex::cinematic_speaker(wide(spoken), &line)) : std::string();
+            if (r.text.empty()) {
+                r.text = speaker.empty() ? spoken : utf8(line);
+                r.text_known = known;
+            }
+            if (r.speaker.empty()) r.speaker = speaker;
         }
         if (r.text.empty())
             r.text = l.voiceId ? "(no text in the scene; its voice line was not found)" : "(no text in the scene)";
@@ -438,8 +504,9 @@ std::vector<CineLineRow> cine_line_rows(const ex::CinematicView& v, const std::v
     return out;
 }
 
-std::string cine_dialogue_summary(const ex::CinematicView& v, size_t lines, size_t unplaced) {
+std::string cine_dialogue_summary(const ex::CinematicView& v, size_t lines, size_t unplaced, size_t named) {
     std::string s = count(lines, "line", "lines");
+    if (named) s += std::string(kDot) + std::to_string(named) + (named == 1 ? " names its speaker" : " name their speaker");
     s += std::string(kDot) + count(v.text.size(), "text resource", "text resources");
     if (unplaced) s += std::string(kDot) + std::to_string(unplaced) + " no trigger loads";
     return s;

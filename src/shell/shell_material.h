@@ -35,6 +35,8 @@ public:
     void entry_opened();
     void close();
     void index_changed();
+    /// The theme changed.
+    void apply_palette();
     /// The classic pane applied an entry: open it here if it is a material file.
     void entry_applied(uint32_t base);
     /// The loop is ending: stop the worker.
@@ -47,6 +49,7 @@ public:
     /// Shows shader @p index, clearing a filter that hides it.
     void open_shader(int index);
     void set_filter(const std::string& text);
+    void set_shape(cm::MaterialShape shape);
 
     // ---- state, for the tour ----
     const cm::MaterialState* state() const;
@@ -75,7 +78,7 @@ private:
 
     uint64_t serial_seen_ = ~0ull;
     std::shared_ptr<const cm::MaterialModels> models_seen_;
-    std::shared_ptr<const std::vector<uint8_t>> preview_seen_, cube_seen_;
+    std::shared_ptr<const std::vector<uint8_t>> picture_seen_;
     std::vector<cm::MaterialShaderRow> all_rows_;   ///< every shader's row
     std::vector<int> rows_;                         ///< the shaders the filter keeps
     std::string filter_;

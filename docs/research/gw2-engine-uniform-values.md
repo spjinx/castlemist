@@ -45,6 +45,14 @@ uniforms every material cbuffer expects; the component order is load-bearing.
   Calibrate against the game's own decoded light buffer (RT 6826, x4):
   **p1 0.32 / p50 0.98 / p90 1.06 / max 1.28** — a lit surface sits near 1.0 and the
   buffer never falls below ~0.32, so shadow sides keep material detail.
+- **`CharLightCurve` = (0, 0.5, 1, 0)**, engine global `chrltcr`: what the skin and hair
+  shaders make of a light level of 0, 0.5 and 1. In AMAT 16082 PS 29 (cb0[16]) the base
+  colour is multiplied by `curve(light) + 0.25 * h * h`, h = N.sun / 2 + 1/2. With the curve
+  at zero at most a quarter of the base colour is left, and the back light, whose colour
+  hardly depends on the base (`0.3 + 0.35 * tint`, times 1.5), makes the skin grey.
+  The value is the client's start value (2026-12-17 build, RVA 0xA6D424, constant at
+  0x1C11E60). A map's character lighting replaces it (RVA 0xC71693, 0xC71DB7), by default
+  with (0.5, 0.65, 1) or (0.62, 0.76, 1); cinematics start with (0, 0.5, 0.9) (RVA 0xA5A822).
 - **`LightCount` = 0** offline → no local point/spot lights, lit purely by the global
   env rig. **`WorldToShadowD` = 0** + a WHITE `gSs15` collapses the shadow chain to
   1.0 (fully lit), which is the right answer with no shadow-caster pass.

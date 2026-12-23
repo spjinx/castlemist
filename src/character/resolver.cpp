@@ -2,6 +2,7 @@
 
 #include <algorithm>
 
+#include "castlemist/format/composite.h"
 #include "castlemist/format/content_map.h"
 
 namespace castlemist::character {
@@ -35,6 +36,88 @@ std::optional<uint32_t> CmapAssetLookup::item_skin(uint32_t item_id) const {
 }
 
 uint64_t CmapAssetLookup::skin_token(uint32_t skin_id) const { return cmap::skin_token(skin_id); }
+
+std::vector<ManifestDye> CmapAssetLookup::back_dyes(uint32_t skin_id) const {
+    static const char* const kMaterials[] = {"cloth", "cloth", "leather", "metal", "fur"};
+    std::vector<ManifestDye> out;
+    for (const cmap::BackDye& d : cmap::back_dyes(skin_id)) {
+        ManifestDye m;
+        m.slot = static_cast<int>(d.slot);
+        m.color_id = d.color_id;
+        m.material = kMaterials[d.material < 5 ? d.material : 0];
+        m.shift = DyeShift{d.shift.brightness, d.shift.contrast, d.shift.hue, d.shift.saturation, d.shift.lightness};
+        out.push_back(std::move(m));
+    }
+    return out;
+}
+
+std::vector<uint32_t> CmapAssetLookup::outfit_skins(uint32_t outfit_id) const { return cmap::outfit_skins(outfit_id); }
+
+std::vector<cmap::SkinDye> CmapAssetLookup::outfit_dyes(uint32_t skin_id) const { return cmap::outfit_dyes(skin_id); }
+
+std::vector<ManifestPiece> outfit_pieces(uint32_t outfit_id, const composite::Composite& comp,
+                                         const std::string& race_gender, const AssetLookup& assets,
+                                         const std::string& name) {
+    static const char* const kMaterials[] = {"cloth", "leather", "metal", "fur"};
+    std::vector<ManifestPiece> out;
+    const composite::CompositeRace* race = comp.race(race_gender);
+    if (!race) return out;
+    for (uint32_t skin : assets.outfit_skins(outfit_id)) {
+        const uint64_t token = assets.skin_token(skin);
+        const composite::CompositeFileData* fd = token ? comp.piece(*race, token) : nullptr;
+        if (!fd || !fd->mesh_base) continue;   // two outfits name leggings no race has: their coats cover the legs
+        ManifestPiece p;
+        switch (fd->type) {
+        case 8: p.slot = "Boots"; break;
+        case 9: p.slot = "Coat"; break;
+        case 10: p.slot = "Gloves"; break;
+        case 11:
+        case 13: p.slot = "Helm"; break;   // 13: a crown or a mask that leaves the hair
+        case 12: p.slot = "Leggings"; break;
+        case 14: p.slot = "Shoulders"; break;
+        default: continue;
+        }
+        p.skin_id = skin;
+        p.skin_name = name.empty() ? "outfit_" + std::to_string(outfit_id) : name;
+        p.skin_type = "Armor";
+        p.skin_token = token;
+        p.file_ids = {fd->mesh_base};
+        p.status = PieceStatus::Ok;
+        for (const cmap::SkinDye& d : assets.outfit_dyes(skin)) {
+            if (d.slot >= 4 || !fd->mask_dye[d.slot]) continue;
+            const uint32_t material = (fd->dye_flags >> (2 * d.slot)) & 3u;
+            const cmap::ColorShift& s = d.shifts[material];
+            ManifestDye m;
+            m.slot = static_cast<int>(d.slot);
+            m.color_id = d.color_id;
+            m.material = kMaterials[material];
+            m.shift = DyeShift{s.brightness, s.contrast, s.hue, s.saturation, s.lightness};
+            p.dyes.push_back(std::move(m));
+        }
+        out.push_back(std::move(p));
+    }
+    std::stable_partition(out.begin(), out.end(), [](const ManifestPiece& p) { return p.slot == "Coat"; });
+    if (!out.empty() && out.front().slot != "Coat") out.clear();
+    return out;
+}
+
+void wear_outfit(CharacterManifest& manifest, const std::vector<ManifestPiece>& outfit, bool helm) {
+    if (outfit.empty()) return;
+    static const std::string_view kUnder[] = {"Coat", "Helm", "Shoulders", "Gloves", "Leggings", "Boots"};
+    std::erase_if(manifest.pieces, [](const ManifestPiece& p) {
+        return std::find(std::begin(kUnder), std::end(kUnder), p.slot) != std::end(kUnder);
+    });
+    for (const ManifestPiece& p : outfit)
+        if (helm || p.slot != "Helm") manifest.pieces.push_back(p);
+}
+
+void add_back_dyes(ManifestPiece& piece, const AssetLookup& assets) {
+    if (piece.slot == "Backpack" && piece.skin_id && piece.dyes.empty()) piece.dyes = assets.back_dyes(piece.skin_id);
+}
+
+void add_back_dyes(CharacterManifest& manifest, const AssetLookup& assets) {
+    for (ManifestPiece& p : manifest.pieces) add_back_dyes(p, assets);
+}
 
 namespace {
 
@@ -72,7 +155,8 @@ std::vector<uint32_t> collect_skin_ids(const EquipmentTab& tab, const std::map<u
     return sorted_unique(std::move(ids));
 }
 
-std::vector<uint32_t> collect_color_ids(const EquipmentTab& tab, const std::map<uint32_t, ApiSkin>& skins) {
+std::vector<uint32_t> collect_color_ids(const EquipmentTab& tab, const std::map<uint32_t, ApiSkin>& skins,
+                                        const AssetLookup* assets) {
     std::vector<uint32_t> ids;
     for (const EquipmentEntry& e : tab.equipment)
         for (const auto& d : e.dyes) if (d) ids.push_back(*d);
@@ -82,6 +166,8 @@ std::vector<uint32_t> collect_color_ids(const EquipmentTab& tab, const std::map<
     for (const auto& [id, s] : skins) {
         add_slots(s.dye_default);
         for (const auto& [k, slots] : s.dye_overrides) add_slots(slots);
+        if (assets)
+            for (const ManifestDye& d : assets->back_dyes(id)) ids.push_back(d.color_id);
     }
     return sorted_unique(std::move(ids));
 }
@@ -118,6 +204,7 @@ CharacterManifest resolve_character(const CharacterCore& core, const EquipmentTa
             p.file_ids = assets.skin_assets(p.skin_id);
             p.status = p.file_ids.empty() ? PieceStatus::Unresolved : PieceStatus::Ok;
         }
+        std::vector<ManifestDye> dyes;
         if (auto sit = skins.find(p.skin_id); sit != skins.end()) {
             const ApiSkin& s = sit->second;
             p.skin_name = s.name;
@@ -128,19 +215,29 @@ CharacterManifest resolve_character(const CharacterCore& core, const EquipmentTa
                 if (!slots[i]) continue;
                 ManifestDye d;
                 d.slot = static_cast<int>(i);
-                d.color_id = i < e.dyes.size() && e.dyes[i] ? *e.dyes[i] : slots[i]->color_id;
+                d.color_id = slots[i]->color_id;
                 d.material = slots[i]->material;
-                if (auto cit = colors.find(d.color_id); cit != colors.end()) {
-                    d.color_name = cit->second.name;
-                    if (auto shit = cit->second.shift.find(d.material); shit != cit->second.shift.end())
-                        d.shift = shit->second;
-                    if (auto rit = cit->second.rgb.find(d.material); rit != cit->second.rgb.end()) {
-                        d.rgb = rit->second;
-                        d.known = true;
-                    }
-                }
-                p.dyes.push_back(std::move(d));
+                dyes.push_back(std::move(d));
             }
+        }
+        // The API lists no dye slots for backs, and not every skin; the dat has them.
+        if (dyes.empty() && e.slot == "Backpack") dyes = assets.back_dyes(p.skin_id);
+        for (ManifestDye& d : dyes) {
+            const size_t i = static_cast<size_t>(d.slot);
+            if (i < e.dyes.size() && e.dyes[i] && *e.dyes[i] != d.color_id) {
+                d.color_id = *e.dyes[i];
+                d.shift.reset();   // the default colour's
+            }
+            if (auto cit = colors.find(d.color_id); cit != colors.end()) {
+                d.color_name = cit->second.name;
+                if (auto shit = cit->second.shift.find(d.material); shit != cit->second.shift.end())
+                    d.shift = shit->second;
+                if (auto rit = cit->second.rgb.find(d.material); rit != cit->second.rgb.end()) {
+                    d.rgb = rit->second;
+                    d.known = true;
+                }
+            }
+            p.dyes.push_back(std::move(d));
         }
         m.pieces.push_back(std::move(p));
     }

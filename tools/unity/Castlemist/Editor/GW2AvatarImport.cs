@@ -1,7 +1,10 @@
 // castlemist avatar import (G2-T3): the avatar .fbx as a Unity humanoid, mapped from its
 // manifest ("<name>.avatar.json", character-vrchat) instead of Unity's auto-mapper.
 // Castlemist > Avatar > Import Humanoid from Manifest (selected avatar .fbx); GW2Animator.Build
-// runs it first when the manifest is there.
+// runs it first when the manifest is there. A plain model export with a humanoid rig carries
+// the same manifest ("kind": "model"): Castlemist > Make Humanoid (GW2ModelHumanoid) applies it,
+// and such a model also gets a T-pose worked out from its rest pose (LevelArms) and its clips a
+// mask that keeps the bones outside the human body moving (GW2ModelHumanoid.HumanoidClips).
 //
 //   - Rig: Animation Type Humanoid, Avatar Definition "Create From This Model", no auto-mapping.
 //   - HumanDescription.human: one HumanBone per manifest entry (AvatarHumanoidMap). Jaw is mapped
@@ -13,12 +16,13 @@
 //     the root "<model>(Clone)", each with its parent's name, and skeletonHasParents set. Which
 //     pose it carries: AvatarHumanoidMap.ChoosePose (a Configure Avatar pose is kept while the
 //     file's rest pose is unchanged; the file pose otherwise). The file pose's key goes in the
-//     importer's userData ("castlemist-humanoid-pose:<key>"), other userData kept.
+//     importer's userData ("castlemist-humanoid-pose:<key>"), other userData kept. For a plain
+//     model the file pose is written with its arms turned level; the key stays the file's.
 //   - Before writing anything, the proposed description is built into an Avatar on that instance
 //     (AvatarBuilder.BuildHumanAvatar); a rejected one stops here, the importer untouched.
 //   - Then the settings are written and reimported. If Unity's Avatar is still not the mapped
 //     humanoid, the previous settings (animation type, avatar setup, source avatar, description,
-//     auto-mapping, userData) are written back and reimported (R14-F02), and the error says why
+//     auto-mapping, clips, userData) are written back and reimported (R14-F02), and the error says why
 //     and whether the restore held.
 //   - Idempotent: when the importer already holds all of this, nothing is written or reimported.
 //   - Fails loudly (AvatarImportException, logged as an error) naming the bone or the cause.
@@ -40,13 +44,15 @@ namespace Castlemist.Avatar
 {
     public static class GW2AvatarImport
     {
-        [MenuItem("Castlemist/Avatar/Import Humanoid from Manifest (selected avatar .fbx)")]
-        static void Menu()
+        /// The selected .fbx, for the Avatar package's menu item (GW2AvatarImportMenu). The code
+        /// lives here, in the base package, so a plain model with a human rig can become a Humanoid
+        /// without the Avatar package or the VRChat SDK (GW2ModelHumanoid).
+        public static void ApplyToSelection()
         {
             string path = Selection.activeObject != null ? AssetDatabase.GetAssetPath(Selection.activeObject) : null;
             if (string.IsNullOrEmpty(path) || !path.EndsWith(".fbx", StringComparison.OrdinalIgnoreCase))
             {
-                Debug.LogError("CASTLEMIST gw2 humanoid: select an avatar .fbx exported with character-vrchat (its .avatar.json beside it)");
+                Debug.LogError("CASTLEMIST gw2 humanoid: select an .fbx that has its .avatar.json beside it (a Character Ripper avatar, or a model with a humanoid rig)");
                 return;
             }
             try { Debug.Log("CASTLEMIST " + Apply(path)); }
@@ -70,7 +76,9 @@ namespace Castlemist.Avatar
             if (imp == null) throw new AvatarImportException("not a model: " + fbxPath);
             string manifestPath = AvatarHumanoidMap.ManifestPath(fbxPath);
             if (!File.Exists(manifestPath)) throw new AvatarImportException("no avatar manifest " + manifestPath);
-            List<HumanoidBone> map = AvatarHumanoidMap.FromManifest(File.ReadAllText(manifestPath));
+            string manifestText = File.ReadAllText(manifestPath);
+            bool plainModel = AvatarHumanoidMap.IsModelManifest(manifestText);
+            List<HumanoidBone> map = AvatarHumanoidMap.FromManifest(manifestText);
             foreach (HumanoidBone b in map)
                 if (Array.IndexOf(HumanTrait.BoneName, b.HumanName) < 0)
                     throw new AvatarImportException("humanoid bone '" + b.Human + "': Unity has no human bone '" + b.HumanName + "'");
@@ -94,7 +102,8 @@ namespace Castlemist.Avatar
                 }
                 Transform[] transforms = inst.GetComponentsInChildren<Transform>(true);
                 AvatarHumanoidMap.CheckBones(map, transforms.Select(t => t.name));
-                List<SkeletonEntry> file = transforms.Select(t => Entry(t, t == inst.transform ? "" : t.parent.name)).ToList();
+                List<SkeletonEntry> Read() => transforms.Select(t => Entry(t, t == inst.transform ? "" : t.parent.name)).ToList();
+                List<SkeletonEntry> file = Read();
 
                 HumanDescription before = imp.humanDescription;
                 bool neverHuman = before.human == null || before.human.Length == 0;
@@ -103,9 +112,16 @@ namespace Castlemist.Avatar
                 List<SkeletonEntry> stored = (before.skeleton ?? new SkeletonBone[0]).Select(s => Entry(s)).ToList();
                 string fileKey = AvatarHumanoidMap.PoseKey(file);
                 string hips = map.First(b => b.Human == "Hips").Bone;
-                PoseSource source = AvatarHumanoidMap.ChoosePose(stored, file, AvatarHumanoidMap.ReadPoseTag(imp.userData), hips, out string poseWhy);
+                // A plain model that never held a mapping has no pose of the owner's to keep.
+                PoseSource source = AvatarHumanoidMap.ChoosePose(plainModel && neverHuman ? null : stored, file,
+                                                                 AvatarHumanoidMap.ReadPoseTag(imp.userData), hips, out string poseWhy);
                 List<SkeletonEntry> pose = AvatarHumanoidMap.PoseFor(source, stored, file);
                 notes.Add(poseWhy);
+                if (plainModel && source == PoseSource.File && LevelArms(inst, map))
+                {
+                    pose = Read();
+                    notes.Add("arms turned level for the T-pose");
+                }
 
                 // The bones, with the limits kept for unchanged pairs.
                 List<HumanLimit> limits = AvatarHumanoidMap.KeepLimits(
@@ -127,18 +143,25 @@ namespace Castlemist.Avatar
                     notes.Add("twist and stretch set to Unity's defaults (no previous mapping)");
                 }
                 string wantUserData = AvatarHumanoidMap.WritePoseTag(imp.userData, fileKey);
+                ModelImporterClipAnimation[] clips = null;
+                if (plainModel)
+                {
+                    List<string> paths = transforms.Select(t => AnimationUtility.CalculateTransformPath(t, inst.transform)).ToList();
+                    clips = GW2ModelHumanoid.HumanoidClips(imp, paths);
+                    wantUserData = AvatarHumanoidMap.WriteTag(wantUserData, AvatarHumanoidMap.MaskTag, AvatarHumanoidMap.PathsKey(paths));
+                }
 
                 bool changed = imp.animationType != ModelImporterAnimationType.Human ||
                                imp.avatarSetup != ModelImporterAvatarSetup.CreateFromThisModel ||
                                imp.autoGenerateAvatarMappingIfUnspecified ||
-                               (imp.userData ?? "") != wantUserData ||
+                               (imp.userData ?? "") != wantUserData || clips != null ||
                                !SameDescription(before, want);
 
                 if (changed)
                 {
                     if (source == PoseSource.File) notes.AddRange(PoseWarnings(inst, map));
                     Preflight(inst, want);
-                    Commit(fbxPath, imp, map, want, wantUserData);
+                    Commit(fbxPath, imp, map, want, wantUserData, clips);
                 }
                 else
                 {
@@ -149,7 +172,8 @@ namespace Castlemist.Avatar
                 HumanoidBone jaw = map.FirstOrDefault(b => b.Human == "Jaw");
                 return "gw2 humanoid: " + fbxPath + " " + map.Count + " bones from " + Path.GetFileName(manifestPath) +
                        (jaw != null ? " (Jaw -> " + jaw.Bone + ")" : " (no Jaw)") +
-                       (changed ? ", reimported; " + string.Join("; ", notes) : ", unchanged");
+                       (changed ? ", reimported; " + string.Join("; ", notes) : ", unchanged") +
+                       (plainModel ? ". " + GW2ModelHumanoid.WhatIsLost(AvatarHumanoidMap.HeldStill(file, map)) : "");
             }
             finally { EditorSceneManager.ClosePreviewScene(scene); }
         }
@@ -172,7 +196,9 @@ namespace Castlemist.Avatar
         }
 
         // Writes, reimports and checks; on a failed check writes the previous settings back.
-        static void Commit(string fbxPath, ModelImporter imp, List<HumanoidBone> map, HumanDescription want, string wantUserData)
+        // `clips` null: the clip list stays as it is.
+        static void Commit(string fbxPath, ModelImporter imp, List<HumanoidBone> map, HumanDescription want, string wantUserData,
+                           ModelImporterClipAnimation[] clips)
         {
             var was = new Snapshot(imp);
             string cause;
@@ -182,6 +208,7 @@ namespace Castlemist.Avatar
                 imp.avatarSetup = ModelImporterAvatarSetup.CreateFromThisModel;
                 imp.autoGenerateAvatarMappingIfUnspecified = false;
                 imp.humanDescription = want;
+                if (clips != null) imp.clipAnimations = clips;
                 imp.userData = wantUserData;
                 imp.SaveAndReimport();
                 cause = Check(fbxPath, map, want, true);
@@ -225,6 +252,40 @@ namespace Castlemist.Avatar
             return null;
         }
 
+        // Turns both arms of the instance level and straight out to the side, as a T-pose holds
+        // them. Only the upper and lower arm turn; the hands and all else follow. False when no arm
+        // moved (a bone is missing, or the arms are level already).
+        static bool LevelArms(GameObject inst, List<HumanoidBone> map)
+        {
+            var byName = new Dictionary<string, Transform>();
+            foreach (Transform t in inst.GetComponentsInChildren<Transform>(true)) byName[t.name] = t;
+            Transform Find(string human)
+            {
+                HumanoidBone b = map.FirstOrDefault(m => m.Human == human);
+                return b != null && byName.TryGetValue(b.Bone, out Transform t) ? t : null;
+            }
+            Transform left = Find("LeftUpperArm"), right = Find("RightUpperArm");
+            if (left == null || right == null) return false;
+            Vector3 side = Vector3.ProjectOnPlane(left.position - right.position, Vector3.up);
+            if (side.sqrMagnitude < 1e-10f) return false;
+            side.Normalize();
+            bool moved = false;
+            foreach (string s in new[] { "Left", "Right" })
+            {
+                Vector3 outward = s == "Left" ? side : -side;
+                Transform up = Find(s + "UpperArm"), low = Find(s + "LowerArm"), hand = Find(s + "Hand");
+                foreach ((Transform from, Transform to) in new[] { (up, low), (low, hand) })
+                {
+                    if (from == null || to == null) continue;
+                    Vector3 d = to.position - from.position;
+                    if (d.sqrMagnitude < 1e-10f || Vector3.Angle(d, outward) < 0.5f) continue;
+                    from.rotation = Quaternion.FromToRotation(d, outward) * from.rotation;
+                    moved = true;
+                }
+            }
+            return moved;
+        }
+
         // A file pose that is not a T-pose: the arms far from level. Unity builds the Avatar
         // anyway, but retargeted clips then hold the arms off; Configure Avatar > Pose > Enforce
         // T-Pose fixes it, and the next apply keeps that pose (ChoosePose rule 3/5).
@@ -261,6 +322,7 @@ namespace Castlemist.Avatar
             readonly UnityEngine.Avatar sourceAvatar;
             readonly HumanDescription description;
             readonly bool autoMapping;
+            readonly ModelImporterClipAnimation[] clips;
             readonly string userData;
 
             public Snapshot(ModelImporter imp)
@@ -270,6 +332,7 @@ namespace Castlemist.Avatar
                 sourceAvatar = imp.sourceAvatar;
                 description = imp.humanDescription;
                 autoMapping = imp.autoGenerateAvatarMappingIfUnspecified;
+                clips = imp.clipAnimations;
                 userData = imp.userData;
             }
 
@@ -285,6 +348,7 @@ namespace Castlemist.Avatar
                     if (avatarSetup == ModelImporterAvatarSetup.CopyFromOther) imp.sourceAvatar = sourceAvatar;
                     imp.humanDescription = description;
                     imp.autoGenerateAvatarMappingIfUnspecified = autoMapping;
+                    imp.clipAnimations = clips;
                     imp.userData = userData;
                     imp.SaveAndReimport();
 
@@ -295,6 +359,7 @@ namespace Castlemist.Avatar
                     if (imp.avatarSetup != avatarSetup) bad.Add("avatar setup " + imp.avatarSetup);
                     if (avatarSetup == ModelImporterAvatarSetup.CopyFromOther && imp.sourceAvatar != sourceAvatar) bad.Add("source avatar");
                     if (imp.autoGenerateAvatarMappingIfUnspecified != autoMapping) bad.Add("auto-mapping");
+                    if (imp.clipAnimations.Length != clips.Length) bad.Add("clips");
                     if ((imp.userData ?? "") != (userData ?? "")) bad.Add("userData");
                     if (!SameDescription(imp.humanDescription, description)) bad.Add("human description");
                     return bad.Count == 0 ? null : "still differs: " + string.Join(", ", bad);

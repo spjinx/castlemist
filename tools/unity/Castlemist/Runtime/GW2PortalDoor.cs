@@ -88,7 +88,7 @@ namespace Castlemist
             state = 0;
             if (portal != null) portal.SetActive(false);
             SetBlockers(false);
-            if (animator != null && animator.isActiveAndEnabled)
+            if (animator != null && animator.enabled && animator.gameObject.activeInHierarchy)   // SDK 3.9.0 does not know isActiveAndEnabled
             {
                 animator.SetBool("Open", false);
                 animator.SetBool("Present", false);

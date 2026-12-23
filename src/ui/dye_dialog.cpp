@@ -8,6 +8,7 @@
 ///        start as authored and set the shader's hsmnt* uniforms instead.
 
 #include "detail/app_state.h"
+#include "detail/dye_list.h"
 #include "detail/popup_host.h"
 
 #include <algorithm>
@@ -75,32 +76,9 @@ const cm::PaletteColor* find_dye(uint32_t id) {
     return nullptr;
 }
 
-// Greys first (dark to light), then by hue in 15-degree bands, dark to light
-// within a band: neighbours in the grid look alike.
 void sort_dyes() {
-    g_dy->all.clear();
     const cm::Palette* p = rp::dye_palette();
-    if (!p) return;
-    struct Key { int band; float light; const cm::PaletteColor* c; };
-    std::vector<Key> keys;
-    for (const cm::PaletteColor& c : p->colors) {
-        const auto rgb = rp::dye_swatch(*p, c, 0);
-        const float r = rgb[0] / 255.0f, g = rgb[1] / 255.0f, b = rgb[2] / 255.0f;
-        const float mx = std::max({r, g, b}), mn = std::min({r, g, b}), l = (mx + mn) / 2;
-        const float d = mx - mn;
-        int band = -1;  // grey
-        if (d > 0.06f) {
-            float h = mx == r ? std::fmod((g - b) / d, 6.0f) : mx == g ? (b - r) / d + 2 : (r - g) / d + 4;
-            h *= 60.0f;
-            if (h < 0) h += 360.0f;
-            band = static_cast<int>(h / 15.0f);
-        }
-        keys.push_back({band, l, &c});
-    }
-    std::stable_sort(keys.begin(), keys.end(), [](const Key& a, const Key& b) {
-        return a.band != b.band ? a.band < b.band : a.light < b.light;
-    });
-    for (const Key& k : keys) g_dy->all.push_back(k.c);
+    g_dy->all = p ? dyes_by_colour(*p) : std::vector<const cm::PaletteColor*>{};
 }
 
 void filter_dyes() {

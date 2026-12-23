@@ -466,6 +466,17 @@ CM_TEST(lod_view, level_stats) {
     CHECK_FALSE(lod_view_levels_identical(lod_view_level_stats(ModelPreview{})));
 }
 
+// The numbers the Inspect panel shows.
+CM_TEST(lod_view, vertices_are_counted_once_and_uv_sets_by_the_format) {
+    CHECK_EQ(lod_view_set_vertices({0, 1, 2, 2, 1, 3}, 10), 4);
+    CHECK_EQ(lod_view_set_vertices({0, 1, 99}, 3), 2);   // an index past the end draws nothing
+    CHECK_EQ(lod_view_set_vertices({}, 3), 0);
+    CHECK_EQ(mesh_uv_sets(0), 0);
+    CHECK_EQ(mesh_uv_sets(0x00000100u), 1);
+    CHECK_EQ(mesh_uv_sets(0x00030007u), 2);
+    CHECK_EQ(mesh_uv_sets(0x00020100u), 2);
+}
+
 // Side by side, particles and file-driven cloth go on the middle copy (owner's call: where the
 // eye goes); of an even row, the left middle one, the more detailed level.
 CM_TEST(lod_view, overlays_go_on_the_middle_copy) {

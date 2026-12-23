@@ -12,7 +12,11 @@ Every creature and NPC in the game's data.
 
 - **Fetch names (GW2 API)** names the minipets.
 - **Open model** shows the NPC in the main window.
-- **Export...** saves the NPC as a `.glb`.
+- **Export...** saves the NPC as a `.glb`. If it wears armor, the file also
+  has [the body under it](character-ripper.md#the-body-under-the-armor).
+- Tick **Hide body under armor** to leave out the body parts that armor covers.
+  It is off at the start. It works for both exports.
+  The picture always looks like the game: the file has more than you see.
 - **Export to Unity...** puts it in your Unity project's
   `Castlemist_Exports/NPCs`. See [Exporting](../exports.md#export-to-unity-project).
 

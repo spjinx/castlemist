@@ -21,7 +21,7 @@ FetchResult fetch_character(Gw2Api& api, const std::string& name, std::optional<
 
     auto items = api.items(collect_item_ids(*chosen));
     auto skins = api.skins(collect_skin_ids(*chosen, items, assets));
-    auto colors = api.colors(collect_color_ids(*chosen, skins));
+    auto colors = api.colors(collect_color_ids(*chosen, skins, &assets));
     r.manifest = resolve_character(core, *chosen, items, skins, colors, assets);
     return r;
 }

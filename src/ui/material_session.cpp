@@ -147,6 +147,7 @@ void reapply_all() {
         m->gameMaterials = s.authored;
         apply_material_edits(*m, nullptr);
         castlemist::render::refresh_model_materials(*m);
+        update_cutoff_state();   // another shader may cut, or not
         castlemist::texpanel::set_model(g_app->hwnd_tex_info, m);
         invalidate_views();
     }

@@ -122,10 +122,14 @@ Open:
 - Before dyeing, the Springer's mane/stripes read **red** in Full mode but
   **dark teal** in Shader and Game 1:1 with identity rows. Both game paths
   agree, so the reconstruction is the odd one out; not chased.
-- Outfits: the outfit content object (type 51) references only its icon. In
-  game they composite into the character atlas like armor, so their meshes
-  should go through `build_armor_preview`, but no outfit model has been opened
-  to confirm it.
+- Outfits are armor pieces in the character atlas (confirmed 2026-12-22, see
+  [gw2-armor-skins-and-dyes.md](gw2-armor-skins-and-dyes.md)).
+
+Back items (2026-12-21): `apply_manifest_dyes()` does the same with the dyes in the
+character's manifest, for the preview, every export and Game 1:1. A baked material
+carries the constant `dyebaked` = 1 (glTF extra `gw2_dyebaked`), and
+`castlemist_bodyfit.py` then leaves its dye mask alone: `--back-dyes` has no
+effect on it. Pick the dyes in the manifest.
 
 ## Toward swapping materials, shaders and material elements in a UI
 

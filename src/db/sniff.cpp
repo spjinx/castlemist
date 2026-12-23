@@ -97,14 +97,14 @@ bool is_layer3_audio(const Bytes& b, size_t at) {
 /// syncsafe size, a v2.4 footer counted) that ends inside the payload.
 bool is_mp3(const Bytes& b) {
     if (!b.eq(0, "ID3", 3)) return is_layer3_audio(b, 0);
-    if (!b.has(0, 10) || b.d[3] < 2 || b.d[3] > 4 || b.d[4] == 0xFF) return false;
-    size_t tag = 0;
-    for (int i = 6; i < 10; ++i) {
-        if (b.d[i] & 0x80) return false;
-        tag = (tag << 7) | b.d[i];
-    }
-    tag += 10 + ((b.d[3] == 4 && (b.d[5] & 0x10)) ? 10 : 0);
-    return b.has(0, tag) && is_layer3_audio(b, tag);
+    const size_t tag = castlemist::audio::detail::id3Size(b.d.data(), b.size());
+    if (!tag || tag == b.size()) return false;
+    if (is_layer3_audio(b, tag)) return true;
+    // An ID3 tag may precede a PF ASND instead of the frames themselves.
+    // Require a complete embedded Layer III stream, never just the tag or magic.
+    castlemist::audio::AsndInfo sound;
+    return castlemist::audio::parseAsnd(b.d.data() + tag, b.size() - tag, sound) &&
+           sound.whole() && sound.codec == castlemist::audio::CODEC_MP3;
 }
 
 /// WOFF / WOFF2: "wOFF" / "wOF2", and the header's total length is the payload's.
@@ -264,6 +264,27 @@ Sniff sniff_payload(std::span<const uint8_t> d) {
     if (is_v8_snapshot(b)) return {"v8", ""};
     if (is_utf8_text(b)) return {"text", ""};
     return {"binary", ""};
+}
+
+std::string payload_magic(std::span<const uint8_t> d) {
+    return d.size() >= 4 ? fourcc(Bytes{d}, 0) : std::string();
+}
+
+std::vector<PayloadChunk> payload_chunks(std::span<const uint8_t> d) {
+    std::vector<PayloadChunk> out;
+    if (d.size() < 12) return out;
+    const Bytes b{d};
+    size_t pos = b.u16le(6);  // headerSize
+    int guard = 0;
+    while (pos + 8 <= d.size() && guard++ < 4096) {
+        const uint32_t chunk_size = b.u32le(pos + 4);
+        // The chunk's data starts after the 8-byte header; its first field is the version.
+        out.push_back({fourcc(b, pos), chunk_size, static_cast<int>(b.u16le(pos + 8))});
+        const size_t next = pos + 8 + chunk_size;
+        if (next <= pos) break;
+        pos = next;
+    }
+    return out;
 }
 
 } // namespace castlemist::db

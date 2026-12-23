@@ -1643,6 +1643,44 @@ namespace Castlemist.Tests
                 Check(order.SequenceEqual(order.OrderBy(i => i)), "enum order");
                 Castlemist.Avatar.AvatarHumanoidMap.CheckBones(map, AvatarTransforms());
             });
+            // A plain model export's manifest says "kind": "model"; an avatar's has no kind.
+            Run("avatar.model_manifest_kind", () =>
+            {
+                Check(!Castlemist.Avatar.AvatarHumanoidMap.IsModelManifest(AvatarManifest(null)), "an avatar manifest is no model manifest");
+                Check(Castlemist.Avatar.AvatarHumanoidMap.IsModelManifest(
+                    "{\"format\":\"castlemist-avatar\",\"manifestVersion\":1,\"kind\":\"model\",\"humanoid\":{},\"joints\":[]}"), "kind model");
+                Check(!Castlemist.Avatar.AvatarHumanoidMap.IsModelManifest("{\"format\":\"other\",\"kind\":\"model\"}"), "another format");
+                Check(!Castlemist.Avatar.AvatarHumanoidMap.IsModelManifest("not json"), "not JSON");
+                Check(!Castlemist.Avatar.AvatarHumanoidMap.IsModelManifest("[1]"), "not an object");
+                // A model manifest maps bones that keep their GW2 names.
+                var map = Castlemist.Avatar.AvatarHumanoidMap.FromManifest(
+                    "{\"format\":\"castlemist-avatar\",\"manifestVersion\":1,\"kind\":\"model\",\"humanoid\":{" +
+                    string.Join(",", Castlemist.Avatar.AvatarHumanoidMap.Required.Select(r => "\"" + r + "\":\"bone:" + r + "\"")) + "},\"joints\":[" +
+                    string.Join(",", Castlemist.Avatar.AvatarHumanoidMap.Required.Select(r => "{\"original\":\"bone:" + r + "\",\"to\":\"bone:" + r + "\"}")) + "]}");
+                Check(map.Count == 15 && map[0].Bone == "bone:Hips", "bones keep their GW2 names");
+            });
+            // The bones a Humanoid holds still: unmapped, between two mapped ones.
+            Run("avatar.humanoid_held_still", () =>
+            {
+                Func<string, string, Castlemist.Avatar.SkeletonEntry> e = (n, p) => new Castlemist.Avatar.SkeletonEntry { Name = n, Parent = p };
+                var pose = new List<Castlemist.Avatar.SkeletonEntry>
+                    { e("M(Clone)", ""), e("root", "M(Clone)"), e("COG", "root"), e("Pelvis", "COG"), e("HipL", "Pelvis"), e("Tail01", "Pelvis"),
+                      e("Cloth", "HipL"), e("Spine01", "COG"), e("Spine02", "Spine01"), e("Mid", "Spine02"), e("Spine03", "Mid"), e("Hair", "Spine03") };
+                var map = new[] { "COG", "HipL", "Spine01", "Spine03" }.Select(b => new Castlemist.Avatar.HumanoidBone { Bone = b }).ToList();
+                Check(string.Join(" ", Castlemist.Avatar.AvatarHumanoidMap.HeldStill(pose, map)) == "Pelvis Spine02 Mid", "held still");
+                Check(Castlemist.Avatar.AvatarHumanoidMap.HeldStill(pose.Take(3).ToList(), map.Take(1)).Count == 0, "nothing above the hips");
+            });
+            Run("avatar.humanoid_userdata_tags", () =>
+            {
+                const string mask = Castlemist.Avatar.AvatarHumanoidMap.MaskTag;
+                string ud = Castlemist.Avatar.AvatarHumanoidMap.WriteTag(Castlemist.Avatar.AvatarHumanoidMap.WritePoseTag("mine", "p1"), mask, "m1");
+                Check(Castlemist.Avatar.AvatarHumanoidMap.ReadPoseTag(ud) == "p1" && Castlemist.Avatar.AvatarHumanoidMap.ReadTag(ud, mask) == "m1", ud);
+                ud = Castlemist.Avatar.AvatarHumanoidMap.WriteTag(ud, mask, "m2");
+                Check(ud == "mine " + Castlemist.Avatar.AvatarHumanoidMap.PoseTag + "p1 " + mask + "m2", ud);
+                string a = Castlemist.Avatar.AvatarHumanoidMap.PathsKey(new[] { "", "a", "a/b" });
+                Check(a == Castlemist.Avatar.AvatarHumanoidMap.PathsKey(new[] { "a/b", "", "a" }), "order does not matter");
+                Check(a != Castlemist.Avatar.AvatarHumanoidMap.PathsKey(new[] { "", "a", "a/c" }), "another bone");
+            });
             Run("avatar.humanoid_trait_names", () =>
             {
                 Check(Castlemist.Avatar.AvatarHumanoidMap.TraitName("LeftIndexIntermediate") == "Left Index Intermediate", "index");

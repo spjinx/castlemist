@@ -391,6 +391,81 @@ CM_TEST(export, physique_scales_a_bones_vertices_and_mirrors_its_twin) {
     CHECK(std::fabs(m.meshes[0].vertices[0].px - 1.0f) < 1e-4f);
 }
 
+// The body type as a change per joint (body_shape, for a view that skins on the GPU) puts a skinned
+// point where apply_physique puts it.
+CM_TEST(export, body_shape_moves_points_as_the_physique_does) {
+    ModelPreview m;
+    const float at[3][3] = {{0, 0, 0}, {2, 1, 0}, {5, 1, 0}};   // model space; a chain
+    const char* names[] = {"bone:COGSkel", "bone:ClavicleL", "bone:UpperArmL"};
+    for (int i = 0; i < 3; ++i) {
+        ModelJoint j;
+        j.name = names[i];
+        j.parent = i - 1;
+        for (int k = 0; k < 3; ++k) j.pos[k] = at[i][k] - (i ? at[i - 1][k] : 0.0f);
+        for (int k = 0; k < 16; ++k) j.invWorld[k] = k % 5 == 0 ? 1.0f : 0.0f;
+        for (int k = 0; k < 3; ++k) j.invWorld[12 + k] = -at[i][k];
+        m.joints.push_back(j);
+    }
+    castlemist::composite::BoneScalePreset preset;
+    castlemist::composite::BoneScaleGroup g;
+    g.weight = 0.5f;
+    castlemist::composite::BoneScaleSub sub;
+    sub.bone = castlemist::model::tokenizeBoneName("bone:ClavicleL");
+    sub.flag = 1;
+    sub.max = 1;
+    sub.min = -1;
+    sub.values[0] = 20.0f;   // turned, scaled and moved
+    sub.values[4] = 1.0f;
+    sub.values[6] = 0.5f;
+    g.subs.push_back(sub);
+    preset.groups.push_back(g);
+    const std::vector<JointShape> shape = body_shape(m, &preset, {});
+    CHECK_EQ(shape.size(), size_t{3});
+    CHECK(body_shape(m, nullptr, {}).empty());
+
+    ModelPreview shaped = m;
+    ModelMeshCPU mesh;
+    mesh.hasSkin = true;
+    for (uint32_t b = 0; b < 3; ++b) {
+        GVertex v{};
+        v.px = at[b][0] + 1;
+        v.py = at[b][1] + 2;
+        v.pz = at[b][2] + 3;
+        v.bidx[0] = b;
+        v.bwt[0] = 1.0f;
+        mesh.vertices.push_back(v);
+    }
+    shaped.meshes.push_back(mesh);
+    CHECK(apply_physique(shaped, preset) > 0);
+
+    using M = std::array<float, 16>;
+    const auto mul = [](const M& a, const M& b) {
+        M r{};
+        for (int i = 0; i < 4; ++i)
+            for (int c = 0; c < 4; ++c)
+                for (int k = 0; k < 4; ++k) r[i * 4 + c] += a[i * 4 + k] * b[k * 4 + c];
+        return r;
+    };
+    M parent{1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
+    float moved = 0;
+    for (size_t b = 0; b < 3; ++b) {
+        CHECK(shape[b].joint == names[b]);
+        M place{1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, m.joints[b].pos[0], m.joints[b].pos[1], m.joints[b].pos[2], 1};
+        parent = mul(mul(shape[b].local, place), parent);   // the renderer's pose
+        const M all = mul(shape[b].skin, parent);           // from the joint's own axes to the model's
+        const float in[4] = {1, 2, 3, 1};
+        const GVertex& want = shaped.meshes[0].vertices[b];
+        const float to[3] = {want.px, want.py, want.pz};
+        for (int c = 0; c < 3; ++c) {
+            float got = 0;
+            for (int k = 0; k < 4; ++k) got += in[k] * all[k * 4 + c];
+            CHECK(std::fabs(got - to[c]) < 1e-3f);
+            moved = std::max(moved, std::fabs(to[c] - (at[b][c] + in[c])));
+        }
+    }
+    CHECK(moved > 0.1f);
+}
+
 CM_TEST(export, no_blender_still_writes_folder) {
     ModelPreview model;
     ModelMeshCPU m;
@@ -535,6 +610,64 @@ CM_TEST(export, failing_blender_log_holds_its_output) {
     CHECK(text.find("ERROR:") != std::string::npos);  // the process's own output (where.exe's)
     CHECK(text.find("[castlemist] Blender exited with 2") != std::string::npos);  // then the reason
     CHECK(text.find("STALE") == std::string::npos);
+    fs::remove_all(parent);
+}
+
+// The window's line follows the script's own lines; other output changes nothing.
+CM_TEST(export, blender_lines_move_the_progress) {
+    castlemist::core::JobProgress p;
+    p.plan(6);
+    p.next("Saving the model and its textures");
+    p.next("Opening the model in Blender");
+    CHECK_FALSE(read_blender_line("Info: read 12 of 40", p));
+    CHECK_FALSE(read_blender_line("", p));
+    CHECK_FALSE(read_blender_line("CM_COUNT 3", p));
+    CHECK_FALSE(read_blender_line("CM_STEP nonsense", p));
+    CHECK_EQ(p.state().step, 2);
+    CHECK(read_blender_line("CM_STEP textures\r", p));
+    CHECK_EQ(p.state().step, 3);
+    CHECK(read_blender_line("CM_STEP clips", p));
+    CHECK(castlemist::core::job_fraction(p.state()) < 0);
+    CHECK(read_blender_line("CM_COUNT 10 40 animations", p));
+    CHECK_EQ(castlemist::core::job_step_text(p.state()), std::string("4 of 6: Adding the animations in Blender (10 of 40 animations)"));
+    CHECK(read_blender_line("CM_STEP fbx", p));
+    CHECK_EQ(p.state().step, 6);   // the last one, also when no .blend was written
+}
+
+CM_TEST(export, a_vrchat_export_reports_its_steps) {
+    const fs::path parent = scratch("vrchat_progress");
+    const fs::path script = parent / "script.py";
+    std::ofstream(script) << "\n";
+    castlemist::core::JobProgress p;
+    VrchatOptions vrc;
+    vrc.blender_exe = CM_FAKE_BLENDER;
+    vrc.script = script.string();
+    vrc.progress = &p;
+    const VrchatModelReport r = export_vrchat_model(vrchat_quad(), parent.string(), "good", 123, vrc);
+    CHECK(r.ok);
+    CHECK_FALSE(r.fbx.empty());
+    CHECK_FALSE(fs::exists(parent / "good" / "good blender.log"));
+    const auto s = p.state();   // read from the stand-in's output
+    CHECK_EQ(s.text, std::string("Adding the animations in Blender"));
+    CHECK_EQ(s.done, size_t(1));
+    CHECK_EQ(s.total, size_t(2));
+    p.cancel();
+    vrc.cancel = p.cancel_flag();
+    const VrchatModelReport stopped = export_vrchat_model(vrchat_quad(), parent.string(), "stopped", 123, vrc);
+    CHECK(stopped.fbx.empty());
+    CHECK(stopped.blender.find("cancelled") != std::string::npos);
+    // A run that ends while the .fbx is written leaves no cut-off file.
+    vrc.cancel = nullptr;
+    const VrchatModelReport crashed = export_vrchat_model(vrchat_quad(), parent.string(), "crash", 123, vrc);
+    CHECK(crashed.fbx.empty());
+    CHECK_FALSE(fs::exists(parent / "crash" / "crash.fbx"));
+    // Without Blender there is one step, so no number.
+    castlemist::core::JobProgress alone;
+    VrchatOptions none;
+    none.blender_exe = "-";
+    none.progress = &alone;
+    CHECK(export_vrchat_model(vrchat_quad(), parent.string(), "alone", 123, none).ok);
+    CHECK_EQ(castlemist::core::job_step_text(alone.state()), std::string("Saving the model and its textures"));
     fs::remove_all(parent);
 }
 

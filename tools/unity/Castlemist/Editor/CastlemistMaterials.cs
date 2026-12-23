@@ -35,6 +35,10 @@ namespace Castlemist
             return BuildGW2(ctx, ctx.Shader, e, modelFolder, darkDecal, scroll, assetPath);
         }
 
+        /// The render queue of the distort surfaces (BuildDistort says why), and AMAT 57644's fixed ivy green.
+        public const int DistortQueue = 2900;
+        public static readonly Color IvyTint = new Color(0.62f, 0.78f, 0.30f, 1f);
+
         /// The GW2 parallax-layer effects (shader_profiles.cpp fx-parallax-layer 842652,
         /// fx-parallax-ramp 1507908, fx-parallax-fade 1730340): the parallax block draws them.
         public static bool IsParallax(MaterialsFile.MaterialEntry e)
@@ -143,7 +147,7 @@ namespace Castlemist
             // surface pasted that snapshot over every particle drawn after it (the Wizard Vault
             // portal's distgeo sheets wiped the particles behind them). Trade-off: transparents behind
             // a distort surface show through unrefracted.
-            mat.renderQueue = 2900 + e.RenderQueueOffset;
+            mat.renderQueue = DistortQueue + e.RenderQueueOffset;
             mat.SetOverrideTag("RenderType", "Transparent");
 
             // The distortion map: "distort" (50159, 339341, 709206, 592660, 27304, 49659, 63923; 630598's
@@ -766,7 +770,7 @@ namespace Castlemist
                 // mod (uv1) x 2 x v5.rgb x 2, where v5 is a runtime tint (the mesh's COLOR_0 is black), presumably the ground colour
                 // under the plant (grvegp). Drawn grey without it. Stand-in: a fixed ivy green (UNPROVEN, castlemist's pick) in
                 // _Color = 2 x tint (gamma). The subsurface ramp (t3) x the sun wrap and the |N.V|^angler clip are not mapped.
-                if (e.Amat == 57644) SetColor(mat, "_Color", new Color(0.62f, 0.78f, 0.30f, 1f));
+                if (e.Amat == 57644) SetColor(mat, "_Color", IvyTint);
                 Decal(ctx, mat, tag, modelFolder, e);
                 Singletons(ctx, mat, tag, modelFolder, e);
                 if (IsVoid(e)) Void(ctx, mat, tag, modelFolder, e);
@@ -3146,7 +3150,19 @@ namespace Castlemist
             // map 506592's chains 71804 / 71749 are flat cloth ribbons, invisible from behind when culled.
             SetF(mat, "_Cull", (float)CullMode.Off);
             Shader tess = ctx.TessellateCloth ? Shader.Find(TessellatedShaderName) : null;
-            if (tess != null && mat.shader != tess) mat.shader = tess;   // same properties: values kept
+            if (tess != null) SwapShader(mat, tess);   // same properties: values kept
+        }
+
+        /// @p mat on @p shader with its render queue and RenderType tag kept: Unity drops both when the shader
+        /// changes (until 0.6.1 cut-out cloth was drawn in the opaque queue).
+        internal static void SwapShader(Material mat, Shader shader)
+        {
+            if (mat.shader == shader) return;
+            int queue = mat.renderQueue;
+            string type = mat.GetTag("RenderType", false);
+            mat.shader = shader;
+            mat.renderQueue = queue;
+            mat.SetOverrideTag("RenderType", type);
         }
 
         /// GW2's vegetation vertex shaders (vs 0 read 2026-10-23; GW2Core.cginc's vegetation block): the

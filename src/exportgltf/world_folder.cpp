@@ -5,6 +5,8 @@
 #include "castlemist/core/write_atomic.h"
 #include "castlemist/exportgltf/world_folder.h"
 
+#include "castlemist/exportgltf/map_sound_export.h"
+#include "castlemist/world/map_sounds.h"
 #include "castlemist/world/frame.h"
 
 #include "castlemist/exportgltf/vrchat_export.h"
@@ -20,6 +22,7 @@
 #include "castlemist/world/anim.h"
 #include "castlemist/world/cells.h"
 #include "castlemist/world/dat_read.h"
+#include "castlemist/world/prop_swaps.h"
 #include "castlemist/world/surface_rules.h"
 #include "castlemist/world/terrain.h"
 #include "castlemist/world/terrain_bake.h"
@@ -329,6 +332,7 @@ void export_one_model(const cw::WorldScene& scene, uint32_t mi, ModelSource& src
         out.missingTextures = r.missingTextures;
         // 2026-10-25: the model's sounds (its AMSP sound script) beside the glb.
         std::string sounds;
+        mm.soundScript = m->soundScript;
         if (r.ok && opts.sounds && !materialsOnly && m->soundScript)
             if (const auto tpl = castlemist::tpl::get_or_auto_load()) {
                 std::vector<std::string> sw;
@@ -695,6 +699,7 @@ std::string first_non_finite_value(const json& v, const std::string& path = "") 
 
 /// WP13: the manifest `audio` block, writing audio/<script>/ and music/<playlist>/ (see the 7i step).
 json map_audio_json(const cw::WorldScene& scene, ModelSource& src, const fs::path& dir, const WorldFolderOptions& opts,
+                    const std::map<uint32_t, uint32_t>& modelScripts, const std::set<uint32_t>& keptProps,
                     std::vector<std::string>& warnings) {
     namespace cm = castlemist::model;
     const auto& A = scene.extras.audio;
@@ -709,44 +714,27 @@ json map_audio_json(const cw::WorldScene& scene, ModelSource& src, const fs::pat
     std::vector<std::pair<uint32_t, int>> queue;          // (script, depth)
     auto want = [&](uint32_t f, int depth) { if (f && !done.count(f)) { done.insert(f); queue.emplace_back(f, depth); } };
 
-    // Ambient slots: audi, else the content objects' fields 56 (surface) / 64 (underwater) for day and night.
-    const uint32_t audiSlots[4] = {A.ambientDaySurface, A.ambientDayUnderwater, A.ambientNightSurface, A.ambientNightUnderwater};
-    const bool audiAmbient = audiSlots[0] || audiSlots[1] || audiSlots[2] || audiSlots[3];
-    uint32_t objSurface = 0, objUnderwater = 0, objDataId = 0;
-    std::set<uint32_t> objSurfaces, objUnderwaters;
-    for (const auto& o : scene.mapDef.objects) {
-        if (o.ambientSurface) objSurfaces.insert(o.ambientSurface);
-        if (o.ambientUnderwater) objUnderwaters.insert(o.ambientUnderwater);
-        if (!objSurface && !objUnderwater && (o.ambientSurface || o.ambientUnderwater)) {
-            objSurface = o.ambientSurface;
-            objUnderwater = o.ambientUnderwater;
-            objDataId = o.dataId;
-        }
-    }
-    if (objSurfaces.size() > 1 || objUnderwaters.size() > 1)
+    // Ambient slots (world/map_sounds.h): audi, else the map object's slots 56 (surface) / 64 (underwater),
+    // each for day and night. Other sound sources (prop sounds, weather sounds) will join through the same
+    // `want` queue: a script is written once, however many uses name it.
+    const cw::MapAmbience amb = cw::map_ambience(scene);
+    if (amb.objectsDisagree)
         warnings.push_back("audio: the map content objects name different ambience scripts; the first object's (" +
-                           std::to_string(objDataId) + ") is used");
+                           std::to_string(amb.objectDataId) + ") is used");
     json ambient = json::object();
-    const char* slotNames[4] = {"daySurface", "dayUnderwater", "nightSurface", "nightUnderwater"};
-    for (int k = 0; k < 4; ++k) {
-        uint32_t f = audiSlots[k];
+    for (cw::MapSoundKind kind : {cw::MapSoundKind::AmbientDaySurface, cw::MapSoundKind::AmbientDayUnderwater,
+                                  cw::MapSoundKind::AmbientNightSurface, cw::MapSoundKind::AmbientNightUnderwater}) {
         json slot = nullptr;
-        if (f) slot = {{"script", f}, {"source", "audi"}};
-        else if (!audiAmbient) {
-            f = (k == 0 || k == 2) ? objSurface : objUnderwater;
-            if (f) slot = {{"script", f}, {"source", "contentObject"}, {"contentObject", objDataId},
-                           {"field", (k == 0 || k == 2) ? 56 : 64}};
+        if (const cw::MapSoundUse* u = amb.find(kind)) {
+            slot = {{"script", u->script}, {"source", u->source}};
+            if (u->source == "contentObject") { slot["contentObject"] = u->contentObject; slot["field"] = u->field; }
+            want(u->script, 0);
         }
-        ambient[slotNames[k]] = slot;
-        want(f, 0);
+        ambient[cw::map_sound_key(kind)] = slot;
     }
-    if (!audiAmbient)
-        warnings.push_back(objSurface || objUnderwater
-                               ? "audio: audi has no ambient scripts; the map content object " + std::to_string(objDataId) +
-                                     "'s fields 56 / 64 are used for day and night (that the client does so is UNPROVEN)"
-                               : std::string("audi: no map ambience (falls back to the map content object), and no content "
-                                             "object names one") +
-                                     (scene.mapDef.source.empty() ? " (content objects not read: pass --cmap or an index DB)" : ""));
+    if (amb.uses.empty())
+        warnings.push_back(std::string("audio: no map ambience: no map object names an ambience script") +
+                           (scene.mapDef.source.empty() ? " (content objects not read: pass --cmap or an index DB)" : ""));
 
     json regions = json::array();
     for (const auto& r : A.regions) {
@@ -815,7 +803,12 @@ json map_audio_json(const cw::WorldScene& scene, ModelSource& src, const fs::pat
     for (const auto& b : scene.extras.spawns.blocks) {
         if (b.audio.empty()) continue;
         json t = json::array();
-        for (uint64_t a : b.audio) t.push_back(tokenJson(a));
+        for (uint64_t a : b.audio) {
+            json tj = tokenJson(a);
+            // The weather sound the token names (content type 266), when the content packs were read.
+            if (a && scene.mapDef.soundsRead) tj["script"] = file_or_null(cw::weather_sound_script(scene.mapDef, a));
+            t.push_back(std::move(tj));
+        }
         envTokens.push_back({{"block", b.kind}, {"index", b.index}, {"name", b.name}, {"tokens", t}});
     }
 
@@ -876,6 +869,19 @@ json map_audio_json(const cw::WorldScene& scene, ModelSource& src, const fs::pat
         warnings.push_back("music: no audio settings script (--audio-settings 0)");
     }
 
+    // Prop sounds and weather sounds (map_sound_export.h), each sound file once.
+    json mapSounds = nullptr;
+    if (!opts.mapSounds || !opts.sounds) {
+        warnings.push_back("map sounds: prop and weather sounds were switched off: none written");
+    } else if (!scene.mapDef.soundsRead) {
+        warnings.push_back("map sounds: the content packs were not read (they need the index DB), so no prop or "
+                           "weather sounds were written");
+    } else if (tpl) {
+        const MapSoundsReport ms = write_map_sounds(scene, readFile, *tpl, utf8(dir), modelScripts, &keptProps);
+        for (const std::string& l : ms.log) warnings.push_back(l);
+        mapSounds = ms.manifest;
+    }
+
     json surfaces = nullptr;
     if (scene.extras.surfaces.present) {
         const auto& F = scene.extras.surfaces;
@@ -897,16 +903,18 @@ json map_audio_json(const cw::WorldScene& scene, ModelSource& src, const fs::pat
             {"deps", deps},
             {"scripts", scripts},
             {"envTokens", envTokens},
+            {"mapSounds", mapSounds},
             {"settings", settings},
             {"distanceScale", distanceScale},
             {"music", music},
             {"surfaces", surfaces},
             {"status", "UNPROVEN"},
-            {"note", "audi chunk as stored; an empty audi falls back to the map content objects' fields 56 / 64 "
-                     "(ambient.*.source). Each script is audio/<script>/<script>_sounds.json (the model sidecar format) "
+            {"note", "audi chunk as stored; it is empty on every retail map, so the ambience comes from the map "
+                     "content object: slot 56 is the surface bed (its scripts hold day and night sounds), slot 64 the "
+                     "underwater bed (ambient.*.source; likely, from what the scripts hold: the client's reader was not "
+                     "read). Each script is audio/<script>/<script>_sounds.json (the model sidecar format) "
                      "+ sounds/; music files are music/<playlist>/<fileId>.<ext>. Region semantics (regionType, "
-                     "overrideMode, prism vs sphere), day/night use of the content-object scripts and every music "
-                     "resolution but musicCue are UNPROVEN"}};
+                     "overrideMode, prism vs sphere) and every music resolution but musicCue are UNPROVEN"}};
 }
 
 WorldFolderReport export_world_folder_impl(const cw::WorldScene& scene, ModelSource& src, const sky::SkyInputs* sky,
@@ -969,8 +977,14 @@ WorldFolderReport export_world_folder_impl(const cw::WorldScene& scene, ModelSou
     pools.generated = std::make_shared<SharedImagePool>(utf8(dir / "textures" / "gen"));   // Task 15d
     const auto& pool = pools.dat;
     std::vector<ModelOut> mouts(needed.size());
-    run_pool(needed.size(), threads, fatal,
-             [&](size_t k) { export_one_model(scene, needed[k], src, dir, opts, pools, mouts[k]); });
+    if (opts.progress) {
+        opts.progress->next("Saving the models");
+        opts.progress->count(0, needed.size(), "models");
+    }
+    run_pool(needed.size(), threads, fatal, [&](size_t k) {
+        export_one_model(scene, needed[k], src, dir, opts, pools, mouts[k]);
+        if (opts.progress) opts.progress->add_done();
+    });
     src.release_textures();   // W9: the models are written; their textures are not needed again
     lap("models");
     if (fatal.stopped()) { rep.error = fatal.error; return rep; }
@@ -1002,9 +1016,7 @@ WorldFolderReport export_world_folder_impl(const cw::WorldScene& scene, ModelSou
         }
         if (!failedBlits.empty()) {
             // The importer uses these slot names to pick a material's swap target.
-            static constexpr const char* slots[] = {
-                "propmata", "propmatb", "propmatc", "propmatd", "proplod", "propmate", "propmatf"
-            };
+            const auto& slots = cw::kPropBlitSlots;
             for (const cw::PropInstance& p : scene.props) {
                 if (p.model >= outOf.size()) continue;
                 for (size_t i = 0; i < std::size(p.blit); ++i) {
@@ -1031,6 +1043,7 @@ WorldFolderReport export_world_folder_impl(const cw::WorldScene& scene, ModelSou
         }
     }
 
+    if (opts.progress) opts.progress->next("Saving the ground textures");
     // 3. partition_cells from the measurements.
     cw::CellStats st;
     st.modelTriangles.assign(scene.models.size(), 0);
@@ -1185,8 +1198,13 @@ WorldFolderReport export_world_folder_impl(const cw::WorldScene& scene, ModelSou
             if (low == "demolish" && o.mm.index < ownCollider.size()) ownCollider[o.mm.index] = 1;
         }
     std::vector<CellOut> couts(plan.cells.size());
+    if (opts.progress) {
+        opts.progress->next("Saving the pieces of the map");
+        opts.progress->count(0, plan.cells.size(), "pieces");
+    }
     run_pool(plan.cells.size(), threads, fatal, [&](size_t k) {
         export_one_cell(scene, plan.cells[k], lookup, chunkAt, dir, opts, fol, ownCollider, fatal, couts[k], &cellDecals[k]);
+        if (opts.progress) opts.progress->add_done();
     });
     lap("cells");
     if (fatal.stopped()) { rep.error = fatal.error; return rep; }
@@ -1285,6 +1303,7 @@ WorldFolderReport export_world_folder_impl(const cw::WorldScene& scene, ModelSou
         cards.erase(std::remove_if(cards.begin(), cards.end(),
                                    [](const castlemist::model::Extractor::MapSkyCard& k) { return k.materialFile == 0; }),
                     cards.end());
+        if (opts.progress) opts.progress->next("Baking the sky");
         const sky::SkyExportReport sr = sky::write_skybox(baked, utf8(dir), "sky", so);
         if (sr.cancelled && fatal.stopped()) { rep.error = fatal.error; return rep; }   // "export cancelled"
         if (!sr.ok && sr.error.rfind("cannot ", 0) == 0) { rep.error = "sky: " + sr.error; return rep; }
@@ -1557,8 +1576,14 @@ WorldFolderReport export_world_folder_impl(const cw::WorldScene& scene, ModelSou
     //     (depth 2). Each is written like a model's sound script: audio/<script>/<script>_sounds.json + sounds/.
     //     Music: the global audio settings AMSP (scene.audioSettingsScript) and resolve_map_music.
     // A homestead layer (--homestead-only) has none of these: no audio block.
-    const bool anyAudio = scene.extras.audio.present || !scene.mapDef.objects.empty() || scene.audioSettingsScript;
-    json audioBlock = anyAudio ? map_audio_json(scene, src, dir, opts, warnings) : json(nullptr);
+    const bool anyAudio = scene.extras.audio.present || !scene.mapDef.objects.empty() || scene.audioSettingsScript ||
+                          !scene.mapDef.propSounds.empty() || !scene.mapDef.weatherSounds.empty();
+    std::map<uint32_t, uint32_t> modelScripts;   // Each prop model's own sound script
+    for (const ModelOut& o : mouts)
+        if (o.mm.soundScript) modelScripts[o.mm.fileId] = o.mm.soundScript;
+    std::set<uint32_t> keptProps;   // the props of the exported cells: a region gets only their sounds
+    for (const cw::Cell& c : plan.cells) keptProps.insert(c.props.begin(), c.props.end());
+    json audioBlock = anyAudio ? map_audio_json(scene, src, dir, opts, modelScripts, keptProps, warnings) : json(nullptr);
     lap("audio");
 
     // 8. The manifest, last (not once cancelled).

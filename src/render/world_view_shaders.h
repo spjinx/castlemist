@@ -86,7 +86,7 @@ cbuffer ChunkCB : register(b1) {
     float uNormalMaps;    // terrainNormalMaps
     float uSpecPower;     // terrainSpecPower
     float uAlbedoOnly;    // capture_chunk_albedo: the linear albedo, no light, fog or gamma
-    float _cpad;
+    float uGroundRepeats0; // repeats of colour slot 0 and its normal (the third UV set on a few shaders)
 };
 
 Texture2D tColor0 : register(t0);
@@ -112,8 +112,9 @@ struct VSOut {
     float3 nrm  : NORMAL;
     float3 wp   : TEXCOORD0;
     float2 page : TEXCOORD1;  // page_uv
-    float2 grnd : TEXCOORD2;  // ground_uv
+    float2 grnd : TEXCOORD2;  // ground_uv of slots 1-3
     float  ao   : TEXCOORD3;
+    float2 grnd0 : TEXCOORD4; // ground_uv of slot 0
 };
 
 VSOut VSMain(VSIn i) {
@@ -122,7 +123,9 @@ VSOut VSMain(VSIn i) {
     o.nrm  = i.nao.xyz * 2.0 - 1.0;
     o.wp   = i.pos;
     o.page = uPickerOffset + uPickerScale * i.st;
-    o.grnd = i.st * uGroundRepeats;
+    // ground_uv: the pattern is centred on the chunk; only frac(repeats / 2) shows with wrap.
+    o.grnd = i.st * uGroundRepeats - frac(uGroundRepeats * 0.5);
+    o.grnd0 = i.st * uGroundRepeats0 - frac(uGroundRepeats0 * 0.5);
     o.ao   = i.nao.w;
     return o;
 }
@@ -131,7 +134,7 @@ float4 PSMain(VSOut i) : SV_Target {
     float4 pk = tBlend.Sample(sClamp, i.page);
     float4 mx = tModx.Sample(sClamp, i.page);
     float4 g[4];
-    g[0] = tColor0.Sample(sWrap, i.grnd);
+    g[0] = tColor0.Sample(sWrap, i.grnd0);
     g[1] = tColor1.Sample(sWrap, i.grnd);
     g[2] = tColor2.Sample(sWrap, i.grnd);
     g[3] = tColor3.Sample(sWrap, i.grnd);
@@ -165,7 +168,7 @@ float4 PSMain(VSOut i) : SV_Target {
     if (uAlbedoOnly != 0) return float4(alb, 1.0);
 
     // nrm = the same weights over the normal maps (RGBA; a = specular mask).
-    float4 nm = kw[0] * tNormal0.Sample(sWrap, i.grnd) + kw[1] * tNormal1.Sample(sWrap, i.grnd) +
+    float4 nm = kw[0] * tNormal0.Sample(sWrap, i.grnd0) + kw[1] * tNormal1.Sample(sWrap, i.grnd) +
                 kw[2] * tNormal2.Sample(sWrap, i.grnd) + kw[3] * tNormal3.Sample(sWrap, i.grnd);
     float3 Ng = normalize(i.nrm);
     float3 N = Ng;
@@ -748,6 +751,34 @@ inline std::string prop_skinned_source() {
     std::string ao = ps_of(kInstanced);
     if (!ao.empty()) ao.replace(0, std::strlen("float4 PSMain"), "float4 PSAo");
     return std::string(kPropSkinned) + ps_of(kPropMat) + ao;
+}
+
+/// @brief The chosen prop model's green (WorldView::set_highlight): @p src's PSMain
+///        (kPropMat or prop_skinned_source, textured) or PSAo (the AO look; kInstanced
+///        names it PSMain), kept whole and wrapped, so cut-outs, fog and light stay the
+///        prop's own. The wrapper PSPick turns its colour to grey and tints it with the
+///        instance tint. An additive layer keeps no base glow; a multiply layer is left
+///        as it is (it only darkens what is already green under it).
+inline constexpr const char* kPickTextured = R"(
+float4 PSPick(VSOut i) : SV_Target {
+    float4 c = PSMain(i);
+    if (uAlphaMode >= 6) return c;
+    float lum = dot(c.rgb, float3(0.3, 0.59, 0.11));
+    float base = (uAlphaMode == 3 || uAlphaMode == 4) ? 0.0 : (uAlphaMode == 5) ? 0.4 * c.a : 0.4;
+    return float4(saturate(i.tint.rgb * (base + 0.9 * lum)), c.a);
+}
+)";
+inline constexpr const char* kPickAo = R"(
+float4 PSPickAo(VSOut i) : SV_Target {
+    float4 c = AO_ENTRY(i);
+    float lum = dot(c.rgb, float3(0.3, 0.59, 0.11));
+    return float4(saturate(i.tint.rgb * (0.4 + 0.9 * lum)), 1.0);
+}
+)";
+/// @p src with PSPick appended (textured) or PSPickAo over its AO entry @p ao.
+inline std::string pick_source(const std::string& src, const char* ao) {
+    if (!ao) return src + kPickTextured;
+    return "#define AO_ENTRY " + std::string(ao) + "\n" + src + kPickAo;
 }
 
 } // namespace castlemist::render::world_shaders

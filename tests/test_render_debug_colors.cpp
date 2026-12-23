@@ -6,8 +6,13 @@
 #include "debug_colors.h"
 #include "detail/shaders.h"
 
+#include "castlemist/render/model_renderer.h"
+
 #include <windows.h>
+#include <d3d11.h>
+#include <d3d11shader.h>
 #include <d3dcompiler.h>
+#include <wrl/client.h>
 
 #include <algorithm>
 #include <cstdint>
@@ -24,6 +29,7 @@
     } while (0)
 
 namespace dc = castlemist::render::debug_colors;
+using Microsoft::WRL::ComPtr;
 
 namespace {
 
@@ -34,6 +40,33 @@ int rgb_distance(dc::Rgb a, dc::Rgb b) {
 dc::Corner corner(float x, float y, float z, float u, float v) { return {x, y, z, u, v}; }
 
 }  // namespace
+
+// The light pass draws the model with the model shader's input layout, which D3D11
+// matches by register: were `uv` in another place, the cut-out test would read the
+// tangent and drop areas of opaque armor and skin.
+CM_TEST(debug_colors, the_light_pass_reads_the_vertices_as_the_model_shader_does) {
+    const auto inputs = [](const char* src, const char* entry) {
+        ComPtr<ID3DBlob> code, err;
+        ComPtr<ID3D11ShaderReflection> refl;
+        std::vector<std::pair<std::string, unsigned>> out;
+        CHECK(SUCCEEDED(D3DCompile(src, std::strlen(src), nullptr, nullptr, nullptr, entry, "vs_5_0", 0, 0, &code, &err)));
+        CHECK(SUCCEEDED(D3DReflect(code->GetBufferPointer(), code->GetBufferSize(), IID_ID3D11ShaderReflection,
+                                   reinterpret_cast<void**>(refl.GetAddressOf()))));
+        D3D11_SHADER_DESC desc{};
+        refl->GetDesc(&desc);
+        for (UINT i = 0; i < desc.InputParameters; ++i) {
+            D3D11_SIGNATURE_PARAMETER_DESC p{};
+            refl->GetInputParameterDesc(i, &p);
+            out.emplace_back(p.SemanticName + std::to_string(p.SemanticIndex), p.Register);
+        }
+        return out;
+    };
+    const auto model = inputs(castlemist::render::shaders::kModel, "VSMain");
+    const auto light = inputs(castlemist::render::shaders::kNormalGBuffer, "VSNrm");
+    CHECK(!light.empty());
+    for (const auto& in : light)
+        CHECK_MSG(std::find(model.begin(), model.end(), in) != model.end(), in.first + " sits in another register");
+}
 
 // The same index is the same colour on every call: a submesh keeps its colour
 // across loads, views and modes.
@@ -183,4 +216,30 @@ CM_TEST(debug_colors, colour_by_shader_compiles) {
         if (b) b->Release();
         if (err) err->Release();
     }
+}
+
+// The normal views' shaders compile; without them the model keeps its shading.
+CM_TEST(debug_colors, normal_view_shaders_compile) {
+    namespace sh = castlemist::render::shaders;
+    for (const char* stage : {"VSNormal", "PSNormalMap", "PSWorldNormal"}) {
+        ID3DBlob* b = nullptr;
+        ID3DBlob* err = nullptr;
+        const bool ok = SUCCEEDED(D3DCompile(sh::kNormalView, std::strlen(sh::kNormalView), "kNormalView", nullptr, nullptr,
+                                             stage, stage[0] == 'V' ? "vs_5_0" : "ps_5_0", 0, 0, &b, &err));
+        if (!ok && err) std::fprintf(stderr, "%s: %s\n", stage, static_cast<const char*>(err->GetBufferPointer()));
+        CHECK_MSG(ok, std::string(stage) + " does not compile");
+        if (b) b->Release();
+        if (err) err->Release();
+    }
+}
+
+// With no model there is no cutout to move, and a value set is one the slider can show.
+CM_TEST(debug_colors, alpha_cutoff_starts_at_the_materials_own) {
+    namespace r = castlemist::render;
+    CHECK(r::alpha_cutoff_state() == r::CutoffState::NoShaders);
+    CHECK(r::alpha_cutoff() < 0.0f);
+    r::set_alpha_cutoff(3.0f);
+    CHECK_EQ(r::alpha_cutoff(), 1.0f);
+    r::set_alpha_cutoff(-1.0f);
+    CHECK(r::alpha_cutoff() < 0.0f);
 }

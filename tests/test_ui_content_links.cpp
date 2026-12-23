@@ -4,12 +4,14 @@
 
 #include "test_framework.h"
 
+#include "detail/content_folders.h"
 #include "detail/content_links.h"
 
 #include <filesystem>
 #include <fstream>
 #include <iterator>
 #include <map>
+#include <optional>
 #include <unordered_map>
 #include <string>
 
@@ -68,6 +70,126 @@ CM_TEST(content_links, nothing_uses_it) {
     NameLookup lookup = [](uint32_t, uint32_t) -> const std::string* { return nullptr; };
     std::wstring t = format_content_links({}, 0, lookup);
     CHECK(has(t, L"No content object"));
+    CHECK_FALSE(has(t, L"Content folder"));
+}
+
+// The section must not deny a user the Name column shows the folder of.
+CM_TEST(content_links, a_known_folder_is_shown_and_never_denied) {
+    NameLookup lookup = [](uint32_t, uint32_t) -> const std::string* { return nullptr; };
+    std::wstring t = format_content_links({}, 0, lookup, true, L"Gw2.Common.Effect.MTX");
+    CHECK(has(t, L"Content folder: Gw2.Common.Effect.MTX"));
+    CHECK_FALSE(has(t, L"No content object"));
+    CHECK(has(t, L"does not say which object"));
+    // Used, by something whose folder has no known name.
+    t = format_content_links({}, 0, lookup, true);
+    CHECK_FALSE(has(t, L"No content object"));
+    CHECK_FALSE(has(t, L"Content folder"));
+    // With its users listed, the folder is one more line.
+    t = format_content_links({{{147, 70}, {}}}, 1, lookup, true, L"Gw2.Common.Effect.MTX");
+    CHECK(has(t, L"Content folder: Gw2.Common.Effect.MTX"));
+    CHECK(has(t, L"Type 147 #70"));
+}
+
+// ---- content folders (detail/content_folders.h) -----------------------------------------------
+
+namespace {
+
+// Files 1-6 are used by an object of these folders; 7 by one of an unknown folder; 8 by none.
+const CodeNames kTestCodeNames{{1, "armor.aaaaa"}, {2, "mtxef.aaaaa"}, {3, "mtxsk.aaaaa"}, {4, "commn.aaaaa"},
+                               {5, "style.aaaaa"}, {6, "world.aaaaa"}, {7, "nobdy.aaaaa"}};
+
+std::optional<ContentFolders::NamesByCode> test_folder_names() {
+    return ContentFolders::NamesByCode{{"armor", "Gw2.Common.Skin.Armor"}, {"mtxef", "Gw2.Common.Effect.MTX"},
+                                       {"mtxsk", "Gw2.Common.Skin.MTX"},   {"commn", "Gw2.Common"},
+                                       {"style", "Gw2.Common.Item.MTX.Style"}, {"world", "Gw2.World.Halloween"}};
+}
+
+} // namespace
+
+CM_TEST(content_folders, content_folder_of_gives_the_first_named_folder_and_its_label) {
+    ContentFolders f;
+    CHECK(f.of({1}, kTestCodeNames) == nullptr);           // nothing read yet
+    f.refresh("A", 0, test_folder_names);
+    const auto label = [&](std::vector<uint32_t> ids) {
+        const auto* n = f.of(ids, kTestCodeNames);
+        return n ? n->label : std::wstring();
+    };
+    CHECK(label({1}) == L"Armor");                         // the last part
+    CHECK(label({2}) == L"Effect.MTX");                    // two folders end in MTX: the part above too
+    CHECK(label({3}) == L"Skin.MTX");
+    CHECK(label({5}) == L"MTX.Style");                     // a plain word, though only one folder has it
+    CHECK(label({6}) == L"Halloween");
+    CHECK(label({4}) == L"Common");
+    CHECK(f.of({1}, kTestCodeNames)->full == L"Gw2.Common.Skin.Armor");
+    CHECK(label({8, 7, 1, 2}) == L"Armor");                // the first of the row's files that has one
+    CHECK(f.of({7}, kTestCodeNames) == nullptr);           // a folder without a known name
+    CHECK(f.of({8}, kTestCodeNames) == nullptr);           // no user
+    CHECK(f.of({}, kTestCodeNames) == nullptr);
+}
+
+CM_TEST(content_folders, search_finds_only_rows_that_show_the_folder_and_never_the_prefix) {
+    ContentFolders f;
+    f.refresh("A", 0, test_folder_names);
+    std::vector<MftBaseIdData> rows;
+    for (uint32_t i = 1; i <= 8; ++i) {
+        MftBaseIdData e{};
+        e.base_id = 100 + i;
+        e.file_id = {i};
+        rows.push_back(e);
+    }
+    std::vector<uint32_t> asked;
+    const auto search = [&](const wchar_t* text) {
+        asked.clear();
+        return rows_matching_name(rows, {}, &f, kTestCodeNames, name_query_key(text), [&](uint32_t base) {
+            asked.push_back(base);
+            return base != 103;                            // base 103 shows a better name
+        });
+    };
+    using Ids = std::vector<uint32_t>;
+    CHECK(search(L"Armor") == Ids({101}));
+    CHECK(search(L"mtx") == Ids({102, 105}));              // not 103, whose folder matches too
+    CHECK(asked == Ids({102, 103, 105}));                  // only the rows whose folder matches are asked
+    CHECK(search(L"skin.armor") == Ids({101}));
+    CHECK(search(L"halloween") == Ids({106}));
+    for (const wchar_t* prefix : {L"gw2", L"Gw2.Common", L"common", L"world", L"gw2.world", L"2.c", L"nothing"}) {
+        CHECK(search(prefix).empty());
+        CHECK(asked.empty());
+    }
+    // Two folders on one row: the one it shows (its first file's) counts, not the other.
+    rows[0].file_id = {1, 2};
+    CHECK(search(L"mtx") == Ids({102, 105}));
+    CHECK(search(L"armor") == Ids({101}));
+    CHECK(rows_matching_name(rows, {}, nullptr, kTestCodeNames, L"armor", [](uint32_t) { return true; }).empty());
+}
+
+CM_TEST(content_folders, a_failed_read_is_tried_again_later_not_on_every_row) {
+    ContentFolders f;
+    int reads = 0;
+    bool locked = true;
+    const auto read = [&]() -> std::optional<ContentFolders::NamesByCode> {
+        ++reads;
+        return locked ? std::nullopt : test_folder_names();
+    };
+    const uint64_t t = 1000;
+    f.refresh("A", t, read);
+    for (int row = 0; row < 100; ++row) f.refresh("A", t + ContentFolders::kRetryMs - 1, read);
+    CHECK_EQ(reads, 1);
+    CHECK(f.of({1}, kTestCodeNames) == nullptr);
+    f.refresh("A", t + ContentFolders::kRetryMs, read);    // still locked: the wait starts again
+    f.refresh("A", t + ContentFolders::kRetryMs + 1, read);
+    CHECK_EQ(reads, 2);
+    locked = false;
+    f.refresh("A", t + 2 * ContentFolders::kRetryMs, read);
+    CHECK_EQ(reads, 3);
+    CHECK(f.of({1}, kTestCodeNames) != nullptr);
+    f.refresh("A", t + 100 * ContentFolders::kRetryMs, read);  // read once it worked, and kept
+    CHECK_EQ(reads, 3);
+    // Another archive: read at once, its names replace the old ones.
+    f.refresh("B", t, [&]() -> std::optional<ContentFolders::NamesByCode> { ++reads; return ContentFolders::NamesByCode{}; });
+    CHECK_EQ(reads, 4);
+    CHECK(f.of({1}, kTestCodeNames) == nullptr);
+    f.refresh("B", t + 100 * ContentFolders::kRetryMs, read);  // read, with no names: not a failure
+    CHECK_EQ(reads, 4);
 }
 
 CM_TEST(content_links, text_with_any_non_digit_is_a_name_query) {

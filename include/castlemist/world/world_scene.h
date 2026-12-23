@@ -52,8 +52,17 @@ struct TerrainMaterial {
     /// Sub-rect size: 1 / chunks per page side, derived from the page grid
     /// (0.25 on every test map, §4.2); 0 = unknown (no pages resolved).
     float pickerScale = 0;
-    float uvScale = 0;                      ///< ground-texture tiling per chunk; 0 = unknown (UNPROVEN, §4.4)
-    uint8_t tiling[3] = {0, 0, 0};          ///< the chunk's `tiling` bytes as stored (meaning UNPROVEN, §4.4)
+    /// Ground-texture repeats across this chunk, as stored: `tiling[1]` (0, 1, 2, 4 or 8). Only
+    /// meaningful when tilingCount is 3; read it through ground_repeats (world/terrain_blend.h).
+    float uvScale = 0;
+    /// The chunk's `tiling` bytes as stored: one per vertex UV set (gw2-world-materials.md §1.6,
+    /// read in the game program). [0] the page UV, never used; [1] and [2] the repeats per chunk
+    /// of the second and third UV set.
+    uint8_t tiling[3] = {0, 0, 0};
+    int tilingCount = 0;                    ///< bytes the file stores: 3 = one per UV set; else the repeats are unknown
+    /// The UV set (1 or 2) that colour slot k and its normal map are drawn with. 2 only for
+    /// slot 0 of the shaders that give the first ground texture the third set (terrain_slot0_uv_set).
+    uint8_t groundUvSet[4] = {1, 1, 1, 1};
     /// texFiles[texIndexArray[j]].fileId by position j; 0 for a page entry or an index past texFileArray.
     std::vector<uint32_t> texIndexFileIds;
     /// The role of position j, index-aligned with texIndexFileIds. The game's terrain shader binds its
@@ -75,33 +84,31 @@ struct TerrainChunk {
     std::vector<float> heights;
     TerrainMaterial material;
     /// (samples-1)^2 tiles, row 0 north, column 0 west: 1 = a hole (no terrain drawn or collided); empty = none.
-    /// Read from trn: tile code 2 or 3 (tileFlagArray) in a chunk whose chunkFlags has bit 2 or 4 (2026-11-10).
-    /// The client's tile getter and chunk-flag copy are read (Gw2-64.exe); which code / bit means "hole" is not:
-    /// matched on Comosus Isle (a hand-cut cave mouth: code 2; the Leyspire cave's terrain walls: code 3; no
-    /// seabed opened elsewhere). UNPROVEN. Not cut in a chunk whose rule mask is scattered noise (many pieces and
-    /// single tiles, TerrainHoleStats::noiseChunks; all of Spirit Vale's). Every consumer asks
-    /// terrain_tile_is_hole (terrain.h): the map window's draw and CollisionIndex, the exports and the manifest.
+    /// A chunk is all holes or none (2026-12-21): the client never draws a chunk whose chunkFlags has
+    /// bit 2 and builds no terrain collider for one with bit 4 (kTerrainChunkCut; read from Gw2-64.exe,
+    /// TrnUpdate.cpp and CoScene.cpp, docs/research/gw2-terrain-to-unity.md §1.6). The 2-bit tile codes are
+    /// surfaces, not holes. Kept per tile so every consumer asks terrain_tile_is_hole (terrain.h): the map
+    /// window's draw and CollisionIndex, the exports and the manifest.
     std::vector<uint8_t> holes;
 };
 
-/// @brief WP07: what build_terrain saw of the hole data (diagnostics; the rule stays UNPROVEN,
+/// @brief `trn.chunkArray[].chunkFlags` bits that remove a chunk in the client: 2 = not drawn, 4 = no terrain
+///        collider. They come together on every map of the dat (values 6, 7 and 14; terrain-census).
+constexpr uint32_t kTerrainChunkCut = 6u;
+
+/// @brief What build_terrain saw of the hole data (WP07 diagnostics; rule read from the client,
 ///        docs/research/gw2-terrain-to-unity.md §1.6).
 struct TerrainHoleStats {
-    /// tileFlags and chunkFlags were present and the grid matched: the rule ran (per chunk; see noiseChunks)
-    bool read = false;
-    bool gridOk = false;                    ///< tileFlagArray size and dims agree with the chunk grid
+    bool read = false;                      ///< one chunkFlags per chunk was present: the rule ran
+    bool gridOk = false;                    ///< tileFlagArray size and dims agree with the chunk grid (tileCodes counted)
     std::string why;                        ///< why the hole rule did not run ("" when it did)
     std::vector<std::pair<uint32_t, uint32_t>> chunkFlags;   ///< (chunkFlags value, chunks), ascending value
-    uint64_t tileCodes[4] = {0, 0, 0, 0};   ///< tiles per 2-bit code, over the whole grid
+    uint64_t tileCodes[4] = {0, 0, 0, 0};   ///< tiles per 2-bit surface code, over the whole grid (diagnostics)
     uint64_t tileCodesFlagged[4] = {0, 0, 0, 0};   ///< the same, in chunks with chunkFlags & 6 only
-    uint64_t holeChunks = 0, holeTiles = 0; ///< chunks with a hole tile, and hole tiles, by the rule
-    /// Flagged chunks whose rule mask is noise (R13-1, an inference: at least 16 pieces with at least 8 single
-    /// tiles; genuine masks on Comosus, Lion's Arch and Janthir have at most 10 and 3), and their code-2|3 tiles,
-    /// left solid. Decided per chunk, so a map may mix cut and uncut flagged chunks.
-    uint64_t noiseChunks = 0, noiseTiles = 0;
-    /// Tiles in flagged chunks whose tileFlagArray word reads as a float (exponent byte 0x70-0x88): diagnostics
-    /// only (Spirit Vale 80.9 %, the others 0.6-2.3 %); it decides nothing, as a word can read as both.
-    uint64_t floatTilesFlagged = 0;
+    uint64_t holeChunks = 0, holeTiles = 0; ///< chunks cut (chunkFlags & 6), and their tiles (all of them)
+    /// Cut chunks with only one of bits 2 and 4: drawn but not solid, or solid but not drawn, in the client.
+    /// Cut from both here (one decision for every consumer) and warned about; none in the dat (2026-12-21).
+    uint64_t oneBitChunks = 0;
 };
 
 /// @brief The map's terrain as a grid of chunks.
@@ -118,6 +125,14 @@ struct Terrain {
 /// @brief A distinct prop model, referenced by PropInstance::model.
 struct PropModel { uint32_t fileId = 0; };
 
+/// @brief One shader value a placement sets for itself (prp2 `constants`).
+struct PropConstant {
+    std::string name;            ///< decoded token: a MODL material constant, "prkfall"
+    float value[4] = {};
+    uint32_t mesh = 0;           ///< `submodel`: the model file's mesh number (LIKELY, gw2-world-materials.md §3)
+    auto operator<=>(const PropConstant&) const = default;
+};
+
 /// @brief One placed prop.
 struct PropInstance {
     uint32_t model = 0;                     ///< index into WorldScene::models
@@ -133,6 +148,7 @@ struct PropInstance {
     uint64_t guid = 0;                      ///< prp2 `guid`, as stored (a propInstanceArray transform: its base record's)
     uint32_t blit[8] = {};                  ///< prp2 `blitTextures`, as stored (0 = no swap; MapProp::blit)
     uint32_t blitCount = 0;
+    std::vector<PropConstant> constants;    ///< prp2 `constants`, stored order
 };
 
 /// @brief A collision mesh in local space.
@@ -199,21 +215,37 @@ struct ChunkCoverage {
 
 /// @brief WP13: one map content object (cntc type 45) that lists the map file among its assets: its dataId
 ///        (the GW2 API map id: 866, 1558 and the Janthir instances checked against /v2/maps, 2026-11-19), its
-///        strings and file slots by byte offset. Fields 56 / 64 hold the surface / underwater ambience AMSPs
-///        (Ambience.cs, Labyrinth / Mad realm / homesteads; UNPROVEN in general).
+///        strings and file slots by byte offset. Slots 56 / 64 hold the surface / underwater ambience sound
+///        scripts (world/map_sounds.h; likely on all 1,560 map objects, the client's reader was not read).
 struct MapDefObject {
     uint32_t dataId = 0;
     uint32_t mapField = 0;                          ///< the byte offset whose file slot is the map file (0 = unknown)
-    std::vector<std::string> strings;               ///< the object's string slots, in order
+    std::vector<std::string> strings;               ///< the object's string slots, in order, and its code name
     std::vector<std::pair<uint32_t, uint32_t>> files;   ///< (field offset, fileId), in order
     uint32_t ambientSurface = 0, ambientUnderwater = 0;  ///< fields 56 / 64 (0 = none)
 };
+
+/// @brief A sound script bound to one placed prop (content type 108: the script's file slot at
+///        offset 40, the prop's prp2 `guid` at offset 48). That the client plays the script at the
+///        prop is likely; its reader was not read (docs/research/gw2-map-audio.md).
+struct MapPropSound { uint64_t guid = 0; uint32_t script = 0; };
+
+/// @brief A weather sound (content type 266: a sound script at offset 40 and the env audio
+///        token that names it at offset 48; 8 objects in the archive).
+struct MapWeatherSound { uint64_t token = 0; uint32_t script = 0; };
 
 /// @brief WP13: the map's content objects, read once by the CLI (world-export) from the content packs or the
 ///        content map; empty when neither is available. `source` names where they came from.
 struct MapDef {
     std::string source;                             ///< "contentPacks" | "contentMap" | "" (not read)
     std::vector<MapDefObject> objects;
+    /// The prop sound objects (content type 108) whose prop id is a prop of this map, one per
+    /// (prop, script) pair, in prop id order; and every weather sound object (type 266). Filled by
+    /// world::read_map_content from the content packs only (soundsRead says it ran).
+    std::vector<MapPropSound> propSounds;
+    std::vector<MapWeatherSound> weatherSounds;
+    size_t propSoundObjects = 0;                    ///< type-108 objects in the archive
+    bool soundsRead = false;
     std::vector<uint32_t> cliApiMapIds;             ///< --api-map-id values, appended by the CLI
     std::vector<std::string> warnings;
 };
@@ -234,6 +266,8 @@ struct Motion { std::vector<uint32_t> animatedProps; };   ///< indices into prop
 /// @brief Everything known about one map.
 struct WorldScene {
     uint32_t mapFileId = 0;
+    std::string mapName;                    ///< the map's in-game name (format/map_names.h); "" = not known. Set by the exporters, not load_world
+    uint32_t mapNameId = 0;                 ///< the map id that name belongs to (one file can serve several maps)
     float bounds[4] = {0, 0, 0, 0}; bool hasBounds = false;   ///< parm rect, map space
     Terrain terrain;
     std::vector<PropModel> models;

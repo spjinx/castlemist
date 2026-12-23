@@ -4,14 +4,21 @@
 //   TextViewer { slot: 0; }
 //
 // shows the text C++ put in that slot (src/shell/text_view.h, TextHub): monospaced,
-// with line numbers, syntax colours for CSS, HTML / XML, JavaScript, JSON,
-// ActionScript and PHP, and its own toolbar: "Wrap lines", "Highlight <language>",
-// the notes for a very large text, and Copy. Only the rows on screen exist (the list
+// with line numbers, syntax colours for CSS, HTML, XML, JavaScript, JSON, ActionScript
+// and PHP, headings, code and links for documents and licences, and its own toolbar:
+// "Wrap lines", "Highlight", what the text reads as, the notes for a very large text, and
+// Copy. Only the rows on screen exist (the list
 // is virtual), so a text of millions of lines scrolls like a short one.
 //
 // Select with the mouse (a double click takes a word), Ctrl+A selects everything,
 // Ctrl+C copies. Wrap and Highlight are shared by every viewer and stay as the user
 // left them (TextViews.wrap, TextViews.highlight).
+//
+// Ctrl+F (or the magnifier) opens the search bar above the text: every match is
+// marked, Enter / F3 goes to the next and Shift+Enter / Shift+F3 to the one before,
+// Alt+C and Alt+W switch "Match case" and "Whole word", Esc closes it. The words
+// looked for, like Wrap, are shared by every viewer; C++ scans on a worker
+// (castlemist/ui/shell_text_search.h).
 //
 // A row that C++ marks as a heading (a line starting with U+001E, see
 // castlemist/ui/shell_text.h) is drawn as a ruled title: records that follow one
@@ -19,7 +26,7 @@
 
 import { ListView } from "std-widgets.slint";
 import { Theme, Glyph } from "theme.slint";
-import { ScrollThumb } from "widgets.slint";
+import { ScrollThumb, SearchBox } from "widgets.slint";
 import { ToolButton, ToolSep, VGlyph } from "viewer.slint";
 
 // A run of one colour at a column (castlemist/ui/shell_text.h TextRun).
@@ -27,7 +34,15 @@ export struct TextRun {
     col: int,
     text: string,
     tone: int,          // TextTone: 0 plain, 1 comment, 2 string, 3 number, 4 keyword,
-                        // 5 name, 6 attribute, 7 punctuation, 8 meta, 9 variable
+                        // 5 name, 6 attribute, 7 punctuation, 8 meta, 9 variable,
+                        // 10 heading, 11 link
+}
+
+// A stretch of a row that matches the search.
+export struct TextMark {
+    col: int,
+    cols: int,
+    current: bool,      // the match the view is at
 }
 
 export struct TextRow {
@@ -35,6 +50,17 @@ export struct TextRow {
     runs: [TextRun],
     cols: int,          // the row's width in columns
     heading: bool,
+    marks: [TextMark],
+}
+
+// The search in one slot. Filled by TextHub.
+export struct TextFind {
+    status: string,     // "3 of 41", "No matches", ...; "" with nothing to look for
+    count: int,
+    serial: int,        // grows when the view should bring the current match on screen
+    row: int,           // where that match is
+    col: int,
+    end-col: int,
 }
 
 // What one slot shows. Filled by TextHub.
@@ -42,8 +68,8 @@ export struct TextState {
     rows: [TextRow],    // a lazy model: only the rows on screen are made
     max-cols: int,      // the widest row (sets the horizontal scroll)
     number-cols: int,   // digits of the last line number; 0: no line numbers
-    language: string,   // "CSS", "HTML / XML", ...; "" for plain text
-    can-highlight: bool,// a language, and small enough to colour
+    language: string,   // "CSS", "HTML", "Plain text", ...; "" for a text that is no file
+    can-highlight: bool,// something in it to colour, and small enough
     too-large: bool,    // a language, but past the highlight limit
     note: string,       // "Showing the first 5,000,000 of 10,912,345 characters"
     status: string,     // why there is no text; "" when there is
@@ -54,6 +80,7 @@ export struct TextState {
 
 export global TextViews {
     in property <[TextState]> states;           // by slot
+    in property <[TextFind]> finds;             // by slot
     in-out property <bool> wrap: false;
     in-out property <bool> highlight: true;
     // Wrap is on and the slot's width is now this many columns (0 when wrap is off).
@@ -74,6 +101,17 @@ export global TextViews {
     pure callback offset-at(int, int, int) -> int;
     pure callback row-of(int, int) -> int;
     pure callback col-of(int, int) -> int;
+
+    // The search bar, shared by every viewer.
+    in-out property <bool> find-open;
+    in-out property <string> find-text;
+    in-out property <bool> find-case;
+    in-out property <bool> find-word;
+    // Look for a text in a slot (match case, whole word), from a byte offset on: the
+    // first match there becomes the current one, or none with -1. "" ends the search.
+    callback find(int, string, bool, bool, int);
+    // The next match (1) or the one before (-1); from a byte offset when none is current.
+    callback find-step(int, int, int);
 }
 
 // A horizontal scroll bar in the shell's style (ScrollThumb, turned).
@@ -230,6 +268,47 @@ export component TextViewer inherits Rectangle {
         root.mark-a();
         root.mark-b();
     }
+    // The search. What the bar says goes to C++; the matches come back in the rows and
+    // the place to show in `finds`.
+    property <TextFind> hit: TextViews.finds[root.slot];
+    property <int> hit-serial: root.hit.serial;
+    property <string> find-text: TextViews.find-open ? TextViews.find-text : "";
+    property <bool> find-case: TextViews.find-case;
+    property <bool> find-word: TextViews.find-word;
+    changed find-text => { root.run-find(root.top-offset()); }
+    changed find-case => { root.run-find(root.top-offset()); }
+    changed find-word => { root.run-find(root.top-offset()); }
+    changed hit-serial => { root.reveal-hit(); }
+    // The byte offset of the first row on screen.
+    pure function top-offset() -> int {
+        TextViews.offset-at(root.slot, ceil(-list.content-y / root.row-h), 0)
+    }
+    function run-find(from: int) {
+        TextViews.find(root.slot, root.find-text, root.find-case, root.find-word, from);
+    }
+    function find-next(dir: int) { TextViews.find-step(root.slot, dir, root.top-offset()); }
+    public function open-find() {
+        TextViews.find-open = true;
+        find-box.focus-all();
+    }
+    public function close-find() {
+        TextViews.find-open = false;
+        keys.focus();
+    }
+    // Leave the scroll alone while the match is well on screen; else put it in the
+    // middle, and sideways back to the line's start when it shows from there.
+    function reveal-hit() {
+        let y = root.hit.row * root.row-h;
+        if y < -list.content-y || y + 2 * root.row-h > -list.content-y + list.visible-height {
+            list.content-y = clamp((list.visible-height - root.row-h) / 2 - y, -max(0px, list.content-height - list.visible-height), 0px);
+        }
+        let x0 = root.hit.col * root.char-w;
+        let x1 = root.hit.end-col * root.char-w;
+        if x0 < root.scroll-x || x1 > root.scroll-x + root.text-w {
+            root.scroll-to-x(x1 + 4 * root.char-w <= root.text-w ? 0px : x0 - root.text-w / 3);
+        }
+    }
+
     // A wider pane, or a text that changed width, moves the end of the sideways scroll
     // without a new layout: keep the scroll inside it.
     property <length> scroll-range: max(0px, root.content-w - root.text-w);
@@ -242,18 +321,20 @@ export component TextViewer inherits Rectangle {
     init => {
         TextViews.layout(root.slot, root.wrap-cols);
         TextViews.view-cols(root.slot, root.first-col, root.view-count);
+        // A viewer that comes up while the bar is open marks its text but stays put.
+        root.run-find(-1);
     }
 
     pure function tone-colour(tone: int) -> color {
         if !root.colours { return Theme.text; }
         if Theme.dark {
-            return tone == 1 ? #7f8b9c : tone == 2 ? #a8d58a : tone == 3 ? #e5b86e : tone == 4 ? #c79bf2
+            return tone == 1 ? #8a96a8 : tone == 2 ? #a8d58a : tone == 3 ? #e5b86e : tone == 4 ? #c79bf2
                  : tone == 5 ? #74bdf7 : tone == 6 ? #ef9f6a : tone == 7 ? #9aa1b2 : tone == 8 ? #66c7c0
-                 : tone == 9 ? #f28b8b : Theme.text;
+                 : tone == 9 ? #f28b8b : tone == 10 ? #8fb8ff : tone == 11 ? #5fd0e6 : Theme.text;
         }
-        return tone == 1 ? #6a7380 : tone == 2 ? #23803a : tone == 3 ? #a6590a : tone == 4 ? #7d3fc8
-             : tone == 5 ? #0b5fbf : tone == 6 ? #a84f00 : tone == 7 ? #57606a : tone == 8 ? #0b7a77
-             : tone == 9 ? #c0302c : Theme.text;
+        return tone == 1 ? #5c6572 : tone == 2 ? #1c7031 : tone == 3 ? #955008 : tone == 4 ? #7d3fc8
+             : tone == 5 ? #0b5fbf : tone == 6 ? #a84f00 : tone == 7 ? #57606a : tone == 8 ? #0a6c69
+             : tone == 9 ? #c0302c : tone == 10 ? #1f4fa8 : tone == 11 ? #006f94 : Theme.text;
     }
     function col-at(x: length) -> int {
         max(0, round((x - root.text-x + root.scroll-x) / root.char-w))
@@ -296,6 +377,9 @@ export component TextViewer inherits Rectangle {
             background: Theme.panel;
             Rectangle { y: parent.height - 1px; height: 1px; background: Theme.hairline; }
             HorizontalLayout {
+                // Sized by the bar, never the other way: its labels shorten when narrow.
+                x: 0px;
+                width: parent.width;
                 padding-left: 10px;
                 padding-right: 10px;
                 padding-top: 6px;
@@ -308,14 +392,24 @@ export component TextViewer inherits Rectangle {
                     toggled => { TextViews.wrap = !TextViews.wrap; }
                 }
                 ToolCheck {
-                    text: root.state.language == "" ? "Highlight" : "Highlight " + root.state.language;
-                    tip: root.state.too-large ? "Too large to highlight" : root.state.language == "" ? "Plain text: nothing to highlight" : "Syntax colours";
+                    text: "Highlight";
+                    tip: root.state.too-large ? "Too large to highlight" : !root.state.can-highlight ? "Nothing to highlight in this text" : "Colours for what the text is made of";
                     enabled: root.state.can-highlight;
                     checked: TextViews.highlight && root.state.can-highlight;
                     toggled => {
                         TextViews.highlight = !TextViews.highlight;
                         TextViews.highlight-changed();
                     }
+                }
+                // What the text reads as (picked from its content). Narrow: left out, the file's
+                // type is in the header too.
+                if root.state.language != "" && root.width >= 450px : ToolSep { }
+                if root.state.language != "" && root.width >= 450px : Text {
+                    text: root.state.language;
+                    color: Theme.muted;
+                    font-size: Theme.small;
+                    vertical-alignment: center;
+                    accessible-label: "Read as " + root.state.language;
                 }
                 if root.state.note != "" || root.state.too-large : ToolSep { }
                 if root.state.note != "" : Text {
@@ -342,11 +436,110 @@ export component TextViewer inherits Rectangle {
                     vertical-alignment: center;
                 }
                 ToolButton {
+                    glyph: Glyph.search;
+                    tip: "Search in this text (Ctrl+F)";
+                    checked: TextViews.find-open;
+                    enabled: root.state.rows.length > 0 || TextViews.find-open;
+                    clicked => { if TextViews.find-open { root.close-find(); } else { root.open-find(); } }
+                }
+                ToolButton {
                     glyph: VGlyph.copy;
-                    text: root.has-selection ? "Copy selection" : "Copy all";
+                    text: root.width < (root.has-selection ? 520px : 450px) ? "Copy" : root.has-selection ? "Copy selection" : "Copy all";
                     tip: root.has-selection ? "Copy the selected text (Ctrl+C)" : "Copy the whole text";
                     enabled: root.state.rows.length > 0;
                     clicked => { root.copy-selection(); }
+                }
+            }
+        }
+
+        // The search bar: a strip of its own at the top right, so it hides no match.
+        // Always there (closed: no height), or open-find() could not give it the focus.
+        Rectangle {
+            visible: TextViews.find-open;
+            height: TextViews.find-open ? 40px : 0px;
+            min-width: 0px;
+            clip: true;
+            background: Theme.panel;
+            Rectangle { y: parent.height - 1px; height: 1px; background: Theme.hairline; }
+            HorizontalLayout {
+                x: parent.width - self.width;
+                width: min(parent.width, 640px);
+                height: 40px;
+                padding-left: 10px;
+                padding-right: 10px;
+                padding-top: 4px;
+                padding-bottom: 4px;
+                spacing: 4px;
+                find-box := SearchBox {
+                    horizontal-stretch: 1;
+                    min-width: 80px;
+                    name: "Search in this text";
+                    placeholder: "Search in this text";
+                    text <=> TextViews.find-text;
+                    key(e) => {
+                        if e.text == Key.Escape { root.close-find(); return accept; }
+                        if e.text == Key.Return || e.text == Key.F3 {
+                            root.find-next(e.modifiers.shift ? -1 : 1);
+                            return accept;
+                        }
+                        // Here Ctrl+F is this bar's, not the file search's.
+                        if e.modifiers.control && !e.modifiers.alt && (e.text == "f" || e.text == "F") {
+                            self.focus-all();
+                            return accept;
+                        }
+                        if e.modifiers.alt && !e.modifiers.control && (e.text == "c" || e.text == "C") {
+                            TextViews.find-case = !TextViews.find-case;
+                            return accept;
+                        }
+                        if e.modifiers.alt && !e.modifiers.control && (e.text == "w" || e.text == "W") {
+                            TextViews.find-word = !TextViews.find-word;
+                            return accept;
+                        }
+                        return reject;
+                    }
+                }
+                Text {
+                    min-width: 72px;
+                    text: root.hit.status;
+                    color: root.hit.count == 0 && root.hit.status != "" ? Theme.warning : Theme.muted;
+                    font-size: Theme.small;
+                    horizontal-alignment: right;
+                    vertical-alignment: center;
+                    overflow: elide;
+                }
+                ToolButton {
+                    y: 6px;
+                    glyph: Glyph.sort-up;
+                    tip: "Previous match (Shift+Enter)";
+                    enabled: root.hit.count > 0;
+                    clicked => { root.find-next(-1); }
+                }
+                ToolButton {
+                    y: 6px;
+                    glyph: Glyph.sort-down;
+                    tip: "Next match (Enter)";
+                    enabled: root.hit.count > 0;
+                    clicked => { root.find-next(1); }
+                }
+                ToolButton {
+                    y: 6px;
+                    text: parent.width >= 560px ? "Match case" : "Aa";
+                    tip: "Match case (Alt+C)";
+                    checked: TextViews.find-case;
+                    clicked => { TextViews.find-case = !TextViews.find-case; }
+                }
+                ToolButton {
+                    y: 6px;
+                    text: parent.width >= 560px ? "Whole word" : "Word";
+                    tip: "Whole word (Alt+W)";
+                    checked: TextViews.find-word;
+                    clicked => { TextViews.find-word = !TextViews.find-word; }
+                }
+                ToolButton {
+                    y: 6px;
+                    glyph: Glyph.dismiss;
+                    tip: "Close the search (Esc)";
+                    clicked => { root.close-find(); }
                 }
             }
         }
@@ -389,11 +582,6 @@ export component TextViewer inherits Rectangle {
                             background: Theme.accent.with-alpha(0.45);
                         }
                     }
-                    if in-sel && c1 > c0 : Rectangle {
-                        x: root.text-x + c0 * root.char-w - root.scroll-x;
-                        width: (c1 - c0) * root.char-w;
-                        background: Theme.selected;
-                    }
                     if row.number != "" : Text {
                         x: 0px;
                         width: root.gutter-w - root.char-w;
@@ -409,6 +597,22 @@ export component TextViewer inherits Rectangle {
                         x: root.gutter-w;
                         width: max(0px, parent.width - root.gutter-w);
                         clip: true;
+                        for mark in row.marks : Rectangle {
+                            x: root.pad + mark.col * root.char-w - root.scroll-x;
+                            y: 1px;
+                            width: mark.cols * root.char-w;
+                            height: root.row-h - 2px;
+                            border-radius: 2px;
+                            border-width: mark.current ? 1px : 0px;
+                            border-color: Theme.dark ? #ffc04d : #b35c00;
+                            background: mark.current ? (Theme.dark ? #4a2a00 : #ffdf9e) : (Theme.dark ? #3d3414 : #ffeb99);
+                        }
+                        // Over the marks, so a selected match still looks selected.
+                        if in-sel && c1 > c0 : Rectangle {
+                            x: root.pad + c0 * root.char-w - root.scroll-x;
+                            width: (c1 - c0) * root.char-w;
+                            background: Theme.accent.with-alpha(0.45);
+                        }
                         // One element per run, sized by the font: a row of a minified
                         // script holds hundreds (C++ sends only the columns near the view).
                         for run in row.runs : Text {
@@ -419,7 +623,7 @@ export component TextViewer inherits Rectangle {
                             color: row.heading ? Theme.accent : root.tone-colour(run.tone);
                             font-family: "Consolas";
                             font-size: 12px;
-                            font-weight: row.heading ? 700 : 400;
+                            font-weight: row.heading || (root.colours && run.tone == 10) ? 700 : 400;
                             font-italic: root.colours && run.tone == 1;
                             vertical-alignment: center;
                         }
@@ -474,6 +678,17 @@ export component TextViewer inherits Rectangle {
                 }
             }
 
+            // The space under a short text: a click there is a click on the text too.
+            TouchArea {
+                y: root.state.rows.length * root.row-h;
+                height: max(0px, parent.height - self.y);
+                mouse-cursor: MouseCursor.text;
+                clicked => {
+                    root.sel-on = false;
+                    keys.focus();
+                }
+            }
+
             keys := FocusScope {
                 width: 0px;
                 height: 0px;
@@ -484,6 +699,30 @@ export component TextViewer inherits Rectangle {
                     }
                     if e.modifiers.control && (e.text == "a" || e.text == "A") {
                         root.select-all();
+                        return accept;
+                    }
+                    if e.modifiers.control && !e.modifiers.alt && (e.text == "f" || e.text == "F") {
+                        root.open-find();
+                        return accept;
+                    }
+                    if e.text == Key.F3 {
+                        if TextViews.find-open && TextViews.find-text != "" {
+                            root.find-next(e.modifiers.shift ? -1 : 1);
+                        } else {
+                            root.open-find();
+                        }
+                        return accept;
+                    }
+                    if TextViews.find-open && e.modifiers.alt && !e.modifiers.control && (e.text == "c" || e.text == "C") {
+                        TextViews.find-case = !TextViews.find-case;
+                        return accept;
+                    }
+                    if TextViews.find-open && e.modifiers.alt && !e.modifiers.control && (e.text == "w" || e.text == "W") {
+                        TextViews.find-word = !TextViews.find-word;
+                        return accept;
+                    }
+                    if e.text == Key.Escape && TextViews.find-open {
+                        root.close-find();
                         return accept;
                     }
                     if e.text == Key.Escape && root.sel-on {

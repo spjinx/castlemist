@@ -17,8 +17,13 @@
 
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
+
+namespace castlemist::extract {
+struct PagedImage;  // castlemist/extract/pimg_paged.h
+}
 
 namespace castlemist::ui::shell {
 
@@ -107,6 +112,20 @@ std::string image_label(int width, int height, const std::string& format);
 /// of them, RGBA8 (so 2 * cell pixels square). Dark greys for the dark theme.
 std::vector<uint8_t> image_checker_tile(int cell, bool dark);
 
+/// What the viewer shows behind an image. Only the view: exports never have it.
+struct ImageBackground {
+    int kind = 0;               ///< 0 checker, 1 black, 2 white, 3 `rgb`
+    uint32_t rgb = 0x808080;    ///< the user's colour, 0xRRGGBB; kept under any kind
+    bool operator==(const ImageBackground&) const = default;
+};
+/// As the one saved number (the kind in the top byte), and back. A missing number, or
+/// one with no such kind, gives the default.
+uint32_t image_background_pack(const ImageBackground& background);
+ImageBackground image_background_unpack(std::optional<uint32_t> saved);
+/// The choice kept between runs, with the shell's other preferences (ui_prefs.cpp).
+ImageBackground image_background_load();
+void image_background_save(const ImageBackground& background);
+
 // ------------------------------------------------------------------ bridge --
 
 /// The image entry on show in the classic pane.
@@ -115,7 +134,11 @@ struct ImageEntry {
     bool decodable = false;   ///< image_decodable() says yes: the shell's viewer shows it
     bool atlas = false;       ///< a composed PIMG atlas (the "Full atlas" switch applies)
     uint32_t base = 0;
-    ImageRaw raw;             ///< a copy of the preview payload (empty unless decodable)
+    ImageRaw raw;             ///< a copy of the preview payload (empty unless decodable, and for a paged map)
+    /// A map too large for one picture (shell_paged.h): its pages, and the archive
+    /// they are read from. Null for every other image.
+    std::shared_ptr<const castlemist::extract::PagedImage> paged;
+    std::string dat_path;
 };
 /// UI thread. Copies the pixels, so ask once per applied entry.
 ImageEntry image_entry();

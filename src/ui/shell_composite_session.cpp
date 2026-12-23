@@ -22,7 +22,10 @@
 #include <thread>
 
 #include "castlemist/extract/entry_extractor.h"
+#include "castlemist/extract/material_edit.h"
+#include "castlemist/format/struct_template.h"
 #include "castlemist/native/gw2dat.h"
+#include "castlemist/native/gw2model.hpp"
 #include "castlemist/ripper/atlas.h"
 #include "castlemist/ripper/thumbnail.h"
 
@@ -217,6 +220,27 @@ public:
     bool texture(uint32_t fileId, ModelTextureCPU& out) override {
         ensure();
         return ::decode_texture_rgba(dat_, fileId, out);
+    }
+    GameMaterial game_material(uint32_t modelFile, uint32_t index, uint32_t materialBase,
+                               ModelPreview& textures) override {
+        namespace ex = castlemist::extract;
+        ensure();
+        const auto tpl = castlemist::tpl::get_or_auto_load();
+        if (!tpl) return {};
+        const ex::TextureLookup lookup = ex::model_texture_lookup(dat_, textures, nullptr);
+        GameMaterial current;
+        current.index = index;
+        if (modelFile) {
+            const std::vector<ex::ModelMaterialRef> refs = ex::load_model_materials(dat_, *tpl, modelFile);
+            const castlemist::model::Material* source = ex::find_model_material(refs, index);
+            if (!source) return {};
+            return ex::rebuild_game_material(dat_, *tpl, current, source, ex::MaterialEdit{}, lookup);
+        }
+        const std::vector<uint32_t> ids = get_by_file_id(dat_, materialBase);
+        if (ids.empty()) return {};
+        castlemist::model::Material bare{};
+        bare.materialFile = ids.front();
+        return ex::rebuild_game_material(dat_, *tpl, current, &bare, ex::MaterialEdit{}, lookup);
     }
 
 private:

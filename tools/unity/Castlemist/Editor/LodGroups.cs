@@ -102,7 +102,7 @@ namespace Castlemist
         }
 
         /// An instance's own heights (instances[].lod): the prefab's renderers per level, the
-        /// heights from `distances`, the prefab's own cull height kept. False when it has no LODGroup.
+        /// heights from `distances`, its cull height kept. False when it has no LODGroup.
         public static bool Override(GameObject inst, double[] distances)
         {
             LODGroup lg = inst.GetComponent<LODGroup>();
@@ -112,12 +112,33 @@ namespace Castlemist
             // 2026-10-27: a generated last level (LowerLods) is not one of the model's: its levels get the
             // heights, then the generated one its split again.
             int gen = LowerLods.GeneratedLevels(lods), levels = lods.Length - gen;
-            double[] h = ModelLods.TransitionHeights(lg.size, distances, levels, lods[lods.Length - 1].screenRelativeTransitionHeight);
-            // A cull that drops levels on the override keeps them (props never cull: cannot happen for them).
-            for (int k = 0; k < levels - 1 && k < h.Length - 1; ++k) lods[k].screenRelativeTransitionHeight = (float)h[k];
+            // A level beyond the cull distance is kept, just before the cull (it had the prefab's nearer height until 0.6.1).
+            double[] h = ModelLods.KeptHeights(lg.size, distances, levels, lods[lods.Length - 1].screenRelativeTransitionHeight);
+            for (int k = 0; k < levels - 1; ++k) lods[k].screenRelativeTransitionHeight = (float)h[k];
             if (gen > 0) LowerLods.Resplit(lods);
-            lg.SetLODs(lods);
+            SetLods(lg, lods);
             return true;
+        }
+
+        /// A placed prop's levels, at its placed scale: Performance.KeepNear on every group, then its own distances
+        /// (instances[].lod, null: none), which read the cull height KeepNear left. True when it got its own heights.
+        public static bool Placed(GameObject inst, double[] distances)
+        {
+            foreach (LODGroup g in inst.GetComponentsInChildren<LODGroup>(true)) Performance.KeepNear(g, Performance.KeepNearMetres);
+            return distances != null && Override(inst, distances);
+        }
+
+        /// SetLODs without its side effect: it measures the group again, with the particles as they fly at that
+        /// moment, and heights made for the meshes' size then switch and cull many times too far. A group that
+        /// draws meshes keeps its size and centre; one of particles only is measured.
+        public static void SetLods(LODGroup lg, LOD[] lods)
+        {
+            float size = lg.size;
+            Vector3 centre = lg.localReferencePoint;
+            lg.SetLODs(lods);
+            if (!lods.Any(l => l.renderers != null && l.renderers.Any(r => r != null && !(r is ParticleSystemRenderer)))) return;
+            lg.localReferencePoint = centre;
+            lg.size = size;
         }
 
         /// Strictly decreasing heights in (0, 1] then the last one in [0, 1), every level with a renderer.

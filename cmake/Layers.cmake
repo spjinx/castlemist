@@ -83,13 +83,25 @@ function(castlemist_link_runtime target)
         return()
     endif()
 
-    get_filename_component(_bindir "${CMAKE_CXX_COMPILER}" DIRECTORY)
-    foreach(_dll libstdc++-6 libgcc_s_seh-1 libwinpthread-1)
-        if (EXISTS "${_bindir}/${_dll}.dll")
-            add_custom_command(TARGET ${target} POST_BUILD
-                COMMAND ${CMAKE_COMMAND} -E copy_if_different
-                        "${_bindir}/${_dll}.dll" "$<TARGET_FILE_DIR:${target}>"
-                COMMENT "runtime: ${_dll}.dll")
-        endif()
-    endforeach()
+    # One copy per DLL for the whole build, in a target every exe waits for. A
+    # POST_BUILD copy on each exe made some forty links write the same three files
+    # into bin/ at once, and a from-scratch parallel build died now and then with
+    # "Error copying file (if different) ... No such file or directory".
+    if (NOT TARGET castlemist_runtime_dlls)
+        get_filename_component(_bindir "${CMAKE_CXX_COMPILER}" DIRECTORY)
+        set(_copies "")
+        foreach(_dll libstdc++-6 libgcc_s_seh-1 libwinpthread-1)
+            if (EXISTS "${_bindir}/${_dll}.dll")
+                add_custom_command(OUTPUT "${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/${_dll}.dll"
+                    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                            "${_bindir}/${_dll}.dll" "${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/${_dll}.dll"
+                    DEPENDS "${_bindir}/${_dll}.dll"
+                    COMMENT "runtime: ${_dll}.dll"
+                    VERBATIM)
+                list(APPEND _copies "${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/${_dll}.dll")
+            endif()
+        endforeach()
+        add_custom_target(castlemist_runtime_dlls DEPENDS ${_copies})
+    endif()
+    add_dependencies(${target} castlemist_runtime_dlls)
 endfunction()

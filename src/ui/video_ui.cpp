@@ -2,6 +2,7 @@
 /// @brief The Bink video transport, its subtitles and CINP cinematic clip list.
 
 #include "detail/app_state.h"
+#include "detail/latest_job.h"
 
 #include "castlemist/core/text.h"
 
@@ -12,6 +13,37 @@
 namespace castlemist::ui {
 
 // ---------------------------------------------------------------- Bink video
+
+namespace {
+
+// The subtitle search. One worker: it runs only the newest video's, and a search that
+// another video has replaced stops at its next file.
+LatestJobRunner& subtitle_runner() {
+    static LatestJobRunner runner;
+    return runner;
+}
+
+/// Puts @p text on the band over the video; "" takes the band away.
+void show_video_subtitle(std::wstring text) {
+    const HWND band = g_app->hwnd_video_subtitle;
+    if (band == nullptr) return;
+    if (text != g_app->video_sub_shown) {
+        g_app->video_sub_shown = std::move(text);
+        SetWindowTextW(band, g_app->video_sub_shown.c_str());
+        layout_video_subtitle();
+        InvalidateRect(band, nullptr, TRUE);
+    }
+    ShowWindow(band, g_app->video_sub_shown.empty() ? SW_HIDE : SW_SHOWNA);
+}
+
+/// The video on show is closing: its lines, its search and the band go.
+void drop_video_subtitles() {
+    g_app->video_subs.reset();
+    subtitle_runner().cancel(g_app->video_subs.generation());
+    show_video_subtitle({});
+}
+
+} // namespace
 
 // Refreshes the transport row: Play/Pause caption, seek position, "m:ss / m:ss
 // (frame N/M)" readout, and the toggle check states.
@@ -39,39 +71,34 @@ void update_video_ui(bool reset) {
     SetWindowTextW(g_app->hwnd_video_play, castlemist::vid::playing() ? L"❚❚ Pause" : L"▶ Play");
     SendMessageW(g_app->hwnd_video_loop, BM_SETCHECK, castlemist::vid::looping() ? BST_CHECKED : BST_UNCHECKED, 0);
     SendMessageW(g_app->hwnd_video_mute, BM_SETCHECK, castlemist::vid::muted() ? BST_CHECKED : BST_UNCHECKED, 0);
-    SendMessageW(g_app->hwnd_video_subs, BM_SETCHECK, g_app->video_subs_on ? BST_CHECKED : BST_UNCHECKED, 0);
 
-    // Subtitle overlay: the last line whose trigger time has passed. Lines have a
-    // start time only (the CINP fires them as triggers), so each stays up until
-    // the next one -- capped so a trailing line doesn't linger forever.
-    // Each cue carries a real start AND end (from the CSCN visibility curve), so
-    // this is a plain .srt-style lookup: show the cue whose window contains the
-    // playback head, nothing otherwise.
-    int want = -1;
-    if (g_app->video_subs_on) {
-        for (size_t i = 0; i < g_app->video_subs.size(); ++i) {
-            const SubtitleLine& l = g_app->video_subs[i];
-            if (pos + 1e-3 >= l.time && pos < l.end_time) { want = static_cast<int>(i); break; }
-        }
-    }
-    if (want != g_app->video_sub_shown) {
-        g_app->video_sub_shown = want;
-        SetWindowTextW(g_app->hwnd_video_subtitle, want < 0 ? L"" : g_app->video_subs[want].text.c_str());
-        InvalidateRect(g_app->hwnd_video_subtitle, nullptr, TRUE);
-    }
-    ShowWindow(g_app->hwnd_video_subtitle, (want >= 0) ? SW_SHOW : SW_HIDE);
+    const SubtitleSwitch subs = g_app->video_subs.view();
+    SendMessageW(g_app->hwnd_video_subs, BM_SETCHECK, subs.checked ? BST_CHECKED : BST_UNCHECKED, 0);
+    if ((IsWindowEnabled(g_app->hwnd_video_subs) != FALSE) != subs.enabled)
+        EnableWindow(g_app->hwnd_video_subs, subs.enabled);
+    // Read off the frame on show, so the line follows a pause, a seek and a loop.
+    show_video_subtitle(castlemist::vid::is_open() ? g_app->video_subs.text_at(pos) : std::wstring());
 }
 
-// Lays the subtitle band across the bottom of the video surface. Called whenever
-// the preview pane is (re)sized.
+// Sizes the subtitle band to its line, wrapped, along the bottom of the video. Called
+// when the line changes and whenever the preview pane is (re)sized.
 void layout_video_subtitle() {
-    if (g_app == nullptr || g_app->hwnd_video_subtitle == nullptr) return;
+    if (g_app == nullptr || g_app->hwnd_video_subtitle == nullptr || g_app->video_sub_shown.empty()) return;
     RECT rc;
     GetClientRect(g_app->hwnd_preview, &rc);
-    int w = rc.right - rc.left, h = rc.bottom - rc.top;
-    int band_w = std::max(120, w - 40);
-    int band_h = 46;
-    MoveWindow(g_app->hwnd_video_subtitle, (w - band_w) / 2, std::max(0, h - band_h - 14), band_w, band_h, TRUE);
+    const int w = rc.right - rc.left, h = rc.bottom - rc.top;
+    const HWND band = g_app->hwnd_video_subtitle;
+    RECT text{0, 0, std::max(120, w - 40), 0};
+    if (HDC dc = GetDC(band)) {
+        const HGDIOBJ font = reinterpret_cast<HGDIOBJ>(SendMessageW(band, WM_GETFONT, 0, 0));
+        const HGDIOBJ old = font ? SelectObject(dc, font) : nullptr;
+        DrawTextW(dc, g_app->video_sub_shown.c_str(), -1, &text, DT_CALCRECT | DT_CENTER | DT_WORDBREAK | DT_NOPREFIX);
+        if (old) SelectObject(dc, old);
+        ReleaseDC(band, dc);
+    }
+    const int band_w = static_cast<int>(text.right - text.left) + 16;  // spare room, or the control wraps sooner
+    const int band_h = static_cast<int>(text.bottom - text.top);
+    MoveWindow(band, (w - band_w) / 2, std::max(0, h - band_h - 14), band_w, band_h, TRUE);
 }
 
 // Pushes the freshly decoded Bink frame into the D3D preview surface and paints it.
@@ -93,11 +120,7 @@ void stop_video_stream() {
     if (g_app == nullptr) return;
     KillTimer(g_app->hwnd_main, TIMER_VIDEO);
     g_app->video_seek_dragging = false;
-    g_app->video_sub_shown = -1;
-    if (g_app->hwnd_video_subtitle) {
-        SetWindowTextW(g_app->hwnd_video_subtitle, L"");
-        ShowWindow(g_app->hwnd_video_subtitle, SW_HIDE);
-    }
+    drop_video_subtitles();
     castlemist::vid::close();
 }
 
@@ -113,14 +136,7 @@ void stop_video() {
     g_app->cinp_video_bytes.clear();
     g_app->cinp_video_bytes.shrink_to_fit();
     g_app->cinp_video_sel = -1;
-    g_app->video_subs.clear();
-    g_app->video_subs_searched = false;
-    g_app->video_subs_cinp = 0;
-    g_app->video_sub_shown = -1;
-    if (g_app->hwnd_video_subtitle) {
-        SetWindowTextW(g_app->hwnd_video_subtitle, L"");
-        ShowWindow(g_app->hwnd_video_subtitle, SW_HIDE);
-    }
+    drop_video_subtitles();
 }
 
 // Fills the audio-track combo ("All tracks" + one row per track). Only ever
@@ -160,52 +176,56 @@ void populate_video_clips() {
     }
 }
 
-// Locates the CINP cinematic that drives the current movie and loads its timed
-// dialogue. Runs once per entry, on demand (the Subs button), because it reads
-// and decompresses every CINP pack -- a couple of seconds. Needs the index DB
-// open, which is where the CINP list comes from.
-void search_video_subtitles(uint32_t mft_index) {
-    g_app->video_subs.clear();
-    g_app->video_subs_cinp = 0;
-    g_app->video_sub_shown = -1;
-    g_app->video_subs_searched = true;
+void request_video_subtitles() {
+    if (g_app == nullptr || !castlemist::vid::is_open()) return;
+    using Search = VideoSubtitles::Search;
+    const ExtractedEntry& e = g_app->current_entry();
+    const std::string dat_path = g_app->data_gw2.file_info.file_path;
+    const int clip = g_app->cinp_video_sel;
+    std::function<castlemist::extract::MovieSubtitles(const LatestJobRunner::Token&)> find;
 
-    if (!castlemist::db::is_open()) {
-        SetWindowTextW(g_app->hwnd_status_label,
-                       L"Subtitles need the index DB (File → Open Index DB…) to list the CINP scripts.");
-        return;
-    }
-    std::vector<uint32_t> fids = get_by_file_id(g_app->data_gw2, mft_index + 1);
-    if (fids.empty()) {
-        SetWindowTextW(g_app->hwnd_status_label, L"No fileId for this entry — cannot match a cinematic.");
-        return;
-    }
-    std::vector<uint32_t> cinps = castlemist::db::query_base_ids("", "CINP", 0, false, false, 100000);
-    if (cinps.empty()) {
-        SetWindowTextW(g_app->hwnd_status_label, L"No CINP cinematics in the index.");
-        return;
-    }
-
-    HCURSOR prev = SetCursor(LoadCursorW(nullptr, IDC_WAIT));
-    wchar_t msg[160];
-    swprintf(msg, 160, L"Searching %zu cinematic scripts for this movie…", cinps.size());
-    SetWindowTextW(g_app->hwnd_status_label, msg);
-    UpdateWindow(g_app->hwnd_status_label);
-
-    uint32_t found = 0;
-    for (uint32_t fid : fids) {
-        found = find_video_subtitles(g_app->data_gw2.file_info.file_path, cinps, fid, g_app->video_subs);
-        if (found) break;
-    }
-    SetCursor(prev);
-
-    g_app->video_subs_cinp = found;
-    if (found) {
-        swprintf(msg, 160, L"%zu subtitle lines from CINP %u", g_app->video_subs.size(), found);
+    if (e.kind == PreviewKind::Cinematic) {
+        // The scene on show plays the movie: only its own lines are asked for.
+        if (clip < 0 || clip >= static_cast<int>(e.cinp_video_ids.size())) return;
+        const int sequence = clip < static_cast<int>(e.cinp_video_seq.size()) ? e.cinp_video_seq[clip] : -1;
+        find = [dat_path, cinp = e.decompressed, file = e.cinp_video_ids[clip], sequence](const LatestJobRunner::Token&) {
+            return castlemist::extract::scene_movie_subtitles(dat_path, cinp, {file}, sequence);
+        };
+    } else if (g_app->current_mft_index >= g_app->data_gw2.mft_data_list.size()) {
+        g_app->video_subs.decline(Search::LooseFile);
+    } else if (!castlemist::db::usable_for_archive()) {
+        g_app->video_subs.decline(Search::NoIndex);  // it lists the scenes
     } else {
-        swprintf(msg, 160, L"No cinematic script references this movie — no subtitles available.");
+        find = [dat_path, cinps = castlemist::db::query_base_ids("", "CINP", 0, false, false, 100000),
+                files = get_by_file_id(g_app->data_gw2, g_app->current_mft_index + 1)](const LatestJobRunner::Token& t) {
+            return castlemist::extract::find_movie_subtitles(dat_path, cinps, files, [&t] { return t.superseded(); });
+        };
     }
-    SetWindowTextW(g_app->hwnd_status_label, msg);
+    if (find) {
+        const uint64_t generation = g_app->video_subs.begin();
+        subtitle_runner().submit(generation, [generation, hwnd = g_app->hwnd_main,
+                                              find = std::move(find)](const LatestJobRunner::Token& token) {
+            auto result = std::make_unique<VideoSubtitlesResult>();
+            result->generation = generation;
+            try {
+                result->found = find(token);
+            } catch (const std::exception&) {
+                result->found.complete = false;
+            }
+            if (token.superseded()) return;
+            if (PostMessageW(hwnd, WM_APP_VIDEO_SUBS_DONE, 0, reinterpret_cast<LPARAM>(result.get()))) result.release();
+        });
+    } else {
+        subtitle_runner().cancel(g_app->video_subs.generation());
+    }
+    update_video_ui(false);
+}
+
+void on_video_subtitles_done(LPARAM lparam) {
+    const std::unique_ptr<VideoSubtitlesResult> result(reinterpret_cast<VideoSubtitlesResult*>(lparam));
+    if (g_app == nullptr || !result) return;
+    if (!g_app->video_subs.settle(result->generation, std::move(result->found))) return;
+    update_video_ui(false);
 }
 
 // Opens the entry's Bink stream in place and shows its first frame (paused).
@@ -219,9 +239,9 @@ std::wstring start_video(const ExtractedEntry& e) {
     const castlemist::vid::Info& vi = castlemist::vid::info();
     castlemist::gfx::begin_video(vi.width, vi.height);
     populate_video_tracks();
-    layout_video_subtitle();
     present_video_frame();
     update_video_ui(true);
+    request_video_subtitles();
     // ~120 Hz poll. pump() is a cheap BinkWait check until a frame is actually
     // due, so this costs almost nothing between frames and keeps A/V sync tight.
     SetTimer(g_app->hwnd_main, TIMER_VIDEO, 8, nullptr);
@@ -269,8 +289,7 @@ std::wstring cinematic_info_text(const ExtractedEntry& e, const std::wstring& er
     return s;
 }
 
-// Loads the Nth movie a CINP references and starts it. The CINP already gave us
-// the subtitles, so nothing has to be searched for. Returns "" or a reason.
+// Loads the Nth movie a CINP references and starts it. Returns "" or a reason.
 std::wstring start_cinp_video(int index) {
     const auto& ids = g_app->current_entry().cinp_video_ids;
     if (index < 0 || index >= static_cast<int>(ids.size())) return L"this cinematic references no movie";
@@ -293,16 +312,6 @@ std::wstring start_cinp_video(int index) {
     }
 
     g_app->cinp_video_sel = index;
-    // Each movie is its own CSCN sequence with its own timeline, so only that
-    // sequence's cues belong to it.
-    int seq = (index < static_cast<int>(g_app->current_entry().cinp_video_seq.size()))
-                  ? g_app->current_entry().cinp_video_seq[index]
-                  : -1;
-    g_app->video_subs.clear();
-    for (const SubtitleLine& l : g_app->current_entry().subtitles) {
-        if (seq < 0 || l.sequence == seq) g_app->video_subs.push_back(l);
-    }
-    g_app->video_sub_shown = -1;
     if (!castlemist::vid::open(g_app->cinp_video_bytes.data(), g_app->cinp_video_bytes.size())) {
         std::string err = castlemist::vid::last_error();
         return std::wstring(err.begin(), err.end());
@@ -310,9 +319,9 @@ std::wstring start_cinp_video(int index) {
     const castlemist::vid::Info& vi = castlemist::vid::info();
     castlemist::gfx::begin_video(vi.width, vi.height);
     populate_video_tracks();
-    layout_video_subtitle();
     present_video_frame();
     update_video_ui(true);
+    request_video_subtitles();
     SetTimer(g_app->hwnd_main, TIMER_VIDEO, 8, nullptr);
     return {};
 }
@@ -354,17 +363,6 @@ std::wstring video_info_text(const VideoMeta& v, const std::wstring& error) {
     if (castlemist::vid::track_count() > 1) {
         out += L"\r\nThis movie carries one voice track per dubbed language "
                L"(the game plays track id 0 + language+1).\r\n";
-    }
-    if (!g_app->video_subs.empty()) {
-        wchar_t hdr[96];
-        swprintf(hdr, 96, L"\r\nSubtitles — %zu lines (CINP %u)\r\n",
-                 g_app->video_subs.size(), g_app->video_subs_cinp);
-        out += hdr;
-        for (const SubtitleLine& l : g_app->video_subs) {
-            wchar_t t[32];
-            swprintf(t, 32, L"  %6.2fs  ", l.time);
-            out += t + l.text + L"\r\n";
-        }
     }
     return out;
 }

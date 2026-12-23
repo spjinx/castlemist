@@ -29,37 +29,6 @@ const wchar_t* const kSurfaceClass = L"Gw2ToolModelWnd";
 
 constexpr UINT_PTR kTickTimer = 1;
 
-// The view a preview starts from and resets to. The renderer's own reset looks
-// along the model's up axis (the archive's models stand along -Z, and the camera
-// looks down +Z), which shows a character as the top of its head: a preview
-// stands the model up and turns it a little, with the renderer's own orbit, and
-// steps back until the whole of it is in the frame of @p aspect (width / height).
-constexpr float kHomeTilt = 1.5707963f;   // a quarter turn: -Z up becomes the screen's up
-constexpr float kHomeTurn = 0.45f;        // then a three-quarter view
-
-void home_view(const ModelPreview* model, float aspect) {
-    r::reset_view();
-    r::orbit(0.0f, kHomeTilt);
-    r::orbit(kHomeTurn, 0.0f);
-    if (!model || !(model->radius > 1e-3f)) return;
-    // The model's reach from its centre: up and down, and to any side once turned.
-    float up = 0.0f, side2 = 0.0f;
-    for (const ModelMeshCPU& m : model->meshes)
-        for (const GVertex& v : m.vertices) {
-            const float dx = v.px - model->center[0], dy = v.py - model->center[1];
-            up = std::max(up, std::fabs(v.pz - model->center[2]));
-            side2 = std::max(side2, dx * dx + dy * dy);
-        }
-    const float side = std::sqrt(side2);
-    if (up + side <= 1e-3f) return;
-    // Far enough that the nearest part of it still fits the frame's height and width.
-    const float t = std::tan(0.5f * r::camera_fov_y());
-    const float need = side + std::max(up / t, side / (t * std::max(aspect, 0.1f)));
-    r::Camera camera = r::camera();
-    camera.distance = 1.06f * need / model->radius;
-    r::set_camera(camera);
-}
-
 r::RenderMode render_mode(ModelSurface::Mode m) {
     switch (m) {
     case ModelSurface::Mode::Plain: return r::RenderMode::Plain;
@@ -135,7 +104,7 @@ std::unique_ptr<ModelSurface> ModelSurface::create(HWND parent) {
             r::set_gizmo_mode(r::GizmoMode::None);
             r::set_mode(r::RenderMode::Full);
             r::set_grid_under_feet(true);
-            home_view(nullptr, 1.0f);
+            r::home_view(1.0f);
         }
     }
     if (!ok) return nullptr;   // ~ModelSurface destroys the window and the view
@@ -182,8 +151,8 @@ void ModelSurface::set_model(std::shared_ptr<const ModelPreview> model, bool kee
             const bool keep = keep_view && model_;
             const r::Camera camera = r::camera();
             r::set_model(*model);   // resets the view
+            r::home_view(aspect());
             if (keep) r::set_camera(camera);
-            else home_view(model.get(), aspect());
             r::clear_environment_rig();   // a lone model: the game's own preview rig
             // Shader mode needs the game's materials; a model without them falls back.
             if (mode_ == Mode::Shader && model->gameMaterials.empty()) mode_ = Mode::Full;
@@ -199,10 +168,29 @@ void ModelSurface::set_model(std::shared_ptr<const ModelPreview> model, bool kee
     redraw();
 }
 
+bool ModelSurface::update_vertices(const std::vector<MeshVertices>& meshes) {
+    if (!model_) return false;
+    std::vector<size_t> first;   // each mesh's first vertex, as set_model lays them out
+    size_t at = 0;
+    for (const ModelMeshCPU& m : model_->meshes) {
+        first.push_back(at);
+        at += m.vertices.size();
+    }
+    for (const MeshVertices& m : meshes)
+        if (m.mesh >= first.size() || m.vertices.size() != model_->meshes[m.mesh].vertices.size()) return false;
+    bool ok = true;
+    {
+        r::ViewScope scope(CM_SURFACE_VIEW);
+        for (const MeshVertices& m : meshes) ok = r::update_vertices(first[m.mesh], m.vertices.data(), m.vertices.size()) && ok;
+    }
+    redraw();
+    return ok;
+}
+
 void ModelSurface::reset_view() {
     {
         r::ViewScope scope(CM_SURFACE_VIEW);
-        home_view(model_.get(), aspect());
+        r::home_view(aspect());
     }
     redraw();
 }
@@ -298,6 +286,65 @@ void ModelSurface::set_playing(bool on) {
     redraw();
 }
 
+void ModelSurface::set_clips(const ModelPreview& carrier) {
+    if (!model_) return;
+    {
+        r::ViewScope scope(CM_SURFACE_VIEW);
+        r::set_model_clips(carrier);
+    }
+    sync_timer();
+    redraw();
+}
+
+void ModelSurface::pose_clip(int clip, float seconds) {
+    if (!model_) return;
+    {
+        r::ViewScope scope(CM_SURFACE_VIEW);
+        r::set_playing(false);
+        if (clip < 0 || clip >= r::animation_count()) {
+            r::set_animation(-1);
+        } else {
+            if (r::current_animation() != clip) r::set_animation(clip);
+            const float length = r::animation_duration(clip);
+            const bool sane = std::isfinite(seconds) && std::isfinite(length) && length > 0;
+            r::set_anim_time(sane ? std::clamp(seconds, 0.0f, length) : 0.0f);
+        }
+    }
+    sync_timer();
+    redraw();
+}
+
+void ModelSurface::seek(float seconds) {
+    {
+        r::ViewScope scope(CM_SURFACE_VIEW);
+        if (!model_ || r::current_animation() < 0) return;
+        r::set_anim_time(seconds < 0.0f ? 0.0f : seconds);
+    }
+    redraw();
+}
+
+void ModelSurface::set_speed(float speed) { speed_ = std::isfinite(speed) ? std::clamp(speed, 0.0f, 8.0f) : 1.0f; }
+
+float ModelSurface::clip_time() const {
+    r::ViewScope scope(CM_SURFACE_VIEW);
+    return model_ && r::current_animation() >= 0 ? r::anim_time() : 0.0f;
+}
+
+void ModelSurface::set_light(const preview::Light& light) {
+    light_ = light;
+    light_.clamp();
+    {
+        r::ViewScope scope(CM_SURFACE_VIEW);
+        r::set_light_follow(light_.follow);
+        r::set_light_angle(light_.height);
+        r::set_light_turn(light_.turn);
+        r::set_light_intensity(light_.brightness);
+        r::set_sun_scale(light_.brightness);
+        r::set_ambient(light_.ambient);
+    }
+    redraw();
+}
+
 ModelSurface::Stats ModelSurface::stats() const {
     Stats s;
     if (!model_) return s;
@@ -331,13 +378,13 @@ bool ModelSurface::save_frame(const std::string& bmp_path, RECT& screen_rect) {
 }
 
 // The frame timer runs only while something moves by itself, as the main view's does
-// (sync_anim_timer): a playing clip, baked effects, a scrolling material.
+// (sync_anim_timer): render::moves_by_itself. Every paint asks again.
 void ModelSurface::sync_timer() {
     if (!hwnd_) return;
     bool moving = false;
     if (model_) {
         r::ViewScope scope(CM_SURFACE_VIEW);
-        moving = r::is_playing() || (r::has_effects() && r::show_effects()) || r::has_scrolling_materials();
+        moving = r::moves_by_itself();
     }
     if (moving == ticking_) return;
     ticking_ = moving;
@@ -372,10 +419,15 @@ LRESULT ModelSurface::handle(UINT msg, WPARAM wparam, LPARAM lparam) {
         BeginPaint(hwnd, &ps);
         {
             r::ViewScope scope(CM_SURFACE_VIEW);
+            // The renderer runs a clip in real time: at another speed, what the frame added is scaled.
+            const float before = r::anim_time();
             r::render();
+            const float added = r::anim_time() - before;
+            if (speed_ != 1.0f && added > 0.0f) r::set_anim_time(before + added * speed_);
         }
         ++frames_;
         EndPaint(hwnd, &ps);
+        sync_timer();
         return 0;
     }
     case WM_ERASEBKGND:

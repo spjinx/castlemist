@@ -33,13 +33,15 @@ Add `v = 32 * variant count` to offsets marked `+v`. The count is the u32 at
 | +40 | API skin id (dataId) | already known (content_schema.h) |
 | +48 | model fileref (file-index fixup) | `cmap::resolve_all()[0]` |
 | +88 | icon fileref | `cmap::resolve_all()[1]` |
-| +120 | local pointer to a type 378 weight-sibling record | 2,319 armor skins |
+| +84 | race limit: bits 4 asura, 8 charr, 16 human, 32 norn, 64 sylvari; 0 = every race | 294 skins carry one of these bits; on the cultural sets it is the race the name belongs to (Sheepskin 32, Snapdragon 64) |
+| +120 | pointer to a type 378 weight-sibling record (in the same pack for 1,960 skins, in another pack for 359) | 2,319 armor skins |
 | +128 | skin type (0 armor, 2 back, 24 weapon) | agrees with all 9,775 known granting item types |
 | +136 | local pointer to the appearance block, relative to the start of array 10 (content) | points to +216+v on all 4,772 armor skins |
 | +216+v | **u64 appearance token** into Composite `fileData` | Warden Coat 517 and 1558 share a look |
 | +224, +232, +240, +248 (each +v) | four default dye pointers to type 9 colors | skin 517 gives 67, 19, 18, 1 |
 | +264+v | armor slot | agrees with item +184 in 2,918 of 2,936 comparisons |
 | +268+v | weight class | agrees with item +280 in 2,919 of 2,936 comparisons |
+| +288 | weapon type, in the block of a weapon skin (no variants there: +72 of the block) | 2026-12-22: names a skin's own kind for all but 5 of 5,000 named weapon skins |
 
 The 2026-10-03 layout put the token at +208+v in a typical 312-byte record.
 Across the 32 live `cntc` packs on 2026-12-19 that read returned zero tokens.
@@ -54,7 +56,108 @@ Warden Coat 517 has none and points to +216 in a 320-byte record.
 The type table gives no appearance offset. The content map follows +136
 when listed in `localOffsets`, checking that the token fits inside the skin.
 Only records without that relocation use the old +208+v calculation.
-Cache magic `GCAN` forces a rebuild of `GC9N` maps with missing tokens.
+Cache magic `GCAN` forced a rebuild of `GC9N` maps with missing tokens;
+`GCGN` (now) holds the armor sets' facts, the back items' own dyes and models by race
+and sex, and each skin's type, armor slot or weapon type, and weight (`cmap::skin_facts`),
+and outfits (`cmap::outfits`), all below. Older caches (`GCBN` to `GCFN`) are rebuilt. The layout,
+and how to add a section, is written above `kCacheMagic` in `src/format/content_map.cpp`.
+
+Weapon types: 0 sword, 1 hammer, 2 longbow, 3 short bow, 4 axe, 5 dagger,
+6 greatsword, 7 mace, 8 pistol, 10 rifle, 11 scepter, 12 staff, 13 focus,
+14 torch, 15 warhorn, 16 shield, 17 and 18 bundles (666 and 863 skins; which of
+the two is the API's small or large bundle is not known), 19 spear, 20 harpoon
+gun, 21 trident. Types 9 and 22 to 25 have no API names (40 skins). Skin type 9
+is a gathering tool or a fishing rod (115 skins).
+
+46 armor skins name no piece of any race. 35 have no token at all. Seven are
+invisible armor or a quiver, with a token no race has. Four (1107, 2183, 5702:
+leggings; 7831: shoulders) have such a token too, and their record names the
+overlap mesh of one race's boots or gloves of the same set.
+
+### Outfits (type 51)
+
+Measured 2026-12-22 on all 139 outfit records. An outfit is a list of armor
+skins, and each skin has its own token and dyes.
+
+| offset | meaning | evidence |
+| --- | --- | --- |
+| +40 | API outfit id | `/v2/outfits` |
+| +48 | icon fileref | |
+| +72 | local pointer to a list of pointers to skins (type 66), at +96 | all point at armor skins |
+| +80 | how many | matches the list on 139 of 139 |
+
+- 138 have skins; 96 has none. The API lists 137. The other one, 137, is not out
+  yet and has no name (its coat token reads `techvnhic`).
+- Most have two skins: a coat (type 9) that covers the whole body, and a helm
+  (type 11), or a crown or mask that keeps the hair (type 13). 9, 13 and 124 have
+  no headgear. 1 to 5, 7, 12, 59 to 73, 89, 90, 95 and 113 have three to five
+  skins.
+- **All 138 have a coat for each of the ten bodies.** AsuraFemale and CharrFemale
+  take some from the male race (`variantRefRace`). Two leggings, of 5 and 12
+  (skins 1107 and 5702), exist for no race; the coat covers the legs there.
+- Ridwan Hidayatullah's upstream code (commit 92f9ed7) finds outfits by their Composite piece: type 9, layout 3 and
+  `(hideFlags & 0x5800) == 0x5800`. That rule finds 111 of the 138 coats. It also
+  finds 93 pieces that no outfit uses. They are clothes of NPCs (`cannobleabic`,
+  `swimsuitabic`, `jokooic`, ...). They are not listed: nothing gives them a name.
+- `/v2/characters/:id/equipment` does not say which outfit is worn.
+  `/v2/account/outfits` lists only what is unlocked.
+
+An outfit's `dyeFlags` hold two bits per channel: 0 cloth, 1 leather, 2 metal, 3
+fur. A channel exists when it has a `maskDye`.
+
+### Armor sets (measured 2026-12-21)
+
+The dat has no "armor set" object. `castlemist::armor` (armor/sets.h) builds sets
+from these facts, which the content map now records (the
+cache ends in a checksum, and a damaged one is refused whole and rebuilt):
+
+- **Armor skin facts** (`cmap::armor_skins()`): slot, weight, token, the four
+  default dyes, the race limit and the uid (+20) of the type 378 sibling
+  record. 4,772 armor skins, 4,737 with a token.
+- **Outfit skins** (`cmap::outfit_skins()`): the armor skins an outfit (type
+  51) points at, such as outfit 20 at +96 and +104. 281 skins. They are the
+  outfit's own pieces, so the sets leave them out.
+- **Boxes** (`cmap::item_links()`): an item keeps up to 1,024 links. The
+  largest boxes grant 108 skins (item 95080) and 72 (item 95087); the old cap
+  of 64 cut them.
+- **Type 317 lists** (`cmap::skin_lists()`). These objects have no header: their
+  type is only in the pack's index entry (its first dword), and the dword at +16
+  is 0. Layout: a 16-byte GUID, then 64-byte entries from +80. Each entry has
+  the content type at +16 (66 = skin) and a pointer to the object at +24.
+  34,597 objects; 68 name three or more armor skins, 49 name six or more.
+  What the game uses them for is not proven.
+- **Achievement rewards** (`cmap::achievement_skins()`): achievement (type 0)
+  -> item -> [container or item -> item] -> skin, at most four pointers. The
+  walk does not cross type 349 (wardrobe-wide unlock lists), and an
+  achievement that reaches more than 36 armor skins is dropped.
+
+Grouping on the live game: 1,370 groups, **339 full six-piece sets** (Heavy 115,
+Light 114, Medium 110), 95 partial sets of 3 to 5 pieces, 19 of them town
+clothes. 82 armor boxes grant a full set in all three weights, 48 lists name
+full sets, and 11 achievements reward one.
+
+A dye channel's material is in the Composite, not the skin: the race's file
+data for the piece has `dye_flags`, two bits per channel, `(dye_flags >> 2*c) & 3`
+= cloth, leather, metal, fur. The review matched all 14,832 channels it
+checked against the public API. A set export takes each piece's material from
+there (`armor::piece_dye_flags`).
+
+Rules that came out of the 2026-12-21 review:
+
+- One name is one set, also across internal codes: where both fill a slot, the
+  second piece is an alternate (Seaside Scholar's is `seasage*` plus
+  `seasagea*`). Two full sets with one name stay two (`scale.h`, `scalemed.h`).
+- An "X of Y" name teaches the slot word X and never Y ("Body of Koda").
+- A box or list that mixes sets is a set of its own only with six skins, one
+  per slot. Item 82450 holds a choice of pieces for four slots: not a set.
+- A set's key uses the internal code that covers the most slots.
+- "Also in" links the same set in another weight: by sibling records, else by
+  the same name, and only when both sets point at each other. Sets that only
+  share a box or list are "same box", and only when that box holds exactly one
+  set per weight.
+- Nine cultural codes (`cultlab`, `cultlac`, `cultlad`, `cultmab`, `cultmac`,
+  `cultmad`, `culthab`, `culthac`, `culthad`) hold one set of skins per race
+  under one token. Each name is a variant with its own skins, dyes and race.
 
 Tokens seen: Warden Coat 517 `0x00000348C28A32A3`, Warden Leggings 512
 `0x00000C48C28A32A3`, Holographic Dragon set `0x??A5089844F38644` /
@@ -65,6 +168,39 @@ character of another race/gender wears (Holographic greaves: HumanMale
 2693820 = the content-map model; SylvariFemale 2693907). Weapons and back
 items are not in the Composite file; their +48 model is self-contained (it
 carries its own textures).
+
+### Back items (type 2): own dyes and race models
+
+Measured 2026-12-21 over all 458 back skins. `/v2/skins` gives no `dye_slots`
+for backs, so the dat is the only source.
+
+| offset | meaning | evidence |
+| --- | --- | --- |
+| block +8, +16, +24, +32 | default dye pointers to type 9 colors, one per channel (0 = no dye) | 164 skins have some; 10084 gives 137, 315, 1378, 67, and its icon shows that teal |
+| block +40 .. +52 | material index per channel: 1 cloth, 2 leather, 3 metal, 4 fur, 0 not said | armor has slot and weight class here |
+| skin +56, +64 | local pointer to, and count of, 32-byte model variants | 151 skins have 1 to 10 |
+| variant +0, +4, +8 | race (0 Asura, 1 Charr, 2 Human, 3 Norn, 4 Sylvari), sex (0 male, 1 female, 3 either), model fileref | 52 different orders, so the list position says nothing |
+
+"Block" is the appearance block +136 points to. The variant pointer and count
+are in the skin itself, not in the block.
+
+Checked again 2026-12-22 over all 458 back skins: 151 have the pointer, with
+1,022 variants in all. Every race is 0 to 4, every sex is 0, 1 or 3, every +8 is
+a file reference, and the other 20 bytes are always 0, 0, 0, 3, 0. No skin tags
+one race and sex twice. 93 skins tag all five races. The other 58 tag one to
+four, and the rest wear the first listed file. Of the 307 skins without
+the pointer, none lists two models. A type 9 color keeps the same
+material index at +20 of each 24-byte shift entry. Nine colors store the entries
+in the order 1, 4, 2, 3, so look them up by index. That a 0 means cloth is our
+assumption.
+
+These items are dyed in the shader ([gw2-shader-dyes.md](gw2-shader-dyes.md)).
+Undyed, the cape shows its red dye master. `cmap::back_dyes()` reads the dyes and
+`resolve_character()` puts them in the manifest, unless the player chose others.
+`cmap::back_models()` reads the race and sex tags. `cmap::back_model()` picks
+the file: this race and sex, else this race and "either", else this race's other
+sex. `ripper::piece_model_file()` uses it for the character, for a single piece
+and for "Open model". A race with no tag keeps the first listed file.
 
 ## 2. The Composite file (`cmpc` / chunk `comp`, PackCompositeV20)
 
@@ -119,6 +255,14 @@ assembly later), `type` the piece kind (8 boots, 9 coat, 10 gloves, 11 helm,
 Example, Warden Coat for SylvariFemale: mesh 40405, base 151455 (512x256),
 masks 151449/151451/151453/-, normal 151457.
 
+`hideFlags` and `skinFlags` share their bits (2026-12-22): 0 to 10 are the atlas
+slots, 11 to 14 the skin of chest, feet, hands and legs, 16 the ears and beard,
+17 the beard. A skin bit in `skinFlags` means that skin is **seen** on the piece.
+The character's own skin goes there, and the piece paints on it only through
+`maskCut`. Its texture has a pink stand-in skin in that place, which showed as
+pink arms on outfits 8 and 9. A skin bit only in `hideFlags` is covered: the
+piece's own paint goes there.
+
 ## 3. The character atlas (how armor UVs work)
 
 The game composites every armor piece's textures into one 1024x1024
@@ -130,7 +274,8 @@ character atlas; armor models' UVs address that atlas directly (no flip).
   (measured: aquatic helm rect (384,256,640,384), coat (0,512,384,1024),
   boots (896,256,1024,512), gloves (512,384,640,512), helm (0,0,384,256),
   leggings (512,0,1024,256), shoulders (0,256,256,512) in ArmorHeavy). The
-  rectIndex -> type mapping was not decoded; containment is unambiguous.
+  rectIndex groups are the 16 named slots measured in
+  [gw2-armor-atlas.md](gw2-armor-atlas.md) (2026-12-20).
 - **The piece texture is drawn at 2x, anchored at the rect's top-left,
   clipped to the rect:** `tex_px = (atlas_px - rect_origin) / 2`. Checked
   visually on all seven pieces of a SylvariFemale heavy set (UV points land on
@@ -178,8 +323,9 @@ meshes 41502 / 41499 / 41500 / 41501, base textures 256x128 / 64x32 / 64x32 /
 
 **Head.** `faces` (u64 tokens -> type 5, 21 for SylvariFemale: meshes like
 904264 with `*_Face`, `EyeShadows`, `Eyes` submeshes), `hairStyles` (type 6,
-38: hair meshes, usually with a `Skin` scalp mesh, base texture + 2 dye
-masks), `ears` (type 7; Sylvari head leaves).
+38: hair meshes, usually with a scalp mesh, base texture + 2 dye masks; the
+scalp draws with the body's skin material and reads the face's part of the
+atlas, and half of them have no telling name), `ears` (type 7; Sylvari head leaves).
 
 **Everything shares one 1024x1024 character atlas** (blit set
 `fileData.blit_set`, e.g. 2 = ArmorHeavy), by the same rule as armor
@@ -390,8 +536,15 @@ packed exactly like `tokenizeBoneName` ("claviclel" = bone:ClavicleL,
 the deltas at full weight in the bone's own frame -- rotation in degrees
 (x y z), scale (x y z, added to 1), offset (x y z) -- applied at
 clamp(weight, min, max); flag bit 2 applies a left bone's deltas to its right
-twin too. Sylvari female physique 4 (index 3) = broad shoulders and arms,
-fuller hips (`ripper/physique.cpp` bakes it into the meshes and bind pose).
+twin too. The order in the bone's frame is scale, then rotation, then offset.
+Rotation and offset carry down to the child bones, and so does the scale --
+a bigger hand has bigger fingers -- unless flag bit 1 is set: then the scale
+stays on that bone. This is read off the values, not off the client's code:
+NornMale preset 2, `DwarfMelee`, scales `root` by 0.51 with bit 1 clear, which
+only makes sense if the body below it shrinks too (its face ends at 0.82).
+Whether a kept scale moves the child bones' places is open. Sylvari female physique 4 (index 3)
+= broad shoulders and arms, fuller hips (`ripper/physique.cpp` bakes it into
+the meshes and bind pose; the exported bones keep unit scale).
 
 **Additional V20 appearance fields.** Both kinds of bone-scale preset have a
 second array of packed `MorphWeight {u64 name, f32 value}` records. HumanMale

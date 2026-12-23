@@ -21,6 +21,13 @@ namespace castlemist::ripper {
 /// first appended mesh.
 size_t merge_into(ModelPreview& dst, const ModelPreview& src);
 
+/// merge_into, after turning and moving `src` (never resizing it) so its `joint` lands on
+/// `dst`'s joint of the same name (bind pose): geometry and the joints `dst` lacks move with it. A cape made
+/// for another race then hangs from this body's back holster instead of where that
+/// race's back is (after upstream castlemist 92f9ed7, Ridwan Hidayatullah, MIT).
+/// Plain merge_into when either side lacks the joint or the two already coincide.
+size_t merge_aligned(ModelPreview& dst, const ModelPreview& src, const std::string& joint);
+
 /// Places `weapon` so its `weapon_joint` sits on `dst`'s `body_joint` (bind
 /// pose) and appends its geometry rigidly skinned to that body joint; the
 /// weapon's own joints are not added. False (nothing appended) if either

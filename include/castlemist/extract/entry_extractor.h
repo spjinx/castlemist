@@ -7,16 +7,24 @@
 #include <array>
 #include <cstdint>
 #include <functional>
+#include <map>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "castlemist/native/gw2dat.h"
 
 #include "castlemist/format/star_field.h"
 
+namespace castlemist::extract {
+struct PagedImage;  // castlemist/extract/pimg_paged.h
+}
+
 #include "castlemist/extract/content_types.h"
+#include "castlemist/extract/collision_preview.h"
 #include "castlemist/extract/map_types.h"
 #include "castlemist/extract/media_types.h"
 #include "castlemist/extract/model_types.h"
@@ -91,6 +99,14 @@ struct ExtractedEntry {
     ///        as the extraction read it). The setting can change while the extraction
     ///        runs, so whoever shows the result compares the two.
     bool pimg_full_extent = false;
+    /// @brief Set for a PIMG atlas too large for one picture (a side over
+    ///        extract::kPagedMinSide): its pages as a grid, each located in the archive,
+    ///        for a viewer that loads them as needed (castlemist/extract/pimg_paged.h).
+    ///        The preview pixels are then a small stand-in.
+    std::shared_ptr<const castlemist::extract::PagedImage> pimg_paged;
+    /// @brief With pimg_paged: the preview pixels hold no textured page (300 or more
+    ///        of them: left to the viewer).
+    bool pimg_pages_deferred = false;
     /// @}
 
     /// @brief Filled for PreviewKind::Text and PreviewKind::Strs.
@@ -98,6 +114,11 @@ struct ExtractedEntry {
 
     /// @brief Filled for PreviewKind::Model; null if no struct template was loaded.
     std::shared_ptr<ModelPreview> model;
+
+    /// @brief Set for a model's collision file (hvkC) that read: the file as parsed.
+    ///        The entry is then a PreviewKind::Model whose @ref model draws the
+    ///        collision (extract/collision_preview.h), so the model viewer shows it.
+    std::shared_ptr<const castlemist::extract::CollisionDoc> collision;
 
     /// @brief Filled for PreviewKind::Audio: one entry per embedded sound.
     std::vector<AudioClipCPU> audio_clips;
@@ -148,9 +169,11 @@ struct ExtractedEntry {
 /// | `strs` | string table |
 /// | `PF` + `GEOM` | model (needs a struct template) |
 /// | `PF` + `prp2` | map scene |
+/// | `PF` `hvkC` + `havk` | a model's collision, drawn as a model |
 /// | `PF` + `ASND`/`ABNK`/`AMSP`, raw `asnd` | audio |
 /// | `PF` + `cntc` | content datastore |
 /// | `PF` + `STAR` | a sky's star field |
+/// | `PF` + `mpsd` | a map's baked sun shadow, as one depth picture |
 /// | `KB2*`/`BIK*` | Bink video |
 /// | anything printable | plain text |
 ///
@@ -193,8 +216,14 @@ ExtractedEntry extract_entry_indexed(const std::string& file_path, const MftData
 /// Asks @p cancelled after reading the entry's bytes and returns nullopt, before the
 /// decompress and the parse, when it says the result is no longer wanted (the user
 /// has moved to another row). Otherwise the same result, and the same exceptions.
+///
+/// @param file_ids The entry's own fileIds (get_by_file_id on the caller's open
+///                 archive), or null when the caller does not have them. With them a
+///                 preview that only needs the ids (a map shadow's map) does not open
+///                 the archive again to look them up.
 std::optional<ExtractedEntry> extract_entry_indexed(const std::string& file_path, const MftData& entry,
-                                                    uint32_t mft_index, const std::function<bool()>& cancelled);
+                                                    uint32_t mft_index, const std::function<bool()>& cancelled,
+                                                    const std::vector<uint32_t>* file_ids = nullptr);
 
 /// @brief Identify and preview a file that is not inside a .dat.
 ///
@@ -232,8 +261,8 @@ bool pimg_full_atlas();
 /// @name Texture resolution preference
 /// @brief Which member of a full/reduced texture pair model materials should load.
 ///
-/// GW2 stores many textures as a pair at consecutive MFT indices (full at
-/// baseId B, reduced at B-1, same format, exactly half the dimensions) and a
+/// GW2 stores many textures as a pair at consecutive file ids (reduced at F,
+/// full at F+1, same format, exactly double the dimensions) and a
 /// material may reference *either*. Following the reference literally rendered
 /// weapons and armour at half resolution.
 ///
@@ -264,6 +293,8 @@ bool decode_texture_full(Gw2Dat& dat, uint32_t file_id, ModelTextureCPU& out, in
 ///        consecutive fileIds (reduced F, full F+1) as well as format and
 ///        double size -- never by archive order alone, which can put an
 ///        unrelated texture next door. SIZE_MAX for an unknown fileId.
+///        Plain 32-bit "DDS " textures pair too: there the reduced file stores
+///        a mip chain and the full one only its top level.
 size_t texture_entry(Gw2Dat& dat, uint32_t file_id, bool full);
 
 /// Classify a failed texture read. A valid archive entry that could not be read
@@ -288,6 +319,18 @@ bool decode_texture_capped(Gw2Dat& dat, uint32_t fileId, int maxSize, CappedText
 ///        tracing them costs an AMAT walk per material.
 std::shared_ptr<ModelPreview> load_model_by_fileid(Gw2Dat& dat, uint32_t file_id, bool want_game = true);
 
+/// @brief The bgfx state word of a material file's colour effect (the one the game shaders'
+///        trace picks), read once per (file, material token). Thread-safe; one per map load.
+class MaterialBlendWords {
+public:
+    /// Empty when the file does not resolve or has no colour effect.
+    std::optional<uint64_t> get(Gw2Dat& dat, uint32_t amatFile, uint64_t materialToken);
+
+private:
+    std::mutex mutex_;
+    std::map<std::pair<uint32_t, uint64_t>, std::optional<uint64_t>> words_;
+};
+
 /// @brief How a model is loaded.
 struct ModelLoadOptions {
     bool wantGame = true;       ///< Also trace the game (bgfx) shaders per material.
@@ -303,6 +346,12 @@ struct ModelLoadOptions {
     ///        loads a host this way and fetches single clips (anim_view.h); a
     ///        skeleton file with 70 imports otherwise costs seconds to open.
     bool resolveAnimImports = true;
+    /// @brief true = also the file's own blend shapes (ModelMeshCPU::morphs, weight 0): the model
+    ///        view and the single-model exports. Off for maps, worlds and the character
+    ///        ripper, whose meshes carry keys of their own.
+    bool blendShapes = false;
+    /// @brief With wantGame false: fill ModelMaterialCPU::blendWord through this cache.
+    MaterialBlendWords* blendWords = nullptr;
 };
 
 /// @brief As the bool overload, with explicit options.

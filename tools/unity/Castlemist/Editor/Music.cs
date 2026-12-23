@@ -65,7 +65,9 @@ namespace Castlemist
         /// several-map scene keeps its music and ambience with its own export.
         internal static string MapFolder(GameObject env, long mapId)
         {
-            string d = Directory.GetDirectories("Assets/Castlemist_Exports", "map_" + mapId + "_*").FirstOrDefault();
+            // (a project that keeps its exports elsewhere has no Castlemist_Exports folder: the scene's folder then)
+            string d = Directory.Exists("Assets/Castlemist_Exports")
+                ? Directory.GetDirectories("Assets/Castlemist_Exports", "map_" + mapId + "_*").FirstOrDefault() : null;
             return (d ?? Path.GetDirectoryName(env.scene.path)).Replace(Path.DirectorySeparatorChar, '/');
         }
 

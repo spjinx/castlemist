@@ -1,9 +1,11 @@
 /// @file
 /// @brief Applying an extracted entry to the preview surfaces.
 
+#include "detail/posted_result.h"
 #include "detail/app_state.h"
 #include "detail/latest_job.h"
 #include "detail/name_guess_worker.h"
+#include "detail/struct_reader.h"
 
 #include "castlemist/world/load_world.h"
 
@@ -11,6 +13,7 @@
 #include "castlemist/extract/audio_view.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cwchar>
 #include <cstdio>
 
@@ -145,61 +148,109 @@ std::wstring map_preview_text(const std::string& dat_path, uint32_t file_id) {
     return out;
 }
 
-// Walks current_entry.decompressed against the loaded JSON struct template
-// and feeds the resulting ParsedNode tree to the "Structure" tab. Mirrors the
-// same tpl-or-nothing pattern build_model_preview already
-// use: the app works with no template loaded, the tree just explains why it's
-// empty instead of showing one.
+namespace {
+
+// The window the Structure tab's reader posts its results to (WM_APP_STRUCT_READ).
+std::atomic<HWND> g_struct_read_target{nullptr};
+
+// The Structure tab's reader: the template load and the read run on its worker,
+// and the result comes back as WM_APP_STRUCT_READ (apply_struct_read below).
+StructReader& struct_reader() {
+    static StructReader reader([](std::unique_ptr<StructRead> read) {
+        const HWND target = g_struct_read_target.load();
+        StructRead* raw = read.release();
+        if (target == nullptr || !PostMessageW(target, WM_APP_STRUCT_READ, 0, reinterpret_cast<LPARAM>(raw)))
+            delete raw;  // the window is gone: nobody is left to take it
+    });
+    return reader;
+}
+
+} // namespace
+
+void clear_struct_tree() {
+    if (g_app == nullptr) {
+        return;
+    }
+    struct_reader().cancel();  // a read still running is for an entry that is no longer open
+    castlemist::structtree::clear(g_app->hwnd_struct_tree);
+    g_app->struct_tree_dirty = false;
+    if (g_app->struct_root) {
+        g_app->struct_root.reset();
+        populate_struct_container_combo();
+    }
+}
+
+void stop_struct_reads() {
+    g_struct_read_target.store(nullptr);
+    struct_reader().cancel();
+    if (g_app && g_app->hwnd_main) drain_posted<StructRead>(g_app->hwnd_main, WM_APP_STRUCT_READ);
+}
+
+// Reads current_entry.decompressed against the loaded JSON struct template
+// and shows it in the "Structure" tab. Mirrors the same tpl-or-nothing pattern
+// build_model_preview already use: the app works with no template loaded, the
+// tree just explains why it's empty instead of showing one.
 //
-// This does real work -- the struct template can be a multi-megabyte JSON
-// file, and the binary walk itself isn't free either -- so it is deliberately
-// NOT called unconditionally from apply_extracted_entry() any more. Only
-// populate_struct_tree_if_visible() calls it, and only when the Structure tab
-// is actually the one on screen; see that function and its callers
-// (relayout()'s TCN_SELCHANGE path, and here once per fresh selection).
+// The struct template can be a multi-megabyte JSON file, so the read runs on
+// the reader's worker thread: the tab says it is reading, and
+// apply_struct_read() fills it when WM_APP_STRUCT_READ arrives. Only
+// populate_struct_tree_if_visible() and a template reload call this, and only
+// when the Structure tab is actually the one on screen; see that function and
+// its callers (relayout()'s TCN_SELCHANGE path, and here once per fresh
+// selection).
 void populate_struct_tree() {
     if (g_app == nullptr) {
         return;
     }
     g_app->struct_tree_dirty = false;
-    if (g_app->current_entry().decompressed.empty()) {
+    g_app->struct_root.reset();
+    populate_struct_container_combo();
+    const std::vector<uint8_t>& bytes = g_app->current_entry().decompressed;
+    if (bytes.empty()) {
+        struct_reader().cancel();
         castlemist::structtree::clear(g_app->hwnd_struct_tree);
-        g_app->struct_root.reset();
-        populate_struct_container_combo();
         return;
     }
 
-    // Lazy: parses gw2_packfile.json on this first real need, not at startup.
-    auto tpl = castlemist::tpl::get_or_auto_load();
-    if (!tpl) {
+    castlemist::structtree::set_message(g_app->hwnd_struct_tree, L"Reading this file...");
+    // The worker gets its own copy of the bytes: the entry can be replaced while it
+    // reads. A file that is not a packfile is refused by its first bytes, so only
+    // those are copied (a movie is 100 MB), when the template is known to be the
+    // packfile kind.
+    size_t take = bytes.size();
+    if (!(bytes.size() >= 12 && bytes[0] == 'P' && bytes[1] == 'F')) {
+        const auto tpl = castlemist::tpl::get();
+        const auto format = tpl && tpl->is_object() ? tpl->find("format") : nlohmann::json::const_iterator();
+        if (tpl && tpl->is_object() && format != tpl->end() && *format == "gw2packfile") take = std::min<size_t>(take, 16);
+    }
+    g_struct_read_target.store(g_app->hwnd_main);
+    struct_reader().start(std::make_shared<const std::vector<uint8_t>>(bytes.begin(), bytes.begin() + take));
+}
+
+void apply_struct_read(std::unique_ptr<StructRead> read) {
+    if (g_app == nullptr || !read || !struct_reader().current(*read)) {
+        return;  // for an entry that is no longer open, or replaced by a newer read
+    }
+    if (read->no_template) {
         castlemist::structtree::set_message(g_app->hwnd_struct_tree,
             L"No struct template is loaded.\r\n"
             L"Use File -> Load Struct JSON... (gw2_packfile.json) to enable the parsed structure tree.");
-        g_app->struct_root.reset();
-        populate_struct_container_combo();
         return;
     }
-
-    BinaryParser parser;
-    ParsedNodePtr root;
-    std::string error;
-    bool ok = parser.parse(g_app->current_entry().decompressed, *tpl, root, error);
-    if (!ok || !root) {
-        std::wstring werror(error.begin(), error.end());
+    if (!read->file || !read->file->root()) {
+        std::wstring werror(read->error.begin(), read->error.end());
         castlemist::structtree::set_message(g_app->hwnd_struct_tree,
             L"Could not parse this entry against the loaded template:\r\n" + werror);
-        g_app->struct_root.reset();
-        populate_struct_container_combo();
         return;
     }
 
-    castlemist::structtree::set_tree(g_app->hwnd_struct_tree, root);
+    castlemist::structtree::set_tree(g_app->hwnd_struct_tree, read->file);
 
     // The "Chunk:" combo is a navigator over THIS entry's own parsed tree, so
     // it's rebuilt on every fresh parse (new entry selected, or the template
     // got reloaded and changed what's here) -- not just once like the old
     // template-wide fileTypes list used to be.
-    g_app->struct_root = root;
+    g_app->struct_root = read->file->root();
     populate_struct_container_combo();
 }
 
@@ -286,6 +337,7 @@ bool rebake_armor_dyes() {
 
 void stop_audio() {
     if (g_app == nullptr) return;
+    stop_model_sounds();
     castlemist::snd::unload();  // a scrub then loads the next entry's clip, not this one
     // A viewer's sound still decoding for the replaced entry is not started when it
     // comes back: the shell closes that viewer only when it drains its events, later.
@@ -318,6 +370,9 @@ void apply_extracted_entry(uint32_t mft_index, ExtractedEntry&& entry) {
 
     g_app->set_current_entry(std::move(entry));
     g_app->has_loaded_entry = true;
+    g_app->anim_host_base = 0;   // anim_show_host sets it again after this
+    g_app->game_view_error.clear();
+    update_game_view_state();
 
     castlemist::hex::set_data(g_app->hwnd_hex_before, g_app->current_entry().compressed.data(),
                       g_app->current_entry().compressed.size());
@@ -390,6 +445,7 @@ void apply_extracted_entry(uint32_t mft_index, ExtractedEntry&& entry) {
                 material_edits_model_loaded(mft_index, g_app->dye_in_shader ? &u : nullptr);
             }
             castlemist::render::set_model(*g_app->current_entry().model);
+            home_main_view();
             // set_model hands the surface to the model but leaves any loaded
             // scene standing behind it; the "Map" toggle brings it back.
             SendMessageW(g_app->hwnd_show_map, BM_SETCHECK, BST_UNCHECKED, 0);
@@ -414,12 +470,15 @@ void apply_extracted_entry(uint32_t mft_index, ExtractedEntry&& entry) {
 
             // Populate the animation clip selector (item 0 = bind pose).
             KillTimer(g_app->hwnd_main, TIMER_ANIM);
+            g_app->anim_timer_on = false;
             SendMessageW(g_app->hwnd_anim_play, BM_SETCHECK, BST_UNCHECKED, 0);
             castlemist::render::set_playing(false);
             // Keep the "Game 1:1" surface in step: a new entry must not inherit
             // the previous model's playback state on either view.
             castlemist::gw2bgfxview::set_playing(false);
             castlemist::gw2bgfxview::set_animation(-1);
+            castlemist::render::set_playback_speed(1.0f);
+            castlemist::gw2bgfxview::set_playback_speed(1.0f);
             SendMessageW(g_app->hwnd_anim_combo, CB_RESETCONTENT, 0, 0);
             int nclips = castlemist::render::animation_count();
             g_app->anim_seek_dragging = false;
@@ -517,15 +576,6 @@ void apply_extracted_entry(uint32_t mft_index, ExtractedEntry&& entry) {
     case PreviewKind::Cinematic: {
         castlemist::render::clear_model();
         castlemist::gfx::clear_texture();
-        // The CINP already handed us the dialogue; only the movie has to be
-        // fetched. Subtitles are therefore ON from the start here -- unlike the
-        // bare-.bik path, nothing has to be searched for.
-        g_app->video_subs = g_app->current_entry().subtitles;
-        g_app->video_subs_searched = true;
-        g_app->video_subs_cinp = mft_index + 1;
-        g_app->video_subs_on = !g_app->video_subs.empty();
-        SendMessageW(g_app->hwnd_video_subs, BM_SETCHECK,
-                     g_app->video_subs_on ? BST_CHECKED : BST_UNCHECKED, 0);
         populate_video_clips();
         std::wstring err = g_app->current_entry().cinp_video_ids.empty()
                                ? L"this cinematic references no movie"
@@ -560,7 +610,8 @@ void apply_extracted_entry(uint32_t mft_index, ExtractedEntry&& entry) {
     }
 
     castlemist::info::show_entry_info(g_app->hwnd_info, g_app->data_gw2, mft_index, g_app->current_entry(),
-                                      content_links_text(mft_index) + asset_path_text(mft_index) +
+                                      map_names_text_for(mft_index) + content_links_text(mft_index) +
+                                          asset_path_text(mft_index) +
                                       name_guess_text(mft_index) + submesh_names_text() +
                                           asset_age_text(mft_index));
     set_export_enabled(true);
@@ -592,6 +643,11 @@ void cancel_preview_extract() {
     if (g_app != nullptr) extract_runner().cancel(g_app->preview_request.generation);
 }
 
+bool finish_entry_reads(int ms) {
+    const bool entry = extract_runner().finish(ms);
+    return struct_reader().finish(ms) && entry;
+}
+
 void on_entry_selected(uint32_t mft_index) {
     if (g_app == nullptr || mft_index >= g_app->data_gw2.mft_data_list.size()) {
         return;
@@ -618,8 +674,7 @@ void on_entry_selected(uint32_t mft_index) {
     set_export_enabled(false);
     castlemist::hex::set_data(g_app->hwnd_hex_before, nullptr, 0);
     castlemist::hex::set_data(g_app->hwnd_hex_after, nullptr, 0);
-    castlemist::structtree::clear(g_app->hwnd_struct_tree);
-    g_app->struct_tree_dirty = false; // just cleared it -- nothing stale to lazily repopulate yet
+    clear_struct_tree(); // nothing stale to lazily repopulate yet
     castlemist::gfx::clear_texture();
     castlemist::render::clear_model();
     castlemist::texpanel::set_model(g_app->hwnd_tex_info, nullptr);
@@ -642,19 +697,22 @@ void on_entry_selected(uint32_t mft_index) {
     // A model's name guess is worked out on the worker too (name_guess_text takes it),
     // unless the row is named by its asset path, which needs no guess.
     const bool want_guess = g_app->dat_loaded && !g_app->index_asset_paths.contains(mft_index + 1);
-    // A map entry's summary needs its file id (load_world); cheap to look up here.
-    uint32_t file_id = 0;
-    {
-        const std::vector<uint32_t> fids = get_by_file_id(g_app->data_gw2, mft_index + 1);
-        if (!fids.empty()) file_id = fids.front();
+    if (const auto meta = g_app->index_meta.find(mft_index + 1); meta != g_app->index_meta.end()) {
+        const size_t container = meta->second & 0xFFFF;
+        if (container < g_app->idx_cont_names.size() && g_app->idx_cont_names[container] == "mapc") read_map_names();
     }
+    // A map entry's summary needs its file id (load_world), and a map shadow's
+    // preview all of them; cheap to look up here, where the archive is open.
+    std::vector<uint32_t> file_ids = get_by_file_id(g_app->data_gw2, mft_index + 1);
+    const uint32_t file_id = file_ids.empty() ? 0 : file_ids.front();
 
     // Fully self-contained: touches no shared state (own file handle inside
     // extract_entry, copies of everything else). A job a newer selection has
     // replaced stops at its next check and posts nothing: its generation is no
     // longer the request's, so its result would only be discarded on arrival.
     extract_runner().submit(generation, [hwnd_main, generation, mft_index, file_path = std::move(file_path),
-                                         entry_copy, file_id, want_guess](const LatestJobRunner::Token& token) {
+                                         entry_copy, file_id, file_ids = std::move(file_ids),
+                                         want_guess](const LatestJobRunner::Token& token) {
         auto result = std::make_unique<ExtractResult>();
         result->generation = generation;
         result->mft_index = mft_index;
@@ -665,7 +723,8 @@ void on_entry_selected(uint32_t mft_index) {
             // The shell's script viewer loads an AMSP's sounds itself (extract/audio_view.h).
             const castlemist::extract::LightSoundScripts light_scripts;
             std::optional<ExtractedEntry> entry =
-                extract_entry_indexed(file_path, entry_copy, mft_index, [&token] { return token.superseded(); });
+                extract_entry_indexed(file_path, entry_copy, mft_index, [&token] { return token.superseded(); },
+                                      &file_ids);
             if (!entry || token.superseded()) return;
             result->entry = std::move(*entry);
             if (result->entry.kind == PreviewKind::Map)

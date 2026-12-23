@@ -4,6 +4,8 @@
 
 #include "world_materials.h"
 
+#include "detail/backlight_hold.h"
+
 #include "castlemist/exportgltf/blend_mode.h"
 #include "castlemist/exportgltf/shader_profiles.h"
 #include "castlemist/extract/model_types.h"
@@ -63,6 +65,7 @@ void TextureCache::add(ID3D11Device* dev, const CappedTexture& t) {
     e.info.hasCutout = t.hasCutout;
     e.info.looksLikeEffect = t.looksLikeEffect;
     e.info.darkCoverage = dark_coverage(t.mips[0]);
+    e.info.solidWhite = solid_white_mask(t.mips[0], t.width, t.height);
     ++ready_;
     bytes_ += bytes;
 }
@@ -152,8 +155,8 @@ std::vector<std::string> material_setting_warnings(const WorldMaterialSettings& 
     };
     const char* on = "on";
     const char* off = "off";
-    line("groundRepeatsPerChunk = %g: UNPROVEN, ground repeats per chunk; T3D's guess, not in the shader "
-         "(note \xc2\xa7" "1.6)",
+    line("groundRepeatsPerChunk = %g: only for a chunk that stores no ground repeat; every other chunk uses its "
+         "stored number (note \xc2\xa7" "1.6)",
          static_cast<double>(s.groundRepeatsPerChunk));
     line("uvScrollUnitSeconds = %g: UNPROVEN, offset = frac(scroll * t / unit) (note \xc2\xa7" "4)",
          static_cast<double>(s.uvScrollUnitSeconds));
@@ -205,11 +208,19 @@ WorldAlpha world_alpha_mode(const ModelMaterialCPU& mat, bool diffuseHasCutout, 
     const eg::BlendInfo b = eg::decode_blend(mat.renderState, mat.hasRenderState, isEffect,
                                              eg::alpha_tested(eg::profile_for(mat, mat.renderState)));
     if (!mat.hasRenderState) {   // material_export.cpp: cutout first, then effect
+        // The state word alone settles the two cases the pixels get wrong: a coloured glow
+        // on black (it only adds light), and a dark grey rock (solid, not a glow).
+        bool solid = false;
+        if (mat.blendWord) {
+            const eg::BlendPreset p = eg::decode_blend(*mat.blendWord, true, false, false).preset;
+            if (p == eg::BlendPreset::Additive || p == eg::BlendPreset::SoftAdditive) return WorldAlpha::Additive;
+            solid = p == eg::BlendPreset::Opaque;
+        }
         // A clip that keeps only black texels can only be a darkening decal
         // (ruling P7: Queensdale's AMAT 58246 decals, rgb 0 under soft alpha,
         // drew as solid black splats): blend it on its alpha instead.
         if (diffuseHasCutout) return diffuseDarkCoverage ? WorldAlpha::Blend : WorldAlpha::Clip;
-        return b.preset == eg::BlendPreset::Additive ? WorldAlpha::Additive : WorldAlpha::Opaque;
+        return !solid && b.preset == eg::BlendPreset::Additive ? WorldAlpha::Additive : WorldAlpha::Opaque;
     }
     // Each mode below is the preset's exact bgfx factors (decode_blend's
     // table); a blend with no preset (Custom) or one whose factors vary

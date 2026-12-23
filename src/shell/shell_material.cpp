@@ -13,6 +13,7 @@
 #include <windows.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cstring>
 #include <string_view>
@@ -83,6 +84,10 @@ MaterialViewer::MaterialViewer(App& app) : app_(app) { wire(); }
 
 MaterialViewer::~MaterialViewer() { shutdown(); }
 
+void MaterialViewer::apply_palette() {
+    if (session_) session_->backdrop_changed();
+}
+
 void MaterialViewer::shutdown() {
     alive_.reset();
     rest_.stop();
@@ -108,10 +113,17 @@ void MaterialViewer::wire() {
     };
     env.tpl = [] { return castlemist::tpl::get_or_auto_load(); };
     env.changed = [this] { sync(); };
+    env.backdrop = [this]() -> std::array<float, 3> {   // what the picture's box is filled with
+        const slint::Color c = app_.ui->global<Theme>().get_raised();
+        return {c.red() / 255.0f, c.green() / 255.0f, c.blue() / 255.0f};
+    };
     session_ = std::make_unique<cm::MaterialSession>(std::move(env));
 
     v.on_preview_model([this](int row) {
         if (session_) session_->preview(row);
+    });
+    v.on_pick_shape([this](int shape) {
+        if (shape >= 0 && shape <= static_cast<int>(cm::MaterialShape::Flat)) set_shape(static_cast<cm::MaterialShape>(shape));
     });
     v.on_open_model([this](int row) {
         const auto* s = state();
@@ -189,16 +201,16 @@ void MaterialViewer::sync() {
     const cm::MaterialState& s = session_->state();
     const auto& v = app_.ui->global<AmatView>();
     v.set_preview_row(s.preview_row);
-    v.set_preview_note(ss(s.preview_note));
-    // Each render publishes immutable buffers for the selected model and slot.
-    // Leave Slint's images (and uploaded textures) alone until those buffers change.
-    if (s.preview.rgba != preview_seen_) {
-        preview_seen_ = s.preview.rgba;
-        v.set_preview(preview_image(s.preview));
-    }
-    if (s.cube.rgba != cube_seen_) {
-        cube_seen_ = s.cube.rgba;
-        v.set_cube(preview_image(s.cube));
+    v.set_shape(static_cast<int>(s.shown));
+    v.set_has_models(s.has_models);
+    v.set_can_preview(s.can_preview);
+    v.set_picture_label(ss(s.picture.label));
+    v.set_picture_note(ss(s.picture.note));
+    // Each picture is an immutable buffer. Leave Slint's image (and the uploaded
+    // texture) alone until another one is on show.
+    if (s.picture.pixels.rgba != picture_seen_) {
+        picture_seen_ = s.picture.pixels.rgba;
+        v.set_picture(preview_image(s.picture.pixels));
     }
     if (s.models != models_seen_) {
         models_seen_ = s.models;
@@ -337,6 +349,10 @@ void MaterialViewer::set_filter(const std::string& text) {
     rows_ = s && s->doc ? cm::material_shader_filter(*s->doc, filter_) : std::vector<int>{};
     app_.ui->global<AmatView>().set_list_scroll_y(0);
     rebuild_list();
+}
+
+void MaterialViewer::set_shape(cm::MaterialShape shape) {
+    if (session_) session_->set_shape(shape);
 }
 
 void MaterialViewer::show_shader(int index) {

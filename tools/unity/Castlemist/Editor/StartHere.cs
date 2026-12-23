@@ -165,7 +165,7 @@ namespace Castlemist
             if (selFbx != null)
             {
                 selSetUp = ModelSetup.LooksSetUp(selFbx);
-                selIsAvatar = File.Exists(selFbx.Substring(0, selFbx.Length - 4) + ".avatar.json");
+                selIsAvatar = ModelSetup.IsAvatarManifest(selFbx.Substring(0, selFbx.Length - 4) + ".avatar.json");
                 selHumanoid = AssetImporter.GetAtPath(selFbx) is ModelImporter mi && mi.animationType == ModelImporterAnimationType.Human;
             }
             Repaint();

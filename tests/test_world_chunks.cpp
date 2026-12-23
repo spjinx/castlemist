@@ -365,7 +365,9 @@ castlemist::model::Extractor::MapTerrain holes_terrain() {
 
 } // namespace
 
-// The hole rule's inputs are counted; the hole is cut only in the flagged chunk.
+// The client leaves out whole chunks (chunkFlags bit 2: not drawn, bit 4: no terrain collider), never
+// single tiles; the 2-bit tile codes are surfaces. So the flagged chunk is all holes whatever its codes say,
+// and codes 2 and 3 in an unflagged chunk cut nothing. The inputs are counted for the manifest.
 CM_TEST(world_chunks, terrain_hole_stats) {
     std::vector<std::string> warnings;
     const auto terrain = castlemist::world::build_terrain(holes_terrain(), warnings);
@@ -373,8 +375,10 @@ CM_TEST(world_chunks, terrain_hole_stats) {
     const auto& hs = terrain.holeStats;
     CHECK(hs.read);
     CHECK(hs.gridOk);
+    CHECK(hs.why.empty());
     CHECK_EQ(hs.holeChunks, uint64_t(1));
-    CHECK_EQ(hs.holeTiles, uint64_t(1));
+    CHECK_EQ(hs.holeTiles, uint64_t(16));
+    CHECK_EQ(hs.oneBitChunks, uint64_t(0));
     CHECK_EQ(hs.tileCodes[0], uint64_t(62));
     CHECK_EQ(hs.tileCodes[2], uint64_t(1));
     CHECK_EQ(hs.tileCodes[3], uint64_t(1));
@@ -384,136 +388,90 @@ CM_TEST(world_chunks, terrain_hole_stats) {
     CHECK_EQ(hs.chunkFlags[1].first, uint32_t(1));
     CHECK_EQ(hs.chunkFlags[1].second, uint32_t(2));
     CHECK_EQ(terrain.chunkFlags.size(), size_t(4));
-    CHECK(terrain.chunks[0].holes.empty());
-    CHECK_EQ(terrain.chunks[1].holes.size(), size_t(16));
-    CHECK_EQ(int(terrain.chunks[1].holes[0]), 1);
-    for (const auto& w : warnings) CHECK(w.find("hole tiles not read") == std::string::npos);
-
-    // A tileFlagArray of the wrong size: named, nothing cut.
-    auto bad = holes_terrain();
-    bad.tileFlags.resize(3);
-    std::vector<std::string> w2;
-    const auto t2 = castlemist::world::build_terrain(bad, w2);
-    CHECK(!t2.holeStats.read);
-    CHECK(!t2.holeStats.gridOk);
-    CHECK(t2.chunks[1].holes.empty());
-    size_t named = 0;
-    for (const auto& w : w2) named += w.rfind("terrain: hole tiles not read", 0) == 0;
-    CHECK_EQ(named, size_t(1));
-}
-
-// R13-1: the hole rule is judged per flagged chunk, on the mask's shape, not map-wide on how the words read.
-// A synthetic map mixes, in one tileFlagArray: a genuine packed mask (one coherent piece, half of it in
-// 0xBFAAAAAA words that read as -1.33f and as sixteen hole codes), float noise (words that are floats of
-// varied value, as Spirit Vale's), noise whose words are not floats (Spirit Vale's rows 21-24), a small
-// genuine hole of 2 x 2 tiles, and an unflagged chunk with codes 2 and 3. The genuine ones are cut, both noise
-// chunks are left solid and counted, whatever the other chunks hold.
-CM_TEST(world_chunks, terrain_holes_decided_per_chunk) {
-    // 3 x 2 chunks of 32 segments (dims 96 x 64: 6144 tiles in 384 dwords); every chunk flagged but (2, 1).
-    castlemist::model::Extractor::MapTerrain t;
-    t.present = true;
-    t.dimX = 96;
-    t.dimY = 64;
-    t.vertsPerChunkSide = 32;
-    t.heights.assign(6 * 35 * 35, 0.f);
-    t.rect[0] = 0; t.rect[1] = 0; t.rect[2] = 96; t.rect[3] = 64;
-    t.hasRect = true;
-    t.chunkFlags = {7, 7, 7, 7, 7, 1};
-    t.tileFlags.assign(384, 0);
-    // The dword holding tiles (16 w .. 16 w + 15) of row y, for x a multiple of 16.
-    auto word = [&](int x, int y) -> uint32_t& { return t.tileFlags[size_t(y * 96 + x) / 16]; };
-    uint32_t lcg = 12345;
-    auto next = [&] { lcg = lcg * 1664525u + 1013904223u; return lcg; };
-    for (int y = 0; y < 32; ++y) {
-        // chunk (0, 0): rows 0-15 every tile a hole, as 0xAAAAAAAA west and 0xBFAAAAAA east
-        if (y < 16) { word(0, y) = 0xAAAAAAAAu; word(16, y) = 0xBFAAAAAAu; }
-        // chunk (1, 0): floats in +-[0.5, 2) with random mantissas (exponent byte 0x7E or 0x7F)
-        for (int x = 32; x < 64; x += 16) {
-            const uint32_t r = next();
-            word(x, y) = (r & 0x807FFFFFu) | ((0x7Eu + ((r >> 23) & 1u)) << 23);
-        }
-        // chunk (2, 0): random words, exponent byte forced outside 0x70-0x88
-        for (int x = 64; x < 96; x += 16) word(x, y) = (next() & 0x807FFFFFu) | (0x20u << 23);
-    }
-    // chunk (0, 1): a 2 x 2 hole at tiles (4, 4)..(5, 5) of the chunk (code 2), the rest code 0
-    for (int y = 36; y < 38; ++y) word(0, y) |= (2u << 8) | (2u << 10);
-    // chunk (1, 1): left as code 0. Chunk (2, 1), unflagged: codes 2 and 3 everywhere, never a hole.
-    for (int y = 32; y < 64; ++y) { word(64, y) = 0xBFAAAAAAu; word(80, y) = 0xFFFFFFFFu; }
-
-    std::vector<std::string> warnings;
-    const auto tr = castlemist::world::build_terrain(t, warnings);
-    const auto& hs = tr.holeStats;
-    CHECK(hs.gridOk);
-    CHECK(hs.read);
-    CHECK(hs.why.empty());
-    CHECK(warnings.empty());
-    auto cut = [&](int cx, int cy) {
+    auto cut = [&](size_t chunk) {
         size_t n = 0;
-        const auto& c = tr.chunks[size_t(cy) * 3 + cx];
-        for (int j = 0; j < 32; ++j)
-            for (int i = 0; i < 32; ++i) n += castlemist::world::terrain_tile_is_hole(c, i, j);
+        for (int j = 0; j < 4; ++j)
+            for (int i = 0; i < 4; ++i) n += castlemist::world::terrain_tile_is_hole(terrain.chunks[chunk], i, j);
         return n;
     };
-    CHECK_EQ(cut(0, 0), size_t(512));   // the coherent mask, float-looking words included
-    CHECK_EQ(cut(1, 0), size_t(0));     // float noise
-    CHECK_EQ(cut(2, 0), size_t(0));     // noise of words that are not floats
-    CHECK_EQ(cut(0, 1), size_t(4));     // the small genuine hole
-    CHECK_EQ(cut(1, 1), size_t(0));
-    CHECK_EQ(cut(2, 1), size_t(0));     // unflagged
-    CHECK_EQ(hs.holeChunks, uint64_t(2));
-    CHECK_EQ(hs.holeTiles, uint64_t(516));
-    CHECK_EQ(hs.noiseChunks, uint64_t(2));
-    CHECK(hs.noiseTiles > 600 && hs.noiseTiles < 1500);   // about half of 2048
-    CHECK(hs.floatTilesFlagged >= 1024 + 256);             // diagnostics: chunk (1, 0) and the 0xBFAAAAAA half
-    CHECK(tr.chunks[1].holes.empty());
-    CHECK(tr.chunks[2].holes.empty());
+    CHECK_EQ(cut(0), size_t(0));    // flags 1, a code-3 tile: solid
+    CHECK_EQ(cut(1), size_t(16));   // flags 7: every tile, the fifteen code-0 ones too
+    CHECK_EQ(cut(2), size_t(0));
+    CHECK_EQ(cut(3), size_t(0));
+    CHECK(terrain.chunks[0].holes.empty());
+    CHECK(warnings.empty());
 
-    // The same noise chunk alone on a map is still noise; the genuine one alone is still cut (no map-wide vote).
-    t.chunkFlags = {1, 7, 1, 1, 1, 1};
+    // The tile codes decide nothing: without a usable tileFlagArray the same chunk is cut, and nothing warns.
+    auto noTiles = holes_terrain();
+    noTiles.tileFlags.resize(3);
     std::vector<std::string> w2;
-    const auto t2 = castlemist::world::build_terrain(t, w2);
-    CHECK_EQ(t2.holeStats.holeTiles, uint64_t(0));
-    CHECK_EQ(t2.holeStats.noiseChunks, uint64_t(1));
-    t.chunkFlags = {7, 1, 1, 1, 1, 1};
-    const auto t3 = castlemist::world::build_terrain(t, w2);
-    CHECK_EQ(t3.holeStats.holeTiles, uint64_t(512));
-    CHECK_EQ(t3.holeStats.noiseChunks, uint64_t(0));
+    const auto t2 = castlemist::world::build_terrain(noTiles, w2);
+    CHECK(t2.holeStats.read);
+    CHECK(!t2.holeStats.gridOk);
+    CHECK_EQ(t2.holeStats.holeTiles, uint64_t(16));
+    CHECK_EQ(t2.chunks[1].holes.size(), size_t(16));
+    CHECK(w2.empty());
+
+    // chunkFlags that do not fit the grid: named, nothing cut. None at all: nothing to read, no warning.
+    auto bad = holes_terrain();
+    bad.chunkFlags.resize(3);
+    std::vector<std::string> w3;
+    const auto t3 = castlemist::world::build_terrain(bad, w3);
+    CHECK(!t3.holeStats.read);
+    CHECK_EQ(t3.holeStats.holeTiles, uint64_t(0));
+    for (const auto& c : t3.chunks) CHECK(c.holes.empty());
+    size_t named = 0;
+    for (const auto& w : w3) named += w.rfind("terrain: hole chunks not read", 0) == 0;
+    CHECK_EQ(named, size_t(1));
+    auto none = holes_terrain();
+    none.chunkFlags.clear();
+    std::vector<std::string> w4;
+    const auto t4 = castlemist::world::build_terrain(none, w4);
+    CHECK(!t4.holeStats.read);
+    CHECK_EQ(t4.holeStats.why, std::string("trn chunkArray has no chunkFlags"));
+    CHECK(w4.empty());
 }
 
-CM_TEST(world_chunks, terrain_hole_noise_thresholds) {
-    // R13-1's thresholds at their edges: one flagged chunk of 32 segments whose mask is @p pieces separate
-    // pieces, @p singles of them one tile, the rest two tiles side by side (each at row 2 (k / 8), column 4 (k % 8)).
-    auto run = [](int pieces, int singles) {
-        castlemist::model::Extractor::MapTerrain t;
-        t.present = true;
-        t.dimX = t.dimY = 32;
-        t.vertsPerChunkSide = 32;
-        t.heights.assign(35 * 35, 0.f);
-        t.rect[0] = 0; t.rect[1] = 0; t.rect[2] = 32; t.rect[3] = 32;
-        t.hasRect = true;
-        t.chunkFlags = {7};
-        t.tileFlags.assign(64, 0);
-        auto hole = [&](int x, int y) { const int k = y * 32 + x; t.tileFlags[size_t(k) >> 4] |= 2u << ((k & 15) * 2); };
-        for (int k = 0; k < pieces; ++k) {
-            const int x = 4 * (k % 8), y = 2 * (k / 8);
-            hole(x, y);
-            if (k >= singles) hole(x + 1, y);
-        }
-        std::vector<std::string> w;
-        return castlemist::world::build_terrain(t, w).holeStats;
-    };
-    const auto a = run(16, 8);   // both thresholds met: noise
-    CHECK_EQ(a.noiseChunks, uint64_t(1));
-    CHECK_EQ(a.noiseTiles, uint64_t(24));
-    CHECK_EQ(a.holeTiles, uint64_t(0));
-    const auto b = run(15, 8);   // one piece short: holes
-    CHECK_EQ(b.noiseChunks, uint64_t(0));
-    CHECK_EQ(b.holeChunks, uint64_t(1));
-    CHECK_EQ(b.holeTiles, uint64_t(22));
-    const auto c = run(16, 7);   // one single tile short: holes
-    CHECK_EQ(c.noiseChunks, uint64_t(0));
-    CHECK_EQ(c.holeTiles, uint64_t(25));
-    const auto d = run(40, 40);   // well past both
-    CHECK_EQ(d.noiseChunks, uint64_t(1));
-    CHECK_EQ(d.holeTiles, uint64_t(0));
+// Every chunkFlags value the dat holds (gw2dat_cli terrain-census, 289 maps, 2026-12-21): 0, 1, 8 and 9 are
+// solid ground (bit 1 is a vertex-format switch, bit 8 a scrolling-texture chunk); 6, 7 and 14 are left out.
+// A tile mask that used to read as "noise" (Spirit Vale's float-like words) or as a "genuine" packed mask
+// changes nothing either way.
+CM_TEST(world_chunks, terrain_holes_are_whole_chunks) {
+    castlemist::model::Extractor::MapTerrain t;
+    t.present = true;
+    t.dimX = 7 * 32;
+    t.dimY = 32;
+    t.vertsPerChunkSide = 32;
+    t.heights.assign(7 * 35 * 35, 0.f);
+    t.rect[0] = 0; t.rect[1] = 0; t.rect[2] = 7 * 32; t.rect[3] = 32;
+    t.hasRect = true;
+    t.chunkFlags = {0, 1, 8, 9, 6, 7, 14};
+    t.tileFlags.assign(size_t(t.dimX) * t.dimY / 16, 0);
+    uint32_t lcg = 12345;
+    for (uint32_t& w : t.tileFlags) { lcg = lcg * 1664525u + 1013904223u; w = lcg; }   // every code, scattered
+    std::vector<std::string> warnings;
+    const auto tr = castlemist::world::build_terrain(t, warnings);
+    CHECK(tr.holeStats.read);
+    CHECK(warnings.empty());
+    for (int cx = 0; cx < 7; ++cx) {
+        size_t n = 0;
+        for (int j = 0; j < 32; ++j)
+            for (int i = 0; i < 32; ++i) n += castlemist::world::terrain_tile_is_hole(tr.chunks[size_t(cx)], i, j);
+        CHECK_EQ(n, size_t(cx >= 4 ? 1024 : 0));
+        // a cut chunk draws nothing; a kept one draws every tile, up to its shared edge
+        CHECK_EQ(castlemist::world::terrain_grid_indices(tr.chunks[size_t(cx)]).size(), size_t(cx >= 4 ? 0 : 1024 * 6));
+    }
+    CHECK_EQ(tr.holeStats.holeChunks, uint64_t(3));
+    CHECK_EQ(tr.holeStats.holeTiles, uint64_t(3 * 1024));
+    CHECK_EQ(tr.holeStats.oneBitChunks, uint64_t(0));
+
+    // Only one of the two bits (no map has it): still cut from both, counted and warned about once.
+    t.chunkFlags = {2, 4, 3, 5, 1, 1, 1};
+    std::vector<std::string> w2;
+    const auto t2 = castlemist::world::build_terrain(t, w2);
+    CHECK_EQ(t2.holeStats.holeChunks, uint64_t(4));
+    CHECK_EQ(t2.holeStats.oneBitChunks, uint64_t(4));
+    size_t warned = 0;
+    for (const auto& w : w2) warned += w.find("only one of the no-draw") != std::string::npos;
+    CHECK_EQ(warned, size_t(1));
 }

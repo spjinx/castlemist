@@ -2,9 +2,13 @@
 // selects how far the binary writer gets and whether the process exits cleanly.
 #include <filesystem>
 #include <fstream>
+#include <iostream>
 #include <string>
 
 int main(int argc, char** argv) {
+    // What castlemist_vrchat.py says as it goes (ripper::read_blender_line).
+    std::cout << "Blender 4.5\nCM_STEP textures\nCM_STEP blend\nCM_STEP clips\n"
+                 "CM_COUNT 1 2 animations\n" << std::flush;
     for (int i = 1; i < argc; ++i) {
         std::filesystem::path file(argv[i]);
         if (file.extension() != ".glb") continue;

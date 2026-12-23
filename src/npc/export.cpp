@@ -142,6 +142,8 @@ ExportResult export_npc(Gw2Dat& dat, const NpcRecord& r, const std::filesystem::
         try {
             std::optional<NpcAssembly> as = resolve_look(dat, r, options.look, res.notes);
             if (as) {
+                as->options.hide_covered_body = options.hide_covered_body;
+                as->options.painted_skin = true;  // an NPC looks as it does in game
                 // The ripper leaves aquatic pieces off the land body itself (assemble.cpp worn_slots), so none are dropped here.
                 ripper::AssemblyReport rep = ripper::assemble_character(
                     as->manifest, dat.file_info.file_path, (res.folder / "body.glb").string(), as->options);
@@ -199,7 +201,7 @@ ExportResult export_npc(Gw2Dat& dat, const NpcRecord& r, const std::filesystem::
     return res;
 }
 
-NpcModel npc_model(Gw2Dat& dat, const NpcRecord& r, size_t look) {
+NpcModel npc_model(Gw2Dat& dat, const NpcRecord& r, size_t look, bool whole_body) {
     NpcModel res;
     try {
         if (r.model != 0) {
@@ -215,6 +217,8 @@ NpcModel npc_model(Gw2Dat& dat, const NpcRecord& r, size_t look) {
         if (!as) return res;
         for (const std::string& n : as->notes) res.notes.push_back(n);
         auto m = std::make_shared<ModelPreview>();
+        as->options.hide_covered_body = !whole_body;  // on show: the in-game look
+        as->options.painted_skin = true;
         ripper::AssemblyReport rep = ripper::assemble_character_model(as->manifest, dat.file_info.file_path, *m, as->options);
         if (!rep.ok) {
             res.notes.push_back("assembly: " + rep.error);

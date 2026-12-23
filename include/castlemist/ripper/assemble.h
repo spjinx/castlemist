@@ -45,6 +45,15 @@ struct AssemblyOptions {
     /// Unity/VRChat. Off by default: the same GW2 units as castlemist's other
     /// exports, so pieces and characters line up in one Blender scene.
     bool metres = false;
+    /// Combined export: leave out what the worn armor covers in game (bare-body parts, undergarments,
+    /// beard and hair strands), as the game does. Off by default: the file holds the whole body, each
+    /// part a mesh of its own that says which piece covers it (MeshPartNote). The previews turn it on.
+    /// The VRChat and research exports always keep the whole body.
+    bool hide_covered_body = false;
+    /// The face keeps the paint a worn helm puts on it in game. Off by default: a character's face is bare, in
+    /// every view and file. NPCs turn it on. The one file with the whole body (not hide_covered_body) still has the
+    /// paint, on a material of its own: the skin's MeshPartNote names it, or with this on the skin draws with it.
+    bool painted_skin = false;
     /// Per-piece mode: also write the aquatic helm (the aquabreather, slot HelmAquatic) as its own piece.
     /// Off by default: it never joins the land armor (the combined character, the body hiding).
     bool aquatic = false;
@@ -94,6 +103,16 @@ struct AssemblyOptions {
     /// `<glb stem>.research.json` sidecar (research_sidecar) beside the .glb.
     /// Off by default: nothing else changes.
     bool research = false;
+    /// The previews: the in-game look (as hide_covered_body), but a bare-body part under worn
+    /// armor stays in the model, on its UV1 tile and marked ModelMeshCPU::uvDiscarded (the view
+    /// skips it), instead of being left out. Off by default: a file has nothing to skip it with
+    /// and holds the whole body as meshes in view (hide_covered_body).
+    bool keep_covered_body = false;
+    /// The Ripper's preview: every part keeps its own material and the game's shaders for it
+    /// (ModelPreview::gameMaterials), their `diffuse` / `normal` samplers on the character's
+    /// atlas and a back item's dye constants set, so the model view's Shader mode draws the
+    /// character. Off by default: the exports write one atlas material.
+    bool game_materials = false;
     /// Research: every use the animator plans and the emote table make of a clip
     /// (CharacterAnimator::uses), whatever `clip_select` / `clip_prefixes` keep; the
     /// sidecar resolves each clip's stance and loop from these (research_clip_playback).
@@ -120,11 +139,16 @@ struct AssemblyClip {
 
 struct AssemblyPart {
     std::string name;    // "body chest", "face", "hair", "Coat", "WeaponA1", ...
-    std::string status;  // "used", "hidden" (texture only), "dropped"
+    std::string status;  // "used", "hidden" (texture only, or keep_covered_body's kept mesh), "dropped"
     std::string reason;  // why it was hidden/dropped; armor: how its surface is made
     uint32_t mesh = 0;
     std::string file;    // separate mode: the .glb it went into (file name only)
+    std::vector<std::string> covered_by;  // a body or head part: the worn slots that cover it in game
 };
+
+/// The armor slot worn over a body part or undergarment by its report name ("body chest": "Coat"); "" for any
+/// other part (what hides hair and beard is up to the piece).
+std::string slot_over(const std::string& part);
 
 struct AssemblyReport {
     std::vector<exportgltf::TextureIssue> missingTextures;
@@ -153,8 +177,8 @@ std::string clip_bind_warning(const std::vector<std::string>& changes);
 void finish_combined_character(ModelPreview model, const std::string& glb_path, const AssemblyOptions& opt,
                                std::vector<std::string> clip_bind_changes, AssemblyReport& rep);
 
-/// Combined: the whole character as ONE rigged .glb. Bare-body parts under
-/// armor and hair strands under a helm are left out; every weapon of the kit
+/// Combined: the whole character as ONE rigged .glb, body and hair under the armor
+/// too (options.hide_covered_body leaves those out); every weapon of the kit
 /// sits on its own holster (one with no free holster is left out). Opens its own handle on
 /// the dat (safe on a worker thread). `glb_path` is UTF-8.
 AssemblyReport assemble_character(const character::CharacterManifest& manifest, const std::string& dat_path,
@@ -201,15 +225,17 @@ struct CharacterGlb {
 bool render_character_glb(ModelPreview model, const std::string& glb_path, const AssemblyOptions& options,
                           CharacterGlb& out, std::string* error = nullptr);
 
-/// The combined selection's policy (assemble_character): what the research
-/// export keeps that the ordinary combined file leaves out.
+/// The combined selection's policy (assemble_character). The defaults are the
+/// in-game look (AssemblyOptions::hide_covered_body).
 struct CombinedPolicy {
-    bool hide_body_under_armor = true;       ///< drop the bare-body part an armor piece covers
+    bool hide_body_under_armor = true;       ///< the body part an armor piece covers is not in view
     bool hair_under_helm_scalp_only = true;  ///< a hair-hiding helm leaves the scalp only
     bool drop_shared_holster = true;         ///< no two weapons on one holster
     bool pre_armor_body_atlas = false;       ///< body and hair on the atlas as it is before armor
     bool dat_clip_names = false;             ///< clips keep their dat names under clip_select
     bool vrchat_prepare = false;             ///< make_vrchat_ready before writing
+    bool painted_skin = false;               ///< AssemblyOptions::painted_skin
+    bool named_body_parts = false;           ///< every bare part a named mesh with a MeshPartNote
 };
 CombinedPolicy combined_policy(const AssemblyOptions& options);
 

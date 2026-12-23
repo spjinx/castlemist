@@ -3,6 +3,7 @@
     "rootNamespace": "Castlemist.Avatar.Tests",
     "references": [
         "Castlemist.Avatar.Editor",
+        "Castlemist.Editor",
         "UnityEngine.TestRunner",
         "UnityEditor.TestRunner"
     ],

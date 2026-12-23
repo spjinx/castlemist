@@ -127,7 +127,8 @@ RowReuse row_reuse(const std::string& from, const std::string& to) {
     if (from.empty()) return RowReuse::Validated;
     if (from == to) return RowReuse::Kept;
     if ((from == kSniffOnlyParserVersion && to == kSniffOnlyTargetVersion) ||
-        (from == kVerticalTabParserFrom && to == kVerticalTabParserTo))
+        (from == kVerticalTabParserFrom && (to == kVerticalTabParserTo || to == kTaggedAsndTo)) ||
+        (from == kTaggedAsndFrom && to == kTaggedAsndTo))
         return RowReuse::SniffOnly;
     return RowReuse::None;
 }

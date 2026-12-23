@@ -8,6 +8,7 @@
 #include <vector>
 
 #include "castlemist/native/gw2model.hpp"
+#include "castlemist/ripper/face_morphs.h"
 #include "castlemist/ripper/skeleton_merge.h"
 
 namespace castlemist::ripper {
@@ -74,10 +75,22 @@ Mat rotation(double ax, double ay, double az) {  // degrees, x then y then z
     return mul(mul(rx, ry), rz);
 }
 
+constexpr uint8_t kOwnOnly = 1;      // the record's size stays on its bone
+constexpr uint8_t kBothSides = 2;    // the record is for the bone's twin too
+constexpr double kLeastFactor = 0.01;  // a size of 0 has no inverse for the child bones
+
 // One joint's deltas at the preset's weights, in its own frame.
 struct Delta {
     double rot[3] = {0, 0, 0}, scale[3] = {0, 0, 0}, offset[3] = {0, 0, 0};
+    double carried[3] = {0, 0, 0};  // the part of the scale that reaches the child bones
     bool any = false;
+
+    bool carries() const { return carried[0] != 0 || carried[1] != 0 || carried[2] != 0; }
+    // The size its children take, and the size that is its own (on top of that).
+    double pass(int k) const { return carried[k] != 0 ? std::max(kLeastFactor, 1 + carried[k]) : 1.0; }
+    double own(int k) const {
+        return carried[k] != 0 ? std::max(kLeastFactor, 1 + scale[k]) / pass(k) : 1 + scale[k];
+    }
 };
 
 // "bone:ClavicleL" <-> "bone:ClavicleR"; empty when the name has no side.
@@ -89,9 +102,10 @@ std::string twin(const std::string& name) {
     return {};
 }
 
-} // namespace
-
-size_t apply_physique(ModelPreview& model, const composite::BoneScalePreset& preset, ClipRebaseReport* clips) {
+// apply_physique, and for body_shape `chain_world`: each joint's bind frame under the game's
+// rule (bone -> model, with the carried sizes of the joints above it and its own carried size).
+size_t bake(ModelPreview& model, const composite::BoneScalePreset& preset, ClipRebaseReport* clips,
+            std::vector<Mat>* chain_world) {
     const size_t n = model.joints.size();
     if (n == 0) return 0;
     std::vector<Delta> deltas(n);
@@ -107,6 +121,7 @@ size_t apply_physique(ModelPreview& model, const composite::BoneScalePreset& pre
             d.rot[k] += f * s.values[static_cast<size_t>(k)];
             d.scale[k] += f * s.values[static_cast<size_t>(3 + k)];
             d.offset[k] += f * s.values[static_cast<size_t>(6 + k)];
+            if (!(s.flag & kOwnOnly)) d.carried[k] += f * s.values[static_cast<size_t>(3 + k)];
         }
         d.any = true;
     };
@@ -116,7 +131,7 @@ size_t apply_physique(ModelPreview& model, const composite::BoneScalePreset& pre
             const double f = std::clamp(static_cast<double>(g.weight), static_cast<double>(s.min), static_cast<double>(s.max));
             const int j = joint_of(s.bone);
             add(j, s, f);
-            if ((s.flag & 2) && j >= 0) {
+            if ((s.flag & kBothSides) && j >= 0) {
                 const std::string other = twin(model.joints[static_cast<size_t>(j)].name);
                 for (size_t k = 0; k < n && !other.empty(); ++k)
                     if (model.joints[k].name == other) add(static_cast<int>(k), s, f);
@@ -130,33 +145,59 @@ size_t apply_physique(ModelPreview& model, const composite::BoneScalePreset& pre
         inv_world[j] = load(model.joints[j].invWorld);
         world[j] = inverse(inv_world[j]);
     }
-    // Rigid motion (rotation + offset about the joint, in its frame), carried
-    // down the hierarchy; the skinning delta adds the joint's own scale first.
-    std::vector<std::optional<Mat>> rigid(n);
+    // The game's rule, in a joint's own frame: size, then turn, then move. Turn and move carry
+    // down the hierarchy, and so does the size, except the part a record keeps to its bone
+    // (flag 1). `rigid` is the chain without any size: the exported bones keep unit scale, so it
+    // gives them their turn. `chain` is the chain with the carried size: it gives the bones their
+    // place and the vertices their shape. With no carried size the two are one.
+    bool carry = false;
+    for (const Delta& d : deltas) carry = carry || (d.any && d.carries());
+    std::vector<std::optional<Mat>> rigid(n), sized(carry ? n : 0);
     std::vector<Mat> skin(n);
-    auto rigid_of = [&](auto&& self, size_t j) -> const Mat& {
-        if (rigid[j]) return *rigid[j];
+    auto chain_of = [&](auto&& self, std::vector<std::optional<Mat>>& memo, bool with_size, size_t j) -> const Mat& {
+        if (memo[j]) return *memo[j];
         const Delta& d = deltas[j];
         Mat own = identity();
         if (d.any) {
             Mat local = rotation(d.rot[0], d.rot[1], d.rot[2]);
             local[12] = d.offset[0], local[13] = d.offset[1], local[14] = d.offset[2];
+            if (with_size && d.carries()) {
+                Mat pass = identity();
+                pass[0] = d.pass(0), pass[5] = d.pass(1), pass[10] = d.pass(2);
+                local = mul(pass, local);
+            }
             own = mul(mul(inv_world[j], local), world[j]);
         }
         const int p = model.joints[j].parent;
-        rigid[j] = (p >= 0 && static_cast<size_t>(p) < n && static_cast<size_t>(p) != j) ? mul(own, self(self, static_cast<size_t>(p)))
-                                                                                        : own;
-        return *rigid[j];
+        memo[j] = (p >= 0 && static_cast<size_t>(p) < n && static_cast<size_t>(p) != j)
+                      ? mul(own, self(self, memo, with_size, static_cast<size_t>(p)))
+                      : own;
+        return *memo[j];
     };
+    std::vector<std::optional<Mat>>& chain = carry ? sized : rigid;
     size_t moved = 0;
     for (size_t j = 0; j < n; ++j) {
         const Delta& d = deltas[j];
         Mat s = identity();
-        s[0] = 1 + d.scale[0], s[5] = 1 + d.scale[1], s[10] = 1 + d.scale[2];
-        skin[j] = mul(mul(mul(inv_world[j], s), world[j]), rigid_of(rigid_of, j));
+        s[0] = d.own(0), s[5] = d.own(1), s[10] = d.own(2);
+        chain_of(chain_of, rigid, false, j);
+        skin[j] = mul(mul(mul(inv_world[j], s), world[j]), chain_of(chain_of, chain, carry, j));
         if (d.any) ++moved;
     }
+    if (chain_world) {
+        chain_world->resize(n);
+        for (size_t j = 0; j < n; ++j) (*chain_world)[j] = moved ? mul(world[j], *chain[j]) : world[j];
+    }
     if (!moved) return 0;
+    if (carry)  // face keys move by inches of a head of size 1 (ripper/face_morphs.h)
+        for (size_t j = 0; j < n; ++j) {
+            if (model.joints[j].name != "bone:Head") continue;
+            const Mat& m = *chain[j];
+            const double det = m[0] * (m[5] * m[10] - m[6] * m[9]) - m[1] * (m[4] * m[10] - m[6] * m[8]) +
+                               m[2] * (m[4] * m[9] - m[5] * m[8]);
+            model.headSize *= static_cast<float>(std::cbrt(std::fabs(det)));
+            break;
+        }
     // Normals and tangents: the inverse transpose of each delta's 3x3.
     std::vector<Mat> skin_n(n);
     for (size_t j = 0; j < n; ++j) {
@@ -200,9 +241,11 @@ size_t apply_physique(ModelPreview& model, const composite::BoneScalePreset& pre
         }
     }
     // The clips were authored for the bind as it is now; each moved joint's delta, in its own
-    // frame, goes before its animated local (T05-F01).
+    // frame, goes before its animated local (T05-F01), and the carried sizes stretch the places
+    // of the joints under them.
     const std::vector<ModelJoint> authored = model.animClips.empty() ? std::vector<ModelJoint>{} : model.joints;
     std::vector<JointMatrix> pre;
+    std::vector<std::array<double, 3>> passed;
     if (!authored.empty())
         for (size_t j = 0; j < n; ++j) {
             const Delta& d = deltas[j];
@@ -212,10 +255,16 @@ size_t apply_physique(ModelPreview& model, const composite::BoneScalePreset& pre
                 local[12] = d.offset[0], local[13] = d.offset[1], local[14] = d.offset[2];
             }
             pre.push_back(local);
+            if (carry) passed.push_back({d.any ? d.pass(0) : 1.0, d.any ? d.pass(1) : 1.0, d.any ? d.pass(2) : 1.0});
         }
-    // The bind pose follows the rigid part (bones keep unit scale).
+    // The bind pose: the turn of the rigid part (bones keep unit scale), the place the carried
+    // sizes give.
     for (size_t j = 0; j < n; ++j) {
-        const Mat w = mul(world[j], *rigid[j]);
+        Mat w = mul(world[j], *rigid[j]);
+        if (carry) {
+            const Mat placed = mul(world[j], *chain[j]);
+            for (int k = 0; k < 3; ++k) w[12 + k] = placed[12 + k];
+        }
         const Mat iw = inverse(w);
         for (int k = 0; k < 16; ++k) model.joints[j].invWorld[k] = static_cast<float>(iw[k]);
         for (int k = 0; k < 3; ++k) model.joints[j].pos[k] = static_cast<float>(w[12 + k]);
@@ -226,10 +275,83 @@ size_t apply_physique(ModelPreview& model, const composite::BoneScalePreset& pre
         for (int k = 0; k < 4; ++k) model.joints[j].localQuat[k] = l[static_cast<size_t>(3 + k)];
     }
     if (!authored.empty()) {
-        ClipRebaseReport r = rebase_clips(model, authored, pre);
+        ClipRebaseReport r = rebase_clips(model, authored, pre, kCharacterClipFps, passed);
         if (clips) *clips = std::move(r);
     }
     return moved;
+}
+
+} // namespace
+
+size_t apply_physique(ModelPreview& model, const composite::BoneScalePreset& preset, ClipRebaseReport* clips) {
+    return bake(model, preset, clips, nullptr);
+}
+
+std::vector<JointShape> body_shape(const ModelPreview& skeleton, const composite::BoneScalePreset* preset,
+                                   const std::map<std::string, float>& face_sliders) {
+    const size_t n = skeleton.joints.size();
+    // Four points on each joint, a length apart along the axes, take what the joint takes.
+    constexpr float kArm = 16.0f;
+    ModelPreview probe;
+    probe.joints = skeleton.joints;
+    probe.meshes.emplace_back();
+    ModelMeshCPU& points = probe.meshes.back();
+    points.hasSkin = true;
+    for (size_t j = 0; j < n; ++j)
+        for (int k = 0; k < 4; ++k) {
+            GVertex v{};
+            const Mat w = inverse(load(skeleton.joints[j].invWorld));
+            v.px = static_cast<float>(w[12]) + (k == 1 ? kArm : 0.0f);
+            v.py = static_cast<float>(w[13]) + (k == 2 ? kArm : 0.0f);
+            v.pz = static_cast<float>(w[14]) + (k == 3 ? kArm : 0.0f);
+            v.bidx[0] = static_cast<uint32_t>(j);
+            v.bwt[0] = 1.0f;
+            points.vertices.push_back(v);
+        }
+    const std::vector<GVertex> before = points.vertices;
+    std::vector<Mat> chain;  // each joint's bind frame under the game's rule: sizes carry on it
+    bool moved = preset && bake(probe, *preset, nullptr, &chain) > 0;
+    if (!face_sliders.empty()) add_face_morphs(probe, face_sliders);
+    std::vector<std::array<double, 3>> after;
+    for (const GVertex& v : points.vertices) after.push_back({v.px, v.py, v.pz});
+    for (const MorphTargetCPU& m : points.morphs) {
+        if (m.weight == 0) continue;
+        for (size_t i = 0; i < after.size(); ++i)
+            for (size_t k = 0; k < 3; ++k) {
+                after[i][k] += static_cast<double>(m.weight) * m.delta[i * 3 + k];
+                moved |= m.delta[i * 3 + k] != 0;
+            }
+    }
+    std::vector<JointShape> out;
+    if (!moved) return out;
+    std::vector<Mat> was(n), now(n);
+    for (size_t j = 0; j < n; ++j) {
+        was[j] = inverse(load(skeleton.joints[j].invWorld));
+        now[j] = chain.size() == n ? chain[j] : was[j];
+    }
+    for (size_t j = 0; j < n; ++j) {
+        Mat change = identity();  // model space: a point the joint moves, before -> after
+        const std::array<double, 3>& at = after[j * 4];
+        for (size_t a = 0; a < 3; ++a)
+            for (size_t c = 0; c < 3; ++c) change[a * 4 + c] = (after[j * 4 + a + 1][c] - at[c]) / kArm;
+        const GVertex& o = before[j * 4];
+        for (size_t c = 0; c < 3; ++c)
+            change[12 + c] = at[c] - (o.px * change[c] + o.py * change[4 + c] + o.pz * change[8 + c]);
+        const int p = skeleton.joints[j].parent;
+        const bool child = p >= 0 && static_cast<size_t>(p) < n && static_cast<size_t>(p) != j;
+        const Mat place_was = child ? mul(was[j], inverse(was[static_cast<size_t>(p)])) : was[j];
+        const Mat place_now = child ? mul(now[j], inverse(now[static_cast<size_t>(p)])) : now[j];
+        const Mat local = mul(place_now, inverse(place_was));
+        const Mat skin = mul(mul(was[j], change), inverse(now[j]));
+        JointShape s;
+        s.joint = skeleton.joints[j].name;
+        for (size_t k = 0; k < 16; ++k) {
+            s.local[k] = static_cast<float>(local[k]);
+            s.skin[k] = static_cast<float>(skin[k]);
+        }
+        out.push_back(std::move(s));
+    }
+    return out;
 }
 
 } // namespace castlemist::ripper

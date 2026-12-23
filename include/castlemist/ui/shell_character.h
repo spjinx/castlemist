@@ -9,7 +9,8 @@
 /// come from the app's key store (castlemist/character/key_source.h), the key of
 /// a request in flight stays on the UI thread, and no key outlives the tool.
 ///
-/// The preview is the combined character exactly as Export character writes it:
+/// The preview is the combined character in its in-game look, as Export character writes it with "Hide body
+/// under armor" on (off, the file also holds the covered body; part_row says so):
 /// ripper::assemble_character_model with the options every export of this tool is
 /// given (RipperTool::assembly_options), composed on the tool's worker and drawn
 /// by a ModelSurface. It is not a second composition: which body parts an armor
@@ -37,6 +38,7 @@
 #include "castlemist/character/manifest.h"
 #include "castlemist/ripper/assemble.h"
 #include "castlemist/ripper/atlas.h"
+#include "castlemist/ui/preview_controls.h"
 
 namespace castlemist::ui {
 class ModelSurface;
@@ -111,6 +113,7 @@ class RipperTool {
 public:
     enum Change : unsigned {
         Keys = 1, Characters = 2, Pieces = 4, Status = 8, Preview = 16, Look = 32, Options = 64, Palette = 128,
+        View = 256,   ///< the View page: armor on show, light, clips, pose
     };
     static constexpr int kLookTabs = 6;      ///< Face, Hair, Ears, Pattern, Face details, Beard
     static constexpr int kColours = 6;       ///< Skin, Hair, Hair 2, Eyes, Pattern, Glow
@@ -124,7 +127,8 @@ public:
         std::vector<uint32_t> dye_rgb;   ///< the known dyes' colours, 0xRRGGBB
         bool ok = false;
     };
-    /// One part of the composed character: what the export does with it, and why.
+    /// One part of the composed character: what Export character (one file) does with it, and why. The
+    /// picture leaves out what armor covers; the file keeps it unless hide_covered() is on.
     struct PartRow {
         std::string name, status, reason;
     };
@@ -140,9 +144,15 @@ public:
         std::string name;
         bool selected = false;
     };
+    /// One clip of the preview's moves.
+    struct ClipRow {
+        std::string name;
+        float seconds = 0;
+    };
     struct SliderRow {
         std::string name;
         int percent = 50;
+        std::string note;      ///< why it does nothing on the character on show ("" when it works)
     };
 
     explicit RipperTool(HWND top);
@@ -174,12 +184,61 @@ public:
     /// "Name - race gender profession", or "" before a character is fetched.
     std::string title() const;
     bool combine() const { return combine_; }
+    /// "Hide body under armor": the one-file export leaves out what the picture does.
+    bool hide_covered() const { return hide_covered_; }
     bool preview_weapons() const { return preview_weapons_; }
     bool preview_busy() const { return preview_busy_; }
     const std::string& preview_note() const { return preview_note_; }
     ModelSurface* surface() { return surface_.get(); }
     /// How many previews were composed (the tests and the tour).
     unsigned previews_done() const { return previews_done_; }
+
+    // ---- view (the View page; never exported)
+    const preview::ArmorToggles& armor() const { return armor_; }
+    /// Shows or takes off the armor in View slot @p index (preview_controls.h kArmorSlots):
+    /// the preview is composed again without it, the body under it bare.
+    void set_armor_shown(int index, bool on);
+    void set_all_armor(bool on);
+    /// An outfit put on by hand over the armor (the account does not say which one is worn): the
+    /// preview and the exports wear it. outfits(): (id, name), by name; empty without a content map.
+    std::vector<std::pair<uint32_t, std::string>> outfits() const;
+    uint32_t outfit() const { return outfit_; }
+    std::string outfit_name() const;
+    void set_outfit(uint32_t id);   ///< 0 takes it off
+    bool outfit_helm_shown() const { return outfit_helm_; }
+    void show_outfit_helm(bool on);
+    const preview::Light& light() const { return light_; }
+    void set_light(const preview::Light& light);
+    /// The race's moves on the preview (its clips); off by default, as loading them is slow.
+    bool preview_moves() const { return moves_ == Moves::All; }
+    void set_preview_moves(bool on);
+    const std::vector<ClipRow>& clips() const { return clips_; }
+    /// Changes when clips() does (the window fills its list again then only).
+    unsigned clips_version() const { return clips_version_; }
+    const preview::Pose& pose() const { return pose_; }
+    /// Plays clip @p row from the start (-1: the bind pose).
+    void play_clip(int row);
+    void bind_pose();
+    /// Plays the race's idle; with no moves loaded, composes again with the idle clips alone first.
+    void idle_pose();
+    /// Play / pause the clip on show.
+    void toggle_playing();
+    /// Pauses on frame @p frame (30 a second) of the clip on show.
+    void pause_on_frame(int frame);
+    int frame_count() const;
+    int frame() const;
+    /// What the exports write: the character's manifest, in the outfit picked.
+    castlemist::character::CharacterManifest dressed_manifest() const;
+    /// The manifest the preview is composed from: the same, less the armor taken off.
+    castlemist::character::CharacterManifest preview_manifest() const;
+    /// The outfit the preview shows: none with the coat taken off.
+    castlemist::character::WornOutfit preview_outfit() const;
+    /// Asked to show the character on the Game 1:1 view (Character Creation): the shell opens
+    /// that window and builds what the preview shows there, the armor and the outfit over it apart.
+    std::function<void(const castlemist::character::CharacterManifest&, const castlemist::ripper::AssemblyOptions& look,
+                       const castlemist::character::WornOutfit& outfit)>
+        on_open_game11;
+    void open_game11();
 
     // ---- look
     const castlemist::character::CharacterLook& look() const { return look_; }
@@ -188,6 +247,8 @@ public:
     /// The pictures of the tab on show: null while they render (options_pending()).
     const std::vector<castlemist::ripper::ImageRgba>* options() const;
     bool options_pending() const { return !pending_key_thumbs_.empty(); }
+    /// False: a crossed-out picture (this Gw2.dat has no model for it). It cannot be picked.
+    bool option_available(int index) const;
     bool options_have_none() const { return look_tab_ == kPatternTab || look_tab_ == kBeardTab; }
     /// The option chosen on the tab on show (-1: none).
     int option() const;
@@ -196,7 +257,13 @@ public:
     int palette_target() const { return palette_target_; }
     std::vector<PaletteCell> palette() const;
     std::vector<SliderRow> face_sliders() const;
+    /// How many times the preview's face took new slider values without being composed again.
+    unsigned faces_posed() const { return faces_posed_; }
+    /// A slider value is still on its way to the preview.
+    bool face_busy() const;
     int glow_percent() const;
+    /// Why the glow slider does nothing for the look on show ("" when it works).
+    std::string glow_note() const;
     /// 0 = not set, then Physique 1..N.
     std::vector<std::string> physiques() const;
     int physique() const { return look_.physique + 1; }
@@ -210,6 +277,9 @@ public:
     void open_model();
     void build_map();
     void set_combine(bool on) { combine_ = on; }
+    void set_hide_covered(bool on);
+    /// @p part as the parts table shows it, given what the picture's build reported.
+    static PartRow part_row(const castlemist::ripper::AssemblyPart& part, bool hide_covered);
     /// Weapons in the preview as Export character places them (on), or none, as
     /// Export for VRChat writes the avatar (off).
     void set_preview_weapons(bool on);
@@ -235,7 +305,8 @@ public:
     void pick_colour(int cell);
     void set_glow(int percent);
     void set_physique(int index);
-    void set_face_slider(int index, int percent);
+    /// @p final false: a step of a drag. The preview's face follows every step.
+    void set_face_slider(int index, int percent, bool final = true);
     void save_look();
 
     /// The options every export of this tool passes to castlemist::ripper, and the
@@ -259,6 +330,9 @@ private:
     void start_thumbs(bool quiet = false);
     void request_preview(bool at_once);
     void load_preview();
+    void pose_face();
+    castlemist::ripper::AssemblyOptions preview_options() const;
+    void fill_parts();
 
     std::unique_ptr<Impl> impl_;
     std::unique_ptr<ModelSurface> surface_;
@@ -267,8 +341,21 @@ private:
     std::vector<PartRow> parts_;
     int key_ = -1, character_ = -1, tab_ = -1, piece_ = -1;
     std::string status_, preview_note_;
-    bool busy_ = false, combine_ = false, preview_weapons_ = true, preview_busy_ = false;
-    unsigned previews_done_ = 0;
+    bool busy_ = false, combine_ = false, hide_covered_ = false, preview_weapons_ = true, preview_busy_ = false;
+    unsigned previews_done_ = 0, faces_posed_ = 0;
+    preview::ArmorToggles armor_;
+    uint32_t outfit_ = 0;
+    bool outfit_helm_ = true;
+    std::vector<castlemist::character::ManifestPiece> outfit_pieces_;   // for the character's race
+    preview::Light light_;
+    preview::Pose pose_;
+    std::vector<ClipRow> clips_;
+    enum class Moves { None, Idle, All };   ///< which of the race's clips the preview carries
+    Moves moves_ = Moves::None;
+    bool want_idle_ = false;                ///< idle_pose() waits for the clips
+    unsigned clips_version_ = 0;
+    void fill_clips();
+    bool play_idle();
     castlemist::character::CharacterLook look_, saved_look_;
     int look_tab_ = 0, palette_target_ = -1, physique_count_ = 0;
     std::string shown_key_thumbs_, pending_key_thumbs_;

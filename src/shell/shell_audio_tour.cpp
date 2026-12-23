@@ -2,7 +2,7 @@
 /// @brief The audio viewers' screenshot tour (shell_audio.h, make_audio_tour).
 ///
 /// CASTLEMIST_SHELL_TOUR_AUDIO=<dir>: once the archive and its index are open, opens a
-/// voice bank index, picks a bank and plays one of its voices; then opens a sound
+/// voice bank index, picks a bank and plays one of its voices, sorts a standalone bank by duration, then opens a sound
 /// script, opens a sound and plays it, and shows its triggers. Everything plays with
 /// the samples silenced (the transport runs, nothing is heard). Writes a PNG of each
 /// view into <dir> with tour.txt (what was opened and what the viewer listed), and
@@ -272,6 +272,25 @@ private:
                     });
                 });
             });
+        });
+
+        // A standalone bank opens directly on the same table, without the index.
+        steps.push_back([this](auto done) {
+            app.audio->stop();
+            const uint32_t base = pick(cm::Kind::Banks, 0, 0, true);
+            log << "soundbank " << base << "\n";
+            open(base, done);
+        });
+        steps.push_back([this](auto done) { wait_settled(done); });
+        steps.push_back([this](auto done) {
+            const auto* s = app.audio->state();
+            if (!s || s->kind != 3 || !s->bank_view) {
+                log << "  no standalone bank in the viewer\n";
+                return done();
+            }
+            log << "  " << app.audio->sound_rows().size() << " sounds\n";
+            app.ui->global<AudioView>().invoke_sort_sounds(static_cast<int>(cm::BankColumn::Length));
+            shot("01d-soundbank.png", [this, done] { wide_shot("01e-soundbank-wide.png", done); });
         });
 
         // ---- 2. a sound script: a sound opened and playing ----

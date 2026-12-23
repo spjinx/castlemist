@@ -17,6 +17,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cmath>
 #include <condition_variable>
 #include <cstdio>
 #include <deque>
@@ -159,7 +160,7 @@ struct AudioSession::Impl : std::enable_shared_from_this<AudioSession::Impl> {
     Bytes entry;                                   // the entry's own bytes
     std::shared_ptr<const ex::BankIndexView> index;
     uint32_t bankFile = 0;                         // the bank on show and its bytes
-    std::vector<uint8_t> bankBytes;
+    Bytes bankBytes;
     std::shared_ptr<const ex::BankView> bankView;
 
     // ------------------------------------------------------------ plumbing --
@@ -257,7 +258,7 @@ struct AudioSession::Impl : std::enable_shared_from_this<AudioSession::Impl> {
         if (stale(g)) return;
         entry = bytes;
         bankFile = 0;
-        bankBytes.clear();
+        bankBytes.reset();
         bankView.reset();
         auto view = std::make_shared<ex::BankIndexView>(ex::read_bank_index(bytes->data(), bytes->size()));
         index = view;
@@ -295,7 +296,12 @@ struct AudioSession::Impl : std::enable_shared_from_this<AudioSession::Impl> {
         std::vector<uint8_t> bytes = source->read_file(file);
         if (stale(g) || bankGen.load() != bg) return;
         if (bytes.empty()) return fail("File " + std::to_string(file) + " is not in this archive.");
-        auto view = std::make_shared<ex::BankView>(ex::read_bank(bytes.data(), bytes.size()));
+        job_bank(g, bg, file, std::make_shared<const std::vector<uint8_t>>(std::move(bytes)));
+    }
+
+    void job_bank(uint64_t g, uint64_t bg, uint32_t file, Bytes bytes) {
+        if (stale(g) || bankGen.load() != bg) return;
+        auto view = std::make_shared<ex::BankView>(ex::read_bank(bytes->data(), bytes->size()));
         bankFile = file;
         bankBytes = std::move(bytes);
         bankView = view;
@@ -306,9 +312,9 @@ struct AudioSession::Impl : std::enable_shared_from_this<AudioSession::Impl> {
             if (!view->ok) s.bank_error = "This voice bank did not read: " + view->error;
             ++s.bank_serial;
         });
-        if (!view->ok) return;
+        if (!view->ok || !ensure_source()) return;
         // The spoken lines follow: the first bank of a session builds the voice map.
-        std::vector<BankLine> lines = source->bank_lines(bankBytes);
+        std::vector<BankLine> lines = source->bank_lines(*bankBytes);
         if (stale(g) || bankGen.load() != bg || lines.empty()) return;
         post(g, [this, bg, lines = std::move(lines)](AudioState& s) {
             if (bankGen.load() != bg) return;
@@ -350,6 +356,24 @@ struct AudioSession::Impl : std::enable_shared_from_this<AudioSession::Impl> {
         });
     }
 
+    /// The shared scripts @p own refers to. Only what was read is shown: a file that is
+    /// missing, is the script itself or does not read is left out.
+    void job_shared(uint64_t g, const ex::SoundScriptView& own, const std::vector<uint8_t>& ownBytes, const nlohmann::json& tpl) {
+        if (stale(g)) return;
+        // One that does not read is not said here; the References tab keeps the link.
+        const auto read = [&](uint32_t file) {
+            return stale(g) || !ensure_source() ? std::vector<uint8_t>() : source->read_file(file);
+        };
+        std::vector<SharedScript> found;
+        for (ex::SharedSoundScript& s : ex::read_shared_scripts(own, ownBytes, read, tpl))
+            found.push_back({s.from.label, s.from.fileId, std::make_shared<ex::SoundScriptView>(std::move(s.view))});
+        if (found.empty()) return;
+        post(g, [found = std::move(found)](AudioState& s) {
+            s.shared = found;
+            ++s.shared_serial;
+        });
+    }
+
     /// The encoded audio file of what is asked: a bank's sound, or a sound file.
     bool audio_of(int bankSound, uint32_t fileId, std::vector<uint8_t>& audio, std::string& codec, std::string& why) {
         if (bankSound >= 0) {
@@ -362,12 +386,12 @@ struct AudioSession::Impl : std::enable_shared_from_this<AudioSession::Impl> {
                 why = s.status.empty() ? std::string("no audio file in this slot") : s.status;
                 return false;
             }
-            if (s.offset + s.size > bankBytes.size()) {
+            if (!bankBytes || s.offset + s.size > bankBytes->size()) {
                 why = "the slot runs past the bank";
                 return false;
             }
-            audio.assign(bankBytes.begin() + static_cast<std::ptrdiff_t>(s.offset),
-                         bankBytes.begin() + static_cast<std::ptrdiff_t>(s.offset + s.size));
+            audio.assign(bankBytes->begin() + static_cast<std::ptrdiff_t>(s.offset),
+                         bankBytes->begin() + static_cast<std::ptrdiff_t>(s.offset + s.size));
             codec = s.codec;
             return true;
         }
@@ -411,15 +435,30 @@ struct AudioSession::Impl : std::enable_shared_from_this<AudioSession::Impl> {
             ok = false;
             why = codec.empty() ? std::string("it did not decode") : codec + " that did not decode";
         }
+        // One pass of the file, in the file's own time: the start offset is a place in it.
+        const double pass = ok ? pcm->seconds() : 0.0;
         if (ok && tuning.pitch != 1.0f && !castlemist::snd::resample_pitch(*pcm, tuning.pitch)) {
             ok = false;
             why = "it did not resample";
         }
         if (play_stale(g, p, bg, bankSound)) return;
-        if (ok) castlemist::snd::apply_gain(*pcm, tuning.volume);
+        unsigned plays = 1;
+        const double rate = std::clamp(static_cast<double>(tuning.pitch), static_cast<double>(castlemist::snd::kMinPitch),
+                                       static_cast<double>(castlemist::snd::kMaxPitch));
+        if (ok) {
+            // A loop: the whole file in a row, for about a minute. The start offset then
+            // skips into the first pass only, and the fades run over all of it.
+            const double one = pcm->seconds();
+            const int fill = one > 0.0 ? static_cast<int>(std::min(std::ceil(kPreviewLoopSeconds / one), static_cast<double>(kPreviewLoopsMax))) : 1;
+            plays = castlemist::snd::repeat(*pcm, static_cast<unsigned>(std::max(1, std::min({tuning.plays, fill, kPreviewLoopsMax}))));
+            if (pass > 0.0 && std::isfinite(tuning.start) && tuning.start > 0.0f)
+                castlemist::snd::trim_start(*pcm, std::fmod(static_cast<double>(tuning.start), pass) / rate);
+            castlemist::snd::apply_fades(*pcm, tuning.fadeIn, tuning.fadeOut);
+            castlemist::snd::apply_gain(*pcm, tuning.volume);
+        }
         if (ok && muted.load()) std::fill(pcm->samples.begin(), pcm->samples.end(), int16_t{0});
         const uint64_t bytes = audio.size();
-        post(g, [this, p, bg, bankSound, ok, why, codec, bytes, pcm, tuning, from, pg](AudioState& s) {
+        post(g, [this, p, bg, bankSound, ok, why, codec, bytes, pcm, tuning, plays, from, pg](AudioState& s) {
             if (play.load() != p || (bankSound >= 0 && bankGen.load() != bg)) return;
             AudioPlayback& b = s.playback;
             b.loading = false;
@@ -437,6 +476,7 @@ struct AudioSession::Impl : std::enable_shared_from_this<AudioSession::Impl> {
             b.channels = pcm->channels;
             b.sampleRate = pcm->sampleRate;
             b.tuning = tuning;
+            b.plays = static_cast<int>(plays);
             pausedFlag = false;
             pausedAt = 0.0;
             if (env.player.start && env.player.start(std::move(*pcm))) {
@@ -498,11 +538,36 @@ AudioState fresh_state(const AudioState& old, int kind, uint32_t base) {
     s.serial = old.serial + 1;
     s.bank_serial = old.bank_serial + 1;
     s.facts_serial = old.facts_serial + 1;
+    s.shared_serial = old.shared_serial + 1;
     s.playback.serial = old.playback.serial + 1;
     return s;
 }
 
 } // namespace
+
+void AudioSession::open_bank(uint32_t base, Bytes bytes) {
+    Impl& i = *impl_;
+    stop();
+    const uint64_t g = ++i.gen;
+    const uint64_t bg = ++i.bankGen;
+    ++i.play;
+    i.state = fresh_state(i.state, 3, base);
+    i.state.loading = false;
+    i.state.bank_loading = true;
+    if (!bytes) bytes = std::make_shared<const std::vector<uint8_t>>();
+    i.submit([impl = impl_, g, bg, bytes] {
+        impl->entry.reset();
+        impl->index.reset();
+        impl->job_bank(g, bg, 0, bytes);
+    }, [impl = impl_, g](const std::string& why) {
+        impl->post(g, [why](AudioState& s) {
+            s.bank_loading = false;
+            s.bank_error = "The bank did not read: " + why;
+            ++s.bank_serial;
+        });
+    });
+    if (i.env.changed) i.env.changed();
+}
 
 void AudioSession::open_index(uint32_t base, Bytes bytes) {
     Impl& i = *impl_;
@@ -541,7 +606,7 @@ void AudioSession::open_script(uint32_t base, Bytes bytes) {
         if (impl->stale(g)) return;
         impl->entry = bytes;
         impl->bankView.reset();
-        impl->bankBytes.clear();
+        impl->bankBytes.reset();
         impl->bankFile = 0;
         // Asked again for every script: File > Load Struct JSON may have replaced it.
         const std::shared_ptr<const nlohmann::json> tpl = impl->env.tpl ? impl->env.tpl() : nullptr;
@@ -558,6 +623,7 @@ void AudioSession::open_script(uint32_t base, Bytes bytes) {
             s.loading = false;
             if (!view->ok) s.error = "This sound script did not read: " + view->error;
         });
+        if (view->ok) impl->job_shared(g, *view, *bytes, *tpl);
     }, [impl = impl_, g](const std::string& why) {
         impl->post(g, [why](AudioState& s) {
             s.loading = false;
@@ -579,8 +645,7 @@ void AudioSession::close() {
         impl->entry.reset();
         impl->index.reset();
         impl->bankView.reset();
-        impl->bankBytes.clear();
-        impl->bankBytes.shrink_to_fit();
+        impl->bankBytes.reset();
         impl->bankFile = 0;
     }, nullptr);
     if (i.env.changed) i.env.changed();
@@ -661,7 +726,7 @@ void AudioSession::describe_files(const std::vector<uint32_t>& fileIds) {
 
 void AudioSession::play_bank_sound(int index, std::string label) {
     Impl& i = *impl_;
-    if (i.state.kind != 1 || !i.state.bank_view || index < 0) return;
+    if (!i.state.bank_view || index < 0) return;
     // The clip playing now stops: a request that fails must not leave it running with
     // nothing to stop it by.
     i.release_clip();
@@ -707,7 +772,7 @@ void AudioSession::play_file(uint32_t fileId, std::string label, AudioTuning tun
 
 void AudioSession::export_bank_sound(int index, const std::wstring& path) {
     Impl& i = *impl_;
-    if (i.state.kind != 1 || index < 0 || path.empty()) return;
+    if (!i.state.bank_view || index < 0 || path.empty()) return;
     const uint64_t g = i.gen.load();
     i.submit([impl = impl_, g, index, path] { impl->job_export(g, index, 0, path); }, i.export_failure(g));
 }

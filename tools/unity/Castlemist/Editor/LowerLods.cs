@@ -112,7 +112,7 @@ namespace Castlemist
                         nl[k] = new LOD(h, rs) { fadeTransitionWidth = pl[k].fadeTransitionWidth };
                     }
                     Resplit(nl);
-                    lg.SetLODs(nl);
+                    LodGroups.SetLods(lg, nl);
                     ++own;
                 }
                 else
@@ -141,7 +141,7 @@ namespace Castlemist
         {
             var so = new SerializedObject(lg);
             SerializedProperty arr = so.FindProperty("m_LODs");
-            if (arr == null || arr.arraySize != ls.Length) { lg.SetLODs(ls); return; }
+            if (arr == null || arr.arraySize != ls.Length) { LodGroups.SetLods(lg, ls); return; }
             for (int k = 0; k < ls.Length; ++k)
             {
                 SerializedProperty h = so.FindProperty("m_LODs.Array.data[" + k + "].screenRelativeHeight");
@@ -201,7 +201,7 @@ namespace Castlemist
                 var keep = new LOD[ls.Length - 1];
                 Array.Copy(ls, keep, keep.Length);
                 keep[keep.Length - 1].screenRelativeTransitionHeight = ls[ls.Length - 1].screenRelativeTransitionHeight;
-                lg.SetLODs(keep);
+                LodGroups.SetLods(lg, keep);
                 EditorUtility.SetDirty(lg);
                 ++scene;
             }
@@ -232,7 +232,7 @@ namespace Castlemist
                 var keep = new LOD[ls.Length - 1];
                 Array.Copy(ls, keep, keep.Length);
                 keep[keep.Length - 1].screenRelativeTransitionHeight = ls[ls.Length - 1].screenRelativeTransitionHeight;
-                lg.SetLODs(keep);
+                LodGroups.SetLods(lg, keep);
                 EditorUtility.SetDirty(lg);
             }
             EditorSceneManager.MarkSceneDirty(EditorSceneManager.GetActiveScene());
@@ -253,7 +253,7 @@ namespace Castlemist
                     var keep = new LOD[ls.Length - 1];
                     Array.Copy(ls, keep, keep.Length);
                     keep[keep.Length - 1].screenRelativeTransitionHeight = ls[ls.Length - 1].screenRelativeTransitionHeight;
-                    lg.SetLODs(keep);
+                    LodGroups.SetLods(lg, keep);
                     any = true;
                 }
             }
@@ -304,7 +304,7 @@ namespace Castlemist
             Array.Copy(lods, nl, n);
             nl[n] = new LOD(lods[n - 1].screenRelativeTransitionHeight, made.Concat(keep).ToArray()) { fadeTransitionWidth = lods[n - 1].fadeTransitionWidth };
             Resplit(nl);
-            lg.SetLODs(nl);
+            LodGroups.SetLods(lg, nl);
             return true;
         }
 

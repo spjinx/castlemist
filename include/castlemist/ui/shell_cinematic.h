@@ -114,12 +114,23 @@ struct CineTrackRow {
     int track = -1;
     std::string name;        ///< the track's qword as a name, or its hex
     std::string type;        ///< "type 7"
+    std::string channel;     ///< inferred role and confidence
     std::string counts;      ///< "2 curve · 3 flag · 1 trigger"
     std::string range;       ///< "value 0 – 3"; "" without curve keys
     std::vector<std::string> triggers;  ///< "1.50 s  hello · normal", the first few
     size_t more_triggers = 0;           ///< left out of `triggers`
 };
-std::vector<CineTrackRow> cine_track_rows(const castlemist::extract::CinematicGroupView& group);
+std::vector<CineTrackRow> cine_track_rows(const castlemist::extract::CinematicGroupView& group,
+                                           int version, bool hide_empty);
+
+/// One raw property, file reference, key or synchronized light sample. Each
+/// event gets its own row so no payload depends on the plot's short preview.
+struct CineRecordRow {
+    std::string title, fields, values;
+    uint32_t swatch = 0;  ///< opaque ARGB for a light sample, transparent otherwise
+};
+std::vector<CineRecordRow> cine_record_rows(const castlemist::extract::CinematicGroupView& group);
+std::vector<CineRecordRow> cine_light_swatches(const castlemist::extract::CinematicGroupView& group);
 /// "texte · text · 12 tracks · flags 0x1 · 2 properties".
 std::string cine_group_detail(const castlemist::extract::CinematicGroupView& group);
 
@@ -132,6 +143,10 @@ struct CineLineRow {
     std::string style;          ///< the subtitle style, token2 as a name ("banner sub"); ""
     std::string text;           ///< the inline text, else the resolved voice line, else a note
     bool text_known = false;    ///< `text` is the line itself
+    /// Who says it, when the line's own text names them ("Zojja: ..."): the scene's
+    /// text first, else the voice record's (extract::cinematic_speaker). `text` is then
+    /// the line without the name. "" when neither names one.
+    std::string speaker;
     std::string voice;          ///< "voice 4567"; ""
     uint32_t voiceId = 0;
     bool playable = false;      ///< a voice the session can look for
@@ -142,8 +157,10 @@ struct CineLineRow {
 std::vector<CineLineRow> cine_line_rows(const castlemist::extract::CinematicView& view,
                                         const std::vector<castlemist::extract::CinematicLine>& lines, int sequence,
                                         const std::function<std::string(uint32_t voiceId)>& voiceText);
-/// "30 lines · 4 text resources no trigger loads".
-std::string cine_dialogue_summary(const castlemist::extract::CinematicView& view, size_t lines, size_t unplaced);
+/// "30 lines · 12 name their speaker · 34 text resources · 4 no trigger loads".
+/// @p named is how many of the lines have a speaker.
+std::string cine_dialogue_summary(const castlemist::extract::CinematicView& view, size_t lines, size_t unplaced,
+                                  size_t named = 0);
 
 // ------------------------------------------------------------- resources --
 
@@ -270,9 +287,24 @@ bool cinematic_doc();
 /// The cinematic on show references a movie the classic player can play.
 bool cinematic_has_movie();
 /// The "Movie" / "Timeline" header actions: show the classic movie player instead of
-/// the timeline for cinematics with a movie. Kept for the session.
+/// the timeline for cinematics with a movie. Remembered: the next cinematic, and the
+/// next run, open the same way (cinematic_movie_store()).
 void set_cinematic_movie(bool movie);
 bool cinematic_movie();
+
+/// Where the Movie choice is kept between runs. The application's own is the per-user
+/// preference "ShellCinematicMovie" (HKCU\Software\castlemist, as the other view
+/// choices); it reads nothing and writes nothing while no application is running.
+struct CineMovieStore {
+    std::function<bool()> read;        ///< the saved choice; false when none is saved
+    std::function<void(bool)> write;
+};
+/// Replaces the store and forgets the choice read so far, so the next
+/// cinematic_movie() reads @p store. An empty store keeps the choice in memory only
+/// (the tours use that, and the tests their own). Returns the store it replaced.
+CineMovieStore set_cinematic_movie_store(CineMovieStore store);
+/// The application's store, as described above.
+CineMovieStore cinematic_movie_registry_store();
 /// Pauses the classic player's movie if it plays (the timeline is shown over it).
 void cinematic_pause_movie();
 

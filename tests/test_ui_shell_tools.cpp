@@ -239,6 +239,10 @@ CM_TEST(shell_npc, lists_the_catalogue_by_body_and_selects_the_first) {
     CHECK(t.status().find("7 NPCs") == 0);
     CHECK(t.status().find("(cached)") != std::string::npos);
     CHECK(!t.busy());
+    CHECK(t.whole_body());   // exports keep the body under armor unless told not to
+    seen = 0;
+    t.set_whole_body(false);
+    CHECK(!t.whole_body() && (seen & shell::NpcTool::Status));
 }
 
 // A new filter moves rows; the creature and the NPC selected stay selected at their new
@@ -408,6 +412,22 @@ CM_TEST(shell_character, a_fixture_account_is_ripped_without_going_online) {
         CHECK(t.export_blocker().find("Open Gw2.dat first") == 0);
         CHECK(t.file_name() == L"Test Character");
 
+        // The View page: armor off leaves the preview's manifest only; the export's keeps it.
+        const size_t worn = t.preview_manifest().pieces.size();
+        seen = 0;
+        t.set_armor_shown(2, false);
+        CHECK(seen & shell::RipperTool::View);
+        CHECK_EQ(t.preview_manifest().pieces.size(), worn - 1);
+        CHECK_EQ(t.pieces().size(), worn);
+        t.set_all_armor(true);
+        CHECK_EQ(t.preview_manifest().pieces.size(), worn);
+        castlemist::ui::preview::Light light;
+        light.brightness = 2.0f;
+        t.set_light(light);
+        CHECK_EQ(t.light().brightness, 2.0f);
+        t.play_clip(5);   // no clips here: stays at rest
+        CHECK(t.pose().kind == castlemist::ui::preview::Pose::Kind::Bind);
+
         // The look editor: what is on show is what the exports and the preview are given.
         CHECK(!t.look_dirty());
         CHECK_EQ(t.colours().size(), size_t(shell::RipperTool::kColours));
@@ -417,8 +437,12 @@ CM_TEST(shell_character, a_fixture_account_is_ripped_without_going_online) {
         CHECK(!t.face_sliders().empty());
         t.set_face_slider(0, 80);
         CHECK_EQ(t.face_sliders()[0].percent, 80);
+        CHECK_EQ(t.face_sliders()[0].note, std::string());   // nothing is said while no model is known
+        t.set_face_slider(1, 20, false);                     // a step of a drag counts too
+        CHECK_EQ(t.assembly_options(false).face_sliders.at("Jaw Width"), 0.2f);   // no content map needed
         t.set_glow(40);
         CHECK_EQ(t.glow_percent(), 40);
+        CHECK(!t.glow_note().empty());                       // no colours here: the slider says why
         CHECK(t.look_dirty());
         CHECK(t.status().find("Save look to keep it.") != std::string::npos);
         const auto character = t.assembly_options(false), avatar = t.assembly_options(true);
@@ -427,9 +451,32 @@ CM_TEST(shell_character, a_fixture_account_is_ripped_without_going_online) {
         CHECK_EQ(character.face, avatar.face);
         CHECK_EQ(character.hair, avatar.hair);
         CHECK(!character.research && !character.vrchat);   // nothing the classic exports do not set
+        CHECK(!t.hide_covered() && !character.hide_covered_body);   // the whole body unless asked
+        t.set_hide_covered(true);
+        CHECK(t.hide_covered() && t.assembly_options(false).hide_covered_body);
     }
     shell::set_ripper_http({});
     DestroyWindow(parent);
+}
+
+// The picture leaves out what armor covers; the parts list says what the file does with it.
+CM_TEST(shell_character, the_parts_list_says_what_the_file_holds) {
+    castlemist::ripper::AssemblyPart chest;
+    chest.name = "body chest";
+    chest.status = "hidden";
+    chest.reason = "under the Coat";
+    chest.covered_by = {"Coat"};
+    shell::RipperTool::PartRow row = shell::RipperTool::part_row(chest, false);
+    CHECK_EQ(row.status, std::string("used"));
+    CHECK_EQ(row.reason, std::string("in the file; the picture hides it under the Coat"));
+    row = shell::RipperTool::part_row(chest, true);   // "Hide body under armor": out of both
+    CHECK_EQ(row.status, std::string("hidden"));
+    CHECK_EQ(row.reason, std::string("under the Coat"));
+
+    castlemist::ripper::AssemblyPart gloves;   // a piece another piece hides is in neither
+    gloves.name = "Gloves";
+    gloves.status = "hidden";
+    CHECK_EQ(shell::RipperTool::part_row(gloves, false).status, std::string("hidden"));
 }
 
 // ---- the preview surface ---------------------------------------------------------------
@@ -468,6 +515,59 @@ CM_TEST(model_surface, a_model_without_bounds_gets_them_from_its_vertices) {
     ModelPreview empty;
     CHECK(!castlemist::ui::fit_model_bounds(empty));
     CHECK_EQ(empty.radius, 1.0f);
+}
+
+// Play left on with a clip that moves nothing paints no frames; one that does paints on.
+CM_TEST(model_surface, repaints_only_while_something_moves) {
+    const HWND parent = hidden_window();
+    std::unique_ptr<castlemist::ui::ModelSurface> s = castlemist::ui::ModelSurface::create(parent);
+    if (!s) {
+        DestroyWindow(parent);
+        SKIP_NO_DEVICE("no D3D11 device for the preview surface");
+    }
+    auto model = std::make_shared<ModelPreview>();
+    ModelMeshCPU mesh;
+    mesh.vertices.resize(3);
+    mesh.vertices[1].px = mesh.vertices[2].py = 1.0f;
+    mesh.indices = {0, 1, 2};
+    mesh.vertexCount = 3;
+    mesh.visBone = 7;
+    model->meshes.push_back(std::move(mesh));
+    model->radius = 1.5f;
+    castlemist::granny::Anim still, blink;
+    still.name = "still";
+    blink.name = "blink";
+    still.valid = blink.valid = true;
+    still.duration = blink.duration = 60.0f;
+    model->animClips = {still, blink};
+    model->animClipVis = {{}, {{7, {0.5f, 30.0f}}}};
+    s->set_model(model);
+    ShowWindow(parent, SW_SHOWNOACTIVATE);
+    s->place(RECT{10, 10, 210, 160});
+    const auto frames_in = [&](DWORD ms) {
+        UpdateWindow(s->window());
+        const unsigned long long before = s->frames();
+        const ULONGLONG end = GetTickCount64() + ms;
+        MSG m;
+        while (GetTickCount64() < end) {
+            while (PeekMessageW(&m, nullptr, 0, 0, PM_REMOVE)) DispatchMessageW(&m);
+            Sleep(1);
+        }
+        return s->frames() - before;
+    };
+    s->play_clip(0);
+    const unsigned long long idle = frames_in(500);
+    s->play_clip(1);
+    const unsigned long long moving = frames_in(500);
+    s->play_clip(0);   // and it stops again
+    const unsigned long long after = frames_in(500);
+    std::printf("  frames in 0.5 s: %llu still, %llu moving, %llu still again\n", idle, moving, after);
+    CHECK(idle <= 1);
+    CHECK(moving >= 8);
+    CHECK(after <= 1);
+    s->hide();
+    s.reset();
+    DestroyWindow(parent);
 }
 
 // A surface draws its model on its own view of the renderer and leaves the main view alone.
@@ -530,5 +630,81 @@ CM_TEST(model_surface, draws_on_a_view_of_its_own) {
     s->hide();
     s.reset();
     CHECK(r::current_view() == nullptr);
+    DestroyWindow(parent);
+}
+
+// Blend shapes are drawn: at their default weights as a model comes, and as they are mixed anew.
+CM_TEST(model_surface, draws_blend_shapes_and_their_new_mix) {
+    const HWND parent = hidden_window();
+    CHECK(parent != nullptr);
+    std::unique_ptr<castlemist::ui::ModelSurface> s = castlemist::ui::ModelSurface::create(parent);
+    if (!s) {
+        DestroyWindow(parent);
+        SKIP_NO_DEVICE("no D3D11 device for the preview surface");
+    }
+    ShowWindow(parent, SW_SHOWNOACTIVATE);
+    s->place(RECT{0, 0, 200, 200});
+    s->set_grid(false);
+    const auto frame = [&] {
+        InvalidateRect(s->window(), nullptr, FALSE);
+        UpdateWindow(s->window());
+        RECT at{};
+        const std::filesystem::path bmp =
+            std::filesystem::temp_directory_path() / ("cm_test_shapes_" + std::to_string(GetCurrentProcessId()) + ".bmp");
+        CHECK(s->save_frame(bmp.string(), at));
+        std::string bytes;
+        {
+            std::ifstream f(bmp, std::ios::binary);
+            bytes.assign(std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>());
+        }
+        std::error_code ec;
+        std::filesystem::remove(bmp, ec);
+        CHECK(bytes.size() > 54);
+        return bytes;
+    };
+    // Two squares side by side, facing the preview's camera; the second one grows with its shape.
+    const auto model = [](float weight) {
+        auto m = std::make_shared<ModelPreview>();
+        for (const float x0 : {-2.0f, 1.0f}) {
+            ModelMeshCPU mesh;
+            for (const auto& p : {std::pair{0.0f, -1.0f}, {1.0f, -1.0f}, {1.0f, 1.0f}, {0.0f, 1.0f}}) {
+                GVertex v{};
+                v.px = x0 + p.first;
+                v.pz = p.second;
+                v.ny = -1.0f;
+                mesh.vertices.push_back(v);
+            }
+            mesh.indices = {0, 1, 2, 0, 2, 3, 2, 1, 0, 3, 2, 0};
+            m->meshes.push_back(std::move(mesh));
+        }
+        m->meshes[1].morphs.push_back(MorphTargetCPU{"Tall+", {0, 0, -1, 0, 0, -1, 0, 0, 1, 0, 0, 1}, weight});
+        m->radius = 3.0f;
+        return m;
+    };
+    s->set_model(model(0.0f));
+    const std::string low = frame();
+    CHECK(low == frame());
+    const auto shown = model(1.0f);
+    s->set_model(shown, true);
+    const std::string tall = frame();
+    CHECK(low != tall);
+
+    // The same two pictures from new vertices for the one mesh; twice, as a drag goes on.
+    using Mesh = castlemist::ui::ModelSurface::MeshVertices;
+    const std::vector<float> none{0.0f}, half{0.5f}, full{1.0f};
+    CHECK(s->update_vertices({Mesh{1, shaped_vertices(shown->meshes[1], &none)}}));
+    CHECK(frame() == low);
+    CHECK(s->update_vertices({Mesh{1, shaped_vertices(shown->meshes[1], &half)}}));
+    const std::string mid = frame();
+    CHECK(mid != low && mid != tall);
+    CHECK(s->update_vertices({Mesh{1, shaped_vertices(shown->meshes[1], &full)}}));
+    CHECK(frame() == tall);
+    // What does not fit the model on show changes nothing.
+    CHECK(!s->update_vertices({Mesh{2, {}}}));
+    CHECK(!s->update_vertices({Mesh{1, std::vector<GVertex>(3)}}));
+    CHECK(frame() == tall);
+    s->set_model(nullptr);
+    CHECK(!s->update_vertices({}));
+    s.reset();
     DestroyWindow(parent);
 }

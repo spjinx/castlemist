@@ -29,6 +29,10 @@
 /// Per-object counts are 0, 1, or 2..144 -- so neither "one string per object"
 /// nor "the first string is the name" holds, and in multi-string objects the
 /// slug is usually **last**. They must be told apart by shape, not position.
+///
+/// Shape alone does not say WHOSE slug it is: an object's name slot can lie in the
+/// bytes of one of its parts. The name therefore comes from the object's name field
+/// (castlemist::cschema::read_content_objects); the strings in range are only labels.
 struct ContentObject {
     uint32_t type = 0;               ///< Content type number; see ::content_type_name.
     uint32_t id = 0;                 ///< Numeric id within the type (the internal uid at +20).
@@ -37,9 +41,14 @@ struct ContentObject {
 
     /// @brief The object's identifier slug, e.g. `"vl8Av.4gynM"`.
     ///
-    /// An ArenaNet *internal* identifier, not a localized display name.
-    /// Empty when the object has no slug-shaped string.
+    /// An ArenaNet *internal* identifier, not a localized display name. It is the
+    /// string the object's own name field points at; empty when the object has none.
     std::string name;
+
+    /// @brief The slug of the object this one is a part of; set only when name is empty.
+    ///
+    /// A skin's variant or a skill's part has no name of its own.
+    std::string owner_name;
 
     /// @brief The readable strings: parameter and condition names.
     ///

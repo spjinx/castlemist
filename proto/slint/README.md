@@ -2,7 +2,7 @@
 
 A prototype of Castlemist's new browser shell, built with [Slint](https://slint.dev)
 1.19.1 through its C++ API, so the owner can compare it with the RmlUi prototype
-of the same screen (`castlemist-audit/briefs/ui-prototype-shared-spec.md`). It is
+of the same screen. It is
 not part of the normal build: it is only configured with
 `-DCASTLEMIST_PROTO_SLINT=ON`, which is OFF by default.
 

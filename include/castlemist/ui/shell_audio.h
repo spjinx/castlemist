@@ -100,8 +100,10 @@ struct BankSoundRow {
     bool playable = false;
     bool exportable = false;
 };
+enum class BankColumn { Slot, Voice, Format, Length, Size };
 std::vector<BankSoundRow> bank_sound_rows(const castlemist::extract::BankView& bank, const std::vector<BankLine>& lines,
-                                          bool hideEncrypted);
+                                          bool hideEncrypted, BankColumn column = BankColumn::Slot,
+                                          bool descending = false);
 /// "1 of 1 sounds playable"; "8 of 10 sounds playable, 2 likely encrypted".
 std::string bank_playable_label(const castlemist::extract::BankView& bank);
 
@@ -118,14 +120,18 @@ struct ScriptTabInfo {
 std::vector<ScriptTabInfo> script_tabs(const castlemist::extract::SoundScriptView& script);
 /// "31 sounds, 147 files, 79 triggers, 33 handlers"
 std::string script_summary(const castlemist::extract::SoundScriptView& script);
-/// "volume 0.35 – 1", "pitch 1", "volume envelope 0.25 – 0.75".
+/// How a sound plays, in plain words, and only what is not normal: "Loops (guess)  ·
+/// High priority (guess)  ·  At most 2 at once  ·  Fades out over 0.5 s". "" for a sound
+/// that plays once, one at a time, at normal priority, with no fade over 0.05 s.
+std::string script_sound_words(const castlemist::extract::ScriptSound& sound);
+/// "volume 0.35 – 1", "pitch 1", "volume envelope 0.25 – 0.75"; @p what "": the value alone.
 std::string script_param_label(const char* what, const castlemist::extract::ScriptParam& p);
 
 enum class ScriptRowKind {
-    Sound,      ///< a metaSound: name, category, files, volume, pitch
+    Sound,      ///< a metaSound: name, category, files and bone, how it plays (script_sound_words)
     File,       ///< one sound file of a sound or a playlist
     Fields,     ///< "Fields": opens the stored fields of the sound above
-    Field,      ///< one stored field: name and value
+    Field,      ///< one stored field, or the volume / pitch of an open sound: name and value
     Trigger,    ///< a trigger key
     Marker,     ///< one marker of a trigger: cue, time
     Handler,    ///< a handler: name, flags, size of its byte code
@@ -134,6 +140,7 @@ enum class ScriptRowKind {
     Property,   ///< a property: name, token, number
     Heading,    ///< a heading inside the Properties tab
     Playlist,   ///< a music playlist of the global audio settings
+    SharedScript, ///< a shared script this one uses; its sounds are the rows below it
 };
 
 /// One line of the script viewer's list.
@@ -168,10 +175,37 @@ struct ScriptFileFacts {
     std::string extension;  ///< ".mp3": the file's own, for an export
 };
 
+/// A script the one on show shares with others (extract::script_shared_refs), read.
+struct SharedScript {
+    std::string name;      ///< the reference's: "rootanims"
+    uint32_t fileId = 0;
+    std::shared_ptr<const castlemist::extract::SoundScriptView> view;   ///< never null, ok
+};
+/// Sound numbers: a sound of the script itself is its index; sound @p index of shared
+/// script @p group is shared_sound_id(group, index), so one number names either.
+constexpr int kSharedSoundStep = 1 << 20;
+int shared_sound_id(size_t group, int index);
+/// What a sound number names: the script that holds it and its index there; a null
+/// script when there is no such sound. @p shared: the shared script, or null for an own sound.
+struct ScriptSoundAt {
+    const castlemist::extract::SoundScriptView* script = nullptr;
+    int index = -1;
+    const SharedScript* shared = nullptr;
+    explicit operator bool() const { return script != nullptr; }
+    const castlemist::extract::ScriptSound& sound() const { return script->sounds[static_cast<size_t>(index)]; }
+};
+ScriptSoundAt script_sound_at(const castlemist::extract::SoundScriptView* own, const std::vector<SharedScript>& shared, int sound);
+/// "Also uses the shared script rootanims  ·  155 sounds"
+std::string shared_script_label(const SharedScript& shared);
+
 struct ScriptRowOptions {
     ScriptTab tab = ScriptTab::Sounds;
     std::string filter;                 ///< name or category contains (case ignored)
+    std::string ground;                 ///< Sounds tab: only the steps on this ground word ("" = every sound)
     std::set<uint64_t> expanded;        ///< keys of the open rows
+    /// Sounds tab: the shared scripts, each a group after the script's own sounds (not
+    /// while a ground is chosen). Their rows' `item` and `sound` are shared_sound_id's.
+    std::vector<SharedScript> shared;
     /// What is known of a file; null function or null result = not looked up yet.
     std::function<const ScriptFileFacts*(uint32_t fileId)> facts;
     /// An archive name for a file ("" = none); null function = file ids only.
@@ -179,6 +213,21 @@ struct ScriptRowOptions {
 };
 std::vector<ScriptRow> script_rows(const castlemist::extract::SoundScriptView& script, const ScriptRowOptions& options);
 uint64_t script_row_key(ScriptRowKind kind, int item);
+
+/// A ground the script has steps for, as the viewer's ground choice lists it.
+struct ScriptGroundChoice {
+    std::string word;    ///< "snd"; "" = every ground (the first choice)
+    std::string label;   ///< "Sand"; the raw word where the name is not sure; "All"
+    size_t count = 0;    ///< its step sounds; for "All" every sound of the script
+};
+/// The ground choices of @p script: "All" first, then its grounds in the script's
+/// order. Empty when the script has no step sounds.
+std::vector<ScriptGroundChoice> script_ground_choices(const castlemist::extract::SoundScriptView& script);
+/// The sound Play plays for a step on @p ground (script_step_for), or -1.
+int script_ground_sound(const castlemist::extract::SoundScriptView& script, const std::string& ground);
+/// What a step sound's name says: "Step on Sand, large, your own character". "" for a
+/// sound that is no step.
+std::string script_step_label(const castlemist::extract::SoundScriptView& script, int sound);
 /// The files Play on sound @p sound may play, in the script's order.
 std::vector<uint32_t> script_sound_files(const castlemist::extract::SoundScriptView& script, int sound);
 
@@ -193,8 +242,21 @@ std::vector<uint32_t> script_sound_files(const castlemist::extract::SoundScriptV
 struct AudioTuning {
     float volume = 1.0f;   ///< linear gain, castlemist::snd::apply_gain
     float pitch = 1.0f;    ///< rate ratio, castlemist::snd::resample_pitch
+    // The sound's shape in the preview (2026-12-22), from the script (sound_tuning):
+    float start = 0.0f;    ///< seconds of the file skipped first: the start offset drawn for this play
+    float fadeIn = 0.0f;   ///< seconds, at the start
+    float fadeOut = 0.0f;  ///< seconds, at the end: only a loop gets one (kPreviewLoops)
+    int plays = 1;         ///< how often the file plays in a row: a loop's repeats
     bool operator==(const AudioTuning&) const = default;
 };
+
+/// How often the preview plays a looping sound whose loop count is 1 (the game's loop
+/// has no end; the preview stops after these and fades out). A loop count above 1 is
+/// played that often, at most kPreviewLoopsMax.
+constexpr int kPreviewLoops = 3;
+constexpr int kPreviewLoopsMax = 16;
+/// A preview adds no further pass of a loop once it is this long.
+constexpr double kPreviewLoopSeconds = 60.0;
 
 /// What the viewer says of the units it reads the script's numbers in.
 extern const char* const kTuneUnitsNote;
@@ -224,8 +286,16 @@ struct TuneStart {
 /// else the volume. A fixed value starts there; a random range or an envelope starts
 /// in the middle of its range, and the note says so.
 TuneStart tune_start(const castlemist::extract::ScriptParam& p, bool pitch);
-/// Both sliders' start for sound @p sound of @p script; {1, 1} for no such sound.
+/// Both sliders' start for sound @p sound of @p script, and its shape: the fade in, and
+/// for a looping sound the repeats and the fade out; {1, 1} and no shape for no such sound.
+/// A sound that does not loop gets no fade out: the script's fade out is taken to run
+/// when the engine stops a sound, not at the file's own end (a GUESS).
 AudioTuning sound_tuning(const castlemist::extract::SoundScriptView& script, int sound);
+/// The start offset of one play of sound @p sound: @p draw (0 .. 1) placed in the
+/// script's Min .. Max range, in seconds; 0 for no such sound or no range.
+float sound_start_offset(const castlemist::extract::SoundScriptView& script, int sound, float draw);
+/// "Looping"; "No looping (guess)": a ScriptEnum for a label, the guess said.
+std::string script_enum_label(const castlemist::extract::ScriptEnum& e);
 /// The gain file @p fileId of sound @p sound plays with at volume @p volume: times the
 /// file's own volume in the sound and the script's volume (UNPROVEN that they multiply).
 float tune_file_gain(const castlemist::extract::SoundScriptView& script, int sound, uint32_t fileId, float volume);
@@ -260,6 +330,7 @@ struct AudioPlayback {
     uint32_t fileId = 0;        ///< script: the file; bank: the bank's file
     int bank_sound = -1;        ///< bank: index into the bank's sounds
     AudioTuning tuning;         ///< what it was played with
+    int plays = 1;              ///< passes of the file in the clip: tuning.plays, or fewer for a long file
 };
 
 /// Who a script file plays for: the sound @p item (or the playlist, @p playlist) whose
@@ -272,7 +343,7 @@ bool script_file_on_show(const AudioPlayback& b, uint64_t playingOwner, uint64_t
 
 /// What the viewers show. Read on the UI thread; `serial` grows with every change.
 struct AudioState {
-    int kind = 0;               ///< 0 nothing, 1 a bank index, 2 a sound script
+    int kind = 0;               ///< 0 nothing, 1 a bank index, 2 a sound script, 3 a standalone bank
     uint64_t serial = 0;
     uint32_t base = 0;
     bool loading = false;       ///< the entry is being read
@@ -293,6 +364,8 @@ struct AudioState {
 
     // ---- kind 2 ----
     std::shared_ptr<const castlemist::extract::SoundScriptView> script;
+    std::vector<SharedScript> shared;   ///< the shared scripts it uses, once read; one that did not read is left out
+    uint64_t shared_serial = 0; ///< grows when `shared` changes
     uint64_t facts_serial = 0;  ///< grows when `facts` gains entries
     std::unordered_map<uint32_t, ScriptFileFacts> facts;
 
@@ -341,6 +414,7 @@ public:
 
     const AudioState& state() const;
 
+    void open_bank(uint32_t base, std::shared_ptr<const std::vector<uint8_t>> bytes);
     void open_index(uint32_t base, std::shared_ptr<const std::vector<uint8_t>> bytes);
     void open_script(uint32_t base, std::shared_ptr<const std::vector<uint8_t>> bytes);
     /// Lets go of the entry, and stops a sound this session started.
@@ -404,7 +478,7 @@ AudioSession::Env audio_session_env(const std::string& datPath);
 // ---------------------------------------------------------------- bridge --
 
 /// What kind of audio document the classic pane holds: 0 none, 1 a voice bank index
-/// (ABIX), 2 a sound script (AMSP) while the struct template is loaded.
+/// (ABIX), 2 a sound script (AMSP) while the struct template is loaded, 3 a bank (ABNK).
 int audio_doc_kind();
 
 struct AudioDocEntry {

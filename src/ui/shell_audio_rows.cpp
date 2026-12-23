@@ -11,6 +11,8 @@
 #include <cctype>
 #include <cmath>
 #include <cstdio>
+#include <iterator>
+#include <utility>
 
 namespace castlemist::ui::shell {
 namespace {
@@ -98,10 +100,10 @@ void file_columns(ScriptRow& row, const ScriptFileFacts* facts) {
     if (!info.playable && !info.status.empty()) row.tip = info.status;
 }
 
-ScriptRow file_row(const ex::ScriptFile& f, int item, int sub, const ScriptRowOptions& o) {
+ScriptRow file_row(const ex::ScriptFile& f, int item, int sub, const ScriptRowOptions& o, int depth = 1) {
     ScriptRow r;
     r.kind = ScriptRowKind::File;
-    r.depth = 1;
+    r.depth = depth;
     r.item = item;
     r.sub = sub;
     r.fileId = f.fileId;
@@ -140,52 +142,182 @@ void heading(std::vector<ScriptRow>& out, std::string text, std::string note = {
     out.push_back(std::move(r));
 }
 
-std::string sound_tip(const ex::ScriptSound& s) {
-    std::string t = "loop count " + std::to_string(s.loopCount) + ", loop mode " + std::to_string(s.loopMode) +
-                    ", playback mode " + std::to_string(s.playbackMode) + ", file order " + std::to_string(s.fileIterateMode) +
-                    ", flags " + hex32(s.flags);
-    if (s.fadeIn > 0.0f || s.fadeOut > 0.0f) t += ", fade " + number(s.fadeIn) + " s in, " + number(s.fadeOut) + " s out";
-    if (s.attenuation) t += ", has an attenuation curve";
-    t += ". The modes and flags are shown as stored; what they mean is UNPROVEN.";
+std::string range_text(const ex::ScriptRange& r, const char* unit) {
+    std::string t = number(r.lo);
+    if (std::fabs(r.hi - r.lo) > 1e-6f) t += std::string(" ") + kDash + " " + number(r.hi);
+    t += unit;
+    if (r.bias) t += " (bias " + std::to_string(r.bias) + ")";
     return t;
 }
 
-void sound_rows(std::vector<ScriptRow>& out, const ex::SoundScriptView& script, const ScriptRowOptions& o) {
+/// "5 – 12 s" of a range, without its bias (that stays with the stored fields).
+std::string span_text(ex::ScriptRange r, const char* unit) {
+    r.bias = 0;
+    return range_text(r, unit);
+}
+
+/// The sound's stored fields as the opened row lists them: every plain field as it is
+/// (with its name beside a mode's number, a guess marked), then the ranges, with their
+/// bias, and the curves that hold something.
+std::vector<ex::ScriptField> stored_fields(const ex::ScriptSound& s) {
+    std::vector<ex::ScriptField> out = s.fields;
+    for (ex::ScriptField& f : out) {
+        if (f.name == "loopMode") f.kind = script_enum_label(ex::script_loop_mode(s.loopMode));
+        else if (f.name == "positionMode") f.kind = script_enum_label(ex::script_position_mode(s.positionMode));
+        else if (f.name == "channelPriority") f.kind = script_enum_label(ex::script_channel_priority(s.channelPriority));
+    }
+    const auto add = [&out](const char* name, std::string value, const char* kind) {
+        ex::ScriptField f;
+        f.name = name;
+        f.value = std::move(value);
+        f.kind = kind;
+        out.push_back(std::move(f));
+    };
+    for (const auto& [name, r] : {std::pair<const char*, const ex::ScriptRange*>{"startTimeOffset", &s.startOffset},
+                                  {"repeatTime", &s.repeatTime}, {"repeatCount", &s.repeatCount}, {"playLength", &s.playLength},
+                                  {"initialDelay", &s.initialDelay}, {"replayDelay", &s.replayDelay},
+                                  {"positionRange", &s.positionRange}, {"positionOffsetAngle", &s.positionAngle}})
+        if (r->set()) add(name, range_text(*r, ""), "range");
+    for (const ex::ScriptCurve& c : s.curves)
+        if (c.param.type != 0 || c.param.value != 0.0f) add(c.name.c_str(), script_param_label("", c.param), "distance curve");
+    return out;
+}
+
+/// A fade up to this long only takes the click off a sound's edge: the row leaves it out.
+constexpr float kRowFade = 0.05f;
+
+std::string loop_words(const ex::ScriptSound& s) {
+    if (s.loopMode == 0) return {};
+    if (!ex::script_loop_mode(s.loopMode).named) return "Loop mode " + std::to_string(s.loopMode) + " (meaning unknown)";
+    return s.loopCount > 1 ? "Loops " + std::to_string(s.loopCount) + " times (guess)" : std::string("Loops");
+}
+
+std::string limit_words(const ex::ScriptSound& s) {
+    if (s.channelMax == 1) return "One at a time";
+    return s.channelMax ? "At most " + std::to_string(s.channelMax) + " at once" : std::string("Any number at once (guess)");
+}
+
+/// The fades longer than @p over seconds.
+std::string fade_words(const ex::ScriptSound& s, float over) {
+    const bool in = s.fadeIn > over, out = s.fadeOut > over;
+    if (in && out) return "Fades in over " + number(s.fadeIn) + " s, out over " + number(s.fadeOut) + " s";
+    if (in) return "Fades in over " + number(s.fadeIn) + " s";
+    if (out) return "Fades out over " + number(s.fadeOut) + " s";
+    return {};
+}
+
+/// What a click on the row says: the whole of it in words, the normal things too.
+std::string sound_tip(const ex::ScriptSound& s) {
+    std::string t = s.loopMode == 0 ? std::string("Does not loop (guess)") : loop_words(s);
+    if (s.repeatTime.set()) t += ". Plays again after " + span_text(s.repeatTime, " s") + " (guess)";
+    t += ". " + script_enum_label(ex::script_channel_priority(s.channelPriority)) + ". " + limit_words(s) + ".";
+    if (s.bone) t += " On bone " + s.boneLabel + ".";
+    if (s.positionMode != 0) t += " " + script_enum_label(ex::script_position_mode(s.positionMode)) + ".";
+    if (s.positionRange.set()) t += " Offset range " + span_text(s.positionRange, "") + ".";
+    if (s.positionAngle.set()) t += " Offset angle " + span_text(s.positionAngle, "\xC2\xB0") + ".";
+    if (s.startOffset.set()) t += " Starts " + span_text(s.startOffset, " s") + " into the file.";
+    if (s.initialDelay.set()) t += " Waits " + span_text(s.initialDelay, " s") + " before it starts (guess).";
+    if (s.playLength.set()) t += " Stops after " + span_text(s.playLength, " s") + " (guess).";
+    if (const std::string fades = fade_words(s, 0.0f); !fades.empty()) t += " " + fades + ".";
+    if (s.channelFadeIn > 0.0f || s.channelFadeOut > 0.0f)
+        t += " Channel fade " + number(s.channelFadeIn) + " s in, " + number(s.channelFadeOut) + " s out.";
+    if (s.volume.time.set()) t += " New volume every " + span_text(s.volume.time, " s") + ".";
+    if (s.pitch.time.set()) t += " New pitch every " + span_text(s.pitch.time, " s") + ".";
+    if (std::any_of(s.curves.begin(), s.curves.end(), [](const ex::ScriptCurve& c) { return c.param.type != 0 || c.param.value != 0.0f; })) t += " Changes with distance.";
+    return t;
+}
+
+/// The sounds of @p script. A shared script's have the number @p firstId + their index
+/// and sit one level in; @p own is then the script that uses it.
+void sound_rows(std::vector<ScriptRow>& out, const ex::SoundScriptView& script, const ScriptRowOptions& o, int firstId = 0,
+                const ex::SoundScriptView* own = nullptr) {
+    const int depth = own ? 1 : 0;
     const Needle needle(o.filter);
+    // A chosen ground keeps only its step sounds.
+    std::vector<char> onGround;
+    if (!o.ground.empty()) {
+        onGround.assign(script.sounds.size(), 0);
+        for (const ex::ScriptStep& st : script.footsteps.steps)
+            if (st.ground == o.ground && st.sound >= 0 && static_cast<size_t>(st.sound) < onGround.size()) onGround[static_cast<size_t>(st.sound)] = 1;
+    }
     for (size_t i = 0; i < script.sounds.size(); ++i) {
         const ex::ScriptSound& s = script.sounds[i];
-        if (!needle({&s.label, &s.categoryLabel})) continue;
+        if (!onGround.empty() && !onGround[i]) continue;
+        if (!needle({&s.label, &s.categoryLabel, &s.boneLabel})) continue;
         ScriptRow r;
         r.kind = ScriptRowKind::Sound;
-        r.item = static_cast<int>(i);
+        r.depth = depth;
+        r.item = firstId + static_cast<int>(i);
         r.sound = r.item;
         r.key = script_row_key(ScriptRowKind::Sound, r.item);
         r.name = named(s.label, "name");
         r.chip = s.categoryLabel;
         r.a = plural(s.files.size(), "file", "files");
-        r.b = script_param_label("volume", s.volume);
-        r.c = script_param_label("pitch", s.pitch);
+        if (s.bone) r.a += "  on " + s.boneLabel;   // the bone the sound sits on
+        r.b = script_sound_words(s);
         r.tip = sound_tip(s);
+        if (const std::string step = script_step_label(script, static_cast<int>(i)); !step.empty()) r.tip = step + ". " + r.tip;
+        if (own && std::any_of(own->sounds.begin(), own->sounds.end(), [&](const ex::ScriptSound& x) { return x.name == s.name; }))
+            r.tip += " This script has a sound of the same name; that one likely plays instead (guess).";
         r.expandable = !s.files.empty() || !s.fields.empty();
         r.expanded = r.expandable && o.expanded.count(r.key) != 0;
         r.playable = !s.files.empty();
         const bool open = r.expanded;
         out.push_back(std::move(r));
         if (!open) continue;
-        for (size_t j = 0; j < s.files.size(); ++j) out.push_back(file_row(s.files[j], static_cast<int>(i), static_cast<int>(j), o));
-        if (s.fields.empty()) continue;
+        for (const auto& [what, param] : {std::pair<const char*, const ex::ScriptParam*>{"volume", &s.volume}, {"pitch", &s.pitch}}) {
+            ScriptRow p;
+            p.kind = ScriptRowKind::Field;
+            p.depth = depth + 1;
+            p.item = firstId + static_cast<int>(i);
+            p.name = what;
+            p.a = script_param_label("", *param);
+            out.push_back(std::move(p));
+        }
+        for (size_t j = 0; j < s.files.size(); ++j) out.push_back(file_row(s.files[j], firstId + static_cast<int>(i), static_cast<int>(j), o, depth + 1));
+        const std::vector<ex::ScriptField> stored = stored_fields(s);
+        if (stored.empty()) continue;
         ScriptRow f;
         f.kind = ScriptRowKind::Fields;
-        f.depth = 1;
-        f.item = static_cast<int>(i);
+        f.depth = depth + 1;
+        f.item = firstId + static_cast<int>(i);
         f.key = script_row_key(ScriptRowKind::Fields, f.item);
         f.name = "Stored fields";
-        f.a = plural(s.fields.size(), "field", "fields");
+        f.a = plural(stored.size(), "field", "fields");
         f.expandable = true;
         f.expanded = o.expanded.count(f.key) != 0;
         const bool fields = f.expanded;
         out.push_back(std::move(f));
-        if (fields) field_rows(out, s.fields, 2, nullptr);
+        if (!fields) continue;
+        field_rows(out, stored, depth + 2, nullptr);
+    }
+}
+
+/// Each shared script as a group: a row that opens the file, its sounds below.
+void shared_rows(std::vector<ScriptRow>& out, const ex::SoundScriptView& script, const ScriptRowOptions& o) {
+    if (!o.ground.empty()) return;   // a ground lists the script's own steps
+    for (size_t g = 0; g < o.shared.size(); ++g) {
+        const SharedScript& sh = o.shared[g];
+        if (!sh.view) continue;
+        std::vector<ScriptRow> sounds;
+        sound_rows(sounds, *sh.view, o, shared_sound_id(g, 0), &script);
+        if (sounds.empty() && !trimmed(o.filter).empty()) continue;
+        ScriptRow r;
+        r.kind = ScriptRowKind::SharedScript;
+        r.item = static_cast<int>(g);
+        r.key = script_row_key(ScriptRowKind::SharedScript, r.item);
+        r.name = named(sh.name, "name");
+        r.chip = "shared script";
+        r.a = plural(sh.view->sounds.size(), "sound", "sounds");
+        r.b = "file " + std::to_string(sh.fileId);
+        r.tip = "A shared sound script. This script points to it by the name \"" + sh.name + "\".";
+        r.fileId = sh.fileId;
+        r.link = sh.fileId != 0;
+        r.expandable = !sounds.empty();
+        r.expanded = r.expandable && o.expanded.count(r.key) != 0;
+        const bool open = r.expanded;
+        out.push_back(std::move(r));
+        if (open) out.insert(out.end(), std::make_move_iterator(sounds.begin()), std::make_move_iterator(sounds.end()));
     }
 }
 
@@ -515,7 +647,8 @@ std::string bank_presence_legend(const AudioState& s) {
     return "\xE2\x80\xA2 named; not yet checked against the archive";
 }
 
-std::vector<BankSoundRow> bank_sound_rows(const ex::BankView& bank, const std::vector<BankLine>& lines, bool hideEncrypted) {
+std::vector<BankSoundRow> bank_sound_rows(const ex::BankView& bank, const std::vector<BankLine>& lines,
+                                          bool hideEncrypted, BankColumn column, bool descending) {
     std::vector<BankSoundRow> rows;
     for (size_t i = 0; i < bank.sounds.size(); ++i) {
         const ex::BankSound& s = bank.sounds[i];
@@ -533,6 +666,7 @@ std::vector<BankSoundRow> bank_sound_rows(const ex::BankView& bank, const std::v
         default: r.format = "unreadable"; break;
         }
         r.length = audio_length_label(s.length);
+        if (r.length.empty()) r.length = "unknown";
         r.size = audio_size_label(s.size);
         r.playable = s.state == ex::BankSoundState::Playable;
         r.exportable = r.playable || s.state == ex::BankSoundState::ExportOnly;
@@ -544,6 +678,21 @@ std::vector<BankSoundRow> bank_sound_rows(const ex::BankView& bank, const std::v
         if (!r.playable && !s.status.empty()) r.note = r.note.empty() ? s.status : s.status + "  " + r.note;
         rows.push_back(std::move(r));
     }
+    // Keep sound as the original slot lookup even after filtering and sorting.
+    std::stable_sort(rows.begin(), rows.end(), [&](const BankSoundRow& a, const BankSoundRow& b) {
+        const auto& x = bank.sounds[static_cast<size_t>(a.sound)];
+        const auto& y = bank.sounds[static_cast<size_t>(b.sound)];
+        auto less = [descending](const auto& l, const auto& r) { return descending ? r < l : l < r; };
+        switch (column) {
+        case BankColumn::Voice: return less(x.voiceId, y.voiceId);
+        case BankColumn::Format: return less(a.format, b.format);
+        case BankColumn::Length:
+            if ((x.length > 0) != (y.length > 0)) return x.length > 0;
+            return less(x.length, y.length);
+        case BankColumn::Size: return less(x.size, y.size);
+        default: return less(x.slot, y.slot);
+        }
+    });
     return rows;
 }
 
@@ -578,10 +727,23 @@ std::string script_summary(const ex::SoundScriptView& script) {
 
 std::string script_param_label(const char* what, const ex::ScriptParam& p) {
     std::string s = what;
-    if (p.type == 2) s += " envelope";
-    s += " " + number(p.lo);
+    if (p.type == 2) s += s.empty() ? "envelope" : " envelope";
+    s += (s.empty() ? "" : " ") + number(p.lo);
     if (p.type != 0 && std::fabs(p.hi - p.lo) > 1e-6f) s += std::string(" ") + kDash + " " + number(p.hi);
     return s;
+}
+
+std::string script_sound_words(const ex::ScriptSound& s) {
+    std::string t;
+    const auto add = [&t](const std::string& w) {
+        if (!w.empty()) t += (t.empty() ? "" : "  \xC2\xB7  ") + w;
+    };
+    add(loop_words(s));
+    if (s.repeatTime.set()) add("Repeats after " + span_text(s.repeatTime, " s") + " (guess)");
+    if (s.channelPriority != 2) add(script_enum_label(ex::script_channel_priority(s.channelPriority)));
+    if (s.channelMax != 1) add(limit_words(s));
+    add(fade_words(s, kRowFade));
+    return t;
 }
 
 // ---------------------------------------------------------- volume, pitch --
@@ -658,7 +820,25 @@ AudioTuning sound_tuning(const ex::SoundScriptView& script, int sound) {
     const ex::ScriptSound& s = script.sounds[static_cast<size_t>(sound)];
     t.volume = tune_start(s.volume, false).value;
     t.pitch = tune_start(s.pitch, true).value;
+    if (std::isfinite(s.fadeIn) && s.fadeIn > 0.0f) t.fadeIn = s.fadeIn;
+    if (s.loopMode != 0) {
+        t.plays = s.loopCount > 1 ? static_cast<int>(std::min<uint32_t>(s.loopCount, kPreviewLoopsMax)) : kPreviewLoops;
+        if (std::isfinite(s.fadeOut) && s.fadeOut > 0.0f) t.fadeOut = s.fadeOut;
+    }
     return t;
+}
+
+float sound_start_offset(const ex::SoundScriptView& script, int sound, float draw) {
+    if (sound < 0 || static_cast<size_t>(sound) >= script.sounds.size()) return 0.0f;
+    const ex::ScriptRange& r = script.sounds[static_cast<size_t>(sound)].startOffset;
+    if (!std::isfinite(r.lo) || !std::isfinite(r.hi)) return 0.0f;
+    const float lo = std::max(0.0f, std::min(r.lo, r.hi)), hi = std::max(0.0f, std::max(r.lo, r.hi));
+    return lo + (hi - lo) * std::clamp(std::isfinite(draw) ? draw : 0.0f, 0.0f, 1.0f);
+}
+
+std::string script_enum_label(const ex::ScriptEnum& e) {
+    if (!e.named) return "mode " + e.text + " (no name known)";
+    return e.guess ? e.text + " (guess)" : e.text;
 }
 
 float tune_file_gain(const ex::SoundScriptView& script, int sound, uint32_t fileId, float volume) {
@@ -671,6 +851,64 @@ float tune_file_gain(const ex::SoundScriptView& script, int sound, uint32_t file
                 break;
             }
     return gain;
+}
+
+std::vector<ScriptGroundChoice> script_ground_choices(const ex::SoundScriptView& script) {
+    std::vector<ScriptGroundChoice> out;
+    const ex::ScriptFootsteps& f = script.footsteps;
+    if (f.empty()) return out;
+    out.push_back({std::string(), "All", script.sounds.size()});
+    for (const std::string& g : f.grounds) {
+        ScriptGroundChoice c;
+        c.word = g;
+        c.label = ex::script_ground(g).name;
+        for (const ex::ScriptStep& st : f.steps)
+            if (st.ground == g) ++c.count;
+        out.push_back(std::move(c));
+    }
+    return out;
+}
+
+int script_ground_sound(const ex::SoundScriptView& script, const std::string& ground) {
+    const int step = ex::script_step_for(script.footsteps, ground);
+    return step < 0 ? -1 : script.footsteps.steps[static_cast<size_t>(step)].sound;
+}
+
+std::string script_step_label(const ex::SoundScriptView& script, int sound) {
+    for (const ex::ScriptStep& st : script.footsteps.steps) {
+        if (st.sound != sound) continue;
+        std::string t = "Step on " + ex::script_ground(st.ground).name;
+        auto lower = [](std::string v) {
+            if (!v.empty() && v[0] >= 'A' && v[0] <= 'Z') v[0] = static_cast<char>(v[0] - 'A' + 'a');
+            return v;
+        };
+        if (!st.size.empty()) t += ", " + lower(ex::script_step_size(st.size).name);
+        if (!st.part.empty()) t += ", part \"" + st.part + "\"";   // front / rear is a guess: as the name has it
+        if (!st.action.empty()) t += ", " + lower(ex::script_step_action(st.action).name);
+        if (!st.foot.empty()) t += ", foot type " + st.foot;
+        if (st.who == 'l') t += ", your own character";
+        if (st.who == 'n') t += ", other characters";
+        return t;
+    }
+    return std::string();
+}
+
+int shared_sound_id(size_t group, int index) { return (static_cast<int>(group) + 1) * kSharedSoundStep + index; }
+
+ScriptSoundAt script_sound_at(const ex::SoundScriptView* own, const std::vector<SharedScript>& shared, int sound) {
+    ScriptSoundAt at;
+    if (sound < 0) return at;
+    const size_t group = static_cast<size_t>(sound / kSharedSoundStep), index = static_cast<size_t>(sound % kSharedSoundStep);
+    const ex::SoundScriptView* script = group == 0 ? own : group <= shared.size() ? shared[group - 1].view.get() : nullptr;
+    if (!script || index >= script->sounds.size()) return at;
+    at.script = script;
+    at.index = static_cast<int>(index);
+    if (group) at.shared = &shared[group - 1];
+    return at;
+}
+
+std::string shared_script_label(const SharedScript& shared) {
+    return "Also uses the shared script " + shared.name + "  \xC2\xB7  " + plural(shared.view ? shared.view->sounds.size() : 0, "sound", "sounds");
 }
 
 uint64_t script_row_key(ScriptRowKind kind, int item) {
@@ -697,7 +935,10 @@ std::vector<ScriptRow> script_rows(const ex::SoundScriptView& script, const Scri
     std::vector<ScriptRow> out;
     if (!script.ok) return out;
     switch (options.tab) {
-    case ScriptTab::Sounds: sound_rows(out, script, options); break;
+    case ScriptTab::Sounds:
+        sound_rows(out, script, options);
+        shared_rows(out, script, options);
+        break;
     case ScriptTab::Triggers: trigger_rows(out, script, options); break;
     case ScriptTab::Handlers: handler_rows(out, script, options); break;
     case ScriptTab::References: reference_rows(out, script, options); break;

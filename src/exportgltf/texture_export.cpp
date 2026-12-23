@@ -40,6 +40,7 @@ void append_to_vector(void* context, void* data, int size) {
 std::string texture_name(const ModelTextureCPU& tex, size_t i) {
     if (tex.fileId & 0x80000000u) return "baked_diffuse_mat" + std::to_string(tex.fileId & 0xFFFFu);
     if (tex.fileId & 0x40000000u) return "baked_normal_mat" + std::to_string(tex.fileId & 0xFFFFu);
+    if (tex.fileId & 0x20000000u) return "baked_glow_mat" + std::to_string(tex.fileId & 0xFFFFu);
     if (tex.fileId) return std::to_string(tex.fileId);
     return "texture_" + std::to_string(i);
 }
@@ -83,6 +84,35 @@ int bake_effect_emissive_texture(GltfWriter& w, const ModelTextureCPU& diffuse) 
     // don't collide in GltfWriter's shared texture cache.
     uint32_t emissiveKey = diffuse.fileId ^ 0x454D4953u; // "EMIS"
     return w.add_or_reuse_texture(emissiveKey, png, std::to_string(diffuse.fileId) + "_emissive");
+}
+
+bool multiplies(const BlendInfo& blend) {
+    const BlendPreset p = blend.preset == BlendPreset::Custom ? blend.nearest : blend.preset;
+    return p == BlendPreset::Multiplicative || p == BlendPreset::Multiplicative2x;
+}
+
+int bake_multiply_texture(GltfWriter& w, const ModelTextureCPU& colour, const BlendInfo& blend, const float tint[4]) {
+    ModelTextureCPU card = colour;
+    const float scale = blend.preset == BlendPreset::Multiplicative2x ? 2.0f : 1.0f;
+    // Reverse subtract, behind - colour, is near behind * (1 - colour): black changes nothing there.
+    const bool subtracts = blend.eqRgb == 2;
+    for (size_t p = 0; p + 3 < card.rgba.size(); p += 4) {
+        float c[3];
+        for (size_t i = 0; i < 3; ++i) {
+            c[i] = std::clamp(card.rgba[p + i] / 255.0f * tint[i] * scale, 0.0f, 1.0f);
+            if (subtracts) c[i] = 1.0f - c[i];
+        }
+        const float low = std::min({c[0], c[1], c[2]}), alpha = 1.0f - low;
+        for (size_t i = 0; i < 3; ++i)
+            card.rgba[p + i] = static_cast<uint8_t>(alpha > 0.0f ? std::lround((c[i] - low) / alpha * 255.0f) : 0);
+        card.rgba[p + 3] = static_cast<uint8_t>(std::lround(alpha * 255.0f));
+    }
+    const std::vector<uint8_t> png = encode_png(card);
+    if (png.empty()) return -1;
+    // A key of its own: the face and its lashes share one file (42872). 0 is never shared.
+    const bool plain = tint[0] == 1.0f && tint[1] == 1.0f && tint[2] == 1.0f && !subtracts && colour.fileId != 0;
+    const uint32_t key = plain ? colour.fileId ^ (scale > 1.0f ? 0x4D554C32u : 0x4D554C54u) : 0; // "MUL2", "MULT"
+    return w.add_or_reuse_texture(key, png, texture_name(colour, 0) + "_multiply");
 }
 
 std::vector<uint8_t> encode_png(const ModelTextureCPU& tex) {

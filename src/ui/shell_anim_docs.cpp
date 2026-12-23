@@ -198,6 +198,7 @@ AnimDocEntry anim_doc_entry() {
     e.base = g_app->current_mft_index + 1;
     e.bytes = std::make_shared<const std::vector<uint8_t>>(g_app->current_entry().decompressed);
     e.tpl = castlemist::tpl::get();
+    e.dat_path = g_app->data_gw2.file_info.file_path;
     return e;
 }
 

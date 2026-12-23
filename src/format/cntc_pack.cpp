@@ -1,5 +1,6 @@
 #include "castlemist/format/cntc_pack.h"
 
+#include "castlemist/format/content_objects.h"
 #include "castlemist/format/content_schema.h"
 #include "castlemist/native/cmp_decompress_method0.hpp"
 
@@ -39,6 +40,23 @@ struct Array {
 };
 
 }  // namespace
+
+namespace {
+
+// "vl8Av.4gynM": the folder code and the object code, five characters each.
+bool is_code_name(std::string_view s) {
+    return s.size() == 11 && s[5] == '.' && s.find(' ') == s.npos && s.find('.', 6) == s.npos;
+}
+
+} // namespace
+
+bool Object::carries(std::string_view text, bool prefix) const {
+    auto hit = [&](std::string_view s) { return prefix ? s.starts_with(text) : s == text; };
+    if (!code_name.empty() && !name_from_owner && hit(code_name)) return true;
+    return std::any_of(strings.begin(), strings.end(), [&](const auto& slot) {
+        return hit(slot.second) && !is_code_name(slot.second);
+    });
+}
 
 const Object* Pack::object_at(uint32_t begin) const {
     auto it = std::lower_bound(objects.begin(), objects.end(), begin,
@@ -109,16 +127,19 @@ std::optional<Pack> parse_pack(std::span<const uint8_t> d, uint32_t base_id, uin
     const Reader cr{c};
     const uint32_t csize = static_cast<uint32_t>(c.size());
 
-    // Objects: {offset, type}, sorted by offset, first duplicate wins.
-    std::vector<std::pair<uint32_t, uint32_t>> starts;
+    // Objects, sorted by offset, first duplicate wins.
+    struct Start {
+        uint32_t offset, type, folder;   // folder: the namespace row
+    };
+    std::vector<Start> starts;
     starts.reserve(ie.count);
     for (uint32_t i = 0; i < ie.count; ++i) {
         const size_t p = ie.off + static_cast<size_t>(i) * 16;
         const uint32_t off = r.u32(p + 4);
-        if (off < csize) starts.emplace_back(off, r.u32(p));
+        if (off < csize) starts.push_back({off, r.u32(p), r.u32(p + 8)});
     }
-    std::stable_sort(starts.begin(), starts.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
-    starts.erase(std::unique(starts.begin(), starts.end(), [](const auto& a, const auto& b) { return a.first == b.first; }),
+    std::stable_sort(starts.begin(), starts.end(), [](const auto& a, const auto& b) { return a.offset < b.offset; });
+    starts.erase(std::unique(starts.begin(), starts.end(), [](const auto& a, const auto& b) { return a.offset == b.offset; }),
                  starts.end());
 
     auto relocs = [&](const Array& a, size_t stride) {
@@ -157,9 +178,10 @@ std::optional<Pack> parse_pack(std::span<const uint8_t> d, uint32_t base_id, uin
     pack.objects.reserve(starts.size());
     for (size_t k = 0; k < starts.size(); ++k) {
         Object o;
-        o.begin = starts[k].first;
-        o.type = starts[k].second;
-        o.end = k + 1 < starts.size() ? starts[k + 1].first : csize;
+        o.begin = starts[k].offset;
+        o.type = starts[k].type;
+        o.namespace_index = starts[k].folder;
+        o.end = k + 1 < starts.size() ? starts[k + 1].offset : csize;
         if (static_cast<uint64_t>(o.begin) + 44 <= csize) o.data_id = cr.u32(o.begin + 40);
         in_range(lov, o.begin, o.end, [&](const auto& e) {
             o.refs.push_back({e.first - o.begin, 0, cr.u32(e.first), false});
@@ -174,6 +196,18 @@ std::optional<Pack> parse_pack(std::span<const uint8_t> d, uint32_t base_id, uin
             if (idx < st.count) o.strings.emplace_back(e.first - o.begin, str_at(idx));
         });
         pack.objects.push_back(std::move(o));
+    }
+
+    // Code names, from the one reader of them. Only this pack is at hand: the untyped rule.
+    if (const auto rows = castlemist::cschema::read_content_objects_untyped(d)) {
+        for (size_t i = 0; i < rows->size(); ++i) {
+            auto it = std::lower_bound(pack.objects.begin(), pack.objects.end(), (*rows)[i].offset,
+                                       [](const Object& o, uint32_t b) { return o.begin < b; });
+            if (it == pack.objects.end() || it->begin != (*rows)[i].offset || !it->code_name.empty()) continue;
+            auto name = castlemist::cschema::content_code_name(*rows, i);
+            it->code_name = std::move(name.text);
+            it->name_from_owner = name.from_root;
+        }
     }
     return pack;
 }

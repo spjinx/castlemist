@@ -15,8 +15,13 @@ The examples use `$dat` and `$tpl` from [the basics](index.md#the-basics).
 | `amat-census`, `amat-hashes`, `amat-recipe-audit` | material shaders |
 | `profile-audit --map-dir C:\cm\sv` | the materials of a world export |
 | `fvf-census` | every model's vertex format |
+| `morph-census` | every model with blend shapes, and the animations that move them |
+| `cloth-census` | every cloth piece's own bone weights |
+| `humanoid-census` | which skeletons are a human body |
+| `clip-census` | which animations the basic choice keeps, for each skeleton |
 | `terrain-census` | every map's terrain heights |
 | `audio-bank-census` | every audio bank |
+| `sniff-census --stride 10` | whether `sniff` and the app agree on every file |
 | `cntc-dump --out-dir packs` | every content pack, unpacked |
 
 Example:

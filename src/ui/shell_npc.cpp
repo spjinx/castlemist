@@ -6,6 +6,7 @@
 /// where they run (the tool's worker instead of the UI thread behind a wait
 /// cursor) and in how results come back (ToolWorker instead of posted pointers).
 
+#include "castlemist/ui/export_jobs.h"
 #include "castlemist/ui/shell_npc.h"
 
 #include "detail/app_state.h"
@@ -342,7 +343,7 @@ void NpcTool::load_preview() {
     im.worker.post(kPreviewJob, g_app->data_gw2.file_info.file_path,
                    [this, gen, rec = *n, reader](Gw2Dat* dat) mutable -> ToolWorker::Done {
                        npc::NpcModel m;
-                       if (dat) m = npc::npc_model(*dat, rec, 0);   // what Open model shows and Export writes
+                       if (dat) m = npc::npc_model(*dat, rec, 0);   // what Open model shows (Export also keeps the body under armor, see whole_body())
                        if (m.model) fit_model_bounds(*m.model);     // a dressed race body comes without
                        else m.notes.push_back("the archive could not be opened");
                        reader.reset();
@@ -406,6 +407,12 @@ void NpcTool::open_model() {
     set_status("Showing " + n->race + " look 1 of " + std::to_string(n->looks.size()) + " in the viewer");
 }
 
+void NpcTool::set_whole_body(bool on) {
+    if (on == whole_body_) return;
+    whole_body_ = on;
+    emit(Status);
+}
+
 std::string NpcTool::export_blocker() const {
     if (!current()) return "Select an NPC first.";
     if (!have_dat()) return "Open Gw2.dat first - the models come from it.";
@@ -419,12 +426,17 @@ void NpcTool::export_to(const std::wstring& folder) {
     set_status("Exporting " + (n->codename.empty() ? std::to_string(n->id) : n->codename) + "...");
     const bool map = content_map_current() && !content_map_building();
     std::shared_ptr<MapReader> reader = map ? std::make_shared<MapReader>() : nullptr;
+    const ExportJob job = begin_export_job(ExportOwner::Npc, "NPC export: " + (n->codename.empty() ? std::to_string(n->id) : n->codename), false);
+    job->next("Saving the NPC and its textures");
     impl_->worker.post(0, g_app->data_gw2.file_info.file_path,
-                       [this, rec = *n, folder, reader](Gw2Dat* dat) mutable -> ToolWorker::Done {
+                       [this, rec = *n, folder, reader, job, whole = whole_body_](Gw2Dat* dat) mutable -> ToolWorker::Done {
                            npc::ExportResult r;
-                           if (dat) r = npc::export_npc(*dat, rec, std::filesystem::path(folder));
+                           npc::ExportOptions options;
+                           options.hide_covered_body = !whole;
+                           if (dat) r = npc::export_npc(*dat, rec, std::filesystem::path(folder), options);
                            else r.notes.push_back("the archive could not be opened");
                            reader.reset();
+                           job->finish();
                            return [this, r = std::move(r)] {
                                --busy_;
                                set_status((r.ok ? "Exported to " : "Export failed: ") + wide_to_utf8(r.folder.wstring()) + " (" +
@@ -438,7 +450,7 @@ void NpcTool::export_to(const std::wstring& folder) {
 void NpcTool::export_unity(HWND owner) {
     const npc::NpcRecord* n = current();
     if (const std::string why = export_blocker(); !why.empty()) return set_status(why);
-    export_unity_npc(owner, *n, g_app->data_gw2.file_info.file_path,
+    export_unity_npc(owner, *n, g_app->data_gw2.file_info.file_path, whole_body_,
                      [this, life = std::weak_ptr<int>(life_)](bool busy, const std::string& status) {
                          if (life.expired()) return;
                          busy_ += busy ? 1 : -1;

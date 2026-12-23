@@ -4,16 +4,19 @@
 ///        and the files the scene names. Everything read by struct, nothing played.
 /// @ingroup extract
 ///
-/// The layout is the packfile template's SceneDataV30 through SceneDataV36
+/// The layout is the packfile template's SceneDataV6 through SceneDataV36
 /// (docs/research/gw2-cinematic-tracks.md), the same one parse_cscn_tracks() reads.
+/// The older versions keep the same records with fields in another order, and lack
+/// some: no voice id before v14, no file name list before v8, no scene-level group
+/// before v21, no sequence flags before v23 (the table is in cinematic_view.cpp).
 /// This reader also keeps what that one leaves out: the trigger keys, a group's flags
 /// and properties, a sequence's length, scripts and map, and the scene's resources.
 ///
 /// What is PROVEN and what is not (2026-12-19):
 ///   - Field names and order come from the template. The template's TrackGroupData and
 ///     TrackData of v30 and v31 name the same 40-byte TriggerKeyData and the same
-///     PropertyData { value, pathVal, type } as v32 to v36 (TriggerKeyDataV30_110,
-///     PropertyDataV31_1C10), so every supported version reads its triggers and
+///     PropertyData { value, pathVal, type } as v32 to v36 (TriggerKeyDataV30_1120,
+///     PropertyDataV31_2C20), so every supported version reads its triggers and
 ///     properties the same way. The archive census (tests/test_extract_cinematic_view_dat.cpp)
 ///     checks every trigger time is finite.
 ///   - The group kinds are inferred (cscn_group_kind) and are UNPROVEN labels.
@@ -69,6 +72,10 @@ struct CinematicGroupView {
     CinematicGroupKind kind = CinematicGroupKind::Unknown;
     std::vector<CinematicProperty> prop;
     std::vector<CinematicTrackView> track;
+
+    /// Unique, nonempty 7/8/9 light curves at matching times, in channel order.
+    using LightCurves = std::array<std::span<const CinematicCurveKey>, 3>;
+    std::optional<LightCurves> lightCurves() const;
 };
 
 struct CinematicSequenceView {
@@ -134,6 +141,15 @@ struct CinematicView {
     /// A resource list that did not read, by name ("textResource: bad span"). The
     /// timeline still shows; only that list is empty.
     std::vector<std::string> resourceErrors;
+    /// How much of the chunk the layout accounts for, both counted from the scene record:
+    /// where the records stop (the chunk's pointer table starts there) and the furthest
+    /// byte a record, key, string or file reference of this reading ends at. The same,
+    /// or up to three padding bytes apart, when the layout fits the file.
+    size_t dataBytes = 0, readBytes = 0;
+    /// The pointers the chunk's table lists and the ones this reading followed (a text
+    /// cut short by a limit is not a difference). Equal when no record was left out.
+    /// The archive census checks both pairs on every file.
+    size_t pointersListed = 0, pointersRead = 0;
 
     size_t groupCount() const;
     size_t trackCount() const;
@@ -142,8 +158,11 @@ struct CinematicView {
     size_t triggerKeyCount() const;
 };
 
+/// The CSCN versions read_cinematic() has a layout for. v0 to v5 are not in the archive.
+inline constexpr int kCinematicFirstVersion = 6, kCinematicLastVersion = 36;
+
 /// Reads the CSCN chunk of @p blob (a CINP). `ok` false with `error` when there is
-/// no CSCN chunk, its version has no layout here (v30 to v36 do), or the timeline is
+/// no CSCN chunk, its version has no layout here (v6 to v36 do), or the timeline is
 /// malformed: no partial timeline then, as parse_cscn_tracks(). The resource lists
 /// read one by one; a bad one is named in `resourceErrors` and left empty.
 CinematicView read_cinematic(const std::vector<uint8_t>& blob);
@@ -169,7 +188,18 @@ struct CinematicLine {
     uint64_t style = 0;        ///< token2 of the trigger: the subtitle style ("banner sub", "normal", ...)
 };
 
-/// Every dialogue line of every sequence, in sequence then time order. A text resource
+/// Who says a line, when the line's own text says so: "Zojja: Stop right there!" gives
+/// "Zojja" and leaves "Stop right there!" in @p line. A name is one to five words that
+/// each start with a capital letter (small joining words aside: "Eye of Zhaitan"),
+/// or several such names with commas between them ("Canach, Kasmeer"). Anything else
+/// before a colon is part of the sentence ("But let's be honest: you knew."): "" then,
+/// and @p line is the whole text. A one-word sentence opener ("Listen: ...") would
+/// pass as a name; the archive of 2026-12 has none among its 1,852 lines. Scripts
+/// without capitals (Chinese, Korean) never name a speaker here.
+std::wstring cinematic_speaker(const std::wstring& text, std::wstring* line = nullptr);
+
+/// Every dialogue line of every sequence, sequence by sequence, in the
+/// order they are shown (the trigger time where that is not known). A text resource
 /// no trigger loads is not a line (dialogue_unplaced() counts them).
 std::vector<CinematicLine> cinematic_dialogue(const CinematicView& view);
 /// The text resources no trigger of the scene loads.

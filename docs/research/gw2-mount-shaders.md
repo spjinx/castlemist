@@ -87,8 +87,12 @@ Key consequence: everything glowing on this mount is red data run through **chan
 Undyed (identity rows) the same data stays red, which is why the viewer shows a red nian without dyes. The
 earlier Unity attempt dyed the particles through ch1 (Abyssal Sun, giving gold); **the shaders use ch4.**
 
-UNPROVEN: the row orientation (RGB↔BGR reversal) is taken from `shader_dye.cpp`. Check it against the
-viewer's dyed Shader view (`GW2_DYES="1682/3,482/3,1682/3,1538/3"`).
+Row orientation (RGB↔BGR reversal): **PROVEN (checked again 2026-12-22).** Two checks, both in
+[gw2-shader-dyes.md](gw2-shader-dyes.md): the test `shader_dye.rows_reproduce_apply_dye` runs the shader's
+own formula on the rows and gets the colour `apply_dye()` gives (the function checked against the API's
+swatches), to within 1/255, for three colours; and the headless render of the Springer with the dye Sky is
+the same blue in Full (CPU `apply_dye`), Shader (the rows) and Game 1:1. A reversed order would swap red
+and blue, which no blue dye survives.
 
 ## 1. Fur: AMAT 1875310, ps 96 (PRIORITY)
 
@@ -334,7 +338,9 @@ Values:
 | Mat_2109997 (mat 0) | 0.5 | 0.1 / 0.1 | 0.2 | 0.8611 | 50 |
 | Mat_2109997_2 (mat 3) | 1.0 | 0.2 / 0.2 | 0.05 | 0.7222 | 12.44 |
 
-Blend: the export preset is Transparent (SrcAlpha / InvSrcAlpha). UNPROVEN against renderState 103161856.
+Blend: renderState 103161856 is One / InvSrcAlpha (premultiplied; PROVEN 2026-12-22, see
+[gw2-mount-shader-families.md](gw2-mount-shader-families.md), "Render state words"). The export's Transparent
+preset is the premultiplied one, so it fits; SrcAlpha / InvSrcAlpha, as this line said before, was wrong.
 
 **The essence:** GW2 particle family 3 (step), plus a scrolled perturb, plus **dye channel 4** on
 `2·T·vc`, gated by `saturate(4·lum)`. With red vertex colour that is `2·T.r·vc.r × (1.90, 0.72, -0.70) +

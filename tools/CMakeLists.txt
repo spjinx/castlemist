@@ -46,7 +46,7 @@ castlemist_add_tool(gw2index
 # -----------------------------------------------------------------------------
 castlemist_add_tool(gw2dat_cli
     SOURCES gw2dat_cli/main.cpp
-    DEPS    castlemist::native castlemist::character castlemist::ripper castlemist::db castlemist::world castlemist::npc castlemist::skillfx castlemist::fxsim ext::json ext::stb shell32)
+    DEPS    castlemist::native castlemist::character castlemist::ripper castlemist::db castlemist::world castlemist::npc castlemist::armor castlemist::skillfx castlemist::fxsim ext::json ext::stb shell32)
 # main.cpp's object passed COFF's 65535 sections (71525 on 2026-11-08): without big-obj the section indices
 # wrap and the link fails with "undefined reference to .refptr.std::runtime_error::~runtime_error".
 if (CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
@@ -66,7 +66,7 @@ if (CASTLEMIST_WORLD_MEASURE)
         DEPS    castlemist::world castlemist::native ext::json)
     castlemist_add_tool(world_measure_materials
         SOURCES world/measure_materials.cpp
-        DEPS    castlemist::world castlemist::native ext::json)
+        DEPS    castlemist::world castlemist::extract castlemist::native ext::json)
 endif()
 
 # -----------------------------------------------------------------------------

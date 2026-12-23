@@ -116,6 +116,32 @@ CM_TEST(world_ingame, terrain_vertices_route_page_and_ground_uvs) {
     }
 }
 
+// TEXCOORD1 and TEXCOORD2 repeat as often as the chunk's tiling byte of that UV set says, centred.
+CM_TEST(world_ingame, terrain_vertices_use_each_uv_sets_repeats) {
+    std::vector<float> pos, nrm;
+    for (int j = 0; j < 3; ++j)
+        for (int i = 0; i < 3; ++i) {
+            pos.insert(pos.end(), {100.0f * i, 200.0f - 100.0f * j, 5.0f});
+            nrm.insert(nrm.end(), {0.0f, 0.0f, -1.0f});
+        }
+    const float off[2] = {0.0f, 0.0f};
+    const std::vector<GameTerrainVtx> v = game_terrain_vertices(3, pos, nrm, off, 0.25f, 1.0f, 4.0f);
+    CHECK_EQ(v.size(), size_t(9));
+    if (v.size() != 9) return;
+    // Set 1, one repeat: the game's s * 1 - 1/2. Corner (0,0) is the texture's centre.
+    CHECK_NEAR(v[0].u1, -0.5f, 1e-6f);
+    CHECK_NEAR(v[0].v1, -0.5f, 1e-6f);
+    CHECK_NEAR(v[4].u1, 0.0f, 1e-6f);    // the chunk's centre
+    CHECK_NEAR(v[8].u1, 0.5f, 1e-6f);
+    // Set 2, four repeats: no visible shift.
+    CHECK_NEAR(v[0].u2, 0.0f, 1e-6f);
+    CHECK_NEAR(v[8].u2, 4.0f, 1e-6f);
+    CHECK_NEAR(v[8].v2, 4.0f, 1e-6f);
+    // 0 repeats: one point of the texture for the whole chunk.
+    const std::vector<GameTerrainVtx> z = game_terrain_vertices(3, pos, nrm, off, 0.25f, 0.0f, 0.0f);
+    for (const GameTerrainVtx& q : z) CHECK(q.u1 == 0.0f && q.v1 == 0.0f && q.u2 == 0.0f && q.v2 == 0.0f);
+}
+
 CM_TEST(world_ingame, terrain_vertices_follow_the_slope_and_reject_bad_input) {
     // A ramp rising 100 per 100 east: the tangent is (1, 0, 1)/sqrt2.
     std::vector<float> pos, nrm;

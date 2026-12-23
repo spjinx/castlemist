@@ -17,6 +17,7 @@
 
 #include "test_framework.h"
 
+#include "detail/backlight_hold.h"
 #include "gw2bgfx_uniforms.h"
 
 #include <cstdint>
@@ -203,6 +204,30 @@ CM_TEST(gw2bgfx_uniforms, load_after_a_failed_load_gets_valid_handles) {
     CHECK_EQ(dev.badDestroys, 0);
 }
 
+// Character Creation tries on one item after another: each brings names of its own and shares some. The
+// old item's go with it, so any number of items fits the budget; what is still worn keeps its handle.
+CM_TEST(gw2bgfx_uniforms, names_go_with_the_part_that_used_them) {
+    FakeUniforms dev(16);
+    Table t;
+    std::string why;
+    bool drained = false;
+    CHECK(t.reserve(dev, "body", kVec4, 1, 16, drained, why));
+    const FakeUniforms::Handle body = t.find("body");
+    for (int item = 0; item < 200; ++item) {
+        drained = false;
+        std::set<std::string> worn = {"body", "shared"};
+        for (int k = 0; k < 5; ++k) worn.insert("item" + std::to_string(item) + "_" + std::to_string(k));
+        for (const std::string& name : worn) CHECK(t.reserve(dev, name, kVec4, 1, 16, drained, why));
+        t.release_unused(dev, worn);
+        CHECK_EQ(t.size(), worn.size());
+        for (const std::string& name : worn) CHECK(FakeUniforms::valid(t.find(name)));
+    }
+    CHECK_EQ(t.find("body"), body);
+    CHECK_EQ(dev.badDestroys, 0);
+    t.release_unused(dev, {});
+    CHECK_EQ(t.size(), (size_t)0);
+}
+
 // One name declared as two types fails the load (bgfx asserts in debug and keeps the larger
 // type in release); the first type's handle stays as it was.
 CM_TEST(gw2bgfx_uniforms, one_name_as_two_types_fails) {
@@ -285,4 +310,20 @@ CM_TEST(gw2bgfx_uniforms, sources_win_in_order_before_the_zeros) {
     CHECK_EQ(k.num, (uint16_t)1);
     CHECK_EQ(m.num, (uint16_t)1);
     CHECK_EQ(e.num, (uint16_t)1);
+}
+
+// Which masks count as "nothing is masked" (detail/backlight_hold.h).
+CM_TEST(gw2bgfx_uniforms, only_a_tiny_white_image_masks_nothing) {
+    using castlemist::render::backlight_mask_slot;
+    using castlemist::render::solid_white_mask;
+    std::vector<uint8_t> px(4 * 4 * 4, 255);
+    CHECK(solid_white_mask(px, 4, 4));
+    CHECK(solid_white_mask({255, 255, 255, 255}, 1, 1));
+    px[21] = 254;   // one green value
+    CHECK(!solid_white_mask(px, 4, 4));
+    CHECK(!solid_white_mask(std::vector<uint8_t>(8 * 8 * 4, 255), 8, 8));   // a real texture's size
+    CHECK(!solid_white_mask({255, 255, 255}, 1, 1));                        // cut short
+    CHECK(!solid_white_mask({}, 0, 0));
+    CHECK(backlight_mask_slot(3) && backlight_mask_slot(4));
+    CHECK(!backlight_mask_slot(0) && !backlight_mask_slot(2) && !backlight_mask_slot(5));
 }

@@ -1,5 +1,6 @@
 #include "castlemist/ripper/assemble.h"
 #include "castlemist/ripper/animator.h"
+#include "castlemist/ripper/armor_preview.h"
 
 #include <algorithm>
 #include <array>
@@ -8,11 +9,13 @@
 #include <cstdio>
 #include <exception>
 #include <filesystem>
+#include <functional>
 #include <iterator>
 #include <map>
 #include <memory>
 #include <optional>
 #include <set>
+#include <tuple>
 
 #include "castlemist/exportgltf/gltf_export.h"
 #include "castlemist/extract/entry_extractor.h"
@@ -21,6 +24,7 @@
 #include "castlemist/ripper/face_morphs.h"
 #include "castlemist/ripper/physique.h"
 #include "castlemist/ripper/research.h"
+#include "castlemist/ripper/shader_dye.h"
 #include "castlemist/ripper/skeleton_merge.h"
 #include "castlemist/ripper/thumbnail.h"
 #include "castlemist/ripper/vrchat.h"
@@ -45,8 +49,11 @@ struct Part {
     bool keep_mesh = true;                 // false: texture into the atlas only
     bool skin_meshes_are_part = false;     // body parts: their "skin" meshes ARE the part
     std::string hidden_reason;
+    bool uv_discard = false;               // under armor, but kept: its meshes are marked uvDiscarded
     bool scalp_only = false;               // hair under a helm: keep its skin (scalp) meshes, drop the strands
     int pattern_slot = -1;                 // which mask of a skin pattern is this part's (chest 0, face 1, ...)
+    std::vector<std::string> covered_by;   // a bare part: the worn slots that cover it in game
+    std::string hidden_by;                 // an armor piece another one hides: that one's slot
     bool undergarment = false;             // the race's underwear: own colours, no skin tint
 };
 
@@ -66,6 +73,9 @@ bool glow_material(const ModelPreview& m, const ModelMeshCPU& mesh) {
     std::transform(n.begin(), n.end(), n.begin(), [](unsigned char c) { return std::tolower(c); });
     return n.find("glow") != std::string::npos;
 }
+
+/// The hideFlags bit of the bare chest; feet, hands and legs follow (atlas.h).
+constexpr uint32_t kHideFlagChest = 0x800;
 
 const ManifestPiece* find_slot(const CharacterManifest& m, const std::string& slot) {
     for (const ManifestPiece& p : m.pieces)
@@ -102,6 +112,14 @@ bool back_is_self_rigged(const ModelPreview& back, const ModelPreview& body) {
     for (size_t i = 0; i < back.joints.size(); ++i)
         if (weighted[i] && back.joints[i].parent >= 0 && has_joint(body, back.joints[i].name.c_str())) return false;
     return true;
+}
+
+// Cloth on guessed bones (detail::add_cloth_meshes): one warning per part, however many outputs.
+void note_guessed_cloth(AssemblyReport& rep, const std::string& part, const ModelPreview& m) {
+    const size_t pieces = detail::guessed_cloth(m);
+    if (!pieces) return;
+    std::string w = detail::guessed_cloth_warning(part, pieces);
+    if (std::find(rep.warnings.begin(), rep.warnings.end(), w) == rep.warnings.end()) rep.warnings.push_back(std::move(w));
 }
 
 std::string sanitize(std::string s) {
@@ -142,8 +160,14 @@ struct Context {
     std::map<uint32_t, std::optional<ModelPreview>> models;
     std::optional<ModelPreview> model(uint32_t file_id) {
         auto it = models.find(file_id);
-        if (it == models.end()) it = models.emplace(file_id, detail::load_model(dat, file_id)).first;
+        if (it == models.end()) it = models.emplace(file_id, load(file_id)).first;
         return it->second;
+    }
+    bool game_materials = false;  // AssemblyOptions::game_materials
+    std::optional<ModelPreview> load(uint32_t file_id) {
+        std::optional<ModelPreview> m = detail::load_model(dat, file_id);
+        if (m && !game_materials) m->gameMaterials.clear();
+        return m;
     }
 
     // The race it shares pieces from (variantRefRace: AsuraFemale -> AsuraMale, CharrFemale -> CharrMale).
@@ -162,25 +186,6 @@ struct Context {
     }
 };
 
-// A name 5-bit packed the way Composite tokens are (a = 1 ... z = 26, first letter lowest, 12 letters at most).
-uint64_t pack_name(const std::string& name) {
-    uint64_t t = 0;
-    for (size_t i = 0; i < name.size() && i < 12; ++i) {
-        const int c = std::tolower(static_cast<unsigned char>(name[i]));
-        if (c < 'a' || c > 'z') return 0;
-        t |= static_cast<uint64_t>(c - 'a' + 1) << (5 * i);
-    }
-    return t;
-}
-
-const composite::CompositeRace* race_by_token(const composite::Composite& comp, uint64_t token) {
-    const uint64_t name_bits = token & ((uint64_t{1} << 60) - 1);  // the top nibble is a variant digit
-    if (!name_bits) return nullptr;
-    for (const composite::CompositeRace& r : comp.races)
-        if (pack_name(r.name) == name_bits) return &r;
-    return nullptr;
-}
-
 // Loads every weapon of the kit and gives each its attach point: the active
 // set in the hands when asked, the rest spread over the holsters.
 void plan_weapons(Context& ctx, const CharacterManifest& manifest, const AssemblyOptions& opt) {
@@ -192,7 +197,7 @@ void plan_weapons(Context& ctx, const CharacterManifest& manifest, const Assembl
         Context::Weapon& w = ctx.weapons[slot];
         w.piece = piece;
         if (opt.weapons == WeaponPlacement::None) continue;
-        w.model = detail::load_model(ctx.dat, piece->file_ids[0]);
+        w.model = ctx.load(piece->file_ids[0]);
         if (!w.model) continue;
         const std::string s = slot;
         if (opt.weapons == WeaponPlacement::Hands && (s == "WeaponA1" || s == "WeaponA2")) {
@@ -231,6 +236,7 @@ void keep_dat_names(const ModelPreview& m, std::vector<std::pair<uint64_t, std::
 std::unique_ptr<Context> open_context(const CharacterManifest& manifest, const std::string& dat_path,
                                       const AssemblyOptions& opt, AssemblyReport& rep) {
     auto ctx = std::make_unique<Context>();
+    ctx->game_materials = opt.game_materials;
     try {
         load_dat_file(ctx->dat, dat_path);
     } catch (const std::exception& e) {
@@ -246,8 +252,7 @@ std::unique_ptr<Context> open_context(const CharacterManifest& manifest, const s
         rep.error = "unknown race/gender '" + ctx->race_key + "'";
         return nullptr;
     }
-    if (const composite::CompositeRace* ref = race_by_token(ctx->comp, ctx->race->variant_ref_race))
-        if (ref != ctx->race) ctx->shared = ref;
+    ctx->shared = ctx->comp.shared_race(*ctx->race);
     // The race skeleton, taken from the bare chest (every body part and armor
     // piece of the race shares it).
     if (opt.skin_style >= 0 && static_cast<size_t>(opt.skin_style) < ctx->race->skin_styles.size()) {
@@ -310,11 +315,16 @@ struct Selection {
     bool head = true;
     bool hair_under_helm_scalp_only = true;
     std::vector<const ManifestPiece*> armor;  // pieces whose meshes go in
-    std::set<std::string> worn;               // every armor slot the character wears
+    // Every armor slot the character wears, and the piece in it: a coat for the whole body (an outfit's) is in the
+    // gloves', the boots' and the leggings' too.
+    std::map<std::string, std::string> worn;
     bool hair_hidden = false;                 // a worn piece's hideFlags hide the hair (kHideFlagHair)
     bool back = false;
     std::vector<std::string> weapons;         // slots
     bool drop_shared_holster = false;         // combined: no two weapons on one holster
+    bool pre_armor_body_atlas = false;        // CombinedPolicy's
+    bool named_body_parts = false;            // CombinedPolicy's
+    bool painted_skin = false;                // CombinedPolicy's
     std::string file;                         // separate mode: recorded on the report's parts
     std::string mark;                         // look_thumbnails: the part whose meshes go in `marked`
     std::vector<size_t>* marked = nullptr;    // where `mark`'s meshes ended up in the result
@@ -325,14 +335,18 @@ struct Selection {
 // (0,0) (1,0) (2,0) (3,0), then the row above: head and everything else (0,0),
 // chest (1,0), legs (2,0), hands (3,0), feet (0,1), undergarments (1,1), beard (3,3).
 // glTF's V runs down (Blender and Unity flip it on import), so a tile row up is a V step down here.
-void vrchat_body_part(ModelPreview& out, size_t first, const std::string& part, const std::set<std::string>&) {
-    struct Info { const char* part; float tu, tv; };
+std::array<int, 2> uv_discard_tile(const std::string& part) {
+    struct Info { const char* part; int tu, tv; };
     static const Info kParts[] = {{"body chest", 1, 0},      {"body legs", 2, 0},           {"body hands", 3, 0},
                                   {"body feet", 0, 1},       {"undergarment top", 1, 1},    {"undergarment bottom", 1, 1},
                                   {"beard", 3, 3}};
-    float tu = 0, tv = 0;
     for (const Info& i : kParts)
-        if (part == i.part) tu = i.tu, tv = i.tv;
+        if (part == i.part) return {i.tu, i.tv};
+    return {0, 0};
+}
+void vrchat_body_part(ModelPreview& out, size_t first, const std::string& part) {
+    const std::array<int, 2> tile = uv_discard_tile(part);
+    const float tu = static_cast<float>(tile[0]), tv = static_cast<float>(tile[1]);
     for (size_t mi = first; mi < out.meshes.size(); ++mi) {
         ModelMeshCPU& mesh = out.meshes[mi];
         mesh.exportUv1 = true;
@@ -341,6 +355,30 @@ void vrchat_body_part(ModelPreview& out, size_t first, const std::string& part, 
             v.uv1[0][0] = std::clamp(v.u - std::floor(v.u), 1e-4f, 1 - 1e-4f) + tu;
             v.uv1[0][1] = std::clamp(v.v - std::floor(v.v), 1e-4f, 1 - 1e-4f) - tv;
         }
+    }
+}
+
+std::string joined(const std::vector<std::string>& v) {
+    std::string s;
+    for (const std::string& x : v) s += (s.empty() ? "" : ", ") + x;
+    return s;
+}
+
+// The plain combined export: a bare part's meshes (from `first` on) under a name of their own, on the VRChat
+// export's UV1 tiles, each saying which worn slots cover it in game -- of the hair, the strands; not the scalp,
+// which is_scalp tells.
+void name_body_part(ModelPreview& out, size_t first, const std::string& part, const std::vector<std::string>& covered_by,
+                    const std::function<bool(const ModelMeshCPU&)>& is_scalp) {
+    static const std::map<std::string, std::string> kNames = {
+        {"body chest", "Body_Chest"}, {"body legs", "Body_Legs"}, {"body hands", "Body_Hands"}, {"body feet", "Body_Feet"},
+        {"undergarment top", "Undergarment_Top"}, {"undergarment bottom", "Undergarment_Bottom"},
+        {"face", "Face"}, {"ears", "Ears"}, {"hair", "Hair"}, {"beard", "Beard"}};
+    vrchat_body_part(out, first, part);
+    for (size_t mi = first; mi < out.meshes.size(); ++mi) {
+        ModelMeshCPU& mesh = out.meshes[mi];
+        const bool scalp = part == "hair" && is_scalp(mesh);
+        mesh.meshName = scalp ? "Hair_Scalp" : kNames.at(part);
+        mesh.partNote = MeshPartNote{scalp ? "scalp" : part, scalp ? "" : joined(covered_by), "", uv_discard_tile(part)};
     }
 }
 
@@ -364,6 +402,12 @@ PieceLayers piece_layers(const ModelPreview& m) {
     return l;
 }
 
+bool has_rect(const std::vector<composite::BlitRect>& in, const composite::BlitRect& r) {
+    return std::any_of(in.begin(), in.end(), [&](const composite::BlitRect& q) {
+        return q.x0 == r.x0 && q.y0 == r.y0 && q.x1 == r.x1 && q.y1 == r.y1;
+    });
+}
+
 // Calls f(index of the RGBA pixel) for every atlas pixel inside the region's rects.
 template <class F>
 void for_region(const AtlasRegion& region, int w, int h, F f) {
@@ -371,6 +415,30 @@ void for_region(const AtlasRegion& region, int w, int h, F f) {
         for (uint32_t y = r.y0; y < r.y1 && y < static_cast<uint32_t>(h); ++y)
             for (uint32_t x = r.x0; x < r.x1 && x < static_cast<uint32_t>(w); ++x)
                 f((static_cast<size_t>(y) * static_cast<size_t>(w) + x) * 4);
+}
+
+// A cape: cloth on the body's own bones that hangs from the cape bone. Wings, pets and packs with their own rig
+// or stow point are not.
+bool is_cape(const ModelPreview& back) {
+    return has_joint(back, "bone:COGCape") && !has_joint(back, kBackStow.weapon);
+}
+
+// The game shaders' samplers that read the character's atlas, from game material `first` on: the diffuse and normal
+// it is on here. Done once each: a later call leaves them. Only the materials on atlas page `page`: the one
+// `page_of` names by material index, else the first.
+void point_at_atlas(ModelPreview& m, size_t first, int diffuse, int normal,
+                    const std::map<uint32_t, size_t>& page_of = {}, size_t page = 0) {
+    for (size_t i = first; i < m.gameMaterials.size(); ++i) {
+        const auto it = page_of.find(m.gameMaterials[i].index);
+        if ((it == page_of.end() ? 0 : it->second) != page) continue;
+        for (GameSamplerCPU& s : m.gameMaterials[i].samplers) {
+            const int t = s.atlas == 1 ? diffuse : s.atlas == 2 ? normal : -1;
+            if (t < 0) continue;
+            s.gameTex = t;
+            s.global = 0;
+            s.atlas = 0;
+        }
+    }
 }
 
 // Builds one output model on the race skeleton; appends to the report.
@@ -394,10 +462,21 @@ ModelPreview build(Context& ctx, const CharacterManifest& manifest, const Assemb
                 continue;
             }
             constexpr int kPatternSlot[4] = {0, 2, 3, 4};  // chest, feet, hands, legs
-            Part body{names[k], fd, nullptr, sel.body_meshes, true, {}, false, kPatternSlot[k]};
+            Part body{names[k], fd, nullptr, sel.body_meshes, true, {}, false, false, kPatternSlot[k]};
             if (sel.body_meshes && sel.hide_body_under_armor && sel.worn.count(covered_by[k])) {
-                body.keep_mesh = false;
-                body.hidden_reason = std::string("under the ") + covered_by[k];
+                body.keep_mesh = body.uv_discard = opt.keep_covered_body;   // false: hide_covered_body asks for a file without it
+                body.hidden_reason = "under the " + sel.worn.at(covered_by[k]);
+            } else if (sel.body_meshes && sel.hide_body_under_armor && sel.head) {
+                // 2026-12-22: the underwear has its own skin, and its hideFlags name the body part it stands in
+                // for: both drawn, they flicker through each other. The mesh stays, hidden by its UV tile.
+                for (const uint64_t token : {composite::kUndergarmentTopToken, composite::kUndergarmentBottomToken}) {
+                    const bool top = token == composite::kUndergarmentTopToken;
+                    const composite::CompositeFileData* under = ctx.entry(token);
+                    if (!under || sel.worn.count(top ? "Coat" : "Leggings") || !(under->hide_flags & (kHideFlagChest << k)))
+                        continue;
+                    body.keep_mesh = body.uv_discard = true;
+                    body.hidden_reason = "under the underwear";
+                }
             }
             if (!sel.body_meshes) body.hidden_reason = "texture only";
             parts.push_back(body);
@@ -407,9 +486,12 @@ ModelPreview build(Context& ctx, const CharacterManifest& manifest, const Assemb
         auto head_part = [&](const char* name, const std::vector<uint64_t>& list, int index, int pattern_slot) {
             if (index < 0 || static_cast<size_t>(index) >= list.size()) return;
             if (const composite::CompositeFileData* fd = ctx.entry(list[static_cast<size_t>(index)]))
-                parts.push_back(Part{name, fd, nullptr, true, false, {}, false, pattern_slot});
-            else  // 2026-12-19: NornFemale hair 23-26 name styles with no FileData in any race: the head came out bald
-                report(name, "dropped", "style " + std::to_string(index + 1) + " has no model in this Gw2.dat", 0);
+                parts.push_back(Part{name, fd, nullptr, true, false, {}, false, false, pattern_slot});
+            else {  // 2026-12-19: NornFemale hair 23-26 name styles with no FileData in any race: the head came out bald
+                const std::string why = "style " + std::to_string(index + 1) + " has no model in this Gw2.dat";
+                report(name, "dropped", why, 0);
+                rep.warnings.push_back(std::string(name) + " left out: " + why);
+            }
         };
         head_part("face", race->faces, opt.face, 1);
         head_part("ears", race->ears, opt.ears, 5);
@@ -439,9 +521,19 @@ ModelPreview build(Context& ctx, const CharacterManifest& manifest, const Assemb
             {"undergarment bottom", {composite::kUndergarmentBottomToken, "Leggings"}}};
         for (const auto& [name, what] : under) {
             const composite::CompositeFileData* fd = ctx.entry(what.first);
-            if (!fd || (sel.hide_body_under_armor && sel.worn.count(what.second))) continue;
+            if (!fd) continue;
+            const bool covered = sel.hide_body_under_armor && sel.worn.count(what.second);
+            if (covered && !opt.keep_covered_body) {
+                report(name, "hidden", "under the " + sel.worn.at(what.second), fd->mesh_base);
+                rep.parts.back().covered_by = {sel.worn.at(what.second)};
+                continue;
+            }
             Part u{name, fd, nullptr, true, false, {}};
             u.undergarment = true;
+            if (covered) {  // keep_covered_body: the mesh stays, on its UV1 tile; it paints nothing
+                u.uv_discard = true;
+                u.hidden_reason = "under the " + sel.worn.at(what.second);
+            }
             parts.push_back(u);
         }
     }
@@ -465,7 +557,7 @@ ModelPreview build(Context& ctx, const CharacterManifest& manifest, const Assemb
     for (const Part& p : parts) {
         if (!p.piece) continue;
         bool robbed = false;
-        for (size_t sl : armor_slots(p.fd->type))
+        for (size_t sl : armor_slots(p.fd->type, p.fd->mesh_overlap != 0))
             if (auto it = taken.find(sl); it != taken.end() && it->second != p.fd) robbed = true;
         if (robbed) continue;
         for (int bit = 0; bit < 32; ++bit)
@@ -478,7 +570,7 @@ ModelPreview build(Context& ctx, const CharacterManifest& manifest, const Assemb
     // a coat taking only the gloves' cuff slot (2080) leaves the gloves.
     for (Part& p : parts) {
         if (!p.piece) continue;
-        const std::vector<size_t> own = armor_slots(p.fd->type);
+        const std::vector<size_t> own = armor_slots(p.fd->type, p.fd->mesh_overlap != 0);
         const composite::CompositeFileData* by = nullptr;
         bool all = !own.empty();
         for (size_t sl : own) {
@@ -489,13 +581,61 @@ ModelPreview build(Context& ctx, const CharacterManifest& manifest, const Assemb
         if (all) {
             p.keep_mesh = false;
             for (const Part& q : parts)
-                if (q.fd == by && q.piece) p.hidden_reason = "under the " + q.piece->slot + " (its hideFlags)";
+                if (q.fd == by && q.piece) {
+                    p.hidden_reason = "under the " + q.piece->slot + " (its hideFlags)";
+                    p.hidden_by = q.piece->slot;
+                }
         }
+    }
+
+    // What covers each bare part in game: the worn piece of its slot, or the one hiding that piece (the Mad
+    // Prince's coat stands in for his gloves, boots and leggings); hair and beard go by hideFlags.
+    constexpr uint32_t kHideFlagBeard = 1u << 17;
+    {
+        static const std::map<std::string, int> kBareBit = {{"Coat", 0}, {"Boots", 1}, {"Gloves", 2}, {"Leggings", 3}};
+        for (Part& p : parts) {
+            if (p.piece) continue;
+            const uint32_t flag = p.name == "hair" ? kHideFlagHair : p.name == "beard" ? kHideFlagBeard : 0;
+            const std::string slot = slot_over(p.name);
+            // With nothing worn in that slot, a piece whose hideFlags name the bare part (an outfit's coat).
+            uint32_t bare = 0;
+            if (!slot.empty() &&
+                std::none_of(parts.begin(), parts.end(), [&](const Part& q) { return q.piece && q.piece->slot == slot; }))
+                bare = kHideFlagChest << kBareBit.at(slot);
+            for (const Part& q : parts) {
+                if (!q.piece || !((q.fd->hide_flags & (flag | bare)) || (!slot.empty() && q.piece->slot == slot)))
+                    continue;
+                if (flag == kHideFlagBeard && !q.keep_mesh) continue;  // as below: a hidden piece hides no beard
+                const std::string& by = q.keep_mesh ? q.piece->slot : q.hidden_by;
+                if (!by.empty() && std::find(p.covered_by.begin(), p.covered_by.end(), by) == p.covered_by.end())
+                    p.covered_by.push_back(by);
+            }
+        }
+    }
+    // The underwear has its own skin and stands in for the body part its hideFlags name (above): in the file with the
+    // whole body too, where both are meshes in view, the note says so.
+    for (Part& p : parts) {
+        static const std::map<std::string, int> kBit = {{"body chest", 0}, {"body feet", 1}, {"body hands", 2}, {"body legs", 3}};
+        const auto bit = kBit.find(p.name);
+        if (p.piece || !p.covered_by.empty() || bit == kBit.end()) continue;
+        if (std::any_of(parts.begin(), parts.end(), [&](const Part& q) {
+                return q.undergarment && q.covered_by.empty() && (q.fd->hide_flags & (kHideFlagChest << bit->second));
+            }))
+            p.covered_by.push_back("underwear");
+    }
+    // The in-game look has no beard or undergarment under armor, nor their paint, so the armor's own skin patches
+    // must not show it: those parts are painted last, on the body's atlas only.
+    size_t body_only = parts.size();  // the first of them, or the first armor piece
+    if (sel.named_body_parts) {
+        const auto armor = std::find_if(parts.begin(), parts.end(), [](const Part& p) { return p.piece != nullptr; });
+        const auto late = std::stable_partition(parts.begin(), armor, [](const Part& p) {
+            return p.covered_by.empty() || !(p.undergarment || p.name == "beard");
+        });
+        body_only = static_cast<size_t>(late - parts.begin());
     }
 
     // A visible piece can hide facial hair independently of the scalp hair.
     // Scalp trimming uses the worn kit; a piece hidden by the kit cannot hide the beard.
-    constexpr uint32_t kHideFlagBeard = 1u << 17;
     if (sel.hide_body_under_armor) {
         const auto beard = std::find_if(parts.begin(), parts.end(), [](const Part& p) { return p.name == "beard"; });
         if (beard != parts.end()) {
@@ -504,6 +644,7 @@ ModelPreview build(Context& ctx, const CharacterManifest& manifest, const Assemb
             });
             if (cover != parts.end()) {
                 report(beard->name, "hidden", "under the " + cover->piece->slot + " (its hideFlags)", beard->fd->mesh_base);
+                rep.parts.back().covered_by = {cover->piece->slot};
                 parts.erase(beard);
             }
         }
@@ -520,8 +661,28 @@ ModelPreview build(Context& ctx, const CharacterManifest& manifest, const Assemb
         normal.px[i + 2] = 255;
         normal.px[i + 3] = 255;
     }
+    // The atlas as the game's shaders read it: the same paint, its alpha as the textures have it (shine, cut-outs).
+    std::optional<ImageRgba> game_diffuse;
+    if (opt.game_materials && !sel.preview) game_diffuse = diffuse;
+    auto paint = [&](const auto&... what) {
+        blit(diffuse, what...);
+        if (game_diffuse) blit(*game_diffuse, what...);
+    };
+    // The materials the race's skin draws with.
+    std::optional<std::set<uint32_t>> skin_amats;
+    auto skin_files = [&]() -> const std::set<uint32_t>& {
+        if (!skin_amats) {
+            skin_amats.emplace();
+            if (!race->skin_styles.empty())
+                if (const composite::CompositeFileData* chest = ctx.entry(race->skin_styles[0][0]))
+                    if (std::optional<ModelPreview> body = ctx.model(chest->mesh_base)) skin_amats = skin_material_files(*body);
+        }
+        return *skin_amats;
+    };
     std::vector<size_t> atlas_meshes;  // indices into out.meshes that sample the atlas
+    std::vector<size_t> covered_meshes;  // the same, under armor (uvDiscarded): no say in seams or normals
     std::vector<size_t> glow_meshes;   // the same, on a glowing material ("Glow"): the atlas as their emission
+    std::vector<size_t> own_meshes;    // the others: on a material and texture of their own
     // Armor surface maps on the same layout, each piece only inside its own
     // rects (a set's mask covers the whole set; the other pieces' parts of it
     // are left out): glTF metallic-roughness (G = roughness, B = metal) and a
@@ -568,6 +729,91 @@ ModelPreview build(Context& ctx, const CharacterManifest& manifest, const Assemb
                     best = ex.fileId;
                 }
         return best;
+    };
+
+    // 2026-12-21: every FileData names its own blit set and its mesh UVs are laid out on that set
+    // (docs/research/gw2-armor-atlas.md, "Mixed layouts"), so two armor pieces on different sets can
+    // sample the same texels: HumanMale Light boots' overlap mesh (ArmorLight slot 2) and gloves on
+    // ArmorHeavy (slot 4) share 5,753. One atlas let the later piece overwrite the earlier one's. A
+    // piece whose paint would land on texels an armor piece of another set samples, or that would itself
+    // sample such a piece's paint, goes onto an atlas
+    // page of its own (material CharacterAtlas2, ...), seeded with the first page so its skin meshes
+    // still find the body there. The working images above are the current page's.
+    struct AtlasPage {
+        ImageRgba diffuse, normal, metal_rough, emissive;
+        std::optional<ImageRgba> game_diffuse, detail_map;
+        bool any_armor = false, any_glow = false;
+        std::vector<size_t> atlas_meshes, glow_meshes, own_meshes;
+        std::vector<uint8_t> sampled_by;  // per texel: 1 + the blit set of the armor meshes sampling it; 0 = none
+        std::vector<uint8_t> painted_by;  // per texel: 1 + the blit set of the armor piece that painted it last; 0 = none
+    };
+    std::vector<uint8_t> sampled_by(static_cast<size_t>(kAtlas) * kAtlas, 0);
+    std::vector<uint8_t> painted_by(static_cast<size_t>(kAtlas) * kAtlas, 0);
+    std::optional<AtlasPage> bare;  // the images before any armor
+    std::vector<AtlasPage> pages(1);
+    size_t page = 0;  // the page in the working images; pages[page] is empty meanwhile
+    auto swap_page = [&](AtlasPage& p) {
+        std::swap(diffuse, p.diffuse);
+        std::swap(game_diffuse, p.game_diffuse);
+        std::swap(normal, p.normal);
+        std::swap(metal_rough, p.metal_rough);
+        std::swap(emissive, p.emissive);
+        std::swap(detail_map, p.detail_map);
+        std::swap(any_armor, p.any_armor);
+        std::swap(any_glow, p.any_glow);
+        std::swap(atlas_meshes, p.atlas_meshes);
+        std::swap(glow_meshes, p.glow_meshes);
+        std::swap(own_meshes, p.own_meshes);
+        std::swap(sampled_by, p.sampled_by);
+        std::swap(painted_by, p.painted_by);
+    };
+    auto use_page = [&](size_t k) {
+        if (k == page) return;
+        swap_page(pages[page]);
+        swap_page(pages[k]);
+        page = k;
+    };
+    // Would painting `paint` (a piece on blit set `set`) change texels a piece of another set samples?
+    auto collides = [&](uint8_t set, std::initializer_list<const AtlasRegion*> paint) {
+        for (const AtlasRegion* r : paint)
+            for (const composite::BlitRect& b : r->rects)
+                for (uint32_t y = b.y0; y < std::min<uint32_t>(b.y1, kAtlas); ++y)
+                    for (uint32_t x = b.x0; x < std::min<uint32_t>(b.x1, kAtlas); ++x)
+                        if (const uint8_t by = sampled_by[static_cast<size_t>(y) * kAtlas + x]; by && by != set + 1)
+                            return true;
+        return false;
+    };
+    // The texels a w x h texture placed on `r` paints (blit's footprint).
+    auto footprint = [&](const AtlasRegion& r, int w, int h, float scale) {
+        std::vector<uint8_t> on(static_cast<size_t>(kAtlas) * kAtlas, 0);
+        const auto end = [&](uint32_t from, int n) {
+            return std::min(static_cast<float>(kAtlas), static_cast<float>(from) + scale * static_cast<float>(n));
+        };
+        for (const composite::BlitRect& b : r.rects)
+            for (uint32_t y = std::max(b.y0, r.ay); y < b.y1 && static_cast<float>(y) + 0.5f <= end(r.ay, h); ++y)
+                for (uint32_t x = std::max(b.x0, r.ax); x < b.x1 && static_cast<float>(x) + 0.5f <= end(r.ax, w); ++x)
+                    on[static_cast<size_t>(y) * kAtlas + x] = 1;
+        return on;
+    };
+    // The skin a piece paints (over it where solid, or through its cut mask: a helm's face paint) is the body's
+    // too, and the body samples the first page. A piece on another page paints it there as well, but not over
+    // texels an armor piece of another set samples on the first page (those keep that piece's colour). Only the
+    // diffuse: skin regions get no normal, metal / rough or glow from armor.
+    auto skin_on_first_page = [&](const ImageRgba& tex, const AtlasRegion& r, float scale, uint8_t set, BlitMode mode) {
+        const size_t here = page;
+        if (!here || r.rects.empty()) return;
+        use_page(0);
+        const ImageRgba before = diffuse;
+        const std::optional<ImageRgba> game_before = game_diffuse;
+        paint(tex, r, scale, mode);
+        for_region(r, kAtlas, kAtlas, [&](size_t i) {
+            const uint8_t by = sampled_by[i / 4];
+            if (!by || by == set + 1) return;
+            const auto at = static_cast<std::ptrdiff_t>(i);
+            std::copy_n(before.px.begin() + at, 4, diffuse.px.begin() + at);
+            if (game_diffuse) std::copy_n(game_before->px.begin() + at, 4, game_diffuse->px.begin() + at);
+        });
+        use_page(here);
     };
 
     // An armor piece just painted into the atlas: what its base colour's alpha
@@ -651,31 +897,50 @@ ModelPreview build(Context& ctx, const CharacterManifest& manifest, const Assemb
 
     // VRChat: the body and hair get the atlas as it is before any armor paints
     // over it (a helm takes the hair's rect, gloves the hands'...), so with the
-    // armor toggled off they still show their own textures. Research keeps the
-    // body under the armor too, so it takes the same pre-armor atlas.
-    const bool body_atlas = combined_policy(opt).pre_armor_body_atlas;
+    // armor toggled off they still show their own textures. Research and the plain
+    // export keep the body under the armor too, so they take the same pre-armor atlas
+    // (the plain one only when armor is worn: otherwise it is the one atlas).
+    const bool wears_armor = std::any_of(parts.begin(), parts.end(), [](const Part& p) { return p.piece != nullptr; });
+    const bool body_atlas = sel.pre_armor_body_atlas && (wears_armor || !sel.named_body_parts);
+    struct BeforeCovered { ImageRgba diffuse, normal, emissive; bool any_glow; };
+    std::optional<BeforeCovered> before_covered;  // the images without the parts from `body_only` on
+    std::set<size_t> bare_covered;              // named_body_parts: the meshes armor covers in game
     std::optional<ImageRgba> body_diffuse, body_normal, body_emissive;
     bool body_glow = false;
     for (const Part& part : parts) {
+        if (body_atlas && !part.piece && static_cast<size_t>(&part - parts.data()) == body_only)
+            before_covered = BeforeCovered{diffuse, normal, emissive, any_glow};
         if (body_atlas && part.piece && !body_diffuse) {
             body_diffuse = diffuse;
             body_normal = normal;
             body_emissive = emissive;
             body_glow = any_glow;
+            if (before_covered) {
+                diffuse = std::move(before_covered->diffuse);
+                normal = std::move(before_covered->normal);
+                emissive = std::move(before_covered->emissive);
+                any_glow = before_covered->any_glow;
+            }
         }
         std::optional<ModelPreview> model = ctx.model(part.fd->mesh_base);
         if (!model) {
             report(part.name, "dropped", "model failed to load", part.fd->mesh_base);
             continue;
         }
+        note_guessed_cloth(rep, part.name, *model);
+        const composite::BlitRectSet* set =
+            part.fd->blit_set < ctx.comp.blit_sets.size() ? &ctx.comp.blit_sets[part.fd->blit_set] : nullptr;
+        const std::vector<composite::BlitRect> face_of_set =
+            set ? slot_rects(*set, kFaceSlot) : std::vector<composite::BlitRect>{};
+        const auto is_scalp = [&](const ModelMeshCPU& mesh) { return is_scalp_mesh(out, mesh, skin_files(), face_of_set); };
         const bool beard = part.name == "beard";
         if (beard && model->meshes.empty()) {
             report(part.name, "dropped", "model has no meshes", part.fd->mesh_base);
             continue;
         }
         if (beard) {
-            // Cloth-only beards (e.g. Norn santafb) have no skinned surface to borrow weights from.
-            // Keep their rest shape on the head joint when the cloth simulation is absent.
+            // A cloth-only beard whose file gives no bone weights has no skinned surface to borrow
+            // them from: keep its rest shape on the head joint. (Norn santafb has its own.)
             const auto head = std::find_if(model->joints.begin(), model->joints.end(),
                                           [](const ModelJoint& j) { return j.name == "bone:Head"; });
             if (head != model->joints.end())
@@ -788,7 +1053,8 @@ ModelPreview build(Context& ctx, const CharacterManifest& manifest, const Assemb
                 out.meshes[mi].meshName = "Body";
                 if (sel.marked && part.name == sel.mark) sel.marked->push_back(mi);
             }
-            if (opt.vrchat) vrchat_body_part(out, first, part.name, sel.worn);
+            if (opt.vrchat) vrchat_body_part(out, first, part.name);
+            if (sel.named_body_parts) name_body_part(out, first, part.name, part.covered_by, is_scalp);
             report(part.name, "used", "no texture of its own: the face's in the atlas", part.fd->mesh_base);
             continue;
         }
@@ -796,9 +1062,6 @@ ModelPreview build(Context& ctx, const CharacterManifest& manifest, const Assemb
             report(part.name, "dropped", "texture failed to decode", part.fd->mesh_base);
             continue;
         }
-        const composite::BlitRectSet* set =
-            part.fd->blit_set < ctx.comp.blit_sets.size() ? &ctx.comp.blit_sets[part.fd->blit_set] : nullptr;
-
         const auto beard_rects = beard && set ? slot_rects(*set, kBeardSlot)
                                               : std::vector<composite::BlitRect>{};
         bool painted_beard = false;
@@ -810,7 +1073,7 @@ ModelPreview build(Context& ctx, const CharacterManifest& manifest, const Assemb
                 // This layer also draws styles whose MODL has only placeholder geometry.
                 const AtlasRegion face{slot_rects(*set, kFaceSlot), beard_rects.front().x0, beard_rects.front().y0};
                 const ImageRgba mask = detail::to_image(cut);
-                blit(diffuse, with_mask_alpha(detail::to_image(baked->base), mask), face, baked->scale, BlitMode::Over);
+                paint(with_mask_alpha(detail::to_image(baked->base), mask), face, baked->scale, BlitMode::Over);
                 if (baked->normal)
                     blit(normal, with_mask_alpha(detail::to_image(*baked->normal), mask), face,
                          baked->normal_scale, BlitMode::Over);
@@ -862,13 +1125,18 @@ ModelPreview build(Context& ctx, const CharacterManifest& manifest, const Assemb
         // A piece left no slot still samples the atlas. Without a rectIndex: the UV rects, anchor fitted.
         AtlasRegion skin_region, over_region;
         bool by_slots = false;
+        std::vector<size_t> lost;  // the slots other pieces' hideFlags take
         if (part.piece && set) {
-            std::vector<size_t> lost;
             for (const auto& [sl, by] : taken)
                 if (by != part.fd) lost.push_back(sl);
             PieceRegions pr = piece_regions(*set, part.fd->type, part.fd->hide_flags, part.fd->skin_flags, lost,
-                                            baked->base.width, baked->base.height, baked->scale);
-            if (!pr.paint.rects.empty() || !pr.skin.rects.empty() || !pr.over.rects.empty() || !lost.empty()) {
+                                            baked->base.width, baked->base.height, baked->scale,
+                                            part.fd->mesh_overlap != 0);
+            // Placed by its slots, it paints what it kept, maybe nothing. 2026-12-21: a piece the slots cannot
+            // place goes by its UVs whatever other pieces take, less those slots: HumanMale leggings 0x625A36A6F3
+            // (chest and legs skin; their 512x1024 texture cannot reach x = 1024 from x = 384) lost all their
+            // paint to boots taking the feet skin, and to any coat taking the chest skin (nearly all do).
+            if (pr.placed) {
                 region = pr.paint;
                 skin_region = pr.skin;
                 over_region = pr.over;
@@ -878,10 +1146,99 @@ ModelPreview build(Context& ctx, const CharacterManifest& manifest, const Assemb
         if (!beard && !region.rects.empty() && !by_slots)
             // Scored on the same meshes that chose the rects: an own-textured mesh's UVs over the whole sheet
             // would make the atlas origin win (2026-12-20 review).
-            detail::place_texture(region, detail::to_image(baked->base), baked->scale,
+            detail::place_texture(region, baked->painted, baked->scale,
                                   detail::uv_coverage(*model, kAtlas, kAtlas, part.skin_meshes_are_part, true));
+        // 2026-12-22: underwear paints its own slots; the skin around it only through its cut mask (the shadow at its
+        // edges). Its texture there is a filler: near black, and white on a human man's calves.
+        if (part.undergarment && set) {
+            skin_region = {{}, region.ax, region.ay};
+            std::tie(region.rects, skin_region.rects) = split_skin(region.rects, *set);
+        }
         const bool in_atlas = by_slots || !region.rects.empty();
-        if (in_atlas) {
+        if (part.piece && set && !by_slots) drop_lost_slots(region, *set, part.fd->type, lost, part.fd->mesh_overlap != 0);
+        // The face rects a helm paints that must stay bare: also in the one file with the whole body, whose face is on
+        // the atlas from before the armor, for the skin the helm brings itself. Not an NPC's (painted_skin).
+        std::vector<composite::BlitRect> face_rects;
+        if (part.piece && set && !opt.painted_skin) {
+            std::vector<composite::BlitRect> face = slot_rects(*set, kFaceSlot);
+            for (const composite::BlitRect& r : slot_rects(*set, kBeardSlot)) face.push_back(r);
+            for (const AtlasRegion* g : {&skin_region, &over_region})
+                for (const composite::BlitRect& r : g->rects)
+                    if (has_rect(face, r)) face_rects.push_back(r);
+        }
+        std::vector<uint8_t> painted_before;  // painted_by without this piece's paint on the skin, when face_rects has any
+        std::vector<uint8_t> samples;  // the texels an armor piece's atlas meshes (not its skin, not own-textured) sample
+        if (part.piece && in_atlas) {
+            ModelPreview sampled;
+            sampled.materials = model->materials;
+            for (const ModelMeshCPU& mesh : model->meshes)
+                if (!own_texture(*model, mesh)) sampled.meshes.push_back(mesh);
+            samples = detail::uv_coverage(sampled, kAtlas, kAtlas, false);
+            for (const ModelMeshCPU& mesh : model->meshes)  // a trim reads its colour from a few points of the atlas
+                if (own_texture(*model, mesh)) detail::mark_dyedots(model->materials[mesh.materialIndex], kAtlas, samples);
+            const uint8_t own_set = static_cast<uint8_t>(part.fd->blit_set + 1);
+            const std::vector<uint8_t> own = footprint(region, baked->base.width, baked->base.height, baked->scale);
+            // Does it sample another set's paint here, where it paints nothing itself?
+            auto foreign = [&](size_t i) { return samples[i] && !own[i] && painted_by[i] && painted_by[i] != own_set; };
+            auto samples_foreign = [&] {
+                for (size_t i = 0; i < samples.size(); ++i)
+                    if (foreign(i)) return true;
+                return false;
+            };
+            if (!bare) {
+                bare.emplace();
+                bare->diffuse = diffuse;
+                bare->game_diffuse = game_diffuse;
+                bare->normal = normal;
+                bare->metal_rough = metal_rough;
+                bare->emissive = emissive;
+            }
+            // The first page where it overwrites no other set's texels and shows no other set's paint; else a new one.
+            size_t k = 0;
+            for (; k < pages.size(); ++k) {
+                use_page(k);
+                if (!collides(part.fd->blit_set, {&region, &over_region}) && !samples_foreign()) break;
+            }
+            if (k == pages.size()) {
+                use_page(0);
+                AtlasPage fresh;
+                fresh.diffuse = diffuse;
+                fresh.game_diffuse = game_diffuse;
+                fresh.normal = normal;
+                fresh.metal_rough = metal_rough;
+                fresh.emissive = emissive;
+                fresh.detail_map = detail_map;
+                fresh.any_armor = any_armor;
+                fresh.any_glow = any_glow;
+                fresh.sampled_by.assign(static_cast<size_t>(kAtlas) * kAtlas, 0);
+                fresh.painted_by = painted_by;
+                pages.push_back(std::move(fresh));
+                use_page(k);
+                // The copy carries the first page's armor: where this piece would show it, back to what was beneath.
+                for (size_t i = 0; i < samples.size(); ++i) {
+                    if (!foreign(i)) continue;
+                    for (size_t c = i * 4; c < i * 4 + 4; ++c) {
+                        diffuse.px[c] = bare->diffuse.px[c];
+                        if (game_diffuse) game_diffuse->px[c] = bare->game_diffuse->px[c];
+                        if (!normal.px.empty()) normal.px[c] = bare->normal.px[c];  // a thumbnail has none
+                        metal_rough.px[c] = bare->metal_rough.px[c];
+                        emissive.px[c] = bare->emissive.px[c];
+                        if (detail_map) detail_map->px[c] = 0;
+                    }
+                    painted_by[i] = 0;
+                }
+            }
+            for (size_t i = 0; i < own.size(); ++i)
+                if (own[i]) painted_by[i] = own_set;
+            if (!face_rects.empty()) painted_before = painted_by;
+            if (!over_region.rects.empty()) {
+                const std::vector<uint8_t> over = footprint(over_region, baked->base.width, baked->base.height, baked->scale);
+                for (size_t i = 0; i < over.size(); ++i)
+                    if (over[i]) painted_by[i] = own_set;
+            }
+        }
+        // An undergarment under armor is not in the game's picture: kept as a mesh, never painted.
+        if (in_atlas && !(part.undergarment && part.uv_discard)) {
             // Hair and bald-scalp layers paint over the face's region the way the
             // game composites them (by their alpha), and so do the undergarments
             // over the bare body where their rects share it; everything else replaces.
@@ -895,11 +1252,11 @@ ModelPreview build(Context& ctx, const CharacterManifest& manifest, const Assemb
                 auto [over_face, rest] = split_face(region, *set);
                 // Its own rects are the hair's alone: replaced, alpha and all, so the strands' gaps cut (Over
                 // kept the larger alpha, and the rect was already opaque: the Mad Prince's mohawk drew as cards).
-                blit(diffuse, detail::to_image(baked->base), rest, baked->scale, BlitMode::Replace);
-                blit(diffuse, with_mask_alpha(detail::to_image(baked->base), detail::to_image(hair_cut)), over_face,
-                     baked->scale, mode);
+                paint(detail::to_image(baked->base), rest, baked->scale, BlitMode::Replace);
+                paint(with_mask_alpha(detail::to_image(baked->base), detail::to_image(hair_cut)), over_face,
+                      baked->scale, mode);
             } else {
-                blit(diffuse, detail::to_image(baked->base), region, baked->scale, mode);
+                paint(detail::to_image(baked->base), region, baked->scale, mode);
             }
             // 2026-11-02: the eye colour on a face that is not a sylvari's (whose cut mask is the iris; a human
             // face's is a shine map): the atlas texels its eye meshes ("eye_container") sample take the eye colour
@@ -930,13 +1287,42 @@ ModelPreview build(Context& ctx, const CharacterManifest& manifest, const Assemb
             }
             if (baked->normal && mode == BlitMode::Replace)
                 blit(normal, detail::to_image(*baked->normal), region, baked->normal_scale);
-            if (!over_region.rects.empty())
-                blit(diffuse, detail::to_image(baked->base), over_region, baked->scale, BlitMode::Over);
+            // 2026-12-22: a character's face stays bare; the paint a helm puts on it is an NPC's
+            // look. What the piece's own meshes read there stays: no skin of theirs, that is the face's too.
+            const ImageRgba before = face_rects.empty() ? ImageRgba{} : diffuse;
+            const std::optional<ImageRgba> game_before = face_rects.empty() ? std::nullopt : game_diffuse;
+            // On the first page, where the body reads its skin, that face paint has no piece's mesh to serve.
+            const auto off_the_face = [&](AtlasRegion r) {
+                std::erase_if(r.rects, [&](const composite::BlitRect& b) { return has_rect(face_rects, b); });
+                return r;
+            };
+            if (!over_region.rects.empty()) {
+                const ImageRgba base = detail::to_image(baked->base);
+                paint(base, over_region, baked->scale, BlitMode::Cutout);
+                skin_on_first_page(base, off_the_face(over_region), baked->scale, part.fd->blit_set, BlitMode::Cutout);
+            }
             if (!skin_region.rects.empty() && part.fd->mask_cut) {
                 ModelTextureCPU cut;
-                if (decode_texture_full(ctx.dat, part.fd->mask_cut, cut) && cut.width > 0)
-                    blit(diffuse, with_mask_alpha(detail::to_image(baked->base), detail::to_image(cut)), skin_region,
-                         baked->scale, BlitMode::Over);
+                if (decode_texture_full(ctx.dat, part.fd->mask_cut, cut) && cut.width > 0) {
+                    const ImageRgba masked = with_mask_alpha(detail::to_image(baked->base), detail::to_image(cut));
+                    paint(masked, skin_region, baked->scale, BlitMode::Over);
+                    skin_on_first_page(masked, off_the_face(skin_region), baked->scale, part.fd->blit_set, BlitMode::Over);
+                }
+            }
+            if (!face_rects.empty()) {
+                ModelPreview own;
+                own.materials = model->materials;
+                for (const ModelMeshCPU& mesh : model->meshes)   // a flame reads no atlas, whatever its UVs say
+                    if (mesh.materialIndex < own.materials.size() && own.materials[mesh.materialIndex].atlasDiffuseUv >= 0 &&
+                        !skin_files().count(own.materials[mesh.materialIndex].materialFile))
+                        own.meshes.push_back(mesh);
+                const std::vector<uint8_t> used = detail::uv_coverage(own, kAtlas, kAtlas, false, true);
+                for_region({face_rects, 0, 0}, kAtlas, kAtlas, [&](size_t i) {
+                    if (used[i / 4]) return;
+                    std::copy_n(&before.px[i], 4, &diffuse.px[i]);
+                    if (game_diffuse) std::copy_n(&game_before->px[i], 4, &game_diffuse->px[i]);
+                    if (!painted_before.empty()) painted_by[i / 4] = painted_before[i / 4];
+                });
             }
             // Glow masks, from the region's top-left. A skin pattern's mask
             // covers the part's texture footprint; a sylvari's own glow mask
@@ -1016,7 +1402,10 @@ ModelPreview build(Context& ctx, const CharacterManifest& manifest, const Assemb
         }
 
         if (!part.keep_mesh) {
-            if (sel.body_meshes) report(part.name, "hidden", part.hidden_reason, part.fd->mesh_base);
+            if (sel.body_meshes) {
+                report(part.name, "hidden", part.hidden_reason, part.fd->mesh_base);
+                rep.parts.back().covered_by = part.covered_by;
+            }
             continue;
         }
         if (!in_atlas) {
@@ -1028,6 +1417,7 @@ ModelPreview build(Context& ctx, const CharacterManifest& manifest, const Assemb
                 mat.normalTex = n;
                 mat.extraTextures.clear();
             }
+            point_at_atlas(*model, 0, d, n);
         } else {
             for (ModelMeshCPU& mesh : model->meshes) {
                 if (!beard && own_texture(*model, mesh)) continue;   // its own texture's UVs, not the atlas's
@@ -1040,18 +1430,37 @@ ModelPreview build(Context& ctx, const CharacterManifest& manifest, const Assemb
         if (part.scalp_only) {
             std::vector<ModelMeshCPU> scalp;
             for (ModelMeshCPU& mesh : model->meshes)
-                if (detail::is_skin_mesh(*model, mesh)) scalp.push_back(std::move(mesh));
+                if (is_scalp_mesh(*model, mesh, skin_files(), face_of_set)) scalp.push_back(std::move(mesh));
             model->meshes = std::move(scalp);
         }
+        if (part.piece && in_atlas)
+            for (size_t i = 0; i < samples.size(); ++i)
+                if (samples[i]) sampled_by[i] = static_cast<uint8_t>(part.fd->blit_set + 1);
         const size_t first = merge_into(out, *model);
+        if (part.uv_discard) {
+            // Under armor: all there, on its UV1 tile, and the view discards it.
+            for (size_t mi = first; mi < out.meshes.size(); ++mi) {
+                out.meshes[mi].meshName = part.undergarment ? "Undergarments" : "Body";
+                out.meshes[mi].uvDiscarded = true;
+                (in_atlas && !own_texture(out, out.meshes[mi]) ? covered_meshes : own_meshes).push_back(mi);
+            }
+            vrchat_body_part(out, first, part.name);
+            // What each kept mesh is, for the .glb's node extras: the part, the slot over it, its UV1 tile.
+            std::vector<std::string> by = part.covered_by;
+            if (by.empty() && part.hidden_reason.rfind("under the ", 0) == 0) by = {part.hidden_reason.substr(10)};
+            for (size_t mi = first; mi < out.meshes.size(); ++mi)
+                out.meshes[mi].partNote = MeshPartNote{part.name, joined(by), "", uv_discard_tile(part.name)};
+            report(part.name, "hidden", part.hidden_reason + " (mesh kept, UV discard)", part.fd->mesh_base);
+            rep.parts.back().covered_by = by;
+            continue;
+        }
         // 2026-11-02: a piece's meshes on materials of their own stay apart (the Lunatic Boatmaster's flame
         // leggings: "Armor" and "Glow" sample the atlas, "Flame" its own texture with a perturb): own-textured ones
         // keep their material, "Glow" ones take the glowing atlas material, the rest the atlas.
-        if (in_atlas)
-            for (size_t mi = first; mi < out.meshes.size(); ++mi) {
-                if (!beard && own_texture(out, out.meshes[mi])) continue;
-                (!beard && glow_material(out, out.meshes[mi]) ? glow_meshes : atlas_meshes).push_back(mi);
-            }
+        for (size_t mi = first; mi < out.meshes.size(); ++mi) {
+            const bool own = !in_atlas || (!beard && own_texture(out, out.meshes[mi]));
+            (own ? own_meshes : !beard && glow_material(out, out.meshes[mi]) ? glow_meshes : atlas_meshes).push_back(mi);
+        }
         // Which avatar piece these meshes belong to: the bare body and head,
         // the hair, or the armor slot (vrchat merges per piece).
         const std::string group = part.piece          ? part.piece->slot
@@ -1063,53 +1472,198 @@ ModelPreview build(Context& ctx, const CharacterManifest& manifest, const Assemb
             out.meshes[mi].meshName = group;
             if (sel.marked && part.name == sel.mark) sel.marked->push_back(mi);
         }
-        if (opt.vrchat) vrchat_body_part(out, first, part.name, sel.worn);
+        if (opt.vrchat) vrchat_body_part(out, first, part.name);
+        if (sel.named_body_parts && !part.piece) {
+            name_body_part(out, first, part.name, part.covered_by, is_scalp);
+            for (size_t mi = first; mi < out.meshes.size(); ++mi)
+                if (!out.meshes[mi].partNote->coveredBy.empty()) bare_covered.insert(mi);
+            if (!part.covered_by.empty())
+                workflow = "whole in the file; in game it is under the " + joined(part.covered_by);
+        }
         report(part.name, "used", part.scalp_only ? "scalp only, strands under the Helm" : workflow, part.fd->mesh_base);
+        rep.parts.back().covered_by = part.covered_by;
     }
 
-    // One material for everything that samples the atlas.
-    if (atlas_meshes.empty() && !glow_meshes.empty()) atlas_meshes.swap(glow_meshes);
-    if (!atlas_meshes.empty()) {
+    // One material per atlas page for everything that samples it.
+    use_page(0);
+    swap_page(pages[0]);  // every page in `pages` now
+    std::vector<size_t> on_atlas;
+    for (AtlasPage& p : pages) {
+        if (p.atlas_meshes.empty() && !p.glow_meshes.empty()) p.atlas_meshes.swap(p.glow_meshes);
+        on_atlas.insert(on_atlas.end(), p.atlas_meshes.begin(), p.atlas_meshes.end());
+        on_atlas.insert(on_atlas.end(), p.glow_meshes.begin(), p.glow_meshes.end());
+    }
+    // One normal where separate meshes meet (face, ears, scalp, the coat's neck): the light broke at the jaw
+    // and in front of the ears (weld.h).
+    // Meshes under armor have no say in what is in view: that welds as in game, then the bare body on its own.
+    std::vector<size_t> in_view, bare_in_view, bare_on_atlas;
+    for (size_t mi : on_atlas) {
+        const bool covered = bare_covered.count(mi) != 0;
+        if (!covered) in_view.push_back(mi);
+        if (!out.meshes[mi].partNote) continue;
+        bare_on_atlas.push_back(mi);
+        if (!covered) bare_in_view.push_back(mi);
+    }
+    if (!in_view.empty()) weld_normals(out, in_view);
+    if (!bare_covered.empty()) {
+        std::vector<std::vector<GVertex>> keep;
+        for (size_t mi : bare_in_view) keep.push_back(out.meshes[mi].vertices);
+        weld_normals(out, bare_on_atlas);
+        for (size_t i = 0; i < bare_in_view.size(); ++i) out.meshes[bare_in_view[i]].vertices = std::move(keep[i]);
+    }
+    // Trims on a grey or white texture of their own take their colour from a point of their page's atlas.
+    // Only for the meshes that keep their own material: the others get the atlas's below.
+    auto bake_trims = [&](const AtlasPage& p, const ModelTextureCPU& atlas) {
+        std::set<uint32_t> own;
+        for (size_t mi : p.own_meshes) own.insert(out.meshes[mi].materialIndex);
+        const ModelTextureCPU from = atlas;  // `atlas` can be one of out.textures, which grows
+        // A bare part of its own name takes the colour the body has without armor; not skin in view that keeps
+        // the armor's paint (painted_skin).
+        ModelTextureCPU body;
+        std::set<uint32_t> bare;
+        if (body_diffuse && sel.named_body_parts)
+            for (size_t mi : p.own_meshes)
+                if (const auto& note = out.meshes[mi].partNote; note && !(sel.painted_skin && note->coveredBy.empty()))
+                    bare.insert(out.meshes[mi].materialIndex);
+        if (!bare.empty()) {
+            body.width = body.height = kAtlas;
+            body.rgba = body_diffuse->px;
+        }
+        for (uint32_t i : own)
+            if (i < out.materials.size() && out.materials[i].atlasDiffuseUv >= 0)
+                detail::bake_dyedot(out, out.materials[i], bare.count(i) ? body : from);
+    };
+    // Which materials the extra pages' meshes have: the game's shaders of those read their page, not the first.
+    std::map<uint32_t, size_t> page_of;
+    for (size_t pi = 1; pi < pages.size(); ++pi)
+        for (const std::vector<size_t>* list : {&pages[pi].atlas_meshes, &pages[pi].glow_meshes, &pages[pi].own_meshes})
+            for (size_t mi : *list) page_of[out.meshes[mi].materialIndex] = pi;
+    size_t extra_pages = 0, lit_copies = 0;
+    for (size_t pi = 0; pi < pages.size(); ++pi) {
+        AtlasPage& p = pages[pi];
+        if (p.atlas_meshes.empty()) {  // no mesh samples it; a trim can still take its colour there
+            if (pi && !p.own_meshes.empty()) {
+                ModelTextureCPU atlas;
+                atlas.width = atlas.height = kAtlas;
+                atlas.rgba = p.diffuse.px;
+                bake_trims(p, atlas);
+                if (p.game_diffuse) {
+                    const int shown = detail::add_texture(out, *p.game_diffuse, 0, false);
+                    point_at_atlas(out, 0, shown, detail::add_texture(out, p.normal, 0, true), page_of, pi);
+                }
+            }
+            continue;
+        }
+        if (pi) ++extra_pages;
+        const std::string suffix = pi ? std::to_string(pi + 1) : std::string();
         // 2026-11-02: seams sealed: texels no mesh samples take their sampled neighbours' colour and alpha, so
         // filtering and mipmaps at a mesh's edge read its own (the Mad Prince's ears had orange fringes from the
         // coat beside them and see-through gaps from cut-away texels).
-        // One normal where separate meshes meet (face, ears, scalp, the coat's neck): the light broke at the jaw
-        // and in front of the ears (weld.h).
-        std::vector<size_t> on_atlas = atlas_meshes;
-        on_atlas.insert(on_atlas.end(), glow_meshes.begin(), glow_meshes.end());
-        weld_normals(out, on_atlas);
+        if (p.game_diffuse)  // the colours as painted (the eyes' too), before the seams are sealed
+            for (size_t i = 0; i < p.diffuse.px.size(); i += 4) std::copy_n(&p.diffuse.px[i], 3, &p.game_diffuse->px[i]);
         if (!sel.preview) {
             ModelPreview sampled;
-            for (size_t mi : on_atlas) sampled.meshes.push_back(out.meshes[mi]);
+            for (size_t mi : p.atlas_meshes)  // what is covered has its own atlas, when there is one
+                if (!body_atlas || !bare_covered.count(mi)) sampled.meshes.push_back(out.meshes[mi]);
+            for (size_t mi : p.glow_meshes) sampled.meshes.push_back(out.meshes[mi]);
             const std::vector<uint8_t> used = detail::uv_coverage(sampled, kAtlas, kAtlas, true);
-            seal_seams(diffuse, used, 8);
-            seal_seams(normal, used, 8);
+            seal_seams(p.diffuse, used, 8);
+            seal_seams(p.normal, used, 8);
         }
-        int d = detail::add_texture(out, diffuse, 0, false);
-        int n = sel.preview ? -1 : detail::add_texture(out, normal, 0, true);
+        int d = detail::add_texture(out, p.diffuse, 0, false);
+        int n = sel.preview ? -1 : detail::add_texture(out, p.normal, 0, true);
         ModelMaterialCPU mat;
         mat.index = static_cast<uint32_t>(out.materials.size());
-        mat.materialName = "CharacterAtlas";
+        mat.materialName = "CharacterAtlas" + suffix;
         mat.diffuseTex = d;
         mat.normalTex = n;
-        if (any_glow) mat.emissiveTex = detail::add_texture(out, emissive, 0, false);
-        if (any_armor && !sel.preview) mat.metalRoughTex = detail::add_texture(out, metal_rough, 0, false);
-        if (detail_map && !sel.preview)
-            mat.extraTextures.push_back({detail::add_texture(out, *detail_map, 0, false), 0, 0, "decal"});
+        if (p.any_glow) mat.emissiveTex = detail::add_texture(out, p.emissive, 0, false);
+        if (p.any_armor && !sel.preview) mat.metalRoughTex = detail::add_texture(out, p.metal_rough, 0, false);
+        if (p.detail_map && !sel.preview)
+            mat.extraTextures.push_back({detail::add_texture(out, *p.detail_map, 0, false), 0, 0, "decal"});
         out.materials.push_back(mat);
-        for (size_t mi : atlas_meshes) out.meshes[mi].materialIndex = mat.index;
-        if (!glow_meshes.empty()) {   // the glowing armour regions: lit by the atlas itself
+        // Onto that material; or, for Shader mode, its textures onto the mesh's own (the game's shaders go by it).
+        auto dress = [&](size_t mi, const ModelMaterialCPU& with) {
+            const uint32_t own = out.meshes[mi].materialIndex;
+            if (!opt.game_materials || own >= out.materials.size()) {
+                out.meshes[mi].materialIndex = with.index;
+                return;
+            }
+            ModelMaterialCPU m = with;
+            const ModelMaterialCPU& was = out.materials[own];
+            m.index = was.index;
+            m.materialName = was.materialName;
+            m.materialId = was.materialId;
+            m.texTransforms = was.texTransforms;
+            out.materials[own] = std::move(m);
+        };
+        bake_trims(p, out.textures[static_cast<size_t>(d)]);
+        // A mesh whose material lights parts of it (the jackal boots' blue and purple) keeps those layers over the
+        // atlas's colour: a copy of the atlas material for each such material.
+        std::map<uint32_t, uint32_t> lit;
+        for (size_t mi : p.atlas_meshes) {
+            uint32_t& use = out.meshes[mi].materialIndex;
+            const uint32_t own = use;
+            if (opt.game_materials || own >= mat.index) {
+                dress(mi, mat);
+                continue;
+            }
+            use = mat.index;
+            if (const auto it = lit.find(own); it != lit.end()) {
+                use = it->second;
+                continue;
+            }
+            ModelMaterialCPU copy = mat;
+            for (const auto& ex : out.materials[own].extraTextures)
+                if (ex.role.rfind("glow", 0) == 0) copy.extraTextures.push_back(ex);
+            if (copy.extraTextures.size() > mat.extraTextures.size()) {
+                copy.index = static_cast<uint32_t>(out.materials.size());
+                copy.materialName = "CharacterAtlasGlow" + std::to_string(pages.size() + ++lit_copies);
+                use = copy.index;
+                out.materials.push_back(std::move(copy));
+            }
+            lit[own] = use;
+        }
+        if (pi == 0)  // the bare parts are painted before any armor: all on the first page
+            for (size_t mi : covered_meshes) dress(mi, mat);
+        if (p.game_diffuse) point_at_atlas(out, 0, detail::add_texture(out, *p.game_diffuse, 0, false), n, page_of, pi);
+        if (!p.glow_meshes.empty()) {   // the glowing armour regions: lit by the atlas itself
             ModelMaterialCPU glow = mat;
             glow.index = static_cast<uint32_t>(out.materials.size());
-            glow.materialName = "CharacterAtlasGlow";
+            glow.materialName = "CharacterAtlasGlow" + suffix;
             glow.emissiveTex = d;
             out.materials.push_back(glow);
-            for (size_t mi : glow_meshes) out.meshes[mi].materialIndex = glow.index;
+            for (size_t mi : p.glow_meshes) dress(mi, glow);
         }
-        if (body_atlas) {  // Body and Hair on the pre-armor atlas
+        if (body_atlas && pi == 0) {  // Body and Hair on the pre-armor atlas (they are all on the first page)
             if (!body_diffuse) {
-                body_diffuse = diffuse;
-                body_normal = normal;
+                body_diffuse = p.diffuse;
+                body_normal = p.normal;
+            }
+            std::set<size_t> keep_paint;  // painted_skin: stays on this page's material
+            if (sel.named_body_parts) {
+                // Skin in view that armor paints in game (a helm's face paint): the same UVs on this page's material.
+                for (size_t mi : p.atlas_meshes) {
+                    std::optional<MeshPartNote>& note = out.meshes[mi].partNote;
+                    if (!note || !note->coveredBy.empty() || out.meshes[mi].meshName == "Hair") continue;
+                    ModelPreview one;
+                    one.meshes.push_back(out.meshes[mi]);
+                    const std::vector<uint8_t> on = detail::uv_coverage(one, kAtlas, kAtlas, true);
+                    size_t all = 0, painted = 0;
+                    for (size_t i = 0; i < on.size(); ++i)
+                        if (on[i]) {
+                            ++all;
+                            painted += !std::equal(&p.diffuse.px[i * 4], &p.diffuse.px[i * 4] + 3, &body_diffuse->px[i * 4]);
+                        }
+                    if (painted * 100 <= all) continue;
+                    if (sel.painted_skin) keep_paint.insert(mi);
+                    else note->paintedMaterial = out.materials[out.meshes[mi].materialIndex].materialName;
+                }
+                ModelPreview sampled;
+                for (size_t mi : bare_on_atlas) sampled.meshes.push_back(out.meshes[mi]);
+                const std::vector<uint8_t> used = detail::uv_coverage(sampled, kAtlas, kAtlas, true);
+                seal_seams(*body_diffuse, used, 8);
+                seal_seams(*body_normal, used, 8);
             }
             ModelMaterialCPU body = mat;
             body.metalRoughTex = -1;  // bare skin and hair
@@ -1121,31 +1675,63 @@ ModelPreview build(Context& ctx, const CharacterManifest& manifest, const Assemb
             if (body_emissive && body_glow) body.emissiveTex = detail::add_texture(out, *body_emissive, 0, false);
             else if (!body_glow && body_emissive) body.emissiveTex = -1;
             out.materials.push_back(body);
-            for (size_t mi : atlas_meshes)
-                if (out.meshes[mi].meshName == "Body" || out.meshes[mi].meshName == "Hair" ||
-                    out.meshes[mi].meshName == "Beard" || out.meshes[mi].meshName == "Undergarments")
-                    out.meshes[mi].materialIndex = body.index;
+            std::map<uint32_t, uint32_t> lit_body;  // a lit copy of the page's material -> the body's own
+            for (size_t mi : p.atlas_meshes) {
+                if (keep_paint.count(mi) ||
+                    !(out.meshes[mi].partNote || out.meshes[mi].meshName == "Body" || out.meshes[mi].meshName == "Hair" ||
+                      out.meshes[mi].meshName == "Beard" || out.meshes[mi].meshName == "Undergarments"))
+                    continue;
+                uint32_t& use = out.meshes[mi].materialIndex;
+                const auto [it, fresh] = lit_body.try_emplace(use, body.index);
+                if (fresh && sel.named_body_parts) {
+                    ModelMaterialCPU copy = body;  // the layers that light parts of it stay
+                    for (const auto& ex : out.materials[use].extraTextures)
+                        if (ex.role.rfind("glow", 0) == 0) copy.extraTextures.push_back(ex);
+                    if (!copy.extraTextures.empty()) {
+                        copy.index = static_cast<uint32_t>(out.materials.size());
+                        copy.materialName = "BodyAtlasGlow" + std::to_string(copy.index);
+                        it->second = copy.index;
+                        out.materials.push_back(std::move(copy));
+                    }
+                }
+                use = it->second;
+            }
         }
+    }
+    if (extra_pages) {  // Q35: warn once per cause
+        const std::string w = "Armor pieces laid out on different atlas layouts sample the same atlas texels; " +
+                              std::to_string(extra_pages) + " extra atlas page" + (extra_pages > 1 ? "s" : "") +
+                              " (CharacterAtlas2" + (extra_pages > 1 ? ", ..." : "") +
+                              ") keep each piece's own texture.";
+        if (std::find(rep.warnings.begin(), rep.warnings.end(), w) == rep.warnings.end()) rep.warnings.push_back(w);
     }
 
     // ---- back item: merges onto the skeleton by joint name ------------------------
     if (sel.back) {
         if (const ManifestPiece* back = find_slot(manifest, "Backpack"); back && !back->file_ids.empty()) {
-            std::optional<ModelPreview> m = detail::load_model(ctx.dat, back->file_ids[0]);
+            // Its model for this race and sex, by the skin's tags (measured 2026-12-22,
+            // docs/research/gw2-armor-skins-and-dyes.md "Back items").
+            uint32_t back_file = 0;
+            std::optional<ModelPreview> m = detail::load_piece_model(*back, ctx.race_key, back_file,
+                                                                     [&](uint32_t id) { return ctx.load(id); });
+            if (m) apply_manifest_dyes(*m, back->dyes);
             if (m && !m->joints.empty()) {
+                note_guessed_cloth(rep, "Backpack", *m);
                 // Its own rig hung from the shared root (Mawdrey, wings, ...) goes
                 // onto the back holster; one skinned to body bones (capes) merges
                 // by name.
                 const size_t back_first = out.meshes.size();
                 if (back_is_self_rigged(*m, out) && attach_skinned(out, *m, kBackStow.weapon, kBackStow.body)) {
-                    report("Backpack", "used", std::string("on ") + kBackStow.body, back->file_ids[0]);
+                    report("Backpack", "used", std::string("on ") + kBackStow.body, back_file);
                 } else {
-                    merge_into(out, *m);
-                    report("Backpack", "used", "", back->file_ids[0]);
+                    // A cape made for another race (its skin names none for this one): onto this back.
+                    if (is_cape(*m)) merge_aligned(out, *m, kBackStow.body);
+                    else merge_into(out, *m);
+                    report("Backpack", "used", "", back_file);
                 }
                 for (size_t mi = back_first; mi < out.meshes.size(); ++mi) out.meshes[mi].meshName = "Backpack";
             } else {
-                report("Backpack", "dropped", "model failed to load", back->file_ids[0]);
+                report("Backpack", "dropped", "model failed to load", back_file);
             }
         }
     }
@@ -1197,12 +1783,20 @@ bool write_glb(ModelPreview model, const std::string& path, const AssemblyOption
     return ok;
 }
 
-std::set<std::string> worn_slots(Context& ctx, const CharacterManifest& m) {
-    std::set<std::string> worn;
+std::map<std::string, std::string> worn_slots(Context& ctx, const CharacterManifest& m) {
+    std::map<std::string, std::string> worn;
+    std::vector<std::pair<std::string, uint32_t>> hides;
     for (const ManifestPiece& p : m.pieces)
-        if (is_armor(p) && !aquatic(p.slot) && p.status != character::PieceStatus::NoSkin && p.skin_token &&
-            ctx.entry(p.skin_token))
-            worn.insert(p.slot);
+        if (is_armor(p) && !aquatic(p.slot) && p.status != character::PieceStatus::NoSkin && p.skin_token)
+            if (const composite::CompositeFileData* fd = ctx.entry(p.skin_token)) {
+                worn.emplace(p.slot, p.slot);
+                hides.emplace_back(p.slot, fd->hide_flags);
+            }
+    // A bare part a piece's hideFlags name is under that piece, whatever its slot.
+    static const char* const kParts[4] = {"Coat", "Boots", "Gloves", "Leggings"};   // the flags' order: chest, feet, hands, legs
+    for (const auto& [slot, flags] : hides)
+        for (int k = 0; k < 4; ++k)
+            if (flags & (kHideFlagChest << k)) worn.emplace(kParts[k], slot);
     return worn;
 }
 
@@ -1277,6 +1871,14 @@ bool render_character_glb(ModelPreview model, const std::string& path, const Ass
     return export_character(std::move(model), path, opt, error, &out, nullptr);
 }
 
+std::string slot_over(const std::string& part) {
+    static const std::map<std::string, std::string> kSlotOver = {
+        {"body chest", "Coat"}, {"body feet", "Boots"}, {"body hands", "Gloves"}, {"body legs", "Leggings"},
+        {"undergarment top", "Coat"}, {"undergarment bottom", "Leggings"}};
+    const auto it = kSlotOver.find(part);
+    return it == kSlotOver.end() ? std::string() : it->second;
+}
+
 std::string clip_bind_warning(const std::vector<std::string>& changes) {
     if (changes.empty()) return {};
     std::string what;
@@ -1287,6 +1889,15 @@ std::string clip_bind_warning(const std::vector<std::string>& changes) {
 
 CombinedPolicy combined_policy(const AssemblyOptions& opt) {
     CombinedPolicy p;
+    // On show (keep_covered_body, game_materials) it is the in-game look; a file holds the whole body, to edit and toggle.
+    const bool in_game_look = opt.hide_covered_body || opt.keep_covered_body || opt.game_materials;
+    if (!opt.vrchat && !opt.research && !in_game_look) {
+        p.hide_body_under_armor = false;
+        p.hair_under_helm_scalp_only = false;
+        p.pre_armor_body_atlas = true;
+        p.named_body_parts = true;
+        p.painted_skin = opt.painted_skin;
+    }
     if (opt.vrchat || opt.research) {  // the whole body and hair: armor toggles in-game, so nothing is cut
         p.hide_body_under_armor = false;
         p.hair_under_helm_scalp_only = false;
@@ -1474,6 +2085,9 @@ Selection combined_selection(Context& ctx, const CharacterManifest& manifest, co
     sel.drop_shared_holster = policy.drop_shared_holster;
     sel.hide_body_under_armor = policy.hide_body_under_armor;
     sel.hair_under_helm_scalp_only = policy.hair_under_helm_scalp_only;
+    sel.pre_armor_body_atlas = policy.pre_armor_body_atlas;
+    sel.named_body_parts = policy.named_body_parts;
+    sel.painted_skin = policy.painted_skin;
     return sel;
 }
 

@@ -102,6 +102,7 @@ double ms_since(std::chrono::steady_clock::time_point t) {
 
 CM_TEST(shell_composite_dat, the_composite_reads_and_every_view_builds) {
     Gw2Dat& dat = shared_dat();
+    CHECK(gw2::ensure_template());
     TestIndex index(dat);
     const std::vector<uint32_t> bases = db::packfiles_with_chunk("comp", 19);
     std::printf("[composite] %zu packfile(s) with a comp v19 chunk\n", bases.size());
@@ -141,7 +142,7 @@ CM_TEST(shell_composite_dat, the_composite_reads_and_every_view_builds) {
                     atlases[i].facts.c_str(), atlases[i].rects.size(), slotted);
         CHECK_EQ(atlases[i].rects.size(), comp.blit_sets[i].rects.size());
         // Every set's rectIndex reads as an offset table over all its rects (the
-        // UNPROVEN reading the overview shows): a revision where it does not is news.
+        // reading the overview shows as slot names): a revision where it does not is news.
         CHECK_EQ(slotted, comp.blit_sets[i].rects.size());
     }
 

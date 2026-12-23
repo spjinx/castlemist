@@ -14,34 +14,48 @@
 
 import { ListView, AboutSlint } from "std-widgets.slint";
 import { Theme, Glyph } from "theme.slint";
-import { ScrollThumb, Badge, IconButton, TextButton, Chip, SearchBox, Splitter, ProgressBar } from "widgets.slint";
+import { ScrollThumb, Badge, IconButton, TextButton, Chip, SearchBox, Splitter, ProgressBar, ExportStrip, ExportJobRow } from "widgets.slint";
 import { ControlItem, InfoSection, StatTile, LegendRow, Ctl, VGlyph, ToolButton, ModelToolbar, AnimationStrip, InspectPanel, ImageToolbar, MediaBar, MapView, InfoInspector } from "viewer.slint";
-export { ControlItem, InfoSection, InfoRow, StatTile, LegendRow, Ctl } from "viewer.slint";
+export { ControlItem, InfoSection, InfoRow, StatTile, LegendRow, Ctl, ModelFactsView, ModelShareItem, ModelPartsView, ModelPartItem, ModelShapesView, ModelShapeItem, ModelPlayView } from "viewer.slint";
 import { AnimView, AnimToolbar, AnimTimeline, AnimCard, AnimSide } from "anim.slint";
 export { AnimView, AnimClipItem, AnimMarkerItem, AnimEventItem, AnimNodeItem } from "anim.slint";
+import { CategoryIcons } from "category_icons.slint";
 import { ImageViews, ImageViewer } from "image_view.slint";
 export { ImageViews, ImageFrame } from "image_view.slint";
+import { TextPackView, TextPackViewer } from "textpack.slint";
+export { TextPackView, PackLine } from "textpack.slint";
 import { TextViews, TextViewer } from "text_view.slint";
-export { TextViews, TextState, TextRow, TextRun } from "text_view.slint";
+export { TextViews, TextState, TextRow, TextRun, TextMark, TextFind } from "text_view.slint";
 import { AudioView, AudioDocCard } from "audio.slint";
 export { AudioView, AudioTabItem, AudioBankItem, AudioSoundItem, AudioRowItem } from "audio.slint";
 import { AnimDocsView, AnimDocCard } from "anim_docs.slint";
 export { AnimDocsView, AnimDocListItem, AnimDocSegment, AnimDocMarker, AnimDocStep, AnimDocChip, AnimDocChipLine, AnimDocVariant,
-         AnimDocEmoteRow, AnimDocBoneRow } from "anim_docs.slint";
+         AnimDocEmoteRow, AnimDocBoneRow, AnimDocBoneEdit, AnimDocBoneValue } from "anim_docs.slint";
+import { ContentCard } from "content.slint";
+export { ContentView, ContentTypeItem, ContentObjectItem, ContentFieldItem } from "content.slint";
 import { PortalCard, ContentXmlCard } from "portal.slint";
 export { PortalView, PortalMapItem, PortalStartItem, PortalModelItem, PortalRedirectItem, PortalKindItem } from "portal.slint";
+import { ObjectTreeCard } from "content_tree.slint";
+export { ObjectTree, ObjectTreeRow, ObjectTreeField, ObjectTreeFile } from "content_tree.slint";
 import { CineView, CineCard } from "cinematic.slint";
 export { CineView, CineTabItem, CineTickItem, CineGroupItem, CineTrackItem, CineLineItem, CineResourceItem } from "cinematic.slint";
 import { CompositeDocCard } from "composite.slint";
 export { CompositeView, CompositeCell, CompositeSection, CompositeRectItem, CompositeAtlasItem, CompositeRaceItem, CompositePartItem, CompositeVariantItem } from "composite.slint";
 import { WebView, WebDocCard } from "web.slint";
 export { WebView, WebChipItem, WebRowItem, WebFactItem, WebSectionItem } from "web.slint";
+import { FontView, FontDocCard } from "font.slint";
+export { FontView, FontSampleItem, FontTableItem, FontSlotItem } from "font.slint";
 import { AmatView, AmatDocCard } from "amat_view.slint";
 export { AmatView, AmatFactItem, AmatChipItem, AmatVsItem, AmatTreeItem, AmatShaderItem, AmatInfoItem } from "amat_view.slint";
+import { ModelCollisionBar } from "model_collision.slint";
+export { ModelCollisionView } from "model_collision.slint";
+import { MapListCard, CollisionCard } from "tables.slint";
+export { TablesView, MapTypeItem, MapRowItem, CollisionRowItem } from "tables.slint";
 import { Cli, CliBar, CliReference, CliForm, CliOutput } from "cli.slint";
 export { Cli, CliMatch, CliGroup, CliFlagRow, CliCard, CliHook, CliField, CliRun, CliOutRow } from "cli.slint";
 
 export { Theme }
+export { ExportJobRow }
 // The shell's own dialogs: windows of their own (src/shell/shell_dialogs.cpp).
 export { SetupDialog, DataStatusDialog, ChatLinkDialog, DlgControl, DlgStep, DlgLocation, DlgRow, DlgPrompt, DlgPromptButton } from "dialogs.slint";
 // The shell's own popups: windows of their own (src/shell/shell_popups.cpp).
@@ -70,6 +84,7 @@ export struct TreeNode {
     expanded: bool,
     shown: bool,        // false while its group is collapsed (height animates to 0)
     cat: int,
+    icon: int,          // CategoryIcons.all
 }
 
 export struct FilterChip {
@@ -267,14 +282,15 @@ component TreeRow inherits Rectangle {
                     clicked => { root.toggle(); }
                 }
             }
-            if root.node.depth == 0 : Rectangle {
-                width: 8px;
-                Rectangle {
+            Rectangle {
+                width: 16px;
+                Image {
                     y: (parent.height - self.height) / 2;
-                    width: 8px;
-                    height: 8px;
-                    border-radius: 4px;
-                    background: Theme.cat-color(root.node.cat);
+                    width: 16px;
+                    height: 16px;
+                    source: CategoryIcons.all[root.node.icon];
+                    // Thin lines: a darker tone on the light panel, or they fade into it.
+                    colorize: Theme.dark ? Theme.cat-color(root.node.cat) : Theme.cat-color(root.node.cat).darker(50%);
                 }
             }
             Text {
@@ -410,7 +426,9 @@ component FileList inherits Rectangle {
     // sizes), never from this layout, which it sizes.
     in property <length> outer-width;
     property <length> type-w: clamp(root.outer-width - root.id-w - root.size-w - 10px - root.name-min, 96px, 176px);
-    property <length> size-w: 88px;
+    // A narrow list has no Size column (the preview says the size): the name needs the room.
+    property <bool> size-shown: root.outer-width >= 380px;
+    property <length> size-w: root.size-shown ? 88px : 0px;
     out property <length> name-min: 180px;
     out property <length> name-w: root.outer-width - root.id-w - root.type-w - root.size-w - 10px;
     property <int> page: max(1, floor(list.visible-height / Theme.row-h) - 1);
@@ -445,7 +463,7 @@ component FileList inherits Rectangle {
                 HeaderCell { horizontal-stretch: 1; label: "Name"; active: root.sort-column == 0; ascending: root.sort-ascending; clicked => { root.sort-by(0); } }
                 HeaderCell { width: root.id-w; label: "Base ID"; right: true; active: root.sort-column == 1; ascending: root.sort-ascending; clicked => { root.sort-by(1); } }
                 HeaderCell { width: root.type-w; label: "Type"; active: root.sort-column == 2; ascending: root.sort-ascending; clicked => { root.sort-by(2); } }
-                HeaderCell { width: root.size-w; label: "Size"; right: true; active: root.sort-column == 3; ascending: root.sort-ascending; clicked => { root.sort-by(3); } }
+                if root.size-shown : HeaderCell { width: root.size-w; label: "Size"; right: true; active: root.sort-column == 3; ascending: root.sort-ascending; clicked => { root.sort-by(3); } }
             }
         }
 
@@ -538,7 +556,7 @@ component FileList inherits Rectangle {
                                     overflow: elide;
                                 }
                             }
-                            Rectangle {
+                            if root.size-shown : Rectangle {
                                 width: root.size-w;
                                 Text {
                                     x: 0;
@@ -627,12 +645,17 @@ component PreviewPane inherits Rectangle {
     // state, the inspector's sections, the image's mips and the map's figures.
     in property <int> kind;   // 0 other, 1 model, 2 image, 3 audio, 4 video, 5 map, 6 animation clips, 7 animation graph,
                               // 20 image (the shell's viewer), 21 text (the shell's viewer)
-                              // 40 voice bank index, 41 sound script (audio.slint)
+                              // 40 voice bank index, 41 sound script, 44 soundbank (audio.slint)
                               // 42 cinematic timeline (cinematic.slint), 43 material (amat_view.slint)
                               // 50 animation sequences, 51 emotes, 52 bone scales (anim_docs.slint)
                               // 53 web browser file (web.slint)
                               // 60 Game Content Portal, 61 content XML (portal.slint)
                               // 62 composite data (composite.slint)
+                              // 63 map list, 64 model collision table (tables.slint)
+                              // 65 game content (content.slint)
+                              // 66 font, font table, glyph file (font.slint)
+                              // 67 a model's collision (model_collision.slint): the native surface under its bar
+                              // 68 object tree (content_tree.slint)
     in property <[ControlItem]> controls;
     in property <[LegendRow]> color-legend;   // the colour-by legend (Inspect panel)
     in property <[InfoSection]> info;
@@ -640,7 +663,7 @@ component PreviewPane inherits Rectangle {
     in property <[StatTile]> map-tiles;
     in property <string> map-summary;
     in-out property <bool> side-open: true;
-    in-out property <int> side-tab: 0;   // 0 Inspect (models), 1 Details
+    in-out property <int> side-tab: 0;   // 0 Inspect (models), 1 Details, 2 Clips (a model with clips of its own)
     callback action(string, length, length);
     callback tab-selected(int);
     callback control-click(int);
@@ -649,28 +672,59 @@ component PreviewPane inherits Rectangle {
     callback info-toggle(int);
     callback info-copy(int);
     callback info-copy-all();
+    callback info-open-file(int);
     // The chrome applies to the Preview tab; Structure, Hex and Raw are classic text.
     property <int> view: root.has-entry && root.tab == 0 ? root.kind : 0;
     // The animation viewers (anim.slint): a clip's host model is the native surface.
     property <bool> anim: root.view == 6 || root.view == 7;
-    property <length> side-w: root.anim ? 360px : 300px;
+    // A model whose own clips can be listed. Another model has no such tab: Inspect shows.
+    property <bool> model-clips: root.view == 1 && AnimView.kind == 3;
+    property <int> tab-on: root.side-tab == 2 && !root.model-clips ? 0 : root.side-tab;
+    // A narrow pane (a 1080 px window) shares its width: the view keeps 180 px, the inspector
+    // takes the rest. root.width is set from outside, so nothing here changes it.
+    property <length> side-full: root.anim ? 360px : 300px;
+    property <bool> tight: root.width < root.side-full + 240px;
+    property <length> side-w: root.tight ? max(240px, root.width - 180px) : root.side-full;
+    // A document's card has no use for 180 px: there a narrow pane starts as all its own. The
+    // inspector's button stays, and opens it there too.
+    property <bool> side-fits: !root.tight || root.view == 1 || root.anim;
+    property <bool> side-asked;   // opened by hand where it does not fit
+    property <bool> side-on: root.side-open && (root.side-fits || root.side-asked);
+    // What the viewer keeps beside the inspector.
+    property <length> room: root.width - (root.side-on ? root.side-w : 0px);
+    public function toggle-side() {
+        if root.side-on {
+            root.side-open = false;
+            root.side-asked = false;
+        } else {
+            root.side-asked = !root.side-fits;
+            root.side-open = true;
+        }
+    }
     // A map shows the shell's card, so the native pane has no room then; nor has an
     // animation without a model to play on.
     // The audio documents (audio.slint) take the whole body as well.
-    property <bool> audio-doc: root.view == 40 || root.view == 41;
+    property <bool> audio-doc: root.view == 40 || root.view == 41 || root.view == 44;
     // So do the animation document cards (anim_docs.slint).
     property <bool> anim-doc: root.view >= 50 && root.view <= 52;
-    property <bool> portal-doc: root.view == 60 || root.view == 61;
+    property <bool> portal-doc: root.view == 60 || root.view == 61 || root.view == 65 || root.view == 68;
     property <bool> cine-doc: root.view == 42;   // the cinematic timeline (cinematic.slint), likewise
     out property <bool> host-shown: root.has-entry && root.view != 5 && root.view != 20 && root.view != 21 && !root.audio-doc &&
                                     !root.anim-doc && !root.portal-doc && !root.cine-doc && root.view != 62 &&
-                                    root.view != 53 && root.view != 43 &&
+                                    root.view != 53 && root.view != 43 && root.view != 63 && root.view != 64 && root.view != 66 &&
                                     (!root.anim || AnimView.has-host);
     // Where the classic viewer surface goes, in window coordinates (logical px).
     out property <length> host-x: host.absolute-position.x;
     out property <length> host-y: host.absolute-position.y;
     out property <length> host-w: host.width;
     out property <length> host-h: host.height;
+    // The emote or bone scale card's 3D view: the card fills `host`'s place (anim_docs.slint,
+    // EmotesView and BoneScalesView).
+    property <bool> bones: root.view == 52;
+    out property <length> emote-x: host.absolute-position.x + (root.bones ? AnimDocsView.bone-view-x(host.width) : AnimDocsView.emote-view-x(host.width));
+    out property <length> emote-y: host.absolute-position.y + (root.bones ? AnimDocsView.bone-view-y() : AnimDocsView.emote-view-y(host.height));
+    out property <length> emote-w: root.bones ? AnimDocsView.bone-view-width(host.width) : AnimDocsView.emote-view-width(host.width);
+    out property <length> emote-h: root.bones ? AnimDocsView.bone-view-height(host.width, host.height) : AnimDocsView.emote-view-height(host.height);
 
     background: Theme.panel;
 
@@ -734,10 +788,10 @@ component PreviewPane inherits Rectangle {
                     if root.has-entry : ToolButton {
                         y: 2px;
                         glyph: Glyph.info;
-                        text: root.side-open ? "Hide inspector" : "Inspector";
-                        checked: root.side-open;
+                        text: root.side-on ? "Hide inspector" : "Inspector";
+                        checked: root.side-on;
                         tip: "Show or hide the inspector (Ctrl+I)";
-                        clicked => { root.side-open = !root.side-open; }
+                        clicked => { root.toggle-side(); }
                     }
                 }
             }
@@ -751,24 +805,27 @@ component PreviewPane inherits Rectangle {
                 horizontal-stretch: 1;
                 // The toolbars clip rather than widen the column, so the inspector
                 // always keeps its width.
-                min-width: 240px;
+                min-width: root.tight ? 160px : 240px;
                 if root.view == 1 : ModelToolbar {
-                    // From the pane's own width (set from outside), never the toolbar's.
-                    compact: root.width - (root.side-open ? 300px : 0px) < 600px;
+                    room: root.room;
                     controls: root.controls;
                     click(id) => { root.control-click(id); }
                 }
                 if root.view == 2 : ImageToolbar {
-                    compact: root.width - (root.side-open ? 300px : 0px) < 600px;
+                    // From the pane's own width (set from outside), never the toolbar's.
+                    compact: root.width - (root.side-on ? 300px : 0px) < 600px;
                     controls: root.controls;
                     mips: root.mips;
                     click(id) => { root.control-click(id); }
                     export(x, y) => { root.action("@export", x, y); }
                 }
                 if root.anim && AnimView.has-host : AnimToolbar {
-                    compact: root.width - (root.side-open ? root.side-w : 0px) < 600px;
+                    compact: root.width - (root.side-on ? root.side-w : 0px) < 600px;
                     controls: root.controls;
                     click(id) => { root.control-click(id); }
+                }
+                if root.view == 67 : ModelCollisionBar {
+                    compact: root.width - (root.side-on ? 300px : 0px) < 760px;
                 }
                 if root.view == 3 || root.view == 4 : MediaBar {
                     controls: root.controls;
@@ -789,13 +846,14 @@ component PreviewPane inherits Rectangle {
                     }
                     if root.anim && !AnimView.has-host : AnimCard { }
                     // The shell's own image viewer (image_view.slint): slot 0 of App::images.
-                    if root.view == 20 : ImageViewer {
+                    if root.view == 20 : images := ImageViewer {
                         slot: 0;
-                        compact: root.width - (root.side-open ? 300px : 0px) < 640px;
+                        compact: root.width - (root.side-on ? 300px : 0px) < 640px;
                         // Export... is in the header, as for every viewer.
                         ToolButton {
-                            text: "Full atlas";
-                            tip: "Compose every tile of the world map atlas";
+                            glyph: images.compact ? VGlyph.grid : "";
+                            text: images.compact ? "" : "Full atlas";
+                            tip: "Full atlas: compose every tile of the world map atlas";
                             visible: root.controls[Ctl.img-full-atlas].applies;
                             width: self.visible ? self.preferred-width : 0;
                             checked: root.controls[Ctl.img-full-atlas].checked;
@@ -803,16 +861,23 @@ component PreviewPane inherits Rectangle {
                         }
                     }
                     // The shell's own text viewer (text_view.slint): slot 0 of App's TextHub.
-                    if root.view == 21 : TextViewer { slot: 0; }
+                    if root.view == 21 && TextPackView.active : TextPackViewer { }
+                    if root.view == 21 && !TextPackView.active : TextViewer { slot: 0; }
                     if root.audio-doc : AudioDocCard { }
                     if root.anim-doc : AnimDocCard { }
                     // Narrow: the map list goes above the map (host is the body, free of the card).
                     if root.view == 60 : PortalCard { narrow: host.width < 820px; }
                     if root.view == 61 : ContentXmlCard { }
+                    if root.view == 65 : ContentCard { narrow: host.width < 860px; compact: host.width < 1080px; }
+                    if root.view == 68 : ObjectTreeCard { narrow: host.width < 700px; }
                     if root.cine-doc : CineCard { }
                     if root.view == 62 : CompositeDocCard { }
                     if root.view == 53 : WebDocCard { }
+                    if root.view == 66 : FontDocCard { }
                     if root.view == 43 : AmatDocCard { }
+                    // Narrow: set from the body's width (host is free of the card).
+                    if root.view == 63 : MapListCard { narrow: host.width < 720px; roomy: host.width >= 1040px; }
+                    if root.view == 64 : CollisionCard { narrow: host.width < 640px; }
                     empty := Text {
                 visible: !root.has-entry;
                 x: 24px;
@@ -826,6 +891,7 @@ component PreviewPane inherits Rectangle {
             }
                 }
                 if root.view == 1 && root.controls[Ctl.anim-clip].applies : AnimationStrip {
+                    room: root.room;
                     controls: root.controls;
                     click(id) => { root.control-click(id); }
                     set(id, v, f) => { root.control-set(id, v, f); }
@@ -833,7 +899,7 @@ component PreviewPane inherits Rectangle {
                 }
                 if root.anim : AnimTimeline { }
             }
-            if root.has-entry && root.side-open : Rectangle {
+            if root.has-entry && root.side-on : Rectangle {
                 width: root.side-w;
                 background: Theme.panel;
                 Rectangle { x: 0; width: 1px; background: Theme.hairline; }
@@ -845,8 +911,9 @@ component PreviewPane inherits Rectangle {
                         padding-top: 6px;
                         height: 36px;
                         alignment: start;
-                        Tab { label: "Inspect"; current: root.side-tab == 0; clicked => { root.side-tab = 0; } }
-                        Tab { label: "Details"; current: root.side-tab == 1; clicked => { root.side-tab = 1; } }
+                        Tab { label: "Inspect"; current: root.tab-on == 0; clicked => { root.side-tab = 0; } }
+                        Tab { label: "Details"; current: root.tab-on == 1; clicked => { root.side-tab = 1; } }
+                        if root.model-clips : Tab { label: "Clips"; current: root.tab-on == 2; clicked => { root.side-tab = 2; } }
                     }
                     if root.anim : HorizontalLayout {
                         padding-left: 8px;
@@ -857,8 +924,8 @@ component PreviewPane inherits Rectangle {
                         Tab { label: "Inspect"; current: AnimView.side-tab == 1; clicked => { AnimView.side-tab = 1; } }
                         Tab { label: "Details"; current: AnimView.side-tab == 2; clicked => { AnimView.side-tab = 2; } }
                     }
-                    if root.anim && AnimView.side-tab == 0 : AnimSide { vertical-stretch: 1; }
-                    if (root.view == 1 && root.side-tab == 0) || (root.anim && AnimView.side-tab == 1) : InspectPanel {
+                    if (root.anim && AnimView.side-tab == 0) || (root.model-clips && root.tab-on == 2) : AnimSide { vertical-stretch: 1; }
+                    if (root.view == 1 && root.tab-on == 0) || (root.anim && AnimView.side-tab == 1) : InspectPanel {
                         vertical-stretch: 1;
                         controls: root.controls;
                         legend: root.color-legend;
@@ -866,12 +933,13 @@ component PreviewPane inherits Rectangle {
                         set(id, v, f) => { root.control-set(id, v, f); }
                         choice-open(id, x, y) => { root.choice-open(id, x, y); }
                     }
-                    if (!root.anim && (root.view != 1 || root.side-tab == 1)) || (root.anim && AnimView.side-tab == 2) : InfoInspector {
+                    if (!root.anim && (root.view != 1 || root.tab-on == 1)) || (root.anim && AnimView.side-tab == 2) : InfoInspector {
                         vertical-stretch: 1;
                         sections: root.info;
                         toggle(i) => { root.info-toggle(i); }
                         copy(i) => { root.info-copy(i); }
                         copy-all => { root.info-copy-all(); }
+                        open-file(f) => { root.info-open-file(f); }
                     }
                 }
             }
@@ -1100,11 +1168,16 @@ export component Shell inherits Window {
     callback info-toggle(int);
     callback info-copy(int);
     callback info-copy-all();
+    callback info-open-file(int);
     out property <bool> host-shown: preview.host-shown;
     out property <length> host-x: preview.host-x;
     out property <length> host-y: preview.host-y;
     out property <length> host-w: preview.host-w;
     out property <length> host-h: preview.host-h;
+    out property <length> emote-x: preview.emote-x;
+    out property <length> emote-y: preview.emote-y;
+    out property <length> emote-w: preview.emote-w;
+    out property <length> emote-h: preview.emote-h;
     out property <bool> overlay-open: root.palette-open || root.about-open || root.shortcuts-open || Cli.reference-open || Cli.form-open || Cli.bar-open;
     // Only the command bar's list is open: the top bar stays clear of the scrim.
     property <bool> bar-alone: Cli.bar-open && !(root.palette-open || root.about-open || root.shortcuts-open || Cli.reference-open || Cli.form-open);
@@ -1118,6 +1191,9 @@ export component Shell inherits Window {
     in property <string> status-badge;
     in property <string> status-renderer;
     callback badge-clicked();
+    // The exports that run now (castlemist/ui/export_jobs.h)
+    in property <[ExportJobRow]> export-jobs;
+    callback export-cancel(int);
 
     // Overlays
     in-out property <bool> palette-open;
@@ -1139,11 +1215,15 @@ export component Shell inherits Window {
     in-out property <length> tree-width: 260px;
     in-out property <length> preview-width: 760px;
     property <length> tree-drag-start;
+    // A small window: the tree, then the list give up width, so the preview is never cut.
+    property <length> tree-w: max(170px, min(root.tree-width, root.width - 714px));
+    property <length> list-min: clamp(root.width - root.tree-w - 434px, 280px, 360px);
     property <length> preview-drag-start;
 
     public function ensure-row-visible(row: int) { list.reveal-row(row); }
     public function scroll-list-to(y: length) { list.scroll-to(y); }
     public function focus-list() { list.focus-list(); }
+    public function toggle-inspector() { preview.toggle-side(); }
     public function focus-search() { top.focus-search(); }
     public function focus-palette() { pal.focus-input(); }
     public function focus-search-at(offset: int) { top.focus-search-at(offset); }
@@ -1176,7 +1256,10 @@ export component Shell inherits Window {
             reject
         }
 
+        // The x keeps this out of the window's own size, which the panes below are cut from:
+        // without it each of them is a binding loop. The window says its least size itself.
         VerticalLayout {
+            x: 0px;
             top := TopBar {
                 can-back: root.can-back;
                 can-forward: root.can-forward;
@@ -1193,7 +1276,7 @@ export component Shell inherits Window {
             HorizontalLayout {
                 vertical-stretch: 1;
                 CategoryTree {
-                    width: root.tree-width;
+                    width: root.tree-w;
                     nodes: root.nodes;
                     current-node: root.current-node;
                     caption: root.tree-caption;
@@ -1202,14 +1285,14 @@ export component Shell inherits Window {
                     nav(d) => { root.tree-nav(d); }
                 }
                 Splitter {
-                    drag-started => { root.tree-drag-start = root.tree-width; }
+                    drag-started => { root.tree-drag-start = root.tree-w; }
                     dragged(dx) => { root.tree-width = clamp(root.tree-drag-start + dx, 170px, 480px); }
                 }
                 list := FileList {
                     horizontal-stretch: 1;
-                    min-width: 360px;
+                    min-width: root.list-min;
                     // The tree, the preview and the two 7 px splitters are sized here.
-                    outer-width: max(360px, root.width - root.tree-width - root.preview-width - 14px);
+                    outer-width: max(root.list-min, root.width - root.tree-w - preview.width - 14px);
                     rows: root.rows;
                     sort-column: root.sort-column;
                     sort-ascending: root.sort-ascending;
@@ -1220,11 +1303,12 @@ export component Shell inherits Window {
                     activated(r, now) => { root.row-activated(r, now); }
                 }
                 Splitter {
-                    drag-started => { root.preview-drag-start = root.preview-width; }
-                    dragged(dx) => { root.preview-width = clamp(root.preview-drag-start - dx, 420px, root.width - root.tree-width - 380px); }
+                    drag-started => { root.preview-drag-start = preview.width; }
+                    dragged(dx) => { root.preview-width = clamp(root.preview-drag-start - dx, 420px, max(420px, root.width - root.tree-w - root.list-min - 14px)); }
                 }
                 preview := PreviewPane {
-                    width: root.preview-width;
+                    // Never past the window's edge: the tree and the list keep theirs.
+                    width: min(root.preview-width, max(420px, root.width - root.tree-w - root.list-min - 14px));
                     has-entry: root.has-entry;
                     title: root.preview-title;
                     title-guess: root.preview-title-guess;
@@ -1254,11 +1338,14 @@ export component Shell inherits Window {
                     info-toggle(i) => { root.info-toggle(i); }
                     info-copy(i) => { root.info-copy(i); }
                     info-copy-all => { root.info-copy-all(); }
+                    info-open-file(f) => { root.info-open-file(f); }
                 }
             }
 
             // What the commands run from the command bar wrote (cli.slint).
             cli-output := CliOutput { }
+
+            ExportStrip { jobs: root.export-jobs; cancel(id) => { root.export-cancel(id); } }
 
             StatusBar {
                 counts: root.status-counts;

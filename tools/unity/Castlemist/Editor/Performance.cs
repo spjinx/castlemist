@@ -128,7 +128,7 @@ namespace Castlemist
                     ls[i].screenRelativeTransitionHeight = Mathf.Min(ls[i].screenRelativeTransitionHeight * factor, cap);
                     cap = ls[i].screenRelativeTransitionHeight * 0.999f;   // strictly decreasing
                 }
-                g.SetLODs(ls);
+                LodGroups.SetLods(g, ls);
                 return true;
             }
             int prefabs = 0, overrides = 0;
@@ -443,7 +443,7 @@ namespace Castlemist
                                 ls[i].screenRelativeTransitionHeight = Mathf.Min(ls[i].screenRelativeTransitionHeight * factor, cap);
                                 cap = ls[i].screenRelativeTransitionHeight * 0.999f;
                             }
-                            lg.SetLODs(ls);
+                            LodGroups.SetLods(lg, ls);
                             KeepNear(lg, keepNear);
                             any = true;
                         }
@@ -479,7 +479,7 @@ namespace Castlemist
             // one value, not the LOD renderer lists (which a prefab rebuild would leave dangling).
             var so = new SerializedObject(g);
             SerializedProperty h = so.FindProperty("m_LODs.Array.data[" + last + "].screenRelativeHeight");
-            if (h == null) { ls[last].screenRelativeTransitionHeight = cap; g.SetLODs(ls); return true; }
+            if (h == null) { ls[last].screenRelativeTransitionHeight = cap; LodGroups.SetLods(g, ls); return true; }
             h.floatValue = cap;
             so.ApplyModifiedPropertiesWithoutUndo();
             return true;
@@ -574,7 +574,7 @@ namespace Castlemist
                 if (i == 0) added = missing.Length;
                 ls[i].renderers = ls[i].renderers.Concat(missing).ToArray();
             }
-            if (added > 0) g.SetLODs(ls);
+            if (added > 0) LodGroups.SetLods(g, ls);   // the size stays the meshes'
             return added;
         }
 

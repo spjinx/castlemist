@@ -30,6 +30,7 @@
 #include "castlemist/native/gw2model.hpp"
 
 #include "castlemist/extract/entry_extractor.h"
+#include "castlemist/extract/pimg_paged.h"
 
 namespace castlemist::extract {
 
@@ -208,6 +209,10 @@ std::shared_ptr<ModelPreview> build_model_preview(const std::vector<uint8_t>& mo
 std::shared_ptr<ModelPreview> build_model_preview(const std::vector<uint8_t>& modl_bytes, Gw2Dat& dat,
                                                   const nlohmann::json& tpl, const ModelLoadOptions& opts);
 
+/// @brief The file's own blend shapes of one mesh, by name, at weight 0. One that moves no
+///        vertex is left out; a second one of the same name gets a number.
+std::vector<MorphTargetCPU> game_blend_shapes(const castlemist::model::Mesh& mesh);
+
 /// @brief An animation entry's model (a MODL without geometry) for the single-entry
 ///        preview: the game shaders traced as for any entry, and its imported banks
 ///        opened unless animation_entries_light() (anim_view.h) is on.
@@ -252,6 +257,9 @@ bool decode_dds_bytes(const std::vector<uint8_t>& bytes, size_t i0, ModelTexture
 /// @brief The raw bytes of @p fileId when it is a plain "DDS " cubemap (DDSCAPS2_CUBEMAP);
 ///        false (never throws) for anything else.
 bool read_dds_cube_by_fileid(Gw2Dat& dat, uint32_t fileId, std::vector<uint8_t>& bytes);
+
+/// @brief Size of the plain "DDS " entry in archive row @p row, from its header; false if it is none.
+bool dds_row_size(Gw2Dat& dat, size_t row, int& w, int& h);
 
 /// @brief Header-only texture: fileId, baseId, size, fmt, mipCount, isNormal; `rgba` left empty.
 bool peek_texture_by_fileid(Gw2Dat& dat, uint32_t fileId, ModelTextureCPU& out);
@@ -315,8 +323,18 @@ struct PimgAtlas {
         int cy;            ///< Grid row.
         uint32_t fileId;   ///< The tile texture; 0 for a solid-colour page.
         uint8_t rgba[4];   ///< A solid-colour page's colour (stored BGRA, kept as RGBA); 0 otherwise.
+        int layer = 0;     ///< Index into layers (PagedImagePageDataV3::layer).
+        uint32_t flags = 0; ///< PagedImagePageDataV3::flags.
     };
     std::vector<Page> pages; ///< Every tile in the atlas.
+    /// @brief One entry of the table's layers[] (PagedImageLayerDataV3).
+    struct Layer {
+        int rawW = 0, rawH = 0;    ///< rawDims
+        int tileW = 0, tileH = 0;  ///< strippedDims: a page's size in pixels
+        uint32_t rawFormat = 0, format = 0, diskFormat = 0;  ///< fourccs; `format` is strippedFormat
+    };
+    std::vector<Layer> layers;   ///< As stored; tileW/tileH/format above are layers[0]'s.
+    uint32_t rawPageCount = 0;   ///< Entries of the table's rawPages array (not read further).
 };
 
 /// @brief Parse a PIMG packfile's `PGTB` chunk into a PimgAtlas.
@@ -351,6 +369,12 @@ std::wstring describe_outer_solid_pages(const std::vector<PimgOuterSolid>& outer
 ///
 /// @return A human-readable format label, or an empty string on failure.
 std::string composite_pimg(const PimgAtlas& atlas, Gw2Dat& dat, ExtractedEntry& result, bool full_atlas = false);
+
+/// @brief The atlas as a grid of pages (castlemist/extract/pimg_paged.h): the full
+///        extent with @p full_atlas, else the crop.
+PagedImage paged_image_of(const PimgAtlas& atlas, bool full_atlas);
+/// @brief Finds each textured page of @p image in @p dat (PagedImage::Page::offset...).
+void paged_locate(PagedImage& image, Gw2Dat& dat);
 
 // -------------------------------------------------------------- audio banks --
 // audio_bank.cpp
@@ -420,12 +444,19 @@ bool voice_text_map_published(const std::string& dat_path);
 /// @brief Human-readable summary of a cntc `PackContent` header.
 std::wstring parse_cntc_summary(const std::vector<uint8_t>& blob);
 
-/// @brief Every external asset fileId a cntc references, deduped.
-/// @param cap Stop after this many, so a 8.5 MB content blob cannot stall the UI.
-std::vector<uint32_t> cntc_referenced_asset_ids(const std::vector<uint8_t>& blob, size_t cap);
+/// @brief The fileRefs table a cntc's file slots index: its own, else the archive's root pack's.
+/// Empty, never null, when neither is there. The root pack's is read once per archive file.
+std::shared_ptr<const std::vector<uint32_t>> cntc_shared_file_refs(const std::vector<uint8_t>& pack,
+                                                                   const std::string& dat_path);
 
-/// @brief Parse a cntc into its content objects (type, id, assets, strings).
-std::vector<ContentObject> parse_cntc_objects(const std::vector<uint8_t>& blob, size_t cap);
+/// @brief Every external asset fileId a cntc references through @p file_refs, deduped.
+/// @param cap Stop after this many, so a 8.5 MB content blob cannot stall the UI.
+std::vector<uint32_t> cntc_referenced_asset_ids(const std::vector<uint8_t>& blob, size_t cap,
+                                                const std::vector<uint32_t>& file_refs);
+
+/// @brief Parse a cntc into its content objects (type, id, assets through @p file_refs, strings).
+std::vector<ContentObject> parse_cntc_objects(const std::vector<uint8_t>& blob, size_t cap,
+                                              const std::vector<uint32_t>& file_refs);
 
 /// @brief Peek an entry by fileId and name what it is ("texture", "model", "audio", ...).
 std::string classify_fileid(Gw2Dat& dat, uint32_t fileId);
@@ -458,13 +489,12 @@ std::wstring resolve_textid_string(const castlemist::skeys::Snapshot& tables, Gw
 
 std::wstring parse_cscn_summary(const std::vector<uint8_t>& blob); ///< CSCN scene overview.
 
-/// @brief Pull the timed dialogue out of a CINP's CSCN chunk.
-///
-/// A subtitle is `(triggerKey.time, textResource[triggerKey.token1])`. The CSCN
-/// struct layout is **not** stable across versions (v30..v36 all ship in this
-/// dat), so the field offsets are derived per version rather than assumed.
-///
-/// @return false when the pack carries no dialogue.
+struct CinematicView;
+std::wstring cinematic_track_summary(const CinematicView& scene);
+bool cinematic_movie_cues(const CinematicView& scene, std::vector<SubtitleLine>& out);
+std::vector<std::pair<uint32_t, int>> cinematic_sequence_files(const CinematicView& scene);
+
+/// @brief The scene's inline lines, timed as the movie player shows them (movie_cues()).
 bool parse_cscn_subtitles(const std::vector<uint8_t>& blob, std::vector<SubtitleLine>& out);
 
 /// @brief Collect `(fileId, sequenceIndex)` for every asset a CSCN references.
@@ -486,6 +516,14 @@ bool peek_is_bink_fileid(Gw2Dat& dat, uint32_t file_id);
 ///        malformed file still becomes PreviewKind::StarField, with its error in
 ///        `result.star_field.field.error`.
 void build_star_field_preview(ExtractedEntry& result, const std::string& dat_path);
+
+/// @brief Fill an `mpsd` map shadow's preview (map_shadow_preview.cpp): its tiles
+///        as one picture (PreviewKind::Image), with the map it belongs to in the
+///        label when @p file_ids (the entry's own fileIds), or without them
+///        @p dat_path and @p base_id, tell which entry this is. A file that is
+///        empty, cut off or damaged becomes PreviewKind::Text saying why.
+void build_map_shadow_preview(ExtractedEntry& result, const std::string& dat_path, uint32_t base_id,
+                              const std::vector<uint32_t>* file_ids = nullptr);
 
 // ------------------------------------------------------------ the dispatcher --
 // entry_extractor.cpp
@@ -510,8 +548,12 @@ void build_star_field_preview(ExtractedEntry& result, const std::string& dat_pat
 ///                         magic/chunk sniffers below. The sniffers still run
 ///                         as the fallback whenever the id is 0, the DB isn't
 ///                         open, or it has no row for this id.
+/// @param file_ids         The entry's own fileIds when the caller has them
+///                         (get_by_file_id on its open archive), else null. A
+///                         preview that only needs them then does not open the
+///                         archive again to look them up.
 ExtractedEntry decompress_raw_entry(std::vector<uint8_t> raw_bytes, uint16_t compression_flag,
                                     const std::string& dat_path, bool already_plain = false,
-                                    uint32_t base_id = 0);
+                                    uint32_t base_id = 0, const std::vector<uint32_t>* file_ids = nullptr);
 
 } // namespace castlemist::extract

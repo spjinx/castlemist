@@ -290,7 +290,7 @@ CM_TEST(textpack_listing, a_damaged_txtV_still_previews_as_text) {
     TxtV ok(sample());
     const ExtractedEntry g = extract_loose_file(ok.b, "variants.txtV");
     CHECK(g.kind == PreviewKind::Text);
-    CHECK(g.text_preview.find(L"3 textId -> variant textId list(s).") != std::wstring::npos);
+    CHECK(g.text_preview.find(L"3 textId -> variant voiceId list(s).") != std::wstring::npos);
 }
 
 CM_TEST(textpack_listing, a_damaged_variant_map_says_so) {

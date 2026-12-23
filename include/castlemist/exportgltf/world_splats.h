@@ -18,7 +18,7 @@ struct TerrainSplatOptions {
     int texelsPerChunk = 128;     ///< weight texels per chunk; a tile is tileChunks * this (512 at the default)
     int tileChunks = 4;           ///< chunks per tile side: the unityTerrain tiles' (world_unity_terrain.cpp)
     int maxTextureSize = 1024;    ///< cap of the layer textures written
-    float groundRepeats = 8.0f;   ///< only reported (world/terrain_blend.h kGroundRepeatsPerChunk, UNPROVEN)
+    float groundRepeats = 8.0f;   ///< reported, for a chunk that stores no repeat (world/terrain_blend.h kGroundRepeatsPerChunk)
     int threads = 0;              ///< unused for now (the work is one pass over the chunks)
 };
 

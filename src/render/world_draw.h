@@ -35,6 +35,7 @@ namespace castlemist::render {
 /// per frame.
 struct PropMatGPU {
     PropMaterial m;
+    uint32_t ownFileId = 0;       ///< a swapped diffuse: the model's own, drawn when the swap's texture failed; else 0
     WorldAlpha alphaBy[8] = {};   ///< [hasCutout | looksLikeEffect << 1 | darkCoverage << 2]
 };
 
@@ -84,6 +85,13 @@ bool finite16(const float w[16]);
 /// when present. False (and @p out untouched) for a not-ok or empty mesh or
 /// a failed buffer.
 bool upload_mesh(ID3D11Device* dev, const PreparedModel& p, MeshGPU& out);
+
+/// Gives @p mesh (a copy of its model's) the diffuse textures of a placement's swaps
+/// @p blit; @p preview is the model's (its materials' blitSlots).
+void swap_diffuses(MeshGPU& mesh, const ModelPreview& preview, const castlemist::world::PropBlit& blit);
+
+/// The diffuse @p pm samples with @p textures: its own when a swap's texture failed.
+uint32_t prop_diffuse(const PropMatGPU& pm, const TextureCache& textures);
 
 /// Prepares every collision mesh across cores and uploads it, then places
 /// each instance whose mesh uploaded and whose matrix is finite.

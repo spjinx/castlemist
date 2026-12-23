@@ -64,7 +64,7 @@ std::optional<composite::Composite> load_composite(Gw2Dat& dat, std::string* err
 }
 
 CharacterExportReport export_character(const character::CharacterManifest& manifest, const std::string& dat_path,
-                                       const std::string& out_dir) {
+                                       const std::string& out_dir, core::JobProgress* progress) {
     CharacterExportReport rep;
     Gw2Dat dat;
     try {
@@ -85,6 +85,13 @@ CharacterExportReport export_character(const character::CharacterManifest& manif
     PieceContext ctx{&dat, &*comp, manifest.race + manifest.gender};
     json report = json::array();
     for (size_t i = 0; i < manifest.pieces.size(); ++i) {
+        if (progress) {
+            if (progress->cancelled()) {
+                rep.error = "export cancelled";
+                return rep;
+            }
+            progress->count(i, manifest.pieces.size(), "pieces");
+        }
         const character::ManifestPiece& p = manifest.pieces[i];
         char prefix[8];
         std::snprintf(prefix, sizeof prefix, "%02zu_", i + 1);

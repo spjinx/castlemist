@@ -641,6 +641,15 @@ CM_TEST(world_cell, gltf_layout) {
 
     CHECK(g["images"][0]["uri"] == "c0_0_4x4_albedo.png");
     CHECK(g["images"][1]["uri"] == "c0_0_4x4_water.png");
+    // Both cover the cell once: clamped, so no line shows between cells (glTF repeats by default).
+    CHECK_EQ(g["samplers"].size(), size_t(1));
+    for (const json& tx : g["textures"]) {
+        CHECK(tx.contains("sampler"));
+        if (!tx.contains("sampler")) continue;
+        const json& sm = g["samplers"][tx["sampler"].get<size_t>()];
+        CHECK_EQ(sm["wrapS"].get<int>(), 33071);
+        CHECK_EQ(sm["wrapT"].get<int>(), 33071);
+    }
     std::map<std::string, json> mats;
     for (const json& m : g["materials"]) mats[m["name"].get<std::string>()] = m;
     CHECK(mats.count("Terrain") && mats.count("Water") && mats.count("Collision"));
@@ -830,6 +839,8 @@ struct SyntheticManifest {
 void make_synthetic(SyntheticManifest& m) {
     m.scene = cell_grid(1, 1);
     m.scene.mapFileId = 1151420;
+    m.scene.mapName = "Spirit Vale";
+    m.scene.mapNameId = 1147;
     m.scene.hasBounds = true;
     m.scene.bounds[0] = kCX0; m.scene.bounds[1] = kCY1 - kCC; m.scene.bounds[2] = kCX0 + kCC; m.scene.bounds[3] = kCY1;
     add_water(m.scene);
@@ -1110,19 +1121,21 @@ CM_TEST(world_manifest, keys_match_schema) {
     CHECK(cell["water"]["texture"] == "cells/c0_0_1x1_water.png");
     CHECK(cell["chunks"] == json({0, 0, 0, 0}));
     CHECK(man["map"]["fileId"] == 1151420);
+    CHECK(man["map"]["name"] == "Spirit Vale");
+    CHECK(man["map"]["nameMapId"] == 1147);
     // The unity block is unity_trs relative to the cell origin.
     UnityTrs u{};
     CHECK(unity_trs(m.scene.props[0].world, m.cell.origin, u));
     for (size_t k = 0; k < 3; ++k) CHECK_EQ(cell["instances"][0]["unity"]["t"][k].get<float>(), u.t[k]);
     for (size_t k = 0; k < 4; ++k) CHECK_EQ(cell["instances"][0]["unity"]["r"][k].get<float>(), u.r[k]);
     CHECK_EQ(cell["instances"][0]["unity"]["s"].get<float>(), u.s);
-    // Frame: the rows of map_to_unity / map_to_blender; units and scale UNPROVEN.
+    // Frame: the rows of map_to_unity / map_to_blender; one map unit is one inch (39.37 per metre).
     CHECK(man["frame"]["toUnity"] == json({{1, 0, 0}, {0, 0, -1}, {0, 1, 0}}));
     CHECK(man["frame"]["toBlender"] == json({{1, 0, 0}, {0, 1, 0}, {0, 0, -1}}));
-    CHECK(man["frame"]["units"]["perMetre"].is_null());
-    CHECK(man["frame"]["units"]["status"] == "UNPROVEN");
+    CHECK_EQ(man["frame"]["units"]["perMetre"].get<double>(), 39.37);
+    CHECK(man["frame"]["units"]["status"] == "measured");
     CHECK_NEAR(man["frame"]["units"]["unityScale"]["value"].get<double>(), 0.0254, 1e-7);
-    CHECK(man["frame"]["units"]["unityScale"]["status"] == "UNPROVEN");
+    CHECK(man["frame"]["units"]["unityScale"]["status"] == "measured");
     const auto root = map_to_gltf_root(1);
     for (size_t k = 0; k < 16; ++k) CHECK_EQ(man["frame"]["gltfRoot"][k].get<float>(), root[k]);
     // Light (spec D5, amended in Task 13): the stored sunDir is the direction the
@@ -1148,6 +1161,42 @@ CM_TEST(world_manifest, keys_match_schema) {
     CHECK_EQ(man["water"]["preset"].get<int>(), 0);
     CHECK(man["terrain"]["present"] == true);
     CHECK_EQ(man["terrain"]["segments"].get<int>(), 32);
+}
+
+// terrain.groundRepeats: only the chunks that do not store the common 8; no block when all do, so a
+// manifest without it means 8 everywhere (every export before 2026-12-22).
+CM_TEST(world_manifest, ground_repeats_listed_per_chunk) {
+    SyntheticManifest m;
+    make_synthetic(m);
+    CHECK_FALSE(m.scene.terrain.chunks.empty());
+    if (m.scene.terrain.chunks.empty()) return;
+    // Nothing stored, and a stored 8: no block, the same manifest as before.
+    const json plain = world_manifest_json(m.in);
+    CHECK_FALSE(plain["terrain"].contains("groundRepeats"));
+    auto& mat = m.scene.terrain.chunks[0].material;
+    mat.tilingCount = 3; mat.tiling[0] = 0; mat.tiling[1] = 8; mat.tiling[2] = 8;
+    CHECK(world_manifest_json(m.in) == plain);
+    // A stored 1, with the first layer on a third UV set that repeats 4 times.
+    mat.tiling[1] = 1; mat.tiling[2] = 4; mat.groundUvSet[0] = 2;
+    const json man = world_manifest_json(m.in);
+    check_valid(man, "ground_repeats_listed_per_chunk");
+    CHECK(man["terrain"].contains("groundRepeats"));
+    if (!man["terrain"].contains("groundRepeats")) return;
+    const json& g = man["terrain"]["groundRepeats"];
+    CHECK_EQ(g["default"].get<double>(), 8.0);
+    CHECK_EQ(g["chunks"].size(), size_t(1));
+    const auto& c0 = m.scene.terrain.chunks[0];
+    CHECK(g["chunks"][0]["chunk"] == json({c0.cx, c0.cy}));
+    CHECK_EQ(g["chunks"][0]["repeats"].get<double>(), 1.0);
+    CHECK_EQ(g["chunks"][0]["firstLayerRepeats"].get<double>(), 4.0);
+    // A stored 0 is listed too (one texel over the chunk), without firstLayerRepeats when all layers agree.
+    mat.tiling[1] = 0; mat.tiling[2] = 0; mat.groundUvSet[0] = 1;
+    const json zero = world_manifest_json(m.in);
+    check_valid(zero, "ground_repeats_listed_per_chunk zero");
+    CHECK_EQ(zero["terrain"]["groundRepeats"]["chunks"][0]["repeats"].get<double>(), 0.0);
+    CHECK_FALSE(zero["terrain"]["groundRepeats"]["chunks"][0].contains("firstLayerRepeats"));
+    // The fallback setting stays readable under its old key.
+    CHECK(zero["settings"]["groundRepeatsPerChunk"]["value"] == 8);
 }
 
 // The env chunk's light direction is the direction the light travels (in map
@@ -1361,8 +1410,11 @@ CM_TEST(world_manifest, settings_labelled) {
     }
     CHECK(unproven >= 8);
     CHECK(man["settings"]["groundRepeatsPerChunk"]["value"] == 8);
-    CHECK(man["settings"]["groundRepeatsPerChunk"]["status"] == "UNPROVEN");
-    CHECK(man["settings"]["unityScale"]["status"] == "UNPROVEN");
+    // The repeat is each chunk's stored number now; the setting is only the fallback. The unit is the inch.
+    CHECK(man["settings"]["groundRepeatsPerChunk"]["status"] == "castlemist's choice");
+    CHECK(man["settings"]["unityScale"]["status"] == "measured");
+    CHECK_FALSE(has_warning(man, "settings: groundRepeatsPerChunk"));
+    CHECK_FALSE(has_warning(man, "settings: unityScale"));
     CHECK(man["settings"]["ambient"]["status"] == "castlemist's choice");
     CHECK(man["settings"]["texelsPerChunk"]["value"] == 256);
     CHECK(man["settings"]["cellMaxTriangles"]["value"] == 500000);
@@ -1443,6 +1495,18 @@ CM_TEST(world_manifest, variants_validate) {
         CHECK_FALSE(man["sky"].contains("mode"));
         CHECK_FALSE(man["spawn"].contains("note"));
         CHECK(man["spawn"]["unity"] != json({1, 2, 3}));   // recomputed from map
+    }
+    // Ground that is all holes: the cell says it has no terrain node; one tile left, and it says nothing.
+    {
+        SyntheticManifest m;
+        make_synthetic(m);
+        for (cw::TerrainChunk& c : m.scene.terrain.chunks)
+            c.holes.assign(static_cast<size_t>(c.samples - 1) * static_cast<size_t>(c.samples - 1), 1);
+        const json cut = world_manifest_json(m.in);
+        check_valid(cut, "all holes");
+        CHECK(cut["cells"][0].value("terrain", true) == false);
+        for (cw::TerrainChunk& c : m.scene.terrain.chunks) c.holes[0] = 0;
+        CHECK_FALSE(world_manifest_json(m.in)["cells"][0].contains("terrain"));
     }
     // flat water: plane, no preset -> water.flatColour + note, cell water texture null + note
     {
@@ -2914,6 +2978,8 @@ CM_TEST(world_lods, cloth_pieces_as_meshes) {
     cp.materialIndex = 2;
     GVertex v{};
     v.nz = -1.0f;   // against the counter-clockwise winding below (face normal +z)
+    v.tx = 1.0f;    // +u and +v: they stay when the normal turns
+    v.by = 1.0f;
     cp.vertices = {v, v, v};
     cp.vertices[1].px = 1.0f;
     cp.vertices[2].py = 1.0f;
@@ -2925,6 +2991,8 @@ CM_TEST(world_lods, cloth_pieces_as_meshes) {
     CHECK(m.meshes[0].meshName == "cloth");
     CHECK_EQ(m.meshes[0].materialIndex, 2u);
     CHECK(m.meshes[0].vertices[0].nz > 0.0f);
+    CHECK_EQ(m.meshes[0].vertices[0].tx, 1.0f);
+    CHECK_EQ(m.meshes[0].vertices[0].by, 1.0f);
     CHECK_FALSE(m.meshes[0].hasColor);   // no pins: no wave mask
 }
 
@@ -3614,4 +3682,133 @@ CM_TEST(world_folder, long_path_audio_counts_its_own_sound_files) {
     }
     CHECK(counted);
     CHECK(sb.sentinels_intact());
+}
+
+namespace {
+
+/// AudioModelSource whose script 900 is a loop: the metaSound has a loopMode byte after fileName.
+class LoopModelSource : public AudioModelSource {
+public:
+    std::vector<uint8_t> file(uint32_t fileId) override {
+        if (fileId != 900) return AudioModelSource::file(fileId);
+        std::vector<uint8_t> b(8 + 12 + 2 * 4 + 2 * 8, 0);
+        auto put32 = [&](size_t at, uint32_t v) { for (int i = 0; i < 4; ++i) b[at + i] = uint8_t(v >> (8 * i)); };
+        auto put16 = [&](size_t at, uint16_t v) { b[at] = uint8_t(v); b[at + 1] = uint8_t(v >> 8); };
+        const size_t root = 0, meta = 8, files = 20, refs = 28;
+        put32(root, 1); put32(root + 4, uint32_t(meta - (root + 4)));
+        put32(meta, 2); put32(meta + 4, uint32_t(files - (meta + 4)));
+        b[meta + 8] = 1;   // loopMode 1: the loop
+        for (uint32_t k = 0; k < 2; ++k) {
+            const size_t ref = refs + 8 * k;
+            put32(files + 4 * k, uint32_t(ref - (files + 4 * k)));
+            put16(ref, uint16_t(0x100 + (901 + k) - 1));
+            put16(ref + 2, 0x100);
+        }
+        return amsp_packfile(b);
+    }
+};
+
+} // namespace
+
+// Prop sounds go out with the map. Two props share script 900: audio/map_sounds.json lists
+// both, the two sound files are written once, and the option switches the whole thing off.
+CM_TEST(world_folder, map_sounds_written_once_and_switched_off) {
+    json t;
+    t["chunks"]["AMSP"]["33"] = "TScript";
+    t["types"]["TScript"]["fields"] = json::array(
+        {json{{"name", "metaSound"}, {"kind", "array_ptr"}, {"element", json{{"struct", "TMeta"}}}}});
+    t["types"]["TMeta"]["fields"] = json::array(
+        {json{{"name", "fileName"}, {"kind", "array_ptr"}, {"element", json{{"struct", "TFile"}}}},
+         json{{"name", "loopMode"}, {"kind", "byte"}}});
+    t["types"]["TFile"]["fields"] = json::array({json{{"name", "fileName"}, {"kind", "filename"}}});
+    const fs::path dir = fresh_dir("folder_map_sounds");
+    const fs::path tplPath = dir.parent_path() / "folder_map_sounds_template.json";
+    std::ofstream(tplPath, std::ios::binary) << t.dump();
+    std::string err;
+    CHECK(castlemist::tpl::load_from_file(tplPath.string(), err));
+
+    cw::WorldScene s = tw::synthetic_world();
+    s.audioSettingsScript = 0;
+    CHECK(s.props.size() >= 2);
+    if (s.props.size() < 2) return;
+    s.props[0].guid = 0xA1;
+    s.props[1].guid = 0xA2;
+    s.mapDef.soundsRead = true;
+    s.mapDef.propSoundObjects = 3;
+    s.mapDef.propSounds = {{0xA1, 900}, {0xA2, 900}, {0xA2, 777}};   // 777 is not in the archive
+    LoopModelSource src;
+    const WorldFolderReport r = export_world_folder(s, src, nullptr, dir.string(), synthetic_opts());
+    CHECK(r.ok);
+    if (!r.ok) std::printf("    error: %s\n", r.error.c_str());
+    CHECK(names_in(dir / "audio" / "map_sounds") == (std::set<std::string>{"901.wav", "902.wav"}));
+    const json man = read_json(dir / "manifest.json");
+    check_valid(man, "map sounds");
+    const json& ms = man["audio"]["mapSounds"];
+    CHECK(ms["file"] == "audio/map_sounds.json");
+    CHECK_EQ(ms["emitters"].get<int>(), 2);
+    CHECK_EQ(ms["silentEmitters"].get<int>(), 1);
+    CHECK_EQ(ms["files"].get<int>(), 2);
+    CHECK(ms["bytes"].get<int>() > 0);
+    const json doc = read_json(dir / "audio" / "map_sounds.json");
+    CHECK(doc["format"] == "castlemist-map-sounds");
+    CHECK_EQ(doc["emitters"].size(), size_t(2));
+    CHECK(doc["scripts"]["900"]["sounds"][0]["mode"] == "loop");
+    CHECK(doc["scripts"]["900"]["sounds"][0]["files"][0]["path"] == "audio/map_sounds/901.wav");
+    auto warned = [](const WorldFolderReport& rep, const char* text) {
+        for (const std::string& w : rep.warnings)
+            if (w.find(text) != std::string::npos) return true;
+        return false;
+    };
+    CHECK(warned(r, "map sounds: 2 props with a sound"));
+    CHECK(warned(r, "script 777"));
+    if (std::system("python --version >NUL 2>&1") == 0) {
+        const std::string cmd = std::string("python -I \"") + CM_SOURCE_DIR + "/tools/world/validate_manifest.py\" \"" +
+                                dir.string() + "\"";
+        CHECK_EQ(std::system(cmd.c_str()), 0);
+    }
+
+    // A region: only its cells' props bring their sounds. The four chunks one by one hold each prop once.
+    size_t regionEmitters = 0, regionsWithOne = 0;
+    for (int chunk = 0; chunk < 4; ++chunk) {
+        const fs::path part = fresh_dir("folder_map_sounds_region");
+        WorldFolderOptions ro = synthetic_opts();
+        ro.budget.maxChunks = 1;
+        ro.region.cx0 = ro.region.cx1 = chunk % 2;
+        ro.region.cy0 = ro.region.cy1 = chunk / 2;
+        LoopModelSource rsrc;
+        const WorldFolderReport rr = export_world_folder(s, rsrc, nullptr, part.string(), ro);
+        CHECK(rr.ok);
+        if (!rr.ok) continue;
+        const json rm = read_json(part / "manifest.json");
+        std::set<int> props;
+        for (const auto& rc : rm["cells"])
+            for (const auto& i : rc["instances"]) props.insert(i["prop"].get<int>());
+        const size_t want = props.count(0) + props.count(1);
+        CHECK_EQ(rm["audio"]["mapSounds"]["emitters"].get<size_t>(), want);
+        CHECK_EQ(fs::exists(part / "audio" / "map_sounds.json"), want > 0);
+        if (want < 2) CHECK(warned(rr, "outside this export"));
+        regionEmitters += want;
+        regionsWithOne += want > 0;
+    }
+    CHECK_EQ(regionEmitters, size_t(2));
+    CHECK(regionsWithOne >= 1);
+
+    // Switched off: no file, no folder, and the log says so.
+    const fs::path off = fresh_dir("folder_map_sounds_off");
+    WorldFolderOptions o = synthetic_opts();
+    o.mapSounds = false;
+    const WorldFolderReport r2 = export_world_folder(s, src, nullptr, off.string(), o);
+    CHECK(r2.ok);
+    CHECK_FALSE(fs::exists(off / "audio" / "map_sounds.json"));
+    CHECK_FALSE(fs::exists(off / "audio" / "map_sounds"));
+    CHECK(read_json(off / "manifest.json")["audio"]["mapSounds"].is_null());
+    CHECK(warned(r2, "switched off"));
+
+    // A scene whose content packs were not read (an old caller): no sounds, and the log says why.
+    const fs::path unread = fresh_dir("folder_map_sounds_unread");
+    s.mapDef.soundsRead = false;
+    const WorldFolderReport r3 = export_world_folder(s, src, nullptr, unread.string(), synthetic_opts());
+    CHECK(r3.ok);
+    CHECK_FALSE(fs::exists(unread / "audio" / "map_sounds.json"));
+    CHECK(warned(r3, "content packs were not read"));
 }

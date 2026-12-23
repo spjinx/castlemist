@@ -5,7 +5,9 @@
 #include <cstdint>
 #include <map>
 #include <set>
+#include <memory>
 #include <string>
+#include <vector>
 #include <windows.h>
 
 #include "castlemist/extract/model_types.h"
@@ -73,12 +75,138 @@ void set_uniform_overrides(const std::map<std::string, std::array<float, 4>>& va
 void clear_model();
 bool has_model();
 
+/// @name Character mode
+///
+/// The Character Creation editor (castlemist/ui/char_editor.h): a race's rig as the
+/// model, with clips, and one model per equipment slot drawn with it -- armour and
+/// hair skinned to the rig by bone name (a cape too), weapons, shields and back items hung from
+/// a socket bone through their grip (render/character_rig.h). After upstream
+/// castlemist 2d56a6f (Ridwan Hidayatullah, MIT); docs/research/character-editor.md.
+/// set_model() and clear_model() leave character mode.
+/// @{
+
+/// @brief Loads the rig file @p rig_file_id (a Composite race's skeleton file) as the
+///        character: its bones and clips, framed on its body bones and stood upright.
+///        Its own geometry, if any, is drawn as part 0. Equips nothing.
+/// @return false + @p error when the file has no skeleton.
+bool load_character_rig(Gw2Dat& dat, uint32_t rig_file_id, std::string& error);
+
+/// @brief A rig file read from the archive: its skeleton and its clips, decoded. The slow
+///        half of load_character_rig().
+struct CharacterRig;
+/// @brief Reads one. Touches no view: any thread, with a Gw2Dat of its own.
+/// @return null + @p error when the file has no skeleton.
+std::shared_ptr<CharacterRig> read_character_rig(Gw2Dat& dat, uint32_t rig_file_id, std::string& error);
+/// @brief load_character_rig() with the reading done. Empties @p rig: it loads once.
+bool load_character_rig(Gw2Dat& dat, CharacterRig& rig, std::string& error);
+bool character_mode();
+
+/// Slots from here up hold the bare body's parts (chest, feet, hands, legs, ears):
+/// the base the hide list can take away. They skin to the rig like armour.
+constexpr int kBaseSlot = 100;
+
+/// One slot's model, as equip() takes it.
+struct EquipItem {
+    int slot = 0;            ///< render::character::Slot, or kBaseSlot + n
+    uint32_t fileId = 0;     ///< the model (MODL) fileId
+    int wield = 0;           ///< render::character::Wield, for a socket slot
+    std::string socket;      ///< character bone override; empty = automatic
+    std::string grip;        ///< item bone override; empty = automatic
+    bool itemPose = true;    ///< play the item's own Drawn / Stowed clip when it has one
+    /// The piece's armour atlas stand-ins (ripper::build_armor_preview), sampled where
+    /// a material slot names fileId 0. Copied; null = none.
+    const ModelTextureCPU* atlasDiffuse = nullptr;
+    const ModelTextureCPU* atlasNormal = nullptr;
+    /// Only their size counts yet: the pixels come with set_part_atlases(), before the next frame.
+    bool atlasLater = false;
+    /// More meshes of the model, drawn with its own materials: its cloth in its rest shape
+    /// (ripper::cloth_meshes), which the model's geometry leaves out. `extraBones` names
+    /// the bones their vertices count by.
+    std::vector<ModelMeshCPU> extraMeshes;
+    std::vector<std::string> extraBones;
+    /// Shader values by uniform name for this item only, over its materials' own (its dyes).
+    std::map<std::string, std::array<float, 4>> uniforms;
+};
+
+/// @brief Puts @p item in its slot. The slot's previous model is replaced only once
+///        the new one has drawn; on failure it stays and @p error says why (no such
+///        model, no geometry, no socket, an override naming no bone, ...).
+bool equip(Gw2Dat& dat, const EquipItem& item, std::string& error);
+void unequip(int slot);
+
+/// @brief Re-uploads a slot's atlas stand-ins in place (a re-tint): no reload.
+bool set_part_atlas(int slot, const ModelTextureCPU* diffuse, const ModelTextureCPU* normal);
+/// @brief The same for several slots that share one atlas; its smaller levels are made once.
+void set_part_atlases(const std::vector<int>& slots, const ModelTextureCPU* diffuse, const ModelTextureCPU* normal);
+
+/// What is equipped, for the editor's status line.
+struct PartInfo {
+    int slot = -1;
+    uint32_t fileId = 0;
+    int draws = 0, geosets = 0, skipped = 0, brokenPasses = 0, missingTextures = 0;
+    int skinned = 0, rigid = 0;
+    std::string socket, grip;  ///< bone names when hung from a socket; grip "" = item origin
+    std::string how;           ///< render::character::Pairing::how
+    std::string pose;          ///< the item's own clip, "" = bind
+};
+std::vector<PartInfo> equipped_parts();
+
+/// @brief How a body type or a face setting changes one bone of the character, as 4x4
+///        matrices for row vectors (ripper::body_shape). `local` goes before the bone's
+///        own place on its parent, and carries down to the bones under it; `skin` reshapes
+///        only what the bone itself moves, in the bone's axes.
+struct BoneShape {
+    std::string bone;
+    std::array<float, 16> local, skin;
+};
+/// @brief Gives the character of load_character_rig() a shape, in every pose; empty = the
+///        rig's own. A new rig starts without one.
+void set_character_shape(const std::vector<BoneShape>& shape);
+
+/// @brief Frames the character on this sphere (model space) in place of its rig's bones,
+///        which leave out what stands past them (a charr's horns). A new rig starts without.
+void set_character_bounds(const float centre[3], float radius);
+
+std::vector<std::string> character_bone_names();
+/// The bones of the item in @p slot (its own rig), empty when it has none.
+std::vector<std::string> part_bone_names(int slot);
+
+/// @brief Every draw (all parts), for the editor's hide list: a label ("Chest mesh
+///        3"), its slot (-1 = the base), and whether it is hidden by hand.
+int draw_count();
+std::string draw_label(int draw);
+int draw_slot(int draw);
+int draw_mesh(int draw);      ///< its mesh's place in the model file
+int draw_material(int draw);  ///< that mesh's material index, as the file numbers it
+bool draw_user_hidden(int draw);
+void set_draw_user_hidden(int draw, bool hidden);
+
+/// @brief Playback speed multiplier, 0..8 (1 = real time).
+void set_speed(float speed);
+float speed();
+/// @}
+
 /// @brief Orbit deltas in radians. Pitch is unclamped: the camera basis is
 ///        derived from the angles, so it rolls through the poles.
 void orbit(float d_yaw, float d_pitch);
 /// @brief Multiplies the orbit radius (>1 pulls back).
 void zoom(float factor);
+/// @brief Back to the view the model opened with: its front, or its broadest side when the
+///        front is a thin edge (a sword stored end-on, a flat disc).
 void reset_view();
+
+/// @brief How the user turned and zoomed the model; set_model() starts both afresh.
+struct ViewTurn {
+    float rot[16];
+    float distance;
+};
+ViewTurn view_turn();
+void set_view_turn(const ViewTurn& turn);
+
+/// @brief Turns all the lights of this surface together: about the vertical (-180..180 degrees)
+///        and up or down (-90..90). 0 and 0 is the game's own light. Kept from model to model;
+///        BakeLight::Game bakes it in.
+void set_rig_turn(float turn, float height);
 
 /// @brief Model-space orientation trim in degrees, applied before the
 ///        Z-up -> Y-up conversion.
@@ -148,6 +276,14 @@ uint32_t animation_bank_file(int clip_index);
 int malformed_clip_count();
 const std::string& malformed_clip_message(int index);
 
+/// @brief Replaces the loaded model's clips with @p model 's decoded ones
+///        (ModelPreview::animClips and what goes with them), as
+///        castlemist::render::set_model_clips does: a clip from an animation file or graph,
+///        played on the model on show. Its bone tracks bind to this model's rig by name.
+///        Nothing else of @p model is read, and the draws stay loaded. Stops playback and
+///        selects no clip. Does nothing when no model is loaded.
+void set_model_clips(const ModelPreview& model);
+
 /// @brief Selects a clip. -1 = bind pose, which uploads an identity palette and
 ///        so leaves every vertex where the archive put it.
 void set_animation(int clip_index);
@@ -161,6 +297,32 @@ float anim_time();
 /// @brief Advance `anim_time` from the frame clock inside render().
 void set_playing(bool playing);
 bool is_playing();
+
+/// How fast the clip and the effects play here, as render::set_playback_speed: 1 = as
+/// authored, clamped 0.05..8, kept across models. This view's own.
+void set_playback_speed(float factor);
+float playback_speed();
+
+/// Shows or hides the part made of the file's mesh @p slot (render::part_slot) whatever the
+/// clip says, until reset_parts() or another model. The view only: a bake does not read it.
+void set_part_shown(uint32_t slot, bool on);
+void reset_parts();
+/// The particle effects of the model on show, which @p model (the same file's preview) holds.
+/// They play at the view's speed beside its clip, until another model loads.
+/// @return false when there are none.
+bool set_effects(const ModelPreview& model);
+void set_show_effects(bool on);   ///< on at first; hidden, they wait where they are
+/// How many sprites the last frame drew.
+size_t effect_sprites();
+/// Where emitter @p emitter of the effects (in fxsim::make_input's order) spawns now, in model
+/// space: on its bone as the clip poses it, else its bind-pose place. False without one.
+bool effect_origin(size_t emitter, float out[3]);
+/// The next frame can differ with nobody touching anything: the clip, live effects, or a shown
+/// part whose material moves by the clock (scrolling water, a pulsing glow).
+bool moves_by_itself();
+/// 1 = the part is drawn now, 0 = the clip or the user hides it, -1 = never drawn here (no such
+/// mesh, or a far stand-in: this view shows full detail only).
+int part_state(uint32_t slot);
 
 /// @brief Whether playback would actually change the picture.
 ///
@@ -216,6 +378,12 @@ bool save_screenshot(const char* path);
 /// @return true if at least one material was baked.
 bool bake_model_textures(ModelPreview& model);
 
+/// @brief The light bake_model_atlas() bakes in.
+enum class BakeLight {
+    Game, ///< the light of the Game 1:1 view, baked in
+    None, ///< the material's own colour, for an engine that lights it itself
+};
+
 /// @brief Like bake_model_textures(), but for materials whose own UVs have no
 ///        meaningful "flatten to one texture" reading -- a trim sheet tiled
 ///        far outside [0,1], reused (unwrapped once each) across many
@@ -253,13 +421,52 @@ bool bake_model_textures(ModelPreview& model);
 ///        (do_export_gltf_model_atlas, via show_bake_select_dialog) lets the
 ///        user opt specific materials out rather than forcing all-or-nothing.
 ///        Null (the default) bakes every material that can be.
+///        BakeLight::Game's light falls as the model (view_turn()) and the lights (set_rig_turn())
+///        are turned now.
+/// @param light BakeLight::None leaves the light out; its glow, if any, becomes the
+///        material's emissiveTex.
+///        A material whose render fails keeps its own textures. A texture that no material uses
+///        any more after the bake loses its pixels, so an export does not write it.
 /// @return true if at least one material was baked.
 bool bake_model_atlas(ModelPreview& model, uint32_t resolution = 2048,
-                      const std::set<uint32_t>* onlyMaterials = nullptr);
+                      const std::set<uint32_t>* onlyMaterials = nullptr, BakeLight light = BakeLight::Game);
 
 /// @brief Human-readable summary of the last load ("9 draws from 9 geosets"),
 ///        or the reason it failed. Shown in the UI's status text.
 const std::string& last_status();
+
+/// @name Views
+///
+/// Surfaces of their own for tool windows, as castlemist::render has them
+/// (render/model_view.h). bgfx is one device per process, so they share it: each has
+/// its own window and swap chain, model, character, camera and clip. Every function
+/// above works on the current surface: the main one, unless a ViewScope is alive.
+/// @{
+struct View;
+
+/// @brief A surface that draws in @p window, which must outlive it. initialize() must
+///        have made the device. null + @p error when there is none, or too many views.
+View* create_view(HWND window, std::string& error);
+/// Frees the view's model and swap chain. Fine after shutdown(), and for null.
+void destroy_view(View* view);
+
+/// Makes @p view (null: the main surface) current for its lifetime. Nothing inside a
+/// scope may run another window's code (no message loop).
+class ViewScope {
+public:
+    explicit ViewScope(View* view);
+    ~ViewScope();
+    ViewScope(const ViewScope&) = delete;
+    ViewScope& operator=(const ViewScope&) = delete;
+
+private:
+    View* previous_;
+    bool switched_;
+};
+
+View* current_view();
+int view_count();   ///< how many views are open, for tests
+/// @}
 
 } // namespace castlemist::gw2bgfxview
 

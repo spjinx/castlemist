@@ -16,7 +16,7 @@ Commands run in order, in one Blender session:
     --to-fbx-file <file.glb>      that one .glb to a .fbx beside it, always (the Unity
                                   export names each file it wrote; nothing else in the
                                   folder is touched). Prints TO_FBX_FAIL on a failure.
-    --import <exportDir> [--no-colliders] [--no-dark-decal] [--scale 1.0] [--verify]
+    --import <exportDir> [--no-colliders] [--no-dark-decal] [--no-sounds] [--scale 1.0] [--verify]
                          [--save <file.blend>]
                                   builds the scene (spec D6 "Blender"), see import_world();
                                   every foliage record (world-foliage D8) becomes a point of
@@ -708,6 +708,7 @@ def _glb_to_fbx(src, out):
     bpy.ops.export_scene.fbx(
         filepath=out,
         use_selection=False,
+        use_custom_props=True,  # what each body part is, and the armor over it
         object_types={'ARMATURE', 'MESH'},
         apply_scale_options='FBX_SCALE_ALL',
         apply_unit_scale=True,
@@ -731,13 +732,20 @@ def _glb_to_fbx(src, out):
     )
 
 
+def show_count(done, total):
+    """How many files are done, for Castlemist's window (ripper::read_blender_line)."""
+    print("CM_COUNT", done, total, "files", flush=True)
+
+
 def to_fbx(export_dir):
     t0 = time.time()
     done = skipped = failed = 0
-    for dirpath, _dirs, files in os.walk(export_dir):
-        for f in sorted(files):
-            if not f.lower().endswith(".glb") or TMP_MARK in f:   # any process's temporary file
-                continue
+    todo = [(dirpath, sorted(f for f in files if f.lower().endswith(".glb") and TMP_MARK not in f))   # no process's temporary file
+            for dirpath, _dirs, files in os.walk(export_dir)]
+    total = sum(len(files) for _dirpath, files in todo)
+    for dirpath, files in todo:
+        for f in files:
+            show_count(done + skipped + failed, total)
             src = os.path.join(dirpath, f)
             out = os.path.splitext(src)[0] + ".fbx"
             try:
@@ -754,6 +762,7 @@ def to_fbx(export_dir):
             except Exception as e:  # one bad file never stops the session
                 failed += 1
                 print("TO_FBX_FAIL %s: %s: %s" % (src, type(e).__name__, e))
+    show_count(total, total)
     print("TO_FBX converted=%d skipped=%d failed=%d seconds=%.1f" % (done, skipped, failed, time.time() - t0))
     n = set_manifest_fbx(export_dir)
     if n is not None:
@@ -1016,6 +1025,110 @@ class ModelEntry:
         self.clip_cols = {}
         self.lod_cols = {}      # level -> collection of its LOD meshes (Task 15b)
         self.lod_levels = 1     # models[].lods.levels
+        self.swappable = {}     # material key -> {blit name: the fileId it replaces} (materials.json "blit")
+        self.swap_cols = {}     # (clip collection, swaps) -> its collection with other textures
+
+
+def copy_collection(src, name, parent):
+    """A collection with copies of `src`'s objects (data shared), parented and
+    skinned to each other as in `src`. Returns (collection, the copies)."""
+    col = new_collection(name, parent)
+    copies = {}
+    for o in src.objects:
+        c = o.copy()
+        col.objects.link(c)
+        copies[o.name] = c
+    for name, c in copies.items():
+        o = bpy.data.objects[name]
+        if o.parent is not None and o.parent.name in copies:
+            c.parent = copies[o.parent.name]
+            c.matrix_parent_inverse = o.matrix_parent_inverse.copy()
+        for m in c.modifiers:
+            if m.type == 'ARMATURE' and m.object is not None and m.object.name in copies:
+                m.object = copies[m.object.name]
+    return col, list(copies.values())
+
+
+# prp2 blitTextures by index (castlemist/world/prop_swaps.h kPropBlitSlots, PropBlits.cs SlotNames)
+BLIT_SLOTS = ("propmata", "propmatb", "propmatc", "propmatd", "proplod", "propmate", "propmatf")
+
+
+def read_swappable(export_dir, model):
+    """{material key: {blit name: fileId}} from the model's materials.json; {} without one."""
+    path = os.path.join(export_dir, model.get("materials") or "")
+    if not os.path.isfile(path):
+        return {}
+    try:
+        with open(path, "rb") as f:
+            doc = json.loads(f.read().decode("utf-8"))
+    except (OSError, ValueError):
+        return {}
+    out = {}
+    for e in doc.get("materials") or []:
+        if isinstance(e, dict) and e.get("key") and e.get("blit"):
+            out.setdefault(e["key"], {}).update(e["blit"])
+    return out
+
+
+def swaps_of(mat, entry, blit, export_dir, missing):
+    """The placement's swaps that change `mat`: ((the image's file, the file for it), ...), both as
+    names in textures/. A file that is not in the export keeps the model's own and is noted."""
+    names = entry.swappable.get(mat.get(MATERIAL_KEY)) or {}
+    used = {os.path.basename(bpy.path.abspath(n.image.filepath)) for n in image_nodes_of(mat)}
+    out = set()
+    for k, to in enumerate(blit[:len(BLIT_SLOTS)]):
+        own = names.get(BLIT_SLOTS[k])
+        if not to or not own or own == to or "%d.png" % own not in used:
+            continue
+        if not os.path.isfile(os.path.join(export_dir, "textures", "%d.png" % to)):
+            missing.add(to)
+            continue
+        out.add(("%d.png" % own, "%d.png" % to))
+    return tuple(sorted(out))
+
+
+def swap_material(mat, swaps, variants, export_dir):
+    """One copy of `mat` per set of swaps, its image nodes on the other files; the images are shared."""
+    key = (mat.name, swaps)
+    if key not in variants:
+        v = mat.copy()
+        v.name = "%s swap %s" % (mat.name, " ".join(os.path.splitext(b)[0] for _a, b in swaps))
+        if isinstance(mat.get(MATERIAL_VARIANT), str):
+            v[MATERIAL_VARIANT] = mat[MATERIAL_VARIANT] + "|swap:" + ",".join("%s=%s" % s for s in swaps)
+        to = dict(swaps)
+        for n in image_nodes_of(v):
+            f = to.get(os.path.basename(bpy.path.abspath(n.image.filepath)))
+            if f is None:
+                continue
+            space = n.image.colorspace_settings.name
+            n.image = bpy.data.images.load(os.path.join(export_dir, "textures", f), check_existing=True)
+            n.image.alpha_mode = "CHANNEL_PACKED"   # as the glTF importer: alpha is data, not see-through
+            if n.image.colorspace_settings.name != space and n.image.users <= 1:
+                n.image.colorspace_settings.name = space
+        variants[key] = v
+    return variants[key]
+
+
+def swap_collection(entry, col, blit, models_col, variants, export_dir, missing):
+    """`col` (the model's, or a clip's) with the textures of one placement (instances[].blit): copies of
+    the objects that share their meshes and carry the other materials on the object. One per set of
+    swaps that count; `col` itself when none does."""
+    per_mat = {m.name: swaps_of(m, entry, blit, export_dir, missing) for m in materials_of(col.objects)}
+    key = (col.name, tuple(sorted((n, s) for n, s in per_mat.items() if s)))
+    if not key[1]:
+        return col
+    if key not in entry.swap_cols:
+        out, copies = copy_collection(col, "%s swap%d" % (col.name, len(entry.swap_cols) + 1), models_col)
+        for o in copies:
+            if o.type != 'MESH':
+                continue
+            for slot in o.material_slots:
+                mat = slot.material
+                if mat is not None and per_mat.get(mat.name):
+                    slot.link = 'OBJECT'
+                    slot.material = swap_material(mat, per_mat[mat.name], variants, export_dir)
+        entry.swap_cols[key] = out
+    return entry.swap_cols[key]
 
 
 def clip_collection(entry, clip, models_col, warnings):
@@ -1029,20 +1142,8 @@ def clip_collection(entry, clip, models_col, warnings):
         warnings.append("model %d: clip %s not found; its instances are static" % (entry.file_id, clip))
         entry.clip_cols[clip] = entry.col
         return entry.col
-    col = new_collection("%d_%s" % (entry.file_id, clip), models_col)
-    copies = {}
-    for o in entry.col.objects:
-        c = o.copy()
-        col.objects.link(c)
-        copies[o.name] = c
-    for name, c in copies.items():
-        o = bpy.data.objects[name]
-        if o.parent is not None and o.parent.name in copies:
-            c.parent = copies[o.parent.name]
-            c.matrix_parent_inverse = o.matrix_parent_inverse.copy()
-        for m in c.modifiers:
-            if m.type == 'ARMATURE' and m.object is not None and m.object.name in copies:
-                m.object = copies[m.object.name]
+    col, copies = copy_collection(entry.col, "%d_%s" % (entry.file_id, clip), models_col)
+    for c in copies:
         if c.type == 'ARMATURE':
             assign_action(c, act)
     loop_action(act)
@@ -1154,8 +1255,85 @@ def foliage_object(name, col, records, S, collection):
     return ob
 
 
+SPEAKERS_MUTED_FROM = 32   # more prop sounds than this: the speakers start muted
+
+
+def add_prop_speakers(export_dir, col, to_scene, scale, warnings):
+    """One Speaker per prop sound of <export_dir>/audio/map_sounds.json, at the prop. A speaker plays
+    one file, so it gets the first file of the first looping sound; sounds that only repeat now and then
+    and the weather sounds (which have no place) are counted, not built. More than SPEAKERS_MUTED_FROM
+    speakers start muted. An export without the file gives none. Returns (speakers, muted, skipped, more):
+    skipped = prop sounds with no speaker, more = further looping sounds of props that have one."""
+    path = os.path.join(export_dir, "audio", "map_sounds.json")
+    if not os.path.isfile(path):
+        return 0, False, 0, 0
+    try:
+        with open(path, "rb") as f:
+            doc = json.loads(f.read().decode("utf-8"))
+    except (OSError, ValueError) as e:
+        warnings.append("sounds: audio/map_sounds.json did not read: %s" % e)
+        return 0, False, 0, 0
+    scripts = doc.get("scripts") or {}
+    emitters = doc.get("emitters") or []
+    per_metre = 1.0 / 0.0254   # map units per metre, unless the file shows another
+    for e in emitters:
+        u, m = Vector(e.get("unity") or (0, 0, 0)), Vector(e.get("map") or (0, 0, 0))
+        if u.length > 1e-6 and m.length > 1e-6:
+            per_metre = m.length / u.length
+            break
+    todo = []
+    skipped = more = 0
+    for e in emitters:
+        sc = scripts.get(str(e.get("script"))) or {}
+        by_index = {x.get("index"): x for x in sc.get("sounds") or []}
+        pick = None
+        for i in e.get("play") or []:
+            x = by_index.get(i)
+            if x and x.get("mode") == "loop" and any(f.get("path") for f in x.get("files") or []):
+                if pick is None:
+                    pick = x
+                else:
+                    more += 1
+        if pick is None:
+            skipped += 1
+            continue
+        todo.append((e, pick))
+    muted = len(todo) > SPEAKERS_MUTED_FROM
+    sounds = {}
+    made = 0
+    for e, x in todo:
+        rel = next(f["path"] for f in x["files"] if f.get("path"))
+        if rel not in sounds:
+            try:
+                sounds[rel] = bpy.data.sounds.load(os.path.join(export_dir, rel), check_existing=True)
+            except RuntimeError as err:
+                sounds[rel] = None
+                warnings.append("sounds: %s did not load: %s" % (rel, err))
+        if sounds[rel] is None:
+            skipped += 1
+            continue
+        # speaker_add (not bpy.data.speakers.new): it also makes the NLA sound strip a speaker needs to play
+        bpy.ops.object.speaker_add()
+        ob = bpy.context.active_object
+        ob.name = "Sound %s %s" % (e.get("script"), e.get("prop"))
+        move_to(ob, col)
+        ob.location = to_scene @ Vector([float(v) for v in e.get("map") or (0, 0, 0)])
+        sp = ob.data
+        sp.sound = sounds[rel]
+        vol = x.get("volume") or [1.0, 1.0]
+        sp.volume = max(0.0, min(1.0, float(vol[-1]) * float((scripts.get(str(e.get("script"))) or {}).get("volume", 1.0))))
+        rng = x.get("range") or {"min": 3.0, "max": 25.0}
+        sp.distance_reference = max(0.01, float(rng.get("min", 3.0))) * per_metre * scale
+        sp.distance_max = max(sp.distance_reference, float(rng.get("max", 25.0)) * per_metre * scale)
+        sp.muted = muted
+        ob["castlemist_sound_script"] = int(e.get("script") or 0)
+        ob["castlemist_prop"] = int(e.get("prop") or 0)
+        made += 1
+    return made, muted and made > 0, skipped, more
+
+
 def import_world(export_dir, colliders=True, dark_decal=True, scale=1.0, verify=False, foliage_mode="all",
-                 foliage_density=1.0):
+                 foliage_density=1.0, sounds=True):
     """Builds the scene from <export_dir>/manifest.json (spec D6 "Blender"):
       GW2 <fileId>
         Models (excluded from the view layer): <fileId> per model from its .glb,
@@ -1172,10 +1350,13 @@ def import_world(export_dir, colliders=True, dark_decal=True, scale=1.0, verify=
         import returns False); records of a failed or missing model are skipped
         and counted.
         Frame Probe (probe.glb at frameProbe.map), Spawn, Sun
+        Sounds: a Speaker per prop sound (add_prop_speakers; off with sounds=False)
       World: sky.equirect as an Environment Texture, else the ambient colour.
     Materials (Task 15d): one per material key (glTF extras castlemistMaterialKey) and per
     dark-decal / uvScroll variant, shared by every model and LOD level that uses it and named
     by the manifest's sharedMaterials table; an export without keys keeps one per model.
+    A placement's texture swaps (instances[].blit) give it a copy of the model's collection, one per
+    set of swaps, with the meshes shared and one material copy per (material, swaps).
     Dark-decal materials get blend_method 'BLEND' (unless dark_decal is off);
     uvScroll entries get a Mapping-node driver frame / fps * scroll. Returns
     True, or with verify the verification's result."""
@@ -1233,6 +1414,7 @@ def import_world(export_dir, colliders=True, dark_decal=True, scale=1.0, verify=
                     a.animation_data.nla_tracks.remove(t)
         entries[k] = ModelEntry(k, m.get("fileId"), col, {base_name(a.name): a for a in acts})
         entries[k].lod_cols = lod_cols
+        entries[k].swappable = read_swappable(export_dir, m)
         entries[k].lod_levels = int((m.get("lods") or {}).get("levels") or 1)
         dark_names = set(m.get("darkDecalMaterials") or []) if dark_decal else set()
         scrolls = {}
@@ -1262,6 +1444,9 @@ def import_world(export_dir, colliders=True, dark_decal=True, scale=1.0, verify=
     # Cells.
     cell_info = []
     placed = {}
+    swap_mats = {}          # (material, swaps) -> its copy
+    swap_missing = set()
+    n_swapped = 0
     skipped = 0
     errors = []
     foliage = []          # (object, records, cell)
@@ -1274,7 +1459,7 @@ def import_world(export_dir, colliders=True, dark_decal=True, scale=1.0, verify=
         ccol = new_collection(cid, cells_col)
         props = new_collection(cid + " Props", ccol)
         ccoll = new_collection(cid + " Colliders", ccol)
-        ci = {"id": cid, "terrain": None, "water": None, "colliders": [], "wantTerrain": cell.get("chunks") is not None,
+        ci = {"id": cid, "terrain": None, "water": None, "colliders": [], "wantTerrain": cell.get("chunks") is not None and cell.get("terrain", True),
               "wantWater": cell.get("water") is not None}
         if cell.get("glb") and os.path.isfile(os.path.join(export_dir, cell["glb"])):
             names, _acts = import_glb(os.path.join(export_dir, cell["glb"]))
@@ -1305,6 +1490,10 @@ def import_world(export_dir, colliders=True, dark_decal=True, scale=1.0, verify=
                 skipped += 1
                 continue
             col = clip_collection(entry, inst["clip"], models_col, warnings) if inst.get("clip") else entry.col
+            if inst.get("blit"):
+                own = swap_collection(entry, col, inst["blit"], models_col, swap_mats, export_dir, swap_missing)
+                n_swapped += own is not col
+                col = own
             e = bpy.data.objects.new("%s p%d" % (entry.file_id, inst.get("prop", 0)), None)
             e.instance_type = 'COLLECTION'
             e.instance_collection = col
@@ -1352,6 +1541,8 @@ def import_world(export_dir, colliders=True, dark_decal=True, scale=1.0, verify=
                     ob["castlemist_foliage_model"] = mi
                     foliage.append((ob, by_model[mi], cell))
         cell_info.append(ci)
+    if swap_missing:
+        warnings.append("texture swaps: %d files are not in the export; those props keep the model's own" % len(swap_missing))
     if fol_skipped:
         warnings.append("foliage: %d records of failed or missing models skipped" % fol_skipped)
     for ci in cell_info:
@@ -1419,6 +1610,22 @@ def import_world(export_dir, colliders=True, dark_decal=True, scale=1.0, verify=
         amb = (light or {}).get("ambient") or (0.05, 0.05, 0.05)
         bg.inputs["Color"].default_value = [float(c) for c in amb][:3] + [1.0]
 
+    n_speakers = n_sound_skipped = n_sound_more = 0
+    speakers_muted = False
+    if sounds:
+        n_speakers, speakers_muted, n_sound_skipped, n_sound_more = add_prop_speakers(
+            export_dir, new_collection("Sounds", root), S @ C_B, float(scale), warnings)
+        if speakers_muted:
+            warnings.append("sounds: %d speakers start muted (more than %d); unmute the ones you want" % (
+                n_speakers, SPEAKERS_MUTED_FROM))
+        if n_sound_skipped:
+            warnings.append("sounds: %d prop sounds have no speaker (they repeat now and then, or the file did "
+                            "not load)" % n_sound_skipped)
+        if n_sound_more:
+            warnings.append("sounds: %d more looping sounds were left out: a speaker plays only the first one of its "
+                            "prop" % n_sound_more)
+    print("IMPORT_SOUNDS speakers=%d muted=%d skipped=%d more=%d" % (n_speakers, int(speakers_muted), n_sound_skipped, n_sound_more))
+
     bpy.context.view_layer.update()
     for w in warnings:
         print("IMPORT_WARN " + w)
@@ -1426,9 +1633,11 @@ def import_world(export_dir, colliders=True, dark_decal=True, scale=1.0, verify=
         print("IMPORT_ERROR " + e)
     print("IMPORT models=%d cells=%d instances=%d skipped=%d foliageObjects=%d foliageRecords=%d "
           "foliageSkipped=%d darkDecal=%d uvScroll=%d lodObjects=%d sharedMaterials=%d materialsReplaced=%d "
+          "swappedProps=%d swapMaterials=%d "
           "seconds=%.1f" % (
               len(entries), len(cell_info), len(placed), skipped, len(foliage), sum(len(f[1]) for f in foliage),
-              fol_skipped, n_decal, n_scroll, n_lod, len(shared_mats), n_replaced, time.time() - t0))
+              fol_skipped, n_decal, n_scroll, n_lod, len(shared_mats), n_replaced, n_swapped, len(swap_mats),
+              time.time() - t0))
     if not verify:
         return not errors
     return verify_world(man, placed, cell_info, probe_result, colliders, S, foliage, errors, entries)
@@ -1624,6 +1833,7 @@ def main():
         raise SystemExit(__doc__)
     ok = True
     i = 0
+    n_files, n_done = args.count("--to-fbx-file"), 0
     while i < len(args):
         cmd = args[i]
         if cmd in ("--to-fbx", "--to-fbx-file", "--check-probe", "--check-skinned-probe", "--import") and i + 1 >= len(args):
@@ -1633,6 +1843,8 @@ def main():
             i += 2
         elif cmd == "--to-fbx-file":
             ok = to_fbx_file(args[i + 1]) and ok
+            n_done += 1
+            show_count(n_done, n_files)
             i += 2
         elif cmd == "--check-probe":
             ok = check_probe(args[i + 1]) and ok
@@ -1642,17 +1854,19 @@ def main():
             i += 2
         elif cmd == "--import":
             opts = {"colliders": True, "dark_decal": True, "scale": 1.0, "verify": False,
-                    "foliage_mode": "all", "foliage_density": 1.0}
+                    "foliage_mode": "all", "foliage_density": 1.0, "sounds": True}
             save = None
             export_dir = args[i + 1]
             i += 2
-            while i < len(args) and args[i] in ("--no-colliders", "--no-dark-decal", "--scale", "--verify", "--save",
+            while i < len(args) and args[i] in ("--no-colliders", "--no-dark-decal", "--no-sounds", "--scale", "--verify", "--save",
                                          "--foliage", "--foliage-density"):
                 a = args[i]
                 if a == "--no-colliders":
                     opts["colliders"] = False
                 elif a == "--no-dark-decal":
                     opts["dark_decal"] = False
+                elif a == "--no-sounds":
+                    opts["sounds"] = False
                 elif a == "--verify":
                     opts["verify"] = True
                 elif a in ("--scale", "--save", "--foliage", "--foliage-density"):

@@ -207,6 +207,92 @@ CM_TEST(mft_list, asset_path_tooltip_and_leaf_edges) {
     }
 }
 
+// A content folder is shown like an asset path: its label with the marker, the whole dotted
+// name in the tooltip. A game name, an asset path and a guess come first; the
+// folder shows while the guess is on its way.
+CM_TEST(mft_list, content_folder_names_the_row_after_the_guess) {
+    List list(5);
+    const mft::ContentFolderName folder{L"Gw2.Common.Skin.Armor.MTX.Nightspeaker", L"Nightspeaker"};
+    const mft::ContentFolderName plain{L"Gw2.Common.Effect.MTX", L"Effect.MTX"};
+    bool guess_arrived = false, asked_to_fetch = false;
+    const std::wstring path = L"Creature\\Animal\\Crab\\Crab.amdl2";
+    mft::set_name_provider(g_list, [](const std::vector<uint32_t>& ids, bool, std::wstring& text) {
+        if (ids.front() != 1001) return false;
+        text = L"Astralaria";
+        return true;
+    });
+    mft::set_asset_path_provider(g_list, [&](uint32_t base_id) -> const std::wstring* {
+        return base_id == 2 ? &path : nullptr;
+    });
+    mft::set_content_folder_provider(g_list, [&](const std::vector<uint32_t>& ids) -> const mft::ContentFolderName* {
+        if (ids.front() == 1004) return &plain;
+        return ids.front() <= 1003 ? &folder : nullptr;   // rows 1-3: also the two named another way
+    });
+    mft::set_guess_provider(g_list, [&](uint32_t base_id, bool fetch, std::wstring& text) {
+        if (base_id == 3) return false;                   // not a model: never guessed
+        if (base_id == 4 && !guess_arrived) {
+            asked_to_fetch |= fetch;
+            return false;
+        }
+        text = L"A guess";
+        return true;
+    }, {});
+    auto cell = [](int row) {
+        wchar_t text[128]{};
+        NMLVDISPINFOW request{};
+        request.hdr.code = LVN_GETDISPINFOW;
+        request.item.mask = LVIF_TEXT;
+        request.item.iItem = row;
+        request.item.iSubItem = 9;
+        request.item.pszText = text;
+        request.item.cchTextMax = 128;
+        mft::handle_notify(g_list, &request.hdr);
+        return std::wstring(text);
+    };
+    auto tip = [](int row) {
+        wchar_t buf[256]{};
+        NMLVGETINFOTIPW request{};
+        request.hdr.code = LVN_GETINFOTIPW;
+        request.iItem = row;
+        request.pszText = buf;
+        request.cchTextMax = 256;
+        mft::handle_notify(g_list, &request.hdr);
+        return std::wstring(buf);
+    };
+    CHECK(cell(0) == L"Astralaria");                 // the game's name wins
+    CHECK(cell(1) == L"◇ Crab");                     // then the asset path
+    CHECK(cell(2) == L"◇ Nightspeaker");             // no guess: the content folder's label
+    CHECK(cell(3) == L"◇ Effect.MTX");               // the guess is pending: the folder meanwhile
+    CHECK(asked_to_fetch);                           // and drawing the row asked for the guess
+    CHECK(cell(4) == L"~ A guess");
+    CHECK(tip(0).empty());
+    CHECK(tip(1) == L"Asset path: Creature\\Animal\\Crab\\Crab.amdl2");
+    CHECK(tip(2) == L"Content folder: Gw2.Common.Skin.Armor.MTX.Nightspeaker");
+    CHECK(tip(3) == L"Content folder: Gw2.Common.Effect.MTX");
+    CHECK(tip(4).empty());
+
+    std::wstring text, full;
+    CHECK(mft::row_name_of(g_list, 3, false, text, &full) == mft::RowNameTier::Folder);
+    CHECK(text == L"Nightspeaker");
+    CHECK(full == folder.full);   // what the shell shows in the header
+
+    guess_arrived = true;
+    CHECK(cell(3) == L"~ A guess");                  // the guess takes the folder's place
+    CHECK(tip(3).empty());
+    CHECK(mft::row_name_of(g_list, 4, false, text) == mft::RowNameTier::Guess);
+
+    // Sorting by Name follows the same order: name, asset path, guesses, folder.
+    NMLISTVIEW click{};
+    click.hdr.code = LVN_COLUMNCLICK;
+    click.iSubItem = 9;
+    mft::handle_notify(g_list, &click.hdr);
+    CHECK(cell(0) == L"Astralaria");
+    CHECK(cell(1) == L"◇ Crab");
+    CHECK(cell(2) == L"~ A guess");
+    CHECK(cell(3) == L"~ A guess");
+    CHECK(cell(4) == L"◇ Nightspeaker");
+}
+
 // The embedded classic window binds a new archive without opening its first row; the
 // classic window opens it.
 CM_TEST(mft_list, a_new_source_opens_its_first_row_unless_told_not_to) {

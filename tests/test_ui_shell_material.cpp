@@ -9,6 +9,7 @@
 
 #include "material_view_fixture.h"
 
+#include "castlemist/render/model_renderer.h"
 #include "castlemist/ui/shell_material.h"
 #include "castlemist/ui/shell_viewers.h"
 
@@ -364,6 +365,162 @@ CM_TEST(shell_material, previews_only_matching_meshes_and_drops_stale_results) {
     CHECK(!s.state().models);
 }
 
+namespace {
+
+// A session on the fixture AMAT whose results the test applies itself.
+struct Bench {
+    std::deque<std::function<void()>> posted;
+    std::vector<ex::PreviewShape> drew;   // what the shader was asked to draw
+    bool shader_draws = true;
+    std::shared_ptr<cm::MaterialShader> shader;
+    std::unique_ptr<cm::MaterialSession> s;
+    Bench() {
+        cm::MaterialSession::Env env;
+        env.post = [this](auto f) { posted.push_back(std::move(f)); };
+        env.tpl = [] { return std::make_shared<const nlohmann::json>(mf::material_template()); };
+        env.models = [](uint32_t base) -> std::optional<cm::MaterialModels> {
+            if (base == 3) return std::nullopt;                      // no index
+            if (base == 2) return cm::MaterialModels{};              // no model uses it
+            return cm::MaterialModels{{4, 11, 99, 1, {}}};
+        };
+        env.load = [](uint32_t) {
+            auto model = std::make_shared<ModelPreview>();
+            model->materials.resize(1);
+            model->materials[0].materialFile = 99;
+            model->materials[0].diffuseTex = 0;
+            auto& tex = model->textures.emplace_back();
+            tex.width = tex.height = 1;
+            tex.rgba = {255, 0, 0, 255};
+            auto& mesh = model->meshes.emplace_back();
+            mesh.vertices.resize(3);
+            mesh.vertices[1].px = 1;
+            mesh.vertices[2].pz = 1;
+            mesh.indices = {0, 1, 2};
+            return model;
+        };
+        env.shader = [this](uint32_t, uint32_t, uint32_t) {
+            return shader ? std::make_shared<cm::MaterialShader>(*shader) : nullptr;
+        };
+        env.draw = [this](const cm::MaterialShader&, ex::PreviewShape shape, int size, std::vector<uint8_t>& rgba) {
+            drew.push_back(shape);
+            rgba.assign(static_cast<size_t>(size) * size * 4, 40);
+            if (shader_draws) std::fill_n(rgba.begin() + 4000, 4000, uint8_t{200});
+            return true;
+        };
+        s = std::make_unique<cm::MaterialSession>(env);
+    }
+    void open(uint32_t base) {
+        s->open(base, std::make_shared<const std::vector<uint8_t>>(mf::amat()));
+        for (int i = 0; i < 3; ++i) {
+            s->drain();
+            std::deque<std::function<void()>> q;
+            q.swap(posted);
+            for (auto& f : q) f();
+        }
+    }
+    const cm::MaterialState& state() const { return s->state(); }
+};
+
+std::shared_ptr<cm::MaterialShader> some_shader() {
+    auto m = std::make_shared<cm::MaterialShader>();
+    m->material.ok = true;
+    return m;
+}
+
+} // namespace
+
+CM_TEST(shell_material, the_shape_choice_draws_with_the_game_shader_and_is_kept) {
+    Bench b;
+    b.shader = some_shader();
+    b.open(1);
+    CHECK(b.state().shown == cm::MaterialShape::Model);
+    CHECK(b.state().picture.pixels.rgba == b.state().preview.rgba);
+    CHECK_FALSE(b.state().picture.game_shader);
+    CHECK(b.state().picture.label.find("game shader") == std::string::npos);
+    CHECK(b.drew.empty());   // nothing is drawn before it is asked for
+    b.s->set_shape(cm::MaterialShape::Box);
+    CHECK(b.drew == std::vector<ex::PreviewShape>{ex::PreviewShape::Box});
+    CHECK(b.state().picture.game_shader);
+    CHECK(b.state().picture.label.find("game shader") != std::string::npos);
+    b.s->set_shape(cm::MaterialShape::Sphere);
+    b.s->set_shape(cm::MaterialShape::Box);
+    CHECK_EQ(b.drew.size(), size_t(2));   // the box was kept
+    b.s->backdrop_changed();              // another theme: drawn again, on the new colour
+    CHECK_EQ(b.drew.size(), size_t(3));
+    CHECK(b.state().picture.game_shader);
+    // The next material opens on the same shape, with a picture of its own.
+    b.open(5);
+    CHECK(b.state().shape == cm::MaterialShape::Box);
+    CHECK_EQ(b.drew.size(), size_t(4));
+    b.s->close();
+    b.open(1);
+    CHECK(b.state().shown == cm::MaterialShape::Box);
+    CHECK(b.state().picture.pixels.valid());
+}
+
+CM_TEST(shell_material, without_the_shader_the_shapes_wear_the_plain_texture_and_say_so) {
+    Bench b;
+    for (const bool blank : {false, true}) {   // no shader at all, or one that draws nothing
+        b.shader = blank ? some_shader() : nullptr;
+        b.shader_draws = false;
+        b.open(1);
+        std::vector<std::shared_ptr<const std::vector<uint8_t>>> seen;
+        for (const auto shape : {cm::MaterialShape::Sphere, cm::MaterialShape::Box, cm::MaterialShape::Flat}) {
+            b.s->set_shape(shape);
+            const cm::MaterialPicture& p = b.state().picture;
+            CHECK(p.pixels.valid());
+            CHECK_FALSE(p.game_shader);
+            CHECK(p.label.find("texture only") != std::string::npos);
+            CHECK(p.note.empty());
+            CHECK(std::ranges::find(seen, p.pixels.rgba) == seen.end());
+            seen.push_back(p.pixels.rgba);
+        }
+        b.s->set_shape(cm::MaterialShape::Model);
+    }
+}
+
+CM_TEST(shell_material, a_material_no_model_uses_shows_a_shape_or_says_why) {
+    Bench b;
+    b.open(2);
+    CHECK_FALSE(b.state().can_preview);
+    CHECK_FALSE(b.state().picture.pixels.valid());
+    CHECK(b.state().picture.note.find("No model uses this material") == 0);
+    b.open(3);
+    CHECK(b.state().picture.note.find("needs a model") != std::string::npos);
+    // It takes no texture: the sphere stands in for the model, and the choice stays.
+    b.shader = some_shader();
+    b.open(2);
+    CHECK(b.state().can_preview);
+    CHECK(b.state().shape == cm::MaterialShape::Model);
+    CHECK(b.state().shown == cm::MaterialShape::Sphere);
+    CHECK(b.state().picture.game_shader);
+    b.s->set_shape(cm::MaterialShape::Flat);
+    CHECK(b.state().shown == cm::MaterialShape::Flat);
+}
+
+CM_TEST(shell_material, a_shader_is_used_only_with_the_textures_it_needs) {
+    cm::MaterialShader m;
+    CHECK_FALSE(cm::material_shader_usable(m, true));
+    m.material.ok = true;
+    CHECK(cm::material_shader_usable(m, false));
+    GameSamplerCPU engine, normal, diffuse;
+    engine.engineRole = 34;
+    engine.global = 1;
+    normal.role = "normal";
+    normal.global = 1;
+    diffuse.role = "diffuse";
+    diffuse.global = 1;
+    m.material.samplers = {engine};
+    CHECK(cm::material_shader_usable(m, false));
+    m.material.samplers = {engine, normal};
+    CHECK(cm::material_shader_usable(m, true));
+    CHECK_FALSE(cm::material_shader_usable(m, false));
+    m.material.samplers = {engine, normal, diffuse};   // the composited armour atlas, or it did not decode
+    CHECK_FALSE(cm::material_shader_usable(m, true));
+    m.material.samplers[2].gameTex = 0;
+    CHECK(cm::material_shader_usable(m, true));
+}
+
 CM_TEST(shell_material_dat, indexed_material_has_models_and_a_visible_preview) {
     namespace db = castlemist::db;
     namespace gw2 = castlemist::test::gw2;
@@ -406,12 +563,45 @@ CM_TEST(shell_material_dat, indexed_material_has_models_and_a_visible_preview) {
     }));
     CHECK(state.preview.valid());
     CHECK(state.cube.valid());
+    CHECK(state.sphere.valid());
+    // The game shader and its textures came too, so the shapes need not fall back.
+    CHECK(state.shader && state.shader->material.ok && !state.shader->material.samplers.empty());
     if (state.models && state.preview_row >= 0) {
         const auto& model = state.models->at(static_cast<size_t>(state.preview_row));
         CHECK_EQ(FIXTURE_ROW(dat, model.file_id, "MODL") + 1, model.base_id);
         CHECK_EQ(FIXTURE_ROW(dat, model.material_file_id, "AMAT"), row);
         std::printf("  %s, previewed model %u\n", state.usage.c_str(), model.file_id);
     }
+    // On a device, every shape is drawn by the material's own shader.
+    HWND wnd = CreateWindowExA(0, "STATIC", "", WS_POPUP, 0, 0, 64, 64, nullptr, nullptr, nullptr, nullptr);
+    const bool device = wnd && castlemist::render::initialize(wnd);
+    if (!device) std::printf("  no D3D11 device: the shapes wear the plain texture\n");
+    for (int row = 0; state.models && row < static_cast<int>(std::min<size_t>(2, state.models->size())); ++row) {
+        session.preview(row);
+        for (int i = 0; i < 3; ++i) {
+            session.drain();
+            std::deque<std::function<void()>> q;
+            q.swap(posted);
+            for (auto& f : q) f();
+        }
+        for (const auto shape : {cm::MaterialShape::Model, cm::MaterialShape::Sphere, cm::MaterialShape::Box, cm::MaterialShape::Flat}) {
+            session.set_shape(shape);
+            const cm::MaterialPicture& p = state.picture;
+            CHECK(p.pixels.valid());
+            CHECK_EQ(p.game_shader, device && shape != cm::MaterialShape::Model);
+            const char* dir = std::getenv("CM_TEST_SHOTS");   // to look at: one .ppm each
+            if (!p.pixels.valid() || !dir || !*dir) continue;
+            const std::string file = std::string(dir) + "/dat-" + std::to_string(row) + "-" + std::to_string(static_cast<int>(shape)) + ".ppm";
+            if (std::FILE* f = std::fopen(file.c_str(), "wb")) {
+                std::fprintf(f, "P6\n%d %d\n255\n", p.pixels.width, p.pixels.height);
+                for (size_t i = 0; i < p.pixels.rgba->size(); i += 4) std::fwrite(p.pixels.rgba->data() + i, 1, 3, f);
+                std::fclose(f);
+            }
+        }
+        session.set_shape(cm::MaterialShape::Model);
+    }
+    if (device) castlemist::render::shutdown();
+    if (wnd) DestroyWindow(wnd);
 }
 
 CM_TEST(shell_material, the_registry_picks_the_material_card) {

@@ -25,10 +25,13 @@
 #include <d3dcompiler.h>
 #include <wrl/client.h>
 
+#include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <map>
 #include <set>
 #include <memory>
 #include <string>
@@ -54,6 +57,16 @@ CM_TEST(world_game, map_env_uniforms_follow_the_rig) {
     CHECK_NEAR(v["BacklightColor"][0], 0.0f, 0.0f);
 }
 
+// Its vertex layout must fit the shader it shares with the model view; without it no world opens.
+CM_TEST(world_game, the_light_pass_is_created_on_a_device) {
+    Microsoft::WRL::ComPtr<ID3D11Device> dev;
+    if (FAILED(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, 0, nullptr, 0, D3D11_SDK_VERSION, &dev,
+                                 nullptr, nullptr)))
+        SKIP_NO_DEVICE("no D3D11 software device");
+    WorldGamePass pass;
+    CHECK(pass.create_prepass(dev.Get()));
+}
+
 CM_TEST(world_game, base_uniforms_hold_the_measured_constants) {
     GameVals v;
     game_base_uniforms(v, 1.0f);
@@ -61,6 +74,9 @@ CM_TEST(world_game, base_uniforms_hold_the_measured_constants) {
     CHECK_NEAR(v["AlphaRef"][0], 0.25f, 0.0f);
     CHECK_NEAR(v["fxclr"][0], 1.0f, 0.0f);
     CHECK_NEAR(v["LightCount"][0], 0.0f, 0.0f);
+    // Zeros here take the base colour out of every skin and hair shader.
+    CHECK_NEAR(v["CharLightCurve"][1], 0.5f, 0.0f);
+    CHECK_NEAR(v["CharLightCurve"][2], 1.0f, 0.0f);
 }
 
 CM_TEST(world_game, cbuffer_fill_writes_uniforms_then_constants) {
@@ -339,6 +355,45 @@ bool centre_pixel(WorldView& v, int w, int h, int rgb[3]) {
 
 } // namespace
 
+// A game VS's COLOR is the vertex colour, in the file's B, G, R, A order: it took the position.
+CM_TEST(world_game, a_game_shader_reads_the_vertex_colour) {
+    const int W = 160, H = 120;
+    HWND wnd = game_window(W, H);
+    if (!wnd) SKIP_NO_DEVICE("no window");
+    struct Closer { HWND h; ~Closer() { DestroyWindow(h); } } closer{wnd};
+    auto game = std::make_shared<ModelPreview>(*game_cube());
+    GameMaterial& m = game->gameMaterials[0];
+    m.vsDXBC = compile("cbuffer U : register(b0) { float4x4 WorldViewProjection; };\n"
+                       "struct O { float4 p : SV_Position; float4 c : TEXCOORD0; };\n"
+                       "O VSMain(float3 p : POSITION, float4 c : COLOR) { O o; o.p = mul(float4(p, 1.0), WorldViewProjection);"
+                       " o.c = c; return o; }\n", "VSMain", "vs_5_0");
+    m.psDXBC = compile("Texture2D t0 : register(t0); SamplerState s0 : register(s0);\n"
+                       "float4 PSMain(float4 p : SV_Position, float4 c : TEXCOORD0) : SV_Target {"
+                       " return float4(c.rgb, 1.0) * t0.Sample(s0, float2(0.5, 0.5)); }\n", "PSMain", "ps_5_0");
+    auto cube = std::make_shared<ModelPreview>(*plain_cube());
+    for (GVertex& vert : cube->meshes[0].vertices) {
+        const uint8_t rgba[4] = {200, 100, 50, 255};
+        std::memcpy(vert.col, rgba, 4);
+    }
+    WorldView v;
+    CREATE_VIEW_OR_SKIP(v, wnd);
+    v.set_world(one_prop(400));
+    v.add_models({{0u, cube}});
+    v.set_shading(WorldShading::Shader);
+    WorldCamera cam;
+    cam.farDist = 5000;
+    v.add_game_materials({{0u, game}});
+    v.add_textures({white_701()});
+    v.prepare_shader(cam, 0);
+    v.render(cam);
+    CHECK_EQ(v.stats().shaderInstances, 1);
+    int px[3];
+    CHECK(centre_pixel(v, W, H, px));
+    CHECK_NEAR(px[0], 50, 2);
+    CHECK_NEAR(px[1], 100, 2);
+    CHECK_NEAR(px[2], 200, 2);
+}
+
 CM_TEST(world_game, near_prop_draws_with_its_game_shader) {
     const int W = 160, H = 120;
     HWND wnd = game_window(W, H);
@@ -399,6 +454,142 @@ CM_TEST(world_game, near_prop_draws_with_its_game_shader) {
     v.render(cam);
     CHECK_EQ(v.stats().shaderInstances, 0);
     CHECK_EQ(v.stats().shaderDraws, 0);
+}
+
+namespace {
+
+std::shared_ptr<const CappedTexture> solid_texture(uint32_t id, uint8_t r, uint8_t g, uint8_t b) {
+    auto t = std::make_shared<CappedTexture>();
+    t->fileId = id;
+    t->width = t->height = 1;
+    t->mips.push_back({r, g, b, 255});
+    return t;
+}
+
+/// Six placements of one model, 400 units off: as it is (east), swapped to 702 (north, and
+/// another behind it), to 703, whose decode fails (west), and with only a slot the model
+/// does not have (south).
+castlemist::world::WorldScene swapped_props() {
+    castlemist::world::WorldScene s = one_prop(400);
+    auto add = [&](float x, float y, int slot, uint32_t file) {
+        castlemist::world::PropInstance p = s.props[0];
+        p.world[12] = x;
+        p.world[13] = y;
+        p.blit[slot] = file;
+        p.blitCount = 7;
+        s.props.push_back(p);
+    };
+    add(0, 400, 5, 702);
+    add(0, 700, 5, 702);
+    add(-400, 0, 5, 703);
+    add(0, -400, 1, 702);
+    s.props.push_back(s.props[1]);   // the second set again, with a slot that changes nothing
+    s.props.back().world[13] = 1000;
+    s.props.back().blit[0] = 999;
+    return s;
+}
+
+} // namespace
+
+// A placement's blitTextures swap the model's textures whose blitId names the slot, in
+// every look that shows textures; identical swaps draw together; a file that fails keeps
+// the model's own texture.
+CM_TEST(world_game, placements_draw_with_their_own_textures) {
+    const int W = 160, H = 120;
+    HWND wnd = game_window(W, H);
+    if (!wnd) SKIP_NO_DEVICE("no window");
+    struct Closer { HWND h; ~Closer() { DestroyWindow(h); } } closer{wnd};
+    WorldView v;
+    CREATE_VIEW_OR_SKIP(v, wnd);
+    v.set_world(swapped_props());
+    auto cube = std::make_shared<ModelPreview>(*plain_cube());
+    cube->materials[0].blitSlots = {{701u, "propmate"}};   // slot 5
+    v.add_models({{0u, cube}});
+    CHECK_EQ(v.stats().swapSets, 2);       // 702 and 703; the other two sets add nothing
+    CHECK_EQ(v.stats().swappedProps, 4);
+    auto broken = std::make_shared<CappedTexture>();
+    broken->fileId = 703;
+    v.add_textures({white_701(), solid_texture(702, 255, 0, 0), broken});
+    v.add_game_materials({{0u, game_cube()}});
+
+    struct Side { float x, y; bool red; };
+    const Side sides[] = {{1, 0, false}, {0, 1, true}, {-1, 0, false}, {0, -1, false}};
+    for (const WorldShading look : {WorldShading::Materials, WorldShading::Shader, WorldShading::InGame}) {
+        v.set_shading(look);
+        for (const Side& d : sides) {
+            WorldCamera cam;
+            cam.farDist = 5000;
+            cam.fwd[0] = d.x;
+            cam.fwd[1] = d.y;
+            v.prepare_shader(cam, 0);
+            v.render(cam);
+            int px[3];
+            CHECK(centre_pixel(v, W, H, px));
+            std::printf("      look %d side %.0f,%.0f: %d %d %d, %d draws\n", static_cast<int>(look), d.x, d.y, px[0],
+                        px[1], px[2], v.stats().draws);
+            CHECK(px[0] > 60);
+            if (d.red) CHECK(px[1] < 10);
+            else CHECK(px[1] > 60);
+            if (look != WorldShading::Materials) {
+                CHECK_EQ(v.stats().shaderPending, 0);
+                CHECK_EQ(v.stats().shaderModels, 1);   // the swaps share their model's build
+                CHECK_EQ(v.stats().shaderPrograms, 2);
+            }
+        }
+    }
+    // The three red ones stand in a row to the north: one batch per LOD, not one per prop.
+    v.set_shading(WorldShading::Materials);
+    WorldCamera north;
+    north.farDist = 5000;
+    north.fwd[0] = 0;
+    north.fwd[1] = 1;
+    v.render(north);
+    CHECK_EQ(v.stats().visible, 3);
+    CHECK_EQ(v.stats().draws, 1);
+}
+
+// A placement's own shader values (prp2 `constants`) reach the mesh they name, and only it.
+CM_TEST(world_game, placements_draw_with_their_own_shader_values) {
+    const int W = 160, H = 120;
+    HWND wnd = game_window(W, H);
+    if (!wnd) SKIP_NO_DEVICE("no window");
+    struct Closer { HWND h; ~Closer() { DestroyWindow(h); } } closer{wnd};
+    WorldView v;
+    CREATE_VIEW_OR_SKIP(v, wnd);
+    castlemist::world::WorldScene s = one_prop(400);   // east: as the model is
+    auto add = [&](float x, float y, uint32_t mesh, const char* name) {
+        castlemist::world::PropInstance p = s.props[0];
+        p.world[12] = x;
+        p.world[13] = y;
+        p.constants = {{name, {1, 0, 0, 1}, mesh}};
+        s.props.push_back(p);
+    };
+    add(0, 400, 0, "tintc");    // north: red
+    add(-400, 0, 7, "tintc");   // west: a mesh the model does not have
+    add(0, -400, 0, "nosuch");  // south: a value the shader does not read
+    v.set_world(s);
+    auto cube = std::make_shared<ModelPreview>(*plain_cube());
+    cube->meshes[0].sourceIndex = 0;
+    v.add_models({{0u, cube}});
+    CHECK_EQ(v.stats().swappedProps, 2);
+    v.add_textures({white_701()});
+    v.add_game_materials({{0u, game_cube()}});
+    v.set_shading(WorldShading::InGame);
+    struct Side { float x, y; bool red; };
+    for (const Side& d : {Side{1, 0, false}, Side{0, 1, true}, Side{-1, 0, false}, Side{0, -1, false}}) {
+        WorldCamera cam;
+        cam.farDist = 5000;
+        cam.fwd[0] = d.x;
+        cam.fwd[1] = d.y;
+        v.prepare_shader(cam, 0);
+        v.render(cam);
+        int px[3];
+        CHECK(centre_pixel(v, W, H, px));
+        std::printf("      side %.0f,%.0f: %d %d %d\n", d.x, d.y, px[0], px[1], px[2]);
+        CHECK(px[0] > 60);
+        CHECK_EQ(px[1] < 10, d.red);
+    }
+    CHECK_EQ(v.stats().shaderModels, 1);
 }
 
 CM_TEST(world_game, unusable_game_material_falls_back) {
@@ -559,6 +750,68 @@ castlemist::world::WorldScene terrain_scene() {
 }
 
 } // namespace
+
+// The pages cover their 4x4 chunks once: sampled clamped, while the ground textures wrap.
+// At u = 0 a 4-texel texture (white, then black) reads white clamped, mid grey wrapped.
+CM_TEST(world_game, ingame_terrain_pages_clamp_and_ground_wraps) {
+    using castlemist::world::TerrainTexRole;
+    CHECK(game_terrain_role_clamps(TerrainTexRole::Blend) && game_terrain_role_clamps(TerrainTexRole::Modx));
+    CHECK(!game_terrain_role_clamps(TerrainTexRole::Color) && !game_terrain_role_clamps(TerrainTexRole::Normal) &&
+          !game_terrain_role_clamps(TerrainTexRole::Other));
+    const char* const ps =
+        "Texture2D t0 : register(t0); Texture2D t1 : register(t1); Texture2D t2 : register(t2);\n"
+        "SamplerState s0 : register(s0); SamplerState s1 : register(s1); SamplerState s2 : register(s2);\n"
+        "float4 PSMain(float4 pos : SV_Position) : SV_Target { float2 e = float2(0, 0.5);\n"
+        "    return float4(t0.Sample(s0, e).r, t1.Sample(s1, e).r, t2.Sample(s2, e).r, 1); }\n";
+    auto m = std::make_shared<GameMaterial>(*terrain_amat());
+    m->psDXBC = compile(ps, "PSMain", "ps_5_0");
+    m->psUniforms.clear();
+    m->psConsts.clear();
+    m->samplers.clear();
+    for (int k = 0; k < 3; ++k) {
+        GameSamplerCPU smp;
+        smp.slot = smp.gameTex = k;
+        m->samplers.push_back(smp);
+    }
+    std::vector<std::shared_ptr<const CappedTexture>> tex;
+    for (uint32_t id : {701u, 702u, 703u}) {
+        auto t = std::make_shared<CappedTexture>();
+        t->fileId = id;
+        t->width = 4;
+        t->height = 1;
+        std::vector<uint8_t> px(16, 0);
+        for (int x = 0; x < 4; ++x) px[x * 4 + 3] = 255;
+        px[0] = px[1] = px[2] = 255;
+        t->mips.push_back(std::move(px));
+        tex.push_back(std::move(t));
+    }
+    castlemist::world::WorldScene s = terrain_scene();
+    castlemist::world::TerrainMaterial& tm = s.terrain.chunks[0].material;
+    tm.pickerFileId = 702;
+    tm.picker2FileId = 703;
+    tm.texIndexFileIds = {701, 0, 0};
+    tm.texIndexRoles = {TerrainTexRole::Color, TerrainTexRole::Blend, TerrainTexRole::Modx};
+
+    const int W = 160, H = 120;
+    HWND wnd = game_window(W, H);
+    if (!wnd) SKIP_NO_DEVICE("no window");
+    struct Closer { HWND h; ~Closer() { DestroyWindow(h); } } closer{wnd};
+    WorldView v;
+    CREATE_VIEW_OR_SKIP(v, wnd);
+    v.set_world(s);
+    v.add_textures(tex);
+    v.set_shading(WorldShading::InGame);
+    v.add_terrain_game_materials({{187795u, m}});
+    const WorldCamera cam = v.frame_all(nullptr);
+    CHECK_EQ(v.prepare_shader(cam, 0), 0);
+    v.render(cam);
+    CHECK_EQ(v.stats().terrainGame, 1);
+    int px[3];
+    CHECK(centre_pixel(v, W, H, px));
+    CHECK_NEAR(px[0], 128, 2);   // the ground tiles
+    CHECK_EQ(px[1], 255);        // blend page
+    CHECK_EQ(px[2], 255);        // modx page
+}
 
 CM_TEST(world_game, ingame_terrain_draws_with_its_amat) {
     const int W = 160, H = 120;
@@ -1027,6 +1280,94 @@ Gw2Dat& ingame_dat_or_skip() {
 
 } // namespace
 
+// Map 2770873 in Materials: the lamp 79638's glow card (AMAT 71203) was a black square and
+// the dark rock 80005 (AMAT 69856) see-through. The materials' own state words settle both.
+CM_TEST(world_game, real_state_words_settle_glow_and_rock) {
+    Gw2Dat& dat = ingame_dat_or_skip();
+    MaterialBlendWords words;
+    ModelLoadOptions opts{/*wantGame=*/false, /*decodeTextures=*/false};
+    opts.blendWords = &words;
+    const auto mode = [&](uint32_t file, uint32_t amat, bool looksLikeEffect) {
+        const auto pv = load_model_by_fileid(dat, file, opts);
+        if (pv)
+            for (const ModelMaterialCPU& m : pv->materials)
+                if (m.materialFile == amat) return world_alpha_mode(m, false, looksLikeEffect);
+        return WorldAlpha::Count;
+    };
+    CHECK(mode(79638, 71203, false) == WorldAlpha::Additive);
+    CHECK(mode(80005, 69856, true) == WorldAlpha::Opaque);
+}
+
+// Map 1839188 places the yellow sulfur rock 1493553 only with other textures: the rock
+// it draws is grey.
+CM_TEST(world_game, real_rock_draws_with_the_maps_textures) {
+    namespace cw = castlemist::world;
+    Gw2Dat& dat = ingame_dat_or_skip();
+    const cw::WorldScene s = cw::load_world(dat, 1839188, *castlemist::tpl::get());
+    const auto pv = load_model_by_fileid(dat, 1493553, ModelLoadOptions{/*wantGame=*/false, /*decodeTextures=*/false});
+    CHECK(pv != nullptr);
+    if (!pv) return;
+    cw::BlitSlots slots;
+    for (const ModelMaterialCPU& m : pv->materials) slots.insert(slots.end(), m.blitSlots.begin(), m.blitSlots.end());
+    int placed = 0, grey = 0;
+    const cw::PropInstance* one = nullptr;
+    for (const cw::PropInstance& p : s.props) {
+        if (s.models[p.model].fileId != 1493553) continue;
+        ++placed;
+        cw::PropBlit b;
+        std::copy(std::begin(p.blit), std::end(p.blit), b.begin());
+        CHECK(cw::swapped_texture(slots, 1493478, b) != 1493478u);   // never the yellow one
+        if (cw::swapped_texture(slots, 1493478, b) == 1003105u) {
+            ++grey;
+            one = &p;
+        }
+    }
+    std::printf("    1493553: %d placements, %d with 1003105\n", placed, grey);
+    CHECK(placed > 300);
+    CHECK(one != nullptr);
+    if (!one) return;
+
+    // One placement with the map's textures, then the model alone, seen from the origin.
+    float lo[3] = {1e30f, 1e30f, 1e30f}, hi[3] = {-1e30f, -1e30f, -1e30f};
+    for (const ModelMeshCPU& m : pv->meshes)
+        for (const GVertex& x : m.vertices)
+            for (int k = 0; k < 3; ++k) {
+                lo[k] = std::min(lo[k], (&x.px)[k]);
+                hi[k] = std::max(hi[k], (&x.px)[k]);
+            }
+    const float r = std::max({hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]});
+    const int W = 160, H = 120;
+    HWND wnd = game_window(W, H);
+    if (!wnd) SKIP_NO_DEVICE("no window");
+    struct Closer { HWND h; ~Closer() { DestroyWindow(h); } } closer{wnd};
+    for (const bool swapped : {true, false}) {
+        cw::WorldScene alone = one_prop(400);
+        cw::PropInstance& p = alone.props[0];
+        for (int k = 0; k < 3; ++k) p.world[12 + k] = (k == 0 ? 1.5f * r : 0.0f) - (lo[k] + hi[k]) / 2;
+        if (swapped) std::copy(std::begin(one->blit), std::end(one->blit), p.blit);
+        WorldView v;
+        CREATE_VIEW_OR_SKIP(v, wnd);
+        v.set_world(alone);
+        v.add_models({{0u, pv}});
+        std::vector<std::shared_ptr<const CappedTexture>> tex;
+        for (uint32_t id : {1493478u, 1003105u}) {
+            auto t = std::make_shared<CappedTexture>();
+            CHECK(decode_texture_capped(dat, id, 256, *t));
+            t->fileId = id;
+            tex.push_back(t);
+        }
+        v.add_textures(tex);
+        v.set_shading(WorldShading::Materials);
+        WorldCamera cam;
+        cam.farDist = 10 * r;
+        v.render(cam);
+        int px[3];
+        CHECK(centre_pixel(v, W, H, px));
+        std::printf("    %s: %d %d %d\n", swapped ? "the map's" : "the model's", px[0], px[1], px[2]);
+        CHECK_EQ(px[0] - px[2] > 40, !swapped);   // yellow: far less blue than red
+    }
+}
+
 // Each map's terrain shares one lo-res AMAT (187795) over 10 texIndexArray
 // positions; its positional trace samples only those positions, at least a
 // colour layer and the blend page, and its VS reads nothing past the 72-byte
@@ -1119,6 +1460,226 @@ CM_TEST(world_game, ingame_real_terrain_amats_build_and_fog) {
         CHECK_EQ(static_cast<size_t>(v.stats().terrainChunksBuilt), withTiles);
         CHECK_EQ(v.stats().gameFog, 0);
     }
+}
+
+// ---- Real data: the edges between blend pages ------------------------------------
+// A chunk at a page's edge samples half a texel past it. The pages' own data runs on
+// across the edge (the census below), so the frame must too: with a wrapping sampler the
+// far side of the page shows as a line one page texel wide (a cross where four pages meet;
+// Dragon's End 2644196).
+
+namespace {
+
+const castlemist::world::TerrainChunk* chunk_at(const castlemist::world::Terrain& t, int cx, int cy) {
+    if (cx < 0 || cy < 0 || cx >= t.chunksX || cy >= t.chunksY) return nullptr;
+    return &t.chunks[static_cast<size_t>(cy) * t.chunksX + cx];
+}
+
+struct PageEdge {
+    int cx = -1, cy = 0;      ///< the chunk west (or north) of the edge
+    bool vertical = true;     ///< the edge runs north-south
+    double wrapStep = 0;      ///< mean |last texel - the page's first|: what wrapping mixes in
+    double acrossStep = 0;    ///< mean |last texel - the next page's first|
+    double insideStep = 0;    ///< mean |last texel - the one before it|
+};
+
+using PageMap = std::map<uint32_t, std::shared_ptr<const CappedTexture>>;
+
+const CappedTexture* page_of(Gw2Dat& dat, PageMap& pages, uint32_t id) {
+    if (!id) return nullptr;
+    auto it = pages.find(id);
+    if (it == pages.end()) {
+        auto t = std::make_shared<CappedTexture>();
+        decode_texture_capped(dat, id, WorldMaterialSettings{}.maxTextureSize, *t);
+        t->fileId = id;
+        it = pages.emplace(id, t).first;
+    }
+    return it->second->mips.empty() ? nullptr : it->second.get();
+}
+
+/// Every chunk side that lies between two different blend pages.
+std::vector<PageEdge> page_edges(Gw2Dat& dat, const castlemist::world::Terrain& t, PageMap& pages) {
+    std::vector<PageEdge> out;
+    for (const auto& c : t.chunks)
+        for (const bool vertical : {true, false}) {
+            const auto* n = vertical ? chunk_at(t, c.cx + 1, c.cy) : chunk_at(t, c.cx, c.cy + 1);
+            if (!n || c.material.pickerFileId == n->material.pickerFileId) continue;
+            const CappedTexture* a = page_of(dat, pages, c.material.pickerFileId);
+            const CappedTexture* b = page_of(dat, pages, n->material.pickerFileId);
+            if (!a || !b || a->width != b->width || a->height != b->height) continue;
+            const int along = vertical ? a->height : a->width, last = (vertical ? a->width : a->height) - 1;
+            const int from = static_cast<int>(c.material.pickerOffset[vertical ? 1 : 0] * along);
+            const int count = static_cast<int>(c.material.pickerScale * along);
+            auto px = [&](const CappedTexture* p, int across, int k, int ch) {
+                const int x = vertical ? across : k, y = vertical ? k : across;
+                return static_cast<int>(p->mips[0][(static_cast<size_t>(y) * p->width + x) * 4 + ch]);
+            };
+            PageEdge e;
+            e.cx = c.cx;
+            e.cy = c.cy;
+            e.vertical = vertical;
+            for (int k = from; k < from + count; ++k)
+                for (int ch = 0; ch < 4; ++ch) {
+                    const int v = px(a, last, k, ch);
+                    e.wrapStep += std::abs(v - px(a, 0, k, ch));
+                    e.acrossStep += std::abs(v - px(b, 0, k, ch));
+                    e.insideStep += std::abs(v - px(a, last - 1, k, ch));
+                }
+            const double n4 = 4.0 * count;
+            e.wrapStep /= n4;
+            e.acrossStep /= n4;
+            e.insideStep /= n4;
+            out.push_back(e);
+        }
+    return out;
+}
+
+bool read_bmp(const std::string& path, int w, int h, std::vector<uint8_t>& rgb) {
+    std::vector<uint8_t> b;
+    if (FILE* f = std::fopen(path.c_str(), "rb")) {
+        uint8_t buf[65536];
+        size_t n;
+        while ((n = std::fread(buf, 1, sizeof buf, f)) > 0) b.insert(b.end(), buf, buf + n);
+        std::fclose(f);
+    }
+    const size_t stride = static_cast<size_t>((w * 3 + 3) & ~3);
+    if (b.size() < 54 + stride * h) return false;
+    rgb.resize(static_cast<size_t>(w) * h * 3);
+    for (int y = 0; y < h; ++y)
+        for (int x = 0; x < w; ++x)
+            for (int c = 0; c < 3; ++c) rgb[(static_cast<size_t>(y) * w + x) * 3 + c] = b[54 + stride * y + x * 3 + 2 - c];
+    return true;
+}
+
+/// How much the 4-pixel band across @p at (columns, or rows) stands out from the ground
+/// 12..20 pixels to each side: averaged over runs of 32 pixels along it, summed over RGB.
+double line_contrast(const std::vector<uint8_t>& rgb, int size, bool vertical, int at) {
+    double sum = 0;
+    int runs = 0;
+    for (int r = 0; r + 32 <= size; r += 32, ++runs)
+        for (int c = 0; c < 3; ++c) {
+            auto mean = [&](int lo, int hi) {
+                double m = 0;
+                for (int a = lo; a < hi; ++a)
+                    for (int k = r; k < r + 32; ++k)
+                        m += rgb[(static_cast<size_t>(vertical ? k : a) * size + (vertical ? a : k)) * 3 + c];
+                return m / (32.0 * (hi - lo));
+            };
+            sum += std::abs(mean(at - 2, at + 2) - 0.5 * (mean(at - 20, at - 12) + mean(at + 12, at + 20)));
+        }
+    return sum / runs;
+}
+
+} // namespace
+
+CM_TEST(world_game, ingame_real_page_edges_have_no_line) {
+    Gw2Dat& dat = ingame_dat_or_skip();
+    // Dragon's End, Lion's Arch, Janthir Syntri, Queensdale, Spirit Vale.
+    std::vector<uint32_t> bad;   // every map is measured before the test fails
+    for (const uint32_t mapId : {2644196u, 191000u, 3415804u, 192711u, 1151420u}) {
+        const castlemist::world::WorldScene s = castlemist::world::load_world(dat, mapId, *castlemist::tpl::get());
+        const castlemist::world::Terrain& t = s.terrain;
+        PageMap pages;
+        std::vector<PageEdge> edges = page_edges(dat, t, pages);
+        CHECK(!edges.empty());
+        if (edges.empty()) continue;
+        double wrap = 0, across = 0, inside = 0;
+        for (const PageEdge& e : edges) {
+            wrap += e.wrapStep / edges.size();
+            across += e.acrossStep / edges.size();
+            inside += e.insideStep / edges.size();
+        }
+        std::printf("    map %u: %dx%d chunks, %zu page-edge sides; blend step across the edge %.1f, inside the page %.1f, "
+                    "to the wrapped texel %.1f\n", mapId, t.chunksX, t.chunksY, edges.size(), across, inside, wrap);
+        // The stored pages run on across the edge, and do not tile.
+        CHECK(across < 3.0 * inside + 1.0);
+        CHECK(wrap > 2.0 * across);
+
+        // Look straight down on the sides where wrapping would mix in the most.
+        std::sort(edges.begin(), edges.end(), [](const PageEdge& a, const PageEdge& b) {
+            return a.wrapStep - a.acrossStep > b.wrapStep - b.acrossStep;
+        });
+        const auto amats = world_terrain_amats(s);
+        const int N = 512;
+        HWND wnd = game_window(N, N);
+        if (!wnd) SKIP_NO_DEVICE("no window");
+        struct Closer { HWND h; ~Closer() { DestroyWindow(h); } } closer{wnd};
+        WorldView v;
+        CREATE_VIEW_OR_SKIP(v, wnd);
+        v.set_world(s);
+        v.set_shading(WorldShading::InGame);
+        v.set_layer(WorldLayer::Water, false);
+        WorldMaterialSettings ms;
+        ms.fog = false;
+        v.set_material_settings(ms);
+        for (const auto& [amat, positions] : amats)
+            v.add_terrain_game_materials({{amat, trace_terrain_game_material(dat, amat, positions)}});
+        double at = 0, elsewhere = 0;
+        int seen = 0;
+        for (size_t k = 0; k < edges.size() && seen < 6; ++k) {
+            const PageEdge& e = edges[k];
+            const auto& c = *chunk_at(t, e.cx, e.cy);
+            const float x = e.vertical ? c.rect[2] : 0.5f * (c.rect[0] + c.rect[2]);
+            const float y = e.vertical ? 0.5f * (c.rect[1] + c.rect[3]) : c.rect[1];
+            bool in = false;
+            const float z = castlemist::world::terrain_height_at(t, x, y, &in);
+            if (!in) continue;
+            std::vector<std::shared_ptr<const CappedTexture>> batch;
+            for (int dy = -1; dy <= 2; ++dy)
+                for (int dx = -1; dx <= 2; ++dx)
+                    if (const auto* q = chunk_at(t, e.cx + dx, e.cy + dy)) {
+                        std::vector<uint32_t> ids = q->material.texIndexFileIds;
+                        ids.push_back(q->material.pickerFileId);
+                        ids.push_back(q->material.picker2FileId);
+                        for (uint32_t id : ids)
+                            if (page_of(dat, pages, id)) batch.push_back(pages[id]);
+                    }
+            v.add_textures(batch);
+            // 1536 map units over 512 pixels: a page texel (24 units) is 8 pixels. The
+            // camera is in the edge's plane, so the edge is the middle line on any slope.
+            WorldCamera cam;
+            cam.fwd[0] = 0; cam.fwd[1] = 0; cam.fwd[2] = 1;
+            cam.up[0] = 0; cam.up[1] = 1; cam.up[2] = 0;
+            cam.fovY = 0.5f;
+            cam.pos[0] = x;
+            cam.pos[1] = y;
+            cam.pos[2] = z - 768.0f / std::tan(0.25f);
+            cam.farDist = 40000;
+            v.prepare_shader(cam, 0);
+            v.render(cam);
+            CHECK(v.stats().terrainGame > 0);
+            char tmp[MAX_PATH] = {};
+            GetTempPathA(MAX_PATH, tmp);
+            const std::string path = std::string(tmp) + "cm_world_page_edge_" + std::to_string(GetCurrentProcessId()) + ".bmp";
+            std::vector<uint8_t> rgb;
+            CHECK(v.save_screenshot(path.c_str()) && read_bmp(path, N, N, rgb));
+            if (rgb.empty()) continue;
+            double other = 0;
+            int lines = 0;
+            for (int a = 40; a <= N - 40; a += 4)
+                if (std::abs(a - N / 2) >= 28) { other += line_contrast(rgb, N, e.vertical, a); ++lines; }
+            const double here = line_contrast(rgb, N, e.vertical, N / 2);
+            std::printf("      chunk (%d, %d) %s side: line %.1f, elsewhere %.1f\n", e.cx, e.cy,
+                        e.vertical ? "east" : "south", here, other / lines);
+            // The map passes on its mean; one view that stands out keeps its picture, for a look:
+            // a real feature (a cliff, another ground texture) can lie along an edge too.
+            if (here > 2.0 * other / lines) {
+                const std::string kept = std::string(tmp) + "cm_page_edge_" + std::to_string(mapId) + "_" + std::to_string(e.cx) + "_" +
+                                         std::to_string(e.cy) + (e.vertical ? "_east" : "_south") + ".bmp";
+                MoveFileExA(path.c_str(), kept.c_str(), MOVEFILE_REPLACE_EXISTING);
+                std::printf("        stands out: look at %s\n", kept.c_str());
+            }
+            std::remove(path.c_str());
+            at += here;
+            elsewhere += other / lines;
+            ++seen;
+        }
+        CHECK(seen > 0);
+        std::printf("    map %u: line at the edge %.2f, elsewhere %.2f (%d views)\n", mapId, at / seen, elsewhere / seen, seen);
+        if (!(at < 1.6 * elsewhere)) bad.push_back(mapId);
+    }
+    for (uint32_t m : bad) std::printf("    map %u: a line shows at the page edges\n", m);
+    CHECK(bad.empty());
 }
 
 // ---- Real data: In-game water on Queensdale and Lion's Arch ----------------
@@ -1255,4 +1816,181 @@ CM_TEST(world_game, ingame_real_animated_props_carry_their_skinned_vs) {
             CHECK_EQ(fed, smooth);
         }
     }
+}
+
+// Game shaders multiply a layer by ModelColor * 2, by its rgb (AMAT 57714, leaves) or its alpha
+// (57715, bark; 75863's base layer), so all four channels must be the neutral 0.5: half grey
+// comes out half grey. An alpha of 1 drew the layers that use it twice as bright.
+CM_TEST(world_game, model_color_is_neutral_in_all_four_channels) {
+    const int W = 160, H = 120;
+    HWND wnd = game_window(W, H);
+    if (!wnd) SKIP_NO_DEVICE("no window");
+    struct Closer { HWND h; ~Closer() { DestroyWindow(h); } } closer{wnd};
+    auto game = std::make_shared<ModelPreview>(*game_cube());
+    GameMaterial& m = game->gameMaterials[0];
+    m.psDXBC = compile("cbuffer U : register(b0) { float4 ModelColor; };\n"
+                       "float4 PSMain(float4 pos : SV_Position) : SV_Target {\n"
+                       "    return float4(0.5 * ModelColor.w * 2, 0.5 * ModelColor.xy * 2, 1); }\n",
+                       "PSMain", "ps_5_0");
+    m.psUniforms = {{"ModelColor", 2, 1, 0, 1}};
+    m.psConsts.clear();
+    m.samplers.clear();
+    for (const WorldShading shading : {WorldShading::Shader, WorldShading::InGame}) {
+        WorldView v;
+        if (shading == WorldShading::Shader) { CREATE_VIEW_OR_SKIP(v, wnd); }
+        else { RECREATE_VIEW(v, wnd); }
+        v.set_world(one_prop(400));
+        v.add_models({{0u, plain_cube()}});
+        v.add_textures({white_701()});
+        v.add_game_materials({{0u, game}});
+        v.set_shading(shading);
+        WorldCamera cam;
+        cam.farDist = 5000;
+        CHECK_EQ(v.prepare_shader(cam, 0), 0);
+        v.render(cam);
+        CHECK_EQ(v.stats().shaderDraws, 1);
+        int px[3];
+        CHECK(centre_pixel(v, W, H, px));
+        for (int c = 0; c < 3; ++c) CHECK_NEAR(px[c], 128, 2);
+    }
+}
+
+// ---- Real data: a character model's own materials in the world view ---------
+
+namespace {
+
+/// @p fileId drawn alone by the world view with its game shaders, from four sides: the drawn
+/// pixels (the ones that are not the clear colour), RGB.
+std::vector<std::array<uint8_t, 3>> real_prop_pixels(Gw2Dat& dat, uint32_t fileId, WorldShading shading, HWND wnd,
+                                                     int w, int h) {
+    std::vector<std::array<uint8_t, 3>> out;
+    const std::shared_ptr<ModelPreview> pv = load_model_by_fileid(dat, fileId, true);
+    CHECK(pv != nullptr);
+    if (!pv) return out;
+    WorldView v;
+    CREATE_VIEW_OR_SKIP(v, wnd);
+    castlemist::world::WorldScene s = one_prop(0);
+    s.models[0].fileId = fileId;
+    v.set_world(s);
+    v.add_models({{0u, pv}});
+    std::vector<std::shared_ptr<const CappedTexture>> tex;
+    for (const ModelTextureCPU& t : pv->textures) {
+        auto c = std::make_shared<CappedTexture>();
+        c->fileId = t.fileId;
+        c->width = t.width;
+        c->height = t.height;
+        if (!t.rgba.empty()) c->mips.push_back(t.rgba);
+        tex.push_back(std::move(c));
+    }
+    v.add_textures(tex);
+    v.add_game_materials({{0u, pv}});
+    v.set_shading(shading);
+    float lo[3] = {1e30f, 1e30f, 1e30f}, hi[3] = {-1e30f, -1e30f, -1e30f};
+    for (const ModelMeshCPU& mesh : pv->meshes)
+        for (const GVertex& x : mesh.vertices) {
+            const float p[3] = {x.px, x.py, x.pz};
+            for (int k = 0; k < 3; ++k) lo[k] = std::min(lo[k], p[k]), hi[k] = std::max(hi[k], p[k]);
+        }
+    const float reach = std::max({hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]});
+    for (int side = 0; side < 4; ++side) {
+        WorldCamera cam;
+        const float dir[4][2] = {{1, 0}, {-1, 0}, {0, 1}, {0, -1}};
+        for (int k = 0; k < 3; ++k) {
+            cam.fwd[k] = k < 2 ? dir[side][k] : 0.0f;
+            cam.pos[k] = (lo[k] + hi[k]) / 2 - cam.fwd[k] * reach * 0.85f;
+        }
+        cam.farDist = 5000;
+        CHECK_EQ(v.prepare_shader(cam, 0), 0);
+        v.render(cam);
+        CHECK_EQ(v.stats().shaderInstances, 1);
+        CHECK_EQ(v.stats().shaderNoShader, 0);
+        char tmp[MAX_PATH] = {};
+        GetTempPathA(MAX_PATH, tmp);
+        const std::string path = std::string(tmp) + "cm_world_real_" + std::to_string(GetCurrentProcessId()) + ".bmp";
+        CHECK(v.save_screenshot(path.c_str()));
+        std::vector<uint8_t> b(54 + static_cast<size_t>((w * 3 + 3) & ~3) * h);
+        if (FILE* f = std::fopen(path.c_str(), "rb")) {
+            CHECK_EQ(std::fread(b.data(), 1, b.size(), f), b.size());
+            std::fclose(f);
+        }
+        std::remove(path.c_str());
+        const uint8_t* bg = &b[54];   // a corner: nothing drawn there
+        for (int y = 0; y < h; ++y)
+            for (int x = 0; x < w; ++x) {
+                const uint8_t* p = &b[54 + static_cast<size_t>(y) * ((w * 3 + 3) & ~3) + static_cast<size_t>(x) * 3];
+                if (std::memcmp(p, bg, 3) != 0) out.push_back({p[2], p[1], p[0]});
+            }
+    }
+    return out;
+}
+
+} // namespace
+
+// A `blint` of 10 whose mask is a 4x4 solid white image is held to 1 (detail/backlight_hold.h);
+// under a mask that is not white it stays.
+CM_TEST(world_game, unmasked_back_light_is_held_down) {
+    const int W = 160, H = 120;
+    HWND wnd = game_window(W, H);
+    if (!wnd) SKIP_NO_DEVICE("no window");
+    struct Closer { HWND h; ~Closer() { DestroyWindow(h); } } closer{wnd};
+    auto game = std::make_shared<ModelPreview>(*game_cube());
+    GameMaterial& m = game->gameMaterials[0];
+    m.psDXBC = compile("cbuffer U : register(b0) { float4 blint; float4 BacklightColor; };\n"
+                       "float4 PSMain(float4 pos : SV_Position) : SV_Target {\n"
+                       "    return float4(blint.x * 0.05 + BacklightColor.xyz, 1); }\n",
+                       "PSMain", "ps_5_0");
+    m.psUniforms = {{"blint", 2, 1, 0, 1}, {"BacklightColor", 2, 1, 16, 1}};
+    m.psConsts[0].value[0] = 10.0f;
+    m.samplers[0].slot = 4;
+    for (const bool white : {true, false}) {
+        WorldView v;
+        if (white) { CREATE_VIEW_OR_SKIP(v, wnd); }
+        else { RECREATE_VIEW(v, wnd); }
+        auto mask = std::make_shared<CappedTexture>();
+        mask->fileId = 701;
+        mask->width = mask->height = 4;
+        mask->mips.emplace_back(4 * 4 * 4, uint8_t(255));
+        if (!white) mask->mips[0][1] = 0;
+        v.set_world(one_prop(400));
+        v.add_models({{0u, plain_cube()}});
+        v.add_textures({mask});
+        v.add_game_materials({{0u, game}});
+        v.set_shading(WorldShading::Shader);
+        WorldCamera cam;
+        cam.farDist = 5000;
+        CHECK_EQ(v.prepare_shader(cam, 0), 0);
+        v.render(cam);
+        int px[3];
+        CHECK(centre_pixel(v, W, H, px));
+        CHECK_NEAR(px[1], white ? 13 : 128, 2);
+    }
+}
+
+// The same on 17797's skin, whose `blint` of 10 also scales the grey reflection stand-in.
+CM_TEST(world_game, ingame_real_unmasked_back_light_keeps_the_skin_dark) {
+    Gw2Dat& dat = ingame_dat_or_skip();
+    const int W = 480, H = 480;
+    HWND wnd = game_window(W, H);
+    if (!wnd) SKIP_NO_DEVICE("no window");
+    struct Closer { HWND h; ~Closer() { DestroyWindow(h); } } closer{wnd};
+    for (const WorldShading shading : {WorldShading::Shader, WorldShading::InGame}) {
+        const auto px = real_prop_pixels(dat, 17797, shading, wnd, W, H);
+        size_t white = 0;
+        for (const auto& p : px) white += p[0] > 235 && p[1] > 235 && p[2] > 235;
+        std::printf("    shading %d: %zu pixels drawn, %zu white\n", static_cast<int>(shading), px.size(), white);
+        CHECK(px.size() > size_t(1500));
+        CHECK(white * 500 < px.size());   // 1 in 960; 1 in 359 without the hold
+    }
+}
+
+// 506639's only material is number 1 of its file, and its helper mesh names a number the file
+// does not hold. Meshes name materials by position: read as the file's number, the helper drew
+// with the material and the real mesh had none.
+CM_TEST(world_game, ingame_real_skipped_material_number_still_draws) {
+    Gw2Dat& dat = ingame_dat_or_skip();
+    const int W = 320, H = 240;
+    HWND wnd = game_window(W, H);
+    if (!wnd) SKIP_NO_DEVICE("no window");
+    struct Closer { HWND h; ~Closer() { DestroyWindow(h); } } closer{wnd};
+    CHECK(real_prop_pixels(dat, 506639, WorldShading::Shader, wnd, W, H).size() > size_t(1500));
 }

@@ -287,15 +287,13 @@ CM_TEST(world_dat, terrain_materials_match_reference) {
         castlemist::world::resolve_terrain_materials(T, mats, shared_dat(), *castlemist::tpl::get(), warnings);
         for (const auto& w : warnings) std::printf("    map %u warning: %s\n", id, w.c_str());
         // The warnings are exactly the UNPROVEN items of note §4.5 (and Spirit
-        // Vale's ramp bindings): uvScale, tiling, lo- vs hi-res material on
-        // every map; solid-colour pages (128 chunk-layer pairs) and 36 non-null
+        // Vale's ramp bindings): lo- vs hi-res material on every map (the
+        // ground repeat is each chunk's stored tiling[1] since 2026-12-22); solid-colour pages (128 chunk-layer pairs) and 36 non-null
         // uvData on Spirit Vale only (§4.2, §4.4).
         {
             const bool sv = id == 1151420;
             const std::string n = std::to_string(T.chunks.size());
             std::vector<std::string> want = {
-                "terrain materials: uvScale UNPROVEN on all " + n + " chunks",
-                "terrain materials: tiling bytes kept as stored on " + n + " chunks",
                 "terrain materials: materialFileId is loResMaterial on " + n + " chunks"};
             if (sv) {
                 want.push_back("terrain materials: 25 chunk texture bindings not kept (tokens: ramp)");
@@ -1072,7 +1070,8 @@ CM_TEST(world_dat, load_world_three_maps) {
             if (!prefixed) std::printf("    map %u unprefixed warning: %s\n", id, s.c_str());
             CHECK(prefixed);
         }
-        CHECK(warning_starting(w, "terrain materials: uvScale UNPROVEN") != nullptr);
+        CHECK(warning_starting(w, "terrain materials: uvScale UNPROVEN") == nullptr);   // the repeat is read per chunk now
+        CHECK(warning_starting(w, "terrain materials: materialFileId is loResMaterial") != nullptr);
         // Unread chunks are named; the chunks the sections read never are.
         size_t unread = 0;
         for (const std::string& s : w.warnings)
@@ -1084,9 +1083,7 @@ CM_TEST(world_dat, load_world_three_maps) {
             }
         CHECK(unread > 0);
         CHECK(warning_starting(w, "chunk zon2 v") == nullptr);   // read by the zones section
-        const std::string* u = warning_starting(w, "units: ");
-        CHECK(u != nullptr);
-        if (u) CHECK(u->find("UNPROVEN") != std::string::npos);
+        CHECK(warning_starting(w, "units: ") == nullptr);   // one map unit is one inch: no longer a warning
         nlohmann::json s = castlemist::world::world_summary(w);
         CHECK_EQ(s["map"].get<uint32_t>(), id);
         CHECK_EQ(s["warnings"].size(), w.warnings.size());
@@ -2181,36 +2178,66 @@ CM_TEST(world_dat, zones_phase2) {
 
 // ---- terrain holes per map (docs/research/gw2-terrain-to-unity.md §1.6; rg1 2026-12-04) ----
 
-// The hole rule (tile code 2|3 in a chunk with chunkFlags & 6) on four maps, judged per flagged chunk (R13-1).
-// Comosus Isle's six flagged chunks, Lion's Arch's eleven with codes 2|3 and Janthir's two hold coherent masks
-// (at most 10 pieces and 3 single tiles a chunk); every one of Spirit Vale's 122 flagged chunks is scattered
-// (at least 37 pieces and 12 single tiles), float words or not, which the rule had cut into 64934 "holes"
-// over terrain with no collision under it. Spirit Vale cuts nothing and counts its chunks as noise.
+// The hole rule read from the client (2026-12-21): a chunk with chunkFlags & 6 is left out whole (bit 2:
+// never drawn, bit 4: no terrain collider), and no tile of any other chunk is a hole. Five maps:
+// - Comosus Isle 3718508: 6 chunks of 64 x 64 tiles (the cave mouth the owner cut by hand is inside them);
+// - Lion's Arch 191000: 13 chunks, most on the map's rim;
+// - Janthir Syntri 3415804: 2 chunks, (4, 14) and (3, 17), ruins and rock floored by props;
+// - Spirit Vale 1151420: 122 chunks of unused terrain round the raid's prop floors (73 of them flat at 2261);
+// - Lowland Shore 3414888: none.
+// The game's own collision (havk) is the cross-check: where the cut chunks are playable, props are the floor,
+// so every tile of Janthir's two chunks and all but 3 of Comosus's 24576 have collision in their column
+// (about half of an ordinary chunk's tiles do), and it covers the old rule's kept tiles as much as its cut
+// ones. Spirit Vale's cut chunks have none: nothing is there to stand on, and nothing is drawn.
 CM_TEST(world_dat, terrain_holes_per_map) {
+    namespace cw = castlemist::world;
     Gw2Dat& dat = shared_dat();
     if (!ensure_template()) SKIP_NO_DATA("no struct template");
-    struct Want { uint32_t id; uint64_t chunks, tiles, noiseChunks; };
-    for (const Want& want : {Want{3718508, 6, 17353, 0}, Want{191000, 11, 10402, 0}, Want{3415804, 2, 1053, 0},
-                             Want{1151420, 0, 0, 122}}) {
-        const castlemist::world::WorldScene w = LOAD_MAP(dat, want.id);
-        const castlemist::world::TerrainHoleStats& hs = w.terrain.holeStats;
-        std::printf("    map %u: read %d holeChunks %llu holeTiles %llu noiseChunks %llu noiseTiles %llu "
-                    "floatTilesFlagged %llu\n",
-                    want.id, int(hs.read), (unsigned long long)hs.holeChunks, (unsigned long long)hs.holeTiles,
-                    (unsigned long long)hs.noiseChunks, (unsigned long long)hs.noiseTiles,
-                    (unsigned long long)hs.floatTilesFlagged);
+    struct Want { uint32_t id; uint64_t chunks, tiles; double minFloored, maxFloored; };
+    for (const Want& want : {Want{3718508, 6, 24576, 0.999, 1.0}, Want{191000, 13, 13312, 0.0, 1.0},
+                             Want{3415804, 2, 2048, 1.0, 1.0}, Want{1151420, 122, 124928, 0.0, 0.002},
+                             Want{3414888, 0, 0, 0.0, 1.0}}) {
+        const cw::WorldScene w = LOAD_MAP(dat, want.id);
+        const cw::Terrain& T = w.terrain;
+        const cw::TerrainHoleStats& hs = T.holeStats;
         CHECK(hs.gridOk);
         CHECK(hs.read);
         CHECK(hs.why.empty());
         CHECK_EQ(hs.holeChunks, want.chunks);
         CHECK_EQ(hs.holeTiles, want.tiles);
-        CHECK_EQ(hs.noiseChunks, want.noiseChunks);
-        uint64_t cut = 0;
-        for (const castlemist::world::TerrainChunk& c : w.terrain.chunks)
-            for (int j = 0; j + 1 < c.samples; ++j)
-                for (int i = 0; i + 1 < c.samples; ++i) cut += castlemist::world::terrain_tile_is_hole(c, i, j);
+        CHECK_EQ(hs.oneBitChunks, uint64_t(0));
+        CHECK_EQ(T.chunkFlags.size(), T.chunks.size());
+        const cw::CollisionIndex idx = cw::CollisionIndex::build(w, false);
+        uint64_t cut = 0, cutInPlainChunks = 0, keptInCutChunks = 0, floored = 0;
+        for (const cw::TerrainChunk& c : T.chunks) {
+            const size_t ci = (size_t)c.cy * (size_t)T.chunksX + (size_t)c.cx;
+            const bool flagged = ci < T.chunkFlags.size() && (T.chunkFlags[ci] & cw::kTerrainChunkCut) != 0;
+            const int seg = c.samples - 1;
+            for (int j = 0; j < seg; ++j)
+                for (int i = 0; i < seg; ++i) {
+                    const bool hole = cw::terrain_tile_is_hole(c, i, j);
+                    cut += hole;
+                    cutInPlainChunks += hole && !flagged;
+                    keptInCutChunks += !hole && flagged;
+                    if (!hole) continue;
+                    const float o[3] = {c.rect[0] + (float(i) + 0.5f) * (c.rect[2] - c.rect[0]) / float(seg),
+                                        c.rect[3] - (float(j) + 0.5f) * (c.rect[3] - c.rect[1]) / float(seg), -1.0e6f};
+                    const float d[3] = {0, 0, 1};
+                    floored += idx.raycast(o, d, 2.0e6f, cw::kHitCollision).has_value();
+                }
+        }
+        const double share = cut ? double(floored) / double(cut) : 0.0;
+        std::printf("    map %u: holeChunks %llu holeTiles %llu, with game collision in the column %llu (%.2f%%)\n",
+                    want.id, (unsigned long long)hs.holeChunks, (unsigned long long)hs.holeTiles,
+                    (unsigned long long)floored, 100.0 * share);
         CHECK_EQ(cut, want.tiles);
-        for (const std::string& s : w.warnings) CHECK(s.find("hole tiles not read") == std::string::npos);
+        CHECK_EQ(cutInPlainChunks, uint64_t(0));   // no holes in ordinary ground
+        CHECK_EQ(keptInCutChunks, uint64_t(0));
+        if (cut) {
+            CHECK(share >= want.minFloored);
+            CHECK(share <= want.maxFloored);
+        }
+        for (const std::string& s : w.warnings) CHECK(s.find("hole chunks not read") == std::string::npos);
     }
 }
 
@@ -2396,13 +2423,14 @@ void print_sentinel(uint32_t id, float value, const SentinelReport& r) {
 } // namespace
 
 // Is a height of exactly 10000.0 a hole marker (rustbrowser leaves it out of the height range as one)? Measured
-// 2026-12-16, and pinned: no. On Lion's Arch its 21 samples touch none of the 10402 cut hole tiles and have no
-// havk collision over or under them (half the hole tiles do); on Comosus Isle and Janthir, maps with holes, none
+// 2026-12-16, and pinned: no. On Lion's Arch its 21 samples touch none of the 13312 cut hole tiles (whole
+// chunks) and have no havk collision over or under them (some hole tiles do); on Comosus Isle and Janthir, none
 // of their 1130 and 2406 samples touches a hole tile either. Their neighbours run into the value in small steps
 // (median 2.7, 20.6 and 0.17 units), so it reads as a depth clamp: across the dat (gw2dat_cli terrain-census) 42
 // of 289 maps reach 10000.0 and no map's own samples go past it. Spirit Vale's 4999.9995 (one float step below
-// 5000) is a different shape: a flat floor in three pieces, steps median 324 and up to 7902, no holes cut
-// (its code masks are noise), collision over only 98 of 5547. Neither value is left out of any range.
+// 5000) is a different shape: a flat floor in three pieces, steps median 324 and up to 7902, collision over
+// only 98 of 5547. 5432 of those samples lie wholly inside the 122 chunks the client leaves out (and 6
+// more on their edge), so that floor is terrain the game never draws. Neither value is left out of any range.
 CM_TEST(world_dat, terrain_sentinel_heights) {
     Gw2Dat& dat = shared_dat();
     if (!ensure_template()) SKIP_NO_DATA("no struct template");
@@ -2419,15 +2447,122 @@ CM_TEST(world_dat, terrain_sentinel_heights) {
         CHECK_EQ(r.sentinel, want.sentinel);
         CHECK_EQ(r.components, want.components);
         CHECK_EQ(r.detiledMax, want.value);   // nothing on the grid is deeper
-        CHECK_EQ(r.sentinelAllHoles + r.sentinelSomeHoles, uint64_t(0));
-        CHECK_EQ(r.holeTilesAnySentinel, uint64_t(0));
+        if (want.id == 1151420) {   // the 4999.9995 floor is inside the chunks the client leaves out
+            CHECK_EQ(r.sentinelAllHoles, uint64_t(5432));
+            CHECK_EQ(r.sentinelSomeHoles, uint64_t(6));
+            CHECK_EQ(r.sentinelFlaggedChunk, uint64_t(5432));
+        } else {
+            CHECK_EQ(r.sentinelAllHoles + r.sentinelSomeHoles, uint64_t(0));
+            CHECK_EQ(r.holeTilesAnySentinel, uint64_t(0));
+        }
         if (want.value == 10000.0f) CHECK(r.stepMedian < 100.0f);
         if (want.id == 191000) {
-            CHECK_EQ(r.holeTiles, uint64_t(10402));
+            CHECK_EQ(r.holeTiles, uint64_t(13312));
             CHECK_EQ(r.sentinelUnderCollision, uint64_t(0));
             CHECK(r.holeTilesUnderCollision > 0);
             CHECK_EQ(r.stepsUnder500, r.steps);
         }
-        if (want.id == 1151420) CHECK_EQ(r.holeTiles, uint64_t(0));
+        if (want.id == 1151420) CHECK_EQ(r.holeTiles, uint64_t(124928));
+    }
+}
+
+#include "castlemist/world/terrain_bake.h"
+#include "castlemist/world/terrain_blend.h"
+
+// The ground repeat is each chunk's stored tiling[1] (read in the game program, docs/research/
+// gw2-world-materials.md §1.6). Counted here on maps that store 0, 1, 2 and 4, and on one that stores
+// 8 everywhere; then baked: a map that stores 8 gives the bytes the fixed 8 gave, a chunk that stores
+// another number does not, and a chunk that stores 0 loses the texture's pattern.
+CM_TEST(world_dat, terrain_ground_repeats_per_map) {
+    namespace cw = castlemist::world;
+    Gw2Dat& dat = shared_dat();
+    if (!ensure_template()) SKIP_NO_DATA("no struct template");
+    auto load = [&](uint32_t id) {
+        std::vector<uint8_t> bytes = packfile_by_file_id(id);
+        castlemist::model::Extractor ex(bytes, *castlemist::tpl::get());
+        std::vector<std::string> warnings;
+        cw::Terrain T = cw::build_terrain(ex.parseTerrain(), warnings);
+        cw::resolve_terrain_materials(T, ex.parseTerrainMaterials(), dat, *castlemist::tpl::get(), warnings);
+        for (const auto& w : warnings) CHECK(w.find("store no ground repeat") == std::string::npos);
+        return T;
+    };
+    std::map<uint32_t, std::shared_ptr<CappedTexture>> cache;
+    const cw::TextureLookup lookup = [&](uint32_t f) -> const CappedTexture* {
+        auto it = cache.find(f);
+        if (it == cache.end()) {
+            auto t = std::make_shared<CappedTexture>();
+            if (!decode_texture_capped(dat, f, 256, *t)) t->mips.clear();
+            it = cache.emplace(f, std::move(t)).first;
+        }
+        return it->second->mips.empty() ? nullptr : it->second.get();
+    };
+    cw::BakeSettings bs;
+    bs.texelsPerChunk = 32;
+    auto bake = [&](const cw::TerrainChunk& c, std::vector<uint8_t>& out) { return cw::bake_chunk_albedo(c, lookup, bs, out); };
+    auto as_fixed_8 = [](cw::TerrainChunk c) { c.material.tilingCount = 0; return c; };   // the old rule: 8 everywhere
+
+    // set1: chunks per stored tiling[1], in the order 0, 1, 2, 4, 8. first4: chunks whose FIRST layer repeats 4
+    // times while the others repeat 8 (Spirit Vale's 11 chunks of shader 197591, on the third UV set).
+    struct Want { uint32_t id; size_t chunks; size_t set1[5]; size_t first4; };
+    for (const Want& want : {Want{1427048, 228, {201, 0, 2, 0, 25}, 0},
+                             Want{473765, 572, {0, 475, 0, 1, 96}, 0},
+                             Want{187611, 504, {0, 6, 14, 22, 462}, 0},
+                             Want{1151420, 250, {0, 0, 0, 0, 250}, 11},
+                             Want{2499169, 36, {0, 0, 0, 0, 36}, 0}}) {
+        const cw::Terrain T = load(want.id);
+        CHECK_EQ(T.chunks.size(), want.chunks);
+        size_t got[5] = {}, other = 0, first4 = 0, noTiling = 0;
+        for (const cw::TerrainChunk& c : T.chunks) {
+            const cw::TerrainMaterial& m = c.material;
+            noTiling += m.tilingCount != 3;
+            const float r = cw::ground_repeats_of_set(m, 1);
+            CHECK_EQ(r, m.uvScale);
+            const int slot = r == 0 ? 0 : r == 1 ? 1 : r == 2 ? 2 : r == 4 ? 3 : r == 8 ? 4 : -1;
+            if (slot < 0) ++other; else ++got[slot];
+            for (int k = 1; k < 4; ++k) CHECK_EQ(cw::ground_repeats(m, k), r);   // layers 1-3 are always on UV set 1
+            if (cw::ground_repeats(m, 0) != r) {
+                CHECK_EQ(cw::ground_repeats(m, 0), 4.0f);
+                CHECK_EQ(m.materialFileId, uint32_t(197591));
+                ++first4;
+            }
+        }
+        std::printf("    map %u: %zu chunks; tiling[1] 0: %zu, 1: %zu, 2: %zu, 4: %zu, 8: %zu; first layer differs on %zu\n",
+                    want.id, T.chunks.size(), got[0], got[1], got[2], got[3], got[4], first4);
+        CHECK_EQ(noTiling, size_t(0));
+        CHECK_EQ(other, size_t(0));
+        for (int k = 0; k < 5; ++k) CHECK_EQ(got[k], want.set1[k]);
+        CHECK_EQ(first4, want.first4);
+
+        // Bake up to 6 chunks of each stored number: equal to the fixed-8 bake exactly when the chunk stores 8.
+        size_t baked[5] = {}, same[5] = {}, flat = 0, flatOld = 0;
+        for (const cw::TerrainChunk& c : T.chunks) {
+            const cw::TerrainMaterial& m = c.material;
+            if (!m.resolved) continue;
+            const float r = cw::ground_repeats_of_set(m, 1);
+            const int slot = r == 0 ? 0 : r == 1 ? 1 : r == 2 ? 2 : r == 4 ? 3 : 4;
+            const bool mixed = cw::ground_repeats(m, 0) != r;
+            if (baked[slot] >= 6 && !mixed) continue;
+            std::vector<uint8_t> now, old;
+            if (!bake(c, now) || !bake(as_fixed_8(c), old)) continue;
+            if (mixed) { CHECK(now != old); continue; }   // 8 everywhere but the first layer
+            ++baked[slot];
+            same[slot] += now == old;
+            if (slot == 0) {
+                // One texel per ground texture: the colour changes only as slowly as the blend pages do.
+                auto rough = [](const std::vector<uint8_t>& px) {
+                    double d = 0;
+                    for (size_t i = 3; i < px.size(); ++i) d += std::abs(int(px[i]) - int(px[i - 3]));
+                    return d / double(px.size());
+                };
+                flat += rough(now) < rough(old) || rough(old) == 0;
+                ++flatOld;
+            }
+        }
+        std::printf("      baked (same as fixed 8 / chunks) 0: %zu/%zu, 1: %zu/%zu, 2: %zu/%zu, 4: %zu/%zu, 8: %zu/%zu\n",
+                    same[0], baked[0], same[1], baked[1], same[2], baked[2], same[3], baked[3], same[4], baked[4]);
+        CHECK_EQ(same[4], baked[4]);                       // a stored 8: the old bytes
+        for (int k = 0; k < 4; ++k)
+            if (want.set1[k]) CHECK(baked[k] > 0 && same[k] < baked[k]);   // another number: a different picture
+        CHECK_EQ(flat, flatOld);
     }
 }

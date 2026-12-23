@@ -32,6 +32,7 @@ TreeNode TreeRows::make_row(int id, const std::vector<bool>& expanded, bool show
     t.expanded = static_cast<size_t>(id) < expanded.size() && expanded[static_cast<size_t>(id)];
     t.shown = shown;
     t.cat = n.tone;
+    t.icon = n.icon;
     return t;
 }
 

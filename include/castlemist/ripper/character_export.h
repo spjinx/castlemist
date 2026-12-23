@@ -9,6 +9,7 @@
 #include <utility>
 #include <vector>
 
+#include "castlemist/core/job_progress.h"
 #include "castlemist/character/manifest.h"
 #include "castlemist/format/composite.h"
 #include "castlemist/native/gw2dat.h"
@@ -28,9 +29,9 @@ struct CharacterExportReport {
 
 /// Opens its own handle on the dat (safe on a worker thread), finds and parses
 /// the Composite once, and writes `<out_dir>/<NN>_<Slot>_<skin name>.glb` for
-/// every exportable piece.
+/// every exportable piece. @p progress counts the pieces.
 CharacterExportReport export_character(const character::CharacterManifest& manifest, const std::string& dat_path,
-                                       const std::string& out_dir);
+                                       const std::string& out_dir, core::JobProgress* progress = nullptr);
 
 } // namespace castlemist::ripper
 

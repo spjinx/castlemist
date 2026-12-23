@@ -4,12 +4,19 @@
 
 #include "test_framework.h"
 
+#include "internal.h"
 #include "ripper_real_data.h"
+#include "castlemist/exportgltf/sky_project.h"
 #include "castlemist/extract/entry_extractor.h"
+#include "castlemist/format/content_map.h"
+#include "castlemist/format/content_schema.h"
+#include "castlemist/ripper/armor_preview.h"
 #include "castlemist/ripper/assemble.h"
 #include "castlemist/ripper/atlas.h"
 #include "castlemist/ripper/character_export.h"
 #include "castlemist/ripper/look.h"
+#include "castlemist/ripper/piece_export.h"
+#include "castlemist/ripper/skeleton_merge.h"
 #include "castlemist/ripper/thumbnail.h"
 #include "castlemist/ripper/vrchat.h"
 
@@ -22,7 +29,10 @@
 #include <filesystem>
 #include <fstream>
 #include <iterator>
+#include <map>
 #include <nlohmann/json.hpp>
+#include <set>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -117,6 +127,7 @@ CM_TEST(assemble, a_helm_hides_the_selected_beard_in_combined_mode) {
     AssemblyOptions opt;
     opt.beard = 0;
     opt.face_morphs = false;
+    opt.hide_covered_body = true;
     ModelPreview model;
     const auto rep = assemble_character_model(m, dat, model, opt);
     CHECK(rep.ok);
@@ -262,7 +273,7 @@ CM_TEST(assemble, vrchat_body_drives_the_beard_face_keys_under_a_helm) {
     CHECK(notes.find("beard geometry = (3,3)") != std::string::npos);
 }
 
-CM_TEST(assemble, a_cloth_only_norn_beard_is_bound_to_the_head) {
+CM_TEST(assemble, a_cloth_only_norn_beard_follows_the_head_and_jaw) {
     const char* dat = castlemist::test_ripper::real_dat();
     ch::CharacterManifest m;
     m.race = "Norn";
@@ -282,14 +293,16 @@ CM_TEST(assemble, a_cloth_only_norn_beard_is_bound_to_the_head) {
     CHECK(mesh != model.meshes.end());
     CHECK(mesh->hasSkin);
     CHECK_EQ(mesh->vertices.size(), size_t{217});
-    for (const GVertex& v : mesh->vertices) {
-        CHECK_EQ(v.bwt[0], 1.0f);
-        CHECK_EQ(model.joints.at(v.bidx[0]).name, std::string("bone:Head"));
-        for (int k = 1; k < 4; ++k) {
-            CHECK_EQ(v.bwt[k], 0.0f);
-            CHECK_EQ(v.bidx[k], 0u);
-        }
-    }
+    std::map<std::string, float> use;
+    for (const GVertex& v : mesh->vertices)
+        for (int k = 0; k < 4; ++k) if (v.bwt[k] > 0) use[model.joints.at(v.bidx[k]).name] += v.bwt[k];
+    // 2026-12-21: the file's own weights. The beard moves with the jaw and the face bones, as
+    // every other beard does; it used to be pinned whole to the head.
+    for (const GVertex& v : mesh->vertices) CHECK_NEAR(v.bwt[0] + v.bwt[1] + v.bwt[2] + v.bwt[3], 1.0f, 1e-4f);
+    CHECK(use["bone:Head"] > 90.0f);
+    CHECK(use["bone:Jaw"] > 40.0f);
+    CHECK(use["bone:Chin"] > 1.0f);
+    CHECK(rep.warnings.empty());
 }
 
 CM_TEST(assemble, painted_human_beards_use_the_face_mask_without_placeholder_meshes) {
@@ -366,7 +379,9 @@ CM_TEST(assemble, sylvari_female_with_vest_leggings_and_greatsword) {
     fs::remove_all(dir);
     fs::create_directories(dir);
     fs::path out = dir / "character.glb";
-    AssemblyReport r = assemble_character(m, dat, out.string());
+    AssemblyOptions opt;
+    opt.hide_covered_body = true;
+    AssemblyReport r = assemble_character(m, dat, out.string(), opt);
     CHECK(r.error.empty());
     CHECK(r.ok);
     CHECK(fs::exists(out));
@@ -420,6 +435,457 @@ CM_TEST(assemble, sylvari_female_with_vest_leggings_and_greatsword) {
     }
 }
 
+// The Ripper's preview: armor off and on again changes the part list, and the body's meshes are there both
+// times -- under armor marked for the view's UV discard, bare otherwise. An export with "Hide body under armor"
+// leaves them out.
+CM_TEST(assemble, preview_armor_off_and_on_changes_the_parts_and_keeps_the_body) {
+    const char* dat = castlemist::test_ripper::real_dat();
+    ch::CharacterManifest worn;
+    worn.name = "Test Character";
+    worn.race = "Sylvari";
+    worn.gender = "Female";
+    ch::CharacterManifest bare = worn;
+    worn.pieces.push_back(armor("Coat", "Angler Vest", 0x0000694226933823ull));
+    worn.pieces.push_back(armor("Leggings", "Chainmail Leggings", 0x0031220DA8E48503ull));
+    AssemblyOptions opt;
+    opt.keep_covered_body = true;
+    opt.face_morphs = false;
+
+    struct Body {
+        size_t meshes = 0, vertices = 0, discarded = 0;
+        size_t under = 0, under_discarded = 0;  // the undergarments: kept under armor too, on tile (1,1)
+    };
+    const auto body = [](const ModelPreview& m) {
+        Body b;
+        for (const ModelMeshCPU& mesh : m.meshes) {
+            if (mesh.meshName == "Undergarments") {
+                ++b.under;
+                b.under_discarded += mesh.uvDiscarded;
+                if (mesh.uvDiscarded)
+                    for (const GVertex& v : mesh.vertices)
+                        CHECK(v.uv1[0][0] > 1.0f && v.uv1[0][0] < 2.0f && v.uv1[0][1] > -1.0f && v.uv1[0][1] < 0.0f);
+                continue;
+            }
+            if (mesh.meshName != "Body") {
+                CHECK(!mesh.uvDiscarded);
+                continue;
+            }
+            ++b.meshes;
+            b.vertices += mesh.vertices.size();
+            b.discarded += mesh.uvDiscarded;
+            if (!mesh.uvDiscarded) continue;
+            for (const GVertex& v : mesh.vertices)   // the chest's tile (1,0) or the legs' (2,0)
+                CHECK(v.uv1[0][0] > 1.0f && v.uv1[0][0] < 3.0f && v.uv1[0][1] > 0.0f && v.uv1[0][1] < 1.0f);
+        }
+        return b;
+    };
+    ModelPreview on, off, again, exported;
+    const AssemblyReport r_on = assemble_character_model(worn, dat, on, opt);
+    const AssemblyReport r_off = assemble_character_model(bare, dat, off, opt);
+    const AssemblyReport r_again = assemble_character_model(worn, dat, again, opt);
+    CHECK(r_on.ok && r_off.ok && r_again.ok);
+
+    CHECK(part(r_on, "Coat") && part(r_on, "Leggings"));
+    CHECK(!part(r_off, "Coat") && !part(r_off, "Leggings"));
+    CHECK_EQ(part(r_on, "body chest")->status, std::string("hidden"));
+    CHECK_EQ(part(r_off, "body chest")->status, std::string("hidden"));
+    // Bare: the underwear stands in for the chest and the legs, and has skin of its own; the hands stay.
+    CHECK_EQ(part(r_off, "body legs")->reason, std::string("under the underwear (mesh kept, UV discard)"));
+    CHECK_EQ(part(r_off, "body hands")->status, std::string("used"));
+    CHECK_EQ(r_again.parts.size(), r_on.parts.size());
+
+    const Body b_on = body(on), b_off = body(off), b_again = body(again);
+    CHECK(b_on.discarded >= 2);
+    CHECK(b_off.discarded >= 2);
+    CHECK_EQ(b_on.meshes, b_off.meshes);
+    CHECK_EQ(b_on.vertices, b_off.vertices);
+    CHECK_EQ(b_again.meshes, b_on.meshes);
+    CHECK_EQ(b_again.discarded, b_on.discarded);
+    // 2026-12-21: the top and bottom undergarments stay under the coat and leggings, to be discarded.
+    CHECK(b_off.under >= 2 && b_off.under_discarded == 0);
+    CHECK_EQ(b_on.under, b_off.under);
+    CHECK_EQ(b_on.under_discarded, b_on.under);
+    CHECK(part(r_on, "undergarment top") && part(r_on, "undergarment top")->status == "hidden");
+
+    opt.keep_covered_body = false;   // the export with "Hide body under armor"
+    opt.hide_covered_body = true;
+    CHECK(assemble_character_model(worn, dat, exported, opt).ok);
+    CHECK_EQ(body(exported).meshes, b_on.meshes - b_on.discarded);
+    CHECK_EQ(body(exported).under, size_t{0});
+    CHECK(assemble_character_model(bare, dat, exported, opt).ok);   // under the underwear it stays, on its UV tile
+    CHECK_EQ(body(exported).meshes, b_off.meshes);
+    CHECK_EQ(body(exported).discarded, b_off.discarded);
+}
+
+// A whole-body coat, an outfit's (the hideFlags of chest, feet, hands and legs), drops no body mesh:
+// all four are there, on their UV tiles: marked for the discard in the preview, named and in view in the file.
+CM_TEST(assemble, a_whole_body_coat_keeps_the_four_body_meshes) {
+    const char* dat = castlemist::test_ripper::real_dat();
+    ch::CharacterManifest m;
+    m.name = "Test Character";
+    m.race = "Human";
+    m.gender = "Female";
+    Gw2Dat archive;
+    load_dat_file(archive, dat);
+    const auto composite = load_composite(archive);
+    CHECK(composite.has_value());
+    for (const auto& fd : composite->race("HumanFemale")->file_data_entries)
+        if (m.pieces.empty() && fd.type == 9 && fd.mesh_base && (fd.hide_flags & 0x7800) == 0x7800)
+            m.pieces.push_back(armor("Coat", "whole-body coat", fd.token));
+    CHECK(!m.pieces.empty());
+    for (const bool preview : {false, true}) {
+        AssemblyOptions opt;
+        opt.keep_covered_body = preview;
+        ModelPreview model;
+        const AssemblyReport r = assemble_character_model(m, dat, model, opt);
+        CHECK(r.ok);
+        std::set<std::pair<int, int>> tiles;
+        for (const ModelMeshCPU& mesh : model.meshes)
+            if (mesh.meshName.rfind("Body", 0) == 0 && mesh.uvDiscarded == preview && !mesh.vertices.empty()) {
+                CHECK(mesh.partNote.has_value() && mesh.partNote->coveredBy == "Coat");
+                tiles.insert({static_cast<int>(std::floor(mesh.vertices[0].uv1[0][0])), static_cast<int>(std::floor(mesh.vertices[0].uv1[0][1]))});
+            }
+        CHECK(tiles == (std::set<std::pair<int, int>>{{1, 0}, {2, 0}, {3, 0}, {0, -1}}));   // chest, legs, hands, feet
+        for (const char* name : {"body chest", "body feet", "body hands", "body legs"}) {
+            CHECK(part(r, name) != nullptr);
+            if (part(r, name)) CHECK_EQ(part(r, name)->reason, std::string(preview ? "under the Coat (mesh kept, UV discard)"
+                                                                           : "whole in the file; in game it is under the Coat"));
+        }
+    }
+}
+
+// A helm's paint on the face (the demon masquerade mask is nothing but that; the Mad Prince's horns) is an NPC's look:
+// a character's face stays its own, in the views and in the files.
+CM_TEST(assemble, a_worn_helm_does_not_paint_a_characters_face) {
+    const char* dat = castlemist::test_ripper::real_dat();
+    Gw2Dat archive;
+    load_dat_file(archive, dat);
+    const auto composite = load_composite(archive);
+    CHECK(composite.has_value());
+    // The atlas's colours where the face's own mesh reads it.
+    const auto face = [&](const char* gender, uint64_t helm, bool painted) {
+        ch::CharacterManifest m;
+        m.race = "Human";
+        m.gender = gender;
+        if (helm) m.pieces.push_back(armor("Helm", "helm", helm));
+        AssemblyOptions opt;
+        opt.painted_skin = painted;
+        opt.hide_covered_body = true;   // one atlas; the file with the whole body has the paint on a material of its own
+        opt.face_morphs = false;
+        ModelPreview model;
+        CHECK(assemble_character_model(m, dat, model, opt).ok);
+        const ModelTextureCPU* atlas = nullptr;
+        for (const ModelTextureCPU& t : model.textures)
+            if (t.fileId == 0 && !t.isNormal && t.width == 1024 && t.height == 1024 && !atlas) atlas = &t;
+        const auto* race = composite->race(std::string("Human") + gender);
+        const auto& fd = race->file_data.at(race->faces[0]);
+        const auto own = load_model_by_fileid(archive, fd.mesh_base, false);
+        std::vector<uint8_t> out;
+        CHECK(atlas && own);
+        if (!atlas || !own) return out;
+        for (const ModelMeshCPU& mesh : own->meshes)
+            for (const GVertex& v : mesh.vertices) {
+                const int x = std::min(1023, static_cast<int>(wrap_uv(v.u) * 1024)), y = std::min(1023, static_cast<int>(wrap_uv(v.v) * 1024));
+                const uint8_t* p = &atlas->rgba[(static_cast<size_t>(y) * 1024 + static_cast<size_t>(x)) * 4];
+                out.insert(out.end(), p, p + 3);
+            }
+        return out;
+    };
+    const auto changed = [](const std::vector<uint8_t>& a, const std::vector<uint8_t>& b) {
+        CHECK_EQ(a.size(), b.size());
+        size_t n = 0;
+        for (size_t i = 0; i + 2 < a.size() && i + 2 < b.size(); i += 3)
+            n += std::abs(a[i] - b[i]) + std::abs(a[i + 1] - b[i + 1]) + std::abs(a[i + 2] - b[i + 2]) > 6;
+        return a.empty() ? size_t{0} : 1000 * n / (a.size() / 3);
+    };
+    for (const auto& [gender, name] : {std::pair{"Female", "demonmasquih"}, std::pair{"Female", "onimaskmih"},
+                                        std::pair{"Male", "madprinceih"}, std::pair{"Male", "harbingmih"}}) {
+        uint64_t named = 0, helm = 0;   // five bits a letter; the top ones are no part of the name
+        for (size_t i = 0; name[i]; ++i) named |= static_cast<uint64_t>(name[i] - 'a' + 1) << (5 * i);
+        for (const auto& [t, fd] : composite->race(std::string("Human") + gender)->file_data)
+            if ((t & 0x0FFFFFFFFFFFFFFFull) == named) helm = t;
+        CHECK(helm != 0);
+        const std::vector<uint8_t> bare = face(gender, 0, false);
+        const size_t character = changed(bare, face(gender, helm, false)), npc = changed(bare, face(gender, helm, true));
+        std::printf("  %s %s: %zu of 1000 face texels painted, an NPC's %zu\n", gender, name, character, npc);
+        CHECK(character <= 5);
+        CHECK(npc >= 20);
+    }
+}
+
+// What Game 1:1 paints of a helm on a character's face (ArmorPreviewTextures::skin_layer): the art the helm's own
+// meshes read there, and nothing of a mask that is only paint.
+CM_TEST(assemble, a_helms_own_art_on_the_face_comes_as_a_layer) {
+    const char* dat = castlemist::test_ripper::real_dat();
+    Gw2Dat archive;
+    load_dat_file(archive, dat);
+    const auto comp = load_composite(archive);
+    CHECK(comp.has_value());
+    const auto* race = comp->race("HumanMale");
+    const uint32_t body = race->file_data.at(race->skin_styles[0][0]).mesh_base;
+    const auto texels = [&](const char* name, uint32_t with) {
+        uint64_t named = 0;
+        for (size_t i = 0; name[i]; ++i) named |= static_cast<uint64_t>(name[i] - 'a' + 1) << (5 * i);
+        const castlemist::composite::CompositeFileData* fd = nullptr;
+        for (const auto& [t, f] : race->file_data)
+            if ((t & 0x0FFFFFFFFFFFFFFFull) == named) fd = &f;
+        CHECK(fd != nullptr);
+        const auto model = load_model_by_fileid(archive, fd->mesh_base, false);
+        CHECK(model != nullptr);
+        const auto tex = build_part_preview(archive, get_by_base_id(archive, fd->mesh_base) - 1, *model, default_preview_dyes(), std::nullopt, with);
+        CHECK(tex.has_value());
+        size_t n = 0;
+        if (tex->skin_layer)
+            for (const castlemist::composite::BlitRect& r : slot_rects(comp->blit_sets[fd->blit_set], kFaceSlot))
+                for (uint32_t y = r.y0; y < r.y1; ++y)
+                    for (uint32_t x = r.x0; x < r.x1; ++x) n += tex->skin_layer->rgba[(size_t{y} * 1024 + x) * 4 + 3] > 0;
+        std::printf("  %s: %zu texels of the face\n", name, n);
+        return n;
+    };
+    CHECK(texels("shathih", body) > 200);
+    CHECK_EQ(texels("rlhelmhih", body), size_t{0});   // its flames have UVs there, but read no atlas
+    CHECK_EQ(texels("shathih", 0), size_t{0});   // its own cannot be told from the skin
+    CHECK_EQ(texels("madprinceih", body), size_t{0});
+}
+
+// Balthazar's outfit covers the hands and a charr's feet with burnt, near-black skin of its own, solid at alpha 128:
+// blended by that alpha it let half of the character's skin through, a pale pink.
+CM_TEST(assemble, an_outfits_own_hands_let_no_skin_through) {
+    const char* dat = castlemist::test_ripper::real_dat();
+    Gw2Dat archive;
+    load_dat_file(archive, dat);
+    const auto comp = load_composite(archive);
+    CHECK(comp.has_value());
+    const auto hands = [&](const char* race, const char* gender, uint32_t coat, castlemist::composite::BlitRect r) {
+        ch::CharacterManifest m;
+        m.race = race;
+        m.gender = gender;
+        for (const auto& [token, fd] : comp->race(m.race + m.gender)->file_data)
+            if (fd.mesh_base == coat) m.pieces.push_back(armor("Coat", "balthazar", token));
+        CHECK_EQ(m.pieces.size(), size_t{1});
+        ModelPreview model;
+        CHECK(assemble_character_model(m, dat, model).ok);
+        for (const ModelTextureCPU& t : model.textures) {
+            if (t.isNormal || t.width != 1024 || t.height != 1024) continue;
+            size_t sum = 0, n = 0;
+            for (uint32_t y = r.y0 + 8; y < r.y1 - 8; ++y)
+                for (uint32_t x = r.x0 + 8; x < r.x1 - 8; ++x, ++n) {
+                    const uint8_t* c = &t.rgba[(size_t{y} * 1024 + x) * 4];
+                    sum += (c[0] + c[1] + c[2]) / 3;
+                }
+            std::printf("  %s%s: hands at %zu of 255\n", race, gender, sum / n);
+            return sum / n;
+        }
+        return size_t{255};
+    };
+    CHECK(hands("Human", "Female", 951298, {896, 960, 1024, 1024}) < 45);
+    CHECK(hands("Charr", "Male", 951259, {704, 896, 896, 1024}) < 45);
+}
+
+// The underwear's texture is filler over the skin (white on a human man's calves), and hair dyed black is still
+// painted: neither may change where or what the atlas shows.
+CM_TEST(assemble, underwear_and_black_hair_leave_the_atlas_right) {
+    const char* dat = castlemist::test_ripper::real_dat();
+    const auto atlas = [&](const char* gender, const AssemblyOptions& opt) {
+        ch::CharacterManifest m;
+        m.race = "Human";
+        m.gender = gender;
+        ModelPreview model;
+        CHECK(assemble_character_model(m, dat, model, opt).ok);
+        for (const ModelTextureCPU& t : model.textures)
+            if (!t.isNormal && t.width == 1024 && t.height == 1024) return t.rgba;
+        return std::vector<uint8_t>{};
+    };
+    AssemblyOptions opt;
+    opt.hair = 1;
+    opt.face_morphs = false;
+    const auto man = atlas("Male", opt);
+    CHECK_EQ(man.size(), size_t{1024} * 1024 * 4);
+    size_t white = 0;
+    for (size_t y = 768; y < 896; ++y)   // the calves (slot 15's second rect)
+        for (size_t x = 896; x < 1024; ++x) {
+            const uint8_t* p = &man[(y * 1024 + x) * 4];
+            white += p[0] > 235 && p[1] > 235 && p[2] > 235;
+        }
+    CHECK_EQ(white, size_t{0});
+
+    const auto plain = atlas("Female", opt);
+    opt.hair_tint = opt.hair_tint2 = ch::DyeShift{-46, 0.7578125f, 257, 0.140625f, 1.5234375f};
+    const auto black = atlas("Female", opt);
+    size_t moved = 0, dyed = 0;
+    for (size_t y = 0; y < 256; ++y)   // the hair's rects
+        for (size_t x = 0; x < 512; ++x) {
+            const size_t at = (y * 1024 + x) * 4;
+            moved += plain[at + 3] != black[at + 3];
+            dyed += plain[at] != black[at];
+        }
+    CHECK_EQ(moved, size_t{0});
+    CHECK(dyed > 10000);
+}
+
+// Shader mode on the assembled character: every part's own game material, its atlas samplers on one atlas that keeps
+// the textures' alpha, and nothing of it without the option.
+CM_TEST(assemble, preview_parts_keep_their_game_materials_on_the_atlas) {
+    const char* dat = castlemist::test_ripper::real_dat();
+    ch::CharacterManifest m;
+    m.race = "Sylvari";
+    m.gender = "Female";
+    m.pieces.push_back(armor("Coat", "Angler Vest", 0x0000694226933823ull));
+    AssemblyOptions opt;
+    opt.keep_covered_body = opt.game_materials = true;
+    opt.face_morphs = false;
+    ModelPreview model;
+    CHECK(assemble_character_model(m, dat, model, opt).ok);
+    std::map<uint32_t, const GameMaterial*> game;
+    for (const GameMaterial& g : model.gameMaterials) game[g.index] = &g;
+    CHECK_EQ(game.size(), model.gameMaterials.size());   // no two parts share an index
+    for (size_t i = 0; i < model.materials.size(); ++i) CHECK_EQ(size_t(model.materials[i].index), i);
+    std::set<int> atlases;
+    size_t drawn = 0;
+    for (const ModelMeshCPU& mesh : model.meshes) {
+        const auto it = game.find(mesh.materialIndex);
+        CHECK(it != game.end());
+        if (it == game.end()) continue;
+        drawn += it->second->ok;
+        for (const GameSamplerCPU& s : it->second->samplers) {
+            CHECK_EQ(s.atlas, 0);   // none left waiting for the runtime atlas
+            CHECK(s.gameTex < static_cast<int>(model.textures.size()));
+            if (s.gameTex >= 0 && s.role == "diffuse" && model.textures[size_t(s.gameTex)].width == 1024)
+                atlases.insert(s.gameTex);
+        }
+        CHECK(model.materials[mesh.materialIndex].diffuseTex >= 0);   // Full mode has the atlas as before
+    }
+    CHECK_EQ(drawn, model.meshes.size());
+    CHECK_EQ(atlases.size(), size_t{1});
+    // The shine in the alpha, which the exports' atlas makes opaque.
+    size_t partial = 0;
+    if (!atlases.empty()) {
+        const ModelTextureCPU& atlas = model.textures[size_t(*atlases.begin())];
+        for (size_t i = 3; i < atlas.rgba.size(); i += 4) partial += atlas.rgba[i] > 16 && atlas.rgba[i] < 250;
+    }
+    CHECK(partial > 1000);
+
+    ModelPreview plain;
+    opt.game_materials = false;
+    CHECK(assemble_character_model(m, dat, plain, opt).ok);
+    CHECK(plain.gameMaterials.empty());
+}
+
+// The holographic helm's trims are white textures coloured by a point of the character's atlas.
+CM_TEST(assemble, holographic_trims_take_the_atlas_colour_once_and_only_where_drawn) {
+    const char* dat = castlemist::test_ripper::real_dat();
+    ch::CharacterManifest m;
+    m.race = "Sylvari";
+    m.gender = "Female";
+    m.pieces.push_back(armor("Helm", "Holographic Dragon Helm", 0x0425089844F38644ull));
+    m.pieces.push_back(armor("Coat", "Angler Vest", 0x0000694226933823ull));
+    AssemblyOptions opt;
+    opt.face_morphs = false;
+    ModelPreview model;
+    CHECK(assemble_character_model(m, dat, model, opt).ok);
+    std::set<int> drawn;
+    for (const ModelMeshCPU& mesh : model.meshes) drawn.insert(model.materials[mesh.materialIndex].diffuseTex);
+    std::set<uint32_t> ids;
+    size_t baked = 0;
+    for (size_t i = 0; i < model.textures.size(); ++i) {
+        const ModelTextureCPU& t = model.textures[i];
+        if (t.fmt != "baked dyedot") continue;
+        ++baked;
+        CHECK(drawn.count(static_cast<int>(i)) == 1);   // none for a part nobody sees
+        CHECK(ids.insert(t.fileId).second);
+        double mean = 0;
+        for (size_t p = 0; p + 3 < t.rgba.size(); p += 4) mean += t.rgba[p] + t.rgba[p + 1] + t.rgba[p + 2];
+        CHECK(mean / (t.rgba.size() / 4 * 3) < 200.0);   // not the authored white
+    }
+    CHECK(baked > 0);
+}
+
+// What stays of each hair style under a helm. Half of the scalps have a material without a telling
+// name; a charr's mane, a hair of snakes and a flower draw with the skin's material and are hair.
+CM_TEST(assemble, scalp_of_every_hair_style) {
+    Gw2Dat dat;
+    load_dat_file(dat, castlemist::test_ripper::real_dat());
+    const auto comp = load_composite(dat, nullptr);
+    CHECK(comp.has_value());
+    static const std::pair<const char*, int> kWithScalp[] = {
+        {"AsuraMale", 32}, {"AsuraFemale", 32}, {"CharrMale", 0}, {"CharrFemale", 0},   {"HumanMale", 68},
+        {"HumanFemale", 80}, {"NornMale", 39},  {"NornFemale", 39}, {"SylvariMale", 27}, {"SylvariFemale", 27}};
+    for (const auto& [name, expected] : kWithScalp) {
+        const auto race = std::find_if(comp->races.begin(), comp->races.end(),
+                                       [&, n = std::string(name)](const auto& r) { return r.name == n; });
+        CHECK(race != comp->races.end());
+        const auto body = load_model_by_fileid(dat, race->file_data.at(race->skin_styles[0][0]).mesh_base, false);
+        CHECK(body != nullptr);
+        const std::set<uint32_t> skin = skin_material_files(*body);
+        int styles = 0, with_scalp = 0, named = 0;
+        for (uint64_t token : race->hair_styles) {
+            const auto fd = race->file_data.find(token);
+            if (fd == race->file_data.end() || !fd->second.mesh_base) continue;
+            const auto hair = load_model_by_fileid(dat, fd->second.mesh_base, false);
+            if (!hair) continue;
+            ++styles;
+            const auto face = slot_rects(comp->blit_sets[fd->second.blit_set], kFaceSlot);
+            bool any = false, any_named = false;
+            for (const ModelMeshCPU& mesh : hair->meshes) {
+                const bool scalp = is_scalp_mesh(*hair, mesh, skin, face);
+                any |= scalp;
+                std::string material = hair->materials[mesh.materialIndex].materialName;
+                for (char& c : material) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+                const bool says_so = material.find("skin") != std::string::npos || material.find("scalp") != std::string::npos ||
+                                     material.find("headshader") != std::string::npos;
+                any_named |= says_so && scalp;
+                // The snakes of the asura's snake hair.
+                if (std::string(name).rfind("Asura", 0) == 0 && mesh.vertices.size() == 660) CHECK_FALSE(scalp);
+            }
+            with_scalp += any;
+            named += any_named;
+        }
+        std::printf("  %s: %d styles, %d with a scalp, %d of them by name\n", name, styles, with_scalp, named);
+        CHECK_EQ(with_scalp, expected);
+    }
+}
+
+// Where the preview of one armor piece starts its texture: at the corner of its blit slots, whatever corner a few
+// UVs would fit better. Boots without an overlap mesh do not have its slot.
+CM_TEST(assemble, armor_preview_lays_a_piece_out_by_its_slots) {
+    Gw2Dat dat;
+    load_dat_file(dat, castlemist::test_ripper::real_dat());
+    const auto comp = load_composite(dat, nullptr);
+    CHECK(comp.has_value());
+    struct Want {
+        const char *race, *token;
+        uint8_t type;
+        bool overlap;
+        std::array<uint32_t, 2> at;
+    };
+    static const Want kWant[] = {
+        {"AsuraMale", "ghastlymib", 8, true, {640, 256}},   {"AsuraMale", "ghastlymib", 8, false, {640, 256}},
+        {"AsuraMale", "tatdmil", 12, false, {512, 0}},      {"AsuraMale", "iceghelmlih", 11, false, {0, 0}},
+        {"NornMale", "wardenis", 14, false, {0, 256}},      {"AsuraMale", "gunslingerib", 8, false, {704, 256}},
+        {"AsuraMale", "guildlig", 10, false, {384, 384}},
+    };
+    for (const Want& w : kWant) {
+        const auto race = std::find_if(comp->races.begin(), comp->races.end(), [&](const auto& r) { return r.name == w.race; });
+        CHECK(race != comp->races.end());
+        bool found = false;
+        for (const auto& [token, fd] : race->file_data) {
+            std::string name;
+            for (uint64_t t = token; t; t >>= 5) name += static_cast<char>('a' + (t & 31) - 1);
+            const uint32_t mesh = w.overlap ? fd.mesh_overlap : fd.mesh_base;
+            if (name != w.token || !mesh) continue;
+            found = true;
+            const auto model = load_model_by_fileid(dat, mesh, false);
+            CHECK(model != nullptr);
+            const auto tex = build_armor_preview(dat, get_by_base_id(dat, mesh) - 1, *model, default_preview_dyes());
+            CHECK(tex.has_value());
+            std::printf("  %s %s %u (type %d): texture at %u,%u\n", w.race, w.token, mesh, fd.type, tex->anchor[0], tex->anchor[1]);
+            CHECK_EQ(tex->anchor[0], w.at[0]);
+            CHECK_EQ(tex->anchor[1], w.at[1]);
+        }
+        CHECK(found);
+    }
+}
+
 CM_TEST(assemble, helm_keeps_the_scalp_and_metres_option_scales) {
     const char* dat = castlemist::test_ripper::real_dat();
     ch::CharacterManifest m;
@@ -433,6 +899,7 @@ CM_TEST(assemble, helm_keeps_the_scalp_and_metres_option_scales) {
     fs::path out = dir / "character.glb";
     AssemblyOptions opt;
     opt.metres = true;
+    opt.hide_covered_body = true;
     AssemblyReport r = assemble_character(m, dat, out.string(), opt);
     CHECK(r.ok);
     const AssemblyPart* hair = part(r, "hair");
@@ -566,6 +1033,11 @@ CM_TEST(assemble, a_coats_hide_flags_hide_the_pieces_whose_slots_it_takes) {
         CHECK(p != nullptr);
         if (p) CHECK_EQ(p->status, std::string("used"));
     }
+    // A hideFlags kit is no layout collision: one atlas page, no warning.
+    CHECK(std::none_of(out.materials.begin(), out.materials.end(),
+                       [](const ModelMaterialCPU& mat) { return mat.materialName == "CharacterAtlas2"; }));
+    CHECK(std::none_of(r.warnings.begin(), r.warnings.end(),
+                       [](const std::string& w) { return w.find("atlas page") != std::string::npos; }));
 }
 
 namespace {
@@ -749,6 +1221,7 @@ ModelPreview bare(const char* race, const char* gender, const AssemblyOptions& b
     m.race = race;
     m.gender = gender;
     AssemblyOptions opt = base;
+    opt.hide_covered_body = true;  // the in-game look: one "Body"
     opt.face_morphs = false;
     opt.weapons = WeaponPlacement::None;
     ModelPreview model;
@@ -880,6 +1353,7 @@ CM_TEST(assemble, a_hair_style_with_no_model_is_reported_and_crossed_out) {
     const AssemblyPart* hair = part(rep, "hair");
     CHECK(hair != nullptr);
     CHECK_EQ(hair->status, std::string("dropped"));
+    CHECK_EQ(warnings_naming(rep, "hair left out: style 23 has no model"), size_t{1});
     ch::CharacterManifest m;
     m.race = "Norn";
     m.gender = "Female";
@@ -887,4 +1361,1291 @@ CM_TEST(assemble, a_hair_style_with_no_model_is_reported_and_crossed_out) {
     CHECK(thumbs.size() > 25);
     CHECK(thumbs[22].px == missing_thumbnail(48).px);
     CHECK(thumbs[0].px != missing_thumbnail(48).px);
+}
+
+// ---- hanging hair (2026-12-21: "black hair blobs", "female Charr hair partly black") --------
+
+CM_TEST(cloth_meshes, a_turned_normal_leaves_the_tangents_on_the_uvs) {
+    ModelPreview m;
+    ClothPieceCPU cp;
+    GVertex v{};
+    v.nz = -1.0f;  // against the winding below, whose face normal is +z
+    v.tx = 1.0f;   // +u
+    v.by = 1.0f;   // +v
+    cp.vertices = {v, v, v};
+    cp.vertices[1].px = 1.0f;
+    cp.vertices[2].py = 1.0f;
+    cp.indices = {0, 1, 2};
+    m.clothPieces.push_back(cp);
+    detail::add_cloth_meshes(m);
+    CHECK_EQ(m.meshes.size(), size_t{1});
+    CHECK(m.meshes[0].hasTangents);
+    for (const GVertex& g : m.meshes[0].vertices) {
+        CHECK_EQ(g.nz, 1.0f);
+        CHECK_EQ(g.tx, 1.0f);
+        CHECK_EQ(g.by, 1.0f);
+    }
+}
+
+// ---- cloth on the file's own bones (2026-12-21; docs/research/gw2-cloth-weights.md) ----
+
+CM_TEST(cloth_meshes, a_piece_with_its_own_weights_keeps_them) {
+    // The body's only skinned vertex sits on joint 0; the cloth names joint 1. The old guess
+    // (nearest skinned vertex) would have put the cloth on joint 0.
+    ModelPreview m;
+    m.joints.resize(2);
+    ModelMeshCPU body;
+    body.hasSkin = true;
+    body.vertices.resize(1);
+    m.meshes.push_back(body);
+    ClothPieceCPU cp;
+    cp.hasWeights = true;
+    GVertex v{};
+    v.nz = 1.0f;
+    v.bidx[0] = 1; v.bwt[0] = 0.75f;
+    v.bidx[1] = 0; v.bwt[1] = 0.25f;
+    cp.vertices = {v, v, v};
+    cp.vertices[1].px = 1.0f;
+    cp.vertices[2].py = 1.0f;
+    cp.indices = {0, 1, 2};
+    m.clothPieces.push_back(cp);
+    detail::add_cloth_meshes(m);
+    CHECK_EQ(m.meshes.size(), size_t{2});
+    const ModelMeshCPU& cloth = m.meshes[1];
+    CHECK(cloth.hasSkin);
+    CHECK_EQ(cloth.meshName, std::string("cloth"));
+    CHECK(cloth.meshLabel != detail::kGuessedCloth);
+    CHECK_EQ(detail::guessed_cloth(m), size_t{0});
+    for (const GVertex& g : cloth.vertices) {
+        CHECK_EQ(g.bidx[0], 1u);
+        CHECK_EQ(g.bwt[0], 0.75f);
+        CHECK_EQ(g.bwt[1], 0.25f);
+    }
+}
+
+CM_TEST(cloth_meshes, a_piece_without_weights_follows_the_nearest_body_vertex_and_says_so) {
+    ModelPreview m;
+    m.joints.resize(3);
+    ModelMeshCPU body;
+    body.hasSkin = true;
+    body.vertices.resize(2);
+    body.vertices[0].bidx[0] = 1;                       // at the origin, on joint 1
+    body.vertices[1].px = 10.0f;
+    body.vertices[1].bidx[0] = 2;                       // far away, on joint 2
+    m.meshes.push_back(body);
+    ClothPieceCPU cp;                                   // hasWeights = false
+    GVertex v{};
+    v.nz = 1.0f;
+    cp.vertices = {v, v, v};
+    cp.vertices[1].px = 1.0f;
+    cp.vertices[2].px = 9.0f;
+    cp.vertices[2].py = 1.0f;
+    cp.indices = {0, 1, 2};
+    m.clothPieces.push_back(cp);
+    detail::add_cloth_meshes(m);
+    CHECK_EQ(m.meshes.size(), size_t{2});
+    const ModelMeshCPU& cloth = m.meshes[1];
+    CHECK(cloth.hasSkin);
+    CHECK_EQ(cloth.meshLabel, std::string(detail::kGuessedCloth));
+    CHECK_EQ(cloth.vertices[0].bidx[0], 1u);
+    CHECK_EQ(cloth.vertices[2].bidx[0], 2u);
+    CHECK_EQ(detail::guessed_cloth(m), size_t{1});
+    CHECK_EQ(detail::guessed_cloth_warning("hair", 1),
+             std::string("hair: 1 cloth piece has no bone weights of its own in the file; "
+                         "each point follows the nearest body point instead"));
+}
+
+namespace {
+
+struct HairLook {
+    size_t verts = 0;
+    double black = 0;                  // share of the vertices the preview's Full mode draws black
+    std::array<double, 3> colour{};    // mean of the texels they sample
+};
+
+// The Hair meshes as the preview's Full shader reads them at each vertex (render/detail/shaders.h, kModel): the
+// normal map through the vertex's tangent frame, normalized. A frame of length zero makes that NaN, and the
+// light, max(NaN, 0), black.
+HairLook hair_look(const ModelPreview& m) {
+    HairLook out;
+    for (const ModelMeshCPU& mesh : m.meshes) {
+        if (mesh.meshName != "Hair" || mesh.materialIndex >= m.materials.size()) continue;
+        const ModelMaterialCPU& mat = m.materials[mesh.materialIndex];
+        CHECK(mat.diffuseTex >= 0 && mat.normalTex >= 0);
+        const ModelTextureCPU& d = m.textures[static_cast<size_t>(mat.diffuseTex)];
+        const ModelTextureCPU& n = m.textures[static_cast<size_t>(mat.normalTex)];
+        auto texel = [](const ModelTextureCPU& t, const GVertex& v) {
+            const int x = std::clamp(static_cast<int>(wrap_uv(v.u) * t.width), 0, t.width - 1);
+            const int y = std::clamp(static_cast<int>(wrap_uv(v.v) * t.height), 0, t.height - 1);
+            return t.rgba.data() + (static_cast<size_t>(y) * t.width + x) * 4;
+        };
+        for (const GVertex& v : mesh.vertices) {
+            const uint8_t* nt = texel(n, v);
+            const float nx = nt[0] / 127.5f - 1, ny = nt[1] / 127.5f - 1;
+            const float nz = std::sqrt(std::max(0.0f, 1 - nx * nx - ny * ny));
+            const float lt = std::sqrt(v.tx * v.tx + v.ty * v.ty + v.tz * v.tz);
+            const float lb = std::sqrt(v.bx * v.bx + v.by * v.by + v.bz * v.bz);
+            const float x = nx * v.tx / lt + ny * v.bx / lb + nz * v.nx;
+            const float y = nx * v.ty / lt + ny * v.by / lb + nz * v.ny;
+            const float z = nx * v.tz / lt + ny * v.bz / lb + nz * v.nz;
+            out.black += !(x * x + y * y + z * z > 1e-6f);
+            const uint8_t* dt = texel(d, v);
+            for (size_t c = 0; c < 3; ++c) out.colour[c] += dt[c];
+            ++out.verts;
+        }
+    }
+    if (out.verts) {
+        out.black /= static_cast<double>(out.verts);
+        for (double& c : out.colour) c /= static_cast<double>(out.verts);
+    }
+    return out;
+}
+
+} // namespace
+
+CM_TEST(assemble, hanging_hair_is_lit_and_takes_its_colour) {
+    // Styles that are all or mostly cloth. The preview drew each of them 90-98% black.
+    struct Style { const char* race; const char* gender; int number; };
+    const Style styles[] = {{"Charr", "Female", 1}, {"Charr", "Female", 9},  {"Charr", "Female", 27},
+                            {"Charr", "Male", 4},   {"Charr", "Male", 20},   {"Norn", "Female", 8},
+                            {"Norn", "Female", 13}, {"Norn", "Male", 10},    {"Norn", "Male", 15},
+                            {"Human", "Female", 7}, {"Human", "Female", 16}};
+    std::vector<std::string> bad;
+    for (const Style& s : styles) {
+        AssemblyOptions opt, tinted;
+        opt.hair = tinted.hair = s.number - 1;
+        tinted.hair_tint = tinted.hair_tint2 = ch::DyeShift{10.0f, 1.1f, 200.0f, 0.8f, 1.2f};
+        const HairLook a = hair_look(bare(s.race, s.gender, opt)), b = hair_look(bare(s.race, s.gender, tinted));
+        double change = 0;
+        for (size_t c = 0; c < 3; ++c) change += std::fabs(a.colour[c] - b.colour[c]);
+        std::printf("%s %s hair %d: %zu vertices, %.1f%% black, colour change %.1f\n", s.race, s.gender, s.number,
+                    a.verts, 100 * a.black, change);
+        if (a.verts == 0 || a.black > 0 || b.black > 0 || change < 10)
+            bad.push_back(std::string(s.race) + " " + s.gender + " hair " + std::to_string(s.number));
+    }
+    for (const std::string& b : bad) std::printf("black, or without its colour: %s\n", b.c_str());
+    CHECK_EQ(bad.size(), size_t{0});
+}
+
+CM_TEST(assemble, every_hair_model_has_a_tangent_frame_on_every_vertex) {
+    Gw2Dat dat;
+    load_dat_file(dat, castlemist::test_ripper::real_dat());
+    std::string err;
+    std::optional<castlemist::composite::Composite> read = load_composite(dat, &err);
+    CHECK(read.has_value());
+    size_t models = 0, cloth = 0;
+    std::vector<uint32_t> seen, bad;
+    for (const char* race : {"Norn", "Charr", "Human", "Asura", "Sylvari"})
+        for (const char* gender : {"Female", "Male"}) {
+            const auto* r = read->race(std::string(race) + gender);
+            CHECK(r != nullptr);
+            for (const uint64_t token : r->hair_styles) {
+                const auto it = r->file_data.find(token);
+                if (it == r->file_data.end()) continue;
+                const uint32_t file = it->second.mesh_base;
+                if (std::find(seen.begin(), seen.end(), file) != seen.end()) continue;
+                seen.push_back(file);
+                const auto m = detail::load_model(dat, file);
+                CHECK(m.has_value());
+                ++models;
+                bool ok = true;
+                for (const ModelMeshCPU& mesh : m->meshes) {
+                    cloth += mesh.meshName == "cloth";
+                    // Cloth: unit length. A static mesh may store a packed zero (128 a byte, 0.004: 13 models have
+                    // a few such corners), which still has a direction and draws lit.
+                    const float least = mesh.meshName == "cloth" ? 0.98f : 1e-6f;
+                    for (const GVertex& v : mesh.vertices) {
+                        const float t = v.tx * v.tx + v.ty * v.ty + v.tz * v.tz;
+                        const float b = v.bx * v.bx + v.by * v.by + v.bz * v.bz;
+                        ok = ok && t > least && t < 1.5f && b > least && b < 1.5f;
+                    }
+                }
+                if (!ok) bad.push_back(file);
+            }
+        }
+    std::printf("%zu hair models, %zu cloth meshes, %zu with a vertex without a frame\n", models, cloth, bad.size());
+    CHECK_EQ(bad.size(), size_t{0});
+    CHECK(cloth > 200);
+}
+
+// ---- masks beside an empty `diffuse` slot (2026-12-21) -------------------------------------
+
+CM_TEST(own_texture, an_empty_diffuse_slot_is_the_atlas_whatever_else_is_listed) {
+    ModelPreview m;
+    m.materials.resize(3);
+    m.materials[0].diffuseTex = 0;      // a texture of its own
+    m.materials[1].diffuseTex = 0;      // a mask picked for want of a base colour
+    m.materials[1].atlasDiffuseUv = 0;  // its `diffuse` slot names file 0
+    ModelMeshCPU mesh;
+    CHECK(detail::own_texture(m, mesh));
+    mesh.materialIndex = 1;
+    CHECK(!detail::own_texture(m, mesh));
+    mesh.materialIndex = 2;
+    CHECK(!detail::own_texture(m, mesh));
+}
+
+CM_TEST(assemble, hair_that_lists_masks_is_drawn_from_the_atlas) {
+    // 75 and 62 drew white with a black band, 86 and 69 as grey and red blocks: a mask as the colour.
+    struct Style { const char* gender; int number; };
+    for (const Style& s : {Style{"Female", 75}, Style{"Female", 86}, Style{"Male", 62}, Style{"Male", 69}}) {
+        AssemblyOptions opt;
+        opt.hair = s.number - 1;
+        const ModelPreview m = bare("Human", s.gender, opt);
+        size_t hair = 0, off_atlas = 0;
+        for (const ModelMeshCPU& mesh : m.meshes) {
+            if (mesh.meshName != "Hair") continue;
+            ++hair;
+            off_atlas += m.materials[mesh.materialIndex].materialName != "CharacterAtlas";
+        }
+        std::printf("Human %s hair %d: %zu meshes, %zu off the atlas\n", s.gender, s.number, hair, off_atlas);
+        CHECK(hair > 0);
+        CHECK_EQ(off_atlas, size_t{0});
+    }
+}
+
+namespace {
+/// A character wearing nothing but the piece whose model is @p file, on the race that has it.
+ModelPreview wearing(const char* slot, uint32_t file) {
+    Gw2Dat dat;
+    load_dat_file(dat, castlemist::test_ripper::real_dat());
+    const auto composite = load_composite(dat);
+    CHECK(composite.has_value());
+    for (const char* race : {"Norn", "Charr", "Human", "Asura", "Sylvari"})
+        for (const char* gender : {"Female", "Male"})
+            for (const auto& [token, fd] : composite->race(std::string(race) + gender)->file_data) {
+                if (fd.mesh_base != file) continue;
+                ch::CharacterManifest m;
+                m.race = race;
+                m.gender = gender;
+                m.pieces.push_back(armor(slot, "Piece", token));
+                AssemblyOptions opt;
+                opt.face_morphs = false;
+                ModelPreview model;
+                const auto rep = assemble_character_model(m, castlemist::test_ripper::real_dat(), model, opt);
+                CHECK(rep.ok);
+                CHECK(part(rep, slot) && part(rep, slot)->status == "used");
+                return model;
+            }
+    CHECK(false);   // no race has it
+    return {};
+}
+} // namespace
+
+CM_TEST(own_texture, a_dyedot_material_keeps_its_own_detail_texture) {
+    // It reads the atlas at fixed points only; its UVs are its detail texture's.
+    ModelPreview m;
+    m.materials.resize(1);
+    m.materials[0].diffuseTex = 0;
+    m.materials[0].atlasDiffuseUv = 0;
+    m.materials[0].namedConstantVectors.push_back({"dyedot", {}});
+    CHECK(detail::own_texture(m, ModelMeshCPU{}));
+}
+
+CM_TEST(assemble, a_helms_flames_stay_off_the_atlas) {
+    const ModelPreview m = wearing("Helm", 1691424);
+    size_t own = 0;
+    for (const ModelMeshCPU& mesh : m.meshes)
+        if (mesh.meshName == "Helm") own += detail::is_dyedot(m.materials[mesh.materialIndex]);
+    std::printf("helm 1691424: %zu meshes on a dyedot material of their own\n", own);
+    CHECK(own > 0);
+}
+
+CM_TEST(assemble, boots_on_the_atlas_keep_their_glow) {
+    const ModelPreview m = wearing("Boots", 1932573);
+    size_t lit = 0;
+    for (const ModelMeshCPU& mesh : m.meshes) {
+        const ModelMaterialCPU& mat = m.materials[mesh.materialIndex];
+        if (mesh.meshName != "Boots" || mat.materialName.rfind("CharacterAtlasGlow", 0) != 0) continue;
+        lit += std::any_of(mat.extraTextures.begin(), mat.extraTextures.end(),
+                           [](const auto& ex) { return ex.role.rfind("glow", 0) == 0; });
+    }
+    std::printf("boots 1932573: %zu glowing meshes\n", lit);
+    CHECK(lit > 0);
+}
+
+// ---- real cloth on its own bones, capes on the right back (2026-12-21) ------------------
+// docs/research/gw2-cloth-weights.md has the measurements these stand on.
+
+namespace {
+
+int joint_named(const ModelPreview& m, const std::string& name) {
+    for (size_t i = 0; i < m.joints.size(); ++i)
+        if (m.joints[i].name == name) return static_cast<int>(i);
+    return -1;
+}
+
+// How far vertex `v` goes when joint `bone` and every joint under it move one unit: the sum of
+// its weights on that part of the skeleton (linear blend skinning, a pure translation).
+float follows(const ModelPreview& m, const GVertex& v, int bone) {
+    float sum = 0;
+    for (int k = 0; k < 4; ++k) {
+        if (v.bwt[k] <= 0) continue;
+        for (int j = static_cast<int>(v.bidx[k]); j >= 0; j = m.joints[static_cast<size_t>(j)].parent)
+            if (j == bone) { sum += v.bwt[k]; break; }
+    }
+    return sum;
+}
+
+// Every cloth mesh of the model is on the file's own bones, weights summing to 1 on real joints.
+// Returns the cloth mesh with the most vertices.
+const ModelMeshCPU* checked_cloth(const ModelPreview& m) {
+    const ModelMeshCPU* biggest = nullptr;
+    CHECK_EQ(detail::guessed_cloth(m), size_t{0});
+    for (const ModelMeshCPU& mesh : m.meshes) {
+        if (mesh.meshName != "cloth") continue;
+        CHECK(mesh.hasSkin);
+        if (!biggest || mesh.vertices.size() > biggest->vertices.size()) biggest = &mesh;
+        for (const GVertex& v : mesh.vertices) {
+            float sum = 0;
+            for (int k = 0; k < 4; ++k) {
+                CHECK(v.bwt[k] >= 0.0f);
+                if (v.bwt[k] > 0) CHECK(v.bidx[k] < m.joints.size());
+                sum += v.bwt[k];
+            }
+            CHECK_NEAR(sum, 1.0f, 1e-4f);
+        }
+    }
+    CHECK(biggest != nullptr);
+    return biggest;
+}
+
+// The model's lowest and highest cloth vertex (GW2 up is -Z).
+std::pair<const GVertex*, const GVertex*> low_and_high(const ModelMeshCPU& mesh) {
+    const auto [hi, lo] = std::minmax_element(mesh.vertices.begin(), mesh.vertices.end(),
+                                              [](const GVertex& a, const GVertex& b) { return a.pz < b.pz; });
+    return {&*lo, &*hi};
+}
+
+} // namespace
+
+CM_TEST(cloth_meshes, a_real_cape_hangs_from_its_cape_bones) {
+    // 3826868: the human female's file of cape skin 14278. Its cloth names Cape01..Cape10.
+    Gw2Dat dat;
+    load_dat_file(dat, castlemist::test_ripper::real_dat());
+    const auto m = detail::load_model(dat, 3826868);
+    CHECK(m.has_value());
+    if (!m) return;
+    const ModelMeshCPU* cloth = checked_cloth(*m);
+    if (!cloth) return;
+    const int tip = joint_named(*m, "bone:Cape08"), root = joint_named(*m, "bone:Cape01"), knee = joint_named(*m, "bone:KneeL");
+    CHECK(tip >= 0 && root >= 0 && knee >= 0);
+    if (tip < 0 || root < 0 || knee < 0) return;
+    const auto [low, high] = low_and_high(*cloth);
+    // The hem follows the end of the cape chain, the collar does not; neither follows a leg.
+    CHECK(follows(*m, *low, tip) > 0.9f);
+    CHECK(follows(*m, *high, tip) < 0.1f);
+    CHECK(follows(*m, *low, root) > 0.99f);
+    CHECK_EQ(follows(*m, *low, knee), 0.0f);
+}
+
+CM_TEST(cloth_meshes, a_real_skirt_and_real_hair_follow_their_own_bones) {
+    Gw2Dat dat;
+    load_dat_file(dat, castlemist::test_ripper::real_dat());
+    // 2348328: a skirt on the FCCloth / BLCloth ... chains (skeleton in another file).
+    {
+        const auto m = detail::load_model(dat, 2348328);
+        CHECK(m.has_value());
+        if (!m) return;
+        const ModelMeshCPU* cloth = checked_cloth(*m);
+        if (!cloth) return;
+        const auto [low, high] = low_and_high(*cloth);
+        float on_skirt = 0;
+        for (int k = 0; k < 4; ++k)
+            if (low->bwt[k] > 0 && m->joints[low->bidx[k]].name.find("Cloth") != std::string::npos) on_skirt += low->bwt[k];
+        CHECK(on_skirt > 0.9f);   // the hem is on skirt bones, not on a leg
+        // The hem swings with the second link of the back chain; the waistband never does.
+        const int link = joint_named(*m, "bone:BCCloth02");
+        CHECK(link >= 0);
+        if (link >= 0) {
+            CHECK(follows(*m, *low, link) > 0.9f);
+            CHECK_EQ(follows(*m, *high, link), 0.0f);
+        }
+    }
+    // 35498: hanging hair on Hair01..Hair03 under the head.
+    {
+        const auto m = detail::load_model(dat, 35498);
+        CHECK(m.has_value());
+        if (!m) return;
+        const ModelMeshCPU* cloth = checked_cloth(*m);
+        if (!cloth) return;
+        const auto [low, high] = low_and_high(*cloth);
+        const int hair = joint_named(*m, "bone:Hair01"), head = joint_named(*m, "bone:Head");
+        CHECK(hair >= 0 && head >= 0);
+        if (hair < 0 || head < 0) return;
+        CHECK(follows(*m, *low, hair) > 0.5f);     // the tip swings with the hair chain
+        CHECK(follows(*m, *high, head) > 0.9f);    // the roots stay on the head
+    }
+}
+
+namespace {
+
+// Three cape skins' files as the content map lists them (2026-12-21): the human male's model,
+// the icon, then one model per race and sex in an order that says nothing.
+const std::vector<uint32_t> kCape14278 = {3826869, 3826870, 3826865, 3826865, 3826867, 3826866,
+                                          3826869, 3826868, 3826872, 3826871, 3826874, 3826873};
+
+// The real dat's content map, built once: a back item's models by race and sex come from it.
+void real_cmap() {
+    namespace cmap = castlemist::cmap;
+    const char* path = castlemist::test_ripper::real_dat();
+    if (!cmap::back_models(10084).empty()) return;
+    Gw2Dat dat;
+    load_dat_file(dat, path);
+    std::vector<MftData> entries;
+    std::vector<uint32_t> ids;
+    for (uint32_t i = 0; i < 32; ++i) {
+        const uint32_t id = castlemist::cschema::CONTENT_ROOT_FILE_ID + i;
+        const uint32_t base = get_by_base_id(dat, id);
+        if (base == 0 || base > dat.mft_data_list.size()) continue;
+        entries.push_back(dat.mft_data_list[base - 1]);
+        ids.push_back(id);
+    }
+    cmap::clear();
+    cmap::build(dat.file_info.file_path, entries, ids, nullptr);
+}
+
+ch::ManifestPiece back_piece(uint32_t skin, std::vector<uint32_t> files = {}) {
+    ch::ManifestPiece p;
+    p.slot = "Backpack";
+    p.skin_id = skin;
+    p.skin_name = "Back";
+    p.skin_type = "Back";
+    if (files.empty()) {
+        real_cmap();
+        files = castlemist::cmap::resolve_all(castlemist::cmap::CONTENT_TYPE_SKIN, skin);
+    }
+    p.file_ids = std::move(files);
+    p.status = ch::PieceStatus::Ok;
+    return p;
+}
+
+struct BackFit {
+    uint32_t file = 0;       // the model the assembly took
+    float top_gap = 0;       // its top minus the chest's top, model units (up is -Z: negative = above)
+    float width = 0;         // its extent along x
+    float centre = 0;        // the middle of that extent (0 = on the spine)
+    size_t warnings = 0;
+};
+
+// `skin` 0: a piece that knows only `files` (no tags to go by).
+BackFit wear_back(const char* race, const char* gender, uint32_t skin, std::vector<uint32_t> files = {}) {
+    ch::CharacterManifest m;
+    m.race = race;
+    m.gender = gender;
+    m.pieces.push_back(back_piece(skin, std::move(files)));
+    AssemblyOptions opt;
+    opt.hide_covered_body = true;  // the in-game look: one "Body", its chest first
+    opt.face_morphs = false;
+    opt.weapons = WeaponPlacement::None;
+    ModelPreview model;
+    const AssemblyReport rep = assemble_character_model(m, castlemist::test_ripper::real_dat(), model, opt);
+    CHECK(rep.ok);
+    BackFit out;
+    const AssemblyPart* back = part(rep, "Backpack");
+    CHECK(back && back->status == "used");
+    if (back) out.file = back->mesh;
+    out.warnings = warnings_naming(rep, "cloth piece");
+    float top = 1e9f, chest = 1e9f, lo = 1e9f, hi = -1e9f;
+    bool seen_chest = false;
+    for (const ModelMeshCPU& mesh : model.meshes) {
+        const bool is_back = mesh.meshName == "Backpack";
+        const bool is_chest = !seen_chest && mesh.meshName == "Body";   // the chest is the first body part
+        seen_chest = seen_chest || is_chest;
+        if (!is_back && !is_chest) continue;
+        for (const GVertex& v : mesh.vertices) {
+            (is_back ? top : chest) = std::min(is_back ? top : chest, v.pz);
+            if (!is_back) continue;
+            lo = std::min(lo, v.px);
+            hi = std::max(hi, v.px);
+        }
+    }
+    out.top_gap = top - chest;
+    out.width = hi - lo;
+    out.centre = (hi + lo) / 2;
+    return out;
+}
+
+} // namespace
+
+CM_TEST(assemble, a_back_item_wears_the_model_its_skin_tags_for_the_race_and_sex) {
+    // Until 2026-12-21 every race wore the first file, the human male's, where his back is:
+    // 34.5 above an Asura's chest top, 25.3 below a Charr's, 17.2 below a Norn woman's.
+    const BackFit asura = wear_back("Asura", "Female", 14278);
+    CHECK_EQ(asura.file, 3826865u);
+    CHECK(std::fabs(asura.top_gap) < 6.0f);
+    // The two sexes of a race share a rig, so only the tag tells their capes apart.
+    const BackFit charr = wear_back("Charr", "Male", 14278);
+    CHECK_EQ(charr.file, 3826867u);
+    CHECK(std::fabs(charr.top_gap) < 6.0f);
+    CHECK_EQ(wear_back("Charr", "Female", 14278).file, 3826866u);
+    const BackFit norn = wear_back("Norn", "Female", 14278);
+    CHECK_EQ(norn.file, 3826871u);
+    CHECK(std::fabs(norn.top_gap) < 6.0f);
+    CHECK_EQ(wear_back("Sylvari", "Female", 14278).file, 3826873u);
+    // Two capes the nearest rig got wrong on a Charr man (it took the woman's).
+    CHECK_EQ(wear_back("Charr", "Male", 12646).file, 3436592u);
+    const BackFit third = wear_back("Charr", "Male", 12047);
+    CHECK_EQ(third.file, 3255270u);
+    CHECK(std::fabs(third.top_gap) < 6.0f);                    // was +29.4 on the human file
+    // 12646 has a high collar: its top is above the chest's, never below.
+    const BackFit collar = wear_back("Norn", "Female", 12646);
+    CHECK_EQ(collar.file, 3436595u);
+    CHECK(collar.top_gap < 0.0f && collar.top_gap > -32.0f);   // was +6.2
+    // The owner's cape (2026-12-21): the first file put it at a human's shoulders.
+    const BackFit alita = wear_back("Norn", "Female", 10084);
+    CHECK_EQ(alita.file, 2478809u);
+    CHECK(std::fabs(alita.centre) < 3.0f);
+    // All of them on the file's own cloth weights.
+    CHECK_EQ(asura.warnings + charr.warnings + norn.warnings + collar.warnings + third.warnings + alita.warnings, size_t{0});
+}
+
+CM_TEST(assemble, a_pack_or_pet_on_the_back_keeps_its_size_and_its_own_model) {
+    // Not capes: 49ba59f moved and resized them as if they were (the Springer Kit 12.5 -> 271 wide)
+    // and gave them the nearest rig's file.
+    const BackFit kit = wear_back("Asura", "Female", 8319);
+    CHECK(kit.width > 5.0f && kit.width < 30.0f);
+    const std::vector<uint32_t> griffon = castlemist::cmap::resolve_all(castlemist::cmap::CONTENT_TYPE_SKIN, 7996);
+    CHECK(!griffon.empty());
+    for (const char* race : {"Asura", "Charr", "Human", "Norn", "Sylvari"}) {
+        const std::string key = std::string(race) + "Male";
+        const uint32_t tagged = castlemist::cmap::back_model(7996, key);
+        CHECK_EQ(wear_back(race, "Male", 7996).file, tagged ? tagged : griffon[0]);
+    }
+}
+
+CM_TEST(assemble, a_cape_with_no_file_for_the_race_is_moved_to_this_back) {
+    // A piece that knows one file only: the human male's cape on an Asura hangs from her
+    // back holster (it floated 34.5 above her chest top), turned and moved but not resized.
+    const BackFit human = wear_back("Human", "Male", 0, {kCape14278[0]});
+    const BackFit fit = wear_back("Asura", "Female", 0, {kCape14278[0]});
+    CHECK_EQ(fit.file, 3826869u);
+    CHECK(std::fabs(fit.top_gap) < 6.0f);
+    CHECK_NEAR(fit.width, human.width, human.width * 0.1f);   // turned with her holster, same size
+}
+
+CM_TEST(assemble, the_piece_export_and_open_model_take_the_same_file_as_the_character) {
+    // Exporting only the cape, and "Open model", gave the human male's file (2026-12-21).
+    const ch::ManifestPiece cape = back_piece(10084);
+    CHECK_EQ(piece_model_file(cape, "NornFemale"), 2478809u);
+    CHECK_EQ(piece_model_file(cape, "NornFemale"), wear_back("Norn", "Female", 10084).file);
+    CHECK_EQ(piece_model_file(back_piece(14278), "CharrFemale"), 3826866u);
+    Gw2Dat dat;
+    load_dat_file(dat, castlemist::test_ripper::real_dat());
+    const fs::path out = fs::temp_directory_path() / "cm_test_t44_cape_piece.glb";
+    const PieceExportResult r = export_piece(PieceContext{&dat, nullptr, "NornFemale"}, cape, out.string());
+    CHECK(r.ok);
+    CHECK_EQ(r.mesh, 2478809u);
+    fs::remove(out);
+}
+
+CM_TEST(assemble, a_piece_whose_file_does_not_load_takes_the_first_listed_one_that_does) {
+    ch::ManifestPiece p;
+    p.slot = "Backpack";
+    p.file_ids = {11, 12, 11, 13, 14};
+    std::vector<uint32_t> asked;
+    const auto load = [&](uint32_t id) -> std::optional<ModelPreview> {
+        asked.push_back(id);
+        if (id == 11) return std::nullopt;            // damaged
+        ModelPreview m;
+        if (id != 12) m.meshes.emplace_back();        // 12 is the icon: nothing to show
+        return m;
+    };
+    uint32_t file = 0;
+    const std::optional<ModelPreview> m = detail::load_piece_model(p, "HumanMale", file, load);
+    CHECK(m && m->meshes.size() == 1);
+    CHECK_EQ(file, 13u);
+    CHECK(asked == (std::vector<uint32_t>{11, 12, 13}));
+    // None loads: it says which one it wanted.
+    p.file_ids = {11};
+    CHECK(!detail::load_piece_model(p, "HumanMale", file, load));
+    CHECK_EQ(file, 11u);
+    // No skin id, or a slot that is no back item: the first listed file, with no look at the tags.
+    p.file_ids = {13, 14};
+    CHECK_EQ(piece_model_file(p, "NornFemale"), 13u);
+    p.slot = "Coat";
+    p.skin_id = 10084;
+    CHECK_EQ(piece_model_file(p, "NornFemale"), 13u);
+    CHECK_EQ(piece_model_file(ch::ManifestPiece{}, "NornFemale"), 0u);
+}
+
+CM_TEST(assemble, every_back_models_tags_are_a_race_a_sex_and_a_listed_file) {
+    // The layout the chooser trusts, over every back skin (2026-12-22: 151 skins with tags).
+    real_cmap();
+    namespace cmap = castlemist::cmap;
+    size_t skins = 0, models = 0;
+    for (const cmap::ContentRef& ref : cmap::objects()) {
+        if (ref.type != cmap::CONTENT_TYPE_SKIN) continue;
+        const std::vector<cmap::BackModel>& tagged = cmap::back_models(ref.id);
+        if (tagged.empty()) continue;
+        ++skins;
+        const std::vector<uint32_t>& files = cmap::resolve_all(cmap::CONTENT_TYPE_SKIN, ref.id);
+        for (const cmap::BackModel& b : tagged) {
+            ++models;
+            CHECK(b.race <= 4);
+            CHECK(b.sex == 0 || b.sex == 1 || b.sex == 3);
+            CHECK(std::find(files.begin(), files.end(), b.file) != files.end());
+        }
+    }
+    CHECK(skins >= 100);
+    CHECK(models >= skins);
+}
+
+namespace {
+
+// A piece's atlas footprint in an assembled model: every atlas pixel whose centre
+// lies strictly inside a triangle of one of its meshes (and inside `within`, x0 y0 x1 y1,
+// if given), with the RGBA of the atlas texture that mesh's material samples there.
+struct AtlasFootprint {
+    std::map<size_t, std::array<uint8_t, 4>> px;  // pixel index -> colour
+    std::set<std::string> materials;              // atlas materials its meshes are on, without their lit copies
+    std::set<int> normals;                        // the normal textures of all of them: one per page
+};
+
+AtlasFootprint atlas_footprint(const ModelPreview& model, const std::string& slot,
+                               std::optional<std::array<int, 4>> within = std::nullopt) {
+    auto inside = [&](int x, int y) {
+        return !within || (x >= (*within)[0] && y >= (*within)[1] && x < (*within)[2] && y < (*within)[3]);
+    };
+    AtlasFootprint fp;
+    for (const ModelMeshCPU& mesh : model.meshes) {
+        if (mesh.meshName != slot || mesh.materialIndex >= model.materials.size()) continue;
+        const ModelMaterialCPU& mat = model.materials[mesh.materialIndex];
+        if (mat.materialName.rfind("CharacterAtlas", 0) != 0 || mat.diffuseTex < 0) continue;
+        if (mat.materialName.rfind("CharacterAtlasGlow", 0) != 0) fp.materials.insert(mat.materialName);
+        fp.normals.insert(mat.normalTex);
+        const ModelTextureCPU& tex = model.textures.at(static_cast<size_t>(mat.diffuseTex));
+        for (size_t t = 0; t + 2 < mesh.indices.size(); t += 3) {
+            float px[3], py[3];
+            for (int k = 0; k < 3; ++k) {
+                const GVertex& v = mesh.vertices.at(mesh.indices[t + static_cast<size_t>(k)]);
+                px[k] = v.u * tex.width;
+                py[k] = v.v * tex.height;
+            }
+            const float area = (px[1] - px[0]) * (py[2] - py[0]) - (px[2] - px[0]) * (py[1] - py[0]);
+            if (std::fabs(area) < 1e-6f) continue;
+            const int x0 = std::max(0, static_cast<int>(std::floor(std::min({px[0], px[1], px[2]}))));
+            const int x1 = std::min(tex.width - 1, static_cast<int>(std::ceil(std::max({px[0], px[1], px[2]}))));
+            const int y0 = std::max(0, static_cast<int>(std::floor(std::min({py[0], py[1], py[2]}))));
+            const int y1 = std::min(tex.height - 1, static_cast<int>(std::ceil(std::max({py[0], py[1], py[2]}))));
+            for (int y = y0; y <= y1; ++y)
+                for (int x = x0; x <= x1; ++x) {
+                    const float cx = x + 0.5f, cy = y + 0.5f;
+                    const float a = ((px[1] - cx) * (py[2] - cy) - (px[2] - cx) * (py[1] - cy)) / area;
+                    const float b = ((px[2] - cx) * (py[0] - cy) - (px[0] - cx) * (py[2] - cy)) / area;
+                    if (a <= 0 || b <= 0 || 1 - a - b <= 0) continue;
+                    const size_t i = static_cast<size_t>(y) * static_cast<size_t>(tex.width) + static_cast<size_t>(x);
+                    const uint8_t* p = tex.rgba.data() + i * 4;
+                    if (inside(x, y)) fp.px[i] = {p[0], p[1], p[2], p[3]};
+                }
+        }
+    }
+    return fp;
+}
+
+// With CM_ATLAS_SHOT_DIR set: the model's atlas diffuse textures as <dir>/<stem>[_<material>].png.
+void write_atlas_shots(const ModelPreview& model, const std::string& stem) {
+    const char* dir = std::getenv("CM_ATLAS_SHOT_DIR");
+    if (!dir || !*dir) return;
+    for (const ModelMaterialCPU& mat : model.materials) {
+        if (mat.materialName.rfind("CharacterAtlas", 0) != 0 || mat.materialName.rfind("CharacterAtlasGlow", 0) == 0 ||
+            mat.diffuseTex < 0)
+            continue;
+        const ModelTextureCPU& tex = model.textures.at(static_cast<size_t>(mat.diffuseTex));
+        castlemist::exportgltf::sky::Image img{tex.width, tex.height, tex.rgba};
+        for (size_t i = 3; i < img.rgba.size(); i += 4) img.rgba[i] = 255;  // RGB only: alpha cut-outs hide colour
+        const std::string suffix = mat.materialName == "CharacterAtlas" ? "" : "_" + mat.materialName;
+        std::string error;
+        CHECK(castlemist::exportgltf::sky::write_png(img, (fs::path(dir) / (stem + suffix + ".png")).string(), error));
+    }
+}
+
+// The in-game look of a HumanMale (face morphs off) wearing archive armor tokens as Light pieces, in this order; every piece used.
+// Its atlas shots go out as `stem`.
+ModelPreview human_male_kit(const std::vector<std::pair<const char*, uint64_t>>& pieces, const std::string& stem,
+                            const char* race = "Human") {
+    ch::CharacterManifest m;
+    m.race = race;
+    m.gender = "Male";
+    for (const auto& [slot, token] : pieces) {
+        ch::ManifestPiece p = armor(slot, slot, token);
+        p.weight_class = "Light";
+        m.pieces.push_back(p);
+    }
+    AssemblyOptions opt;
+    opt.face_morphs = false;
+    opt.hide_covered_body = true;
+    ModelPreview model;
+    const AssemblyReport rep = assemble_character_model(m, castlemist::test_ripper::real_dat(), model, opt);
+    CHECK(rep.ok);
+    for (const auto& [slot, token] : pieces) CHECK(part(rep, slot) && part(rep, slot)->status == "used");
+    write_atlas_shots(model, stem);
+    return model;
+}
+
+// How many of `alone`'s pixels `mixed` lacks or has in another colour.
+size_t differing(const AtlasFootprint& alone, const AtlasFootprint& mixed) {
+    size_t n = 0;
+    for (const auto& [i, c] : alone.px)
+        if (auto it = mixed.px.find(i); it == mixed.px.end() || it->second != c) ++n;
+    return n;
+}
+
+} // namespace
+
+// docs/research/gw2-armor-atlas.md "Mixed layouts": every FileData names its own blit set,
+// and a piece's mesh UVs are laid out on that set. HumanMale Light boots (ArmorLight, set 3:
+// the boot overlap is slot 2 at (512,256)-(768,512)) and gloves on ArmorHeavy (set 2: slot 4
+// at (512,384)-(640,512)) sample the same atlas pixels. Painted into one atlas the later
+// piece overwrote the earlier one's texels (5,753 shared pixels, 2026-12-21 review). Each
+// piece's atlas texels must be what it shows alone, whatever the order.
+CM_TEST(assemble, pieces_on_different_layouts_never_overwrite_each_other) {
+    const char* dat = castlemist::test_ripper::real_dat();
+    constexpr uint64_t kBoots = 0x24D1C525693ull;     // Light item 551, skin 53: ArmorLight (set 3)
+    constexpr uint64_t kGloves = 0x1D283BB144D1C1ull;  // Light item 98964, skin 11046: ArmorHeavy (set 2)
+    {
+        Gw2Dat archive;
+        load_dat_file(archive, dat);
+        const auto composite = load_composite(archive);
+        CHECK(composite.has_value());
+        if (!composite) return;
+        const auto& fds = composite->race("HumanMale")->file_data;
+        CHECK_EQ(int(fds.at(kBoots).blit_set), 3);
+        CHECK_EQ(int(fds.at(kGloves).blit_set), 2);
+    }
+    auto build = [&](std::vector<std::pair<const char*, uint64_t>> pieces, const std::string& stem) {
+        ch::CharacterManifest m;
+        m.race = "Human";
+        m.gender = "Male";
+        for (const auto& [slot, token] : pieces) {
+            ch::ManifestPiece p = armor(slot, slot, token);
+            p.weight_class = "Light";
+            m.pieces.push_back(p);
+        }
+        AssemblyOptions opt;
+        opt.face_morphs = false;
+        ModelPreview model;
+        const AssemblyReport rep = assemble_character_model(m, dat, model, opt);
+        CHECK(rep.ok);
+        for (const auto& [slot, token] : pieces) CHECK(part(rep, slot) && part(rep, slot)->status == "used");
+        // The collision is reported: one extra page, one warning, only when both pieces are worn.
+        CHECK_EQ(warnings_naming(rep, "1 extra atlas page"), pieces.size() > 1 ? size_t{1} : size_t{0});
+        write_atlas_shots(model, stem);
+        return std::make_pair(std::move(model), rep);
+    };
+    const auto boots_alone = build({{"Boots", kBoots}}, "boots_alone");
+    const auto gloves_alone = build({{"Gloves", kGloves}}, "gloves_alone");
+    const AtlasFootprint boots0 = atlas_footprint(boots_alone.first, "Boots");
+    const AtlasFootprint gloves0 = atlas_footprint(gloves_alone.first, "Gloves");
+    size_t shared = 0;
+    for (const auto& [i, c] : boots0.px) shared += gloves0.px.count(i);
+    std::printf("boots %zu px, gloves %zu px, %zu shared\n", boots0.px.size(), gloves0.px.size(), shared);
+    CHECK(shared > 5000);  // the two layouts really do collide
+
+    std::vector<size_t> sizes, differs;  // checked once every build has run (and written its shots)
+    for (bool boots_first : {true, false}) {
+        const auto mixed = boots_first ? build({{"Boots", kBoots}, {"Gloves", kGloves}}, "boots_then_gloves")
+                                       : build({{"Gloves", kGloves}, {"Boots", kBoots}}, "gloves_then_boots");
+        for (const auto& [slot, alone] : {std::pair{"Boots", &boots0}, std::pair{"Gloves", &gloves0}}) {
+            const AtlasFootprint fp = atlas_footprint(mixed.first, slot);
+            size_t differ = 0;
+            for (const auto& [i, c] : alone->px)
+                if (auto it = fp.px.find(i); it == fp.px.end() || it->second != c) ++differ;
+            std::printf("%s: %s %zu of %zu px differ from alone (materials:", boots_first ? "boots, gloves" : "gloves, boots",
+                        slot, differ, alone->px.size());
+            for (const std::string& name : fp.materials) std::printf(" %s", name.c_str());
+            std::printf(")\n");
+            CHECK_EQ(fp.materials.size(), size_t{1});  // each piece samples one atlas page
+            CHECK_EQ(fp.normals.size(), size_t{1});    // its lit copies too
+            sizes.push_back(fp.px.size() - alone->px.size());
+            differs.push_back(differ);
+        }
+    }
+    CHECK(std::all_of(sizes.begin(), sizes.end(), [](size_t n) { return n == 0; }));
+    CHECK(std::all_of(differs.begin(), differs.end(), [](size_t n) { return n == 0; }));
+}
+
+// The colliding pair through the real exports: the .glb carries both atlas pages with their own images,
+// and the VRChat export (without Blender) writes both pages' maps and lists them in its avatar manifest.
+CM_TEST(assemble, a_second_atlas_page_reaches_the_glb_and_the_vrchat_maps) {
+    const char* dat = castlemist::test_ripper::real_dat();
+    ch::CharacterManifest m;
+    m.name = "Mixed Layouts";
+    m.race = "Human";
+    m.gender = "Male";
+    for (const auto& [slot, token] : {std::pair{"Boots", 0x24D1C525693ull}, std::pair{"Gloves", 0x1D283BB144D1C1ull}}) {
+        ch::ManifestPiece p = armor(slot, slot, token);
+        p.weight_class = "Light";
+        m.pieces.push_back(p);
+    }
+    AssemblyOptions opt;
+    opt.face_morphs = false;
+    const fs::path dir = fs::temp_directory_path() / "cm_test_assemble_atlas_pages";
+    fs::remove_all(dir);
+    fs::create_directories(dir);
+
+    const AssemblyReport rep = assemble_character(m, dat, (dir / "mixed.glb").string(), opt);
+    CHECK(rep.ok);
+    std::ifstream f(dir / "mixed.glb", std::ios::binary);
+    const std::vector<uint8_t> glb((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+    CHECK(glb.size() > 28);
+    if (glb.size() <= 28) return;
+    uint32_t json_size = 0;
+    std::memcpy(&json_size, glb.data() + 12, sizeof(json_size));
+    const json j = json::parse(glb.begin() + 20, glb.begin() + 20 + json_size);
+    std::map<std::string, int> image_of;  // atlas material -> its base colour image
+    for (const auto& mat : j.at("materials")) {
+        const std::string name = mat.value("name", std::string());
+        if (name != "CharacterAtlas" && name != "CharacterAtlas2") continue;
+        const int tex = mat.at("pbrMetallicRoughness").at("baseColorTexture").at("index").get<int>();
+        image_of[name] = j.at("textures").at(static_cast<size_t>(tex)).at("source").get<int>();
+    }
+    CHECK_EQ(image_of.size(), size_t{2});
+    if (image_of.size() == 2) CHECK(image_of["CharacterAtlas"] != image_of["CharacterAtlas2"]);
+
+    const VrchatReport r = export_vrchat(m, dat, dir.string(), opt, {"unused", (dir / "no_blender_script.py").string()});
+    CHECK(r.ok);
+    std::ifstream manifest_file(r.avatar_manifest);
+    const json manifest = json::parse(manifest_file);
+    std::set<std::string> listed;
+    for (const auto& mat : manifest.at("materials")) {
+        const std::string name = mat.at("name").get<std::string>();
+        for (const auto& map : mat.at("maps")) {
+            listed.insert(map.get<std::string>());
+            CHECK(fs::is_regular_file(fs::path(r.glb).parent_path() / manifest.at("files").at("textures").get<std::string>() /
+                                      map.get<std::string>()));
+        }
+    }
+    CHECK(listed.count("CharacterAtlas - BaseColor.png"));
+    CHECK(listed.count("CharacterAtlas2 - BaseColor.png"));
+    // The setup note names the extra pages only when there are some: the boots alone leave it as it was.
+    auto notes = [](const std::string& path) {
+        std::ifstream in(fs::path(std::u8string(path.begin(), path.end())), std::ios::binary);
+        return std::string((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    };
+    const std::string mixed_notes = notes(r.notes);
+    CHECK(mixed_notes.find("the armor uses CharacterAtlas (CharacterAtlas2, ...") != std::string::npos);
+    m.name = "Boots Only";
+    m.pieces.pop_back();
+    const VrchatReport single =
+        export_vrchat(m, dat, dir.string(), opt, {"unused", (dir / "no_blender_script.py").string()});
+    CHECK(single.ok);
+    const std::string single_notes = notes(single.notes);
+    CHECK(single_notes.find("the armor uses CharacterAtlas.\n") != std::string::npos);
+    CHECK(single_notes.find("CharacterAtlas2") == std::string::npos);
+    std::error_code ec;
+    fs::remove_all(dir, ec);
+}
+
+// 2026-12-22: a character's face stays bare, also when a collision moves the helm that would
+// paint it to another atlas page; an NPC's keeps the paint. HumanMale land helm 0x1096D12D6D673 (set 2, hideFlags 165504: the face,
+// and the aquatic helm slot 7, where ArmorLight boots 0x24D1C525693 sample) paints the face over the skin by
+// its alpha (56,444 sampled pixels). Helm 0x425C14CA4F paints it through its cut mask (skinFlags). Both move after the boots; the face, the helm and the boots must each be what
+// they are without the other piece.
+CM_TEST(assemble, a_helm_on_another_atlas_page_leaves_the_face_bare) {
+    constexpr uint64_t kBoots = 0x24D1C525693ull;
+    const std::array<int, 4> kFace{384, 512, 768, 768};  // ArmorHeavy's face slot
+    const ModelPreview boots = human_male_kit({{"Boots", kBoots}}, "face_boots_alone");
+    const AtlasFootprint boots0 = atlas_footprint(boots, "Boots");
+    const AtlasFootprint bare_face = atlas_footprint(boots, "Body", kFace);
+    for (const auto& [helm, name] : {std::pair{0x1096D12D6D673ull, "helm_over"}, std::pair{0x425C14CA4Full, "helm_cut"}}) {
+        const ModelPreview alone = human_male_kit({{"Helm", helm}}, std::string(name) + "_alone");
+        const ModelPreview mixed = human_male_kit({{"Boots", kBoots}, {"Helm", helm}}, std::string("boots_then_") + name);
+        const AtlasFootprint face0 = atlas_footprint(alone, "Body", kFace);
+        const AtlasFootprint helm0 = atlas_footprint(alone, "Helm");
+        const AtlasFootprint face = atlas_footprint(mixed, "Body", kFace), on = atlas_footprint(mixed, "Helm");
+        const size_t painted = differing(bare_face, face0), face_differ = differing(face0, face);
+        const size_t helm_differ = differing(helm0, on), boots_differ = differing(boots0, atlas_footprint(mixed, "Boots"));
+        std::printf("%s: face %zu px (%zu painted by the helm), %zu differ; helm %zu of %zu; boots %zu of %zu\n", name,
+                    face0.px.size(), painted, face_differ, helm_differ, helm0.px.size(), boots_differ, boots0.px.size());
+        CHECK(face0.px.size() > 50000);
+        CHECK_EQ(painted, size_t{0});
+        CHECK(on.materials == std::set<std::string>{"CharacterAtlas2"});  // moved off the first page
+        CHECK_EQ(on.normals.size(), size_t{1});                           // its lit copies too
+        CHECK(face.materials == std::set<std::string>{"CharacterAtlas"});
+        CHECK_EQ(face_differ, size_t{0});
+        CHECK_EQ(helm_differ, size_t{0});
+        CHECK_EQ(boots_differ, size_t{0});
+    }
+}
+
+// 2026-12-21 review: a piece can also sample another set's paint where it paints nothing itself. CharrMale coat
+// 0x1A6722E1E2 then gloves 0x74B0EE2D832 shared a page and 3,281 glove pixels showed the coat; the gloves first
+// were right. Both orders must show each piece as it is alone.
+CM_TEST(assemble, a_piece_never_shows_another_layouts_paint) {
+    constexpr uint64_t kCoat = 0x1A6722E1E2ull, kGloves = 0x74B0EE2D832ull;
+    const AtlasFootprint coat0 = atlas_footprint(human_male_kit({{"Coat", kCoat}}, "charr_coat_alone", "Charr"), "Coat");
+    const AtlasFootprint gloves0 = atlas_footprint(human_male_kit({{"Gloves", kGloves}}, "charr_gloves_alone", "Charr"), "Gloves");
+    CHECK(coat0.px.size() > 10000);
+    CHECK(gloves0.px.size() > 10000);
+    for (bool coat_first : {true, false}) {
+        const ModelPreview mixed =
+            coat_first ? human_male_kit({{"Coat", kCoat}, {"Gloves", kGloves}}, "charr_coat_then_gloves", "Charr")
+                       : human_male_kit({{"Gloves", kGloves}, {"Coat", kCoat}}, "charr_gloves_then_coat", "Charr");
+        const size_t coat_differ = differing(coat0, atlas_footprint(mixed, "Coat"));
+        const size_t gloves_differ = differing(gloves0, atlas_footprint(mixed, "Gloves"));
+        std::printf("%s first: coat %zu of %zu px differ, gloves %zu of %zu\n", coat_first ? "coat" : "gloves", coat_differ,
+                    coat0.px.size(), gloves_differ, gloves0.px.size());
+        CHECK_EQ(coat_differ, size_t{0});
+        CHECK_EQ(gloves_differ, size_t{0});
+    }
+}
+
+// 2026-12-21 recheck: leggings that cannot be laid out by the slots keep their UV placement when another piece
+// takes a slot they do not name. HumanMale leggings 0x625A36A6F3 (set 2, skinFlags chest and legs: their
+// 512x1024 texture at x = 384 cannot reach x = 1024) lost all their paint once ArmorLight boots 0x24D1C525693
+// took the feet skin (109,818 of 109,860 pixels wrong), and as the first piece still moved the boots. Leggings
+// 0x31220DA8E48503, laid out by the slots, collide with the boots and move: the control. Both orders.
+CM_TEST(assemble, leggings_off_the_slots_keep_their_texture_beside_boots) {
+    constexpr uint64_t kBoots = 0x24D1C525693ull;
+    const AtlasFootprint boots0 = atlas_footprint(human_male_kit({{"Boots", kBoots}}, "legs_boots_alone"), "Boots");
+    for (const auto& [legs, name] : {std::pair{0x625A36A6F3ull, "legs_uv"}, std::pair{0x31220DA8E48503ull, "legs_slots"}}) {
+        const AtlasFootprint legs0 = atlas_footprint(human_male_kit({{"Leggings", legs}}, std::string(name) + "_alone"), "Leggings");
+        CHECK(legs0.px.size() > 100000);
+        for (bool boots_first : {true, false}) {
+            const ModelPreview mixed =
+                boots_first ? human_male_kit({{"Boots", kBoots}, {"Leggings", legs}}, std::string("boots_then_") + name)
+                            : human_male_kit({{"Leggings", legs}, {"Boots", kBoots}}, std::string(name) + "_then_boots");
+            const AtlasFootprint on = atlas_footprint(mixed, "Leggings"), boots = atlas_footprint(mixed, "Boots");
+            const size_t legs_differ = differing(legs0, on), boots_differ = differing(boots0, boots);
+            std::printf("%s %s: leggings %zu of %zu px differ (%s), boots %zu of %zu (%s)\n", name,
+                        boots_first ? "after boots" : "before boots", legs_differ, legs0.px.size(),
+                        on.materials.empty() ? "-" : on.materials.begin()->c_str(), boots_differ, boots0.px.size(),
+                        boots.materials.empty() ? "-" : boots.materials.begin()->c_str());
+            CHECK_EQ(on.materials.size(), size_t{1});
+            CHECK_EQ(boots.materials.size(), size_t{1});
+            CHECK_EQ(legs_differ, size_t{0});
+            CHECK_EQ(boots_differ, size_t{0});
+        }
+    }
+    // The same without any collision: gloves 0x1D283BB144D1C1 on the leggings' own set take a slot they do not name. One
+    // page, and before 2026-12-21 every leggings pixel was wrong (the gloves and body were not touched).
+    const AtlasFootprint legs0 = atlas_footprint(human_male_kit({{"Leggings", 0x625A36A6F3ull}}, "legs_uv_alone"), "Leggings");
+    const AtlasFootprint gloves0 = atlas_footprint(human_male_kit({{"Gloves", 0x1D283BB144D1C1ull}}, "gloves_alone"), "Gloves");
+    const ModelPreview same =
+        human_male_kit({{"Gloves", 0x1D283BB144D1C1ull}, {"Leggings", 0x625A36A6F3ull}}, "gloves_then_legs_uv");
+    const size_t legs_differ = differing(legs0, atlas_footprint(same, "Leggings"));
+    std::printf("gloves then legs_uv: leggings %zu of %zu px differ\n", legs_differ, legs0.px.size());
+    CHECK_EQ(legs_differ, size_t{0});
+    CHECK_EQ(differing(gloves0, atlas_footprint(same, "Gloves")), size_t{0});
+    CHECK(std::none_of(same.materials.begin(), same.materials.end(),
+                       [](const ModelMaterialCPU& mat) { return mat.materialName == "CharacterAtlas2"; }));
+}
+
+// A piece whose slots another piece's hideFlags all take paints nothing, even where the slots cannot place its
+// texture (it then must not fall back to its UVs): the Mad Prince's coat (hideFlags 31038) keeps its texels
+// with the gloves, boots, leggings and shoulders it hides worn after it.
+CM_TEST(assemble, pieces_under_a_coat_paint_nothing_over_it) {
+    auto kit = [](bool hidden_too) {
+        ch::CharacterManifest m;
+        m.race = "Human";
+        m.gender = "Male";
+        m.pieces.push_back(armor("Coat", "madprinceic", 0xd251b9328102dull));
+        if (hidden_too) {
+            m.pieces.push_back(armor("Gloves", "villacig", 0x3a46163136ull));
+            m.pieces.push_back(armor("Boots", "carnieacib", 0x49184a974823ull));
+            m.pieces.push_back(armor("Leggings", "zscholarabil", 0x624419058f40e7aull));
+            m.pieces.push_back(armor("Shoulders", "zwizardacis", 0x4d2309241d26faull));
+        }
+        AssemblyOptions opt;
+        opt.face_morphs = false;
+        ModelPreview model;
+        CHECK(assemble_character_model(m, castlemist::test_ripper::real_dat(), model, opt).ok);
+        return atlas_footprint(model, "Coat");
+    };
+    const AtlasFootprint alone = kit(false), under = kit(true);
+    const size_t differ = differing(alone, under);
+    std::printf("coat %zu px, %zu differ with the hidden pieces\n", alone.px.size(), differ);
+    CHECK(alone.px.size() > 100000);
+    CHECK_EQ(differ, size_t{0});
+}
+
+// 2026-12-21: a piece the slots cannot place also keeps its UV placement when another piece takes a slot it
+// does name. Leggings 0x625A36A6F3 name the chest skin, which nearly every coat takes (772 of 783 HumanMale
+// coats): under Angler Vest 0x694226933823 all 109,860 of their pixels were wrong. Leggings 0x31220DA8E48503,
+// placed by their slots, are the control. Both orders.
+CM_TEST(assemble, leggings_off_the_slots_keep_their_texture_under_a_coat) {
+    constexpr uint64_t kCoat = 0x694226933823ull;
+    const AtlasFootprint coat0 = atlas_footprint(human_male_kit({{"Coat", kCoat}}, "coat_alone"), "Coat");
+    CHECK(coat0.px.size() > 100000);
+    for (uint64_t legs : {0x625A36A6F3ull, 0x31220DA8E48503ull}) {
+        const std::string name = legs == 0x625A36A6F3ull ? "legs_uv" : "legs_slots";
+        const AtlasFootprint legs0 = atlas_footprint(human_male_kit({{"Leggings", legs}}, name + "_alone"), "Leggings");
+        CHECK(legs0.px.size() > 100000);
+        for (bool coat_first : {true, false}) {
+            const ModelPreview mixed =
+                coat_first ? human_male_kit({{"Coat", kCoat}, {"Leggings", legs}}, "coat_then_" + name)
+                           : human_male_kit({{"Leggings", legs}, {"Coat", kCoat}}, name + "_then_coat");
+            const size_t legs_differ = differing(legs0, atlas_footprint(mixed, "Leggings"));
+            const size_t coat_differ = differing(coat0, atlas_footprint(mixed, "Coat"));
+            std::printf("%s %s: leggings %zu of %zu px differ, coat %zu of %zu\n", name.c_str(),
+                        coat_first ? "after the coat" : "before the coat", legs_differ, legs0.px.size(), coat_differ,
+                        coat0.px.size());
+            CHECK_EQ(legs_differ, size_t{0});
+            CHECK_EQ(coat_differ, size_t{0});
+        }
+    }
+}
+
+// The same for gloves 0xE9466549B9ED (hands skin; 512x1024 does not reach it) under coat 0xD2DA15630AB34, whose
+// hideFlags (0x820) take their cuff slot: the hands keep the gloves' texture, the cuff slot stays the coat's.
+CM_TEST(assemble, gloves_off_the_slots_keep_the_hands_under_a_cuffed_coat) {
+    constexpr uint64_t kCoat = 0xD2DA15630AB34ull, kGloves = 0xE9466549B9EDull;
+    const std::array<int, 4> kHands{512, 384, 640, 512};  // ArmorHeavy's gloves slot
+    const AtlasFootprint hands0 = atlas_footprint(human_male_kit({{"Gloves", kGloves}}, "gloves_uv_alone"), "Gloves", kHands);
+    const AtlasFootprint coat0 = atlas_footprint(human_male_kit({{"Coat", kCoat}}, "cuffed_coat_alone"), "Coat");
+    CHECK(hands0.px.size() > 1000);
+    CHECK(coat0.px.size() > 100000);
+    for (bool coat_first : {true, false}) {
+        const ModelPreview mixed = coat_first
+                                       ? human_male_kit({{"Coat", kCoat}, {"Gloves", kGloves}}, "cuffed_coat_then_gloves_uv")
+                                       : human_male_kit({{"Gloves", kGloves}, {"Coat", kCoat}}, "gloves_uv_then_cuffed_coat");
+        const size_t hands_differ = differing(hands0, atlas_footprint(mixed, "Gloves", kHands));
+        const size_t coat_differ = differing(coat0, atlas_footprint(mixed, "Coat"));
+        std::printf("gloves %s: hands %zu of %zu px differ, coat %zu of %zu\n",
+                    coat_first ? "after the coat" : "before the coat", hands_differ, hands0.px.size(), coat_differ,
+                    coat0.px.size());
+        CHECK_EQ(hands_differ, size_t{0});
+        CHECK_EQ(coat_differ, size_t{0});
+    }
+}
+
+// A UV-placed piece leaves the slots other pieces take: gloves 0x3A5889958B18513 (21,490 pixels in the cuff slot)
+// with the same coat look the same in either order, as pieces placed by their slots do. What the game draws on
+// such a cuff is not known.
+CM_TEST(assemble, gloves_off_the_slots_leave_the_cuff_slot_to_the_coat) {
+    constexpr uint64_t kCoat = 0xD2DA15630AB34ull, kGloves = 0x3A5889958B18513ull;
+    const std::array<int, 4> kCuff{256, 256, 384, 512};  // ArmorHeavy's glove overlap slot, first rect
+    const AtlasFootprint alone = atlas_footprint(human_male_kit({{"Gloves", kGloves}}, "cuff_alone"), "Gloves", kCuff);
+    const AtlasFootprint after = atlas_footprint(
+        human_male_kit({{"Coat", kCoat}, {"Gloves", kGloves}}, "coat_then_cuff"), "Gloves", kCuff);
+    const AtlasFootprint before = atlas_footprint(
+        human_male_kit({{"Gloves", kGloves}, {"Coat", kCoat}}, "cuff_then_coat"), "Gloves", kCuff);
+    std::printf("cuff %zu px: %zu the coat's, %zu differ between the orders\n", alone.px.size(), differing(alone, after),
+                differing(before, after));
+    CHECK(alone.px.size() > 10000);
+    CHECK(differing(alone, after) > 0);
+    CHECK_EQ(differing(before, after), size_t{0});
+}
+
+// VRChat (armor toggles in game): the body under the armor is all there, on BodyAtlas as it is without armor,
+// so a helm's face paint does not show on it (gw2-armor-atlas.md, "VRChat"). The armor keeps its own texture.
+CM_TEST(assemble, the_vrchat_body_is_whole_and_bare_under_armor) {
+    auto kit = [](const std::vector<std::pair<const char*, uint64_t>>& pieces) {
+        ch::CharacterManifest m;
+        m.race = "Human";
+        m.gender = "Male";
+        for (const auto& [slot, token] : pieces) m.pieces.push_back(armor(slot, slot, token));
+        AssemblyOptions opt;
+        opt.face_morphs = false;
+        opt.vrchat = true;
+        ModelPreview model;
+        CHECK(assemble_character_model(m, castlemist::test_ripper::real_dat(), model, opt).ok);
+        return model;
+    };
+    auto body = [](ModelPreview& model) {  // the body's triangles, and its footprint on BodyAtlas
+        size_t tris = 0;
+        for (const ModelMeshCPU& mesh : model.meshes) {
+            if (mesh.meshName != "Body") continue;
+            tris += mesh.indices.size() / 3;
+            CHECK_EQ(model.materials.at(mesh.materialIndex).materialName, std::string("BodyAtlas"));
+        }
+        for (ModelMaterialCPU& mat : model.materials)  // atlas_footprint reads CharacterAtlas* only
+            if (mat.materialName == "BodyAtlas") mat.materialName = "CharacterAtlas";
+        return std::pair{tris, atlas_footprint(model, "Body")};
+    };
+    constexpr uint64_t kLegs = 0x625A36A6F3ull;
+    ModelPreview bare = kit({}), legs = kit({{"Leggings", kLegs}});
+    ModelPreview full = kit({{"Boots", 0x24D1C525693ull}, {"Coat", 0x694226933823ull}, {"Leggings", kLegs},
+                             {"Helm", 0x1096D12D6D673ull}});
+    const AtlasFootprint legs0 = atlas_footprint(legs, "Leggings"), legs1 = atlas_footprint(full, "Leggings");
+    const auto [bare_tris, bare_px] = body(bare);
+    const auto [full_tris, full_px] = body(full);
+    std::printf("body %zu / %zu triangles, %zu of %zu px differ; leggings %zu of %zu\n", bare_tris, full_tris,
+                differing(bare_px, full_px), bare_px.px.size(), differing(legs0, legs1), legs0.px.size());
+    CHECK(bare_tris > 1000);
+    CHECK_EQ(full_tris, bare_tris);
+    CHECK_EQ(differing(bare_px, full_px), size_t{0});
+    CHECK(legs0.px.size() > 100000);
+    CHECK_EQ(differing(legs0, legs1), size_t{0});
+}
+
+namespace {
+
+struct WholeBodyKit {
+    const char *name, *race, *gender;
+    int beard;
+    std::vector<std::pair<const char*, uint64_t>> pieces;
+    std::map<std::string, std::string> covered;  // every bare mesh name the file must have -> what covers it
+    int hair = 0;  // most first styles are a scalp and no strands
+};
+
+using MeshKey = std::pair<std::string, std::vector<float>>;
+
+// Every armor mesh: its name with its positions, normals and UVs.
+std::vector<MeshKey> armor_meshes(const ModelPreview& model, const std::vector<std::pair<const char*, uint64_t>>& pieces) {
+    std::vector<MeshKey> out;
+    for (const ModelMeshCPU& mesh : model.meshes) {
+        if (std::none_of(pieces.begin(), pieces.end(), [&](const auto& p) { return mesh.meshName == p.first; })) continue;
+        MeshKey key{mesh.meshName, {}};
+        for (const GVertex& v : mesh.vertices) key.second.insert(key.second.end(), {v.px, v.py, v.pz, v.nx, v.ny, v.nz, v.u, v.v});
+        out.push_back(std::move(key));
+    }
+    return out;
+}
+
+std::map<std::string, std::vector<uint8_t>> armor_atlases(const ModelPreview& model) {
+    std::map<std::string, std::vector<uint8_t>> out;
+    for (const ModelMaterialCPU& mat : model.materials)
+        if (mat.materialName.rfind("CharacterAtlas", 0) == 0 && mat.diffuseTex >= 0)
+            out[mat.materialName] = model.textures.at(static_cast<size_t>(mat.diffuseTex)).rgba;
+    return out;
+}
+
+} // namespace
+
+// The one-file export is for editing: the body, hair and beard under the armor are all in it, each part a named
+// mesh that says what covers it, in the colours of the character without armor. The armor is what the in-game
+// look (hide_covered_body) has, and that option leaves the covered meshes out.
+CM_TEST(assemble, the_one_file_export_holds_the_whole_body_under_armor) {
+    const char* dat = castlemist::test_ripper::real_dat();
+    constexpr uint64_t kCoat = 0x694226933823ull, kGloves = 0x1D283BB144D1C1ull, kBoots = 0x24D1C525693ull,
+                       kLegs = 0x31220DA8E48503ull;
+    const std::vector<WholeBodyKit> kits = {
+        {"human", "Human", "Male", 0,  // its helm hides the hair and the beard
+         {{"Helm", 0x109439EC08E61ull}, {"Coat", kCoat}, {"Gloves", kGloves}, {"Boots", kBoots}, {"Leggings", kLegs}},
+         {{"Body_Chest", "Coat"}, {"Body_Legs", "Leggings"}, {"Body_Hands", "Gloves"}, {"Body_Feet", "Boots"}, {"Face", ""},
+          {"Ears", ""}, {"Hair", "Helm"}, {"Beard", "Helm"}, {"Undergarment_Bottom", "Leggings"}}, 1},
+        {"charr", "Charr", "Male", -1,
+         {{"Coat", 0x1A6722E1E2ull}, {"Gloves", 0x74B0EE2D832ull}, {"Boots", kBoots}, {"Leggings", kLegs}},
+         {{"Body_Chest", "Coat"}, {"Body_Legs", "Leggings"}, {"Body_Hands", "Gloves"}, {"Body_Feet", "Boots"}, {"Face", ""},
+          {"Ears", ""}, {"Hair", ""}, {"Undergarment_Bottom", "Leggings"}}},
+        {"sylvari", "Sylvari", "Female", -1,
+         {{"Helm", 0x425089844F38644ull}, {"Coat", kCoat}, {"Gloves", kGloves}, {"Boots", kBoots}, {"Leggings", kLegs}},
+         {{"Body_Chest", "Coat"}, {"Body_Legs", "Leggings"}, {"Body_Hands", "Gloves"}, {"Body_Feet", "Boots"}, {"Face", ""},
+          {"Ears", ""}, {"Undergarment_Top", "Coat"}, {"Undergarment_Bottom", "Leggings"}}},
+        {"mad_prince", "Human", "Male", -1,  // a coat that stands in for the gloves, boots and leggings
+         {{"Coat", 0xD251B9328102Dull}, {"Gloves", 0x3A46163136ull}, {"Boots", 0x49184A974823ull},
+          {"Leggings", 0x624419058F40E7Aull}},
+         {{"Body_Chest", "Coat"}, {"Body_Legs", "Coat"}, {"Body_Hands", "Coat"}, {"Body_Feet", "Coat"}, {"Face", ""},
+          {"Ears", ""}, {"Hair", ""}, {"Undergarment_Bottom", "Coat"}}, 1},
+    };
+    const fs::path dir = fs::temp_directory_path() / "cm_test_assemble_whole_body";
+    fs::remove_all(dir);
+    fs::create_directories(dir);
+    for (const WholeBodyKit& kit : kits) {
+        auto build = [&](bool dressed, bool hide, AssemblyReport& rep) {
+            ch::CharacterManifest m;
+            m.race = kit.race;
+            m.gender = kit.gender;
+            if (dressed)
+                for (const auto& [slot, token] : kit.pieces) m.pieces.push_back(armor(slot, slot, token));
+            AssemblyOptions opt;
+            opt.face_morphs = false;
+            opt.beard = kit.beard;
+            opt.hair = kit.hair;
+            opt.hide_covered_body = hide;
+            ModelPreview model;
+            rep = assemble_character_model(m, dat, model, opt);
+            CHECK(rep.ok);
+            return model;
+        };
+        AssemblyReport bare_rep, whole_rep, game_rep;
+        ModelPreview bare = build(false, false, bare_rep), whole = build(true, false, whole_rep);
+        const ModelPreview game = build(true, true, game_rep);
+
+        // The names, and what covers each; the scalp shows in game under any helm.
+        std::map<std::string, std::string> covered;
+        std::map<std::string, size_t> whole_tris, bare_tris;
+        for (const ModelMeshCPU& mesh : whole.meshes) {
+            if (!mesh.partNote) continue;
+            whole_tris[mesh.meshName] += mesh.indices.size() / 3;
+            CHECK(mesh.exportUv1);
+            CHECK_EQ(whole.materials.at(mesh.materialIndex).materialName, std::string("BodyAtlas"));
+            if (mesh.meshName == "Hair_Scalp") CHECK(mesh.partNote->coveredBy.empty());
+            else covered[mesh.meshName] = mesh.partNote->coveredBy;
+        }
+        for (const ModelMeshCPU& mesh : bare.meshes)
+            if (mesh.partNote) bare_tris[mesh.meshName] += mesh.indices.size() / 3;
+        for (const std::map<std::string, std::string>* one : {&std::as_const(covered), &kit.covered})   // where they differ
+            for (const auto& [part, by] : *one) {
+                const auto& other = one == &covered ? kit.covered : covered;
+                if (const auto it = other.find(part); it == other.end() || it->second != by)
+                    std::printf("%s, %s: %s under '%s'\n", kit.name, one == &covered ? "the file" : "expected", part.c_str(), by.c_str());
+            }
+        CHECK(covered == kit.covered);
+        CHECK(whole_tris == bare_tris);  // all of it, not what is left in view
+
+        // Bare skin under the armor: the colours of the character with nothing on.
+        const auto armor_whole = armor_atlases(whole), armor_game = armor_atlases(game);
+        for (ModelMaterialCPU& mat : whole.materials)  // atlas_footprint reads CharacterAtlas* only
+            if (mat.materialName == "BodyAtlas") mat.materialName = "CharacterAtlas";
+        size_t px = 0, differ = 0;
+        for (const auto& [name, tris] : bare_tris) {
+            const AtlasFootprint a = atlas_footprint(bare, name), b = atlas_footprint(whole, name);
+            CHECK(!a.px.empty());
+            px += a.px.size();
+            differ += differing(a, b);
+        }
+        std::printf("%s: %zu bare meshes' names, %zu of %zu px differ from the undressed body\n", kit.name, bare_tris.size(),
+                    differ, px);
+        CHECK(px > 100000);
+        CHECK_EQ(differ, size_t{0});
+
+        // The armor is the in-game look's, and the option leaves out exactly what is covered.
+        CHECK(!armor_whole.empty());
+        CHECK(armor_whole == armor_game);
+        CHECK(armor_meshes(whole, kit.pieces) == armor_meshes(game, kit.pieces));
+        size_t in_view = 0;
+        for (const ModelMeshCPU& mesh : whole.meshes) in_view += !mesh.partNote || mesh.partNote->coveredBy.empty();
+        CHECK_EQ(game.meshes.size(), in_view);
+        CHECK(std::none_of(game.meshes.begin(), game.meshes.end(), [](const ModelMeshCPU& m) { return m.partNote.has_value(); }));
+        CHECK_EQ(part(whole_rep, "body chest")->status, std::string("used"));
+        CHECK(part(whole_rep, "body chest")->covered_by == std::vector<std::string>{"Coat"});
+        CHECK_EQ(part(game_rep, "body chest")->status, std::string("hidden"));
+        CHECK(part(game_rep, "body chest")->covered_by == std::vector<std::string>{"Coat"});
+
+        // The .glb says the same in its node extras.
+        CharacterGlb written;
+        AssemblyOptions opt;
+        const fs::path glb = dir / (std::string(kit.name) + ".glb");
+        CHECK(render_character_glb(whole, glb.string(), opt, written));
+        std::ofstream(glb, std::ios::binary).write(reinterpret_cast<const char*>(written.bytes.data()),
+                                                   static_cast<std::streamsize>(written.bytes.size()));
+        const json doc = glb_json(glb);
+        std::map<std::string, std::string> in_file;
+        for (const json& node : doc["nodes"]) {
+            const json extras = node.value("extras", json::object());
+            if (!extras.contains("castlemist_part")) continue;
+            const std::string name = node["name"].get<std::string>();
+            if (name.rfind("Hair_Scalp", 0) == 0) continue;
+            in_file[name.substr(0, name.rfind('_'))] = extras.value("castlemist_covered_by", std::string());
+            CHECK_EQ(extras["castlemist_uv_tile"].size(), size_t{2});
+            CHECK(doc["meshes"][node["mesh"].get<size_t>()]["primitives"][0]["attributes"].contains("TEXCOORD_1"));
+        }
+        CHECK(in_file == kit.covered);
+    }
+}
+
+// A character with no armor needs no second atlas: every part is still a named mesh, and only the underwear covers
+// any of them (it has skin of its own there).
+CM_TEST(assemble, an_undressed_character_is_named_parts_on_one_atlas) {
+    ch::CharacterManifest m;
+    m.race = "Human";
+    m.gender = "Male";
+    AssemblyOptions opt;
+    opt.face_morphs = false;
+    ModelPreview model;
+    CHECK(assemble_character_model(m, castlemist::test_ripper::real_dat(), model, opt).ok);
+    CHECK(!model.meshes.empty());
+    size_t covered = 0;
+    for (const ModelMeshCPU& mesh : model.meshes) {
+        CHECK(mesh.partNote.has_value());
+        CHECK(mesh.partNote && mesh.partNote->paintedMaterial.empty());
+        CHECK_EQ(model.materials.at(mesh.materialIndex).materialName, std::string("CharacterAtlas"));
+        if (!mesh.partNote || mesh.partNote->coveredBy.empty()) continue;
+        ++covered;
+        CHECK_EQ(mesh.partNote->coveredBy, std::string("underwear"));
+        CHECK_EQ(mesh.meshName.rfind("Body_", 0), size_t{0});
+    }
+    CHECK(covered > 0);
 }

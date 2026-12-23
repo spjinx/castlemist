@@ -17,11 +17,15 @@
 #include <cmath>
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <optional>
 #include <string>
 
 #include "castlemist/render/world_view.h"
 #include "castlemist/render/world_prep.h"
+
+struct Gw2Dat;         // castlemist/native/gw2dat.h
+struct ModelPreview;   // castlemist/extract/model_types.h
 
 namespace castlemist::ui {
 
@@ -198,6 +202,13 @@ struct MapWinHostHooks {
     std::function<void(uint32_t initial)> prompt;
     /// The hosted window was destroyed (closed, replaced, device lost).
     std::function<void()> closed;
+    /// A left click in the hosted view hit placement @p prop (index into the scene's
+    /// props). True: the shell's prop list took it; false: its model opens in the main
+    /// window, as always.
+    std::function<bool(uint32_t prop)> prop_picked;
+    /// N (+1) and P (-1) in the hosted view: the chosen prop's next or last placement;
+    /// Esc (0): take the choice off.
+    std::function<void(int by)> prop_step;
 };
 MapWinHostHooks& mapwin_host_hooks();
 
@@ -231,6 +242,34 @@ bool mapwin_parts(MapWinParts& out);
 /// headless capture (WorldView::focus_props from the whole-map camera). False
 /// without a loaded world or with nothing to frame.
 bool mapwin_frame_props();
+
+/// What the prop list reads of the open Map window (shell_map_props.cpp). All empty
+/// until its world has loaded. The worker pools share `dat` too: read-only.
+struct MapWinPropSource {
+    uint64_t gen = 0;       ///< the window's generation: another map, another number
+    uint64_t archive = 0;   ///< archive_generation() when it opened
+    std::shared_ptr<const castlemist::world::WorldScene> scene;
+    std::shared_ptr<Gw2Dat> dat;
+};
+bool mapwin_prop_source(MapWinPropSource& out);
+/// The preview the model pool delivered for scene model @p model, or null (still loading, failed).
+std::shared_ptr<const ModelPreview> mapwin_model_preview(uint32_t model);
+/// Paints model @p model green and flies to its placement @p prop (index into the
+/// scene's props). False when the map has no such placement.
+bool mapwin_show_prop(uint32_t model, uint32_t prop);
+/// Takes the green off.
+void mapwin_clear_prop();
+/// The camera's place, for "the nearest placement first". False with no loaded map.
+bool mapwin_camera_pos(float out[3]);
+
+/// The camera for one prop (pure): looking down a little at the sphere (@p centre,
+/// @p radius) from far enough to see all of it, from one of eight sides, the way
+/// @p from faces first. @p clear (may be empty) says how much of the way from an eye
+/// to the centre is open, 0..1: the first side that is open wins, else the most open;
+/// when no side is open it tries again from higher up.
+castlemist::render::WorldCamera mapwin_prop_camera(
+    const castlemist::render::WorldCamera& from, const float centre[3], float radius,
+    const std::function<float(const float eye[3], const float centre[3], float reach)>& clear);
 
 /// Looks at map-space point @p pos (+X east, +Y north, up = -Z) from above and to the
 /// south, a little farther than @p radius. True when the open window shows map

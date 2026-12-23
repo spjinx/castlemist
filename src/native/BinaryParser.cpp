@@ -141,18 +141,36 @@ bool BinaryParser::parse(const std::vector<uint8_t>& data,
                           const nlohmann::json& templateJson,
                           ParsedNodePtr& outRoot,
                           std::string& error) {
+    return read(data, templateJson, outRoot, error, /*lazy=*/false);
+}
+
+bool BinaryParser::open(const std::vector<uint8_t>& data,
+                         const nlohmann::json& templateJson,
+                         ParsedNodePtr& outRoot,
+                         std::string& error) {
+    return read(data, templateJson, outRoot, error, /*lazy=*/true);
+}
+
+bool BinaryParser::read(const std::vector<uint8_t>& data,
+                         const nlohmann::json& templateJson,
+                         ParsedNodePtr& outRoot,
+                         std::string& error,
+                         bool lazy) {
     m_buffer = &data;
     m_cursor = 0;
     m_values.clear();
     m_littleEndian = templateJson.value("endian", std::string("little")) != "big";
     m_types = nullptr;
-    m_depth = 0;
-    m_nodeCount = 0;
+    m_typeSize.clear();
 
     // --- GW2 packfile registry mode ---
     if (templateJson.value("format", std::string()) == "gw2packfile") {
         try {
             outRoot = parseGw2Packfile(templateJson, error);
+            if (outRoot && !lazy) {
+                size_t budget = 4000000u;
+                expandAll(*outRoot, budget);
+            }
         } catch (const std::exception& e) {
             error = std::string("GW2 parse error: ") + e.what();
             return false;
@@ -273,142 +291,414 @@ ParsedNodePtr BinaryParser::gwString(const std::string& kind, const std::string&
     return node;
 }
 
-ParsedNodePtr BinaryParser::gwElement(const nlohmann::json& elem, const std::string& nodeName) {
+// ---------------------------------------------------------------------
+// Level-by-level reading.
+//
+// A packfile's layout is fixed by its template: every field and element has a
+// size known without reading it, and whatever it points to lies elsewhere. So a
+// node is built with its own row only (name, type, value, offset, size and how
+// many children it has) and a ParsedPending that says how to build the
+// children. expand() builds them when they are wanted; parse() builds them all,
+// which gives the tree the one-pass reader gave.
+//
+// The one-pass reader stopped an inline array where the file ends, so a struct
+// that crosses the end of the file is shorter than its template says. endOf*()
+// follow that rule: a part that fits in the file takes its fixed size, a part
+// that does not is walked field by field.
+// ---------------------------------------------------------------------
+namespace {
+
+const std::string kEmpty;
+const std::string kFieldName = "field";
+const std::string kDword = "dword";
+const nlohmann::json kDwordElem = "dword";
+
+// o[key] when it is a string, else dflt. Never throws.
+const std::string& strOf(const nlohmann::json& o, const char* key, const std::string& dflt) {
+    if (!o.is_object()) return dflt;
+    auto it = o.find(key);
+    return (it != o.end() && it->is_string()) ? it->get_ref<const std::string&>() : dflt;
+}
+
+const nlohmann::json* memberOf(const nlohmann::json& o, const char* key) {
+    if (!o.is_object()) return nullptr;
+    auto it = o.find(key);
+    return it != o.end() ? &*it : nullptr;
+}
+
+bool isStringKind(const std::string& k) {
+    return k == "filename" || k == "fileref" || k == "wchar_ptr" || k == "char_ptr";
+}
+
+size_t scalarSize(const std::string& k) {
+    auto it = kScalarSize.find(k);
+    return it == kScalarSize.end() ? 0 : (size_t)it->second;
+}
+
+size_t mulSat(size_t a, size_t b) {
+    if (a == 0 || b == 0) return 0;
+    return a > SIZE_MAX / b ? SIZE_MAX : a * b;
+}
+
+size_t addSat(size_t a, size_t b) { return a > SIZE_MAX - b ? SIZE_MAX : a + b; }
+
+} // namespace
+
+const nlohmann::json* BinaryParser::findType(const std::string& key) const {
+    if (!m_types || !m_types->is_object()) return nullptr;
+    auto it = m_types->find(key);
+    return it != m_types->end() ? &*it : nullptr;
+}
+
+size_t BinaryParser::typeSize(const nlohmann::json& def) {
+    auto it = m_typeSize.find(&def);
+    if (it != m_typeSize.end()) return it->second;
+    // A type that holds itself inline has no size; the template generator never
+    // writes one. Counted as 0 while it is being measured, so this ends.
+    m_typeSize[&def] = 0;
+    size_t total = 0;
+    if (const nlohmann::json* fields = memberOf(def, "fields"))
+        for (const auto& f : *fields) total = addSat(total, fieldSize(f));
+    m_typeSize[&def] = total;
+    return total;
+}
+
+size_t BinaryParser::elemSize(const nlohmann::json& el) {
+    if (el.is_string()) {
+        const std::string& k = el.get_ref<const std::string&>();
+        return isStringKind(k) ? (size_t)m_ptrBytes : scalarSize(k);
+    }
+    if (const nlohmann::json* key = memberOf(el, "struct")) {
+        if (!key->is_string()) return 0;
+        const nlohmann::json* def = findType(key->get_ref<const std::string&>());
+        return def ? typeSize(*def) : 0;
+    }
+    return 0;
+}
+
+int64_t BinaryParser::arrayCount(const nlohmann::json& f) {
+    const nlohmann::json* c = memberOf(f, "count");
+    return (c && c->is_number()) ? c->get<int64_t>() : 0;
+}
+
+const nlohmann::json& BinaryParser::elementOf(const nlohmann::json& f, const char* key) {
+    const nlohmann::json* el = memberOf(f, key);
+    return el ? *el : kDwordElem;
+}
+
+size_t BinaryParser::fieldSize(const nlohmann::json& f) {
+    const std::string& kind = strOf(f, "kind", kDword);
+    if (kind == "struct") {
+        const nlohmann::json* def = findType(strOf(f, "type", kEmpty));
+        return def ? typeSize(*def) : 0;
+    }
+    if (kind == "array") {
+        const int64_t count = arrayCount(f);
+        return count > 0 ? mulSat((size_t)count, elemSize(elementOf(f, "element"))) : 0;
+    }
+    if (kind == "ptr" || isStringKind(kind)) return (size_t)m_ptrBytes;
+    if (kind == "variant" || kind == "array_ptr" || kind == "ptr_array_ptr") return 4 + (size_t)m_ptrBytes;
+    return scalarSize(kind);
+}
+
+// Where the cursor is after the struct `key` is read at `c`, called at nesting `depth`.
+size_t BinaryParser::endOfStruct(const std::string& key, size_t c, int depth) {
+    if (depth + 1 > 200) return c;
+    const nlohmann::json* def = findType(key);
+    if (!def) return c;
+    const size_t fixed = typeSize(*def);
+    if (inBounds(c, fixed)) return c + fixed;
+    if (const nlohmann::json* fields = memberOf(*def, "fields"))
+        for (const auto& f : *fields) c = endOfField(f, c, depth + 1);
+    return c;
+}
+
+size_t BinaryParser::endOfElem(const nlohmann::json& el, size_t c, int depth) {
+    if (el.is_string()) return addSat(c, elemSize(el));
+    if (const nlohmann::json* key = memberOf(el, "struct"))
+        return key->is_string() ? endOfStruct(key->get_ref<const std::string&>(), c, depth) : c;
+    return c;
+}
+
+size_t BinaryParser::endOfField(const nlohmann::json& f, size_t c, int depth) {
+    const size_t fixed = fieldSize(f);
+    if (inBounds(c, fixed)) return c + fixed;
+    const std::string& kind = strOf(f, "kind", kDword);
+    if (kind == "struct") return endOfStruct(strOf(f, "type", kEmpty), c, depth);
+    if (kind == "array") {
+        const nlohmann::json& el = elementOf(f, "element");
+        if (elemSize(el) == 0) return c;  // elements that take no bytes never move the cursor
+        const int64_t count = arrayCount(f);
+        for (int64_t i = 0; i < count; ++i) {
+            if (!inBounds(c, 1)) break;
+            c = endOfElem(el, c, depth);
+        }
+        return c;
+    }
+    return addSat(c, fixed);
+}
+
+// How many elements of `count` an array at `start` has: the one-pass reader
+// stopped before the first element that starts at or past the end of the file.
+size_t BinaryParser::elementsAt(const nlohmann::json& el, size_t start, int64_t count) {
+    if (count <= 0 || !inBounds(start, 1)) return 0;
+    const size_t each = elemSize(el);
+    if (each == 0) return (size_t)count;
+    const size_t room = m_buffer->size() - start;
+    const size_t fit = room / each + (room % each ? 1 : 0);
+    return std::min<size_t>((size_t)count, fit);
+}
+
+// The body of a struct node: its type, and its fields as children to build.
+void BinaryParser::levelStruct(ParsedNode& node, const std::string& key, size_t& c, int depth) {
+    node.typeName = key;
+    node.offset = c;
+    const nlohmann::json* def = depth + 1 > 200 ? nullptr : findType(key);
+    if (!def) {
+        node.valueString = (depth + 1 > 200) ? "(max depth)" : ("(missing type: " + key + ")");
+        return;
+    }
+    const nlohmann::json* fields = memberOf(*def, "fields");
+    if (fields && !fields->empty()) {
+        auto p = std::make_unique<ParsedPending>();
+        p->kind = ParsedPending::Kind::Fields;
+        p->depth = (uint16_t)(depth + 1);
+        p->def = fields;
+        p->at = c;
+        p->count = fields->size();
+        node.pending = std::move(p);
+    }
+    c = endOfStruct(key, c, depth);
+    node.size = c - node.offset;
+}
+
+ParsedNodePtr BinaryParser::levelElement(const nlohmann::json& elem, const std::string& nodeName, size_t& c,
+                                         int depth) {
     if (elem.is_string()) {
-        std::string k = elem.get<std::string>();
-        if (k == "filename" || k == "fileref" || k == "wchar_ptr" || k == "char_ptr") return gwString(k, nodeName);
+        const std::string& k = elem.get_ref<const std::string&>();
+        m_cursor = c;
+        if (isStringKind(k)) {
+            auto node = gwString(k, nodeName);
+            c = m_cursor;
+            return node;
+        }
         auto node = std::make_shared<ParsedNode>();
-        node->name = nodeName; node->typeName = k; node->offset = m_cursor;
+        node->name = nodeName; node->typeName = k; node->offset = c;
         node->valueString = kScalarSize.count(k) ? gwScalar(k) : ("<unknown elem: " + k + ">");
-        node->size = m_cursor - node->offset;
+        c = m_cursor;
+        node->size = c - node->offset;
         return node;
     }
-    if (elem.is_object() && elem.contains("struct"))
-        return gwStruct(elem["struct"].get<std::string>(), nodeName);
     auto node = std::make_shared<ParsedNode>();
-    node->name = nodeName; node->valueString = "<bad elem>";
+    node->name = nodeName;
+    const nlohmann::json* key = memberOf(elem, "struct");
+    if (key && key->is_string()) {
+        levelStruct(*node, key->get_ref<const std::string&>(), c, depth);
+        return node;
+    }
+    node->valueString = "<bad elem>";
     return node;
 }
 
-ParsedNodePtr BinaryParser::gwField(const nlohmann::json& f) {
+ParsedNodePtr BinaryParser::levelField(const nlohmann::json& f, size_t& c, int depth) {
+    const std::string& name = strOf(f, "name", kFieldName);
+    const std::string& kind = strOf(f, "kind", kDword);
+    if (isStringKind(kind)) {
+        m_cursor = c;
+        auto node = gwString(kind, name);
+        c = m_cursor;
+        return node;
+    }
     auto node = std::make_shared<ParsedNode>();
-    std::string name = f.value("name", std::string("field"));
-    std::string kind = f.value("kind", std::string("dword"));
-    node->name = name; node->typeName = kind; node->offset = m_cursor;
-    if (++m_nodeCount > 4000000u) { node->valueString = "(node cap)"; return node; }
+    node->name = name; node->typeName = kind; node->offset = c;
 
     if (kind == "struct") {
-        auto sub = gwStruct(f.value("type", std::string()), name);
-        node->children = sub->children;
-        node->typeName = sub->typeName;
-        if (node->children.empty()) node->valueString = sub->valueString;
-        node->size = m_cursor - node->offset;
+        levelStruct(*node, strOf(f, "type", kEmpty), c, depth);
+        node->size = c - node->offset;
         return node;
     }
     if (kind == "array") {
-        int64_t count = f.value("count", (int64_t)0);
-        const nlohmann::json& el = f.contains("element") ? f["element"] : nlohmann::json("dword");
-        for (int64_t i = 0; i < count; ++i) {
-            if (!inBounds(m_cursor, 1)) break;
-            node->children.push_back(gwElement(el, name + "[" + std::to_string(i) + "]"));
+        const int64_t count = arrayCount(f);
+        const nlohmann::json& el = elementOf(f, "element");
+        const size_t n = elementsAt(el, c, count);
+        if (n != 0) {
+            auto p = std::make_unique<ParsedPending>();
+            p->kind = ParsedPending::Kind::Elements;
+            p->depth = (uint16_t)depth;
+            p->def = &el;
+            p->at = c;
+            p->count = n;
+            node->pending = std::move(p);
         }
+        c = endOfField(f, c, depth);
         node->valueString = "[" + std::to_string(count) + "]";
-        node->size = m_cursor - node->offset;
+        node->size = c - node->offset;
         return node;
     }
     if (kind == "ptr") {
-        size_t ptrPos = m_cursor;
-        uint64_t stored = readUIntAt(ptrPos, m_ptrBytes);
-        m_cursor = ptrPos + (size_t)m_ptrBytes;
+        const size_t ptrPos = c;
+        const uint64_t stored = readUIntAt(ptrPos, m_ptrBytes);
+        c = ptrPos + (size_t)m_ptrBytes;
         if (stored != 0) {
-            size_t target = ptrPos + (size_t)stored;
+            const size_t target = ptrPos + (size_t)stored;
             if (inBounds(target, 1)) {
-                size_t save = m_cursor; m_cursor = target;
-                node->children.push_back(gwElement(f.contains("target") ? f["target"] : nlohmann::json("dword"), name + "*"));
-                m_cursor = save;
+                auto p = std::make_unique<ParsedPending>();
+                p->kind = ParsedPending::Kind::One;
+                p->depth = (uint16_t)depth;
+                p->def = &elementOf(f, "target");
+                p->at = target;
+                p->count = 1;
+                node->pending = std::move(p);
             } else node->valueString = "(ptr OOB)";
         } else node->valueString = "(null)";
-        node->size = m_cursor - node->offset;
+        node->size = c - node->offset;
         return node;
     }
     if (kind == "variant") {
         // {u32 index; ptr} -> an instance of alternatives[index]
-        uint32_t index = (uint32_t)readUIntAt(m_cursor, 4);
-        size_t ptrPos = m_cursor + 4;
-        uint64_t stored = readUIntAt(ptrPos, m_ptrBytes);
-        m_cursor = ptrPos + (size_t)m_ptrBytes;
-        const nlohmann::json alts = f.value("alternatives", nlohmann::json::array());
+        const uint32_t index = (uint32_t)readUIntAt(c, 4);
+        const size_t ptrPos = c + 4;
+        const uint64_t stored = readUIntAt(ptrPos, m_ptrBytes);
+        c = ptrPos + (size_t)m_ptrBytes;
+        const nlohmann::json* alts = memberOf(f, "alternatives");
+        const size_t altCount = (alts && alts->is_array()) ? alts->size() : 0;
         node->valueString = "index=" + std::to_string(index);
         if (stored == 0) {
             node->valueString += " (null)";
-        } else if (index >= alts.size()) {
+        } else if (index >= altCount) {
             node->valueString += " (no such alternative)";
         } else {
-            size_t target = ptrPos + (size_t)stored;
+            const size_t target = ptrPos + (size_t)stored;
             if (inBounds(target, 1)) {
-                size_t save = m_cursor; m_cursor = target;
-                node->children.push_back(gwStruct(alts[index].get<std::string>(), name + "*"));
-                m_cursor = save;
+                auto p = std::make_unique<ParsedPending>();
+                p->kind = ParsedPending::Kind::OneStruct;
+                p->depth = (uint16_t)depth;
+                p->def = &(*alts)[index];
+                p->at = target;
+                p->count = 1;
+                node->pending = std::move(p);
             } else node->valueString += " (ptr OOB)";
         }
-        node->size = m_cursor - node->offset;
+        node->size = c - node->offset;
         return node;
     }
     if (kind == "array_ptr" || kind == "ptr_array_ptr") {
-        uint32_t count = (uint32_t)readUIntAt(m_cursor, 4);
-        size_t ptrPos = m_cursor + 4;
-        uint64_t stored = readUIntAt(ptrPos, m_ptrBytes);
-        m_cursor = ptrPos + (size_t)m_ptrBytes;
+        const uint32_t count = (uint32_t)readUIntAt(c, 4);
+        const size_t ptrPos = c + 4;
+        const uint64_t stored = readUIntAt(ptrPos, m_ptrBytes);
+        c = ptrPos + (size_t)m_ptrBytes;
         node->valueString = "count=" + std::to_string(count);
-        const nlohmann::json& el = f.contains("element") ? f["element"] : nlohmann::json("dword");
+        const nlohmann::json& el = elementOf(f, "element");
         if (stored != 0 && count != 0 && count < 5000000u) {
-            size_t target = ptrPos + (size_t)stored;
+            const size_t target = ptrPos + (size_t)stored;
             if (inBounds(target, 1)) {
-                size_t save = m_cursor; m_cursor = target;
-                for (uint32_t i = 0; i < count; ++i) {
-                    if (!inBounds(m_cursor, 1)) break;
-                    if (kind == "array_ptr") {
-                        node->children.push_back(gwElement(el, name + "[" + std::to_string(i) + "]"));
-                    } else {
-                        size_t pp = m_cursor;
-                        uint64_t st2 = readUIntAt(pp, m_ptrBytes);
-                        m_cursor = pp + (size_t)m_ptrBytes;
-                        if (st2 != 0) {
-                            size_t t2 = pp + (size_t)st2;
-                            if (inBounds(t2, 1)) { size_t s2 = m_cursor; m_cursor = t2; node->children.push_back(gwElement(el, name + "[" + std::to_string(i) + "]")); m_cursor = s2; }
-                        }
+                auto p = std::make_unique<ParsedPending>();
+                p->depth = (uint16_t)depth;
+                p->def = &el;
+                p->at = target;
+                if (kind == "array_ptr") {
+                    p->kind = ParsedPending::Kind::Elements;
+                    p->count = elementsAt(el, target, count);
+                } else {
+                    // A table of pointers: an entry that is null or points outside the
+                    // file has no child, so the children are counted off the table.
+                    p->kind = ParsedPending::Kind::PointerElements;
+                    p->table = count;
+                    size_t live = 0;
+                    for (uint32_t i = 0; i < count; ++i) {
+                        const size_t pp = target + (size_t)i * (size_t)m_ptrBytes;
+                        if (!inBounds(pp, 1)) { p->table = i; break; }
+                        const uint64_t st2 = readUIntAt(pp, m_ptrBytes);
+                        if (st2 != 0 && inBounds(pp + (size_t)st2, 1)) ++live;
                     }
+                    p->count = live;
                 }
-                m_cursor = save;
+                if (p->count != 0) node->pending = std::move(p);
             }
         }
-        node->size = m_cursor - node->offset;
+        node->size = c - node->offset;
         return node;
     }
-    if (kind == "filename" || kind == "fileref" || kind == "wchar_ptr" || kind == "char_ptr") {
-        auto n = gwString(kind, name);
-        return n;
-    }
     // scalar
+    m_cursor = c;
     node->valueString = kScalarSize.count(kind) ? gwScalar(kind) : ("<unknown kind: " + kind + ">");
-    node->size = m_cursor - node->offset;
+    c = m_cursor;
+    node->size = c - node->offset;
     return node;
 }
 
-ParsedNodePtr BinaryParser::gwStruct(const std::string& key, const std::string& nodeName) {
-    auto node = std::make_shared<ParsedNode>();
-    node->name = nodeName; node->typeName = key; node->offset = m_cursor;
-    if (++m_depth > 200 || !m_types || !m_types->contains(key)) {
-        node->valueString = (m_depth > 200) ? "(max depth)" : ("(missing type: " + key + ")");
-        --m_depth;
-        return node;
+size_t BinaryParser::expand(ParsedNode& node, size_t limit) {
+    ParsedPending* p = node.pending.get();
+    if (!p) return node.children.size();
+    if (!m_buffer || !m_types) {  // nothing to read from: the node keeps what it has
+        node.pending.reset();
+        return node.children.size();
     }
-    const auto& def = (*m_types)[key];
-    if (def.contains("fields"))
-        for (const auto& f : def["fields"]) node->children.push_back(gwField(f));
-    node->size = m_cursor - node->offset;
-    --m_depth;
-    return node;
+    const size_t want = std::min(limit, p->count);
+    if (want > node.children.size()) node.children.reserve(want);
+    const nlohmann::json& def = *static_cast<const nlohmann::json*>(p->def);
+    try {
+        while (node.children.size() < want) {
+            const size_t i = node.children.size();
+            ParsedNodePtr child;
+            switch (p->kind) {
+            case ParsedPending::Kind::Fields:
+                child = levelField(def[i], p->at, p->depth);
+                break;
+            case ParsedPending::Kind::Elements:
+                if (!inBounds(p->at, 1)) { p->count = i; break; }
+                child = levelElement(def, node.name + "[" + std::to_string(i) + "]", p->at, p->depth);
+                break;
+            case ParsedPending::Kind::PointerElements:
+                while (!child && p->next < p->table) {
+                    const size_t entry = p->next++;
+                    const size_t pp = p->at + entry * (size_t)m_ptrBytes;
+                    const uint64_t st2 = readUIntAt(pp, m_ptrBytes);
+                    size_t t2 = pp + (size_t)st2;
+                    if (st2 != 0 && inBounds(t2, 1))
+                        child = levelElement(def, node.name + "[" + std::to_string(entry) + "]", t2, p->depth);
+                }
+                if (!child) p->count = i;
+                break;
+            case ParsedPending::Kind::One:
+                child = levelElement(def, node.name + "*", p->at, p->depth);
+                break;
+            case ParsedPending::Kind::OneStruct:
+                child = std::make_shared<ParsedNode>();
+                child->name = node.name + "*";
+                levelStruct(*child, def.is_string() ? def.get_ref<const std::string&>() : kEmpty, p->at, p->depth);
+                break;
+            }
+            if (!child) break;
+            node.children.push_back(std::move(child));
+        }
+    } catch (const std::exception&) {
+        // A template this reader cannot follow: the node keeps the children it has.
+        p->count = node.children.size();
+    }
+    const size_t built = node.children.size();
+    if (built >= p->count) node.pending.reset();
+    return built;
+}
+
+// Builds everything under `node`, as the one-pass reader did. `budget` is the
+// field nodes still allowed (the one-pass reader's 4 000 000 cap): past it the
+// rest is left out and marked.
+void BinaryParser::expandAll(ParsedNode& node, size_t& budget) {
+    if (node.pending) {
+        const bool fields = node.pending->kind == ParsedPending::Kind::Fields;
+        const size_t count = node.pending->count;
+        if (budget == 0 || (fields && count > budget)) {
+            budget = 0;
+            node.pending.reset();
+            if (node.valueString.empty()) node.valueString = "(node cap)";
+            return;
+        }
+        if (fields) budget -= count;
+        expand(node);
+    }
+    for (const auto& child : node.children)
+        if (child) expandAll(*child, budget);
 }
 
 ParsedNodePtr BinaryParser::parseGw2Packfile(const nlohmann::json& tpl, std::string& error) {
@@ -435,6 +725,7 @@ ParsedNodePtr BinaryParser::parseGw2Packfile(const nlohmann::json& tpl, std::str
     // A template may still force a width via "forcePointerSize": 32|64.
     int forced = tpl.value("forcePointerSize", 0);
     m_ptrBytes = (forced == 32) ? 4 : (forced == 64) ? 8 : ((pfVersion & 4) ? 8 : 4);
+    m_typeSize.clear();  // sizes depend on the pointer width
 
     // Container type = the file-type fourcc at offset 8; it selects which set of
     // strucTabs (chunk schemas) to use, because the same chunk fourcc (e.g. SKEL)
@@ -489,10 +780,12 @@ ParsedNodePtr BinaryParser::parseGw2Packfile(const nlohmann::json& tpl, std::str
         else if (group.contains(fourcc) && group[fourcc].contains(vs))   key = group[fourcc][vs].get<std::string>();
         else if (chunks.contains(fourcc) && chunks[fourcc].contains(vs)) key = chunks[fourcc][vs].get<std::string>();
         if (!key.empty() && inBounds(dataStart, 1)) {
-            m_cursor = dataStart; m_depth = 0;
-            auto s = gwStruct(key, key);
-            for (auto& ch : s->children) cnode->children.push_back(ch);
-            if (s->children.empty() && !s->valueString.empty()) cnode->valueString = s->valueString;
+            // The chunk's root struct: its fields are the chunk node's own children.
+            ParsedNode s;
+            size_t c = dataStart;
+            levelStruct(s, key, c, 0);
+            cnode->pending = std::move(s.pending);
+            if (!cnode->pending && !s.valueString.empty()) cnode->valueString = s.valueString;
         } else {
             cnode->valueString = key.empty() ? "(no schema for this chunk/version)" : "(bad data offset)";
         }
@@ -504,4 +797,20 @@ ParsedNodePtr BinaryParser::parseGw2Packfile(const nlohmann::json& tpl, std::str
     }
     if (root->children.empty()) error = "No chunks found after PF header.";
     return root;
+}
+
+// =====================================================================
+// ParsedFile
+// =====================================================================
+std::shared_ptr<ParsedFile> ParsedFile::open(std::shared_ptr<const std::vector<uint8_t>> bytes,
+                                             std::shared_ptr<const nlohmann::json> tpl, std::string& error) {
+    if (!bytes || !tpl) {
+        error = "Nothing to read.";
+        return nullptr;
+    }
+    std::shared_ptr<ParsedFile> file(new ParsedFile());
+    file->m_bytes = std::move(bytes);
+    file->m_template = std::move(tpl);
+    if (!file->m_parser.open(*file->m_bytes, *file->m_template, file->m_root, error) || !file->m_root) return nullptr;
+    return file;
 }

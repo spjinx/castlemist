@@ -29,6 +29,6 @@
     <Compile Include="../Castlemist/Editor/GW2ParticleMath.cs" />
     <Compile Include="../Castlemist/Editor/DefineRules.cs" />
     <Compile Include="../CastlemistSkillFx/Editor/SkillFxFiles.cs" />
-    <Compile Include="../CastlemistAvatar/Editor/AvatarHumanoidMap.cs" />
+    <Compile Include="../Castlemist/Editor/AvatarHumanoidMap.cs" />
   </ItemGroup>
 </Project>

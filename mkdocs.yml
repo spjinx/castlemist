@@ -72,7 +72,9 @@ nav:
           - Data status: using/tools/data-status.md
           - API keys: using/tools/api-keys.md
           - Character Ripper: using/tools/character-ripper.md
+          - Character Creation: using/tools/character-creation.md
           - NPC catalogue: using/tools/npc-catalogue.md
+          - Armor sets: using/tools/armor-sets.md
           - Map Window: using/tools/map-window.md
           - Particle Browser: using/tools/particle-browser.md
           - Texture Gallery: using/tools/texture-gallery.md
@@ -125,6 +127,7 @@ nav:
       - FAQ: help/faq.md
       - Release notes:
           - release-notes/index.md
+          - "0.6.2": release-notes/v0.6.2.md
           - "0.6.1": release-notes/v0.6.1.md
           - "0.6.0": release-notes/v0.6.0.md
           - "0.5.3": release-notes/v0.5.3.md

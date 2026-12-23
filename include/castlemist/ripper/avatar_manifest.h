@@ -136,9 +136,36 @@ struct AvatarManifestInput {
     std::vector<AvatarClip> clips;
     std::string commit = "unknown";    ///< castlemist_build_commit()
     std::optional<bool> commit_dirty;  ///< castlemist_build_dirty(); nullopt = unknown
+    std::string kind;                  ///< "model" for a plain model export; empty = an avatar (no "kind" key)
 };
 
 nlohmann::json avatar_manifest_json(const AvatarManifestInput& in);
+
+/// What a plain model export (not the Character Ripper's avatar) says about its rig.
+struct ModelHumanoidReport {
+    bool humanoid = false;
+    std::string manifest;  ///< the written `<stem>.avatar.json` (UTF-8 path); empty when none
+    size_t bones = 0;      ///< humanoid bones mapped
+    /// One plain line for the export's result: the map that was written, or why
+    /// the model is no humanoid. Never empty.
+    std::string note;
+    std::string error;     ///< set when the map could not be written
+};
+
+/// The prep a plain model's manifest is made from: every joint kept under its own
+/// name, the humanoid map of exportgltf::humanoid_map, eyes and actionpoints.
+/// `valid` is false when the skeleton is no humanoid.
+VrchatPrep model_humanoid_prep(const ModelPreview& model);
+
+/// Writes `<stem>.avatar.json` beside a plain model's .glb when its skeleton
+/// is a humanoid (exportgltf::humanoid_map): the same manifest the avatar export
+/// writes, with "kind": "model", the bones under their GW2 names, GW2 units. Unity's
+/// "Make Humanoid" and castlemist_vrchat.py read it. A model that is
+/// no humanoid gets no file (a "kind": "model" manifest left there by an earlier
+/// export is removed) and nothing else about its export changes.
+/// `fbx_name`: the .fbx beside it (file name), empty when there is none. Never throws.
+ModelHumanoidReport write_model_humanoid_manifest(const ModelPreview& model, const std::string& glb_path_utf8,
+                                                  const std::string& fbx_name = {});
 
 /// The commit this binary was built from: HEAD of the source tree when the ripper
 /// layer was last built (cmake/BuildCommit.cmake regenerates it on every build and

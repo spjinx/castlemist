@@ -552,3 +552,45 @@ CM_TEST(walk, map_window_draw_and_walk_agree_on_holes) {
         CHECK(!w.snap_to_ground(probe));
     }
 }
+
+// The client leaves out whole chunks (chunkFlags & 6: not drawn, no terrain collider). build_terrain
+// cuts the flagged chunk and nothing of its neighbour: the kept chunk's tiles are drawn and solid right up to
+// the shared edge, the cut chunk's first tile past it is neither, and props (not terrain) are the floor there.
+CM_TEST(walk, cut_chunk_stops_at_its_edge) {
+    castlemist::model::Extractor::MapTerrain t;
+    t.present = true;
+    t.dimX = 8;
+    t.dimY = 4;
+    t.vertsPerChunkSide = 4;
+    t.heights.assign(2 * 7 * 7, 5.0f);
+    t.rect[0] = 0; t.rect[1] = 0; t.rect[2] = 800; t.rect[3] = 400;   // two chunks of 4 x 4 tiles of 100 units
+    t.hasRect = true;
+    t.tileFlags.assign(2, 0xAAAAAAAAu);   // every tile code 2: surfaces, they cut nothing
+    t.chunkFlags = {1, 7};                // west chunk kept, east chunk left out
+    WorldScene scene;
+    std::vector<std::string> warnings;
+    scene.terrain = build_terrain(t, warnings);
+    CHECK(warnings.empty());
+    CHECK_EQ(scene.terrain.chunks.size(), size_t(2));
+    const auto idx = CollisionIndex::build(scene, true);
+    CHECK_EQ(terrain_grid_indices(scene.terrain.chunks[0]).size() / 3, size_t(32));
+    CHECK_EQ(terrain_grid_indices(scene.terrain.chunks[1]).size() / 3, size_t(0));
+    CHECK_EQ(idx.triangle_count(kHitTerrain), size_t(32));
+    for (int j = 0; j < 4; ++j)
+        for (int i = 0; i < 8; ++i) {
+            const float o[3] = {50.0f + 100.0f * float(i), 350.0f - 100.0f * float(j), -100};
+            const auto hit = idx.raycast(o, kDown, 1000, kHitTerrain);
+            CHECK_EQ(hit.has_value(), i < 4);
+            CHECK_EQ(terrain_tile_is_hole(scene.terrain.chunks[size_t(i / 4)], i % 4, j), i >= 4);
+        }
+    // Just inside the kept chunk's east edge there is ground; just past it there is none.
+    const float inside[3] = {399.0f, 150.0f, -100}, outside[3] = {401.0f, 150.0f, -100};
+    CHECK(idx.raycast(inside, kDown, 1000, kHitTerrain).has_value());
+    CHECK(!idx.raycast(outside, kDown, 1000, kHitTerrain).has_value());
+    Walker w(&idx);
+    float pos[3] = {350, 150, -200};
+    w.reset(pos);
+    CHECK(w.snap_to_ground(pos));
+    float probe[3] = {450, 150, -200};
+    CHECK(!w.snap_to_ground(probe));
+}

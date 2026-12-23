@@ -5,7 +5,10 @@
 
 #include "test_framework.h"
 
+#include "detail/app_state.h"
 #include "detail/star_view.h"
+
+#include <commctrl.h>
 
 #include <cmath>
 #include <cstdint>
@@ -304,4 +307,267 @@ CM_TEST(star_view, info_text_summary_and_error) {
     CHECK(has(e, L"3 stars run past the chunk"));
     f.atlas = 0;
     CHECK(has(info_text(f, ""), L"Atlas fileId: none"));
+}
+
+// ------------------------------------------------------------- zoom and pan --
+
+namespace {
+
+/// The map point under (mx, my), in the fitted map's pixels.
+Point map_point(const Layout& fit, const ZoomPan& zp, float mx, float my) {
+    const PictureRect p = picture_rect(fit, zoom_layout(fit, zp));
+    const float k = p.w / fit.width;
+    return {(mx - p.x) / k, (my - p.y) / k};
+}
+
+} // namespace
+
+CM_TEST(star_view, zoom_keeps_the_point_under_the_pointer) {
+    for (Projection proj : {Projection::Dome, Projection::Panorama}) {
+        const Layout fit = make_layout(proj, 1000, 600);
+        ZoomPan zp;
+        // In at one place, further in at another, back out a little: each step keeps its point.
+        const struct { int dir; float x, y; } steps[] = {{1, 400, 330}, {1, 400, 330}, {1, 620, 280},
+                                                         {1, 620, 280}, {1, 90, 590},  {-1, 500, 300}};
+        for (const auto& s : steps) {
+            const Point before = map_point(fit, zp, s.x, s.y);
+            const float z = zoom_step(zp.zoom, s.dir);
+            CHECK(s.dir > 0 ? z > zp.zoom : z < zp.zoom);
+            zp = zoom_at(fit, zp, z, s.x, s.y);
+            CHECK_EQ(zp.zoom, z);
+            const Point after = map_point(fit, zp, s.x, s.y);
+            CHECK_NEAR(after.x, before.x, 0.02f);
+            CHECK_NEAR(after.y, before.y, 0.02f);
+        }
+        // A star under the pointer is still the one hovered after zooming all the way in.
+        View v;
+        v.layout = fit;
+        const StarField f = field_of({{0.4f, 0.7f, 0, 0.01f, 0, 0.01f}, {0.41f, 0.7f, 0, 0.01f, 0, 0.01f}});
+        float x, y;
+        CHECK(project(fit, 0.4f, 0.7f, x, y));
+        ZoomPan deep;
+        while (deep.zoom < kZoomMax) deep = zoom_at(fit, deep, zoom_step(deep.zoom, 1), x, y);
+        v.layout = zoom_layout(fit, deep);
+        CHECK_EQ(hit_test(v, f, x, y), 0);
+        // Its neighbour, on top of it in the whole map, now stands clear of it.
+        float x1, y1;
+        CHECK(project(v.layout, 0.41f, 0.7f, x1, y1));
+        CHECK(std::hypot(x1 - x, y1 - y) > 15);
+        CHECK_EQ(hit_test(v, f, x1, y1), 1);
+    }
+}
+
+CM_TEST(star_view, zoom_limits_and_reset) {
+    CHECK_EQ(zoom_step(1.0f, -1), 1.0f);
+    CHECK_EQ(zoom_step(1.0f, 1), 1.5f);
+    CHECK_EQ(zoom_step(64.0f, 1), 64.0f);
+    CHECK(zoom_text(1.0f) == L"100 %");
+    CHECK(zoom_text(1.5f) == L"150 %");
+    const Layout fit = make_layout(Projection::Dome, 1000, 600);
+    CHECK_EQ(zoom_at(fit, {}, 1000.0f, 500, 300).zoom, kZoomMax);
+    // Back at the whole map it is centred, wherever the pointer is.
+    const ZoomPan in = zoom_at(fit, {}, 4.0f, 300, 200);
+    CHECK(in != ZoomPan{});
+    CHECK(zoom_at(fit, in, 0.2f, 300, 200) == ZoomPan{});
+    CHECK(zoom_layout(fit, {}) == fit);
+    // The whole map does not pan.
+    CHECK(pan_by(fit, {}, 50, 20) == ZoomPan{});
+    // An empty view (hidden, or no room) changes nothing.
+    CHECK(zoom_at(make_layout(Projection::Dome, 0, 0), in, 8.0f, 0, 0) == in);
+    CHECK(pan_by(make_layout(Projection::Panorama, 10, 10), in, 5, 5) == in);
+}
+
+CM_TEST(star_view, pan_follows_the_pointer_and_stays_on_the_map) {
+    for (Projection proj : {Projection::Dome, Projection::Panorama}) {
+        const Layout fit = make_layout(proj, 1000, 600);
+        const ZoomPan in = zoom_at(fit, {}, 8.0f, 500, 300);
+        float x0, y0, x1, y1;
+        CHECK(project(zoom_layout(fit, in), 0.4f, 0.7f, x0, y0));
+        CHECK(project(zoom_layout(fit, pan_by(fit, in, 30, -12)), 0.4f, 0.7f, x1, y1));
+        CHECK_NEAR(x1 - x0, 30.0f, 0.01f);
+        CHECK_NEAR(y1 - y0, -12.0f, 0.01f);
+        // However far it is dragged, the view's centre stays on the map.
+        const Layout edge = zoom_layout(fit, pan_by(fit, in, 1e6f, 1e6f));
+        if (proj == Projection::Dome) {
+            CHECK_NEAR(std::hypot(500 - edge.cx, 300 - edge.cy), edge.radius, 0.1f);
+        } else {
+            CHECK_NEAR(edge.left, 500.0f, 0.1f);
+            CHECK_NEAR(edge.top, 300.0f, 0.1f);
+        }
+        // The same map point stays in the middle when the pane changes size.
+        const ZoomPan off = pan_by(fit, in, 200, 100);
+        const Layout shrunk = make_layout(proj, 500, 300);
+        const Point a = map_point(fit, off, 500, 300), b = map_point(shrunk, off, 250, 150);
+        const float k = proj == Projection::Dome ? shrunk.radius / fit.radius : shrunk.w / fit.w;
+        CHECK_NEAR(b.x - 250, (a.x - 500) * k, 0.05f);
+        CHECK_NEAR(b.y - 150, (a.y - 300) * k, 0.05f);
+    }
+}
+
+CM_TEST(star_view, stars_grow_to_their_own_size_and_no_further) {
+    CHECK_EQ(zoomed_star_size(2.0f, 0.125f, 1.0f), 2.0f);
+    CHECK_NEAR(zoomed_star_size(2.0f, 0.125f, 4.0f), 4.0f, 1e-5f);
+    CHECK_NEAR(zoomed_star_size(2.0f, 0.125f, 64.0f), 8.0f, 1e-5f);    // 1 / S: one atlas pixel a pixel
+    CHECK_EQ(zoomed_star_size(8.0f, 0.25f, 64.0f), 8.0f);              // the slider asked for more already
+    CHECK_EQ(zoomed_star_size(2.0f, 0.0f, 64.0f), 2.0f);
+}
+
+CM_TEST(star_view, render_zoomed_is_drawn_at_screen_size) {
+    // Two stars a tenth of a pixel apart in the whole map; zoomed 64 times there is sky between them.
+    const Layout fit = make_layout(Projection::Dome, 200, 200);
+    Image atlas;
+    atlas.width = atlas.height = 4;
+    atlas.rgba.assign(64, 255);
+    const float half = 0.05f / fit.radius * (kPi / 2);
+    const StarField f = field_of({{0.0f, 0.8f - half, 0, 1, 0, 1}, {0.0f, 0.8f + half, 0, 1, 0, 1}}, 1.0f);
+    float x, y;
+    CHECK(project(fit, 0.0f, 0.8f, x, y));
+    View v;
+    v.atlas_w = v.atlas_h = 4;
+    v.layout = zoom_layout(fit, zoom_at(fit, {}, kZoomMax, x, y));
+    v.size = zoomed_star_size(0.5f, f.scale, kZoomMax);
+    CHECK_EQ(v.size, 1.0f);                                    // 4 x 4 pixels each
+    std::vector<uint32_t> px;
+    render_stars(v, f, &atlas, px);
+    const int row = static_cast<int>(y);
+    int lit = 0;
+    for (int i = 0; i < 200; ++i) lit += red(px[row * 200 + i]) > 0;
+    CHECK(lit >= 8);
+    CHECK(lit <= 10);                                          // stretched, they would fill far more
+    CHECK_EQ(red(px[row * 200 + static_cast<int>(x)]), 0);     // black between them
+    CHECK(red(px[row * 200 + static_cast<int>(x - 3.2f)]) > 200);
+    CHECK(red(px[row * 200 + static_cast<int>(x + 3.2f)]) > 200);
+}
+
+CM_TEST(star_view, grid_gets_finer_and_stays_in_the_view) {
+    for (Projection proj : {Projection::Dome, Projection::Panorama}) {
+        const Layout fit = make_layout(proj, 1000, 600);
+        CHECK_EQ(grid_step(fit, 1.0f), 30);
+        const ZoomPan zp = zoom_at(fit, {}, 64.0f, 420, 350);
+        const Layout l = zoom_layout(fit, zp);
+        CHECK_EQ(grid_step(l, zp.zoom), 1);
+        const std::vector<Line> lines = grid_lines(l, 1);
+        CHECK_FALSE(lines.empty());
+        size_t points = 0;
+        for (const Line& p : lines) {
+            points += p.size();
+            for (const Point& q : p) {   // on the view, or a ring's short overrun of it
+                CHECK(q.x > -1500 && q.x < 2500);
+                CHECK(q.y > -1500 && q.y < 2100);
+            }
+        }
+        CHECK(points < 5000);
+        CHECK(horizon_lines(l).empty());   // far outside
+        CHECK_FALSE(horizon_lines(fit).empty());
+    }
+    // The whole dome: two rings and twelve spokes, each ring closed.
+    const Layout d = make_layout(Projection::Dome, 400, 400);
+    const std::vector<Line> g = grid_lines(d, 30);
+    CHECK_EQ(g.size(), size_t{14});
+    CHECK_NEAR(g[0].front().x, g[0].back().x, 0.01f);
+    CHECK_NEAR(g[0].front().y, g[0].back().y, 0.01f);
+}
+
+// --------------------------------------------------------------- the window --
+
+namespace {
+
+/// The star view in a window of its own, off the screen, so it paints for real.
+struct StarWindow {
+    static constexpr int kW = 1000, kH = 640;
+    StarWindow() {
+        INITCOMMONCONTROLSEX icc{sizeof(icc), ICC_BAR_CLASSES | ICC_STANDARD_CLASSES};
+        InitCommonControlsEx(&icc);
+        host = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, L"STATIC", L"", WS_POPUP | WS_CLIPCHILDREN, -4000,
+                               -4000, kW, kH, nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
+        view = castlemist::ui::star_view_create(host);
+        MoveWindow(view, 0, 0, kW, kH, FALSE);
+        ShowWindow(view, SW_SHOWNA);
+        ShowWindow(host, SW_SHOWNOACTIVATE);
+    }
+    ~StarWindow() { DestroyWindow(host); }
+    StarWindow(const StarWindow&) = delete;
+    StarWindow& operator=(const StarWindow&) = delete;
+
+    void pump(int ms) {
+        const ULONGLONG end = GetTickCount64() + ms;
+        do {
+            MSG m;
+            while (PeekMessageW(&m, nullptr, 0, 0, PM_REMOVE)) DispatchMessageW(&m);
+            Sleep(2);
+        } while (GetTickCount64() < end);
+    }
+    std::wstring text_of(int nth_static) {
+        int n = 0;
+        for (HWND c = GetWindow(view, GW_CHILD); c; c = GetWindow(c, GW_HWNDNEXT)) {
+            wchar_t cls[32];
+            GetClassNameW(c, cls, 32);
+            if (_wcsicmp(cls, L"STATIC") != 0 || n++ != nth_static) continue;
+            wchar_t t[64];
+            GetWindowTextW(c, t, 64);
+            return t;
+        }
+        return {};
+    }
+    std::wstring zoom() { return text_of(0); }
+    HWND button(const wchar_t* text) { return FindWindowExW(view, nullptr, L"BUTTON", text); }
+    void wheel(int notches, int x, int y) {
+        POINT p{x, y};
+        ClientToScreen(view, &p);
+        SendMessageW(view, WM_MOUSEWHEEL, MAKEWPARAM(0, static_cast<WORD>(notches * WHEEL_DELTA)), MAKELPARAM(p.x, p.y));
+    }
+    void mouse(UINT msg, int x, int y) { SendMessageW(view, msg, 0, MAKELPARAM(x, y)); }
+
+    HWND host = nullptr, view = nullptr;
+};
+
+} // namespace
+
+CM_TEST(star_view, window_zooms_pans_and_resets) {
+    StarFieldPreview sky;
+    sky.field = field_of({{0.4f, 0.7f, 0, 0.1f, 0, 0.1f}, {2.0f, 0.3f, 0, 0.1f, 0, 0.1f}});
+    StarWindow w;
+    CHECK(w.view != nullptr);
+    if (!w.view) return;
+    CHECK_FALSE(IsWindowEnabled(w.button(L"Reset")) != FALSE);   // nothing to zoom yet
+    castlemist::ui::star_view_set_entry(&sky);
+    w.pump(50);
+    CHECK(w.zoom() == L"100 %");
+    const HWND reset = w.button(L"Reset");
+    CHECK(reset != nullptr);
+    CHECK_FALSE(IsWindowEnabled(reset) != FALSE);
+    CHECK(IsWindowEnabled(w.button(L"+")) != FALSE);
+
+    w.wheel(1, 500, 300);
+    CHECK(w.zoom() == L"150 %");
+    w.wheel(2, 500, 300);
+    CHECK(w.zoom() == L"300 %");
+    CHECK(IsWindowEnabled(reset) != FALSE);
+    w.wheel(1, 500, 10);                                         // over the toolbar: not the map's
+    CHECK(w.zoom() == L"300 %");
+    w.wheel(-1, 500, 300);
+    CHECK(w.zoom() == L"200 %");
+    w.mouse(WM_LBUTTONDOWN, 500, 300);
+    CHECK(GetCapture() == w.view);
+    w.mouse(WM_MOUSEMOVE, 540, 320);
+    w.mouse(WM_LBUTTONUP, 540, 320);
+    CHECK(GetCapture() != w.view);
+    w.mouse(WM_LBUTTONDBLCLK, 540, 320);
+    CHECK(w.zoom() == L"100 %");
+    SendMessageW(w.view, WM_KEYDOWN, VK_OEM_PLUS, 0);
+    CHECK(w.zoom() == L"150 %");
+    SendMessageW(reset, BM_CLICK, 0, 0);
+    CHECK(w.zoom() == L"100 %");
+    // Another sky opens whole, and one that did not read does not zoom.
+    w.wheel(3, 500, 300);
+    castlemist::ui::star_view_set_entry(&sky);
+    CHECK(w.zoom() == L"100 %");
+    castlemist::ui::star_view_set_entry(nullptr);
+    w.wheel(1, 500, 300);
+    CHECK(w.zoom() == L"100 %");
+    // Closing with a picture on its way is safe.
+    castlemist::ui::star_view_set_entry(&sky);
+    w.pump(30);
+    w.wheel(4, 500, 300);
+    UpdateWindow(w.view);
 }

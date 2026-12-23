@@ -392,6 +392,17 @@ CliForm make_form(const ref::Command& c, const CliContext& ctx) {
     return form;
 }
 
+void set_field(CliForm& form, CliField& field, std::string value) {
+    field.value = std::move(value);
+    field.prefilled = false;
+    if (field.flag->one_of == 0 || field.value.empty()) return;
+    for (CliField& other : form.fields) {
+        if (&other == &field || other.flag->one_of != field.flag->one_of || !other.prefilled) continue;
+        other.value.clear();
+        other.prefilled = false;
+    }
+}
+
 std::string apply_args(CliForm& form, const std::vector<std::string>& args) {
     if (form.command == nullptr) return "no command";
     const ref::Command& c = *form.command;
@@ -414,8 +425,7 @@ std::string apply_args(CliForm& form, const std::vector<std::string>& args) {
             continue;
         }
         if (i + 1 >= args.size() || starts_with(args[i + 1], "--")) return a + " needs a value (" + f->hint + ").";
-        field->value = args[++i];
-        field->prefilled = false;
+        set_field(form, *field, args[++i]);
     }
     return {};
 }

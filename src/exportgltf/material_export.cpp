@@ -11,6 +11,7 @@
 #include "internal.h"
 
 #include "castlemist/exportgltf/vrchat_maps.h"
+#include "castlemist/extract/material_tint.h"
 
 #include <algorithm>
 
@@ -187,6 +188,11 @@ std::vector<int> write_materials(GltfWriter& w, const ModelPreview& model, const
             alphaMode = hasCutout     ? GltfAlphaMode::Mask
                         : mat.isEffect ? GltfAlphaMode::Blend
                                        : GltfAlphaMode::Opaque;
+        // A faded material needs a real blend: MASK would cut it away or show it whole, and
+        // OPAQUE ignores the alpha. Fades only: a solid `watcol` material stays as it is.
+        if (mat.tint[3] < 1.0f && (mat.isEffect || !mat.hasRenderState) && mat.namedConstantVectors.size() == 1 &&
+            castlemist::extract::is_fade_constant(mat.namedConstantVectors[0].first))
+            alphaMode = GltfAlphaMode::Blend;
         switch (alphaMode) {
             case GltfAlphaMode::Opaque: material["alphaMode"] = "OPAQUE"; break;
             case GltfAlphaMode::Mask:
@@ -211,7 +217,20 @@ std::vector<int> write_materials(GltfWriter& w, const ModelPreview& model, const
         } else if (colourRole.empty()) {
             bakeTex = mat.diffuseTex;
         }
-        if (mat.isEffect && bakeTex >= 0 && bakeTex < static_cast<int>(model.textures.size())) {
+        const bool hasBakeTex = bakeTex >= 0 && bakeTex < static_cast<int>(model.textures.size());
+        // A multiply only darkens what is behind it: a base colour of its own, and no glow.
+        const bool multiply = multiplies(shading.blend);
+        if (multiply && hasBakeTex) {
+            const int card = bake_multiply_texture(w, model.textures[static_cast<size_t>(bakeTex)], shading.blend, mat.tint);
+            if (card >= 0) {
+                json ref{{"index", card}};
+                if (bakeUv != 0) ref["texCoord"] = bakeUv;
+                material["pbrMetallicRoughness"]["baseColorTexture"] = std::move(ref);
+                material["pbrMetallicRoughness"]["baseColorFactor"] = {1.0, 1.0, 1.0, 1.0};
+                from["baseColor"] = "generated";
+            }
+        }
+        if (mat.isEffect && !multiply && hasBakeTex) {
             int emissiveTexIdx = bake_effect_emissive_texture(w, model.textures[static_cast<size_t>(bakeTex)]);
             if (emissiveTexIdx >= 0) {
                 json ref{{"index", emissiveTexIdx}};
@@ -223,7 +242,9 @@ std::vector<int> write_materials(GltfWriter& w, const ModelPreview& model, const
         }
 
         json maskRef = glowMask ? texRef(*glowMask) : json();
-        if (!maskRef.is_null()) {
+        if (multiply) {
+            // no glow
+        } else if (!maskRef.is_null()) {
             material["emissiveTexture"] = std::move(maskRef);
             from["emissive"] = extra(glowMask);
             material["emissiveFactor"] = glowLayer ? glow_colour_json(model, glowLayer->texIndex) : json{1.0, 1.0, 1.0};
@@ -237,7 +258,7 @@ std::vector<int> write_materials(GltfWriter& w, const ModelPreview& model, const
         }
 
         // A baked glow (e.g. a sylvari's pattern glow) rides on its own texture.
-        if (mat.emissiveTex >= 0 && mat.emissiveTex < static_cast<int>(texIndices.size()) &&
+        if (!multiply && mat.emissiveTex >= 0 && mat.emissiveTex < static_cast<int>(texIndices.size()) &&
             texIndices[static_cast<size_t>(mat.emissiveTex)] >= 0) {
             material["emissiveTexture"] = {{"index", texIndices[static_cast<size_t>(mat.emissiveTex)]}};
             material["emissiveFactor"] = {1.0, 1.0, 1.0};

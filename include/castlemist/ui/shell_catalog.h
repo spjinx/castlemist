@@ -25,64 +25,44 @@
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
+#include "castlemist/db/entry_kind.h"
 #include "castlemist/db/index_db.h"
 
 namespace castlemist::ui::shell {
 
-/// Badge tone of a category (Theme.cat-color in src/shell/ui/theme.slint).
-enum Tone : uint8_t { kOther = 0, kModels, kTextures, kAudio, kMaps, kCinematics, kText, kMaterials };
+// The taxonomy lives in castlemist::db (entry_kind.h), where the command-line tools
+// reach it too; the shell uses it under its own names.
+using db::Tone;
+using db::kOther;
+using db::kModels;
+using db::kTextures;
+using db::kAudio;
+using db::kMaps;
+using db::kCinematics;
+using db::kText;
+using db::kMaterials;
+using db::Kind;
+using db::CatalogInput;
+using db::classify;
+using db::is_mesh_kind;
+using db::is_packed_sound;
+using db::is_strings;
+using db::is_text;
+using db::kind_def;
+using db::kind_label;
+using db::kind_note;
+using db::kind_path;
+using db::type_label;
 
-/// What an entry is, as the tree files it. The order is the tree's: kinds that share a
-/// parent are together. A texture kind's entries are split further by size (the
-/// catalogue's own leaves).
-enum class Kind : uint8_t {
-    Dll, Exe,
-    Bink,
-    Cinematic,
-    Composite,
-    FontTable, FontGlyphs, FontEot, FontTrueType, FontWoff,
-    PortalManifest, CollisionManifest, TextPackManifest,
-    Map, MapShadow, MapTiles, MapCollision, MapMetadata,
-    Material,
-    AnimSequences, AnimSets, Animations, BoneScales, Emotes, Skeletons,
-    Meshes,  ///< a model with a GEOM chunk the index has no parts for yet
-    MeshEmpty, MeshAnimated, MeshStatic, MeshMaterials,
-    RawAsndMp3, RawAsndOgg, RawAsnd, AudioScripts, Mp3, Ogg,
-    Packed,  ///< an ASND the index has no codec for yet, or whose data is not a whole file
-    PackedMp3, PackedOgg, BankIndexes, Banks,
-    StarField,
-    Eula, GameContent,
-    Strings,  ///< a string table the index has no language for
-    StringsZh, StringsEn, StringsFr, StringsDe, StringsKo, StringsEs,
-    Text,  ///< a text file the index has no kind for yet
-    TextActionScript, TextCss, TextDocumentation, TextHtml, TextJavaScript, TextJson, TextLicense, TextPhp,
-    TextPlain, TextXml,
-    TextPackPasswords, TextPackVariants, TextPackVoices,
-    TexAtec, TexAtet, TexAttx, TexCteu, TexCtex, TexDds, TexGeneric, TexJpeg, TexMap, TexOther, TexPng, TexUi,
-    TexWebp,
-    Flash, Icu, Pak, V8,
-    Binary, Empty, Unknown,
-    Count
-};
-
-/// A model with geometry: Meshes and the sorted kinds under it that have a GEOM part.
-inline bool is_mesh_kind(Kind k) { return k == Kind::Meshes || k == Kind::MeshAnimated || k == Kind::MeshStatic; }
-/// A packed sound (ASND), whatever its codec.
-inline bool is_packed_sound(Kind k) { return k == Kind::Packed || k == Kind::PackedMp3 || k == Kind::PackedOgg; }
-/// A string table, whatever its language.
-inline bool is_strings(Kind k) { return k >= Kind::Strings && k <= Kind::StringsEs; }
-/// A text file, whatever its kind.
-inline bool is_text(Kind k) { return k >= Kind::Text && k <= Kind::TextXml; }
-
-/// The last part of a kind's place in the tree ("Animation sequences").
-const char* kind_label(Kind k);
-/// A kind's whole place, "Models / Animation / Animation sequences".
-std::string kind_path(Kind k);
-/// What the preview says of an entry of this kind that its viewer cannot show ("" for
-/// most): a model file without geometry is still a MODL.
-const char* kind_note(Kind k);
+/// The names of the category icons (src/shell/ui/icons/<name>.svg), in the order
+/// src/shell/ui/category_icons.slint lists them. The last one marks a picture size.
+std::vector<const char*> category_icons();
+/// The icon of the category at @p path ("Models / Animation"); the size icon for a
+/// path the taxonomy does not have (a texture size's node).
+uint8_t category_icon(const std::string& path);
 
 /// One node of the category tree, in display order: a node is followed by its children.
 /// Node 0 is "All entries".
@@ -91,6 +71,7 @@ struct Node {
     int depth = 0;                 ///< 0 for All and the top categories
     int parent = -1;               ///< -1 at depth 0
     uint8_t tone = kOther;
+    uint8_t icon = 0;              ///< its place in category_icons()
     bool has_children = false;
     std::vector<uint16_t> leaves;  ///< every leaf id under this node, its own included
     size_t count = 0;              ///< rows under this node
@@ -100,21 +81,8 @@ struct Node {
 struct Name {
     std::string text;   ///< empty = no name
     bool guess = false; ///< a guess (drawn muted, "~")
-    std::string path;   ///< the developer asset path it came from, when it did
-};
-
-/// One entry as the catalogue is built from it.
-struct CatalogInput {
-    uint32_t base_id = 0;
-    std::string type;       ///< entries.type ("packfile", "texture", ...); empty without an index
-    std::string container;  ///< entries.container (packfiles; a raw asnd's codec)
-    std::string magic;      ///< the stored first four bytes (textures and text)
-    bool geom = false;      ///< a MODL with a GEOM chunk
-    uint64_t size = 0;      ///< decompressed size, 0 when unknown
-    std::string fact;       ///< entry_facts.kind (db::EntryClues::kind); empty when the index has none
-    uint32_t width = 0, height = 0;  ///< a texture's or image's size; 0 when unknown
-    bool glyphs = false;    ///< a file a bitmap font table references (entry_links)
-    uint32_t rig_file_id = 0; ///< a model's external rig (entry_links)
+    std::string path;   ///< the developer asset path it came from, when it did; a folder's whole name
+    bool folder = false; ///< only a content folder: sorted last, and found by the classic name search alone
 };
 
 struct Catalog {
@@ -136,6 +104,10 @@ struct Catalog {
     /// Asset paths from the collision manifest (row -> name).
     std::unordered_map<uint32_t, Name> asset_names;
 
+    /// Which models name which file as their skeleton: (the rig's file id, row), sorted.
+    /// From the index's model links; empty without them.
+    std::vector<std::pair<uint32_t, uint32_t>> rig_rows;
+
     size_t rows() const { return base_id.size(); }
     Kind kind_of_row(uint32_t row) const { return static_cast<Kind>(kind[row]); }
     /// The tree path of @p row, "Models / Meshes / Only materials".
@@ -149,10 +121,11 @@ struct Catalog {
     uint32_t first_row_of_kind(Kind k) const;
 };
 
-/// The kind of an entry, from the index's own columns and facts.
-Kind classify(const CatalogInput& e, bool rig_has_animation_set = false);
-/// Castlemist's label for an entry's type, with the texture magic or the model's kind beside it.
-std::string type_label(const CatalogInput& e, Kind k);
+/// @brief The base ids of the entries that name one of the files @p rig_files as their skeleton,
+///        without @p except: models with geometry first, then the files with only animations,
+///        each in base-id order.
+std::vector<uint32_t> models_of_rig(const Catalog& c, const std::vector<uint32_t>& rig_files, uint32_t except);
+
 
 /// Builds a catalogue from @p rows (any order; sorted by base id here) and the
 /// asset paths @p asset_paths (base id -> developer path; the leaf is the name).

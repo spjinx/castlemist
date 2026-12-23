@@ -15,12 +15,30 @@ same commands are in the **File** menu.
 | **Export to Unity Project...** | straight into your Unity project | see below |
 | **Export Compressed / Decompressed...** | the file's raw bytes | research |
 
+While an export runs, a line at the bottom of the window shows the step, a bar
+and the time. Click **Cancel** to stop a long one. You can keep working.
+Only the texture bake of a **Baked UV Atlas** export makes the window wait.
+
 Characters export from the [Character Ripper](tools/character-ripper.md).
 NPCs export from the [NPC catalogue](tools/npc-catalogue.md).
+Armor sets export from [Armor sets](tools/armor-sets.md).
+
+A baked export asks about light. Pick **None** when your game engine or Blender
+will light the model: you get the plain colours, and glowing parts still glow.
+Pick **As in Game 1:1** to keep the light and shine of that view in the picture.
+The light falls as you have the model turned.
 
 !!! info "Blender makes the `.fbx` files"
     VRChat, world and avatar exports need [Blender](../blender/install.md).
     Without it you only get `.glb` files, which Unity can't open.
+
+A model with a human body also gets a `<name>.avatar.json` file beside it: its
+bone map for Unity and Blender. See
+[Models with a human body](../unity/models.md#models-with-a-human-body). If the
+model is not a humanoid, the export says so in one line.
+
+If the game's model has [blend shapes](viewers/models.md#blend-shapes), the model exports
+keep them, set to 0. World and character exports leave them out.
 
 ## Export to Unity Project
 
@@ -38,7 +56,7 @@ Everything goes into `Assets/Castlemist_Exports`:
 | `Models/<name>/` | a model |
 | `NPCs/<name>/` | an NPC |
 | `Avatars/<name>/` | a character |
-| `map_<id>_<name>/` | a map. Then run **Castlemist > Import World**. |
+| `map_<id>_<map name>_World/` | a map. Then run **Castlemist > Import World**. |
 
 It never writes outside that folder, and never over a file you changed. A
 second export of the same map gets a new name.
@@ -50,6 +68,12 @@ second export of the same map gets a new name.
 - **Keep paths short.** Use a folder like `C:\cm`. Long paths can break Blender
   and Unity.
 - **Map exports are big.** A large map can take 20 minutes and several GB.
+- **Maps keep their sounds.** Torches, waterfalls and rain play where they
+  stand. To leave them out, untick **File > Prop and Weather Sounds in Map
+  Exports**, or untick **Prop and weather sounds** in Unity's Import World.
+  This needs the index DB.
+  In Unity, a map's background ambience (wind, birds) needs the VRChat SDK.
+  Prop and weather sounds work without it.
 - **Missing textures?** The export says which ones, and why. See
   [Unity troubleshooting](../unity/troubleshooting.md#missing-textures).
 - **Closing Castlemist** during a map or sky export stops it, after asking.

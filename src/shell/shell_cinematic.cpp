@@ -103,14 +103,25 @@ class CineTrackModel final : public slint::Model<CineTrackItem> {
 public:
     const ex::CinematicGroupView* group = nullptr;
     std::vector<cm::CineTrackRow> rows;
+    std::vector<cm::CineRecordRow> records;
     const CinePaint* paint = nullptr;
 
-    size_t row_count() const override { return group ? rows.size() : 0; }
+    size_t row_count() const override { return group ? rows.size() + records.size() : 0; }
     std::optional<CineTrackItem> row_data(size_t i) const override {
-        if (!group || i >= rows.size() || !paint) return std::nullopt;
-        const cm::CineTrackRow& r = rows[i];
+        if (i >= row_count() || !paint) return std::nullopt;
         CineTrackItem it{};
-        it.name = ss(r.name);
+        if (i < records.size()) {
+            const auto& record = records[i];
+            it.record = true;
+            it.name = ss(record.title);
+            it.fields = ss(record.fields);
+            it.values = ss(record.values);
+            const auto c = record.swatch;
+            if (c) it.swatch = slint::Color::from_rgb_uint8(uint8_t(c >> 16), uint8_t(c >> 8), uint8_t(c));
+            return it;
+        }
+        const cm::CineTrackRow& r = rows[i - records.size()];
+        it.name = ss(r.name + "  " + r.channel);
         it.type = ss(r.type);
         it.counts = ss(r.counts);
         it.range = ss(r.range);
@@ -135,7 +146,7 @@ public:
     }
     void repaint() {
         cache_.clear();
-        for (size_t i = 0; i < row_count(); ++i) notify_row_changed(i);
+        for (size_t i = 0; i < rows.size(); ++i) notify_row_changed(i);
     }
 
 private:
@@ -188,6 +199,7 @@ void CinematicViewer::wire() {
     });
     v.on_group_filter_edited([this](slint::SharedString t) { set_filter(str(t)); });
     v.on_group_clicked([this](int row) { click_group(row); });
+    v.on_detail_changed([this] { rebuild_detail(); });
     v.on_close_detail([this] { close_detail(); });
     v.on_zoom([this](float f, float a) { zoom(f, a); });
     v.on_pan_to([this](float f) { pan_to(f); });
@@ -325,6 +337,7 @@ void CinematicViewer::select_sequence(int sequence) {
     v.set_detail("");
     track_model_->group = nullptr;
     track_model_->rows.clear();
+    track_model_->records.clear();
     track_model_->reset();
     if (!view) {
         v.set_sequence_label("");
@@ -397,7 +410,19 @@ void CinematicViewer::rebuild_detail() {
     const ex::CinematicView* view = g_paint.view;
     const ex::CinematicGroupView* g = view && group_ != -2 ? cm::cine_group(*view, sequence_, group_) : nullptr;
     track_model_->group = g;
-    track_model_->rows = g ? cm::cine_track_rows(*g) : std::vector<cm::CineTrackRow>{};
+    track_model_->rows.clear();
+    track_model_->records.clear();
+    auto swatches = g ? cm::cine_light_swatches(*g) : std::vector<cm::CineRecordRow>{};
+    v.set_has_swatches(!swatches.empty());
+    if (swatches.empty()) v.set_show_swatches(false);
+    if (g) {
+        if (v.get_show_swatches() && !swatches.empty())
+            track_model_->records = std::move(swatches);
+        else if (v.get_show_records())
+            track_model_->records = cm::cine_record_rows(*g);
+        else
+            track_model_->rows = cm::cine_track_rows(*g, view->version, v.get_hide_empty());
+    }
     v.set_detail(ss(g ? cm::cine_group_detail(*g) : std::string()));
     v.set_track_scroll_y(0);
     track_model_->reset();
@@ -431,6 +456,7 @@ void CinematicViewer::rebuild_lines() {
             it.shown = ss(r.shown);
             it.style = ss(r.style);
             it.text = ss(r.text);
+            it.speaker = ss(r.speaker);
             it.known = r.text_known;
             it.voice = ss(r.voice);
             it.playable = r.playable && bank_index_ != 0;
@@ -441,7 +467,9 @@ void CinematicViewer::rebuild_lines() {
     }
     line_items_->set_vector(std::move(items));
     const auto& v = app_.ui->global<CineView>();
-    v.set_dialogue_summary(ss(view && s ? cm::cine_dialogue_summary(*view, lines_.size(), s->unplaced.size()) +
+    const size_t named = static_cast<size_t>(
+        std::count_if(lines_.begin(), lines_.end(), [](const cm::CineLineRow& r) { return !r.speaker.empty(); }));
+    v.set_dialogue_summary(ss(view && s ? cm::cine_dialogue_summary(*view, lines_.size(), s->unplaced.size(), named) +
                                               (bank_index_ ? std::string() : std::string(kDot) + "voices do not play: the index lists no voice bank index")
                                         : std::string()));
     // The tabs and their counts.
@@ -468,10 +496,7 @@ void CinematicViewer::rebuild_resources() {
                 if (s->resources[i].fileId == fileId) return s->kinds[i].empty() ? std::string("-") : s->kinds[i];
             return "-";
         };
-        auto name_of = [](uint32_t fileId) -> std::string {
-            const uint32_t base = cm::base_of_file_id(fileId);
-            return base ? cm::row_name(base, false).text : std::string();
-        };
+        auto name_of = [](uint32_t fileId) { return cm::viewer_name_of_file(fileId); };
         resources_ = cm::cine_resource_rows(*view, s->resources, kind_of, name_of);
         for (const cm::CineResourceRow& r : resources_) {
             CineResourceItem it{};

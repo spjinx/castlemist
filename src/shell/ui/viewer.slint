@@ -28,6 +28,7 @@ export struct ControlItem {
 export struct InfoRow {
     key: string,
     value: string,
+    file: int,          // a sound script the row opens; 0 none
 }
 
 export struct InfoSection {
@@ -111,10 +112,97 @@ export global Ctl {
     out property <int> video-volume: 57;
     out property <int> video-time: 58;
     out property <int> color-by: 59;
-    out property <int> count: 60;
+    out property <int> alpha-cutoff: 60;
+    out property <int> alpha-cutoff-reset: 61;
+    out property <int> rig-turn: 62;
+    out property <int> rig-height: 63;
+    out property <int> rig-reset: 64;
+    out property <int> count: 65;
 }
 
 // More Segoe Fluent Icons code points for the viewers.
+// One entry on the same skeleton as the model on show.
+export struct ModelShareItem {
+    base: int,
+    name: string,
+    id: string,
+    kind: string,
+    holder: bool,       // the file that holds the skeleton itself
+}
+
+// The model on show, as the Inspect panel tells it (src/shell/shell_model_facts.cpp).
+export global ModelFactsView {
+    in property <string> vertices;      // "" in Game 1:1, which has a view of its own
+    in property <string> triangles;
+    in property <string> uv-sets;
+    in property <string> distance;
+    in property <bool> has-rig;
+    in property <string> bones;
+    in property <string> attach;
+    in property <string> helpers;
+    in property <bool> has-helpers;
+    in property <bool> helpers-shown;
+    in property <string> share-title;
+    in property <[ModelShareItem]> shares;
+    in property <string> share-more;    // "" when every one is listed
+    callback helpers-toggled();
+    callback share-opened(int);
+    callback more-shares();
+}
+
+// One part (submesh) of the model on show.
+export struct ModelPartItem {
+    index: int,
+    name: string,
+    mesh: string,       // "mesh 3" beside a name
+    shown: bool,
+    picked: bool,       // the user's choice
+}
+
+// The Inspect panel's Parts list (src/shell/shell_model_parts.cpp).
+export global ModelPartsView {
+    in property <string> title;         // "" with no parts to list
+    in property <[ModelPartItem]> parts;
+    in property <string> more;          // "" when every one is listed
+    in property <bool> any-shown;
+    in property <bool> any-picked;
+    callback toggled(int);              // a row of `parts`
+    callback hide-all();
+    callback reset();
+    callback show-more();
+}
+
+// One blend shape of the model on show.
+export struct ModelShapeItem {
+    name: string,
+    detail: string,     // "190 vertices · mesh 0"
+    percent: int,       // 0..100: what the 3D view draws
+}
+
+// The Inspect panel's Blend shapes list (src/shell/shell_model_shapes.cpp).
+export global ModelShapesView {
+    in property <string> title;         // "" for a model with none
+    in property <[ModelShapeItem]> shapes;
+    in property <string> more;          // "" when every one is listed
+    in property <bool> can-move;        // not in Game 1:1
+    in property <bool> any-moved;
+    callback moved(int, int);           // a row of `shapes`, percent
+    callback reset();
+    callback show-more();
+}
+
+// The animation strip's speed and sounds (src/shell/shell_model_play.cpp).
+export global ModelPlayView {
+    in property <string> speed-label: "1\u{00D7}";
+    in property <bool> has-sounds;      // the model has a sound script
+    in property <bool> sounds-on;
+    in property <int> volume: 50;
+    in property <string> note;          // "3 sounds in this clip"
+    callback speed-open(length, length);
+    callback sounds-toggled();
+    callback volume-moved(int);
+}
+
 export global VGlyph {
     out property <string> play: "\u{E768}";
     out property <string> pause: "\u{E769}";
@@ -313,92 +401,163 @@ component SectionHead inherits Rectangle {
 
 // ------------------------------------------------------------- model view --
 
+// The display modes in @ids, as one segmented group.
+component ModeGroup inherits Rectangle {
+    in property <[ControlItem]> controls;
+    in property <[int]> ids;
+    callback click(int);
+    height: 28px;
+    border-radius: Theme.radius;
+    border-width: 1px;
+    border-color: Theme.hairline;
+    width: modes.preferred-width;
+    modes := HorizontalLayout {
+        padding: 0;
+        for id in root.ids : ToolButton {
+            visible: root.controls[id].applies;
+            width: self.visible ? self.preferred-width : 0;
+            text: root.controls[id].label;
+            checked: root.controls[id].checked;
+            enabled: root.controls[id].enabled;
+            tip: "Display mode: " + root.controls[id].label;
+            clicked => { root.click(id); }
+        }
+    }
+}
+
+// Grid and Skeleton.
+component ViewToggles inherits HorizontalLayout {
+    in property <[ControlItem]> controls;
+    in property <bool> compact;
+    callback click(int);
+    spacing: 2px;
+    ToolButton {
+        glyph: VGlyph.grid;
+        text: root.compact ? "" : "Grid";
+        tip: root.controls[Ctl.mode-game].checked ? "Grid: not in Game 1:1" : "Grid";
+        visible: root.controls[Ctl.grid].applies;
+        checked: root.controls[Ctl.grid].checked;
+        enabled: root.controls[Ctl.grid].enabled;
+        clicked => { root.click(Ctl.grid); }
+    }
+    ToolButton {
+        glyph: VGlyph.skeleton;
+        text: root.compact ? "" : "Skeleton";
+        tip: root.controls[Ctl.mode-game].checked ? "Skeleton: not in Game 1:1" : "Skeleton";
+        visible: root.controls[Ctl.skeleton].applies;
+        checked: root.controls[Ctl.skeleton].checked;
+        enabled: root.controls[Ctl.skeleton].enabled;
+        clicked => { root.click(Ctl.skeleton); }
+    }
+}
+
+component ResetViewButton inherits ToolButton {
+    in property <bool> compact;
+    glyph: VGlyph.reset;
+    text: root.compact ? "" : "Reset view";
+    tip: "Reset the camera (double-click the view does the same)";
+}
+
 export component ModelToolbar inherits Rectangle {
     in property <[ControlItem]> controls;
+    // The view's width, set by the shell from the pane's own (never from this bar's: a loop).
+    in property <length> room: 1000px;
     callback click(int);
     // Narrow: Grid, Skeleton and Reset view show their glyphs only (with tooltips).
-    in property <bool> compact;
-    height: 40px;
+    property <bool> compact: root.room < 600px;
+    // Narrower: the buttons go on two or three lines, so none is cut off.
+    property <int> lines: root.room >= 440px ? 1 : root.room >= 250px ? 2 : 3;
+    height: 6px + root.lines * 34px;
     min-width: 0px;
     clip: true;
     background: Theme.panel;
     Rectangle { y: parent.height - 1px; height: 1px; background: Theme.hairline; }
-    HorizontalLayout {
+    if root.lines == 1 : HorizontalLayout {
         padding-left: 10px;
         padding-right: 10px;
         padding-top: 6px;
         padding-bottom: 6px;
         spacing: 2px;
-        // Display mode: one segmented group.
-        Rectangle {
-            border-radius: Theme.radius;
-            border-width: 1px;
-            border-color: Theme.hairline;
-            width: modes.preferred-width;
-            modes := HorizontalLayout {
-                padding: 0;
-                for id in [Ctl.mode-full, Ctl.mode-plain, Ctl.mode-wire, Ctl.mode-shader, Ctl.mode-game] : ToolButton {
-                    visible: root.controls[id].applies;
-                    width: self.visible ? self.preferred-width : 0;
-                    text: root.controls[id].label;
-                    checked: root.controls[id].checked;
-                    enabled: root.controls[id].enabled;
-                    tip: "Display mode: " + root.controls[id].label;
-                    clicked => { root.click(id); }
-                }
-            }
+        ModeGroup {
+            controls: root.controls;
+            ids: [Ctl.mode-full, Ctl.mode-plain, Ctl.mode-wire, Ctl.mode-shader, Ctl.mode-game];
+            click(id) => { root.click(id); }
         }
         ToolSep { }
-        ToolButton {
-            glyph: VGlyph.grid;
-            text: root.compact ? "" : "Grid";
-            tip: "Grid";
-            visible: root.controls[Ctl.grid].applies;
-            checked: root.controls[Ctl.grid].checked;
-            clicked => { root.click(Ctl.grid); }
+        ViewToggles { controls: root.controls; compact: root.compact; click(id) => { root.click(id); } }
+        // Why "Game 1:1" is greyed out, or just the space before the camera reset.
+        Text {
+            horizontal-stretch: 1;
+            min-width: 0px;
+            text: root.controls[Ctl.mode-game].applies ? root.controls[Ctl.mode-game].text : "";
+            color: Theme.muted;
+            font-size: Theme.small;
+            horizontal-alignment: right;
+            vertical-alignment: center;
+            overflow: elide;
         }
-        ToolButton {
-            glyph: VGlyph.skeleton;
-            text: root.compact ? "" : "Skeleton";
-            tip: "Skeleton";
-            visible: root.controls[Ctl.skeleton].applies;
-            checked: root.controls[Ctl.skeleton].checked;
-            enabled: root.controls[Ctl.skeleton].enabled;
-            clicked => { root.click(Ctl.skeleton); }
-        }
-        Rectangle { horizontal-stretch: 1; }
-        ToolButton {
-            glyph: VGlyph.reset;
-            text: root.compact ? "" : "Reset view";
-            tip: "Reset the camera (double-click the view does the same)";
-            clicked => { root.click(Ctl.view-reset); }
-        }
+        ResetViewButton { compact: root.compact; clicked => { root.click(Ctl.view-reset); } }
+    }
+    if root.lines > 1 : ModeGroup {
+        x: 8px;
+        y: 6px;
+        controls: root.controls;
+        ids: [Ctl.mode-full, Ctl.mode-plain, Ctl.mode-wire];
+        click(id) => { root.click(id); }
+    }
+    if root.lines > 1 : ModeGroup {
+        x: 8px;
+        y: 40px;
+        controls: root.controls;
+        ids: [Ctl.mode-shader, Ctl.mode-game];
+        click(id) => { root.click(id); }
+    }
+    if root.lines > 1 : HorizontalLayout {
+        x: root.lines == 2 ? root.room - self.width - 8px : 8px;
+        y: root.lines == 2 ? 40px : 74px;
+        width: self.preferred-width;
+        height: 28px;
+        spacing: 2px;
+        ViewToggles { controls: root.controls; compact: true; click(id) => { root.click(id); } }
+        ResetViewButton { compact: true; clicked => { root.click(Ctl.view-reset); } }
     }
 }
 
+// The play bar under a model. One line, or two in a narrow view: the clip and the speed, then
+// play and the playhead.
 export component AnimationStrip inherits Rectangle {
     in property <[ControlItem]> controls;
+    // The view's width, set by the shell from the pane's own (never from this bar's: a loop).
+    in property <length> room: 1000px;
     callback click(int);
     callback set(int, int, bool);
     callback choice-open(int, length, length);
-    height: 44px;
+    property <bool> volume-on: ModelPlayView.has-sounds && ModelPlayView.sounds-on;
+    property <length> speed-w: 76px + (ModelPlayView.has-sounds ? 36px : 0px);   // with the sound button
+    property <bool> two: root.room < 506px + root.speed-w + (root.volume-on ? 88px : 0px);
+    property <bool> volume-shown: root.volume-on && root.room >= 300px;
+    property <bool> note-shown: root.volume-on && !root.two && root.room >= 846px;
+    property <length> right-w: root.speed-w + (root.volume-shown ? 88px : 0px) + (root.note-shown ? 140px : 0px);
+    height: root.two ? 78px : 44px;
     min-width: 0px;
     clip: true;
     background: Theme.panel;
     Rectangle { y: 0; height: 1px; background: Theme.hairline; }
+    ChoiceButton {
+        x: 10px;
+        y: 8px;
+        width: root.two ? max(40px, root.room - 30px - root.right-w) : 220px;
+        text: root.controls[Ctl.anim-clip].text;
+        enabled: root.controls[Ctl.anim-clip].enabled;
+        tip: "Clip or pose";
+        open(x, y) => { root.choice-open(Ctl.anim-clip, x, y); }
+    }
     HorizontalLayout {
-        padding-left: 10px;
-        padding-right: 12px;
-        padding-top: 8px;
-        padding-bottom: 8px;
+        x: root.two ? 10px : 238px;
+        y: root.two ? 42px : 8px;
+        width: root.two ? root.room - 22px : root.room - 258px - root.right-w;
+        height: 28px;
         spacing: 8px;
-        ChoiceButton {
-            width: 220px;
-            text: root.controls[Ctl.anim-clip].text;
-            enabled: root.controls[Ctl.anim-clip].enabled;
-            tip: "Clip or pose";
-            open(x, y) => { root.choice-open(Ctl.anim-clip, x, y); }
-        }
         ToolButton {
             glyph: root.controls[Ctl.anim-play].checked ? VGlyph.pause : VGlyph.play;
             tip: root.controls[Ctl.anim-play].checked ? "Pause" : "Play";
@@ -406,16 +565,19 @@ export component AnimationStrip inherits Rectangle {
             enabled: root.controls[Ctl.anim-play].enabled;
             clicked => { root.click(Ctl.anim-play); }
         }
-        Slider {
+        Rectangle {
             horizontal-stretch: 1;
-            y: 3px;
-            value: root.controls[Ctl.anim-seek].value;
-            max: root.controls[Ctl.anim-seek].max;
-            enabled: root.controls[Ctl.anim-seek].enabled;
-            tip: "Playhead";
-            moved(v, f) => { root.set(Ctl.anim-seek, v, f); }
+            Slider {
+                y: 3px;   // the middle of the line
+                width: parent.width;
+                value: root.controls[Ctl.anim-seek].value;
+                max: root.controls[Ctl.anim-seek].max;
+                enabled: root.controls[Ctl.anim-seek].enabled;
+                tip: "Playhead";
+                moved(v, f) => { root.set(Ctl.anim-seek, v, f); }
+            }
         }
-        Text {
+        if root.room >= 250px : Text {
             width: 104px;
             text: root.controls[Ctl.anim-time].text;
             color: Theme.muted;
@@ -425,6 +587,68 @@ export component AnimationStrip inherits Rectangle {
             vertical-alignment: center;
         }
     }
+    HorizontalLayout {
+        x: root.room - 12px - root.right-w;
+        y: 8px;
+        width: root.right-w;
+        height: 28px;
+        spacing: 8px;
+        ChoiceButton {
+            width: 76px;
+            text: ModelPlayView.speed-label;
+            tip: "Playback speed";
+            open(x, y) => { ModelPlayView.speed-open(x, y); }
+        }
+        if ModelPlayView.has-sounds : ToolButton {
+            glyph: ModelPlayView.sounds-on ? VGlyph.volume : VGlyph.mute;
+            tip: ModelPlayView.sounds-on ? "Turn the clip's sounds off" : "Play the clip's sounds";
+            checked: ModelPlayView.sounds-on;
+            clicked => { ModelPlayView.sounds-toggled(); }
+        }
+        if root.volume-shown : Rectangle {
+            width: 80px;
+            Slider {
+                y: 3px;
+                width: parent.width;
+                value: ModelPlayView.volume;
+                tip: "Sound volume";
+                moved(v, f) => { ModelPlayView.volume-moved(v); }
+            }
+        }
+        if root.note-shown : Text {
+            width: 132px;
+            text: ModelPlayView.note;
+            color: Theme.muted;
+            font-size: Theme.small;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+    }
+}
+
+// A quiet "Vertices   12,345" line.
+component FactLine inherits HorizontalLayout {
+    in property <string> label;
+    in property <string> value;
+    height: 18px;
+    spacing: 8px;
+    accessible-role: text;
+    accessible-label: root.label + ": " + root.value;
+    Text { width: 72px; text: root.label; color: Theme.muted; font-size: Theme.small; vertical-alignment: center; }
+    Text { horizontal-stretch: 1; text: root.value; color: Theme.text; font-size: Theme.small; vertical-alignment: center; overflow: elide; }
+}
+
+// How many nodes of one kind, with the colour they are drawn in.
+component NodeLine inherits HorizontalLayout {
+    in property <color> tone;
+    in property <string> text;
+    height: 18px;
+    spacing: 8px;
+    Rectangle {
+        width: 8px;
+        Rectangle { width: 8px; height: 8px; border-radius: 4px; background: root.tone; }
+    }
+    Text { horizontal-stretch: 1; text: root.text; color: Theme.muted; font-size: Theme.small; vertical-alignment: center; overflow: elide; }
 }
 
 // One toggle row of the Inspect panel.
@@ -437,11 +661,72 @@ component InspectToggle inherits ToolButton {
     height: self.visible ? 28px : 0;
 }
 
+// One part with its box. A part the clip hides is listed too, without a tick.
+component PartRow inherits Rectangle {
+    in property <ModelPartItem> part;
+    callback toggled;
+    height: 24px;
+    border-radius: Theme.radius;
+    background: touch.has-hover ? Theme.hover : transparent;
+    accessible-role: checkbox;
+    accessible-label: root.part.name + (root.part.mesh != "" ? ", " + root.part.mesh : "");
+    accessible-checked: root.part.shown;
+    accessible-action-default => { root.toggled(); }
+    touch := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.toggled(); }
+    }
+    HorizontalLayout {
+        padding-left: 6px;
+        padding-right: 6px;
+        spacing: 8px;
+        Rectangle {
+            width: 14px;
+            Rectangle {
+                y: (parent.height - self.height) / 2;
+                height: 14px;
+                border-radius: 3px;
+                border-width: 1px;
+                border-color: root.part.shown ? Theme.accent : Theme.muted;
+                background: root.part.shown ? Theme.accent : Theme.bg;
+                if root.part.shown : Text {
+                    text: "\u{E73E}";
+                    font-family: Theme.icons;
+                    font-size: 9px;
+                    color: Theme.bg;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+            }
+        }
+        Text { horizontal-stretch: 1; text: root.part.name; color: root.part.shown ? Theme.text : Theme.muted; font-size: Theme.small; vertical-alignment: center; overflow: elide; }
+        Text { text: root.part.picked ? "your choice" : root.part.mesh; color: Theme.muted; font-size: 11px; vertical-alignment: center; }
+    }
+}
+
+// One blend shape: its name and reach, and a slider to try it.
+component ShapeRow inherits VerticalLayout {
+    in property <ModelShapeItem> shape;
+    in property <bool> can-move;
+    callback moved(int);
+    HorizontalLayout {
+        height: 18px;
+        spacing: 8px;
+        Text { horizontal-stretch: 1; text: root.shape.name; color: Theme.text; font-size: Theme.small; vertical-alignment: center; overflow: elide; }
+        Text { text: root.shape.detail; color: Theme.muted; font-size: 11px; vertical-alignment: center; }
+    }
+    if root.can-move : Slider {
+        value: root.shape.percent;
+        tip: root.shape.name;
+        moved(v, f) => { root.moved(v); }
+    }
+}
+
 export component InspectPanel inherits Rectangle {
     in property <[ControlItem]> controls;
     // The colour-by legend; empty while the view shows shading.
     in property <[LegendRow]> legend;
-    in-out property <[bool]> open: [true, true, true, true, true, true];
+    in-out property <[bool]> open: [true, true, true, true, true, true, true, true];
     callback click(int);
     callback set(int, int, bool);
     callback choice-open(int, length, length);
@@ -480,6 +765,124 @@ export component InspectPanel inherits Rectangle {
                 HorizontalLayout {
                     alignment: start;
                     InspectToggle { item: root.controls[Ctl.lod-side]; clicked => { root.click(Ctl.lod-side); } }
+                }
+                // What is drawn now. The files store triangles only, so a face is a triangle.
+                if ModelFactsView.vertices != "" : VerticalLayout {
+                    FactLine { label: "Vertices"; value: ModelFactsView.vertices; }
+                    FactLine { label: "Faces"; value: ModelFactsView.triangles + " (all triangles)"; }
+                    FactLine { label: "UV sets"; value: ModelFactsView.uv-sets; }
+                }
+                // The parts, each with a box to show or hide it.
+                if ModelPartsView.title != "" : Text {
+                    text: ModelPartsView.title;
+                    color: Theme.muted;
+                    font-size: Theme.small;
+                    wrap: word-wrap;
+                }
+                if ModelPartsView.title != "" : HorizontalLayout {
+                    alignment: start;
+                    spacing: 4px;
+                    ToolButton {
+                        text: "Hide all";
+                        enabled: ModelPartsView.any-shown;
+                        clicked => { ModelPartsView.hide-all(); }
+                    }
+                    ToolButton {
+                        text: "Reset parts";
+                        enabled: ModelPartsView.any-picked;
+                        clicked => { ModelPartsView.reset(); }
+                    }
+                }
+                if ModelPartsView.title != "" : VerticalLayout {
+                    for p[i] in ModelPartsView.parts : PartRow { part: p; toggled => { ModelPartsView.toggled(i); } }
+                }
+                if ModelPartsView.title != "" && ModelPartsView.more != "" : HorizontalLayout {
+                    alignment: start;
+                    ToolButton { text: ModelPartsView.more; clicked => { ModelPartsView.show-more(); } }
+                }
+                if ModelFactsView.distance != "" : FactLine { label: "Camera"; value: ModelFactsView.distance; }
+            }
+            // The file's own blend shapes, each with a slider
+            if ModelShapesView.title != "" : SectionHead { title: "Blend shapes"; open: root.open[7]; toggled => { root.open[7] = !root.open[7]; } }
+            if ModelShapesView.title != "" && root.open[7] : VerticalLayout {
+                padding-left: 14px;
+                padding-right: 12px;
+                padding-bottom: 8px;
+                spacing: 4px;
+                Text {
+                    text: ModelShapesView.title;
+                    color: Theme.muted;
+                    font-size: Theme.small;
+                    wrap: word-wrap;
+                }
+                if ModelShapesView.can-move : HorizontalLayout {
+                    alignment: start;
+                    ToolButton {
+                        text: "Reset shapes";
+                        enabled: ModelShapesView.any-moved;
+                        clicked => { ModelShapesView.reset(); }
+                    }
+                }
+                for s[i] in ModelShapesView.shapes : ShapeRow {
+                    shape: s;
+                    can-move: ModelShapesView.can-move;
+                    moved(v) => { ModelShapesView.moved(i, v); }
+                }
+                if ModelShapesView.more != "" : HorizontalLayout {
+                    alignment: start;
+                    ToolButton { text: ModelShapesView.more; clicked => { ModelShapesView.show-more(); } }
+                }
+            }
+            // Skeleton: its nodes by kind, and who else uses it
+            if ModelFactsView.has-rig : SectionHead { title: "Skeleton"; open: root.open[6]; toggled => { root.open[6] = !root.open[6]; } }
+            if ModelFactsView.has-rig && root.open[6] : VerticalLayout {
+                padding-left: 14px;
+                padding-right: 12px;
+                padding-bottom: 8px;
+                spacing: 2px;
+                // The colours the 3D view draws them in (src/render/skeleton.cpp).
+                NodeLine { tone: #33ff59; text: ModelFactsView.bones; }
+                NodeLine { tone: #ff9e2e; text: ModelFactsView.attach; }
+                if ModelFactsView.has-helpers : NodeLine { tone: #99a3b3; text: ModelFactsView.helpers; }
+                HorizontalLayout {
+                    alignment: start;
+                    spacing: 4px;
+                    InspectToggle { item: root.controls[Ctl.skeleton]; text: "Show skeleton"; clicked => { root.click(Ctl.skeleton); } }
+                    if ModelFactsView.has-helpers : ToolButton {
+                        text: "Show helpers";
+                        tip: "Also draw the nodes that are neither a bone nor an attach point";
+                        checked: ModelFactsView.helpers-shown;
+                        clicked => { ModelFactsView.helpers-toggled(); }
+                    }
+                }
+                Text {
+                    text: ModelFactsView.share-title;
+                    color: Theme.muted;
+                    font-size: Theme.small;
+                    wrap: word-wrap;
+                }
+                for s[i] in ModelFactsView.shares : Rectangle {
+                    height: 24px;
+                    border-radius: Theme.radius;
+                    background: st.has-hover ? Theme.hover : transparent;
+                    accessible-role: button;
+                    accessible-label: "Open " + s.name + ", " + s.kind + ", base " + s.id;
+                    accessible-action-default => { ModelFactsView.share-opened(i); }
+                    st := TouchArea {
+                        mouse-cursor: pointer;
+                        clicked => { ModelFactsView.share-opened(i); }
+                    }
+                    HorizontalLayout {
+                        padding-left: 6px;
+                        padding-right: 6px;
+                        spacing: 8px;
+                        Text { horizontal-stretch: 1; text: s.name; color: Theme.text; font-size: Theme.small; vertical-alignment: center; overflow: elide; }
+                        Text { text: s.holder ? "skeleton file  " + s.id : s.id; color: Theme.muted; font-size: 11px; vertical-alignment: center; }
+                    }
+                }
+                if ModelFactsView.share-more != "" : HorizontalLayout {
+                    alignment: start;
+                    ToolButton { text: ModelFactsView.share-more; clicked => { ModelFactsView.more-shares(); } }
                 }
             }
             // Textures & Materials
@@ -582,6 +985,36 @@ export component InspectPanel inherits Rectangle {
                         moved(v, f) => { root.set(Ctl.light-angle, v, f); }
                     }
                 }
+                // The game's own light, turned: Game 1:1 and Shader.
+                for id[i] in [Ctl.rig-turn, Ctl.rig-height] : Field {
+                    label: root.controls[id].label;
+                    Slider {
+                        horizontal-stretch: 1;
+                        y: 3px;
+                        value: root.controls[id].value;
+                        max: root.controls[id].max;
+                        enabled: root.controls[id].enabled;
+                        tip: i == 0 ? "Turn the light around the model, in Game 1:1 and Shader" : "Raise or lower the light, in Game 1:1 and Shader";
+                        moved(v, f) => { root.set(id, v, f); }
+                    }
+                    Text {
+                        width: 40px;
+                        text: root.controls[id].text;
+                        color: Theme.muted;
+                        font-size: Theme.small;
+                        horizontal-alignment: right;
+                        vertical-alignment: center;
+                    }
+                }
+                HorizontalLayout {
+                    alignment: start;
+                    ToolButton {
+                        text: root.controls[Ctl.rig-reset].label;
+                        tip: "Back to the game's own light";
+                        enabled: root.controls[Ctl.rig-reset].enabled;
+                        clicked => { root.click(Ctl.rig-reset); }
+                    }
+                }
             }
             // Transform
             SectionHead { title: "Transform"; open: root.open[4]; toggled => { root.open[4] = !root.open[4]; } }
@@ -613,7 +1046,8 @@ export component InspectPanel inherits Rectangle {
                     single-line: false;
                 }
             }
-            // Debug view: colour by submesh, material or UV island, and what each colour is.
+            // Debug view: colour by submesh, material or UV island, or the normals, what each
+            // colour is, and the Shader view's alpha cutoff.
             SectionHead { title: "Debug view"; open: root.open[5]; toggled => { root.open[5] = !root.open[5]; } }
             if root.open[5] : VerticalLayout {
                 padding-left: 14px;
@@ -627,9 +1061,37 @@ export component InspectPanel inherits Rectangle {
                         horizontal-stretch: 1;
                         text: root.controls[Ctl.color-by].text;
                         enabled: root.controls[Ctl.color-by].enabled;
-                        tip: "Colour each submesh, material or UV island in its own colour";
+                        tip: "Colour each submesh, material or UV island in its own colour, or show the normals";
                         open(x, y) => { root.choice-open(Ctl.color-by, x, y); }
                     }
+                }
+                Field {
+                    label: "Alpha cutoff";
+                    visible: root.controls[Ctl.alpha-cutoff].applies;
+                    Slider {
+                        horizontal-stretch: 1;
+                        y: 3px;
+                        value: root.controls[Ctl.alpha-cutoff].value;
+                        max: root.controls[Ctl.alpha-cutoff].max;
+                        enabled: root.controls[Ctl.alpha-cutoff].enabled;
+                        tip: "One cutoff for every see-through material, in this view only";
+                        moved(v, f) => { root.set(Ctl.alpha-cutoff, v, f); }
+                    }
+                    ToolButton {
+                        text: "Reset";
+                        tip: "Back to the material's own cutoff";
+                        enabled: root.controls[Ctl.alpha-cutoff-reset].enabled;
+                        clicked => { root.click(Ctl.alpha-cutoff-reset); }
+                    }
+                }
+                // Its value, or why it is greyed out.
+                if root.controls[Ctl.alpha-cutoff].applies : Text {
+                    height: 18px;
+                    text: root.controls[Ctl.alpha-cutoff].text;
+                    color: Theme.muted;
+                    font-size: Theme.small;
+                    horizontal-alignment: right;
+                    overflow: elide;
                 }
                 for row in root.legend : HorizontalLayout {
                     height: 20px;
@@ -729,6 +1191,37 @@ export component ImageToolbar inherits Rectangle {
 
 // --------------------------------------------------------- audio and video --
 
+// The seek slider and the time.
+component SeekRow inherits Rectangle {
+    in property <ControlItem> position;
+    in property <string> time;
+    in property <bool> narrow;
+    callback moved(int, bool);
+    HorizontalLayout {
+        spacing: 4px;
+        Slider {
+            horizontal-stretch: 1;
+            y: 3px;
+            visible: root.position.applies;
+            value: root.position.value;
+            max: root.position.max;
+            enabled: root.position.enabled;
+            tip: "Position";
+            moved(v, f) => { root.moved(v, f); }
+        }
+        Text {
+            text: root.time;
+            color: Theme.muted;
+            font-size: Theme.small;
+            font-family: "Consolas";
+            // Narrow: "0:05 / 0:56" without the frame count.
+            max-width: root.narrow ? 84px : 1000px;
+            overflow: clip;
+            vertical-alignment: center;
+        }
+    }
+}
+
 export component MediaBar inherits Rectangle {
     in property <[ControlItem]> controls;
     in property <bool> video;
@@ -739,17 +1232,28 @@ export component MediaBar inherits Rectangle {
     property <int> stop: root.video ? Ctl.video-stop : Ctl.audio-stop;
     property <int> seek: root.video ? Ctl.video-seek : Ctl.audio-seek;
     property <int> time: root.video ? Ctl.video-time : Ctl.audio-time;
-    height: 44px;
+    // Too narrow for everything: the seek bar keeps its place, the volume bar and the long texts go.
+    property <bool> narrow: root.video && root.width < 620px;
+    // Both menus and little room, or very little room: the seek slider and the time take a row of their own.
+    property <bool> two-rows: root.video && (root.width < 340px || (root.width < 540px
+        && root.controls[Ctl.video-track].applies && root.controls[Ctl.video-clip].applies));
+    property <bool> tight: root.video && root.width < 220px;
+    height: root.two-rows ? 78px : 44px;
     min-width: 0px;
     clip: true;
     background: Theme.panel;
     Rectangle { y: parent.height - 1px; height: 1px; background: Theme.hairline; }
     HorizontalLayout {
-        padding-left: 10px;
-        padding-right: 12px;
+        // Placed by hand: `narrow` reads the width, which must not depend on this row.
+        x: 0px;
+        y: 0px;
+        width: root.width;
+        height: 44px;
+        padding-left: root.tight ? 4px : 10px;
+        padding-right: root.tight ? 0px : 12px;
         padding-top: 8px;
         padding-bottom: 8px;
-        spacing: 4px;
+        spacing: root.tight ? 0px : 4px;
         ToolButton { glyph: root.controls[root.play].text == "" ? VGlyph.play : ""; text: root.controls[root.play].text; tip: "Play or pause"; clicked => { root.click(root.play); } }
         ToolButton { glyph: VGlyph.stop; tip: "Stop"; visible: root.controls[root.stop].applies; clicked => { root.click(root.stop); } }
         if !root.video && root.controls[Ctl.audio-sound].applies : ChoiceButton {
@@ -765,44 +1269,45 @@ export component MediaBar inherits Rectangle {
             checked: root.controls[Ctl.video-mute].checked;
             clicked => { root.click(Ctl.video-mute); }
         }
-        if root.video && root.controls[Ctl.video-volume].applies : Slider {
+        if root.video && !root.narrow && root.controls[Ctl.video-volume].applies : Slider {
             width: 80px;
-            y: 3px;
+            y: 11px;
             value: root.controls[Ctl.video-volume].value;
             max: root.controls[Ctl.video-volume].max;
             tip: "Volume";
             moved(v, f) => { root.set(Ctl.video-volume, v, f); }
         }
-        if root.video : ToolButton { glyph: VGlyph.subtitles; tip: "Subtitles"; checked: root.controls[Ctl.video-subs].checked; clicked => { root.click(Ctl.video-subs); } }
+        // Its text says why it is greyed out ("No subtitles"); none when there is nothing to say.
+        if root.video : ToolButton { glyph: VGlyph.subtitles; text: root.narrow ? "" : root.controls[Ctl.video-subs].text; tip: root.controls[Ctl.video-subs].text == "" ? "Subtitles" : root.controls[Ctl.video-subs].text; enabled: root.controls[Ctl.video-subs].enabled; checked: root.controls[Ctl.video-subs].checked; clicked => { root.click(Ctl.video-subs); } }
         if root.video && root.controls[Ctl.video-track].applies : ChoiceButton {
-            width: 170px;
+            width: root.narrow ? 96px : 170px;
             text: root.controls[Ctl.video-track].text;
             tip: "Audio track";
             open(x, y) => { root.choice-open(Ctl.video-track, x, y); }
         }
         if root.video && root.controls[Ctl.video-clip].applies : ChoiceButton {
-            width: 150px;
+            width: root.narrow ? 96px : 150px;
             text: root.controls[Ctl.video-clip].text;
             tip: "Clip";
             open(x, y) => { root.choice-open(Ctl.video-clip, x, y); }
         }
-        Slider {
+        if !root.two-rows : SeekRow {
             horizontal-stretch: 1;
-            y: 3px;
-            visible: root.controls[root.seek].applies;
-            value: root.controls[root.seek].value;
-            max: root.controls[root.seek].max;
-            enabled: root.controls[root.seek].enabled;
-            tip: "Position";
+            position: root.controls[root.seek];
+            time: root.controls[root.time].text;
+            narrow: root.narrow;
             moved(v, f) => { root.set(root.seek, v, f); }
         }
-        Text {
-            text: root.controls[root.time].text;
-            color: Theme.muted;
-            font-size: Theme.small;
-            font-family: "Consolas";
-            vertical-alignment: center;
-        }
+    }
+    if root.two-rows : SeekRow {
+        x: 10px;
+        y: 42px;
+        width: root.width - 22px;
+        height: 28px;
+        position: root.controls[root.seek];
+        time: root.controls[root.time].text;
+        narrow: true;
+        moved(v, f) => { root.set(root.seek, v, f); }
     }
 }
 
@@ -886,6 +1391,7 @@ export component InfoInspector inherits Rectangle {
     callback toggle(int);
     callback copy(int);
     callback copy-all;
+    callback open-file(int);
     VerticalLayout {
         HorizontalLayout {
             padding-left: 12px;
@@ -932,6 +1438,15 @@ export component InfoInspector inherits Rectangle {
                                 color: r.key == "" ? Theme.muted : Theme.text;
                                 font-size: Theme.small;
                                 font-family: r.key == "" ? "Consolas" : Theme.font;
+                            }
+                            if r.file != 0 : VerticalLayout {
+                                alignment: start;
+                                ToolButton {
+                                    glyph: VGlyph.open;
+                                    tip: "Open file " + r.file;
+                                    height: 20px;
+                                    clicked => { root.open-file(r.file); }
+                                }
                             }
                         }
                     }

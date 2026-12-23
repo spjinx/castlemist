@@ -215,3 +215,27 @@ target_include_directories(ext_imgui PUBLIC "${_imgui_root}" "${_imgui_root}/bac
 target_link_libraries(ext_imgui PUBLIC d3d11 d3dcompiler imm32)
 set_target_properties(ext_imgui PROPERTIES POSITION_INDEPENDENT_CODE ON)
 add_library(ext::imgui ALIAS ext_imgui)
+
+# ------------------------------------------------------------ licence texts --
+#
+# These libraries are built into the program, so their licences go in the
+# release beside it (bin/licenses/<name>/).
+
+foreach(_l
+        "libjpeg-turbo-3.2.0/LICENSE.md" "libjpeg-turbo-3.2.0/README.ijg"
+        "libwebp-1.6.0/COPYING" "libwebp-1.6.0/PATENTS"
+        "imgui-1.91.8/LICENSE.txt" "nlohmann-json/LICENSE.MIT" "glm-1.0.3/copying.txt"
+        "stb-master/LICENSE" "dr_libs-master/LICENSE"
+        "bx/LICENSE" "bimg/LICENSE" "bgfx/LICENSE")
+    if (EXISTS "${_ext}/${_l}")
+        string(REGEX REPLACE "(-[0-9.]+|-master)?/" "/" _to "${_l}")
+        configure_file("${_ext}/${_l}" "${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/licenses/${_to}" COPYONLY)
+    else()
+        message(WARNING "No licence text at ${_ext}/${_l}; the release needs it.")
+    endif()
+endforeach()
+# xatlas keeps its licences in the comments that open its header.
+file(READ "${_xatlas_root}/xatlas.h" _l LIMIT 8192)
+string(FIND "${_l}" "#pragma once" _end)
+string(SUBSTRING "${_l}" 0 ${_end} _l)
+file(WRITE "${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/licenses/xatlas/LICENSE" "${_l}")

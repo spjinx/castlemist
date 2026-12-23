@@ -1,16 +1,24 @@
 #include "castlemist/format/content_map.h"
 
 #include "castlemist/core/write_atomic.h"
+#include "castlemist/format/content_names.h"
+#include "castlemist/format/content_objects.h"
 #include "castlemist/format/content_schema.h"
 
 #include <algorithm>
 #include <array>
+#include <atomic>
+#include <mutex>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
+#include <optional>
+#include <fstream>
 #include <span>
 #include <string>
+#include <string_view>
 #include <unordered_map>
+#include <unordered_set>
 
 #include "castlemist/native/cmp_decompress_method0.hpp"
 
@@ -27,10 +35,10 @@ const std::string g_empty_name;
 std::unordered_map<uint64_t, uint32_t> g_base_id;
 
 // fileId -> the codename slug of a content object that references it as an asset
-// (see is_content_slug() below). Lets a browser show a real name next to an
-// otherwise-bare fileId. Session-only, like g_base_id: rebuilt by build(), not
-// part of the on-disk cache, and last-object-wins when more than one content
-// object shares an asset (icons in particular are widely reused).
+// (see object_code_names() below). Lets a browser show a real name next to an
+// otherwise-bare fileId. Part of the disk cache. When several objects share an asset
+// (icons in particular are widely reused), one of the folder most of them are in: see
+// publish_file_names().
 std::unordered_map<uint32_t, std::string> g_fileid_name;
 
 constexpr size_t kMaxRefsPerObject = 16;
@@ -39,9 +47,13 @@ constexpr size_t kMaxRefsPerObject = 16;
 // g_item_links on first use and dropped whenever those change.
 std::unordered_map<uint32_t, std::vector<ContentRef>> g_users;
 std::unordered_map<uint64_t, std::vector<ContentRef>> g_granters;
-bool g_reverse_built = false;
+// Readers on several threads may ask at once (a window gathers armor sets while a worker
+// resolves a link): the index is filled under the lock, and the flag is set only after it.
+std::mutex g_reverse_mutex;
+std::atomic<bool> g_reverse_built{false};
 
 void invalidate_reverse() {
+    std::lock_guard<std::mutex> lock(g_reverse_mutex);
     g_users.clear();
     g_granters.clear();
     g_reverse_built = false;
@@ -64,11 +76,34 @@ struct PendingObject {
 };
 std::vector<PendingObject> g_pending;
 
+// Folder name codes the shipped name table names in this archive, from the root pack's
+// namespace table: publish_file_names() prefers these. Only while a build runs.
+std::unordered_set<std::string> g_named_folders;
+
+// The root pack's type and namespace tables: they say where each type keeps its name and
+// which folder code an object's name must start with. Only while a build runs.
+std::optional<cschema::ContentMetadata> g_root_tables;
+
 // item dataId -> the appearance content it grants, in field order (see
 // item_links()). Part of the disk cache.
 std::unordered_map<uint32_t, std::vector<ContentLink>> g_item_links;
 std::unordered_map<uint32_t, uint64_t> g_skin_tokens;  // skin dataId -> appearance token
-constexpr size_t kMaxLinksPerItem = 64;
+std::unordered_map<uint32_t, SkinFacts> g_skin_facts;  // skin dataId -> what it is. Part of the disk cache.
+constexpr size_t kMaxLinksPerItem = 1024;  // the largest box of the live game grants 108 skins
+
+// Armor skins (see ArmorSkinFacts), the type-317 lists and the achievements that lead to
+// armor skins. All part of the disk cache. A skin's default dyes are pointers to colour
+// objects and a list's entries pointers to skins, so both wait for finalize().
+constexpr uint32_t CONTENT_TYPE_ACHIEVEMENT = 0;
+constexpr uint32_t CONTENT_TYPE_SKIN_SIBLINGS = 378;  // the same piece in each weight (skin +120)
+constexpr uint32_t CONTENT_TYPE_REF_LIST = 317;       // headerless: its type is only in the pack index
+constexpr size_t kMinListSkins = 3;
+constexpr unsigned kAchievementDepth = 4;
+std::unordered_map<uint32_t, ArmorSkinFacts> g_armor;
+std::vector<ArmorSkinFacts> g_armor_sorted;  // by skin id; rebuilt by sort_armor()
+std::vector<SkinList> g_skin_lists;
+std::vector<AchievementSkins> g_achievement_skins;
+std::vector<uint32_t> g_outfit_skins;  // sorted armor skin ids that outfits point at
 
 // Object graph behind item_links(). Items and containers point at other objects
 // through localOffsets (the dword is an object offset in the same pack) or
@@ -113,8 +148,61 @@ struct PendingPalette {
     std::array<uint8_t, 3> base;
     std::vector<PaletteRef> entries;
 };
+struct PendingDyes {  // a skin's pointers: its four default dyes and its sibling record
+    uint32_t skin, pack;
+    std::array<PaletteRef, 4> refs;
+    std::array<bool, 4> set;
+    PaletteRef sibling;
+    bool has_sibling;
+};
+std::unordered_map<uint64_t, uint32_t> g_sibling_uid_at;  // key(pack ordinal, offset) of a type-378 object, until finalize
+struct PendingList {
+    std::array<uint8_t, 16> guid;
+    uint32_t pack;
+    std::vector<PaletteRef> entries;
+};
+std::vector<PendingDyes> g_pending_dyes;
+std::vector<PendingList> g_pending_lists;
 std::unordered_map<uint64_t, PaletteColor> g_colors_at;  // key(pack ordinal, offset), until finalize
 std::vector<PendingPalette> g_pending_palettes;
+// The same colours' u32 material indices, one per shift: colours store them in different orders.
+std::unordered_map<uint64_t, std::vector<uint32_t>> g_color_materials;
+
+// Back items (skin type +128 == 2): in the appearance block +136 points at, four pointers to colour objects follow
+// the u64 token (0 = the channel takes no dye), then four u32 material indices. Measured 2026-12-21 over all 458 back
+// skins of a live Gw2.dat: 164 have dyes. (Armor's block holds other things where the materials are.)
+struct PendingBack {
+    uint32_t id, pack;
+    struct Dye { uint32_t slot, material; PaletteRef color; };
+    std::vector<Dye> dyes;
+};
+std::vector<PendingBack> g_pending_backs;
+std::unordered_map<uint32_t, std::vector<BackDye>> g_back_dyes;  // skin dataId -> its own dyes. Part of the disk cache.
+// A back skin's model variants: a local pointer at +56 of the skin and a count at +64, to 32-byte entries of race,
+// sex and a fileRefs index at +8. Measured 2026-12-22 (docs/research/gw2-armor-skins-and-dyes.md, "Back items").
+constexpr uint32_t kMaxBackModels = 64;
+struct PendingBackModels {
+    uint32_t id;
+    std::vector<BackModel> models;  // file = fileRefs index until finalize()
+};
+std::vector<PendingBackModels> g_pending_back_models;
+std::unordered_map<uint32_t, std::vector<BackModel>> g_back_models;  // skin dataId -> models. Part of the disk cache.
+// Outfits (type 51): +72 points at an array inside the record, +80 counts it; each entry is a pointer to an armor
+// skin (type 66). Read 2026-12-22: all 139 records, 138 of them with skins. The skins' appearance block has the four
+// dye pointers where a back item's has them; the material is the race's piece's (composite dyeFlags, 2 bits a channel).
+struct PendingOutfit {
+    uint32_t id, pack;
+    std::vector<PaletteRef> skins;
+};
+struct PendingSkinDyes {
+    uint32_t pack;
+    std::array<std::optional<PaletteRef>, 4> colors;
+};
+constexpr uint32_t kMaxOutfitSkins = 16;
+std::vector<PendingOutfit> g_pending_outfits;
+std::unordered_map<uint32_t, PendingSkinDyes> g_pending_skin_dyes;       // armor skins, until finalize
+std::unordered_map<uint32_t, std::vector<uint32_t>> g_outfits;           // outfit -> skins. Part of the disk cache.
+std::unordered_map<uint32_t, std::vector<SkinDye>> g_outfit_dyes;        // skin -> its dyes. Part of the disk cache.
 std::unordered_map<uint32_t, Palette> g_palettes;  // palette dataId -> palette. Part of the disk cache.
 std::string g_revision;  // the archive revision the map was built from (R20 #9); part of the disk cache.
 std::vector<Edge> g_edges;
@@ -128,24 +216,16 @@ bool is_graph_node(uint32_t type) {
     return type == CONTENT_TYPE_ITEM || type == CONTENT_TYPE_CONTAINER || is_appearance(type);
 }
 
-// True for an ArenaNet content identifier slug, e.g. "vl8Av.4gynM": two short
-// base64-ish groups joined by a dot. Mirrors content_types.h's is_content_slug()
-// (extract layer) -- duplicated rather than shared because `format` sits below
-// `extract` in the dependency graph (see docs/architecture.md) and this predicate
-// is cheap enough that copying it beats introducing a layering exception.
-bool looks_like_content_slug(const std::string& s) {
-    size_t dot = s.find('.');
-    if (dot == std::string::npos || dot < 3 || dot > 8) return false;
-    if (s.size() - dot - 1 < 3 || s.size() - dot - 1 > 8) return false;
-    if (s.find(' ') != std::string::npos) return false;
-    for (size_t i = 0; i < s.size(); ++i) {
-        if (i == dot) continue;
-        unsigned char c = static_cast<unsigned char>(s[i]);
-        bool ok = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
-                  c == '+' || c == '/' || c == '-' || c == '_';
-        if (!ok) return false;
-    }
-    return true;
+void sort_armor() {
+    g_armor_sorted.clear();
+    g_armor_sorted.reserve(g_armor.size());
+    for (const auto& [id, f] : g_armor) g_armor_sorted.push_back(f);
+    std::sort(g_armor_sorted.begin(), g_armor_sorted.end(),
+              [](const ArmorSkinFacts& a, const ArmorSkinFacts& b) { return a.skin_id < b.skin_id; });
+    std::sort(g_skin_lists.begin(), g_skin_lists.end(),
+              [](const SkinList& a, const SkinList& b) { return a.guid < b.guid; });
+    std::sort(g_achievement_skins.begin(), g_achievement_skins.end(),
+              [](const AchievementSkins& a, const AchievementSkins& b) { return a.achievement < b.achievement; });
 }
 
 inline uint64_t key(uint32_t type, uint32_t id) { return (static_cast<uint64_t>(type) << 32) | id; }
@@ -156,6 +236,34 @@ std::vector<uint8_t> decompress(const std::string& dat_path, const MftData& e) {
     std::vector<uint8_t> raw = read_entry_bytes(dat_path, e);
     if (e.compression_flag != 0 && raw.size() < 12) return {};
     return castlemist::cmp::decode_entry(raw, e.compression_flag != 0);
+}
+
+// Keep the root pack's tables for object_code_names(). True when @p d carries them.
+bool adopt_root_tables(const std::vector<uint8_t>& d) {
+    auto meta = cschema::parse_content_metadata(d);
+    if (!meta || !meta->type_infos || !meta->namespaces || meta->type_infos->empty()) return false;
+    g_root_tables = std::move(meta);
+    return true;
+}
+
+// {object offset, code name} of every object of a pack that has a code name, by offset.
+// One reader for all of the program (cschema::read_content_objects): the name is the one
+// the object's own name field points at, which can lie after another object, so the
+// object's byte range must not be searched for it. An object without a name is a part of
+// another object and gets that one's (cschema::content_code_name). A pack read before the
+// root pack's tables are known uses the reader's untyped rule, which finds the same names.
+std::vector<std::pair<uint32_t, std::string>> object_code_names(const std::vector<uint8_t>& d) {
+    std::vector<std::pair<uint32_t, std::string>> out;
+    const auto rows = g_root_tables
+        ? cschema::read_content_objects(d, *g_root_tables->type_infos, *g_root_tables->namespaces)
+        : cschema::read_content_objects_untyped(d);
+    if (!rows) return out;
+    out.reserve(rows->size());
+    for (size_t i = 0; i < rows->size(); ++i)
+        if (auto name = cschema::content_code_name(*rows, i); !name.text.empty())
+            out.emplace_back((*rows)[i].offset, std::move(name.text));
+    std::stable_sort(out.begin(), out.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+    return out;
 }
 
 // Parse one decompressed cntc packfile, queueing every (contentType,dataId) object
@@ -169,9 +277,9 @@ std::vector<uint8_t> decompress(const std::string& dat_path, const MftData& e) {
 // entry an 8-byte self-relative pointer), array 10 = content bytes. Each object:
 // contentType@+16, dataId@+40 -- the API / chat-link id (+20 is an internal uid
 // that only coincidentally overlaps API ids; verified against the GW2 API for
-// items, skins and outfits). Also records the object's own
-// codename slug (content_store.cpp's fuller parser calls the same field "name")
-// against every asset fileId it references, so a browser can show a real name
+// items, skins and outfits). Also records the object's
+// code name (object_code_names()) against every asset fileId it references, so a
+// browser can show a real name
 // next to a bare fileId -- see g_fileid_name / name_for_fileid(). Array 5 =
 // externalOffsets ({u32 reloc, u32 targetFileIndex}) supplies item->skin links.
 void parse_cntc(const std::vector<uint8_t>& d, uint32_t base_id, uint32_t file_id) {
@@ -201,21 +309,39 @@ void parse_cntc(const std::vector<uint8_t>& d, uint32_t base_id, uint32_t file_i
             std::fprintf(stderr, "[content_map] cntc fileId %u, baseId %u: warning: invalid type table\n",
                          file_id, base_id);
         }
+        if (const auto meta = cschema::parse_content_metadata(d); meta && meta->namespaces)
+            for (const auto& [code, name] : cschema::known_namespace_names_by_code(*meta->namespaces))
+                g_named_folders.insert(code);
+        if (!g_root_tables) adopt_root_tables(d);
     }
     auto arr = [&](int i, size_t& off) -> uint32_t {
         size_t p = base + 4 + (size_t)i * 12;
         off = (size_t)((p + 4) + i64(p + 4));
         return u32(p);
     };
-    size_t frOff, ieOff, loOff, eoOff, fiOff, siOff, stOff, cOff;
+    size_t frOff, ieOff, loOff, eoOff, fiOff, cOff;
     uint32_t frCnt = arr(2, frOff);
     uint32_t ieCnt = arr(3, ieOff);
     uint32_t loCnt = arr(4, loOff);
     uint32_t eoCnt = arr(5, eoOff);
     uint32_t fiCnt = arr(6, fiOff);
-    uint32_t siCnt = arr(7, siOff);
-    uint32_t stCnt = arr(9, stOff);
     uint32_t cCnt = arr(10, cOff);
+    // A count is trusted only as far as the pack's bytes go: a damaged one must not reserve
+    // gigabytes. `size` is the bytes one entry takes.
+    auto fit = [&](uint32_t& count, size_t off, size_t size) {
+        const size_t room = off < n ? (n - off) / size : 0;
+        if (count > room) {
+            std::fprintf(stderr, "[content_map] cntc fileId %u, baseId %u: warning: an array of %u entries does not fit; reading %zu\n",
+                         file_id, base_id, count, room);
+            count = static_cast<uint32_t>(room);
+        }
+    };
+    fit(frCnt, frOff, 8);
+    fit(ieCnt, ieOff, 16);
+    fit(loCnt, loOff, 4);
+    fit(eoCnt, eoOff, 8);
+    fit(fiCnt, fiOff, 4);
+    fit(cCnt, cOff, 1);
     if (frCnt != 0 && g_file_refs.empty()) {
         g_file_refs.reserve(frCnt);
         for (uint32_t i = 0; i < frCnt; ++i) {
@@ -245,12 +371,17 @@ void parse_cntc(const std::vector<uint8_t>& d, uint32_t base_id, uint32_t file_i
     for (uint32_t i = 0; i < loCnt; ++i) lo.push_back(u32(loOff + (size_t)i * 4));
     std::sort(lo.begin(), lo.end());
 
-    // Object offsets (sorted, unique) so we know each object's extent.
+    // Object offsets (sorted, unique) so we know each object's extent, each with the type
+    // its index entry gives it. A few types (317 among them) have no object header, so the
+    // dword at +16 is not their type; the index entry's is.
+    std::vector<std::pair<uint32_t, uint32_t>> ie;  // {offset, index type}
+    ie.reserve(ieCnt);
+    for (uint32_t i = 0; i < ieCnt; ++i) ie.emplace_back(u32(ieOff + (size_t)i * 16 + 4), u32(ieOff + (size_t)i * 16));
+    std::sort(ie.begin(), ie.end());
+    ie.erase(std::unique(ie.begin(), ie.end(), [](const auto& a, const auto& b) { return a.first == b.first; }), ie.end());
     std::vector<uint32_t> offs;
-    offs.reserve(ieCnt);
-    for (uint32_t i = 0; i < ieCnt; ++i) offs.push_back(u32(ieOff + (size_t)i * 16 + 4));
-    std::sort(offs.begin(), offs.end());
-    offs.erase(std::unique(offs.begin(), offs.end()), offs.end());
+    offs.reserve(ie.size());
+    for (const auto& e : ie) offs.push_back(e.first);
 
     // fileIndices relocs, sorted for range queries.
     std::vector<uint32_t> fi;
@@ -258,28 +389,7 @@ void parse_cntc(const std::vector<uint8_t>& d, uint32_t base_id, uint32_t file_i
     for (uint32_t i = 0; i < fiCnt; ++i) fi.push_back(u32(fiOff + (size_t)i * 4));
     std::sort(fi.begin(), fi.end());
 
-    // stringIndices relocs, same idea as fileIndices but each marks a dword that
-    // is an index into the strings table rather than a raw fileId.
-    std::vector<uint32_t> si;
-    si.reserve(siCnt);
-    for (uint32_t i = 0; i < siCnt; ++i) si.push_back(u32(siOff + (size_t)i * 4));
-    std::sort(si.begin(), si.end());
-
-    // strings[idx] = an 8-byte self-relative pointer to a UTF-16 codename.
-    auto codename = [&](uint32_t idx) -> std::string {
-        if (idx >= stCnt) return {};
-        size_t ep = stOff + (size_t)idx * 8;
-        int64_t rel = i64(ep);
-        if (rel == 0) return {};
-        size_t sp = (size_t)(ep + rel);
-        std::string s;
-        for (size_t q = sp; q + 2 <= n && s.size() < 96; q += 2) {
-            uint32_t ch = d[q] | (d[q + 1] << 8);
-            if (!ch) break;
-            s += (ch < 0x80) ? static_cast<char>(ch) : '?';
-        }
-        return s;
-    };
+    const std::vector<std::pair<uint32_t, std::string>> names = object_code_names(d);
 
     for (size_t k = 0; k < offs.size(); ++k) {
         uint32_t o = offs[k];
@@ -287,9 +397,39 @@ void parse_cntc(const std::vector<uint8_t>& d, uint32_t base_id, uint32_t file_i
         if (cOff + o + cschema::CONTENT_DATA_ID_OFFSET + 4 > n) continue;
         uint32_t type = u32(cOff + o + 16);
         uint32_t id = u32(cOff + o + cschema::CONTENT_DATA_ID_OFFSET);
+        const uint32_t index_type = ie[k].second;
 
-        if (is_graph_node(type)) g_obj_at[key(pack, o)] = {type, id};
-        if (type == CONTENT_TYPE_ITEM || type == CONTENT_TYPE_CONTAINER) {
+        // The pointer at content offset `reloc`, in this pack or another; nullopt when the pack marks none there.
+        auto pointer_at = [&](uint32_t reloc) -> std::optional<PaletteRef> {
+            if (cOff + reloc + 4 > n) return std::nullopt;
+            const auto e = std::lower_bound(eo.begin(), eo.end(), std::make_pair(reloc, 0u));
+            const bool external = e != eo.end() && e->first == reloc;
+            if (!external && !std::binary_search(lo.begin(), lo.end(), reloc)) return std::nullopt;
+            return PaletteRef{external, external ? e->second : 0, u32(cOff + reloc)};
+        };
+
+        if (index_type == CONTENT_TYPE_REF_LIST) {
+            // 16-byte GUID, then 64-byte entries; each names a content type (a dword) and,
+            // 8 bytes on, points at the object. Only skin entries are kept.
+            PendingList list{{}, pack, {}};
+            if (cOff + o + 16 <= n) std::memcpy(list.guid.data(), d.data() + cOff + o, 16);
+            auto entry = [&](uint32_t reloc) {
+                if (reloc >= o + 24 && u32(cOff + reloc - 8) == CONTENT_TYPE_SKIN)
+                    if (const auto r = pointer_at(reloc)) list.entries.push_back(*r);
+            };
+            std::vector<uint32_t> relocs;
+            for (auto r = std::lower_bound(lo.begin(), lo.end(), o); r != lo.end() && *r < nextOff; ++r) relocs.push_back(*r);
+            for (auto e = std::lower_bound(eo.begin(), eo.end(), std::make_pair(o, 0u)); e != eo.end() && e->first < nextOff; ++e)
+                relocs.push_back(e->first);
+            std::sort(relocs.begin(), relocs.end());
+            for (uint32_t r : relocs) entry(r);
+            if (list.entries.size() >= kMinListSkins) g_pending_lists.push_back(std::move(list));
+            continue;  // no header: nothing below applies
+        }
+        const bool achievement = type == CONTENT_TYPE_ACHIEVEMENT && index_type == CONTENT_TYPE_ACHIEVEMENT;
+
+        if (is_graph_node(type) || achievement) g_obj_at[key(pack, o)] = {type, id};
+        if (type == CONTENT_TYPE_ITEM || type == CONTENT_TYPE_CONTAINER || type == CONTENT_TYPE_OUTFIT || achievement) {
             // Every pointer out of this object, local and external, in field order.
             std::vector<std::pair<uint32_t, Edge>> out;  // {reloc, edge}
             for (auto r = std::lower_bound(lo.begin(), lo.end(), o); r != lo.end() && *r < nextOff; ++r)
@@ -302,9 +442,20 @@ void parse_cntc(const std::vector<uint8_t>& d, uint32_t base_id, uint32_t file_i
         }
 
         auto u64_at = [&](size_t q) { return u32(q) | (static_cast<uint64_t>(u32(q + 4)) << 32); };
+        if (type == CONTENT_TYPE_OUTFIT && uint64_t{o} + 88 <= nextOff && cOff + o + 88 <= n &&
+            std::binary_search(lo.begin(), lo.end(), o + 72)) {
+            PendingOutfit outfit{id, pack, {}};
+            const uint64_t at = u64_at(cOff + o + 72);
+            const uint32_t cnt = u32(cOff + o + 80);
+            if (cnt <= kMaxOutfitSkins && at >= o && at <= nextOff && at + 8ull * cnt <= nextOff && cOff + at + 8ull * cnt <= n)
+                for (uint32_t i = 0; i < cnt; ++i)
+                    if (const auto p = pointer_at(static_cast<uint32_t>(at + 8 * i))) outfit.skins.push_back(*p);
+            if (!outfit.skins.empty()) g_pending_outfits.push_back(std::move(outfit));
+        }
         if (type == CONTENT_TYPE_COLOR && o + 64 <= nextOff) {
             PaletteColor c;
             c.id = id;
+            std::vector<uint32_t>& mats = g_color_materials[key(pack, o)];
             const uint64_t at = u64_at(cOff + o + 48);
             const uint32_t cnt = u32(cOff + o + 56);
             for (uint32_t i = 0; i < cnt && i < 8 && at >= o && at + 24 * (i + 1) <= nextOff && cOff + at + 24 * (i + 1) <= n;
@@ -312,6 +463,7 @@ void parse_cntc(const std::vector<uint8_t>& d, uint32_t base_id, uint32_t file_i
                 float f[5];
                 std::memcpy(f, d.data() + cOff + at + 24 * i, sizeof f);
                 c.materials.push_back({f[0] - 128.0f, f[1] / 128.0f, f[2], f[3] / 128.0f, f[4] / 128.0f});
+                mats.push_back(u32(cOff + at + 24 * i + 20));
             }
             g_colors_at[key(pack, o)] = std::move(c);
         }
@@ -330,6 +482,9 @@ void parse_cntc(const std::vector<uint8_t>& d, uint32_t base_id, uint32_t file_i
             g_pending_palettes.push_back(std::move(pal));
         }
 
+        if (type == CONTENT_TYPE_SKIN_SIBLINGS && index_type == type && cOff + o + 24 <= n)
+            g_sibling_uid_at[key(pack, o)] = u32(cOff + o + cschema::CONTENT_UID_OFFSET);
+
         if (type == CONTENT_TYPE_SKIN && uint64_t{o} + 144 <= nextOff && cOff + o + 144 <= n) {
             // The local pointer at +136 addresses the appearance block in array 10,
             // past any inline race variants. Its first u64 moved from +208 to +216
@@ -340,10 +495,80 @@ void parse_cntc(const std::vector<uint8_t>& d, uint32_t base_id, uint32_t file_i
                 at = u64_at(cOff + o + 136);
             else if (std::binary_search(lo.begin(), lo.end(), o + 56))
                 at += 32ull * u32(cOff + o + 64);
-            if (at >= uint64_t{o} + 208 && at <= nextOff - 8 && cOff + at + 8 <= n) {
-                const uint64_t token = u64_at(cOff + at);
+            uint64_t token = 0;
+            const bool block = at >= uint64_t{o} + 208 && at <= nextOff - 8 && cOff + at + 8 <= n;
+            if (block) {
+                token = u64_at(cOff + at);
                 // Variant-only looks can have a placeholder (0, 1 or 2).
                 if (token > 0xffff) g_skin_tokens[id] = token;
+                else token = 0;
+            }
+            if (u32(cOff + o + 128) == 0) {  // skin type: 0 = armor
+                ArmorSkinFacts f;
+                f.skin_id = id;
+                f.token = token;
+                f.races = static_cast<uint8_t>(u32(cOff + o + 84) & 0x7C);
+                PendingDyes refs{id, pack, {}, {}, {}, false};
+                const auto take = [&](uint32_t reloc, PaletteRef& into) {
+                    const auto p = pointer_at(reloc);
+                    if (p) into = *p;
+                    return p.has_value();
+                };
+                bool any = refs.has_sibling = take(o + 120, refs.sibling);  // in this pack or another
+                if (block && at + 56 <= nextOff && cOff + at + 56 <= n) {
+                    const uint32_t slot = u32(cOff + at + 48), weight = u32(cOff + at + 52);
+                    if (slot <= 6) f.slot = static_cast<uint8_t>(slot);
+                    if (weight <= 3) f.weight = static_cast<uint8_t>(weight);
+                    for (uint32_t c = 0; c < 4; ++c)
+                        any |= refs.set[c] = take(static_cast<uint32_t>(at) + 8 + 8 * c, refs.refs[c]);
+                }
+                if (any) g_pending_dyes.push_back(refs);
+                // The same skin can be in two packs; keep what either one says.
+                if (auto old = g_armor.find(id); old != g_armor.end()) {
+                    if (!f.token) f.token = old->second.token;
+                    if (!f.sibling) f.sibling = old->second.sibling;
+                    if (!f.races) f.races = old->second.races;
+                    if (f.slot == ArmorSkinFacts::kUnknown) f.slot = old->second.slot;
+                    if (f.weight == ArmorSkinFacts::kUnknown) f.weight = old->second.weight;
+                }
+                g_armor[id] = f;
+            }
+            const auto small = [](uint32_t v) { return v < SkinFacts::kUnknown ? static_cast<uint8_t>(v) : SkinFacts::kUnknown; };
+            SkinFacts facts{small(u32(cOff + o + 128))};
+            if (std::binary_search(lo.begin(), lo.end(), o + 136) && at >= uint64_t{o} + 144) {
+                const auto field = [&](uint32_t off) {
+                    return at + off + 4 <= nextOff && cOff + at + off + 4 <= n ? small(u32(cOff + at + off)) : SkinFacts::kUnknown;
+                };
+                if (facts.type == SkinFacts::kArmor) facts.part = field(48), facts.weight = field(52);
+                if (facts.type == SkinFacts::kWeapon) facts.part = field(72);
+            }
+            g_skin_facts[id] = facts;
+            if (facts.type == SkinFacts::kArmor && std::binary_search(lo.begin(), lo.end(), o + 136) && at >= o &&
+                at <= nextOff && at + 40 <= nextOff && cOff + at + 40 <= n) {
+                PendingSkinDyes dyes{pack, {}};
+                for (uint32_t i = 0; i < 4; ++i) dyes.colors[i] = pointer_at(static_cast<uint32_t>(at + 8 + 8 * i));
+                g_pending_skin_dyes[id] = dyes;
+            }
+            if (facts.type == SkinFacts::kBack) {
+                PendingBack b{id, pack, {}};
+                if (std::binary_search(lo.begin(), lo.end(), o + 136) && at >= o && nextOff >= 56 && at <= nextOff - 56)
+                    for (uint32_t i = 0; i < 4; ++i) {
+                        const uint32_t reloc = static_cast<uint32_t>(at + 8 + 8 * i);
+                        if (const auto color = pointer_at(reloc)) b.dyes.push_back({i, u32(cOff + at + 40 + 4 * i), *color});
+                    }
+                if (!b.dyes.empty()) g_pending_backs.push_back(std::move(b));
+                if (std::binary_search(lo.begin(), lo.end(), o + 56)) {
+                    PendingBackModels pm{id, {}};
+                    const uint64_t first = u64_at(cOff + o + 56);
+                    const uint32_t count = std::min(u32(cOff + o + 64), kMaxBackModels);
+                    for (uint32_t i = 0; i < count; ++i) {
+                        const uint64_t v = first + 32ull * i;
+                        if (first < o || v + 32 > nextOff || cOff + v + 32 > n) break;
+                        if (!std::binary_search(fi.begin(), fi.end(), static_cast<uint32_t>(v + 8))) continue;
+                        pm.models.push_back({u32(cOff + v), u32(cOff + v + 4), u32(cOff + v + 8)});
+                    }
+                    if (!pm.models.empty()) g_pending_back_models.push_back(std::move(pm));
+                }
             }
         }
 
@@ -356,13 +581,11 @@ void parse_cntc(const std::vector<uint8_t>& d, uint32_t base_id, uint32_t file_i
             refs.push_back(u32(cOff + *f));
         }
 
-        // The object's own codename slug, if it has one -- same shape check as
-        // content_store.cpp's is_content_slug(), first match wins (a record's
-        // slug is one specific string among possibly several readable labels).
         std::string name;
-        for (auto s = std::lower_bound(si.begin(), si.end(), o); s != si.end() && *s < nextOff; ++s) {
-            std::string str = codename(u32(cOff + *s));
-            if (!str.empty() && looks_like_content_slug(str)) { name = std::move(str); break; }
+        if (!refs.empty()) {
+            const auto it = std::lower_bound(names.begin(), names.end(), o,
+                                             [](const auto& entry, uint32_t at) { return entry.first < at; });
+            if (it != names.end() && it->first == o) name = it->second;
         }
         if (!refs.empty()) g_pending.push_back({key(type, id), base_id, std::move(refs), std::move(name)});
     }
@@ -434,6 +657,156 @@ void finalize_links() {
         }
         if (!links.empty()) g_item_links[s.id] = std::move(links);
     }
+
+    // Outfits: the armor skins they point at are the outfit's own pieces.
+    for (const auto& [src, targets] : adj) {
+        if (g_obj_at[src].type != CONTENT_TYPE_OUTFIT) continue;
+        for (uint64_t t : targets)
+            if (const ObjRef& r = g_obj_at[t]; r.type == CONTENT_TYPE_SKIN && g_armor.count(r.id))
+                g_outfit_skins.push_back(r.id);
+    }
+    std::sort(g_outfit_skins.begin(), g_outfit_skins.end());
+    g_outfit_skins.erase(std::unique(g_outfit_skins.begin(), g_outfit_skins.end()), g_outfit_skins.end());
+
+    // Achievements: the armor skins their reward items lead to, through items and
+    // containers only (the type-349 wardrobe lists are not graph nodes, so the walk
+    // never crosses them).
+    for (const auto& [src, targets] : adj) {
+        const ObjRef& s = g_obj_at[src];
+        if (s.type != CONTENT_TYPE_ACHIEVEMENT) continue;
+        std::vector<uint64_t> frontier{src}, seen{src};
+        std::vector<uint32_t> skins;
+        bool hub = false;
+        for (unsigned depth = 0; depth < kAchievementDepth && !frontier.empty(); ++depth) {
+            std::vector<uint64_t> next;
+            for (uint64_t node : frontier) {
+                auto it = adj.find(node);
+                if (it == adj.end()) continue;
+                for (uint64_t t : it->second) {
+                    if (std::find(seen.begin(), seen.end(), t) != seen.end()) continue;
+                    seen.push_back(t);
+                    const ObjRef& r = g_obj_at[t];
+                    if (r.type == CONTENT_TYPE_SKIN) {
+                        if (g_armor.count(r.id)) skins.push_back(r.id);
+                    } else if (!is_appearance(r.type)) {
+                        next.push_back(t);
+                    }
+                }
+            }
+            if (seen.size() > 4096) {  // a hub, not a reward: dropped, not kept half walked
+                hub = true;
+                break;
+            }
+            frontier = std::move(next);
+        }
+        if (hub) continue;
+        std::sort(skins.begin(), skins.end());
+        skins.erase(std::unique(skins.begin(), skins.end()), skins.end());
+        if (skins.size() < kMinListSkins || skins.size() > kMaxAchievementSkins) continue;
+        auto old = std::find_if(g_achievement_skins.begin(), g_achievement_skins.end(),
+                                [&](const AchievementSkins& a) { return a.achievement == s.id; });
+        if (old != g_achievement_skins.end()) old->skins = std::move(skins);
+        else g_achievement_skins.push_back({s.id, std::move(skins)});
+    }
+}
+
+// Default dyes and type-317 lists: resolve their pointers to colour and skin ids.
+void finalize_armor() {
+    const PackOrder order = pack_order();
+    auto target = [&](uint32_t pack, const PaletteRef& r) -> uint64_t {
+        const uint32_t tpack = r.external ? order.target(r.tfi) : pack;
+        return tpack == UINT32_MAX ? UINT64_MAX : key(tpack, r.target_off);
+    };
+    for (const PendingDyes& p : g_pending_dyes) {
+        auto f = g_armor.find(p.skin);
+        if (f == g_armor.end()) continue;
+        for (size_t c = 0; c < 4; ++c) {
+            if (!p.set[c]) continue;
+            auto it = g_colors_at.find(target(p.pack, p.refs[c]));
+            if (it != g_colors_at.end()) f->second.default_dyes[c] = it->second.id;
+        }
+        if (p.has_sibling)
+            if (auto it = g_sibling_uid_at.find(target(p.pack, p.sibling)); it != g_sibling_uid_at.end())
+                f->second.sibling = it->second;
+    }
+    g_pending_dyes.clear();
+    g_sibling_uid_at.clear();
+    for (PendingList& l : g_pending_lists) {
+        SkinList out{l.guid, {}};
+        for (const PaletteRef& r : l.entries) {
+            auto it = g_obj_at.find(target(l.pack, r));
+            if (it == g_obj_at.end() || it->second.type != CONTENT_TYPE_SKIN || !g_armor.count(it->second.id)) continue;
+            if (std::find(out.skins.begin(), out.skins.end(), it->second.id) == out.skins.end())
+                out.skins.push_back(it->second.id);
+        }
+        if (out.skins.size() < kMinListSkins) continue;
+        auto old = std::find_if(g_skin_lists.begin(), g_skin_lists.end(),
+                                [&](const SkinList& s) { return s.guid == out.guid; });
+        if (old != g_skin_lists.end()) *old = std::move(out);
+        else g_skin_lists.push_back(std::move(out));
+    }
+    g_pending_lists.clear();
+    sort_armor();
+}
+
+// Resolve every queued back item's own dyes to their colours. Before finalize_palettes(), which lets the colours go.
+void finalize_back_dyes() {
+    const PackOrder order = pack_order();
+    for (const PendingBack& b : g_pending_backs) {
+        std::vector<BackDye> dyes;
+        for (const PendingBack::Dye& d : b.dyes) {
+            const uint32_t tpack = d.color.external ? order.target(d.color.tfi) : b.pack;
+            if (tpack == UINT32_MAX) continue;
+            const auto it = g_colors_at.find(key(tpack, d.color.target_off));
+            if (it == g_colors_at.end() || it->second.materials.empty()) continue;
+            const std::vector<uint32_t>& mats = g_color_materials[it->first];
+            auto m = std::find(mats.begin(), mats.end(), d.material ? d.material : 1u);
+            if (m == mats.end()) m = mats.begin();
+            dyes.push_back(
+                {d.slot, it->second.id, d.material, it->second.materials[static_cast<size_t>(m - mats.begin())]});
+        }
+        if (!dyes.empty()) g_back_dyes[b.id] = std::move(dyes);
+    }
+    g_pending_backs.clear();
+}
+
+// Resolve every queued outfit to its skins, and those skins' own dyes. As finalize_back_dyes(), before the colours go.
+void finalize_outfits() {
+    const PackOrder order = pack_order();
+    const auto target = [&](const PaletteRef& r, uint32_t pack) {
+        const uint32_t tpack = r.external ? order.target(r.tfi) : pack;
+        return tpack == UINT32_MAX ? std::optional<uint64_t>() : std::optional<uint64_t>(key(tpack, r.target_off));
+    };
+    for (const PendingOutfit& p : g_pending_outfits) {
+        std::vector<uint32_t> skins;
+        for (const PaletteRef& r : p.skins) {
+            const auto at = target(r, p.pack);
+            const auto it = at ? g_obj_at.find(*at) : g_obj_at.end();
+            if (it != g_obj_at.end() && it->second.type == CONTENT_TYPE_SKIN) skins.push_back(it->second.id);
+        }
+        for (uint32_t skin : skins) {
+            const auto pending = g_pending_skin_dyes.find(skin);
+            if (pending == g_pending_skin_dyes.end() || g_outfit_dyes.count(skin)) continue;
+            std::vector<SkinDye> dyes;
+            for (uint32_t i = 0; i < 4; ++i) {
+                const std::optional<PaletteRef>& color = pending->second.colors[i];
+                const auto at = color ? target(*color, pending->second.pack) : std::nullopt;
+                const auto it = at ? g_colors_at.find(*at) : g_colors_at.end();
+                if (it == g_colors_at.end() || it->second.materials.empty()) continue;
+                SkinDye d{i, it->second.id, {}};
+                const std::vector<uint32_t>& mats = g_color_materials[it->first];
+                for (uint32_t m = 0; m < 4; ++m) {
+                    const auto stored = std::find(mats.begin(), mats.end(), m + 1);
+                    d.shifts[m] = it->second.materials[stored == mats.end() ? 0 : static_cast<size_t>(stored - mats.begin())];
+                }
+                dyes.push_back(d);
+            }
+            if (!dyes.empty()) g_outfit_dyes[skin] = std::move(dyes);
+        }
+        if (!skins.empty()) g_outfits[p.id] = std::move(skins);
+    }
+    g_pending_outfits.clear();
+    g_pending_skin_dyes.clear();
 }
 
 // Resolve every queued palette's entries to their colours. An entry whose
@@ -453,6 +826,41 @@ void finalize_palettes() {
     }
     g_pending_palettes.clear();
     g_colors_at.clear();
+    g_color_materials.clear();
+}
+
+// The code name of an object ("vl8Av.4gynM") starts with its folder's code.
+std::string_view folder_code(std::string_view code_name) { return code_name.substr(0, code_name.find('.')); }
+
+// One code name per file, from every named object that uses it: the folder with the most
+// users, one the shipped table can name before any it cannot. Folders with as many users
+// as each other go by their code, and the objects of the chosen folder by theirs (the
+// lowest in byte order), so the pick never hangs on the order the packs were read in.
+void publish_file_names(std::vector<std::pair<uint32_t, const std::string*>>& uses) {
+    std::sort(uses.begin(), uses.end(), [](const auto& a, const auto& b) {
+        if (a.first != b.first) return a.first < b.first;
+        const std::string_view fa = folder_code(*a.second), fb = folder_code(*b.second);
+        return fa != fb ? fa < fb : *a.second < *b.second;
+    });
+    for (size_t i = 0; i < uses.size();) {
+        const uint32_t file_id = uses[i].first;
+        const std::string* best = nullptr;
+        bool best_named = false;
+        size_t best_users = 0;
+        while (i < uses.size() && uses[i].first == file_id) {
+            const std::string_view folder = folder_code(*uses[i].second);
+            const size_t first = i;
+            while (i < uses.size() && uses[i].first == file_id && folder_code(*uses[i].second) == folder) ++i;
+            const bool named = g_named_folders.count(std::string(folder)) != 0;
+            const size_t users = i - first;
+            if (!best || (named != best_named ? named : users > best_users)) {
+                best = uses[first].second;
+                best_named = named;
+                best_users = users;
+            }
+        }
+        g_fileid_name[file_id] = *best;
+    }
 }
 
 // Translate every queued object's fileRefs indices to fileIds and publish them.
@@ -460,24 +868,44 @@ void finalize_palettes() {
 void finalize() {
     invalidate_reverse();
     finalize_links();
+    finalize_back_dyes();  // all that names a colour goes before the palettes: they drop the colour objects' offsets
+    finalize_armor();
+    finalize_outfits();
     finalize_palettes();
     if (g_file_refs.empty()) return;
+    for (PendingBackModels& p : g_pending_back_models) {
+        std::vector<BackModel> models;
+        for (BackModel m : p.models) {
+            if (m.file >= g_file_refs.size() || !g_file_refs[m.file]) continue;
+            m.file = g_file_refs[m.file];
+            models.push_back(m);
+        }
+        if (!models.empty()) g_back_models[p.id] = std::move(models);
+    }
+    g_pending_back_models.clear();
+    std::vector<std::pair<uint32_t, const std::string*>> uses;  // {fileId, code name}, one per object
     for (PendingObject& p : g_pending) {
         std::vector<uint32_t> fids;
         for (uint32_t idx : p.ref_indices)
             if (idx < g_file_refs.size() && g_file_refs[idx]) fids.push_back(g_file_refs[idx]);
         if (fids.empty()) continue;
         if (!p.name.empty())
-            for (uint32_t v : fids) g_fileid_name[v] = p.name;
+            for (size_t i = 0; i < fids.size(); ++i)
+                if (std::find(fids.begin(), fids.begin() + i, fids[i]) == fids.begin() + i)
+                    uses.emplace_back(fids[i], &p.name);
         g_map[p.key] = std::move(fids);
         g_base_id[p.key] = p.base_id;
     }
+    publish_file_names(uses);
     g_pending.clear();
+    g_named_folders.clear();
+    g_root_tables.reset();
 }
 
 void build_reverse() {
-    if (g_reverse_built) return;
-    g_reverse_built = true;
+    if (g_reverse_built.load(std::memory_order_acquire)) return;
+    std::lock_guard<std::mutex> lock(g_reverse_mutex);
+    if (g_reverse_built.load(std::memory_order_relaxed)) return;
     auto by_type_then_id = [](const ContentRef& a, const ContentRef& b) {
         return a.type != b.type ? a.type < b.type : a.id < b.id;
     };
@@ -492,6 +920,7 @@ void build_reverse() {
     for (const auto& [item, links] : g_item_links)
         for (const ContentLink& l : links) g_granters[key(l.type, l.id)].push_back({CONTENT_TYPE_ITEM, item});
     for (auto& [k, v] : g_granters) std::sort(v.begin(), v.end(), by_type_then_id);
+    g_reverse_built.store(true, std::memory_order_release);
 }
 
 } // namespace
@@ -548,13 +977,33 @@ void clear() {
     g_fileid_name.clear();
     g_file_refs.clear();
     g_pending.clear();
+    g_named_folders.clear();
+    g_root_tables.reset();
     g_item_links.clear();
     g_skin_tokens.clear();
+    g_armor.clear();
+    g_armor_sorted.clear();
+    g_skin_lists.clear();
+    g_achievement_skins.clear();
+    g_outfit_skins.clear();
+    g_pending_dyes.clear();
+    g_pending_lists.clear();
+    g_sibling_uid_at.clear();
+    g_skin_facts.clear();
     g_obj_at.clear();
     g_edges.clear();
     g_pack_file_ids.clear();
     g_anchor_pack = UINT32_MAX;
     g_colors_at.clear();
+    g_color_materials.clear();
+    g_pending_backs.clear();
+    g_back_dyes.clear();
+    g_pending_back_models.clear();
+    g_back_models.clear();
+    g_pending_outfits.clear();
+    g_pending_skin_dyes.clear();
+    g_outfits.clear();
+    g_outfit_dyes.clear();
     g_pending_palettes.clear();
     g_palettes.clear();
     g_revision.clear();
@@ -566,8 +1015,17 @@ void set_revision(const std::string& rev) { g_revision = rev; }
 size_t build(const std::string& dat_path, const std::vector<MftData>& cntc_entries,
              const std::vector<uint32_t>& file_ids, const std::function<void(size_t, size_t)>& progress) {
     size_t total = cntc_entries.size();
+    // The root pack's tables say where the names are: read them before any pack.
+    size_t root = SIZE_MAX;
+    std::vector<uint8_t> root_bytes;
+    for (size_t i = 0; i < total && i < file_ids.size() && root == SIZE_MAX; ++i) {
+        if (file_ids[i] != cschema::CONTENT_ROOT_FILE_ID) continue;
+        root = i;
+        root_bytes = decompress(dat_path, cntc_entries[i]);
+        adopt_root_tables(root_bytes);
+    }
     for (size_t i = 0; i < total; ++i) {
-        std::vector<uint8_t> bytes = decompress(dat_path, cntc_entries[i]);
+        std::vector<uint8_t> bytes = i == root ? std::move(root_bytes) : decompress(dat_path, cntc_entries[i]);
         // baseId == mft_index + 1 (the convention this whole codebase uses --
         // see e.g. entry_extractor.h's extract_entry_indexed()).
         uint32_t base_id = static_cast<uint32_t>(cntc_entries[i].original_index) + 1;
@@ -576,13 +1034,17 @@ size_t build(const std::string& dat_path, const std::vector<MftData>& cntc_entri
         if (progress) progress(i + 1, total);
     }
     finalize();
+    g_root_tables.reset();  // also when finalize() waits for the file table
     return g_map.size();
 }
 
 size_t build_from_packs(const std::vector<PackBytes>& packs) {
     for (const PackBytes& p : packs)
+        if (p.file_id == cschema::CONTENT_ROOT_FILE_ID && adopt_root_tables(p.bytes)) break;
+    for (const PackBytes& p : packs)
         if (!p.bytes.empty()) parse_cntc(p.bytes, p.base_id, p.file_id);
     finalize();
+    g_root_tables.reset();  // also when finalize() waits for the file table
     return g_map.size();
 }
 
@@ -615,6 +1077,38 @@ uint64_t skin_token(uint32_t skin_id) {
     return it == g_skin_tokens.end() ? 0 : it->second;
 }
 
+const std::unordered_map<uint32_t, SkinFacts>& skin_facts() { return g_skin_facts; }
+
+const std::vector<BackDye>& back_dyes(uint32_t skin_id) {
+    static const std::vector<BackDye> none;
+    auto it = g_back_dyes.find(skin_id);
+    return it == g_back_dyes.end() ? none : it->second;
+}
+
+const std::vector<ArmorSkinFacts>& armor_skins() { return g_armor_sorted; }
+
+const ArmorSkinFacts* armor_skin(uint32_t skin_id) {
+    auto it = g_armor.find(skin_id);
+    return it == g_armor.end() ? nullptr : &it->second;
+}
+
+const std::vector<SkinList>& skin_lists() { return g_skin_lists; }
+const std::vector<AchievementSkins>& achievement_skins() { return g_achievement_skins; }
+const std::vector<uint32_t>& outfit_skins() { return g_outfit_skins; }
+
+const std::unordered_map<uint32_t, std::vector<uint32_t>>& outfits() { return g_outfits; }
+
+const std::vector<uint32_t>& outfit_skins(uint32_t outfit_id) {
+    const auto it = g_outfits.find(outfit_id);
+    return it == g_outfits.end() ? g_empty : it->second;
+}
+
+const std::vector<SkinDye>& outfit_dyes(uint32_t skin_id) {
+    static const std::vector<SkinDye> none;
+    const auto it = g_outfit_dyes.find(skin_id);
+    return it == g_outfit_dyes.end() ? none : it->second;
+}
+
 const Palette* palette(uint32_t id) {
     auto it = g_palettes.find(id);
     return it == g_palettes.end() ? nullptr : &it->second;
@@ -631,38 +1125,114 @@ const std::string& name_for_fileid(uint32_t file_id) {
     return it == g_fileid_name.end() ? g_empty_name : it->second;
 }
 
-// ---- binary cache: "GCAN" magic, u32 count, then count * {u64 key, u8 n, n*u32 fileId},
-// then u32 count2, count2 * {u32 item dataId, u8 n, n*{u32 type, u32 id, u32 via}}.
-// (GC2N caches were keyed by uid@+20 and stored raw fileRefs indices as fileIds;
-// GC3N/GC4N caches held only partial item->skin links. load() rejects them all,
-// so the map is rebuilt.)
-// GC7N added skin tokens (u32 count3, count3 * {u32 skin, u64 token}); GC8N adds
-// palettes: u32 count4, count4 * {u32 id, u8 base[3], u32 n, n * {u32 colour id,
-// u8 m, m * 5 floats}}. GC9N: same layout, skin tokens read past a skin's inline
-// array (GC8N had the array's first entry for those skins).
-// GCAN follows the skin appearance pointer (GC9N lost all armor tokens after a patch).
-// A revision trailer follows the palettes (R20 #9): the revision's bytes, u32 length,
-// u32 kRevisionTag. It sits at the end so load() can check it before reading anything,
-// and so caches written before it (no tag at the end) still parse -- they just carry
-// no revision, which a caller that expects one refuses.
-constexpr uint32_t kCacheMagic = 0x4E414347;  // 'GCAN'
-constexpr uint32_t kRevisionTag = 0x31564552;  // 'REV1'
+const std::unordered_map<uint32_t, std::string>& file_code_names() { return g_fileid_name; }
 
-// The revision trailer of the cache open on @p f, empty when it has none. Leaves @p f at
-// the start of the file.
-std::string read_revision_trailer(FILE* f) {
-    std::string rev;
-    uint32_t tail[2] = {0, 0};  // length, tag
-    if (_fseeki64(f, -8, SEEK_END) == 0 && std::fread(tail, 4, 2, f) == 2 && tail[1] == kRevisionTag &&
-        tail[0] <= 4096 && _fseeki64(f, -8 - static_cast<int64_t>(tail[0]), SEEK_END) == 0) {
-        rev.resize(tail[0]);
-        if (tail[0] && std::fread(rev.data(), 1, tail[0], f) != tail[0]) rev.clear();
-    }
-    _fseeki64(f, 0, SEEK_SET);
-    return rev;
+const std::vector<BackModel>& back_models(uint32_t skin_id) {
+    static const std::vector<BackModel> none;
+    auto it = g_back_models.find(skin_id);
+    return it == g_back_models.end() ? none : it->second;
 }
+
+uint32_t pick_back_model(const std::vector<BackModel>& models, std::string_view race_key) {
+    static constexpr std::string_view kRaces[] = {"Asura", "Charr", "Human", "Norn", "Sylvari"};
+    uint32_t race = 0;
+    while (race < 5 && race_key.substr(0, kRaces[race].size()) != kRaces[race]) ++race;
+    if (race == 5) return 0;
+    const std::string_view rest = race_key.substr(kRaces[race].size());
+    if (rest != "Male" && rest != "Female") return 0;
+    const uint32_t sex = rest == "Female" ? 1 : 0;
+    uint32_t either = 0, other = 0;
+    for (const BackModel& m : models) {
+        if (m.race != race || !m.file) continue;
+        if (m.sex == sex) return m.file;
+        if (m.sex == 3 && !either) either = m.file;
+        if (m.sex == 1 - sex && !other) other = m.file;
+    }
+    return either ? either : other;
+}
+
+uint32_t back_model(uint32_t skin_id, std::string_view race_key) {
+    return pick_back_model(back_models(skin_id), race_key);
+}
+
+// ---- binary cache ----
+// "GCGN", then these sections in this order, each a u32 count and that many records:
+//   1 objects            {u64 key, u8 n, n * u32 fileId}
+//   2 item links         {u32 item dataId, u16 n, n * {u32 type, u32 id, u32 via}}
+//   3 skin tokens        {u32 skin, u64 token}
+//   4 palettes           {u32 id, u8 base[3], u32 n, n * {u32 colour id, u8 m, m * 5 floats}}
+//   5 armor skins        {u32 skin, u64 token, u8 slot, u8 weight, u8 races, 4 * u32 dye colour, u32 sibling}
+//   6 skin lists         {u8 guid[16], u32 n, n * u32 skin}
+//   7 achievements       {u32 achievement, u32 n, n * u32 skin}
+//   8 outfit skins       {u32 skin}
+//   9 back items' dyes   {u32 skin, u8 d, d * {u32 slot, u32 colour id, u32 material, 5 floats}}
+//  10 back items' models {u32 skin, u8 n, n * {u32 race, u32 sex, u32 fileId}}
+//  11 skin facts         {u32 skin, u8 type, u8 part, u8 weight}
+//  12 outfits            {u32 outfit, u8 n, n * u32 skin}: at most kMaxOutfitSkins
+//  13 outfit dyes        {u32 skin, u8 d, d * {u32 slot, u32 colour id, 4 * 5 floats}}
+//  14 file names         {u32 fileId, u8 n, n chars}: the code names (name_for_fileid), for the
+//                        Name column's content folder
+// then the end: u64 FNV-1a of every byte before it and then of the revision text (so a cache
+// cannot be relabelled for another archive), the revision's bytes, u32 length, u32 kRevisionTag.
+// The loader takes a cache only when every record reads in full, the records end exactly at the
+// checksum and the checksum matches; it reads all of it before it changes anything.
+//
+// To add one: write it in save() after the last section, read it in load() at the same place
+// into a local, hand the local over below the check at the end of load(), and move its line up into
+// the list. The magic stays GCGN until a release has it: a cache with fewer or more sections does
+// not end at its checksum and is refused. After that release every change of the layout needs a new
+// magic. The map names are a list of their own and need no section.
+//
+// Older magics, all refused: GC2N (keyed by uid@+20, raw fileRefs indices), GC3N / GC4N (partial
+// item->skin links), GC7N / GC8N (a wrong token for skins with an inline array), GC9N (no armor tokens
+// after a patch), GCAN (sections 1 to 4), GCBN to GCEN (each written by two branches in different
+// layouts), GCFN (outfits without the rest).
+namespace {
+
+constexpr uint32_t kCacheMagic = 0x4E474347;  // 'GCGN'
+constexpr uint32_t kRevisionTag = 0x31564552;  // 'REV1'
+constexpr size_t kMaxFileNameLength = 32;
+
+uint64_t fnv1a(const char* p, size_t n, uint64_t h = 0xcbf29ce484222325ull) {
+    for (size_t i = 0; i < n; ++i) h = (h ^ static_cast<uint8_t>(p[i])) * 0x100000001b3ull;
+    return h;
+}
+
+/// A strict reader over the cache's bytes: any read past `end` fails and stays failed.
+struct CacheReader {
+    const char* p;
+    size_t at, end;
+    bool ok = true;
+
+    bool get(void* out, size_t size, size_t count = 1) {
+        if (!ok || count > (end - at) / size) return ok = false;
+        std::memcpy(out, p + at, size * count);
+        at += size * count;
+        return true;
+    }
+    template <class T> T one() {
+        T v{};
+        get(&v, sizeof v);
+        return v;
+    }
+    /// A record count: each record takes at least `min_size` bytes, so a count the rest of
+    /// the file cannot hold is damage (and must not reserve gigabytes).
+    uint32_t count(size_t min_size) {
+        const uint32_t n = one<uint32_t>();
+        if (ok && n > (end - at) / min_size) ok = false;
+        return ok ? n : 0;
+    }
+    bool ids(std::vector<uint32_t>& out) {
+        const uint32_t n = count(4);
+        out.resize(n);
+        return n == 0 ? ok : get(out.data(), 4, n);
+    }
+};
+
+}  // namespace
+
 bool save(const std::wstring& path) {
-    // The same bytes as before, built in memory and published through the shared atomic writer
+    // Built in memory and published through the shared atomic writer
     // (core/write_atomic.h, T09b-F05): a crash or a full disk leaves the previous cache whole.
     std::string f;
     auto put = [&f](const void* p, size_t size, size_t count) { f.append(static_cast<const char*>(p), size * count); };
@@ -679,9 +1249,9 @@ bool save(const std::wstring& path) {
     uint32_t count2 = static_cast<uint32_t>(g_item_links.size());
     put(&count2, 4, 1);
     for (const auto& [item, links] : g_item_links) {
-        uint8_t n = static_cast<uint8_t>(std::min<size_t>(links.size(), 255));
+        uint16_t n = static_cast<uint16_t>(std::min<size_t>(links.size(), kMaxLinksPerItem));
         put(&item, 4, 1);
-        put(&n, 1, 1);
+        put(&n, 2, 1);
         for (size_t i = 0; i < n; ++i) {
             uint32_t rec[3] = {links[i].type, links[i].id, links[i].via_item};
             put(rec, 4, 3);
@@ -711,7 +1281,102 @@ bool save(const std::wstring& path) {
             }
         }
     }
+    uint32_t count5 = static_cast<uint32_t>(g_armor_sorted.size());
+    put(&count5, 4, 1);
+    for (const ArmorSkinFacts& a : g_armor_sorted) {
+        put(&a.skin_id, 4, 1);
+        put(&a.token, 8, 1);
+        put(&a.slot, 1, 1);
+        put(&a.weight, 1, 1);
+        put(&a.races, 1, 1);
+        put(a.default_dyes.data(), 4, 4);
+        put(&a.sibling, 4, 1);
+    }
+    uint32_t count6 = static_cast<uint32_t>(g_skin_lists.size());
+    put(&count6, 4, 1);
+    for (const SkinList& l : g_skin_lists) {
+        const uint32_t ns = static_cast<uint32_t>(l.skins.size());
+        put(l.guid.data(), 1, 16);
+        put(&ns, 4, 1);
+        put(l.skins.data(), 4, ns);
+    }
+    uint32_t count7 = static_cast<uint32_t>(g_achievement_skins.size());
+    put(&count7, 4, 1);
+    for (const AchievementSkins& l : g_achievement_skins) {
+        const uint32_t ns = static_cast<uint32_t>(l.skins.size());
+        put(&l.achievement, 4, 1);
+        put(&ns, 4, 1);
+        put(l.skins.data(), 4, ns);
+    }
+    uint32_t count8 = static_cast<uint32_t>(g_outfit_skins.size());
+    put(&count8, 4, 1);
+    put(g_outfit_skins.data(), 4, count8);
+    uint32_t count9 = static_cast<uint32_t>(g_back_dyes.size());
+    put(&count9, 4, 1);
+    for (const auto& [skin, dyes] : g_back_dyes) {
+        const uint8_t nd = static_cast<uint8_t>(dyes.size());   // 1-4
+        put(&skin, 4, 1);
+        put(&nd, 1, 1);
+        for (const BackDye& d : dyes) {
+            const uint32_t rec[3] = {d.slot, d.color_id, d.material};
+            const float v[5] = {d.shift.brightness, d.shift.contrast, d.shift.hue, d.shift.saturation, d.shift.lightness};
+            put(rec, 4, 3);
+            put(v, 4, 5);
+        }
+    }
+    uint32_t count10 = static_cast<uint32_t>(g_back_models.size());
+    put(&count10, 4, 1);
+    for (const auto& [skin, models] : g_back_models) {
+        const uint8_t nm = static_cast<uint8_t>(std::min<size_t>(models.size(), kMaxBackModels));
+        put(&skin, 4, 1);
+        put(&nm, 1, 1);
+        for (uint8_t k = 0; k < nm; ++k) {
+            const uint32_t rec[3] = {models[k].race, models[k].sex, models[k].file};
+            put(rec, 4, 3);
+        }
+    }
+    uint32_t count11 = static_cast<uint32_t>(g_skin_facts.size());
+    put(&count11, 4, 1);
+    for (const auto& [skin, facts] : g_skin_facts) {
+        const uint8_t v[3] = {facts.type, facts.part, facts.weight};
+        put(&skin, 4, 1);
+        put(v, 1, 3);
+    }
+    const uint32_t count12 = static_cast<uint32_t>(g_outfits.size());
+    put(&count12, 4, 1);
+    for (const auto& [outfit, skins] : g_outfits) {
+        const uint8_t n = static_cast<uint8_t>(skins.size());   // kMaxOutfitSkins at most
+        put(&outfit, 4, 1);
+        put(&n, 1, 1);
+        put(skins.data(), 4, n);
+    }
+    const uint32_t count13 = static_cast<uint32_t>(g_outfit_dyes.size());
+    put(&count13, 4, 1);
+    for (const auto& [skin, dyes] : g_outfit_dyes) {
+        const uint8_t nd = static_cast<uint8_t>(dyes.size());   // 1-4
+        put(&skin, 4, 1);
+        put(&nd, 1, 1);
+        for (const SkinDye& d : dyes) {
+            const uint32_t rec[2] = {d.slot, d.color_id};
+            put(rec, 4, 2);
+            for (const ColorShift& s : d.shifts) {
+                const float v[5] = {s.brightness, s.contrast, s.hue, s.saturation, s.lightness};
+                put(v, 4, 5);
+            }
+        }
+    }
+    const uint32_t count14 = static_cast<uint32_t>(g_fileid_name.size());
+    put(&count14, 4, 1);
+    for (const auto& [file_id, name] : g_fileid_name) {
+        const uint8_t n = static_cast<uint8_t>(std::min(name.size(), kMaxFileNameLength));
+        put(&file_id, 4, 1);
+        put(&n, 1, 1);
+        put(name.data(), 1, n);
+    }
+    // The next section goes here.
     const uint32_t rev_len = static_cast<uint32_t>(std::min<size_t>(g_revision.size(), 4096));
+    const uint64_t sum = fnv1a(g_revision.data(), rev_len, fnv1a(f.data(), f.size()));  // the records, then the revision
+    put(&sum, 8, 1);
     put(g_revision.data(), 1, rev_len);
     put(&rev_len, 4, 1);
     put(&kRevisionTag, 4, 1);
@@ -720,75 +1385,194 @@ bool save(const std::wstring& path) {
 }
 
 bool load(const std::wstring& path, const std::string& expected_revision) {
-    FILE* f = _wfopen(path.c_str(), L"rb");
-    if (!f) return false;
-    const std::string rev = read_revision_trailer(f);
-    if (!expected_revision.empty() && rev != expected_revision) { std::fclose(f); return false; }
-    uint32_t magic = 0, count = 0;
-    if (std::fread(&magic, 4, 1, f) != 1 || magic != kCacheMagic) { std::fclose(f); return false; }
-    if (std::fread(&count, 4, 1, f) != 1) { std::fclose(f); return false; }
+    std::string bytes;
+    {
+        std::ifstream in(std::filesystem::path(path), std::ios::binary);
+        if (!in) return false;
+        bytes.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+    }
+    // The revision trailer, when the file has one.
+    std::string rev;
+    size_t end = bytes.size();
+    if (end >= 8) {
+        uint32_t tail[2];  // length, tag
+        std::memcpy(tail, bytes.data() + end - 8, 8);
+        if (tail[1] == kRevisionTag && tail[0] <= 4096 && tail[0] <= end - 8) {
+            end -= 8 + tail[0];
+            rev.assign(bytes, end, tail[0]);
+        }
+    }
+    if (!expected_revision.empty() && rev != expected_revision) return false;
+    if (end < 16) return false;
+    end -= 8;  // the checksum
+    uint64_t sum = 0;
+    std::memcpy(&sum, bytes.data() + end, 8);
+    if (sum != fnv1a(rev.data(), rev.size(), fnv1a(bytes.data(), end))) return false;
+
+    // Everything is read into locals first: a damaged cache changes nothing.
+    CacheReader r{bytes.data(), 0, end};
+    if (r.one<uint32_t>() != kCacheMagic) return false;
+    std::vector<std::pair<uint64_t, std::vector<uint32_t>>> map;
+    for (uint32_t i = 0, n = r.count(9); i < n && r.ok; ++i) {
+        const uint64_t k = r.one<uint64_t>();
+        std::vector<uint32_t> v(r.one<uint8_t>());
+        if (!v.empty()) r.get(v.data(), 4, v.size());
+        map.emplace_back(k, std::move(v));
+    }
+    std::vector<std::pair<uint32_t, std::vector<ContentLink>>> item_links;
+    for (uint32_t i = 0, n = r.count(6); i < n && r.ok; ++i) {
+        const uint32_t item = r.one<uint32_t>();
+        const uint16_t nl = r.one<uint16_t>();
+        if (nl > kMaxLinksPerItem || nl > (r.end - r.at) / 12) r.ok = false;
+        std::vector<ContentLink> links(r.ok ? nl : 0);
+        for (ContentLink& l : links) {
+            uint32_t rec[3] = {0, 0, 0};
+            r.get(rec, 4, 3);
+            l = {rec[0], rec[1], rec[2]};
+        }
+        item_links.emplace_back(item, std::move(links));
+    }
+    std::vector<std::pair<uint32_t, uint64_t>> tokens;
+    for (uint32_t i = 0, n = r.count(12); i < n && r.ok; ++i) {
+        const uint32_t skin = r.one<uint32_t>();
+        tokens.emplace_back(skin, r.one<uint64_t>());
+    }
+    std::vector<Palette> palettes;
+    for (uint32_t i = 0, n = r.count(11); i < n && r.ok; ++i) {
+        Palette pal;
+        pal.id = r.one<uint32_t>();
+        r.get(pal.base.data(), 1, 3);
+        for (uint32_t k = 0, nc = r.count(5); k < nc && r.ok; ++k) {
+            PaletteColor c;
+            c.id = r.one<uint32_t>();
+            for (uint8_t j = 0, m = r.one<uint8_t>(); j < m && r.ok; ++j) {
+                float v[5] = {0, 0, 0, 0, 0};
+                r.get(v, 4, 5);
+                c.materials.push_back({v[0], v[1], v[2], v[3], v[4]});
+            }
+            pal.colors.push_back(std::move(c));
+        }
+        palettes.push_back(std::move(pal));
+    }
+    std::vector<ArmorSkinFacts> armor;
+    for (uint32_t i = 0, n = r.count(35); i < n && r.ok; ++i) {
+        ArmorSkinFacts a;
+        a.skin_id = r.one<uint32_t>();
+        a.token = r.one<uint64_t>();
+        a.slot = r.one<uint8_t>();
+        a.weight = r.one<uint8_t>();
+        a.races = r.one<uint8_t>();
+        r.get(a.default_dyes.data(), 4, 4);
+        a.sibling = r.one<uint32_t>();
+        armor.push_back(a);
+    }
+    std::vector<SkinList> lists;
+    for (uint32_t i = 0, n = r.count(20); i < n && r.ok; ++i) {
+        SkinList l;
+        r.get(l.guid.data(), 1, 16);
+        r.ids(l.skins);
+        lists.push_back(std::move(l));
+    }
+    std::vector<AchievementSkins> achievements;
+    for (uint32_t i = 0, n = r.count(8); i < n && r.ok; ++i) {
+        AchievementSkins l;
+        l.achievement = r.one<uint32_t>();
+        r.ids(l.skins);
+        achievements.push_back(std::move(l));
+    }
+    std::vector<uint32_t> outfit_skins;
+    r.ids(outfit_skins);
+    std::vector<std::pair<uint32_t, std::vector<BackDye>>> back_dyes;
+    for (uint32_t i = 0, n = r.count(5); i < n && r.ok; ++i) {
+        const uint32_t skin = r.one<uint32_t>();
+        std::vector<BackDye> dyes;
+        for (uint8_t k = 0, nd = r.one<uint8_t>(); k < nd && r.ok; ++k) {
+            uint32_t rec[3] = {0, 0, 0};
+            float v[5] = {0, 0, 0, 0, 0};
+            r.get(rec, 4, 3);
+            r.get(v, 4, 5);
+            dyes.push_back({rec[0], rec[1], rec[2], {v[0], v[1], v[2], v[3], v[4]}});
+        }
+        back_dyes.emplace_back(skin, std::move(dyes));
+    }
+    std::vector<std::pair<uint32_t, std::vector<BackModel>>> back_models;
+    for (uint32_t i = 0, n = r.count(5); i < n && r.ok; ++i) {
+        const uint32_t skin = r.one<uint32_t>();
+        std::vector<BackModel> models;
+        for (uint8_t k = 0, nm = r.one<uint8_t>(); k < nm && r.ok; ++k) {
+            uint32_t rec[3] = {0, 0, 0};
+            r.get(rec, 4, 3);
+            models.push_back({rec[0], rec[1], rec[2]});
+        }
+        back_models.emplace_back(skin, std::move(models));
+    }
+    std::vector<std::pair<uint32_t, SkinFacts>> skin_facts;
+    for (uint32_t i = 0, n = r.count(7); i < n && r.ok; ++i) {
+        const uint32_t skin = r.one<uint32_t>();
+        uint8_t v[3] = {0, 0, 0};
+        r.get(v, 1, 3);
+        skin_facts.emplace_back(skin, SkinFacts{v[0], v[1], v[2]});
+    }
+    std::vector<std::pair<uint32_t, std::vector<uint32_t>>> outfits;
+    for (uint32_t i = 0, n = r.count(5); i < n && r.ok; ++i) {
+        const uint32_t outfit = r.one<uint32_t>();
+        const uint8_t ns = r.one<uint8_t>();
+        if (ns > kMaxOutfitSkins) r.ok = false;
+        std::vector<uint32_t> skins(r.ok ? ns : 0);
+        if (!skins.empty()) r.get(skins.data(), 4, skins.size());
+        outfits.emplace_back(outfit, std::move(skins));
+    }
+    std::vector<std::pair<uint32_t, std::vector<SkinDye>>> outfit_dyes;
+    for (uint32_t i = 0, n = r.count(5); i < n && r.ok; ++i) {
+        const uint32_t skin = r.one<uint32_t>();
+        std::vector<SkinDye> dyes;
+        for (uint8_t k = 0, nd = r.one<uint8_t>(); k < nd && r.ok; ++k) {
+            uint32_t rec[2] = {0, 0};
+            float v[20] = {};
+            r.get(rec, 4, 2);
+            r.get(v, 4, 20);
+            SkinDye d{rec[0], rec[1], {}};
+            for (size_t m = 0; m < 4; ++m) d.shifts[m] = {v[5 * m], v[5 * m + 1], v[5 * m + 2], v[5 * m + 3], v[5 * m + 4]};
+            dyes.push_back(d);
+        }
+        outfit_dyes.emplace_back(skin, std::move(dyes));
+    }
+    std::vector<std::pair<uint32_t, std::string>> file_names;
+    for (uint32_t i = 0, n = r.count(5); i < n && r.ok; ++i) {
+        const uint32_t file = r.one<uint32_t>();
+        const uint8_t len = r.one<uint8_t>();
+        if (len > kMaxFileNameLength) r.ok = false;
+        std::string name(r.ok ? len : 0, '\0');
+        if (!name.empty()) r.get(name.data(), 1, name.size());
+        file_names.emplace_back(file, std::move(name));
+    }
+    // The next section goes here.
+    if (!r.ok || r.at != r.end) return false;  // a short record, or bytes nothing accounts for
+
     invalidate_reverse();
-    g_map.reserve(count + 16);
-    for (uint32_t i = 0; i < count; ++i) {
-        uint64_t k; uint8_t n;
-        if (std::fread(&k, 8, 1, f) != 1 || std::fread(&n, 1, 1, f) != 1) break;
-        std::vector<uint32_t> v(n);
-        if (n && std::fread(v.data(), 4, n, f) != n) break;
-        g_map[k] = std::move(v);
+    g_map.reserve(g_map.size() + map.size());
+    for (auto& [k, v] : map) g_map[k] = std::move(v);
+    for (auto& [item, links] : item_links) g_item_links[item] = std::move(links);
+    for (const auto& [skin, token] : tokens) g_skin_tokens[skin] = token;
+    for (Palette& pal : palettes) {
+        const uint32_t id = pal.id;
+        g_palettes[id] = std::move(pal);
     }
-    uint32_t count2 = 0;
-    if (std::fread(&count2, 4, 1, f) == 1) {
-        for (uint32_t i = 0; i < count2; ++i) {
-            uint32_t item;
-            uint8_t n;
-            if (std::fread(&item, 4, 1, f) != 1 || std::fread(&n, 1, 1, f) != 1) break;
-            std::vector<ContentLink> links(n);
-            bool ok = true;
-            for (auto& l : links) {
-                uint32_t rec[3];
-                if (std::fread(rec, 4, 3, f) != 3) { ok = false; break; }
-                l = {rec[0], rec[1], rec[2]};
-            }
-            if (!ok) break;
-            g_item_links[item] = std::move(links);
-        }
-    }
-    uint32_t count3 = 0;
-    if (std::fread(&count3, 4, 1, f) == 1) {
-        for (uint32_t i = 0; i < count3; ++i) {
-            uint32_t skin;
-            uint64_t token;
-            if (std::fread(&skin, 4, 1, f) != 1 || std::fread(&token, 8, 1, f) != 1) break;
-            g_skin_tokens[skin] = token;
-        }
-    }
-    uint32_t count4 = 0;
-    if (std::fread(&count4, 4, 1, f) == 1) {
-        for (uint32_t i = 0; i < count4; ++i) {
-            Palette pal;
-            uint32_t nc = 0;
-            if (std::fread(&pal.id, 4, 1, f) != 1 || std::fread(pal.base.data(), 1, 3, f) != 3 ||
-                std::fread(&nc, 4, 1, f) != 1)
-                break;
-            bool ok = true;
-            for (uint32_t k = 0; k < nc && ok; ++k) {
-                PaletteColor c;
-                uint8_t m = 0;
-                ok = std::fread(&c.id, 4, 1, f) == 1 && std::fread(&m, 1, 1, f) == 1;
-                for (uint8_t j = 0; j < m && ok; ++j) {
-                    float v[5];
-                    ok = std::fread(v, 4, 5, f) == 5;
-                    c.materials.push_back({v[0], v[1], v[2], v[3], v[4]});
-                }
-                pal.colors.push_back(std::move(c));
-            }
-            if (!ok) break;
-            g_palettes[pal.id] = std::move(pal);
-        }
-    }
-    std::fclose(f);
+    for (const ArmorSkinFacts& a : armor) g_armor[a.skin_id] = a;
+    for (SkinList& l : lists) g_skin_lists.push_back(std::move(l));
+    for (AchievementSkins& l : achievements) g_achievement_skins.push_back(std::move(l));
+    g_outfit_skins.insert(g_outfit_skins.end(), outfit_skins.begin(), outfit_skins.end());
+    std::sort(g_outfit_skins.begin(), g_outfit_skins.end());
+    g_outfit_skins.erase(std::unique(g_outfit_skins.begin(), g_outfit_skins.end()), g_outfit_skins.end());
+    for (auto& [skin, dyes] : back_dyes) g_back_dyes[skin] = std::move(dyes);
+    for (auto& [skin, models] : back_models) g_back_models[skin] = std::move(models);
+    for (const auto& [skin, facts] : skin_facts) g_skin_facts[skin] = facts;
+    for (auto& [outfit, skins] : outfits) g_outfits[outfit] = std::move(skins);
+    for (auto& [skin, dyes] : outfit_dyes) g_outfit_dyes[skin] = std::move(dyes);
+    sort_armor();
+    for (auto& [file, name] : file_names) g_fileid_name[file] = std::move(name);
     g_revision = rev;
-    return !g_map.empty() || !g_palettes.empty();
+    return !g_map.empty() || !g_palettes.empty() || !g_armor.empty();
 }
 
 } // namespace castlemist::cmap

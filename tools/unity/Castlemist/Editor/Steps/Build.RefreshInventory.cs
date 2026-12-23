@@ -123,7 +123,7 @@ namespace Castlemist
                 var children = placed.SelectMany(p => p.GetComponentsInChildren<Transform>(true)).ToList();
                 var lights = children.Where(t => t.name.StartsWith(GW2Lights.ModelLightPrefix, StringComparison.Ordinal)).ToList();
                 plan.Add("lights", RefreshScope.CellContent, "effect light(s) under placed instances deleted and built again", lights.Count, lights.Select(PathOf));
-                var made = children.Where(t => t.name == GW2Sounds.GroupName || t.name == ProximityDoors.TriggerName || t.name == Demolishables.ClickName).ToList();
+                var made = children.Where(t => t.name == GW2Sounds.GroupName || t.name.StartsWith(GW2Sounds.BonePrefix, StringComparison.Ordinal) || t.name == ProximityDoors.TriggerName || t.name == Demolishables.ClickName).ToList();
                 plan.Add("sounds, doors, demolish", RefreshScope.CellContent, "generated child object(s) under placed instances deleted and built again", made.Count, made.Select(PathOf));
                 plan.Add("instances, demolish, doors, sounds, lights, layers, propColours, occlusion, dayNight, realtimeLights", RefreshScope.CellContent,
                          "placed instance(s) in the kept cells edited in place (controllers, particle timing, components, colours, static flags, on/off)",

@@ -111,7 +111,8 @@ void finish_open_index(HWND hwnd, bool silent) {
     });
     castlemist::mft::set_asset_path_provider(g_app->hwnd_list, [](uint32_t base_id) -> const std::wstring* {
         const auto path = g_app->index_asset_paths.find(base_id);
-        return path == g_app->index_asset_paths.end() ? nullptr : &path->second;
+        // A map without a name in the game: the developers' word for it, marked the same way.
+        return path == g_app->index_asset_paths.end() ? map_codename_for_row(base_id) : &path->second;
     });
 
     castlemist::mft::set_metadata_provider(g_app->hwnd_list,
@@ -214,6 +215,7 @@ void finish_open_index(HWND hwnd, bool silent) {
     else
         reset_asset_ages(L"Release dating needs the Gw2.dat this index was built from: open it (File > Open .dat).");
     SetCursor(oc);
+    request_video_subtitles();  // a movie on show can be looked up now
     shell::notify(shell::Event{shell::EventKind::IndexChanged});
 }
 

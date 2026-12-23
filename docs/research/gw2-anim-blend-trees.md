@@ -98,6 +98,26 @@ sequence ids are keys of `seqn`, so `seqn` is not the general
 sequence-to-clip map. How the client fills the slots, and how `fall`
 resolves a missing clip, are still open.
 
+## Clip names say what belongs together (2026-12-22)
+
+The `anic` file of the 2026-12 archive has base id **528464** (it moved from 98781).
+
+Per model no file lists which clips mix. The names do carry it, and the machines' state names
+confirm the reading: `src/ripper/blend_tree.cpp` groups clips by name only, and on the
+machines bound to human female (820747), charr male (27431) and 590389 the group agrees with
+the state's own name for 456 of 460 states (stance `u`; checked by
+`tests/test_ui_shell_blend_dat.cpp`). The four that differ play a clip of another purpose
+("Ground Death Shatter" plays `wgcflex`, "Water Downed Alert" plays `uwmidle`).
+
+Letter places 0..11: 0 stance; 1 `g` ground, `a` air, `w` water, `m` mount (stance `u`);
+2 `m` move, `t` the step between two moves, `a`/`c`/`r` attack, cast, ranged, `h` hit,
+`d` death, `e` emote, `i`/`u` use; 10 and 11 the direction (`f b l r`) and a mark (`s` on a
+landing = "Land", without it "Land Hard", `l` alone in 11 = "Splat"). The variant nibble 4 / 8 /
+12 is start / loop / end.
+
+`moveSpeed` is in the bank that holds the clip, in inches per second; an importing model
+declares the clip and its length without it.
+
 ## Blend tree layout (content type 101)
 
 Native struct, pointers are offsets into the owning pack's `content`

@@ -128,11 +128,23 @@ the selected channel's rows).
    |---|---|
    | 69476352 (0x4242000) | One / InvSrcColor |
    | 103161856 (0x6262000) | One / InvSrcAlpha |
-   | 1099617947648 (0x10006565000) | SrcAlpha / InvSrcAlpha, with the AlphaRef bit |
-   | 1099550576640 (0x10002525000) | SrcAlpha / One, with AlphaRef |
+   | 1099617947648 (0x10006565000) | SrcAlpha / InvSrcAlpha, alpha ref 1 |
+   | 1099550576640 (0x10002525000) | SrcAlpha / One, alpha ref 1 |
    | 0 | opaque |
 
-   UNPROVEN against the client, but consistent with the export presets of earlier reads.
+   **Render state words: PROVEN (2026-12-22).** The word is a bgfx state word, and the client ORs it into the
+   draw state as it is (`state = depthState | cull | effect.renderState | ...`, read in the client's mesh
+   draw loop: [gw2-amat-draw-state.md](gw2-amat-draw-state.md), "Draw state"). bgfx keeps the blend in bits
+   12..27, four bits each: source colour, destination colour, source alpha, destination alpha; the alpha
+   reference value is in bits 40..47. All four words use the same factors for colour and alpha, and the two
+   large ones carry alpha ref 1 (a value, not a flag bit). Checked three ways: the viewer's decoder
+   (`render_state_label`, `src/extract/material_view.cpp`) and the export's (`decode_blend`,
+   `src/exportgltf/blend_mode.cpp`) give the table above, a test pins the four words
+   (`material_view.mount_render_states`), and a count over every material file of the archive
+   (2,865 files, 76,216 effects) finds only 9 different words, each with valid factor codes: 0 (50,524
+   effects), 1099617947648 (13,116), 103161856 (4,840), 69476352 (4,104), 1099550576640 (2,096),
+   One / One with reverse subtract 0x122222000 (632), One / One 0x2222000 (440), DstColor / SrcColor
+   0x3939000 (416) and DstColor / Zero 0x1919000 (48).
 7. **The engine lit core.** It is the same in every lit mesh family: light buffer, VSM shadow, env cube with
    `envcp`, legacy specular (rgb colour, a = exponent / 128), backlight × `blint`. As in the worked example,
    Unity's lit path stands in for it. Only the material-specific layers on top are new.
@@ -1965,7 +1977,7 @@ Coverage: lit transparent, dye, alpha test: existing (`_Mode` transparent + `_Al
 
 ## X01 fire mesh
 
-Representative **1875134** (ps 2 / vs 7, 117 instr). Members: 1875134, 2213110, 2213111, 2306901, 2700400, 2010220, 2109951, 2344196. Kind: mesh (unlit flame shells). Skins: 36. renderState 103161856 for all but 2344196 (1099617947648). The output is premultiplied (rgb and alpha both × the coverage), which fits the fire port's One / InvSrcAlpha. UNPROVEN: the renderState was not decoded here.
+Representative **1875134** (ps 2 / vs 7, 117 instr). Members: 1875134, 2213110, 2213111, 2306901, 2700400, 2010220, 2109951, 2344196. Kind: mesh (unlit flame shells). Skins: 36. renderState 103161856 for all but 2344196 (1099617947648). The output is premultiplied (rgb and alpha both × the coverage), which fits the fire port's One / InvSrcAlpha. Blend PROVEN 2026-12-22, see "Render state words" above.
 
 The family splits into three sub-forms. All share GW2's flow-flame core: two flow maps on UV1, two time phases and a detail lerp.
 
@@ -2122,7 +2134,7 @@ Notes:
 
 ### UNPROVEN
 
-- renderState 103161856 = One / InvSrcAlpha (taken from the fire port, not decoded).
+- (Settled: renderState 103161856 = One / InvSrcAlpha. PROVEN 2026-12-22, see "Render state words" above.)
 - The sign of GW2's view-space nz (`1 + nz` in ps 2 vs `1 - nz` in Castlemist's mode 0): taken to be the same left-handed flip as mode 0.
 - `inglow` / `edgepow` intent in 2109951.
 - Whether mode 4's source 2351649 also had the `(1-s)^30` contact term (it was ported with CM_SoftFade instead).
@@ -2130,7 +2142,7 @@ Notes:
 
 ## X02 holo-like
 
-Representative **1977922** (ps 22 / vs 17, 191 instr). Members: 1977922 (7 skins), 2281193 (ps 17 / vs 15, 113 instr, 2 skins). Kind: mesh (unlit holographic overlay). Skins: 9. renderState 69476352 for both. The output is premultiplied (`rgb × a, a`), the same as 1709900's One / OneMinusSrcAlpha. UNPROVEN: the renderState was not decoded here.
+Representative **1977922** (ps 22 / vs 17, 191 instr). Members: 1977922 (7 skins), 2281193 (ps 17 / vs 15, 113 instr, 2 skins). Kind: mesh (unlit holographic overlay). Skins: 9. renderState 69476352 for both. The output is premultiplied (`rgb × a, a`), the blend is One / InvSrcColor. Blend PROVEN 2026-12-22, see "Render state words" above.
 
 Both are the **holograph shader of 1709900** (ported: `_UseHolo`, `CM_Holo`): the same triplanar cloud and scanlines, the same `k = 1 - (0.2 + 0.8 f^4)`, `0.027897 + 0.972103 f^0.892704`, the same `cv` contrast curve, view-space flow, detail and hex, the same `lerp((dye² k 0.55, 0), (colour, a), a) × dye × addopct`. They differ only in where the dye colour comes from and in which terms are present.
 
@@ -2224,7 +2236,7 @@ MISSING (one option, 0 or 1 texture):
 
 ### UNPROVEN
 
-- The renderState 69476352 blend.
+- (Settled: renderState 69476352 = One / InvSrcColor. PROVEN 2026-12-22, see "Render state words" above.)
 - The z-plane texture choice.
 - Whether the client overwrites hsmnt with the skin's dye rows.
 - 2117019 palette decode.
@@ -2354,7 +2366,7 @@ The hsmnt rows as stored are not identity: for example 2286749 hsmntd .x 0.976, 
 
 ## X04 three-diffuse ramp (difacol)
 
-Representative **2563815** (ps 30 / vs 3, 24 instr). Members: 2563815 (17 skins, all siege turtle), 2660326 (ps 30 / vs 3, 50 instr, 1 skin). Kind: mesh (unlit, transparent). Skins: 18. renderState 1099550576640 for both. That is the state the census lists for 1913772 (additive sprites); UNPROVEN as SrcAlpha / One. Both discard below AlphaRef.
+Representative **2563815** (ps 30 / vs 3, 24 instr). Members: 2563815 (17 skins, all siege turtle), 2660326 (ps 30 / vs 3, 50 instr, 1 skin). Kind: mesh (unlit, transparent). Skins: 18. renderState 1099550576640 for both. That is the state the census lists for 1913772 (additive sprites): SrcAlpha / One, PROVEN 2026-12-22. Both discard below AlphaRef.
 
 ### Textures (model 2563852 mat 4)
 
@@ -2411,7 +2423,7 @@ MISSING:
   if (_TriLum > 0.5) rgb = CM_Dye(rgb) * saturate(4*dot(rgb_undyed, half3(0.3,0.59,0.11)));   // 2660326
   ```
 
-- The blend: straight SrcAlpha with additive destination (if 1099550576640 = SrcAlpha / One). Set by the preset; no shader change.
+- The blend: straight SrcAlpha with additive destination (1099550576640 = SrcAlpha / One, PROVEN 2026-12-22, see "Render state words" above). Set by the preset; no shader change.
 
 ### Per-material constants (gw2Vectors)
 
@@ -2422,7 +2434,7 @@ MISSING:
 
 ### UNPROVEN
 
-- The renderState blend.
+- (Settled: 1099550576640 = SrcAlpha / One.)
 - Whether the MODL texTransforms animate these layers (records.json does not carry them; check the export's `texTransforms[]`).
 - That this is the turtle shell's glow (by skin count only).
 
@@ -2433,7 +2445,7 @@ Representative **2563814** (ps 11 / vs 0, 35 instr). Members: 2563814 (11 skins)
 - 2563814: renderState 103161856 (premultiplied output: rgb and alpha both × the mask; fits One / InvSrcAlpha).
 - 2576522: renderState 69476352 (the "soft additive" state of 2069688; output rgb × a).
 
-UNPROVEN: neither state was decoded here.
+Both PROVEN 2026-12-22: One / InvSrcAlpha and One / InvSrcColor.
 
 The **zodiac / starfield** look: a screen-space "background" (a star / nebula field) seen through a UV1 mask, perturbed. It is GW2 particle family 8 "nebula" (728777) on a **mesh**, with a view ramp in place of the vertex colour. The same textures (1601645 background, 1764080 mask) appear in the lit zodiac family M10.
 
@@ -2515,7 +2527,7 @@ glow 2, screenu 0, screenv 0.02, zotile (`xotile`) 3, uvss (0.02, 0.1, 1, 0), zo
 Representative **2329258** (ps 30 / vs 3, 57 instr). Members 2329258, 2419094, 1634261, 2038683, 2789610,
 2485852, 2332256. Kind: unlit transparent mesh FX. Skins: 18 (8 + 3 + 2 + 2 + 1 + 1 + 1). renderState
 69476352 on the representative (the state the export maps to "Soft Additive" for 2069688; output is
-premultiplied `(rgb·a, a)`, so One / InvSrcAlpha-like; factors UNPROVEN).
+premultiplied `(rgb·a, a)`; the factors are One / InvSrcColor, PROVEN 2026-12-22, see "Render state words" above).
 
 The family is not one shader: it is one *shape* ("base × ramp(|N.V|) × base.a × diffade × soft fade",
 optionally perturbed and dyed) in three sub-groups:
@@ -2558,7 +2570,7 @@ out = float4(C * a * (1 - fog.w), a);                    // premultiplied, fog t
 
 - **2419094** (3 skins, ps 30, renderState 0, transparent flag off): perturb at UV1 × `perturb.x` ×
   **perturbmask(uv0).rg** (t4); colour = dyed T.rgb × **ramp.rgb** × T.a × diffade × **mask(uv0).rgb** (t5)
-  × soft (depdist 50); **alpha written 0** (an additive look; the blend state 0 is UNPROVEN).
+  × soft (depdist 50); **alpha written 0** (an additive look; state 0 sets no blend; why alpha is 0 is UNPROVEN).
 - **2789610** (1 skin, ps 30, no perturb, no depth fade): c = 2 × mod(uv1).rgb (t1) × T(uv0).rgb, dyed
   with the **sequential** chain (ch1, ch2 on the undyed colour; ch3, ch4 on the post-ch2 colour), then ×
   **saturate(4·lum(T.rgb))**, × ramp(|N.V|).r (t2, the 'diffuse' role 218011) × T.a × diffade; premultiplied.
@@ -2668,7 +2680,7 @@ needs the skin's ch4 rows, as for the nian (gw2-mount-shaders.md).
 
 ### UNPROVEN
 
-- The blend factors of renderStates 69476352, 0, 1099550576640, 103161856 (taken from the export presets).
+- (Settled: the blend factors of renderStates 69476352, 0, 1099550576640, 103161856. PROVEN 2026-12-22, see "Render state words" above.)
 - 2419094 writes alpha 0 under renderState 0: read as additive, not checked.
 - The generic path's perturb has no GW2 v flip (`_FrMode` uses `(p.x, -p.y)`); which is right for these
   meshes is unchecked.
@@ -2680,8 +2692,8 @@ needs the skin's ch4 rows, as for the nian (gw2-mount-shaders.md).
 ## X07 repcolr ramp
 
 Representative **2323863** (ps 30 / vs 3, 15 instr). Members 2323863, 2660226. Kind: unlit additive mesh FX.
-Skins: 13 (11 + 2). renderState 1099550576640 (the export's "Additive" for 1913772; factors UNPROVEN,
-probably SrcAlpha / One: the shader writes straight colour and alpha).
+Skins: 13 (11 + 2). renderState 1099550576640 (the export's "Additive" for 1913772; SrcAlpha / One,
+PROVEN 2026-12-22, see "Render state words" above: the shader writes straight colour and alpha).
 
 ### Textures (2323863, model 2563852 mat 15)
 
@@ -2736,7 +2748,7 @@ properties.**
 
 ### UNPROVEN
 
-- The blend factors for 1099550576640.
+- (Settled: 1099550576640 = SrcAlpha / One, alpha ref 1. PROVEN 2026-12-22, see "Render state words" above.)
 - AlphaRef's runtime value.
 - Whether `_Color` × 2 should be fed as a gamma colour (Unity linearises a Color property) or a raw vector:
   GW2 multiplies in gamma; the product matches either way only if both factors convert the same way.
@@ -2744,8 +2756,8 @@ properties.**
 ## X08 pulse (esize)
 
 Representative **1875309** (ps 11 / vs 0, 62 instr). Members 1875309, 2485759. Kind: unlit transparent mesh
-FX (a travelling energy band). Skins: 7 (6 + 1). renderState 103161856 (the export's SrcAlpha /
-InvSrcAlpha "Transparent" for 2109997; UNPROVEN).
+FX (a travelling energy band). Skins: 7 (6 + 1). renderState 103161856 (One / InvSrcAlpha, premultiplied:
+the export's "Transparent" preset for 2109997; PROVEN 2026-12-22, see "Render state words" above).
 
 ### Textures (1875309, model 1875325 mat 3)
 
@@ -2826,7 +2838,7 @@ must look up that key. Dye rows: all four channels from the skin (a real dyemask
 
 - `Time` units and the v direction (GW2 v down assumed, so the band runs toward v = 1).
 - The meaning of `tail` (`saturate(f·floor(1 - v·f))`): read literally; it is 0 for f = 0.
-- Blend factors of 103161856.
+- (Settled: 103161856 = One / InvSrcAlpha. PROVEN 2026-12-22, see "Render state words" above.)
 
 ## X09 blend / fresnel FX (a bag)
 
@@ -2841,8 +2853,8 @@ Shared new mode proposed for 1996480 + 2508322 + 1996481: `_UseBlendPalette` wit
 
 ### X09.1 1996480 (23 skins): scrolled taps over a fresnel-blended palette rim
 
-ps 11 / vs 0, 50 instr. renderState 1099617947648 (alpha-blended, the flow particles' state; factors
-UNPROVEN). AlphaRef discard.
+ps 11 / vs 0, 50 instr. renderState 1099617947648 (SrcAlpha / InvSrcAlpha, the flow particles' state;
+PROVEN 2026-12-22, see "Render state words" above). AlphaRef discard.
 
 | slot | role | UV | fileId (1996517 mat 0 / mat 2) |
 |---|---|---|---|
@@ -2963,14 +2975,14 @@ New properties: `_UseBlendPalette`, `_BpMode`, `_BpBlend`, `_BpTexmod`, `_BpRim`
 - The palette lookup v: GW2 samples v = 1; Unity's flipped import makes that v = 0 (assumed).
 - 1996480's `depth.x` = 0 as stored: the fade is a step (1 in front of geometry); the band then never
   shows. Possibly a runtime value.
-- The blend factors of 1099617947648 (taken as SrcAlpha / InvSrcAlpha from the particles sharing it).
+- (Settled: 1099617947648 = SrcAlpha / InvSrcAlpha, alpha ref 1. PROVEN 2026-12-22, see "Render state words" above.)
 
 ## X10 ripple
 
 Representative **2508306** (ps 40 / vs 1, 121 instr). Members 2508306, 2508307 (ps 23 / vs 0: the same
 instruction stream, other register layout). Kind: unlit alpha-blended mesh FX, AlphaRef discard.
 Skins: 4 (3 + 1). renderState 1099617947648 (fogged to the fog colour, straight alpha: SrcAlpha /
-InvSrcAlpha assumed, UNPROVEN). Not the existing `_UseRipple` (3670906, a different formula).
+InvSrcAlpha, PROVEN 2026-12-22, see "Render state words" above). Not the existing `_UseRipple` (3670906, a different formula).
 
 ### Textures (2508306, model 2508355 mat 9)
 
@@ -3160,7 +3172,7 @@ gloptrb 1, baseopc 0.1. One constant decodes to the empty name `''` (value 0): a
 Representative **1861600** (ps 31 / vs 3, 44 instr). Members 1861600, 1861601, 2286642, 2453946, 2659965, 1862456,
 1891695. Kind particle. Skins 253 (142 + 56 + 30 + 13 + 2 + 7 + 3). Blends (bgfx renderState fields, decoded with the
 bgfx layout castlemist's `make_blend_state_from_bgfx` uses): 69476352 = One / InvSrcColor; 103161856 = One / InvSrcAlpha;
-1099617947648 = SrcAlpha / InvSrcAlpha with AlphaRef bit (bit 40); 0 = opaque (1891695).
+1099617947648 = SrcAlpha / InvSrcAlpha with alpha ref 1 (bits 40..47 hold the value 1); 0 = opaque (1891695).
 
 Textures (1861600):
 

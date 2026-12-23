@@ -3,6 +3,8 @@
 
 #include "detail/star_view.h"
 
+#include "castlemist/ui/shell_image.h"   // the zoom ladder, shared with the image view
+
 #include <algorithm>
 #include <cmath>
 #include <cwchar>
@@ -44,6 +46,78 @@ void sample(const Image& img, float u, float v, float out[3]) {
     }
 }
 
+/// The map's centre and its unit lengths (ZoomPan's u and v) in pixels.
+struct MapUnits {
+    float cx, cy, su, sv;
+};
+MapUnits units_of(const Layout& l) {
+    if (l.proj == Projection::Dome) return {l.cx, l.cy, l.radius, l.radius};
+    return {l.left + l.w / 2, l.top + l.h / 2, l.w, l.h};
+}
+
+/// The zoom in its limits and the view's centre on the map.
+ZoomPan kept_on_map(Projection proj, ZoomPan zp) {
+    if (!std::isfinite(zp.zoom) || !std::isfinite(zp.u) || !std::isfinite(zp.v) || zp.zoom <= kZoomMin) return {};
+    zp.zoom = std::min(zp.zoom, kZoomMax);
+    if (proj == Projection::Dome) {
+        const float r = std::sqrt(zp.u * zp.u + zp.v * zp.v);
+        if (r > 1) {
+            zp.u /= r;
+            zp.v /= r;
+        }
+    } else {
+        zp.u = std::clamp(zp.u, -0.5f, 0.5f);
+        zp.v = std::clamp(zp.v, -0.5f, 0.5f);
+    }
+    return zp;
+}
+
+/// The part of a dome ring of radius @p r that can cross the view.
+void add_ring(const Layout& l, float r, std::vector<Line>& out) {
+    if (!(r > 0)) return;
+    const float W = static_cast<float>(l.width), H = static_cast<float>(l.height);
+    const float nx = std::clamp(l.cx, 0.0f, W) - l.cx, ny = std::clamp(l.cy, 0.0f, H) - l.cy;
+    const float fx = std::max(std::fabs(l.cx), std::fabs(W - l.cx)), fy = std::max(std::fabs(l.cy), std::fabs(H - l.cy));
+    if (r * r < nx * nx + ny * ny || r * r > fx * fx + fy * fy) return;
+    float mid = 0, lo = -kPi, hi = kPi;
+    if (nx != 0 || ny != 0) {   // the zenith is outside: only the angles the view spans
+        mid = std::atan2(H / 2 - l.cy, W / 2 - l.cx);
+        lo = kPi;
+        hi = -kPi;
+        for (const Point& c : {Point{0, 0}, Point{W, 0}, Point{0, H}, Point{W, H}}) {
+            const float a = std::remainder(std::atan2(c.y - l.cy, c.x - l.cx) - mid, kTwoPi);
+            lo = std::min(lo, a);
+            hi = std::max(hi, a);
+        }
+    }
+    const int n = std::clamp(static_cast<int>(std::ceil((hi - lo) * r / 6)), 8, 4096);
+    Line line(static_cast<size_t>(n) + 1);
+    for (int i = 0; i <= n; ++i) {
+        const float a = mid + lo + (hi - lo) * i / n;
+        line[static_cast<size_t>(i)] = {l.cx + r * std::cos(a), l.cy + r * std::sin(a)};
+    }
+    out.push_back(std::move(line));
+}
+
+/// The part of the segment a-b inside the view, if any.
+void add_segment(const Layout& l, Point a, Point b, std::vector<Line>& out) {
+    const float dx = b.x - a.x, dy = b.y - a.y;
+    float t0 = 0, t1 = 1;
+    const float p[4] = {-dx, dx, -dy, dy};
+    const float q[4] = {a.x, static_cast<float>(l.width) - a.x, a.y, static_cast<float>(l.height) - a.y};
+    for (int i = 0; i < 4; ++i) {
+        if (p[i] == 0) {
+            if (q[i] < 0) return;
+            continue;
+        }
+        const float t = q[i] / p[i];
+        if (p[i] < 0) t0 = std::max(t0, t);
+        else t1 = std::min(t1, t);
+    }
+    if (t0 >= t1) return;
+    out.push_back({{a.x + dx * t0, a.y + dy * t0}, {a.x + dx * t1, a.y + dy * t1}});
+}
+
 } // namespace
 
 Layout make_layout(Projection proj, int width, int height) {
@@ -64,6 +138,104 @@ Layout make_layout(Projection proj, int width, int height) {
         l.top = (h - l.h) / 2;
     }
     return l;
+}
+
+Layout zoom_layout(const Layout& fit, const ZoomPan& zp) {
+    const ZoomPan z = kept_on_map(fit.proj, zp);
+    if (z.zoom <= kZoomMin) return fit;
+    Layout l = fit;
+    const MapUnits m = units_of(fit);
+    const float cx = fit.width / 2.0f - z.u * m.su * z.zoom, cy = fit.height / 2.0f - z.v * m.sv * z.zoom;
+    if (fit.proj == Projection::Dome) {
+        l.cx = cx;
+        l.cy = cy;
+        l.radius = fit.radius * z.zoom;
+    } else {
+        l.w = fit.w * z.zoom;
+        l.h = fit.h * z.zoom;
+        l.left = cx - l.w / 2;
+        l.top = cy - l.h / 2;
+    }
+    return l;
+}
+
+ZoomPan zoom_at(const Layout& fit, const ZoomPan& zp, float zoom, float mx, float my) {
+    const MapUnits m = units_of(fit);
+    if (!(m.su > 0) || !(m.sv > 0)) return zp;
+    const ZoomPan from = kept_on_map(fit.proj, zp);
+    zoom = std::clamp(zoom, kZoomMin, kZoomMax);
+    const float gain = 1 / from.zoom - 1 / zoom;   // how far the pointer's point moves to the centre
+    return kept_on_map(fit.proj, {zoom, from.u + (mx - fit.width / 2.0f) / m.su * gain,
+                                  from.v + (my - fit.height / 2.0f) / m.sv * gain});
+}
+
+ZoomPan pan_by(const Layout& fit, const ZoomPan& zp, float dx, float dy) {
+    const MapUnits m = units_of(fit);
+    if (!(m.su > 0) || !(m.sv > 0)) return zp;
+    return kept_on_map(fit.proj, {zp.zoom, zp.u - dx / (m.su * zp.zoom), zp.v - dy / (m.sv * zp.zoom)});
+}
+
+float zoom_step(float zoom, int direction) {
+    return std::clamp(castlemist::ui::shell::image_zoom_step(zoom, direction), kZoomMin, kZoomMax);
+}
+
+std::wstring zoom_text(float zoom) { return std::to_wstring(std::lround(zoom * 100)) + L" %"; }
+
+PictureRect picture_rect(const Layout& from, const Layout& to) {
+    const MapUnits a = units_of(from), b = units_of(to);
+    if (from.proj != to.proj || !(a.su > 0)) return {};
+    const float k = b.su / a.su;
+    return {b.cx - a.cx * k, b.cy - a.cy * k, from.width * k, from.height * k};
+}
+
+int grid_step(const Layout& layout, float zoom) {
+    if (zoom <= kZoomMin) return 30;
+    const float per_degree = (layout.proj == Projection::Dome ? layout.radius : layout.h) / 90;
+    for (int step : {1, 5, 10})
+        if (step * per_degree >= 60) return step;
+    return 30;
+}
+
+std::vector<Line> horizon_lines(const Layout& l) {
+    std::vector<Line> out;
+    if (l.proj == Projection::Dome) {
+        add_ring(l, l.radius, out);
+        return out;
+    }
+    const float r = l.left + l.w, b = l.top + l.h;
+    add_segment(l, {l.left, l.top}, {r, l.top}, out);
+    add_segment(l, {l.left, b}, {r, b}, out);
+    add_segment(l, {l.left, l.top}, {l.left, b}, out);
+    add_segment(l, {r, l.top}, {r, b}, out);
+    return out;
+}
+
+std::vector<Line> grid_lines(const Layout& l, int step) {
+    std::vector<Line> out;
+    if (step <= 0) return out;
+    for (int el = step; el < 90; el += step) {
+        if (l.proj == Projection::Dome) {
+            add_ring(l, l.radius * (1 - el / 90.0f), out);
+        } else {
+            const float y = l.top + l.h * (1 - el / 90.0f);
+            add_segment(l, {l.left, y}, {l.left + l.w, y}, out);
+        }
+    }
+    for (int az = 0; az < 360; az += step) {
+        if (l.proj == Projection::Dome) {
+            // Near the zenith the fine spokes would run together: they start where
+            // there is room between them.
+            const float a = az * kPi / 180;
+            const float from = az % 30 == 0 ? 0.0f : 24 / (step * kPi / 180);
+            if (from >= l.radius) continue;
+            const float c = std::cos(a), s = std::sin(a);
+            add_segment(l, {l.cx + from * c, l.cy + from * s}, {l.cx + l.radius * c, l.cy + l.radius * s}, out);
+        } else if (az > 0) {
+            const float x = l.left + l.w * az / 360.0f;
+            add_segment(l, {x, l.top}, {x, l.top + l.h}, out);
+        }
+    }
+    return out;
 }
 
 bool project(const Layout& layout, float e0, float e1, float& x, float& y) {
@@ -121,6 +293,11 @@ Axes sprite_axes(const Layout& layout, float e0) {
         a.dy = 1;
     }
     return a;
+}
+
+float zoomed_star_size(float size, float scale, float zoom) {
+    if (!(zoom > 1) || !(scale > 0)) return size;
+    return std::max(size, std::min(size * std::sqrt(zoom), 1 / scale));
 }
 
 void sprite_half_px(const View& view, float scale, const Star& s, float& hu, float& hv) {
@@ -202,12 +379,16 @@ void render_stars(const View& view, const StarField& field, const Image* atlas, 
             }
         }
     }
-    bgra.resize(static_cast<size_t>(W) * H);
-    for (size_t k = 0; k < bgra.size(); ++k) {
+    bgra.assign(static_cast<size_t>(W) * H, 0xFF000000u);
+    uint32_t* const out = bgra.data();
+    const float* const light = acc.data();
+    for (size_t k = 0, n = bgra.size(); k < n; ++k) {
+        const float* const l = light + k * 3;
+        if (l[0] == 0 && l[1] == 0 && l[2] == 0) continue;   // most of the sky
         uint32_t ch[3];
         for (int c = 0; c < 3; ++c)
-            ch[c] = static_cast<uint32_t>(std::lround(std::clamp(acc[k * 3 + c] * 255.0f, 0.0f, 255.0f)));
-        bgra[k] = 0xFF000000u | (ch[0] << 16) | (ch[1] << 8) | ch[2];
+            ch[c] = static_cast<uint32_t>(std::lround(std::clamp(l[c] * 255.0f, 0.0f, 255.0f)));
+        out[k] = 0xFF000000u | (ch[0] << 16) | (ch[1] << 8) | ch[2];
     }
 }
 

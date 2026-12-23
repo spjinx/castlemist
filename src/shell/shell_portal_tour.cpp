@@ -5,7 +5,8 @@
 /// Game Content Portal file, picks a map and a start point (the portal shot); clicks
 /// the start point's position, which reads the content database for the map file and
 /// opens the Map window there (its own shot); opens a model of the list; then opens a
-/// content pack in the content browser and as XML. Writes a PNG of each view into <dir>
+/// content pack in the content browser, as XML and as the object tree (whole, filtered
+/// with an object picked, from a file it uses, and in a narrow window). Writes a PNG of each view into <dir>
 /// with tour.txt, and closes the application. Driven from timers, never by blocking the
 /// event loop.
 ///
@@ -16,12 +17,14 @@
 #include "shell_portal.h"
 
 #include "shell_app.h"
+#include "shell_content_tree.h"
 #include "shell_pane_viewers.h"
 #include "shell_win32.h"
 #include "text_view.h"
 
 #include "castlemist/ui/shell_bridge.h"
 #include "castlemist/ui/shell_catalog.h"
+#include "castlemist/ui/shell_map_names.h"
 #include "castlemist/ui/shell_map_window.h"
 
 #include <algorithm>
@@ -84,6 +87,7 @@ private:
             log << "done\n";
             log.flush();
             cm::set_content_xml_view(false);
+            cm::set_content_tree_view(false);
             cm::request_close();
             return;
         }
@@ -141,6 +145,27 @@ private:
                 << " ms, viewer " << app.viewer_id << ", view kind " << app.view_kind << "\n";
             wait_ms(150, then);
         }, 120000);
+    }
+
+    void pick_object() {
+        const auto& rows = app.content_tree->rows().rows();
+        int first = -1;
+        for (size_t i = 0; i < rows.size(); ++i) {
+            if (rows[i].kind == cm::TreeRow::Folder) continue;
+            if (first < 0) first = static_cast<int>(i);
+            app.content_tree->pick(static_cast<int>(i));
+            for (const cm::TreeFile& f : app.content_tree->detail().files)
+                if (cm::base_of_file_id(f.file_id)) return;
+            if (i > 3000) break;
+        }
+        if (first >= 0) app.content_tree->pick(first);
+    }
+    void log_tree(const char* what) {
+        const cm::ContentTreeState* s = app.content_tree->state();
+        if (!s || !s->store || !s->view) return;
+        log << "  " << what << ": " << cm::content_tree_summary(*s->store, *s->view) << ", " << app.content_tree->rows().rows().size()
+            << " rows, " << s->view->ms << " ms; picked " << app.content_tree->detail().type << " " << app.content_tree->detail().name
+            << ", " << app.content_tree->detail().files.size() << " files\n";
     }
 
     void build() {
@@ -226,7 +251,7 @@ private:
                     << std::chrono::duration_cast<milliseconds>(Clock::now() - start).count() << " ms\n";
                 // Its world: give the loaders time, then photograph the Map window.
                 wait_ms(25000, [this, done] {
-                    const std::wstring caption = L"Map Window - " + std::to_wstring(map_file);
+                    const std::wstring caption = L"Map Window - " + to_wide(cm::map_file_title(cm::map_names(), map_file));
                     HWND w = FindWindowW(nullptr, caption.c_str());
                     log << "  map window " << (w ? "found" : "NOT found") << "\n";
                     shot("03-portal-map-window.png", [this, done, w] {
@@ -280,6 +305,62 @@ private:
                 (void)doc;
                 shot("06-cntc-xml.png", done);
             }, 180000);
+        });
+        // ---- 5. the object tree: whole, filtered, from a file, narrow ----
+        steps.push_back([this](auto done) {
+            const auto start = Clock::now();
+            app.run_command("view.content-tree");
+            log << "object tree: viewer " << app.viewer_id << ", view kind " << app.view_kind << "\n";
+            wait_until([this] { return app.content_tree->settled(); }, [this, done, start] {
+                const cm::ContentTreeState* s = app.content_tree->state();
+                log << "  read after " << std::chrono::duration_cast<milliseconds>(Clock::now() - start).count() << " ms (worker "
+                    << (s ? s->load_ms : 0.0) << " ms)" << (s && !s->error.empty() ? ", error " + s->error : std::string()) << "\n";
+                if (s && s->store && s->view)
+                    log << "  " << cm::content_tree_summary(*s->store, *s->view) << ", " << s->store->memory_bytes() / 1000000 << " MB\n";
+                // The first folder is open by itself; the first one in it too.
+                app.content_tree->toggle(1);
+                app.content_tree->pick(0);
+                log << "  rows " << app.content_tree->rows().rows().size() << "\n";
+                shot("07-object-tree.png", done);
+            }, 180000);
+        });
+        steps.push_back([this](auto done) {
+            app.content_tree->set_filter("skill", "a", cm::TreeShow::NamedObjects);
+            wait_until([this] { return app.content_tree->settled(); }, [this, done] {
+                pick_object();
+                log_tree("skill + a, known names");
+                if (app.content_tree->rows().rows().empty()) app.content_tree->set_filter("", "a", cm::TreeShow::NamedObjects);
+                wait_until([this] { return app.content_tree->settled(); }, [this, done] {
+                    pick_object();
+                    log_tree("on show");
+                    shot("08-object-tree-filter.png", done);
+                });
+            });
+        });
+        steps.push_back([this](auto done) {
+            // A file one of the objects uses, and back from it to the tree.
+            const auto& files = app.content_tree->detail().files;
+            uint32_t base = 0;
+            for (const cm::TreeFile& f : files)
+                if (!base) base = cm::base_of_file_id(f.file_id);
+            if (!base) {
+                log << "  the object picked uses no file of this archive\n";
+                return done();
+            }
+            open(base, [this, done] {
+                shot("09-object-file.png", [this, done] {
+                    const uint32_t before = app.applied_serial;
+                    app.run_command("go.content-object");
+                    wait_until([this, before] { return app.applied_serial != before && app.content_tree->settled(); }, [this, done] {
+                        log_tree("objects that use the file");
+                        shot("10-object-tree-from-file.png", done);
+                    });
+                });
+            });
+        });
+        steps.push_back([this](auto done) {
+            app.ui->window().set_size(slint::PhysicalSize({900, 800}));
+            shot("11-object-tree-narrow.png", done);
         });
     }
 };

@@ -29,6 +29,7 @@ namespace {
 HWND g_bs_wnd = nullptr;
 HWND g_bs_list = nullptr;
 HWND g_bs_label = nullptr;
+HWND g_bs_light = nullptr;
 HWND g_bs_owner = nullptr;
 bool g_bs_done = false;
 BakeSelectResult g_bs_result;
@@ -38,7 +39,8 @@ std::function<void(BakeSelectResult)> g_bs_then;
 HWND g_bs_disabled = nullptr;
 static_assert(shell::bs_ctl::kList == ID_BAKESEL_LIST && shell::bs_ctl::kAll == ID_BAKESEL_ALL &&
               shell::bs_ctl::kNone == ID_BAKESEL_NONE && shell::bs_ctl::kOk == ID_BAKESEL_OK &&
-              shell::bs_ctl::kCancel == ID_BAKESEL_CANCEL);
+              shell::bs_ctl::kCancel == ID_BAKESEL_CANCEL && shell::bs_ctl::kLightNone == ID_BAKESEL_LIGHT_NONE &&
+              shell::bs_ctl::kLightGame == ID_BAKESEL_LIGHT_GAME);
 
 void bs_answer_in_shell();
 
@@ -50,6 +52,7 @@ void bs_set_all_checked(bool checked) {
 void bs_finish(bool proceed) {
     if (proceed) {
         g_bs_result.proceed = true;
+        g_bs_result.gameLight = IsDlgButtonChecked(g_bs_wnd, static_cast<int>(ID_BAKESEL_LIGHT_GAME)) == BST_CHECKED;
         g_bs_result.selected.clear();
         int n = ListView_GetItemCount(g_bs_list);
         for (int i = 0; i < n; ++i) {
@@ -73,14 +76,18 @@ void bs_relayout(HWND hwnd) {
     RECT rc;
     GetClientRect(hwnd, &rc);
     int w = rc.right, h = rc.bottom;
-    constexpr int kMargin = 10, kBtnH = 28, kBtnW = 110, kLabelH = 44;
+    constexpr int kMargin = 10, kBtnH = 28, kBtnW = 110, kLabelH = 44, kLightH = 24;
 
     MoveWindow(g_bs_label, kMargin, kMargin, std::max(0, w - 2 * kMargin), kLabelH, TRUE);
     int listY = kMargin + kLabelH + 6;
-    MoveWindow(g_bs_list, kMargin, listY, std::max(0, w - 2 * kMargin), std::max(0, h - listY - kBtnH - kMargin), TRUE);
+    MoveWindow(g_bs_list, kMargin, listY, std::max(0, w - 2 * kMargin), std::max(0, h - listY - kLightH - kBtnH - kMargin - 6), TRUE);
 
     int y = h - kBtnH - kMargin;
     int x = kMargin;
+    const int lightY = y - kLightH - 3;
+    MoveWindow(g_bs_light, x, lightY + 4, 40, kLightH - 4, TRUE);
+    MoveWindow(GetDlgItem(hwnd, static_cast<int>(ID_BAKESEL_LIGHT_NONE)), x + 44, lightY, 170, kLightH, TRUE);
+    MoveWindow(GetDlgItem(hwnd, static_cast<int>(ID_BAKESEL_LIGHT_GAME)), x + 220, lightY, 130, kLightH, TRUE);
     MoveWindow(GetDlgItem(hwnd, static_cast<int>(ID_BAKESEL_ALL)), x, y, kBtnW, kBtnH, TRUE); x += kBtnW + 6;
     MoveWindow(GetDlgItem(hwnd, static_cast<int>(ID_BAKESEL_NONE)), x, y, kBtnW, kBtnH, TRUE);
     int rx = w - kMargin;
@@ -129,6 +136,7 @@ void bs_answer_in_shell() {
     g_bs_wnd = nullptr;
     g_bs_list = nullptr;
     g_bs_label = nullptr;
+    g_bs_light = nullptr;
     popup_gone(shell::Popup::BakeSelect);
     then(result);
 }
@@ -181,6 +189,7 @@ BakeSelectResult show_bake_select_dialog(HWND owner, const ModelPreview& model) 
     g_bs_wnd = nullptr;
     g_bs_list = nullptr;
     g_bs_label = nullptr;
+    g_bs_light = nullptr;
     SetForegroundWindow(owner);
 
     return g_bs_result;
@@ -233,6 +242,11 @@ bool bs_create(HWND owner, const ModelPreview& model) {
     mk(L"BUTTON", L"Select None", BS_PUSHBUTTON, ID_BAKESEL_NONE);
     mk(L"BUTTON", L"Bake Selected", BS_DEFPUSHBUTTON, ID_BAKESEL_OK);
     mk(L"BUTTON", L"Cancel", BS_PUSHBUTTON, ID_BAKESEL_CANCEL);
+    g_bs_light = mk(L"STATIC", L"Light:", SS_LEFT, 0);
+    mk(L"BUTTON", L"None (for game engines)", BS_AUTORADIOBUTTON | WS_GROUP | WS_TABSTOP, ID_BAKESEL_LIGHT_NONE);
+    mk(L"BUTTON", L"As in Game 1:1", BS_AUTORADIOBUTTON, ID_BAKESEL_LIGHT_GAME);
+    CheckRadioButton(g_bs_wnd, static_cast<int>(ID_BAKESEL_LIGHT_NONE), static_cast<int>(ID_BAKESEL_LIGHT_GAME),
+                     static_cast<int>(ID_BAKESEL_LIGHT_NONE));
 
     // One row per material actually used by some mesh -- an unused material
     // slot (present in model.materials but no ModelMeshCPU references it)
@@ -240,14 +254,15 @@ bool bs_create(HWND owner, const ModelPreview& model) {
     // Submesh indices are collected (not just a count) per the same
     // numbering the main window's "Submesh" combo and the UV Map viewer use,
     // so a choice made here can be cross-referenced against either one.
-    std::map<uint32_t, std::vector<size_t>> meshesByMat;
+    std::map<uint32_t, std::vector<size_t>> meshesByMat;   // by position in model.materials
     for (size_t i = 0; i < model.meshes.size(); ++i) {
         const auto& m = model.meshes[i];
         if (!m.vertices.empty() && !m.indices.empty()) meshesByMat[m.materialIndex].push_back(i);
     }
 
-    for (const auto& mat : model.materials) {
-        auto it = meshesByMat.find(mat.index);
+    for (size_t pos = 0; pos < model.materials.size(); ++pos) {
+        const auto& mat = model.materials[pos];
+        auto it = meshesByMat.find(static_cast<uint32_t>(pos));
         if (it == meshesByMat.end()) continue;
 
         // Same priority as material_export.cpp: the real, artist-authored

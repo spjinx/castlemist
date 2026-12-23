@@ -22,6 +22,8 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <limits>
+#include <map>
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
@@ -54,6 +56,21 @@ struct Vertex {
     uint8_t boneIdx[4] = {0, 0, 0, 0};   // BlendIndices (FVF 0x4): index into Mesh.boneBindings
     float   boneWt[4] = {1, 0, 0, 0};    // BlendWeights (FVF 0x2): normalized [0,1]
     uint8_t color[4] = {255, 255, 255, 255}; // Color (FVF 0x10), RGBA (stored BGRA)
+};
+
+/// @brief One ModelMeshMorphTargetV*: a blend shape as the file stores it, the moved
+///        vertices only. V47+ keep {word index, float3 vector} records and a token64
+///        "mesh"; V17..V46 keep separate index and vector arrays (V18+ with a "meshName"
+///        string). Both are read into the same lists.
+struct MorphTargetRaw {
+    struct Vert {
+        uint32_t index = 0;            // into the mesh's vertices
+        float v[3] = {0, 0, 0};
+    };
+    uint64_t token = 0;                // "mesh" (token64), V47+
+    std::string name;                  // "meshName", V18..V46
+    std::vector<Vert> positions, normals;
+    uint32_t dropped = 0;              // records left out: index past the mesh, or not a finite number
 };
 
 struct Mesh {
@@ -95,7 +112,42 @@ struct Mesh {
     // visibility keys (AnimClip::visTracks) show and hide this mesh, e.g. 84108's "good" /
     // "demolish" sets (2026-10-25). 0 when absent.
     uint64_t visBone = 0;
+    uint64_t meshToken = 0;    // meshName as stored (token64); bindingToken reads it
+    int sourceIndex = -1;      // its place in GEOM.meshes; a mesh that does not parse leaves a gap
+    std::vector<MorphTargetRaw> morphTargets;  // ModelMeshDataV*.morphTargets
 };
+
+/// @brief The bone token of @p mesh 's binding @p slot, as stored, or the one a rigid detail
+///        takes from the piece around it.
+///
+/// A small rigid mesh can store a null binding though the prop it sits on is animated: the food
+/// (TraySnack / TraySnck) on the Tray of 17582 and 17576, which stayed in the air while the tray
+/// moved. It takes the binding of a rigid mesh that is bound to a bone of its own name, whose
+/// name starts the detail's name, which shares its material and whose bounds hold it. No such
+/// mesh, or two that disagree: null, as stored. Works on Mesh and GeosetRaw.
+/// After upstream castlemist 2551388 (Ridwan Hidayatullah, MIT).
+template <class M>
+uint64_t bindingToken(const M& mesh, size_t slot, const std::vector<M>& meshes) {
+    constexpr uint32_t kSkinned = 0x6, kStandIn = 0x5;   // fvf weights | group; flags: a LOD stand-in
+    const uint64_t token = mesh.boneBindings[slot];
+    if (token || mesh.boneBindings.size() != 1 || (mesh.fvf & kSkinned) || !mesh.meshToken) return token;
+    uint64_t parent = 0;
+    for (const M& other : meshes) {
+        const uint64_t name = other.meshToken;
+        if (!name || name >> 60 || name == mesh.meshToken || (other.flags & kStandIn) || (other.fvf & kSkinned) ||
+            other.materialIndex != mesh.materialIndex || other.boneBindings.size() != 1 || other.boneBindings[0] != name)
+            continue;
+        uint64_t mask = 31;   // five bits a letter, the first one lowest
+        while (mask < name) mask = (mask << 5) | 31;
+        if ((mesh.meshToken & mask) != name) continue;
+        bool inside = true;
+        for (int k = 0; k < 3; ++k) inside = inside && other.minB[k] <= mesh.minB[k] && mesh.maxB[k] <= other.maxB[k];
+        if (!inside) continue;
+        if (parent && parent != name) return 0;
+        parent = name;
+    }
+    return parent;
+}
 
 // GW2 bone-name -> token64 (reverse of engine sub_140E3B5E0, ModelBones.cpp).
 // The engine tokenizes a bone name by 5-bit-packing its letters (a-z/A-Z -> 1..26,
@@ -548,6 +600,19 @@ struct ClothPiece {
     std::vector<Vertex>   verts;    // the cloth's own proxy mesh (locked verts first)
     std::vector<uint32_t> indices;  // proxy triangle list
     std::vector<ClothEdge> edges;   // lod0Constraints
+    // The file's own skin weights (ModelClothData.groups: one ModelClothMeshGroup per vertex, each a
+    // list of {bone token64, weight byte}). hasWeights: every vertex had a group and verts[i].boneIdx /
+    // boneWt hold its four heaviest bones, boneIdx indexing boneBindings exactly as on a Mesh.
+    // docs/research/gw2-cloth-weights.md. Reading them follows upstream castlemist 92f9ed7
+    // (Ridwan Hidayatullah, MIT).
+    bool hasWeights = false;
+    std::vector<uint64_t> boneBindings;
+    std::vector<int> boneBindingSkelIndex; // boneBindings[k] -> skeleton bone index (-1 = unresolved)
+    // Census facts, as stored: groups in the file, the most bones on one vertex (before the cut to
+    // four), vertices whose weight bytes do not add up to 255, and vertices with no bone at all.
+    uint32_t groupCount = 0, maxInfluences = 0, offSumVerts = 0, unweightedVerts = 0;
+    uint32_t groupBindingCount = 0;        // ModelClothData.groupBindings (V60+), not used for skinning
+    uint32_t weightedVerts = 0;            // verts[0 .. weightedVerts) have a group; the rest copy the nearest of those
 };
 
 struct Model {
@@ -557,6 +622,7 @@ struct Model {
     AnimInfo anim;
     CloudSystem effects;
     std::vector<ClothPiece> clothPieces;   // ModelFileData.clothData
+    uint16_t modlVersion = 0;              // the MODL chunk's version, set by parseCloth
     // ModelFileData.lodOverride (V16+, float[2]) as stored: the LOD0->LOD1 and
     // LOD1->LOD2 switch distances in model units (docs/research/gw2-model-lods.md).
     // 0 where the version has no field; the client then uses 3500 / 7500.
@@ -571,10 +637,22 @@ struct Model {
 // What a model's soundScript holds, as stored. Names (sounds, trigger keys, cues, categories)
 // are token64 values in the bone-name packing (tokenizeBoneName); a trigger key whose token is
 // a clip's token plays its markers' cues (metaSound names) at their times into that clip.
+/// RangeData: `max:float, min:float, min:byte`. The template names the byte `min` a second
+/// time; ArenaNet's audio tool labels it "Bias" (a dropdown beside every Min / Max pair).
+/// Real files hold 0..4 there. What each bias value does to the draw is NOT known.
+struct SoundRange { float min = 0, max = 0; uint8_t bias = 0; };
 struct SoundEnvelope {                       // EnvelopeData: output = f(input), points (offset, value)
     uint8_t inputType = 0;
     float inputScale = 1, inputOffset = 0, outputScale = 1, outputOffset = 0;
     std::vector<std::pair<float, float>> points;
+    /// The named value that drives the envelope (token64: "timeofday", "smoothspeed" ...); 0 = none.
+    uint64_t inputParameter = 0;
+    /// Script properties that replace the four scale / offset numbers (token64); 0 = none.
+    uint64_t inputOffsetProperty = 0, inputScaleProperty = 0, outputOffsetProperty = 0, outputScaleProperty = 0;
+    /// Before AMSP version 30 the struct held only `offsetType` and `offsetParameter`; they are
+    /// read into inputType / inputParameter and this is set. That the old pair means the same
+    /// as the new one is a GUESS.
+    bool legacy = false;
 };
 struct SoundParam {                          // DynamicParamData: type 0 value, 1 random, 2 envelope
     float value = 0;
@@ -582,8 +660,28 @@ struct SoundParam {                          // DynamicParamData: type 0 value, 
     float randomMin = 0, randomMax = 0;      // RandomParamData.value (type 1)
     bool hasEnvelope = false;
     SoundEnvelope envelope;                  // type 2
+    bool hasRandom = false;                  // randomParamData is set
+    SoundRange randomValue;                  // RandomParamData.value, with its bias (min / max as randomMin / randomMax)
+    SoundRange randomTime;                   // RandomParamData.time: the tool's "Time Min / Max" (seconds; what it times is a GUESS: how often a new value is drawn)
 };
-struct SoundFile { uint32_t fileId = 0; float weight = 1, volume = 1; uint64_t language = 0, condition = 0; };
+/// The curves of AttenuationData, in the order of the tool's "Override ..." rows.
+enum SoundCurve { kCurveLowPass, kCurveHighPass, kCurvePan3D, kCurveReverb, kCurveSpread3D, kCurveVolumeA, kCurveVolumeB, kCurveLfe, kSoundCurveCount };
+inline const char* soundCurveField(int c) {
+    static const char* const n[kSoundCurveCount] = {"lowPass", "highPass", "pan3D", "reverb", "spread3D", "volumeA", "volumeB", "lfe"};
+    return c >= 0 && c < kSoundCurveCount ? n[c] : "";
+}
+struct SoundAttenuation {                    // AttenuationData (MetaSoundData.attenuation ->)
+    bool hasDoppler = false;                 // version 14+
+    float doppler = 0;
+    bool has[kSoundCurveCount] = {};         // the file's version has this curve
+    SoundParam curve[kSoundCurveCount];
+    bool hasCone = false;                    // versions before 14
+    float coneInsideAngle = 0, coneOutsideAngle = 0, coneOutsideVolume = 0;
+};
+struct SoundFile {
+    uint32_t fileId = 0; float weight = 1, volume = 1; uint64_t language = 0, condition = 0;
+    uint8_t audioType = 0, noteBase = 0, noteMin = 0, noteMax = 0;
+};
 struct MetaSound {                           // MetaSoundData
     uint64_t name = 0, category = 0;
     std::vector<SoundFile> files;
@@ -594,6 +692,27 @@ struct MetaSound {                           // MetaSoundData
     float playLength[2] = {0, 0}, replayDelay[2] = {0, 0}, initialDelay[2] = {0, 0};   // {min, max}
     uint32_t loopCount = 1, flags = 0;
     uint8_t loopMode = 0, playbackMode = 0, fileIterateMode = 0;
+    // --- 2026-12-22: the rest of the struct, as stored. A field the file's version
+    // does not have keeps its default; the has* flags say which groups the version carries.
+    uint8_t playLengthBias = 0, replayDelayBias = 0, initialDelayBias = 0;
+    bool hasOffsetBone = false;              // version 7+
+    uint64_t offsetBone = 0;                 // token64 of a skeleton name, lower case ("mouth"); 0 = none
+    uint8_t positionMode = 0;
+    float positionOffset[3] = {0, 0, 0};
+    SoundRange positionOffsetAngle, positionRange;
+    bool hasChannelLimit = false;            // version 17+: channelMax and the two channel fades
+    uint32_t channelMax = 0;
+    float channelFadeIn = 0, channelFadeOut = 0;
+    uint8_t channelMode = 0, channelPriority = 0, musicPriority = 0, repeatTimeFrom = 0;
+    SoundRange startTimeOffset;
+    // How often the sound plays again by itself: how many times, and the seconds between plays.
+    SoundRange repeatCount, repeatTime;
+    bool hasReplayDelay = false;             // version 28+
+    uint64_t endCue = 0, playlistId = 0;
+    float endCueOffset = 0, modelScaleSizeFactor = 0;
+    SoundParam pan, depth, pitchMS, volumeMS;
+    uint32_t dspCount = 0;
+    SoundAttenuation attenuationData;        // every curve; valid when hasAttenuation
 };
 struct SoundMarker { uint64_t cue = 0; float time = 0; uint8_t type = 0; uint64_t end = 0; };   // end: TriggerMarkerData.end
 struct SoundTrigger { uint64_t name = 0; std::vector<SoundMarker> markers; };
@@ -820,6 +939,10 @@ struct GeosetRaw {
     /// @brief token64 per bone slot; vertex BlendIndices index into this.
     std::vector<uint64_t> boneBindings;
     float minB[3] = {0, 0, 0}, maxB[3] = {0, 0, 0};
+    /// @brief ModelMeshDataV66.meshName as stored (token64), for ::bindingToken.
+    uint64_t meshToken = 0;
+    uint64_t visBone = 0;    ///< Mesh::visBone.
+    int sourceIndex = -1;    ///< Mesh::sourceIndex: its place in GEOM.meshes.
 
     /// @brief Byte stride implied by the buffer, or 0 when the file disagrees
     ///        with itself. Compare against `grFvfDdiStride(fvf)`.
@@ -948,6 +1071,7 @@ struct AnimClipExtras {
     float radius = 0.0f;
     std::vector<uint64_t> tokenMapLinks;  ///< `tokenMapAnims[].linkToken`
     std::vector<uint64_t> constraintBones; ///< `bcAnim[].bone`
+    std::vector<uint16_t> morphGroups;    ///< `morphTrackGroups`: word[], indices of the Granny blob's track groups
     uint32_t morphTrackGroups = 0;        ///< entry counts of the tables not read further
     uint32_t lightAnims = 0, cloudAnims = 0, streakAnims = 0, lightningAnims = 0, windAnims = 0;
 };
@@ -1392,6 +1516,18 @@ inline bool classifyShaderIR(AmatShader& sh) {
     return true;
 }
 
+/// @brief A light's colour bytes as stored (B, G, R) -> R, G, B 0..1. The one place that
+///        decides the byte order of light colours: the env lights (read in the client's
+///        lighting import, 0x140c8f60e: byte 2 is red), the env backlight, and the map's
+///        `lght` point and spot lights. For `lght` and the backlight the order is likely,
+///        not read in the client (82% of the lights at torches and fires are red-first
+///        this way, 57% elsewhere; docs/research/gw2-proofs.md §2.8).
+inline void lightColorFromStored(const uint8_t bgr[3], float rgb[3]) {
+    rgb[0] = bgr[2] / 255.f;
+    rgb[1] = bgr[1] / 255.f;
+    rgb[2] = bgr[0] / 255.f;
+}
+
 // --------------------------------------------------------------------------
 class Extractor {
 public:
@@ -1427,6 +1563,16 @@ public:
         return m;
     }
 
+    // Cloth pieces and the skeleton only (no GEOM, no materials): what the cloth census reads.
+    Model extractCloth() {
+        Model m;
+        const size_t modl = findChunk("MODL");
+        try { if (modl) parseCloth(modl, m); } catch (const std::exception&) { /* cloth is optional */ }
+        try { parseSkeleton(m); } catch (const std::exception&) { /* skeleton is optional */ }
+        resolveBoneBindings(m);
+        return m;
+    }
+
     // Effects and clips only (no geometry or materials): what the fx census reads.
     Model extractEffects() {
         Model m;
@@ -1446,42 +1592,55 @@ public:
         ChunkScope scope(*this, s, end);
         out.present = true;
         size_t o; json f;
+        // By the cached layout (fieldSlot): no template walk and no JSON copy a field.
         auto f32 = [&](const std::string& t, const char* n, size_t b, float def) -> float {
-            size_t fo; json fj;
-            return fieldOffset(t, n, fo, fj) ? rdf(b + fo) : def;
+            const FieldSlot* fs = fieldSlot(t, n);
+            return fs ? rdf(b + fs->off) : def;
         };
         auto u64 = [&](const std::string& t, const char* n, size_t b) -> uint64_t {
-            size_t fo; json fj;
-            return fieldOffset(t, n, fo, fj) ? rd64(b + fo) : 0;
+            const FieldSlot* fs = fieldSlot(t, n);
+            return fs ? rd64(b + fs->off) : 0;
         };
         auto u32 = [&](const std::string& t, const char* n, size_t b, uint32_t def) -> uint32_t {
-            size_t fo; json fj;
-            return fieldOffset(t, n, fo, fj) ? rd32(b + fo) : def;
+            const FieldSlot* fs = fieldSlot(t, n);
+            return fs ? rd32(b + fs->off) : def;
         };
         auto u8 = [&](const std::string& t, const char* n, size_t b) -> uint8_t {
-            size_t fo; json fj;
-            return fieldOffset(t, n, fo, fj) ? rd8(b + fo) : 0;
+            const FieldSlot* fs = fieldSlot(t, n);
+            return fs ? rd8(b + fs->off) : 0;
         };
         // an embedded struct field: its type and start (empty type if absent)
         auto sub = [&](const std::string& t, const char* n, size_t b, size_t& at) -> std::string {
-            size_t fo; json fj;
-            if (!fieldOffset(t, n, fo, fj)) return std::string();
-            at = b + fo;
-            return fj.value("type", std::string());
+            const FieldSlot* fs = fieldSlot(t, n);
+            if (!fs) return std::string();
+            at = b + fs->off;
+            return fs->f->value("type", std::string());
         };
         // a ptr field: target type and start (0 if null)
         auto ptr = [&](const std::string& t, const char* n, size_t b, std::string& tt) -> size_t {
-            size_t fo; json fj;
-            if (!fieldOffset(t, n, fo, fj) || !fj.contains("target") || !fj["target"].is_object()) return 0;
-            tt = fj["target"].value("struct", std::string());
-            return tt.empty() ? 0 : follow(b + fo);
+            const FieldSlot* fs = fieldSlot(t, n);
+            if (!fs || !fs->f->contains("target") || !(*fs->f)["target"].is_object()) return 0;
+            tt = (*fs->f)["target"].value("struct", std::string());
+            return tt.empty() ? 0 : follow(b + fs->off);
         };
-        auto range = [&](const std::string& t, const char* n, size_t b, float mm[2]) {
+        // RangeData at `at`: max, min, and the byte the template names `min` again (the "Bias").
+        auto rangeAt = [&](const std::string& rt, size_t at) -> SoundRange {
+            SoundRange r;
+            r.min = f32(rt, "min", at, 0);   // the first "min" is the float
+            r.max = f32(rt, "max", at, 0);
+            if (const FieldSlot* bs = fieldSlot(rt, "min", 1); bs && bs->f->value("kind", std::string()) == "byte") r.bias = rd8(at + bs->off);
+            return r;
+        };
+        auto rangeB = [&](const std::string& t, const char* n, size_t b) -> SoundRange {
             size_t at = 0;
             std::string rt = sub(t, n, b, at);
-            if (rt.empty()) return;
-            mm[0] = f32(rt, "min", at, 0);   // the first "min" is the float (the byte follows)
-            mm[1] = f32(rt, "max", at, 0);
+            return rt.empty() ? SoundRange() : rangeAt(rt, at);
+        };
+        auto range = [&](const std::string& t, const char* n, size_t b, float mm[2], uint8_t* bias = nullptr) {
+            const SoundRange r = rangeB(t, n, b);
+            mm[0] = r.min;
+            mm[1] = r.max;
+            if (bias) *bias = r.bias;
         };
         auto param = [&](const std::string& t, const char* n, size_t b) -> SoundParam {
             SoundParam p;
@@ -1492,19 +1651,31 @@ public:
             p.type = u8(pt, "type", at);
             std::string rt;
             if (size_t r = ptr(pt, "randomParamData", at, rt)) {
-                float v[2] = {0, 0};
-                range(rt, "value", r, v);
-                p.randomMin = v[0];
-                p.randomMax = v[1];
+                p.hasRandom = true;
+                p.randomValue = rangeB(rt, "value", r);
+                p.randomTime = rangeB(rt, "time", r);
+                p.randomMin = p.randomValue.min;
+                p.randomMax = p.randomValue.max;
             }
             std::string et;
             if (size_t e = ptr(pt, "envelopeData", at, et)) {
                 p.hasEnvelope = true;
-                p.envelope.inputType = u8(et, "inputType", e);
+                if (fieldSlot(et, "inputType")) {
+                    p.envelope.inputType = u8(et, "inputType", e);
+                    p.envelope.inputParameter = u64(et, "inputParameter", e);
+                } else {   // before version 30
+                    p.envelope.legacy = true;
+                    p.envelope.inputType = u8(et, "offsetType", e);
+                    p.envelope.inputParameter = u64(et, "offsetParameter", e);
+                }
                 p.envelope.inputScale = f32(et, "inputScale", e, 1);
                 p.envelope.inputOffset = f32(et, "inputOffset", e, 0);
                 p.envelope.outputScale = f32(et, "outputScale", e, 1);
                 p.envelope.outputOffset = f32(et, "outputOffset", e, 0);
+                p.envelope.inputOffsetProperty = u64(et, "inputOffsetProperty", e);
+                p.envelope.inputScaleProperty = u64(et, "inputScaleProperty", e);
+                p.envelope.outputOffsetProperty = u64(et, "outputOffsetProperty", e);
+                p.envelope.outputScaleProperty = u64(et, "outputScaleProperty", e);
                 FieldArray pts = fieldArray(et, "envelopePoint", e);
                 if (!spend(pts)) pts.n = 0;
                 for (uint32_t k = 0; k < pts.n; ++k) {
@@ -1513,6 +1684,9 @@ public:
                 }
             }
             return p;
+        };
+        auto has = [&](const std::string& t, const char* n) -> bool {
+            return fieldSlot(t, n) != nullptr;
         };
         if (fieldOffset(root, "volume", o, f)) out.volume = rdf(s + o);
         try {
@@ -1534,6 +1708,10 @@ public:
                     sf.volume = f32(fa.type, "volume", fe, 1);
                     sf.language = u64(fa.type, "language", fe);
                     sf.condition = u64(fa.type, "condition", fe);
+                    sf.audioType = u8(fa.type, "audioType", fe);
+                    sf.noteBase = u8(fa.type, "noteBase", fe);
+                    sf.noteMin = u8(fa.type, "noteMin", fe);
+                    sf.noteMax = u8(fa.type, "noteMax", fe);
                     if (sf.fileId) m.files.push_back(sf);
                 }
                 m.volume = param(t, "volume", e);
@@ -1541,18 +1719,63 @@ public:
                 std::string at;
                 if (size_t a = ptr(t, "attenuation", e, at)) {
                     m.hasAttenuation = true;
-                    m.attenuationVolume = param(at, "volumeA", a);
+                    SoundAttenuation& A = m.attenuationData;
+                    A.hasDoppler = has(at, "doppler");
+                    A.doppler = f32(at, "doppler", a, 0);
+                    for (int c = 0; c < kSoundCurveCount; ++c) {
+                        A.has[c] = has(at, soundCurveField(c));
+                        if (A.has[c]) A.curve[c] = param(at, soundCurveField(c), a);
+                    }
+                    A.hasCone = has(at, "coneInsideAngle");
+                    A.coneInsideAngle = f32(at, "coneInsideAngle", a, 0);
+                    A.coneOutsideAngle = f32(at, "coneOutsideAngle", a, 0);
+                    A.coneOutsideVolume = f32(at, "coneOutsideVolume", a, 0);
+                    m.attenuationVolume = A.curve[kCurveVolumeA];
                 }
                 m.fadeIn = f32(t, "fadeInTime", e, 0);
                 m.fadeOut = f32(t, "fadeOutTime", e, 0);
-                range(t, "playLength", e, m.playLength);
-                range(t, "replayDelay", e, m.replayDelay);
-                range(t, "initialDelay", e, m.initialDelay);
+                range(t, "playLength", e, m.playLength, &m.playLengthBias);
+                range(t, "replayDelay", e, m.replayDelay, &m.replayDelayBias);
+                range(t, "initialDelay", e, m.initialDelay, &m.initialDelayBias);
                 m.loopCount = u32(t, "loopCount", e, 1);
                 m.flags = u32(t, "flags", e, 0);
                 m.loopMode = u8(t, "loopMode", e);
                 m.playbackMode = u8(t, "playbackMode", e);
                 m.fileIterateMode = u8(t, "fileIterateMode", e);
+                m.hasOffsetBone = has(t, "offsetBone");
+                m.offsetBone = u64(t, "offsetBone", e);
+                m.positionMode = u8(t, "positionMode", e);
+                {
+                    size_t po; json pj;
+                    if (fieldOffset(t, "positionOffset", po, pj) && pj.value("kind", std::string()) == "float3")
+                        for (int k = 0; k < 3; ++k) m.positionOffset[k] = rdf(e + po + 4u * (unsigned)k);
+                }
+                m.positionOffsetAngle = rangeB(t, "positionOffsetAngle", e);
+                m.positionRange = rangeB(t, "positionRange", e);
+                m.hasChannelLimit = has(t, "channelMax");
+                m.channelMax = u32(t, "channelMax", e, 0);
+                m.channelFadeIn = f32(t, "channelFadeIn", e, 0);
+                m.channelFadeOut = f32(t, "channelFadeOut", e, 0);
+                m.channelMode = u8(t, "channelMode", e);
+                m.channelPriority = u8(t, "channelPriority", e);
+                m.musicPriority = u8(t, "musicPriority", e);
+                m.repeatTimeFrom = u8(t, "repeatTimeFrom", e);
+                m.startTimeOffset = rangeB(t, "startTimeOffset", e);
+                m.repeatCount = rangeB(t, "repeatCount", e);
+                m.repeatTime = rangeB(t, "repeatTime", e);
+                m.hasReplayDelay = has(t, "replayDelay");
+                m.endCue = u64(t, "endCue", e);
+                m.playlistId = u64(t, "playlistId", e);
+                m.endCueOffset = f32(t, "endCueOffset", e, 0);
+                m.modelScaleSizeFactor = f32(t, "modelScaleSizeFactor", e, 0);
+                m.pan = param(t, "pan", e);
+                m.depth = param(t, "depth", e);
+                m.pitchMS = param(t, "pitchMS", e);
+                m.volumeMS = param(t, "volumeMS", e);
+                {
+                    size_t dof; json dj;
+                    if (fieldOffset(t, "dsp", dof, dj) && dj.value("kind", std::string()) == "array_ptr") m.dspCount = rd32(e + dof);
+                }
                 out.sounds.push_back(std::move(m));
             }
         } catch (const std::exception&) {}
@@ -2838,6 +3061,15 @@ public:
         };
         std::vector<Playlist> playlists;
         std::vector<uint64_t> musicConditions;      ///< names only (bytecode not decoded)
+        /// A sound category (`propsmall`, `ambient`...) and the distance falloff it gives a sound
+        /// that stores none: attenuation->volumeA's envelope (inputOffset, inputScale, points).
+        struct Category {
+            uint64_t name = 0;
+            bool hasRange = false;
+            float rangeOffset = 0, rangeScale = 0;
+            std::vector<std::pair<float, float>> points;
+        };
+        std::vector<Category> categories;
     };
 
     AudioSettings parseAudioSettings() {
@@ -2892,6 +3124,42 @@ public:
             p.iterateMode = rdByteField(t, "fileIterateMode", e);
             out.playlists.push_back(std::move(p));
         }
+        try {
+            const FieldArray ca = fieldArray(at, "category", a);
+            for (uint32_t i = 0; i < ca.n && i < 4096; ++i) {
+                const size_t e = ca.base + (size_t)i * ca.stride;
+                AudioSettings::Category c;
+                c.name = rdQword(ca.type, "name", e);
+                auto target = [](const json& f) {
+                    return (f.contains("target") && f["target"].is_object()) ? f["target"].value("struct", std::string()) : std::string();
+                };
+                size_t po, vo, eo; json pj, vj, ej;
+                if (fieldOffset(ca.type, "attenuation", po, pj) && pj.value("kind", std::string()) == "ptr") {
+                    const std::string att = target(pj);
+                    const size_t ab = att.empty() ? 0 : follow(e + po);
+                    if (ab && fieldOffset(att, "volumeA", vo, vj) && vj.value("kind", std::string()) == "struct") {
+                        const std::string pt = vj.value("type", std::string());
+                        if (fieldOffset(pt, "envelopeData", eo, ej) && ej.value("kind", std::string()) == "ptr") {
+                            const std::string et = target(ej);
+                            const size_t eb = et.empty() ? 0 : follow(ab + vo + eo);
+                            if (eb) {
+                                c.rangeOffset = rdFloat1(et, "inputOffset", eb);
+                                c.rangeScale = rdFloat1(et, "inputScale", eb);
+                                FieldArray pts = fieldArray(et, "envelopePoint", eb);
+                                if (pts.n > 64) pts.n = 64;
+                                if (!spend(pts)) pts.n = 0;
+                                for (uint32_t k = 0; k < pts.n; ++k) {
+                                    const size_t pe = pts.base + (size_t)k * pts.stride;
+                                    c.points.emplace_back(rdFloat1(pts.type, "offset", pe), rdFloat1(pts.type, "value", pe));
+                                }
+                                c.hasRange = c.rangeScale > 0;
+                            }
+                        }
+                    }
+                }
+                out.categories.push_back(std::move(c));
+            }
+        } catch (const std::exception&) {}
         const FieldArray mc = fieldArray(at, "musicCondition", a);
         for (uint32_t i = 0; i < mc.n && i < 100000; ++i) out.musicConditions.push_back(rdQword(mc.type, "name", mc.base + (size_t)i * mc.stride));
         return out;
@@ -3029,8 +3297,8 @@ public:
         struct Light { float color[3] = {0, 0, 0}; float intensity = 0; float direction[3] = {0, 0, 0}; };
         std::vector<Light> lights;
         // PackMapEnvDataLighting* shadowInfluence / backlightColor (byte3, read
-        // B, G, R like the lights' colour; UNPROVEN for the backlight, not traced
-        // in the client) / backlightIntensity; hasBacklight false when the
+        // B, G, R like the lights' colour through lightColorFromStored; likely for
+        // the backlight, not traced in the client) / backlightIntensity; hasBacklight false when the
         // version lacks them.
         float shadowInfluence = 0;
         bool  hasBacklight = false;
@@ -3088,7 +3356,8 @@ public:
                     // Stored B, G, R: the client's lighting import puts byte 2 in x (red), byte 1 in
                     // y, byte 0 in z (Gw2-64.exe 2026-10-14, 0x140c8f60e..0x140c8f64f), as the haze
                     // import does for its colours.
-                    l.c[0] = rd8(lp + lco + 2) / 255.f; l.c[1] = rd8(lp + lco + 1) / 255.f; l.c[2] = rd8(lp + lco) / 255.f;
+                    const uint8_t stored[3] = {rd8(lp + lco), rd8(lp + lco + 1), rd8(lp + lco + 2)};
+                    lightColorFromStored(stored, l.c);
                     l.inten = rdf(lp + ico);
                     l.dir[0] = rdf(lp + dco); l.dir[1] = rdf(lp + dco + 4); l.dir[2] = rdf(lp + dco + 8);
                 } catch (const std::exception&) { continue; }
@@ -3144,8 +3413,8 @@ public:
             out.shadowInfluence = rdFloat1(lightingType, "shadowInfluence", elem);
             size_t bc, bi; json bcf, bif;
             if (fOff(lightingType, "backlightColor", elem, bc, bcf) && fOff(lightingType, "backlightIntensity", elem, bi, bif)) {
-                out.backlightColor[0] = rd8(bc + 2) / 255.f; out.backlightColor[1] = rd8(bc + 1) / 255.f;
-                out.backlightColor[2] = rd8(bc) / 255.f;
+                const uint8_t stored[3] = {rd8(bc), rd8(bc + 1), rd8(bc + 2)};
+                lightColorFromStored(stored, out.backlightColor);
                 out.backlightIntensity = rdf(bi);
                 out.hasBacklight = true;
             }
@@ -3886,6 +4155,11 @@ public:
         // slots 0..3; Gw2-64.exe not read: the letter -> slot table is UNPROVEN beyond those). 0 = no swap.
         uint32_t blit[8] = {0, 0, 0, 0, 0, 0, 0, 0};
         uint32_t blitCount = 0;
+        // `constants` (PackMapPropConstantV*), as stored: `token` a MatConstant name, `submodel` which of the
+        // model's meshes / materials it is for. `permutation`: a token64 naming one of the MODL's permutations.
+        struct Constant { uint32_t token = 0; float value[4] = {0, 0, 0, 0}; uint32_t submodel = 0; };
+        std::vector<Constant> constants;
+        uint64_t permutation = 0;
         // The prp2 array this placement came from: "propArray", "propAnimArray",
         // "propMetaArray" or "propInstanceArray" (a base placement or one of its transforms).
         std::string group;
@@ -3994,7 +4268,7 @@ public:
             std::vector<uint32_t> texIndices;     ///< loResMaterial.texIndexArray
             uint32_t hiMaterialFileId = 0;        ///< hiResMaterial.materialFile
             std::vector<uint32_t> hiTexIndices;   ///< hiResMaterial.texIndexArray
-            uint8_t tiling[3] = {0, 0, 0};        ///< `tiling`, as stored (meaning UNPROVEN, §4.4)
+            uint8_t tiling[3] = {0, 0, 0};        ///< `tiling`, as stored: one per UV set; [1] and [2] are ground repeats per chunk
             int tilingCount = 0;                  ///< bytes of `tiling` this version has (1 or 3)
             bool hasUvData = false;               ///< `uvData` pointer is non-null
             UvData uv;                            ///< `uvData`'s fields when hasUvData, else 0
@@ -4818,6 +5092,26 @@ public:
                 p.blitCount = b ? std::min<uint32_t>(n, 8) : 0;
                 for (uint32_t k = 0; k < p.blitCount; ++k) p.blit[k] = decodeFilenameAt(b + (size_t)k * ptr_);
             }
+            if (fieldOffset(objType, "permutation", o, f) && f.value("kind", std::string()) == "qword") p.permutation = rd64(e+o);
+            if (fieldOffset(objType, "constants", o, f) && f.contains("element") && f["element"].is_object()) {
+                const std::string ct = f["element"].value("struct", std::string());
+                const int cs = typeSize(ct);
+                uint32_t n = 0;
+                const size_t b = arrayAt(e + o, n);
+                size_t to, vo, so; json tf, vf, sf;
+                if (b && cs > 0 && n <= 256 && b + (size_t)n * cs <= n_ && fieldOffset(ct, "token", to, tf) &&
+                    fieldOffset(ct, "constant", vo, vf)) {
+                    const bool sub = fieldOffset(ct, "submodel", so, sf);
+                    for (uint32_t k = 0; k < n; ++k) {
+                        const size_t c = b + (size_t)k * cs;
+                        typename MapProp::Constant pc;
+                        pc.token = rd32(c + to);
+                        for (int j = 0; j < 4; ++j) pc.value[j] = rdf(c + vo + 4 * j);
+                        if (sub) pc.submodel = rd32(c + so);
+                        p.constants.push_back(pc);
+                    }
+                }
+            }
         };
 
         size_t off; json fj;
@@ -4864,6 +5158,8 @@ public:
                         q.guid = p.guid;   // nor a guid: the laye chunk's layers are the base record's (2026-10-26)
                         std::copy(std::begin(p.blit), std::end(p.blit), std::begin(q.blit));   // nor blits: the base's
                         q.blitCount = p.blitCount;
+                        q.constants = p.constants;
+                        q.permutation = p.permutation;
                         size_t o; json f;
                         if (fieldOffset(trType, "position", o, f)) for (int k=0;k<3;++k) q.pos[k] = rdf(te+o+4*k);
                         if (fieldOffset(trType, "rotation", o, f)) for (int k=0;k<3;++k) q.rot[k] = rdf(te+o+4*k);
@@ -5406,7 +5702,54 @@ public:
             if (!meshStart) continue;
             try {
                 out.push_back(parseGeosetRaw(meshType, meshStart));
+                out.back().sourceIndex = (int)i;
             } catch (const std::exception&) { /* skip a bad geoset, keep going */ }
+        }
+        return out;
+    }
+
+    /// @brief One GEOM mesh's blend shapes without its vertices: what `gw2dat_cli
+    ///        morph-census` counts.
+    struct MeshMorphs {
+        int sourceIndex = -1;
+        uint64_t meshToken = 0;
+        uint32_t flags = 0, vertexCount = 0;
+        uint32_t declared = 0;                 ///< the morphTargets count as stored, before any check
+        std::vector<MorphTargetRaw> targets;
+    };
+    /// @brief Every GEOM mesh, in file order; empty without a GEOM chunk. @p version: the chunk's.
+    std::vector<MeshMorphs> meshMorphs(uint16_t* version = nullptr) {
+        std::vector<MeshMorphs> out;
+        std::string root; uint16_t ver = 0;
+        const size_t geom = findChunk("GEOM", &root, &ver);
+        if (version) *version = ver;
+        if (!geom || root.empty()) return out;
+        size_t off; json fj;
+        if (!fieldOffset(root, "meshes", off, fj)) return out;
+        uint32_t count = 0;
+        const size_t base = arrayAt(geom + off, count);
+        const std::string meshType = fj["element"].value("struct", std::string());
+        for (uint32_t i = 0; base && i < count && span(base + (size_t)i * ptr_, ptr_); ++i) {
+            const size_t s = follow(base + (size_t)i * ptr_);
+            if (!s) continue;
+            MeshMorphs m;
+            m.sourceIndex = (int)i;
+            try {
+                if (fieldOffset(meshType, "flags", off, fj)) m.flags = rd32(s + off);
+                if (fieldOffset(meshType, "meshName", off, fj) && fj.value("kind", std::string()) == "token64")
+                    m.meshToken = rd64(s + off);
+                if (fieldOffset(meshType, "morphTargets", off, fj)) m.declared = rd32(s + off);
+                if (fieldOffset(meshType, "geometry", off, fj)) {
+                    const std::string geoType = fj["target"].value("struct", std::string());
+                    const size_t g = follow(s + off);
+                    size_t vo, co; json vf, cf;
+                    if (g && fieldOffset(geoType, "verts", vo, vf) &&
+                        fieldOffset(vf.value("type", std::string()), "vertexCount", co, cf))
+                        m.vertexCount = rd32(g + vo + co);
+                }
+                m.targets = readMorphTargets(meshType, s, m.vertexCount);
+            } catch (const std::exception&) {}
+            out.push_back(std::move(m));
         }
         return out;
     }
@@ -5705,6 +6048,8 @@ private:
         size_t off; json fj;
         if (fieldOffset(meshType, "materialIndex", off, fj)) g.materialIndex = rd32(s + off);
         if (fieldOffset(meshType, "flags", off, fj)) g.flags = rd32(s + off);
+        if (fieldOffset(meshType, "meshName", off, fj)) g.meshToken = rd64(s + off);
+        if (fieldOffset(meshType, "visBone", off, fj)) g.visBone = rd64(s + off);
         if (fieldOffset(meshType, "minBound", off, fj)) for (int i=0;i<3;++i) g.minB[i]=rdf(s+off+4*i);
         if (fieldOffset(meshType, "maxBound", off, fj)) for (int i=0;i<3;++i) g.maxB[i]=rdf(s+off+4*i);
         if (fieldOffset(meshType, "boneBindings", off, fj)) {
@@ -5888,20 +6233,62 @@ private:
         return s < 0 ? 4 : s;
     }
     int typeSize(const std::string& typeName) const {
-        if (!types_->contains(typeName)) return 0;
-        int total = 0;
-        for (const auto& f : (*types_)[typeName]["fields"]) total += fieldSize(f);
-        return total;
+        const TypeLayout* L = layoutOf(typeName);
+        return L ? L->size : 0;
     }
     // offset of a named field within a struct type + the field json
     bool fieldOffset(const std::string& typeName, const std::string& name, size_t& off, json& out) const {
-        if (!types_->contains(typeName)) return false;
-        size_t o = 0;
-        for (const auto& f : (*types_)[typeName]["fields"]) {
-            if (f.value("name", std::string()) == name) { off = o; out = f; return true; }
-            o += fieldSize(f);
+        const FieldSlot* s = fieldSlot(typeName, name.c_str());
+        if (!s) return false;
+        off = s->off;
+        out = *s->f;
+        return true;
+    }
+
+    /// A struct type laid out once: each field's name, offset and template entry, and the
+    /// type's size. The readers ask for the same few types thousands of times (a sound
+    /// script reads some 150 fields a sound), and walking the template for each asked
+    /// field summed every field before it again.
+    struct FieldSlot { std::string name; size_t off = 0; const json* f = nullptr; };
+    struct TypeLayout { std::vector<FieldSlot> fields; int size = 0; };
+    mutable std::map<std::string, TypeLayout> layouts_;
+    mutable int layoutDepth_ = 0;
+    /// The layout of @p typeName; null for a type the template does not have. A type
+    /// that embeds itself (a damaged template) stops at 32 levels with what it has.
+    const TypeLayout* layoutOf(const std::string& typeName) const {
+        if (auto it = layouts_.find(typeName); it != layouts_.end()) return &it->second;
+        if (!types_->contains(typeName)) return nullptr;
+        const json& t = (*types_)[typeName];
+        TypeLayout L;
+        if (layoutDepth_ < 32 && t.contains("fields")) {
+            ++layoutDepth_;
+            size_t o = 0;
+            for (const auto& f : t["fields"]) {
+                L.fields.push_back({f.value("name", std::string()), o, &f});
+                o += static_cast<size_t>(fieldSize(f));
+            }
+            --layoutDepth_;
+            L.size = static_cast<int>(o);
         }
-        return false;
+        return &(layouts_[typeName] = std::move(L));
+    }
+    /// The (nth + 1)-th field named @p name of @p typeName; null when there is none.
+    const FieldSlot* fieldSlot(const std::string& typeName, const char* name, int nth = 0) const {
+        const TypeLayout* L = layoutOf(typeName);
+        if (!L) return nullptr;
+        for (const FieldSlot& s : L->fields)
+            if (s.name == name && nth-- == 0) return &s;
+        return nullptr;
+    }
+
+    /// As fieldOffset, for the (nth + 1)-th field of that name: RangeData names two fields
+    /// `min` (a float, then a byte).
+    bool fieldOffsetNth(const std::string& typeName, const std::string& name, int nth, size_t& off, json& out) const {
+        const FieldSlot* s = fieldSlot(typeName, name.c_str(), nth);
+        if (!s) return false;
+        off = s->off;
+        out = *s->f;
+        return true;
     }
 
     /// @brief An `array_ptr` field resolved: element struct name (empty for a
@@ -6209,8 +6596,55 @@ private:
             if (!meshStart) continue;
             try {
                 out.meshes.push_back(parseMesh(meshType, meshStart));
+                out.meshes.back().sourceIndex = (int)i;
             } catch (const std::exception&) { /* skip a bad mesh, keep going */ }
         }
+    }
+
+    // {index, float3} records, or an index array beside a vector array: the moved vertices of
+    // one target that name a vertex of the mesh, finite numbers only.
+    void readMorphVerts(const std::string& targetType, size_t at, const char* records, const char* indices,
+                        uint32_t vertexCount, std::vector<MorphTargetRaw::Vert>& out, uint32_t& dropped) {
+        const FieldArray rec = fieldArray(targetType, records, at);
+        const FieldArray idx = fieldArray(targetType, indices, at);
+        size_t io = 0, vo = 0; json f;
+        const bool joined = !rec.type.empty();
+        if (joined ? !fieldOffset(rec.type, "index", io, f) || !fieldOffset(rec.type, "vector", vo, f)
+                   : idx.stride != 2 || rec.stride != 12)
+            return;
+        const uint32_t n = joined ? rec.n : std::min(rec.n, idx.n);
+        // A target moves a vertex once, so more records than vertices is damage: the rest is left out.
+        const uint32_t take = std::min(n, vertexCount);
+        dropped += n - take;
+        out.reserve(take);
+        for (uint32_t i = 0; i < take; ++i) {
+            const size_t e = rec.base + (size_t)i * rec.stride;
+            MorphTargetRaw::Vert v;
+            v.index = joined ? rd16(e + io) : rd16(idx.base + 2ull * i);
+            for (int k = 0; k < 3; ++k) v.v[k] = rdf(e + vo + 4 * k);
+            if (v.index < vertexCount && std::isfinite(v.v[0]) && std::isfinite(v.v[1]) && std::isfinite(v.v[2]))
+                out.push_back(v);
+            else
+                ++dropped;
+        }
+    }
+
+    // ModelMeshDataV17+.morphTargets of the mesh at `s`. The count is checked against the file
+    // (fieldArray) and capped: a glTF viewer or a renderer has no use for thousands.
+    std::vector<MorphTargetRaw> readMorphTargets(const std::string& meshType, size_t s, uint32_t vertexCount) {
+        std::vector<MorphTargetRaw> out;
+        const FieldArray a = fieldArray(meshType, "morphTargets", s);
+        for (uint32_t i = 0; i < a.n && i < 1024 && !a.type.empty(); ++i) {
+            const size_t e = a.base + (size_t)i * a.stride;
+            MorphTargetRaw t;
+            size_t o; json f;
+            if (fieldOffset(a.type, "mesh", o, f) && f.value("kind", std::string()) == "token64") t.token = rd64(e + o);
+            if (fieldOffset(a.type, "meshName", o, f)) t.name = readCString(follow(e + o));
+            readMorphVerts(a.type, e, "positions", "positionIndices", vertexCount, t.positions, t.dropped);
+            readMorphVerts(a.type, e, "normals", "normalIndices", vertexCount, t.normals, t.dropped);
+            out.push_back(std::move(t));
+        }
+        return out;
     }
 
     Mesh parseMesh(const std::string& meshType, size_t s) {
@@ -6220,6 +6654,7 @@ private:
         if (fieldOffset(meshType, "flags", off, fj)) mesh.flags = rd32(s + off);
         if (fieldOffset(meshType, "meshName", off, fj)) {
             const uint64_t tok = rd64(s + off);
+            mesh.meshToken = tok;
             mesh.meshName = detokenizeName64(tok);
             mesh.meshLabel = labelName64(tok);
         }
@@ -6241,6 +6676,9 @@ private:
         if (!geo) throw std::runtime_error("null geometry");
         std::string geoType = fj["target"].value("struct", std::string());
         parseGeom(geoType, geo, mesh);
+        try {
+            mesh.morphTargets = readMorphTargets(meshType, s, static_cast<uint32_t>(mesh.vertices.size()));
+        } catch (const std::exception&) { /* damaged shapes: the mesh itself still shows */ }
         return mesh;
     }
 
@@ -6322,6 +6760,7 @@ private:
     void parseCloth(size_t modl, Model& out) {
         std::string root; uint16_t ver = 0;
         (void)findChunk("MODL", &root, &ver);
+        out.modlVersion = ver;
         if (root.empty()) return;
         size_t off; json f;
         if (!fieldOffset(root, "clothData", off, f)) return;
@@ -6361,8 +6800,14 @@ private:
                     if (vb) decodeVertices(vbase, vb, tmp);
                 }
             }
+            // The archive's cloth carries no tangent frame (none of the 317 pieces of the player races' hair,
+            // 2026-12-21; the client's cloth step makes one). Left at zero, a normal-mapped shader draws the
+            // cloth black: normalize(0) is NaN. The rest shape gets the frame of its own UVs.
+            if (!tmp.hasTangents) repairTangentFrames(tmp, std::vector<bool>(tmp.vertices.size(), true));
             cp.verts = std::move(tmp.vertices);
             cp.indices = std::move(tmp.indices);
+            // A bad weight table costs the piece its weights, never the piece.
+            try { parseClothGroups(e, ct, cp); } catch (const std::exception&) { clearClothWeights(cp); }
             // lod0Constraints: array_ptr<ModelClothConstraintV*> {distance(half),relationship,vertIndexA,vertIndexB}
             if (fieldOffset(ct, "lod0Constraints", o, ff)) {
                 std::string kt = ff.contains("element") && ff["element"].is_object()
@@ -6385,7 +6830,101 @@ private:
         }
     }
 
-    // Rebuild only damaged float frames. Use the largest usable incident face
+    static void clearClothWeights(ClothPiece& cp) {
+        cp.hasWeights = false;
+        cp.boneBindings.clear();
+        for (Vertex& v : cp.verts) {
+            for (int k = 0; k < 4; ++k) { v.boneIdx[k] = 0; v.boneWt[k] = k == 0 ? 1.0f : 0.0f; }
+        }
+    }
+
+    // ModelClothData.groups -> per-vertex bone weights. Group g belongs to proxy vertex g; each group
+    // lists {token64 bone, byte weight} (V20+; V19 stores a word index we cannot name, so it gets no
+    // weights). A vertex keeps its four heaviest bones, renormalised. Any count that does not fit the
+    // file, more groups than vertices, or more than 256 distinct bones leaves the piece without
+    // weights. Ported from upstream castlemist 92f9ed7 parseClothGroups
+    // (Ridwan Hidayatullah, MIT); this one bounds every array and keeps the heaviest four.
+    void parseClothGroups(size_t piece, const std::string& type, ClothPiece& cp) {
+        size_t o = 0; json f;
+        if (fieldOffset(type, "groupBindings", o, f)) cp.groupBindingCount = rd32(piece + o);
+        const FieldArray groups = fieldArray(type, "groups", piece);
+        cp.groupCount = groups.n;
+        if (!groups.n || groups.type.empty() || groups.n > cp.verts.size()) return;
+        size_t tokOff = 0, wOff = 0, wArr = 0; json jf;
+        if (!fieldOffset(groups.type, "weights", wArr, jf)) return;
+        const std::string wt = jf.contains("element") && jf["element"].is_object()
+                                   ? jf["element"].value("struct", std::string()) : std::string();
+        if (wt.empty() || !fieldOffset(wt, "token", tokOff, jf) || jf.value("kind", std::string()) != "token64" ||
+            !fieldOffset(wt, "weight", wOff, jf))
+            return;
+        const int ws = typeSize(wt);
+        if (ws <= 0) return;
+        std::unordered_map<uint64_t, uint8_t> slots;
+        std::vector<std::pair<uint64_t, uint32_t>> inf;
+        for (uint32_t i = 0; i < groups.n; ++i) {
+            uint32_t wn = 0;
+            const size_t wb = arrayAt(groups.base + (size_t)i * groups.stride + wArr, wn);
+            if (!wb || !span(wb, (uint64_t)wn * (uint64_t)ws)) wn = 0;
+            // No vertex in the archive names more than 4 bones. A damaged count must not cost a
+            // search per entry: past 64 the piece goes without weights.
+            if (wn > 64) { clearClothWeights(cp); return; }
+            inf.clear();
+            uint32_t sum = 0;
+            for (uint32_t j = 0; j < wn; ++j) {
+                const size_t p = wb + (size_t)j * (size_t)ws;
+                const uint64_t tok = rd64(p + tokOff);
+                const uint32_t wv = rd8(p + wOff);
+                if (!wv || !tok) continue;
+                sum += wv;
+                auto it = std::find_if(inf.begin(), inf.end(), [&](const auto& q) { return q.first == tok; });
+                if (it != inf.end()) it->second += wv;
+                else inf.emplace_back(tok, wv);
+            }
+            cp.maxInfluences = std::max<uint32_t>(cp.maxInfluences, (uint32_t)inf.size());
+            if (sum != 255) ++cp.offSumVerts;
+            Vertex& v = cp.verts[i];
+            for (int k = 0; k < 4; ++k) { v.boneIdx[k] = 0; v.boneWt[k] = 0.0f; }
+            if (inf.empty()) { ++cp.unweightedVerts; continue; }
+            std::stable_sort(inf.begin(), inf.end(), [](const auto& x, const auto& y) { return x.second > y.second; });
+            if (inf.size() > 4) inf.resize(4);
+            uint32_t kept = 0;
+            for (const auto& q : inf) kept += q.second;
+            for (size_t k = 0; k < inf.size(); ++k) {
+                auto it = slots.find(inf[k].first);
+                if (it == slots.end()) {
+                    if (slots.size() >= 256) { clearClothWeights(cp); return; }
+                    it = slots.emplace(inf[k].first, (uint8_t)slots.size()).first;
+                    cp.boneBindings.push_back(inf[k].first);
+                }
+                v.boneIdx[k] = it->second;
+                v.boneWt[k] = (float)inf[k].second / (float)kept;
+            }
+        }
+        // A vertex with no bone rides the piece's first bone, so every vertex sums to 1.
+        if (cp.boneBindings.empty()) { clearClothWeights(cp); return; }
+        for (Vertex& v : cp.verts)
+            if (v.boneWt[0] + v.boneWt[1] + v.boneWt[2] + v.boneWt[3] <= 0.0f) v.boneWt[0] = 1.0f;
+        cp.weightedVerts = groups.n;
+        // Fewer groups than vertices (about 1 piece in 14): group g is vertex g and the last vertices
+        // have none (measured: docs/research/gw2-cloth-weights.md). Those take the bones of the nearest
+        // vertex that has a group. That part is our guess, not the file's.
+        const size_t n = cp.verts.size();
+        if ((uint64_t)(n - groups.n) * groups.n > 200000000ull) { clearClothWeights(cp); cp.weightedVerts = 0; return; }
+        for (size_t i = groups.n; i < n; ++i) {
+            Vertex& v = cp.verts[i];
+            size_t best = 0; float bestD = std::numeric_limits<float>::max();
+            for (size_t k = 0; k < groups.n; ++k) {
+                const Vertex& w = cp.verts[k];
+                const float dx = w.px - v.px, dy = w.py - v.py, dz = w.pz - v.pz;
+                const float d = dx * dx + dy * dy + dz * dz;
+                if (d < bestD) { bestD = d; best = k; }
+            }
+            for (int k = 0; k < 4; ++k) { v.boneIdx[k] = cp.verts[best].boneIdx[k]; v.boneWt[k] = cp.verts[best].boneWt[k]; }
+        }
+        cp.hasWeights = true;
+    }
+
+    // Rebuild only the frames marked bad (cloth: every one). Use the largest usable incident face
     // per vertex so opposing charts cannot cancel one another at a UV mirror.
     static void repairTangentFrames(Mesh& mesh, const std::vector<bool>& bad) {
         using namespace castlemist::tangent_frame;
@@ -7551,8 +8090,15 @@ private:
         for (auto& mesh : out.meshes) {
             mesh.boneBindingSkelIndex.assign(mesh.boneBindings.size(), -1);
             for (size_t k = 0; k < mesh.boneBindings.size(); ++k) {
-                auto it = tokMap.find(mesh.boneBindings[k]);
+                auto it = tokMap.find(bindingToken(mesh, k, out.meshes));
                 if (it != tokMap.end()) mesh.boneBindingSkelIndex[k] = it->second;
+            }
+        }
+        for (auto& cp : out.clothPieces) {
+            cp.boneBindingSkelIndex.assign(cp.boneBindings.size(), -1);
+            for (size_t k = 0; k < cp.boneBindings.size(); ++k) {
+                auto it = tokMap.find(cp.boneBindings[k]);
+                if (it != tokMap.end()) cp.boneBindingSkelIndex[k] = it->second;
             }
         }
     }
@@ -7591,7 +8137,9 @@ private:
         const FieldArray bc = fieldArray(clipType, "bcAnim", clip);
         if (!bc.type.empty() && fieldOffset(bc.type, "bone", o, f))
             for (uint32_t k = 0; k < bc.n && k < 4096; ++k) c.constraintBones.push_back(rd64(bc.base + (size_t)k * bc.stride + o));
-        c.morphTrackGroups = fieldArray(clipType, "morphTrackGroups", clip).n;
+        const FieldArray mg = fieldArray(clipType, "morphTrackGroups", clip);
+        c.morphTrackGroups = mg.n;
+        for (uint32_t k = 0; k < mg.n && mg.stride == 2 && k < 4096; ++k) c.morphGroups.push_back(rd16(mg.base + 2ull * k));
         c.lightAnims = fieldArray(clipType, "lightAnimData", clip).n;
         c.cloudAnims = fieldArray(clipType, "cloudAnim", clip).n;
         c.streakAnims = fieldArray(clipType, "streakAnim", clip).n;

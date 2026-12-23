@@ -249,8 +249,12 @@ int64_t draw_sprite(Canvas& cv, const View& view, const Sprite& s) {
                 const float alpha = tex[3] * s.col[3] * rim;
                 ++shaded;
                 if (!(alpha > 0.0005f)) continue;
+                // A material that blends by SrcAlpha gets the colour as it is: the blend applies
+                // the alpha, so multiplying here too would count it twice (PSPartStraight).
+                // Every other blend gets it premultiplied, as PSPart writes it.
+                const float weight = (s.blend.from_material && s.blend.src == Factor::SrcAlpha ? 1.0f : alpha) * s.blend.colour_gain;
                 for (int k = 0; k < 3; ++k) {
-                    const float src = tex[k] * s.col[k] * alpha;   // premultiplied, as PSPart writes it
+                    const float src = tex[k] * s.col[k] * weight;
                     const float dst = row[k];
                     const float out = src * factor_value(s.blend.src, src, alpha, dst) +
                                       dst * factor_value(s.blend.dst, src, alpha, dst);
@@ -420,7 +424,7 @@ std::shared_ptr<const Scene> make_scene(const ModelPreview& model, uint32_t file
     auto scene = std::make_shared<Scene>();
     Scene& s = *scene;
     s.file_id = file_id;
-    s.input = fxsim::make_input(model);
+    s.input = fxsim::make_input(model, fxsim::Bones::AtRest);
     s.lights = model.effectLights;
     s.streaks = static_cast<int>(model.streaks.size());
     s.bolts = static_cast<int>(model.lightning.size());
@@ -444,9 +448,11 @@ std::shared_ptr<const Scene> make_scene(const ModelPreview& model, uint32_t file
                 }
                 e.texture = by_material[m];
                 e.blend = blend_of_state(mat.hasRenderState, mat.renderState);
+                if (e.blend.from_material && mat.colourTimesTwo) e.blend.colour_gain = 2;
             }
         }
-        e.distortion = is_distortion(in.e);
+        // ... or its material's shader reads the scene behind it (ModelMaterialCPU::sceneDistortion).
+        e.distortion = is_distortion(in.e) || (e.material >= 0 && model.materials[static_cast<size_t>(e.material)].sceneDistortion);
         if (e.distortion) ++s.distortion;
         else {
             if (!e.blend.from_material) ++no_state;
@@ -530,7 +536,14 @@ std::shared_ptr<const Scene> make_scene(const ModelPreview& model, uint32_t file
                               ? "This model has no particle emitters."
                               : "This model has no particle emitters (it has lights, streaks or lightning only).");
     }
-    note("sprites are their texture times the particle colour; the material's own game shader (AMAT) is not run");
+    {
+        size_t hidden = 0;
+        for (const fxsim::EmitterIn& e : s.input.emitters) hidden += e.hidden ? 1 : 0;
+        if (hidden)
+            s.notes.push_back(std::to_string(hidden) + " of " + std::to_string(s.input.emitters.size()) +
+                              " emitters are hidden at rest: the zeropose clip hides their bones until another clip shows them.");
+    }
+    note("sprites are their texture times the particle colour (twice that where the material's shader doubles it); the game shader (AMAT) itself is not run");
     note("every sprite gets a soft round edge (its outer 28 % fades), as the classic preview draws them");
     note("sprite alpha is scaled by 0.55 (the classic preview's moderation); the game's exposure is not read");
     note("no depth: the model's meshes are not drawn here, so nothing hides a particle");

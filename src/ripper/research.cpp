@@ -202,10 +202,11 @@ json research_manifest(const character::CharacterManifest& manifest, bool identi
 
 json research_cli_record(const std::map<std::string, std::string>& args, bool identity) {
     static const std::set<std::string> kBools = {"combined", "metres",   "aquatic",        "no-morphs",
-                                                 "no-look",  "animations", "research",     "record-identity"};
+                                                 "no-look",  "animations", "research",     "record-identity",
+                                                 "no-outfit-helm"};
     static const std::set<std::string> kInts = {"face",       "hair",          "beard",       "ears",        "pattern",
                                                 "physique",   "skin-color",    "hair-color",  "hair-color2",
-                                                "eye-color",  "pattern-color", "glow-color"};
+                                                "eye-color",  "pattern-color", "glow-color",  "outfit"};
     static const std::set<std::string> kFiles = {"manifest", "dat", "out", "index", "cmap"};
     json out = json::object();
     for (const auto& [key, value] : args) {

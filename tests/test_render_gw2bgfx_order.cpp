@@ -75,3 +75,19 @@ CM_TEST(gw2bgfx_order, shared_programs_ranks_and_edges) {
     CHECK_EQ(seq(r::gw2bgfx_draw_order({0, 0, 0}, {5})), std::string("0,1,2"));
     CHECK(r::gw2bgfx_draw_order({}, {}).empty());
 }
+
+// Glass that samples the scene goes after the opaque draws (that scene) and before the blended
+// ones; without glass nothing moves, so the door's order above holds through the new rank too.
+CM_TEST(gw2bgfx_order, glass_between_opaque_and_blended) {
+    const auto rank = [](uint8_t blend, uint8_t ref, bool glass) {
+        return r::gw2bgfx_order_rank(r::gw2bgfx_blend_rank(blend, ref), glass);
+    };
+    // blended, glass (opaque state), opaque, glass (blended state), alpha-tested, multiply
+    const std::vector<uint8_t> ranks = {rank(kScreen, 0, false), rank(kOpaque, 0, true),         rank(kOpaque, 0, false),
+                                        rank(kAlpha, 0, true),   rank(kOpaque, kAlphaRef, false), rank(kMultiply, 0, false)};
+    CHECK_EQ(seq(r::gw2bgfx_draw_order(ranks, {1, 2, 3, 4, 5, 6})), std::string("2,4,1,3,5,0"));
+
+    const uint8_t a = rank(kAlpha, kAlphaRef, false), s = rank(kScreen, 0, false), o = rank(kOpaque, 0, false);
+    CHECK_EQ(seq(r::gw2bgfx_draw_order({a, o, o, o, o, a, o, o, s, s, a}, {9, 10, 11, 12, 13, 9, 14, 14, 15, 15, 16})),
+             std::string("0,5,1,2,3,4,6,7,10,8,9"));
+}

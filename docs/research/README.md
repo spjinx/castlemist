@@ -52,10 +52,14 @@ names an address, that is `Gw2-64.exe` with ASLR disabled, imagebase
 | [gw2-clip-material-anim.md](gw2-clip-material-anim.md) | what a clip's `uvAnimData` / `matConstAnim` do: **uvAnim type 3 = U, 4 = V translation** of the texture's UV set (mask split on MODL 2155705, the hall's staged rebuild), types 0/1/2 unapplied; the rest rule (zeropose's `initial`, then file order) and how often clips disagree on it |
 | [gw2-granny-64bit.md](gw2-granny-64bit.md) | granny blobs are 32- **or** 64-bit. Read a 64-bit one as 32-bit and you get zero-length arrays, not an error -- animations silently came out 0.0 s long |
 | [gw2-cloth-system.md](gw2-cloth-system.md) | the Verlet/PBD cloth solver, reconstructed |
+| [gw2-cloth-weights.md](gw2-cloth-weights.md) | **every cloth piece stores its own bone weights** (`ModelClothData.groups`, group g = vertex g; all 9,210 pieces in the archive, never more than four bones). And a cape skin lists one model per race: we wore the human male's on everyone |
 | [gw2-particle-system.md](gw2-particle-system.md) | baked emitters in MODL cloudData/lightData |
 | [gw2-material-channels.md](gw2-material-channels.md) | what each channel of a model's textures means per shader (AMAT): the profile table the VRChat export is built on, plus a per-model survey. The same diffuse alpha is "interior weight" in one shader and "shine" in the next, so channels cannot be read without the AMAT |
 | [gw2-shader-dyes.md](gw2-shader-dyes.md) | mounts dye **in the pixel shader**, not in a texture: a `dyemask` (RGBA = channels 1-4) and twelve `hsmnt*` affine rows in the MODL constants. The CPU dye matrix maps onto them exactly; also what a material/shader editing UI could change, and how |
-| [bgfx-character.md](bgfx-character.md) | Ridwan Hidayatullah's upstream notes on character assembly in Game 1:1: the `PackCompositeV20` record offsets, blit-group order, `CharLightCurve` in AMAT 156199 PS 37, `TimeOfDay.x` and Sylvari glow. The editor it describes is upstream only, not in Castlemist |
+| [bgfx-character.md](bgfx-character.md) | Ridwan Hidayatullah's upstream notes on character assembly in Game 1:1: the `PackCompositeV20` record offsets, blit-group order, `CharLightCurve` in AMAT 156199 PS 37, `TimeOfDay.x` and Sylvari glow. Castlemist's own editor after it: [character-editor.md](character-editor.md) |
+| [character-editor.md](character-editor.md) | The Character Creation editor: what came from Ridwan's upstream editor (2d56a6f, 5028893, f2aa4fe) and what is ours: slot table, strict paste, bone pairing |
+| [gw2-armor-atlas.md](gw2-armor-atlas.md) | the character atlas's 16 slots (`rectIndex` groups) per layout, measured on real meshes: slots 2 and 5 are the boot and glove overlap meshes, Medium armor uses the Heavy layout, and ArenaNet's own UV sheet agrees |
+| [gw2-blend-shapes.md](gw2-blend-shapes.md) | the 406 models with blend shapes of their own (face forms, breaking props, gliders), how they are stored, the clips that move them, and that none is a viseme |
 | [gw2-model-lods.md](gw2-model-lods.md) | index-buffer LODs inside one MODL, where the switch distances live (prp2 lod1/lod2, MODL lodOverride), and how to export them for a Unity LODGroup. Amended 2026-10-17: the client's own rule and the three maps' LOD coverage |
 | [poiyomi-10-importer.md](poiyomi-10-importer.md) | Poiyomi Toon 10 facts for the Unity importer: shader name, exact property names, presets, keywords and locking, and the editor APIs that build materials and a prefab. §6 (2026-10-17): Poiyomi Pro 10 and 11 shader names, how the version is told apart, and locking |
 
@@ -63,11 +67,15 @@ names an address, that is `Gw2-64.exe` with ASLR disabled, imagebase
 
 | note | what it settles |
 | ---- | --------------- |
+| [gw2-map-names.md](gw2-map-names.md) | where a map's name is in the archive: the content database's map objects and the text files, in five languages |
+| [gw2-map-metadata.md](gw2-map-metadata.md) | the mMet list of every map id with its type number, and which type names the web API confirms |
 | [gw2-map-scene.md](gw2-map-scene.md) | prop placement out of mapc/area prp2. GW2 is Z-up |
 | [gw2-world-frame.md](gw2-world-frame.md) | the world's frame: Z-up map space, units, bounds, and the conversions to Unity and Blender (measured with the frame probe) |
 | [gw2-terrain-to-unity.md](gw2-terrain-to-unity.md) | converting GW2 terrain, foliage (zon2), trees and decals to Unity Terrain for VRChat (Built-in, PC/Quest): mapping, pipeline proposal, unknowns. §1.3 corrected 2026-10-18 to the client's zon2 decode, plus the zone scatter rule that reproduces all 4750 collider trees |
 | [gw2-terrain-heightmap.md](gw2-terrain-heightmap.md) | the heightmap is chunk-**tiled**, 35x35 verts at stride 32 with 3 overlapping. Read flat, terrain renders as a squeezed wavy mat |
+| [gw2-proofs.md](gw2-proofs.md) | what the UNPROVEN marks became on 2026-12-22: proven, likely or still open, with counts, and a ranked list of code changes |
 | [gw2-sky.md](gw2-sky.md) | how GW2 draws its sky: the hemicube skybox, sky layers, the axis map to Unity, and (amendment 2026-10-17) haze, the material card and the approximate sky the Map Window and `--sky-approx` use |
+| [gw2-map-shadows.md](gw2-map-shadows.md) | the `mpsd` baked sun shadow: a tiled 16-bit depth picture seen from the sun, its tile packing, and the proof against two maps' terrain |
 | [gw2-map-lighting.md](gw2-map-lighting.md) | the per-map env sun and fill rig, and the tone mapping that stopped props blowing out to white |
 | [map-game-look-plan.md](map-game-look-plan.md) | design note for the Map window's In-game mode: what terrain, water, foliage, animated props, fog and sky need on the game's shaders, what is proven, the frame order and the streaming budget |
 
@@ -93,10 +101,14 @@ names an address, that is `Gw2-64.exe` with ASLR disabled, imagebase
 | ---- | --------------- |
 | [gw2-strs-decrypt.md](gw2-strs-decrypt.md) | packed strs are RC4 with a per-stringId key that exists only in the running client |
 | [gw2-text-pack.md](gw2-text-pack.md) | how cntc content names and voice lines resolve through txtm/txtv/txtV |
+| [gw2-voice-speakers.md](gw2-voice-speakers.md) | who speaks a voice line: content type 420 is a voice role (race and sex, no name), type 175 slots are the player's lines, type 176 slots name some speakers; why 13,534 variant voices have a sound file with no sound |
 | [gw2-audio-banks.md](gw2-audio-banks.md) | ABNK voice banks and ASND sounds read by struct: one ten-voice group per bank, 165,880 encrypted voices, `otherData` is a nested MODL, and what the old MP3 frame scan got wrong |
+| [gw2-sound-scripts.md](gw2-sound-scripts.md) | AMSP sound scripts field by field: bone, position, channel, loop, fades, start offset, curves and Bias; a scan of all 21,201 scripts, which enum names are proven by the tool's own script (84846) and which are guesses; footsteps by ground, the terrain table and what is read from handler byte code |
 | [gw2-chat-links.md](gw2-chat-links.md) | `&[base64]` links: two systems, classic header-dispatch and message-pack templates |
 | [aurenes-fang-skin-dependencies.md](aurenes-fang-skin-dependencies.md) | a weapon skin's sound package is a separate reference: skin 10702 links its MODL and an AMSP whose `lgnddraw` / `lgndstow` cues each pick from five ASND clips, which a preview of the model alone never loads |
 | [gw2-bink-video.md](gw2-bink-video.md) | KB2i/KB2j playback through the game's own DLL, and why seeks are expensive |
+| [gw2-fonts.md](gw2-fonts.md) | the bitmap font table (AFNT) and its headerless glyph files, both worked out from the bytes: 13 character ranges per font, run-packed grey or two-level glyphs. Also the TrueType, WOFF and EOT fonts, and what is still not proven |
+| [gw2-asset-path-conventions.md](gw2-asset-path-conventions.md) | how assets are filed and named, from the 9,252 real model paths: rig-family folders, `Anim` folders, `ignore:` bones, one sound script per model keyed by clip names, and 1 unit = 1 inch |
 | [gw2-cinematic-tracks.md](gw2-cinematic-tracks.md) | CSCN curves and flags, including the change in group type 14 between v35 and v36 |
 | [gw2-scene-video-subtitles.md](gw2-scene-video-subtitles.md) | **subtitles are called "chatter lines"** — searching for `subtitle` or `caption` finds nothing. 201 line types, each with a near/far duration picked by whether you are targeting the speaker. Also: Bink movies stream through the asset system, not off disk |
 

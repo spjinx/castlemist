@@ -4,7 +4,7 @@
 //   * the exporter's diagnostics (manifest.terrain.holes: the rule, map-hole tiles / chunks, each chunk's status);
 //   * Unity terrain: each tile's hole cells against its _holes.png (padding = outside the map's chunks, map = GW2's own);
 //   * Mesh terrain: nothing to measure here (the cut is in the cell meshes); it says so.
-// The hole rule (tile code 2|3 in a chunk flagged 2|4) is proven on Comosus Isle only: the report keeps it UNPROVEN.
+// The hole rule (a whole chunk flagged 2|4, read from the client 2026-12-21) comes from the manifest, with its status.
 using System;
 using System.Collections.Generic;
 using System.IO;
@@ -55,7 +55,7 @@ namespace Castlemist
                 else
                 {
                     lines.Add("manifest: " + m.HoleTiles + " map-hole tile(s) in " + m.HoleChunks + " chunk(s); rule: " +
-                              (m.HoleRule ?? "?") + " (UNPROVEN beyond Comosus Isle)");
+                              (m.HoleRule ?? "?") + " (" + (m.HoleRuleStatus ?? "UNPROVEN") + ")");
                     lines.AddRange(m.HoleChunkLines);
                 }
                 // Unity terrain tiles sit under their own scene root, GW2_<id>_Terrain (TerrainBuilder.Build), not the map root

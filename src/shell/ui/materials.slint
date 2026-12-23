@@ -16,6 +16,7 @@
 import { Theme, Glyph } from "theme.slint";
 import { Slider } from "viewer.slint";
 import { PButton, PField, PCombo, PScroll } from "popup_widgets.slint";
+import { ColourEditor } from "colour_editor.slint";
 
 export struct MtSlot {
     index: int,          // GameMaterial::index
@@ -265,134 +266,6 @@ component MtMenuItem inherits Rectangle {
     touch := TouchArea {
         enabled: root.enabled;
         clicked => { root.picked(); }
-    }
-}
-
-// The colour of a constant: saturation and value in the square, hue and alpha below.
-component MtColourEditor inherits Rectangle {
-    in-out property <float> hue;       // 0..360
-    in-out property <float> sat;
-    in-out property <float> val;
-    in-out property <float> alpha;
-    callback changed(bool);            // the edit is over
-    width: 216px;
-    height: 190px;
-    sv := Rectangle {
-        x: 12px;
-        y: 12px;
-        width: 192px;
-        height: 116px;
-        border-radius: 3px;
-        clip: true;
-        Rectangle { background: hsv(root.hue, 1, 1); }
-        Rectangle { background: @linear-gradient(90deg, #ffffffff 0%, #ffffff00 100%); }
-        Rectangle { background: @linear-gradient(180deg, #00000000 0%, #000000ff 100%); }
-        Rectangle {
-            x: root.sat * parent.width - 6px;
-            y: (1 - root.val) * parent.height - 6px;
-            width: 12px;
-            height: 12px;
-            border-radius: 6px;
-            border-width: 2px;
-            border-color: white;
-        }
-        TouchArea {
-            pointer-event(e) => {
-                if e.kind == PointerEventKind.down && e.button == PointerEventButton.left {
-                    root.sat = clamp(self.mouse-x / self.width, 0, 1);
-                    root.val = 1 - clamp(self.mouse-y / self.height, 0, 1);
-                    root.changed(false);
-                }
-                if e.kind == PointerEventKind.up && e.button == PointerEventButton.left {
-                    root.changed(true);
-                }
-            }
-            moved => {
-                if self.pressed {
-                    root.sat = clamp(self.mouse-x / self.width, 0, 1);
-                    root.val = 1 - clamp(self.mouse-y / self.height, 0, 1);
-                    root.changed(false);
-                }
-            }
-        }
-    }
-    Rectangle {
-        x: 12px;
-        y: 138px;
-        width: 192px;
-        height: 14px;
-        border-radius: 3px;
-        background: @linear-gradient(90deg, #ff0000 0%, #ffff00 16.67%, #00ff00 33.33%, #00ffff 50%, #0000ff 66.67%, #ff00ff 83.33%, #ff0000 100%);
-        accessible-role: slider;
-        accessible-label: "Hue";
-        accessible-value: root.hue;
-        Rectangle {
-            x: root.hue / 360 * parent.width - 2px;
-            y: -2px;
-            width: 4px;
-            height: 18px;
-            border-radius: 2px;
-            background: white;
-            border-width: 1px;
-            border-color: #00000088;
-        }
-        TouchArea {
-            pointer-event(e) => {
-                if e.kind == PointerEventKind.down && e.button == PointerEventButton.left {
-                    root.hue = clamp(self.mouse-x / self.width, 0, 1) * 360;
-                    root.changed(false);
-                }
-                if e.kind == PointerEventKind.up && e.button == PointerEventButton.left {
-                    root.changed(true);
-                }
-            }
-            moved => {
-                if self.pressed {
-                    root.hue = clamp(self.mouse-x / self.width, 0, 1) * 360;
-                    root.changed(false);
-                }
-            }
-        }
-    }
-    Rectangle {
-        x: 12px;
-        y: 162px;
-        width: 192px;
-        height: 14px;
-        border-radius: 3px;
-        border-width: 1px;
-        border-color: Theme.hairline;
-        background: @linear-gradient(90deg, #00000000 0%, hsv(root.hue, root.sat, max(root.val, 0.3)) 100%);
-        accessible-role: slider;
-        accessible-label: "Alpha";
-        accessible-value: root.alpha;
-        Rectangle {
-            x: clamp(root.alpha, 0, 1) * parent.width - 2px;
-            y: -2px;
-            width: 4px;
-            height: 18px;
-            border-radius: 2px;
-            background: white;
-            border-width: 1px;
-            border-color: #00000088;
-        }
-        TouchArea {
-            pointer-event(e) => {
-                if e.kind == PointerEventKind.down && e.button == PointerEventButton.left {
-                    root.alpha = clamp(self.mouse-x / self.width, 0, 1);
-                    root.changed(false);
-                }
-                if e.kind == PointerEventKind.up && e.button == PointerEventButton.left {
-                    root.changed(true);
-                }
-            }
-            moved => {
-                if self.pressed {
-                    root.alpha = clamp(self.mouse-x / self.width, 0, 1);
-                    root.changed(false);
-                }
-            }
-        }
     }
 }
 
@@ -1372,7 +1245,7 @@ export component MaterialsPopup inherits Window {
             border-color: Theme.hairline.brighter(30%);
             drop-shadow-blur: 12px;
             drop-shadow-color: #00000066;
-            colour-editor := MtColourEditor {
+            colour-editor := ColourEditor {
                 hue <=> root.ed-hue;
                 sat <=> root.ed-sat;
                 val <=> root.ed-val;

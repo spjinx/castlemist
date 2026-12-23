@@ -42,8 +42,10 @@ Popups::Popups(App& app) : app_(app) {
         later([this, text, caption, type] { notice(text, caption, type); });
     };
     host.ask = [this](const std::wstring& text, const std::wstring& caption, const std::wstring& yes,
-                      const std::wstring& no, std::function<void(bool)> answer) {
-        later([this, n = Notice{text, caption, MB_ICONQUESTION, yes, no, std::move(answer)}]() mutable { ask(std::move(n)); });
+                      const std::wstring& no, std::function<void(bool)> answer, std::function<void()> closed) {
+        later([this, n = Notice{text, caption, MB_ICONQUESTION, yes, no, std::move(answer), std::move(closed)}]() mutable {
+            ask(std::move(n));
+        });
     };
     cm::set_popup_host(std::move(host));
 }
@@ -367,7 +369,8 @@ void Popups::notice(std::wstring text, std::wstring caption, unsigned type) {
 
 void Popups::ask(Notice n) {
     if (app_.quitting) {
-        if (n.answer) n.answer(false);
+        if (n.closed) n.closed();
+        else if (n.answer) n.answer(false);
         return;
     }
     notices_.push_back(std::move(n));
@@ -388,7 +391,13 @@ void Popups::show_notice() {
     show_window(kNotice);
 }
 
-void Popups::dismiss_notice() { answer_notice(false); }
+void Popups::dismiss_notice() {
+    if (notices_.empty()) return;
+    if (std::function<void()> closed = std::move(notices_.front().closed)) {
+        notices_.front().answer = [closed = std::move(closed)](bool) { closed(); };
+    }
+    answer_notice(false);
+}
 
 void Popups::answer_notice(bool yes) {
     if (notices_.empty()) return;

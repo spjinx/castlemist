@@ -54,6 +54,8 @@ void begin_unity_export(HWND owner, castlemist::exportgltf::UnityKind kind, cons
 /// The export started by begin_unity_export has ended: the message after it, and the
 /// next Unity export may start.
 void finish_unity_export(HWND owner, const castlemist::exportgltf::UnityExportSummary& s);
+/// Instead of finish_unity_export, after the user cancelled: a status line, no message.
+void cancelled_unity_export();
 
 /// How a tool window follows its export: busy on, then off with a status line. The tool
 /// may be gone by then: the callback guards that itself.
@@ -63,9 +65,10 @@ using UnityProgress = std::function<void(bool busy, const std::string& status)>;
 /// (map_<fileId>_World, file_ops.cpp).
 void do_export_unity(HWND hwnd);
 /// The NPC catalogue's Export to Unity...: @p record's body as the NPC importer's folder
-/// (NPCs/<id>_<codename>/, with its .fbx), from the archive at @p dat_path.
+/// (NPCs/<id>_<codename>/, with its .fbx), from the archive at @p dat_path. @p whole_body: with
+/// the body parts its armor covers.
 void export_unity_npc(HWND owner, const castlemist::npc::NpcRecord& record, const std::string& dat_path,
-                      UnityProgress progress);
+                      bool whole_body, UnityProgress progress);
 /// The Character Ripper's Export to Unity...: the avatar with its GW2 moves
 /// (Avatars/<name>/: .fbx, .avatar.json, .animator.json). @p options as the VRChat export's.
 void export_unity_avatar(HWND owner, const castlemist::character::CharacterManifest& manifest,

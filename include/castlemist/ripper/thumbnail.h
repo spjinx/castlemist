@@ -21,11 +21,17 @@ struct ThumbnailView {
     float margin = 0.06f;                          // of the image, each side
     std::array<uint8_t, 4> background{118, 118, 128, 255};  // mid grey: dark hair stays visible
     bool alpha_test = true;  // disable to inspect the RGB of a masked texture
+    /// false: frame every vertex, drawn or not, so tiles of one body keep their place
+    /// whatever is hidden (the character tiles). true: frame only what gets drawn, and
+    /// leave out a few far-away stray vertices or scraps (the material viewer). A lone
+    /// point more than twice the model's size away counts as stray, a real needle too.
+    bool frame_drawn = false;
 };
 
-/// A camera looking along `forward` (model space), kept upright (GW2 up = -Z);
-/// right = up x forward, which keeps the default front view unmirrored.
-ThumbnailView view_along(std::array<float, 3> forward);
+/// A camera looking along `forward` (model space), kept upright (`world_up`; GW2
+/// models' up is -Z); right = up x forward, which keeps the default front view
+/// unmirrored.
+ThumbnailView view_along(std::array<float, 3> forward, std::array<float, 3> world_up = {0, 0, -1});
 
 /// Character views: head-on, from the side (the +X ear), and three-quarter
 /// from above (turned 45 degrees, looking 35 degrees down).
@@ -39,6 +45,9 @@ ImageRgba render_thumbnail(const ModelPreview& model, int size, const ThumbnailV
 /// The tile for a choice the dat has no model for: the thumbnail background
 /// with a dim diagonal cross, `size` x `size`.
 ImageRgba missing_thumbnail(int size, const ThumbnailView& view = {});
+
+/// Whether `tile` is that crossed-out tile: a choice that cannot be picked.
+bool is_missing_thumbnail(const ImageRgba& tile);
 
 /// For a preview renderer that draws no emissive textures: every material with
 /// an emissiveTex gets a new diffuse texture, the diffuse plus the glow

@@ -10,8 +10,11 @@
 #include <cctype>
 #include <cmath>
 #include <cstring>
+#include <map>
 #include <regex>
 #include <set>
+#include <sstream>
+#include <type_traits>
 #include <unordered_map>
 
 namespace castlemist::ripper {
@@ -347,6 +350,224 @@ void select_clips(ModelPreview& model, const std::vector<std::pair<uint64_t, std
     model.animClipVis = std::move(kept.animClipVis);
     model.animClipConsts = std::move(kept.animClipConsts);
     model.animClipUvs = std::move(kept.animClipUvs);
+}
+
+namespace {
+
+std::string lower_copy(std::string s) {
+    std::transform(s.begin(), s.end(), s.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    return s;
+}
+
+std::string trimmed(const std::string& s) {
+    const size_t a = s.find_first_not_of(" \t"), b = s.find_last_not_of(" \t");
+    return a == std::string::npos ? std::string() : s.substr(a, b - a + 1);
+}
+
+// A movement clip's name: stance letter, where (ground, air, water, mount), 'm', the move.
+struct MoveName {
+    char stance = 0;   // 'u' unarmed, 'w' one-handed, ...; 'M' riding or being a mount ("umm")
+    bool water = false;
+    std::string move;  // "idle", "run", "walk", ...; empty = no such name
+};
+
+MoveName move_name(const std::string& granny_name) {
+    const std::string n = lower_copy(granny_name);
+    MoveName m;
+    if (n.size() < 4 || n[0] < 'a' || n[0] > 'z' || n[2] != 'm') return m;
+    if (n[1] == 'm' && n[0] == 'u') m.stance = 'M';
+    else if (n[1] == 'g' || n[1] == 'a' || n[1] == 'w') m.stance = n[0];
+    else return m;
+    m.water = n[1] == 'w';
+    m.move = "other";
+    if (n[1] == 'a') return m;  // "uamwalk" (1749179) is no walk on the ground
+    for (const char* w : {"idle", "alert", "walk", "run", "sprint", "swim"})
+        if (n.compare(3, std::char_traits<char>::length(w), w) == 0) m.move = w;
+    // "ummidlelong": only the pose itself is the idle clip.
+    if (m.move == "idle" && n.size() > 7 && std::isalpha(static_cast<unsigned char>(n[7]))) m.move = "other";
+    return m;
+}
+
+bool is_gait(const std::string& move) { return move == "walk" || move == "run" || move == "sprint"; }
+
+// How well a clip is the model standing (idle, in water, only ready) or getting about (on foot, swimming); 0 = not.
+int stands(const MoveName& m) { return m.move == "idle" ? (m.water ? 2 : 3) : m.move == "alert" ? 1 : 0; }
+int travels(const MoveName& m) { return is_gait(m.move) && !m.water ? 2 : m.move == "swim" ? 1 : 0; }
+
+}  // namespace
+
+std::vector<char> basic_clips(const std::vector<std::string>& names) {
+    std::vector<MoveName> moves;
+    for (const std::string& n : names) moves.push_back(move_name(n));
+    std::vector<char> keep(names.size(), 0);
+    int stand = 0, travel = 0;  // the best kept so far
+    for (size_t i = 0; i < moves.size(); ++i) {
+        const MoveName& m = moves[i];
+        if (m.stance != 'u') continue;
+        keep[i] = 1;
+        stand = std::max(stand, stands(m));
+        travel = std::max(travel, travels(m));
+    }
+    // No unarmed idle, or no unarmed walk or run: the stance that has them, with all its moves.
+    // The one that fills most of what is missing; then the one with most clips; then by letter.
+    while (true) {
+        struct Stance { int stand = 0, travel = 0; size_t clips = 0; };
+        std::map<char, Stance> all;
+        for (const MoveName& m : moves) {
+            if (!m.stance) continue;
+            Stance& s = all[m.stance];
+            s.stand = std::max(s.stand, stands(m));
+            s.travel = std::max(s.travel, travels(m));
+            ++s.clips;
+        }
+        char best = 0;
+        std::pair<int, size_t> bestScore{0, 0};
+        for (const auto& [letter, s] : all) {
+            const std::pair<int, size_t> score{std::max(0, s.stand - stand) + std::max(0, s.travel - travel), s.clips};
+            if (score.first > 0 && score > bestScore) best = letter, bestScore = score;
+        }
+        if (!best) break;
+        for (size_t i = 0; i < moves.size(); ++i)
+            if (moves[i].stance == best) keep[i] = 1;
+        stand = std::max(stand, all[best].stand);
+        travel = std::max(travel, all[best].travel);
+    }
+    // A rider or a mount: the mounted idle, walk and run too, whatever else it has.
+    for (size_t i = 0; i < moves.size(); ++i)
+        if (moves[i].stance == 'M' && (moves[i].move == "idle" || is_gait(moves[i].move))) keep[i] = 1;
+    return keep;
+}
+
+bool parse_clip_pick(const std::string& text, ClipPick& out) {
+    const std::string word = lower_copy(trimmed(text));
+    out = ClipPick{};
+    if (word == "auto") return true;
+    if (word == "none") return out.choice = ClipChoice::None, true;
+    if (word == "basic") return out.choice = ClipChoice::Basic, true;
+    if (word == "all") return out.choice = ClipChoice::All, true;
+    out.choice = ClipChoice::Picked;
+    std::stringstream ss(text);
+    for (std::string t; std::getline(ss, t, ',');)
+        if (t = trimmed(t); !t.empty()) out.names.push_back(t);
+    return !out.names.empty();
+}
+
+std::string clip_words(const ModelPreview& model, const std::vector<char>& keep) {
+    bool idle = false, walk = false, run = false, sprint = false, swim = false;
+    for (size_t i = 0; i < model.animClips.size() && i < keep.size(); ++i) {
+        if (!keep[i]) continue;
+        const std::string move = move_name(model.animClips[i].name).move;
+        idle |= move == "idle";
+        walk |= move == "walk";
+        run |= move == "run";
+        sprint |= move == "sprint";
+        swim |= move == "swim";
+    }
+    std::string s;
+    auto add = [&](bool on, const char* w) { if (on) s += (s.empty() ? "" : ", ") + std::string(w); };
+    add(idle, "idle");
+    add(walk, "walk");
+    add(run, "run");
+    add(sprint && !walk && !run, "sprint");
+    add(swim && !walk && !run, "swim");
+    return s;
+}
+
+ClipPickResult plan_clip_pick(const ModelPreview& model, const ClipPick& pick) {
+    ClipPickResult r;
+    r.total = model.animClips.size();
+    r.used = pick.choice;
+    if (r.used == ClipChoice::Auto) r.used = r.total > kManyClips ? ClipChoice::Basic : ClipChoice::All;
+    r.keep.assign(r.total, 0);
+    std::vector<std::string> wanted;
+    std::vector<char> hit(pick.names.size(), 0);
+    for (const std::string& n : pick.names) wanted.push_back(lower_copy(n));
+    std::vector<char> basic;
+    if (r.used == ClipChoice::Basic) {
+        std::vector<std::string> names;
+        for (const auto& c : model.animClips) names.push_back(c.name);
+        basic = basic_clips(names);
+    }
+    for (size_t i = 0; i < r.total; ++i) {
+        const std::string& name = model.animClips[i].name;
+        bool keep = r.used == ClipChoice::All || (r.used == ClipChoice::Basic && basic[i]);
+        if (r.used == ClipChoice::Picked) {
+            const std::string clean = lower_copy(clean_clip_name(name));
+            for (size_t w = 0; w < wanted.size(); ++w)
+                if (clean.rfind(wanted[w], 0) == 0) keep = true, hit[w] = 1;
+        }
+        r.keep[i] = keep ? 1 : 0;
+        if (keep) ++r.kept;
+    }
+    for (size_t w = 0; w < hit.size(); ++w)
+        if (!hit[w]) r.unmatched.push_back(pick.names[w]);
+
+    const std::string total = std::to_string(r.total), kept = std::to_string(r.kept);
+    if (r.total == 0) {
+        if (r.used == ClipChoice::Picked) r.note = "The model has no animations.";
+        return r;
+    }
+    if (r.kept == r.total) {
+        if (r.total > kManyClips) r.note = "Exported all " + total + " animations.";
+    } else if (r.kept == 0) {
+        r.note = r.used == ClipChoice::Basic
+            ? "Exported none of the " + total + " animations: none is an idle, walk or run."
+            : "Exported none of the " + total + " animations.";
+    } else {
+        r.note = "Exported " + kept + " of " + total + " animations";
+        if (r.used == ClipChoice::Basic) {
+            const std::string words = clip_words(model, r.keep);
+            r.note += words.empty() ? " (the basic moves; none is an idle, walk or run)" : " (" + words + " and the like)";
+        }
+        r.note += ".";
+    }
+    if (!r.unmatched.empty()) {
+        r.note += r.note.empty() ? "" : " ";
+        r.note += "No animation starts with: ";
+        for (size_t i = 0; i < r.unmatched.size(); ++i) r.note += (i ? ", " : "") + r.unmatched[i];
+        r.note += ".";
+    }
+    return r;
+}
+
+std::string clip_question(const ModelPreview& model) {
+    ClipPick basic;
+    basic.choice = ClipChoice::Basic;
+    const ClipPickResult p = plan_clip_pick(model, basic);
+    const std::string words = clip_words(model, p.keep);
+    std::string q = "Export all " + std::to_string(p.total) + " animations? This takes a long time and a lot of disk space.\n\n";
+    if (!p.kept) return q + "No exports the model without animations: none of them is an idle, walk or run.";
+    return q + "No exports only the " + std::to_string(p.kept) + " basic ones (" +
+           (words.empty() ? "none is an idle, walk or run" : words + " and the like") + ").";
+}
+
+std::string clip_pick_error(const ModelPreview& model, const ClipPickResult& plan) {
+    if (plan.used != ClipChoice::Picked || plan.total == 0 || plan.kept > 0) return {};
+    std::string s = "No animation starts with ";
+    for (size_t i = 0; i < plan.unmatched.size(); ++i) s += (i ? " or " : "") + plan.unmatched[i];
+    constexpr size_t kShown = 12;
+    s += ". This model has " + std::to_string(plan.total) + ": ";
+    for (size_t i = 0; i < plan.total && i < kShown; ++i) s += (i ? ", " : "") + clean_clip_name(model.animClips[i].name);
+    return s + (plan.total > kShown ? " and more." : ".");
+}
+
+void keep_clips(ModelPreview& model, const std::vector<char>& keep) {
+    const size_t n = model.animClips.size();
+    auto filter = [&](auto& v) {
+        if (v.empty()) return;
+        std::remove_reference_t<decltype(v)> out;
+        for (size_t i = 0; i < v.size() && i < n; ++i)
+            if (i < keep.size() && keep[i]) out.push_back(std::move(v[i]));
+        v = std::move(out);
+    };
+    filter(model.animClipBank);
+    filter(model.animClipTokens);
+    filter(model.animClipMoveSpeed);
+    filter(model.animClipVis);
+    filter(model.animClipConsts);
+    filter(model.animClipUvs);
+    filter(model.animClipEffectTracks);
+    filter(model.animClips);
 }
 
 nlohmann::json animator_json(const AnimatorPlan& plan, const std::vector<std::string>& clipNames,

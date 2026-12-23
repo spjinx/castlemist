@@ -15,6 +15,7 @@
 #include "castlemist/db/sniff.h"
 #include "castlemist/extract/entry_extractor.h"
 #include "castlemist/format/struct_template.h"
+#include "castlemist/media/audio_player.h"
 #include "castlemist/native/gw2_audio.hpp"
 #include "extract/internal.h"
 
@@ -369,9 +370,8 @@ CM_TEST(amsp_dat, a_v29_script_plays_its_sounds) {
 // works), sniffed again from its bytes. Each must keep its type or move only to one of
 // the newer types its old one could hide; the census prints every move and its first
 // rows. Measured 2026-12-16 against a parser 2 index (3,375 rows: 2,869 of its 3,220
-// binary rows, 111 of 111 riff and 14 of 16 exe now have a newer type). One binary row
-// is an ID3 tag in front of an ASND packfile (baseId 122156, 16,744 bytes), not MP3
-// audio: it stays binary (review R45 M2).
+// binary rows, 111 of 111 riff and 14 of 16 exe then had a newer type). Parser 5
+// recognizes a second MP3: an ID3 tag in front of an ASND packfile (baseId 122156).
 CM_TEST(sniff_dat, the_newer_types_across_the_archive) {
     Gw2Dat& dat = shared_dat();
     TestIndex index(dat);
@@ -423,15 +423,78 @@ CM_TEST(sniff_dat, the_newer_types_across_the_archive) {
     if (index.measured()) {
         CHECK_EQ(rows, size_t(3375));
         const std::map<std::string, size_t> measured = {
-            {"binary -> bink", 153}, {"binary -> eot", 1},   {"binary -> icu", 1},   {"binary -> mp3", 1},
+            {"binary -> bink", 153}, {"binary -> eot", 1},   {"binary -> icu", 1},   {"binary -> mp3", 2},
             {"binary -> pak", 4},    {"binary -> swf", 2},   {"binary -> text", 2695}, {"binary -> ttf", 10},
             {"binary -> v8", 2},     {"binary -> woff", 1},  {"exe -> dll", 14},     {"riff -> webp", 111}};
         CHECK(moves == measured);
-        CHECK_EQ(now["binary"], size_t(350));   // of 3,220: all-zero blocks and unknown records
+        CHECK_EQ(now["binary"], size_t(349));   // of 3,220: all-zero blocks and unknown records
         // Parser 4 counts a vertical tab as text: one row moved, 2,694 -> 2,695 text, 351 -> 350 binary.
         CHECK_EQ(now["exe"], size_t(2));
         CHECK_EQ(now["empty"], size_t(13));
         CHECK_EQ(asnd_codecs["mp3"], size_t(15));  // no Ogg asnd, OggS or FWS in this archive
         CHECK_EQ(now["ogg"], size_t(0));
     }
+}
+
+// Parser 5 against the rows it can move. A payload's type changed only if it starts
+// with an ID3 tag, and an index files such a payload under binary (parser 4 and older)
+// or mp3. So every binary and mp3 row is sniffed again: the moves are counted and
+// printed, each row that turns into audio must decode, and no row left under binary
+// may be a whole audio file. File 347495 (baseId 122156 on 2026-12-21) is the one row
+// that moves in that archive: 349 of the 350 binary rows stay binary.
+CM_TEST(sniff_dat, only_the_tagged_sound_leaves_binary_for_audio) {
+    Gw2Dat& dat = shared_dat();
+    TestIndex index(dat);
+    uint32_t tagged = 0, tagged_row = 0;
+    CHECK(mft_row_of_file_id(dat, 347495, tagged, tagged_row));
+    size_t binary_rows = 0, stay_binary = 0, to_mp3 = 0, to_other = 0, audio_left = 0, mp3_rows = 0, mp3_lost = 0;
+    bool saw_tagged = false;
+    auto decodes = [&](uint32_t base, const std::vector<uint8_t>& bytes) {
+        const auto clips = castlemist::audio::extract(bytes.data(), bytes.size());
+        CHECK_EQ(clips.size(), size_t(1));
+        if (clips.size() != 1) return;
+        castlemist::snd::Pcm pcm;
+        CHECK(castlemist::snd::decode(clips[0].data.data(), clips[0].data.size(), pcm));
+        CHECK(pcm.seconds() > 0);
+        std::printf("    baseId %u: %zu B, %s clip of %zu B at %zu, %.2f s\n", base, bytes.size(),
+                    castlemist::audio::codecName(clips[0].codec), clips[0].data.size(), clips[0].offset, pcm.seconds());
+    };
+    for (uint32_t base : db::query_base_ids("binary", "", 0, false, false, 1 << 30)) {
+        const auto bytes = indexed_bytes(dat, base);
+        const db::Sniff s = db::sniff_payload(bytes);
+        ++binary_rows;
+        if (s.type == "binary") {
+            ++stay_binary;
+            if (!bytes.empty() &&
+                castlemist::audio::classifyAudio(bytes.data(), bytes.size()).kind == castlemist::audio::AudioCheck::Audio) {
+                ++audio_left;
+                std::printf("    baseId %u stays binary but is a whole audio file\n", base);
+            }
+        } else if (s.type == "mp3") {
+            ++to_mp3;
+            saw_tagged = saw_tagged || base == tagged;
+            CHECK(bytes.size() > 3 && bytes[0] == 'I' && bytes[1] == 'D' && bytes[2] == '3');
+            decodes(base, bytes);
+        } else {
+            ++to_other;
+            std::printf("    baseId %u: binary -> %s\n", base, s.type.c_str());
+        }
+    }
+    for (uint32_t base : db::query_base_ids("mp3", "", 0, false, false, 1 << 30)) {
+        const auto bytes = indexed_bytes(dat, base);
+        ++mp3_rows;
+        if (db::sniff_payload(bytes).type != "mp3") ++mp3_lost;
+        if (base == tagged) {
+            saw_tagged = true;
+            decodes(base, bytes);
+        }
+    }
+    std::printf("    binary rows %zu: %zu stay binary, %zu -> mp3, %zu -> another type; %zu whole audio files left\n",
+                binary_rows, stay_binary, to_mp3, to_other, audio_left);
+    std::printf("    mp3 rows %zu: %zu no longer mp3\n", mp3_rows, mp3_lost);
+    CHECK(saw_tagged);
+    CHECK_EQ(to_other, size_t(0));
+    CHECK_EQ(audio_left, size_t(0));
+    CHECK_EQ(mp3_lost, size_t(0));
+    CHECK(to_mp3 <= 1);
 }

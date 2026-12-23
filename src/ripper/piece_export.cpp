@@ -7,8 +7,10 @@
 
 #include "castlemist/exportgltf/gltf_export.h"
 #include "castlemist/extract/entry_extractor.h"
+#include "castlemist/format/content_map.h"
 #include "castlemist/ripper/atlas.h"
 #include "castlemist/ripper/dye.h"
+#include "castlemist/ripper/shader_dye.h"
 #include "internal.h"
 
 namespace castlemist::ripper {
@@ -121,7 +123,7 @@ PieceExportResult export_armor(const PieceContext& ctx, const character::Manifes
     // Where the texture starts, the way the atlas places it; the normal map,
     // the same block at its own resolution.
     AtlasRegion placed{{*rect}, rect->x0, rect->y0};
-    detail::place_texture(placed, to_image(base), baked->scale,
+    detail::place_texture(placed, baked->painted, baked->scale,
                           detail::uv_coverage(*model, static_cast<int>(kAtlasSize), static_cast<int>(kAtlasSize), false));
     int diffuse_idx =
         add_texture(*model, crop_at(to_image(base), *rect, baked->scale, placed.ax, placed.ay), fd.texture_base, false);
@@ -187,12 +189,46 @@ PieceExportResult export_piece(const PieceContext& ctx, const character::Manifes
     if (armor) return skipped("no appearance token (rebuild the content map)");
 
     if (piece.file_ids.empty()) return skipped("no skin");
-    std::optional<ModelPreview> model = load_model(*ctx.dat, piece.file_ids[0]);
+    uint32_t file = 0;
+    std::optional<ModelPreview> model =
+        detail::load_piece_model(piece, ctx.race_key, file, [&](uint32_t id) { return load_model(*ctx.dat, id); });
     if (!model) return skipped("model failed to load");
+    if (piece.slot == "Backpack") apply_manifest_dyes(*model, piece.dyes);
     PieceExportResult r;
     r.status = "model";
-    r.mesh = piece.file_ids[0];
+    r.mesh = file;
     return write(*model, glb_path, r);
 }
+
+uint32_t piece_model_file(const character::ManifestPiece& piece, const std::string& race_key) {
+    if (piece.file_ids.empty()) return 0;
+    if (piece.slot == "Backpack" && piece.skin_id)
+        if (const uint32_t tagged = cmap::back_model(piece.skin_id, race_key)) return tagged;
+    return piece.file_ids[0];
+}
+
+namespace detail {
+
+std::optional<ModelPreview> load_piece_model(const character::ManifestPiece& piece, const std::string& race_key,
+                                             uint32_t& file,
+                                             const std::function<std::optional<ModelPreview>(uint32_t)>& load) {
+    file = piece_model_file(piece, race_key);
+    if (!file) return std::nullopt;
+    std::vector<uint32_t> tried{file};
+    std::optional<ModelPreview> m = load(file);
+    // An item whose own file is damaged still shows: 32 more tries at most.
+    for (size_t i = 0; (!m || m->meshes.empty()) && i < piece.file_ids.size() && tried.size() <= 32; ++i) {
+        const uint32_t next = piece.file_ids[i];
+        if (std::find(tried.begin(), tried.end(), next) != tried.end()) continue;
+        tried.push_back(next);
+        if (std::optional<ModelPreview> other = load(next); other && !other->meshes.empty()) {
+            file = next;
+            return other;
+        }
+    }
+    return m;
+}
+
+} // namespace detail
 
 } // namespace castlemist::ripper

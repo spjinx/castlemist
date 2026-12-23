@@ -151,7 +151,8 @@ int GltfWriter::add_or_reuse_texture(uint32_t fileId, const std::vector<uint8_t>
     return textureIndex;
 }
 
-int GltfWriter::add_texture_uri(uint32_t fileId, const std::string& uri, const std::string& name) {
+int GltfWriter::add_texture_uri(uint32_t fileId, const std::string& uri, const std::string& name, bool clampToEdge) {
+    // A file met before keeps the wrap mode it first came with: clamp only with file id 0.
     auto found = fileId ? textureByFileId_.find(fileId) : textureByFileId_.end();
     if (found != textureByFileId_.end()) return found->second;
 
@@ -160,7 +161,16 @@ int GltfWriter::add_texture_uri(uint32_t fileId, const std::string& uri, const s
     doc_["images"].push_back(std::move(image));
     int imageIndex = static_cast<int>(doc_["images"].size()) - 1;
 
-    doc_["textures"].push_back(json{{"source", imageIndex}});
+    json texture{{"source", imageIndex}};
+    if (clampToEdge) {   // the only sampler this writer makes: one, shared
+        if (!doc_.contains("samplers")) {
+            constexpr int kLinear = 9729, kLinearMipmapLinear = 9987, kClampToEdge = 33071;
+            doc_["samplers"].push_back(json{{"magFilter", kLinear}, {"minFilter", kLinearMipmapLinear},
+                                            {"wrapS", kClampToEdge}, {"wrapT", kClampToEdge}});
+        }
+        texture["sampler"] = 0;
+    }
+    doc_["textures"].push_back(std::move(texture));
     int textureIndex = static_cast<int>(doc_["textures"].size()) - 1;
 
     if (fileId) textureByFileId_[fileId] = textureIndex;

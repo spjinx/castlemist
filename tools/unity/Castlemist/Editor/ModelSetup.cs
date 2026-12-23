@@ -2,8 +2,8 @@
 // (Castlemist's "Export for VRChat (Model)": <name>.fbx, materials.json, Textures/) dragged into Assets came in
 // about 40 times too big, with Unity's Standard materials (colour and normal only) and its normal map marked as
 // a plain texture. This sets, for the selected .fbx:
-//   scale     Scale Factor 0.0254 (GW2 measures in inches); an avatar export (an .avatar.json beside it) is
-//             already in metres and keeps 1
+//   scale     Scale Factor 0.0254 (GW2 measures in inches); an avatar export (an avatar's .avatar.json beside it)
+//             is already in metres and keeps 1
 //   axes      the importer's bake-axis setting, as for every castlemist .fbx (CastlemistPostprocessor)
 //   textures  the import type by role, only for the textures this model's materials.json names (by "<Mat> - <Role>"
 //             or a world's "<sha1>_<Role>", CastlemistPostprocessor.RoleOf) and the .fbx's own copies
@@ -85,9 +85,23 @@ namespace Castlemist
         }
 
         /// The scale factor for a model folder: 1 for an avatar export (metres), else 0.0254 (GW2 inches).
-        public static float ScaleFor(IEnumerable<string> folderFileNames)
+        public static float ScaleFor(string folder)
         {
-            return folderFileNames.Any(n => n.EndsWith(".avatar.json", StringComparison.OrdinalIgnoreCase)) ? 1f : InchesToMetres;
+            return ScaleFor(Directory.GetFiles(folder).Select(Path.GetFileName), n => IsAvatarManifest(Path.Combine(folder, n)));
+        }
+
+        /// The same from the folder's file names; @p isAvatar tells an avatar's .avatar.json from a plain model's
+        /// (a model with a human body has one too, but stays in inches).
+        public static float ScaleFor(IEnumerable<string> folderFileNames, Func<string, bool> isAvatar)
+        {
+            return folderFileNames.Any(n => n.EndsWith(".avatar.json", StringComparison.OrdinalIgnoreCase) && isAvatar(n)) ? 1f : InchesToMetres;
+        }
+
+        /// True for an avatar's manifest: it is there and does not say it belongs to a plain model.
+        public static bool IsAvatarManifest(string path)
+        {
+            try { return File.Exists(path) && !Avatar.AvatarHumanoidMap.IsModelManifest(File.ReadAllText(path)); }
+            catch (IOException) { return true; }
         }
 
         static readonly Regex BlenderRole = new Regex(@"\s(BASE COLOR|NORMAL MAP|METALLIC ROUGHNESS|METALLIC|ROUGHNESS|OCCLUSION|SPECULAR|EMISSIVE|ALPHA)\s",
@@ -171,8 +185,7 @@ namespace Castlemist
             string matsPath = folder + "/materials.json";
             var mi = AssetImporter.GetAtPath(fbx) as ModelImporter;
             if (mi == null) { res.Error = fbx + " is not imported as a model yet. Wait for Unity to finish importing."; return res; }
-            string[] folderFiles = Directory.GetFiles(folder).Select(Path.GetFileName).ToArray();
-            res.Scale = ScaleFor(folderFiles);
+            res.Scale = ScaleFor(folder);
             bool avatar = res.Scale == 1f;
             MaterialsFile mf = null;
             string matsText = null;
@@ -257,6 +270,7 @@ namespace Castlemist
 
             // 3. The .fbx: scale, axes, materials. A link that is already there stays unless replaceExisting.
             CastlemistPostprocessor.ApplyModelSettings(mi, Path.GetFileName(fbx));
+            bool rescaled = Mathf.Abs(mi.globalScale - res.Scale) > 1e-5f;
             mi.globalScale = res.Scale;
             mi.importCameras = false;
             mi.importLights = false;
@@ -275,6 +289,12 @@ namespace Castlemist
                 if (mm.Success && remap.TryGetValue(mm.Groups[1].Value, out Material target)) Link(fm.name, target);
             }
             mi.SaveAndReimport();
+            // A model made Humanoid at the old size: its avatar holds the old bone positions.
+            if (rescaled && Avatar.GW2ModelHumanoid.IsOurs(fbx))
+            {
+                try { Avatar.GW2AvatarImport.Apply(fbx); }
+                catch (Avatar.AvatarImportException ex) { res.Warnings.Add("the Humanoid rig does not fit the new size: " + ex.Message); }
+            }
             AssetDatabase.SaveAssets();
 
             // 4. Did the materials reach the .fbx's slots?
@@ -314,7 +334,7 @@ namespace Castlemist
             var mi = AssetImporter.GetAtPath(fbx) as ModelImporter;
             if (mi == null) return false;
             string folder = Path.GetDirectoryName(fbx).Replace('\\', '/');
-            if (Mathf.Abs(mi.globalScale - ScaleFor(Directory.GetFiles(folder).Select(Path.GetFileName))) > 1e-5f) return false;
+            if (Mathf.Abs(mi.globalScale - ScaleFor(folder)) > 1e-5f) return false;
             return !File.Exists(folder + "/materials.json") ||
                    mi.GetExternalObjectMap().Any(kv => kv.Key.type == typeof(Material) && kv.Value != null);
         }

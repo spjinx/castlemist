@@ -133,9 +133,15 @@ struct RowName {
     std::string text;
     bool guess = false;
     bool pending = false;  ///< no name yet, a request is out
-    std::string path;      ///< the asset path an asset-path name came from
+    std::string path;      ///< the asset path an asset-path name came from, or the whole folder name
+    bool folder = false;   ///< text is only the content folder of something that uses the file
 };
 RowName row_name(uint32_t base_id, bool fetch);
+/// The name a viewer writes for a file it mentions: @p n's text, or empty when that is only
+/// a content folder, which names no file (the list marks it; a viewer's text cannot).
+std::string viewer_name(const RowName& n);
+/// The same for file id @p file_id, from what is known already; empty when not in the archive.
+std::string viewer_name_of_file(uint32_t file_id);
 /// Base ids whose game name contains @p text (the classic name search).
 std::vector<uint32_t> name_search(const std::string& text);
 
@@ -146,6 +152,8 @@ struct FilterChoices {
     bool available = false;  ///< false while the index (or dating) gives it nothing
 };
 FilterChoices filter_choices(int which);
+/// Choice @p item as the chip labelled @p label writes it: "Era: all" after "Era" is "all".
+std::string filter_chip_value(const std::string& label, const std::string& item);
 /// Sets one filter and applies all three, as a change in the classic combo does;
 /// a FilterResult event follows.
 void set_filter_choice(int which, int index);
@@ -171,6 +179,9 @@ EntryHeader current_header();
 
 /// Runs a classic menu command, as a click on its menu item does (posted).
 bool run_legacy_command(UINT_PTR id);
+/// @p title as the command list shows it: an option's "(on / off)" becomes its state now, "(now on)" or
+/// "(now off)". Other commands keep their title.
+std::string command_title_now(std::string_view id, std::string_view title);
 /// Opens the Map Window on the selected map entry (false when it is not a map).
 bool open_map_window_for_current();
 /// True when the open archive has an MFT row for @p base_id (row = base id - 1).

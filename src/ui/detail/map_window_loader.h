@@ -29,6 +29,7 @@
 #include "castlemist/native/gw2dat.h"
 #include "castlemist/render/world_foliage_grid.h"
 #include "castlemist/render/world_prep.h"
+#include "castlemist/world/prop_swaps.h"
 #include "castlemist/world/stream.h"
 #include "castlemist/world/walk.h"
 #include "castlemist/world/world_scene.h"
@@ -69,7 +70,8 @@ struct MapWinLiveThread {
 ///        `sequencesOf` is read-only after the constructor.
 struct MapWinModelQueue {
     MapWinModelQueue(std::shared_ptr<const castlemist::world::WorldScene> s, const float cam[3])
-        : scene(std::move(s)), queue(*scene, cam), sequencesOf(scene->models.size()) {
+        : scene(std::move(s)), queue(*scene, cam), sequencesOf(scene->models.size()),
+          swaps(castlemist::world::prop_swaps(*scene)) {
         for (const castlemist::world::PropInstance& p : scene->props) {
             if (p.animSequence == 0 || p.model >= sequencesOf.size()) continue;
             std::vector<uint64_t>& seq = sequencesOf[p.model];
@@ -81,6 +83,19 @@ struct MapWinModelQueue {
     /// Per model: the distinct non-zero PropInstance::animSequence of its
     /// instances (whether the worker prepares skinning and keeps the clips).
     std::vector<std::vector<uint64_t>> sequencesOf;
+    /// The placements' own textures: which files a worker decodes besides the model's own.
+    castlemist::world::PropSwaps swaps;
+    /// @p own and every file some placement of model @p mi has in its place on a material with
+    /// @p slots, each once. The model's own first: it is drawn where a swap's file fails.
+    std::vector<uint32_t> files_of(uint32_t mi, const castlemist::world::BlitSlots& slots, uint32_t own) const {
+        std::vector<uint32_t> out{own};
+        if (mi < swaps.ofModel.size() && !slots.empty())
+            for (uint32_t k : swaps.ofModel[mi]) {
+                const uint32_t f = castlemist::world::swapped_texture(slots, own, swaps.sets[k].blit);
+                if (std::find(out.begin(), out.end(), f) == out.end()) out.push_back(f);
+            }
+        return out;
+    }
 };
 
 /// @brief The texture fileIds some thread of one window already decodes, so

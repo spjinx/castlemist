@@ -21,10 +21,28 @@ namespace Castlemist
         {
             public void Sounds(GameObject mapRoot)
             {
+                try { ModelSounds(mapRoot); }
+                finally
+                {
+                    // The map's prop sounds and weather sounds, after the models' own (a prop whose model
+                    // already plays the same script keeps that one). They are built even when the models'
+                    // own sounds failed (UdonSharp still compiling on a first import).
+                    try { sum.warnings.Add(MapSounds.Setup(mapRoot, root, opts.propSounds, sum.warnings).ToString()); }
+                    catch (Exception ex) { sum.warnings.Add("map sounds: " + (ex.InnerException ?? ex).Message); }
+                }
+            }
+
+            void ModelSounds(GameObject mapRoot)
+            {
                 bool any = false;
                 foreach (WorldManifest.ModelEntry e in m.Models) any |= e.Sounds != null;
                 if (!any) return;
                 if (!Demolishables.EnsurePrograms(sum.warnings)) return;
+                if (!Demolishables.ProgramCompiled("GW2SoundPlayer"))
+                {
+                    sum.warnings.Add("sounds: UdonSharp has not compiled Castlemist's scripts yet: refresh the map again when it has");
+                    return;
+                }
                 int done = 0;
                 foreach (WorldManifest.CellEntry c in m.Cells)
                 {

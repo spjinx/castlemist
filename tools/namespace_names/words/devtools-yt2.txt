@@ -1,0 +1,217 @@
+# Words from ArenaNet's tool screenshots and the game paths checked with them
+# (2026-12-22). For recover.py --plain:
+# a word only names a row whose stored code is its hash. One word or phrase per line.
+Allies
+Ambient
+Ambulant Chatter
+Armies
+ArmorDisplay
+Army
+Ascended
+Asura City
+Asura Gate
+AsuraMale
+Attack
+AudioDef
+AudioZoneDef
+Aurene Ascended
+Aurene Teen
+Aureneascended
+Aureneteen
+Babydragon
+Backward Linear
+Bipedasurafemale
+Bipedasuramale
+Bipedcharrmale
+Bosses
+Branch
+Brand Crystals
+Breakable
+Buffs
+Capture Pt
+Ch00A
+Ch01B
+Ch02
+Ch02A
+Ch19D
+Chairs
+Container
+Containers
+Control Panel
+Corsair
+Crafting St
+Crew
+Crystals
+Debug
+DecalDef
+Decorations
+Deprecated
+Downed
+Dragonaurene
+Dragonnpc
+Dragonprime
+EcologicalZoneDef
+Emote
+Enemies
+Energy Tower
+Entry
+EnvZone
+EnvironmentZoneDef
+Epilogue
+EventDef
+Exit
+FabricFlap
+Festivals
+Finale
+Gate
+Generic
+Global
+Global Attack
+Griffon
+Group
+Guttural
+GwTest
+Halloween
+Harathi
+HarathiCommander
+HarathiMarksmanFemale
+HarathiTrampler
+Harpoon
+Hologram
+Inquest
+InstanceEntry
+Intro
+Invisiman
+Level
+Lever
+Ley Line
+LightZoneDef
+Living World
+Livingworld
+Location
+LocationDef
+Locations
+MagicDoor
+Manager
+MapDetails
+Markers
+Meta
+Meter
+Misc
+Modniir
+ModniirBerserker
+ModniirHunter
+ModniirSage
+Monster
+MonsterClosetDef
+Monument
+Mount
+Mounts
+Navigation
+NavigationLinkDef
+NavigationNodeDef
+New Crystals
+Nodes
+OakBoss
+OnOff
+Origin
+Outro
+PathDef
+Phasable
+Pirate
+Placeable
+PlacedGadget
+PlacedGadgetDef
+Player Specific
+Playtime Events
+Plushie
+Points
+Postern Ward
+Precursor
+Precursor Crafting Content
+Preplaced Decoration
+Prism
+Prisms
+Prologue
+Prop Boss
+PropGadget
+Props
+Prototype
+Pylon
+QA
+QuadCentaur
+Quadgriffon
+Quest Manager
+Quest Marker
+Raid
+RailDef
+Rapid Content
+RatCity
+RatWall
+Redirector
+Redirectors
+Res Shrine
+Res Shrines
+Resource Node
+Root_anims
+Rowboat
+S5 Prologue
+Sanctum Harbor
+Sandbox
+Script
+Script Map
+Script Spawn
+Scripts
+Season One Recap
+Sectors
+Shared
+Shrine
+Simple
+Skimmer Update
+Skritt Cave Vendors
+Spawn
+SpawnDef
+Spawns
+Stations
+Statues
+Story
+Stream
+Strike Mission
+Sunken Chests
+Sword and Pistol
+SwordGroundCombat
+Tamini
+TaminiMarksman
+TaminiSoldier
+TaminiWarchief
+Team
+Teen
+Temp
+Traders Forum
+Transform
+Tripwire
+TripwireDef
+Tunnel
+Turret
+Uncommon
+Underwater
+Unused
+Validation
+Valley Arch Rebuild Post Scarlet
+VisibilityChannel
+Vista
+Vistas
+Void Prisms
+Voyage Prep
+WeaponDisplay
+Weather
+Weekly Events
+Western Ward
+White Crane Terrace
+WindTunnelDef
+Wyvern
+X06 Launch Content
+X06 Story
+Young Dragon
+Youngdragon
+_Dialog

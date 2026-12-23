@@ -20,6 +20,8 @@
 #include <cstdint>
 #include <functional>
 #include <string>
+#include <string_view>
+#include <unordered_map>
 #include <vector>
 
 #include "castlemist/native/gw2dat.h"
@@ -90,13 +92,78 @@ struct ContentLink {
 
 /// What an item grants, in field order: its own skin (weapons/armor/backs), an
 /// unlock consumable's skin / mount skin / outfit, and for a container the skins
-/// of the items inside it. Empty if none/unknown. Part of the disk cache.
+/// of the items inside it (at most 1024: the largest box of the live game holds 108).
+/// Empty if none/unknown. Part of the disk cache.
 const std::vector<ContentLink>& item_links(uint32_t item_id);
 
 /// A skin's composite appearance token from its appearance block,
 /// the key into the Composite file's per-race armor entries (composite.h).
 /// 0 when the skin is unknown or carries none. Part of the disk cache.
 uint64_t skin_token(uint32_t skin_id);
+
+/// What a skin's record says it is (docs/research/gw2-armor-skins-and-dyes.md, section 1).
+struct SkinFacts {
+    static constexpr uint8_t kArmor = 0, kBack = 2, kTool = 9, kWeapon = 24;   ///< type
+    static constexpr uint8_t kUnknown = 0xFF;
+    uint8_t type = kUnknown;
+    /// Armor: 0 coat, 1 leggings, 2 gloves, 3 helm, 4 breather, 5 boots, 6 shoulders. Weapon:
+    /// 0 sword, 1 hammer, 2 longbow, 3 short bow, 4 axe, 5 dagger, 6 greatsword, 7 mace,
+    /// 8 pistol, 10 rifle, 11 scepter, 12 staff, 13 focus, 14 torch, 15 warhorn, 16 shield,
+    /// 17 and 18 bundles, 19 spear, 20 harpoon gun, 21 trident; the rest are what only NPCs hold.
+    uint8_t part = kUnknown;
+    uint8_t weight = kUnknown;   ///< armor: 0 clothing, 1 light, 2 medium, 3 heavy
+    bool operator==(const SkinFacts&) const = default;
+};
+/// Every skin's, by skin id. Part of the disk cache.
+const std::unordered_map<uint32_t, SkinFacts>& skin_facts();
+
+/// What the dat says about one armor skin (cntc type 66 whose skin type at +128 is 0).
+/// Measured 2026-12-19 (docs/research/gw2-armor-skins-and-dyes.md): the appearance block the
+/// +136 pointer names holds the token (+0), four default-dye colour pointers (+8..+32), the
+/// slot (+48) and the weight class (+52). Part of the disk cache.
+struct ArmorSkinFacts {
+    static constexpr uint8_t kUnknown = 0xFF;
+    uint32_t skin_id = 0;
+    uint8_t slot = kUnknown;    ///< 0 Coat, 1 Leggings, 2 Gloves, 3 Helm, 4 HelmAquatic, 5 Boots, 6 Shoulders
+    uint8_t weight = kUnknown;  ///< 0 Clothing, 1 Light, 2 Medium, 3 Heavy
+    uint64_t token = 0;         ///< as skin_token(); 0 = none (no model)
+    std::array<uint32_t, 4> default_dyes{};  ///< dye colour ids (/v2/colors), 0 = none
+    uint32_t sibling = 0;       ///< uid of the type-378 record shared by the same piece in other weights, 0 = none
+    /// The races that may wear it (skin +84, measured 2026-12-21 on the cultural sets): bits
+    /// kRaceAsura.. below; 0 = every race.
+    uint8_t races = 0;
+};
+constexpr uint8_t kRaceAsura = 4, kRaceCharr = 8, kRaceHuman = 16, kRaceNorn = 32, kRaceSylvari = 64;
+
+/// Every armor skin, by skin id. Empty without a map.
+const std::vector<ArmorSkinFacts>& armor_skins();
+/// One armor skin's facts, nullptr when `skin_id` is not an armor skin.
+const ArmorSkinFacts* armor_skin(uint32_t skin_id);
+
+/// The armor skins that outfits (type 51) point at, sorted: an outfit's own pieces, which
+/// are not wardrobe armor. Part of the disk cache.
+const std::vector<uint32_t>& outfit_skins();
+
+/// A content-reference list (cntc type 317) that names at least three armor skins: its
+/// 16-byte GUID and those skins in list order. What the game uses them for is not proven.
+struct SkinList {
+    std::array<uint8_t, 16> guid{};
+    std::vector<uint32_t> skins;
+};
+/// By GUID. Part of the disk cache.
+const std::vector<SkinList>& skin_lists();
+
+/// The armor skins an achievement leads to through its reward items (achievement -> item ->
+/// [container or item -> item] -> skin, at most four pointers), sorted. Only achievements
+/// that reach 3..kMaxAchievementSkins armor skins are kept: the ones that reach more are
+/// wardrobe-wide unlock lists, not sets.
+struct AchievementSkins {
+    uint32_t achievement = 0;
+    std::vector<uint32_t> skins;
+};
+constexpr size_t kMaxAchievementSkins = 36;
+/// By achievement id. Part of the disk cache.
+const std::vector<AchievementSkins>& achievement_skins();
 
 /// A colour's shift for one material, in the units the GW2 API uses for dyes
 /// (/v2/colors cloth/leather/...): brightness -128..127, contrast/saturation/
@@ -123,6 +190,53 @@ struct Palette {
     std::vector<PaletteColor> colors;
 };
 
+/// The dye a back item wears by itself in one channel (0-3), with that colour's
+/// shift for the channel's material: 1 cloth, 2 leather, 3 metal, 4 fur (0 = not
+/// said, taken as cloth).
+struct BackDye {
+    uint32_t slot = 0, color_id = 0, material = 0;
+    ColorShift shift;
+};
+
+/// The back item's own dyes, by channel; a channel that takes no dye has no entry.
+/// Empty when the skin is no back item or takes no dye. The API has none of this:
+/// /v2/skins gives no dye_slots for backs. Part of the disk cache.
+const std::vector<BackDye>& back_dyes(uint32_t skin_id);
+
+/// One model of a back item, with the race and sex the skin says it is for. race: 0 Asura,
+/// 1 Charr, 2 Human, 3 Norn, 4 Sylvari. sex: 0 male, 1 female, 3 either.
+struct BackModel {
+    uint32_t race = 0, sex = 0, file = 0;
+};
+
+/// The back item's models by race and sex, in stored order (which says nothing: read the
+/// tags). Empty when the skin is no back item or lists none. Part of the disk cache.
+const std::vector<BackModel>& back_models(uint32_t skin_id);
+
+/// The model in `models` for a Composite race name ("NornFemale"): the one tagged with that
+/// race and sex, else that race and "either", else that race's other sex. 0 = none for the race.
+uint32_t pick_back_model(const std::vector<BackModel>& models, std::string_view race_key);
+
+/// pick_back_model() over back_models(skin_id).
+uint32_t back_model(uint32_t skin_id, std::string_view race_key);
+
+/// The armor skins an outfit is made of, in record order: a coat (most cover the whole body)
+/// and a helm, or up to five pieces. Each has its own skin_token(), skin_facts() and
+/// outfit_dyes(). Empty when the outfit is unknown or names none. Part of the disk cache.
+const std::vector<uint32_t>& outfit_skins(uint32_t outfit_id);
+/// Every outfit that names a skin, by outfit id.
+const std::unordered_map<uint32_t, std::vector<uint32_t>>& outfits();
+
+/// The dye a skin wears by itself in one channel (0-3), with that colour's shift for cloth,
+/// leather, metal and fur: which one counts is up to the race's piece (its dyeFlags).
+struct SkinDye {
+    uint32_t slot = 0, color_id = 0;
+    std::array<ColorShift, 4> shifts;
+};
+/// The own dyes of a skin that is part of an outfit, by channel. Empty for any other skin.
+/// Part of the disk cache.
+const std::vector<SkinDye>& outfit_dyes(uint32_t skin_id);
+
 constexpr uint32_t CONTENT_TYPE_COLOR = 9;
 constexpr uint32_t CONTENT_TYPE_PALETTE = 147;
 
@@ -139,8 +253,9 @@ struct ContentRef {
 /// Every content object that lists `file_id` among its assets (the reverse of
 /// resolve_all()), by type then id: the items a texture is the icon of, the
 /// skins a model is the appearance of, ... Empty if none or no map is loaded.
-/// Built on first use from whatever is loaded (a build or the disk cache);
-/// call from one thread at a time.
+/// Built on first use from whatever is loaded (a build or the disk cache), under a
+/// lock: readers on several threads may ask at once. Nothing here is safe against a
+/// build, load or clear() running at the same time (the app's reader guard holds those off).
 const std::vector<ContentRef>& users_of(uint32_t file_id);
 
 /// Every object the map holds (anything that references at least one asset),
@@ -169,9 +284,12 @@ uint32_t content_base_id(uint32_t content_type, uint32_t id);
 /// (its icon, model, sound, ...), e.g. "vl8Av.4gynM" -- ArenaNet's internal
 /// identifier, not a localized display name (see content_store.cpp's
 /// ContentObject::name for the same field on a directly-previewed cntc entry).
-/// Empty when unknown, including whenever build() hasn't run this session --
-/// like content_base_id(), this is session-only and not part of the disk cache.
+/// When several objects list the file: one of the folder (the part before the dot) most of
+/// them are in, a folder with a known name first. Ties go to the lowest code.
+/// Empty when unknown. Part of the disk cache; a cache from before the names is refused.
 const std::string& name_for_fileid(uint32_t file_id);
+/// Every file with such a name, by fileId.
+const std::unordered_map<uint32_t, std::string>& file_code_names();
 
 /// The archive revision (db::ArchiveIdentity::revision, "cmrev1:...") the map was built
 /// from; empty when unknown (never set, or loaded from a cache written before revisions
@@ -180,8 +298,11 @@ const std::string& name_for_fileid(uint32_t file_id);
 const std::string& revision();
 void set_revision(const std::string& rev);
 
-/// Simple binary cache (magic + records + a revision trailer). Lets the map survive
-/// across sessions. save() writes revision() as the trailer. load() with a non-empty
+/// Simple binary cache (magic + records + a checksum + a revision trailer). Lets the map
+/// survive across sessions. save() writes revision() as the trailer. load() takes a cache
+/// only when every record reads in full, the records end exactly where the checksum starts
+/// and the checksum (over the records and the revision) matches; a damaged cache returns false and leaves the map untouched, so
+/// the caller rebuilds it. load() with a non-empty
 /// @p expected_revision refuses -- without touching the map -- a cache whose trailer
 /// names another revision or that has none (written before revisions were recorded);
 /// with an empty one it loads any cache and takes its revision (possibly empty).

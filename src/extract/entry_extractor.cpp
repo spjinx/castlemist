@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <cstring>
+#include <map>
 #include <span>
 
 #include <dxgiformat.h>
@@ -20,6 +21,7 @@
 #include "castlemist/core/packfile.h"
 #include "castlemist/extract/anim_view.h"
 #include "castlemist/extract/audio_view.h"
+#include "castlemist/extract/cinematic_view.h"
 #include "castlemist/core/text.h"
 #include "castlemist/db/index_db.h"
 #include "castlemist/format/sdk_image.h"
@@ -98,11 +100,29 @@ bool build_anim_machine_preview(ExtractedEntry& result, const std::vector<uint8_
     return true;
 }
 
+// A model's collision file: the parts as a model, or a plain message when the file
+// is damaged, cut off or of a version the reader does not know.
+void build_collision_entry(ExtractedEntry& result) {
+    auto doc = std::make_shared<castlemist::extract::CollisionDoc>();
+    std::string error;
+    if (castlemist::format::read_model_collision(result.decompressed, doc->data, &error) !=
+        castlemist::format::ModelCollisionRead::Ok) {
+        result.kind = PreviewKind::Text;
+        result.text_preview = L"This collision file could not be shown.\r\n" +
+                              std::wstring(error.begin(), error.end());   // the reader's text is ASCII
+        return;
+    }
+    result.kind = PreviewKind::Model;
+    result.model = castlemist::extract::build_collision_preview(doc->data, {});
+    result.collision = std::move(doc);
+}
+
 // All the CPU-bound decompression/format-detection work, independent of how
 // `raw_bytes` was read off disk -- this is what makes it safe to run on a
 // background thread. `dat_path` is used to resolve model textures.
 ExtractedEntry decompress_raw_entry(std::vector<uint8_t> raw_bytes, uint16_t compression_flag,
-                                    const std::string& dat_path, bool already_plain, uint32_t base_id) {
+                                    const std::string& dat_path, bool already_plain, uint32_t base_id,
+                                    const std::vector<uint32_t>* file_ids) {
     ExtractedEntry result;
     result.compressed = raw_bytes;
 
@@ -118,6 +138,14 @@ ExtractedEntry decompress_raw_entry(std::vector<uint8_t> raw_bytes, uint16_t com
     }
 
     result.decompressed = std::move(file_bytes);
+
+    // A model's collision file (hvkC): read here, on the extraction's thread, and drawn
+    // by the model viewer. Checked by its own container, before any routing: a map
+    // carries a havk chunk too and is not one of these.
+    if (castlemist::core::is_packfile(result.decompressed, "hvkC")) {
+        build_collision_entry(result);
+        return result;
+    }
 
     // ---- DB-first type routing -------------------------------------------
     //
@@ -215,8 +243,9 @@ ExtractedEntry decompress_raw_entry(std::vector<uint8_t> raw_bytes, uint16_t com
                 } else if (ie.container == "cntc") {
                     std::wstring summary = parse_cntc_summary(result.decompressed);
                     if (!summary.empty()) {
-                        result.content_asset_ids = cntc_referenced_asset_ids(result.decompressed, 100000);
-                        result.content_objects = parse_cntc_objects(result.decompressed, 100000);
+                        const auto file_refs = cntc_shared_file_refs(result.decompressed, dat_path);
+                        result.content_asset_ids = cntc_referenced_asset_ids(result.decompressed, 100000, *file_refs);
+                        result.content_objects = parse_cntc_objects(result.decompressed, 100000, *file_refs);
                         summary += L"\r\nReferences ";
                         summary += std::to_wstring(result.content_asset_ids.size());
                         summary += L" external asset fileIds across ";
@@ -225,7 +254,7 @@ ExtractedEntry decompress_raw_entry(std::vector<uint8_t> raw_bytes, uint16_t com
                                    L"Pick an object (master) -> its assets (child) -> preview (detail).\r\n\r\n"
                                    L"Content names/descriptions are stored as textIds, resolved through the\r\n"
                                    L"text-pack family: txtm (manifest: textId -> strs file+slot), txtv (voices:\r\n"
-                                   L"textId -> voice audio), txtV (variants: textId -> gender/variant lines).";
+                                   L"textId -> voice audio), txtV (variants: textId -> one voice per race and sex).";
                         result.kind = result.content_objects.empty() ? PreviewKind::Text : PreviewKind::Content;
                         result.text_preview = std::move(summary);
                         return result;
@@ -288,28 +317,33 @@ ExtractedEntry decompress_raw_entry(std::vector<uint8_t> raw_bytes, uint16_t com
     // Preview it as a video player -- the referenced Bink(s) plus the subtitles
     // read straight off this timeline (no CINP scan needed, we ARE the CINP).
     if (castlemist::core::is_packfile(result.decompressed, "CINP") && castlemist::core::has_chunk(result.decompressed, "CSCN")) {
-        std::vector<std::pair<uint32_t, int>> refs;
-        collect_cscn_filerefs(result.decompressed, refs);
-        parse_cscn_subtitles(result.decompressed, result.subtitles);
+        const auto scene = read_cinematic(result.decompressed);
+        const auto refs = cinematic_sequence_files(scene);
+        cinematic_movie_cues(scene, result.subtitles);
         if (!refs.empty() && !dat_path.empty()) {
             Gw2Dat dat;
+            std::map<uint32_t, bool> movies;
             try {
                 load_dat_file(dat, dat_path);
                 for (const auto& [fid, seq] : refs) {
-                    if (peek_is_bink_fileid(dat, fid)) {
+                    auto [it, first] = movies.try_emplace(fid);
+                    if (first) it->second = peek_is_bink_fileid(dat, fid);
+                    if (it->second) {
                         result.cinp_video_ids.push_back(fid);
                         result.cinp_video_seq.push_back(seq);
-                    } else {
+                    } else if (first) {
                         result.cinp_other_ids.push_back(fid);
                     }
                 }
             } catch (const std::exception&) {
-                for (const auto& [fid, seq] : refs) result.cinp_other_ids.push_back(fid);
+                for (const auto& [fid, seq] : refs)
+                    if (movies.try_emplace(fid, false).second) result.cinp_other_ids.push_back(fid);
             }
         }
-        cscn_counts(result.decompressed, result.cinp_version, result.cinp_sequences,
-                    result.cinp_text_resources);
-        result.cinp_track_summary = cscn_track_summary(result.decompressed);
+        result.cinp_version = scene.version;
+        result.cinp_sequences = static_cast<uint32_t>(scene.sequence.size());
+        result.cinp_text_resources = static_cast<uint32_t>(scene.text.size());
+        result.cinp_track_summary = cinematic_track_summary(scene);
         // A CINP is ALWAYS previewed as a cinematic now. Most of them are in-engine
         // scenes with no movie and no inline text (their dialogue lives in the
         // localized string packs), and those used to fall through to
@@ -429,6 +463,12 @@ ExtractedEntry decompress_raw_entry(std::vector<uint8_t> raw_bytes, uint16_t com
         return result;
     }
 
+    // mpsd map shadow -> its tiles as one depth picture.
+    if (castlemist::core::is_packfile(result.decompressed, "mpsd")) {
+        build_map_shadow_preview(result, dat_path, base_id, file_ids);
+        return result;
+    }
+
     // PIMG paged-image atlas -> composite its referenced tiles into a preview image.
     if (result.decompressed.size() >= 12 && result.decompressed[0] == 'P' && result.decompressed[1] == 'F' &&
         std::memcmp(result.decompressed.data() + 8, "PIMG", 4) == 0) {
@@ -449,8 +489,9 @@ ExtractedEntry decompress_raw_entry(std::vector<uint8_t> raw_bytes, uint16_t com
         std::wstring summary = parse_cntc_summary(result.decompressed);
         if (!summary.empty()) {
             // Every external asset fileId the content references -> an interactive list.
-            result.content_asset_ids = cntc_referenced_asset_ids(result.decompressed, 100000);
-            result.content_objects = parse_cntc_objects(result.decompressed, 100000);
+            const auto file_refs = cntc_shared_file_refs(result.decompressed, dat_path);
+            result.content_asset_ids = cntc_referenced_asset_ids(result.decompressed, 100000, *file_refs);
+            result.content_objects = parse_cntc_objects(result.decompressed, 100000, *file_refs);
             summary += L"\r\nReferences ";
             summary += std::to_wstring(result.content_asset_ids.size());
             summary += L" external asset fileIds across ";
@@ -459,7 +500,7 @@ ExtractedEntry decompress_raw_entry(std::vector<uint8_t> raw_bytes, uint16_t com
                        L"Pick an object (master) -> its assets (child) -> preview (detail).\r\n\r\n"
                        L"Content names/descriptions are stored as textIds, resolved through the\r\n"
                        L"text-pack family: txtm (manifest: textId -> strs file+slot), txtv (voices:\r\n"
-                       L"textId -> voice audio), txtV (variants: textId -> gender/variant lines).";
+                       L"textId -> voice audio), txtV (variants: textId -> one voice per race and sex).";
             result.kind = result.content_objects.empty() ? PreviewKind::Text : PreviewKind::Content;
             result.text_preview = std::move(summary);
             return result;
@@ -562,8 +603,10 @@ ExtractedEntry extract_entry(Gw2Dat& data_gw2, uint32_t mft_index) {
     // base_id = mft_index + 1 is the established convention this app uses
     // everywhere else to key the gw2index DB (see info_panel.cpp's lookup for
     // the "Index (gw2index DB)" panel section).
+    // The archive is open here: its fileIds go along, so no preview opens it again for them.
+    const std::vector<uint32_t> file_ids = get_by_file_id(data_gw2, mft_index + 1);
     return decompress_raw_entry(std::move(raw), data_gw2.mft_data_list[mft_index].compression_flag,
-                                data_gw2.file_info.file_path, /*already_plain=*/false, mft_index + 1);
+                                data_gw2.file_info.file_path, /*already_plain=*/false, mft_index + 1, &file_ids);
 }
 
 ExtractedEntry extract_entry(const std::string& file_path, const MftData& entry) {
@@ -583,11 +626,12 @@ ExtractedEntry extract_entry_indexed(const std::string& file_path, const MftData
 }
 
 std::optional<ExtractedEntry> extract_entry_indexed(const std::string& file_path, const MftData& entry,
-                                                    uint32_t mft_index, const std::function<bool()>& cancelled) {
+                                                    uint32_t mft_index, const std::function<bool()>& cancelled,
+                                                    const std::vector<uint32_t>* file_ids) {
     std::vector<uint8_t> raw = read_entry_bytes(file_path, entry);
     if (cancelled && cancelled()) return std::nullopt;
     return decompress_raw_entry(std::move(raw), entry.compression_flag, file_path, /*already_plain=*/false,
-                                mft_index + 1);
+                                mft_index + 1, file_ids);
 }
 
 ExtractedEntry extract_loose_file(std::vector<uint8_t> bytes, const std::string& source_path) {

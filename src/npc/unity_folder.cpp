@@ -32,13 +32,18 @@ std::string utf8(const std::filesystem::path& p) {
 
 UnityFolderResult export_npc_unity_folder(Gw2Dat& dat, const NpcRecord& record, size_t look,
                                           const std::filesystem::path& folder, bool fbx, const std::string& blender,
-                                          const std::atomic<bool>* cancel) {
+                                          const std::atomic<bool>* cancel, bool whole_body,
+                                          core::JobProgress* progress) {
     namespace fs = std::filesystem;
     namespace eg = castlemist::exportgltf;
     UnityFolderResult r;
     r.folder = folder;
+    if (progress) {
+        progress->plan(fbx ? 2 : 1);
+        progress->next("Saving the NPC and its textures");
+    }
     try {
-        NpcModel nm = npc_model(dat, record, look);
+        NpcModel nm = npc_model(dat, record, look, whole_body);
         r.notes = nm.notes;
         if (!nm.model) {
             r.error = "This NPC has no body to export.";
@@ -79,7 +84,8 @@ UnityFolderResult export_npc_unity_folder(Gw2Dat& dat, const NpcRecord& record, 
         eg::sort_texture_issues(r.missingTextures);
         r.missingTextures.erase(std::unique(r.missingTextures.begin(), r.missingTextures.end()), r.missingTextures.end());
         r.ok = true;
-        if (fbx) r.fbx = ripper::convert_files_to_fbx(utf8(folder), glbs, r.fbxLog, blender, cancel);
+        if (fbx && progress) progress->next("Making the FBX in Blender");
+        if (fbx) r.fbx = ripper::convert_files_to_fbx(utf8(folder), glbs, r.fbxLog, blender, cancel, progress);
         else r.fbxLog = "not asked";
     } catch (const std::exception& e) {
         r.ok = false;
@@ -99,7 +105,8 @@ castlemist::exportgltf::UnityExportSummary export_npc_unity(Gw2Dat& dat, const N
                                                             const castlemist::exportgltf::UnityTarget& t, bool fbx,
                                                             const std::string& blender,
                                                             const std::atomic<bool>* cancel,
-                                                            UnityFolderResult* detail) {
+                                                            UnityFolderResult* detail, bool whole_body,
+                                                            core::JobProgress* progress) {
     namespace eg = castlemist::exportgltf;
     eg::UnityExportSummary s = ripper::unity_summary_of(t);
     const eg::UnityClaim claim = eg::claim_unity_target(t);
@@ -107,7 +114,7 @@ castlemist::exportgltf::UnityExportSummary export_npc_unity(Gw2Dat& dat, const N
         s.error = claim.why;
         return s;
     }
-    UnityFolderResult r = export_npc_unity_folder(dat, record, look, claim.writeTo, fbx, blender, cancel);
+    UnityFolderResult r = export_npc_unity_folder(dat, record, look, claim.writeTo, fbx, blender, cancel, whole_body, progress);
     s.ok = r.ok;
     s.error = r.error;
     ripper::unity_check_fbx(s, fbx, r.fbx, r.fbxLog);

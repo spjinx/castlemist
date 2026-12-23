@@ -5,7 +5,13 @@
 // chunk's sub-rect in its page). Prints numbers only; nothing from the dat is
 // written anywhere.
 //
-//   measure_materials <Gw2.dat> <template.json> <mapFileId>...
+//   measure_materials <Gw2.dat> <template.json> [--tiling-only] [--bake <dir>] <mapFileId>...
+//
+// --tiling-only stops each map after its "census" lines (the tiling bytes per terrain
+// shader). --bake <dir> also bakes each map's ground colour twice, 48 texels per chunk,
+// north up: <dir>/map_<id>_fixed8.ppm with 8 repeats on every chunk (the rule before
+// 2026-12-22) and <dir>/map_<id>_stored.ppm with each chunk's stored repeats. The
+// pictures are game data: look at them, do not commit them.
 //
 // Built with -DCASTLEMIST_WORLD_MEASURE=ON (tools/world/README.md). Per map it
 // calls parseTerrain + build_terrain (the chunk grid), parseTerrainMaterials
@@ -29,10 +35,15 @@
 #include "castlemist/native/gw2_atex.hpp"
 #include "castlemist/native/gw2dat.h"
 #include "castlemist/native/gw2model.hpp"
+#include "castlemist/extract/entry_extractor.h"
 #include "castlemist/world/dat_read.h"
 #include "castlemist/world/terrain.h"
+#include "castlemist/world/terrain_bake.h"
+#include "castlemist/world/terrain_blend.h"
 
+#include <algorithm>
 #include <cmath>
+#include <memory>
 #include <cstdio>
 #include <fstream>
 #include <map>
@@ -125,7 +136,25 @@ int main(int argc, char** argv) {
     }
     Gw2Dat dat;
     load_dat_file(dat, argv[1]);
+    bool tilingOnly = false;   // --tiling-only: stop each map after the "census" lines
+    std::string bakeDir;       // --bake <dir>: the two ground pictures per map
     for (int ai = 3; ai < argc; ++ai) {
+        tilingOnly = tilingOnly || std::string(argv[ai]) == "--tiling-only";
+        if (std::string(argv[ai]) == "--bake" && ai + 1 < argc) bakeDir = argv[ai + 1];
+    }
+    std::map<uint32_t, std::shared_ptr<CappedTexture>> texCache;
+    const castlemist::world::TextureLookup lookup = [&](uint32_t f) -> const CappedTexture* {
+        auto it = texCache.find(f);
+        if (it == texCache.end()) {
+            auto t = std::make_shared<CappedTexture>();
+            if (!decode_texture_capped(dat, f, 512, *t)) t->mips.clear();
+            it = texCache.emplace(f, std::move(t)).first;
+        }
+        return it->second->mips.empty() ? nullptr : it->second.get();
+    };
+    for (int ai = 3; ai < argc; ++ai) {
+        if (std::string(argv[ai]) == "--tiling-only") continue;
+        if (std::string(argv[ai]) == "--bake") { ++ai; continue; }
         const uint32_t id = id_or_exit(argv[ai], "map fileId");
         auto mb = bytes(dat, id);
         if (mb.empty()) {
@@ -147,6 +176,7 @@ int main(int argc, char** argv) {
         int oob = 0, coordOk = 0, coordBad = 0, layerOk = 0, layerBad = 0, hiEq = 0, uv = 0;
         std::map<std::pair<uint32_t, uint32_t>, int> matPairs;
         std::map<std::string, int> tilings;
+        std::map<std::string, int> tilingByMat;   // "t0 t1 t2 | lo <amat> hi <amat>" -> chunks (which UV set a layer is on is per AMAT)
         std::map<std::string, std::set<std::string>> tokKinds;   // token -> {"file", "page(...)"}
         for (size_t i = 0; i < M.chunks.size(); ++i) {
             const auto& c = M.chunks[i];
@@ -177,6 +207,8 @@ int main(int argc, char** argv) {
             std::string ti;
             for (int k = 0; k < c.tilingCount; ++k) ti += std::to_string(c.tiling[k]) + " ";
             tilings[ti]++;
+            tilingByMat[ti + "| lo " + std::to_string(c.materialFileId) + " hi " + std::to_string(c.hiMaterialFileId) +
+                        (c.hasUvData ? " uvData" : "")]++;
             uv += c.hasUvData;
         }
         for (const auto& [k, v] : lens) std::printf("  texIndices length %zu: %d chunks\n", k, v);
@@ -191,6 +223,37 @@ int main(int argc, char** argv) {
         std::printf("  hi texIndices == lo: %d / %zu; uvData non-null: %d\n", hiEq, M.chunks.size(), uv);
         for (const auto& [k, v] : matPairs) std::printf("  (hi, lo) materialFile (%u, %u): %d\n", k.first, k.second, v);
         for (const auto& [k, v] : tilings) std::printf("  tiling [%s]: %d\n", k.c_str(), v);
+        for (const auto& [k, v] : tilingByMat) std::printf("  census %u tiling %s: %d\n", id, k.c_str(), v);
+        if (!bakeDir.empty()) {
+            namespace cw = castlemist::world;
+            std::vector<std::string> bw;
+            cw::resolve_terrain_materials(T, M, dat, tpl, bw);
+            const int px = 48;
+            cw::BakeSettings bs;
+            bs.texelsPerChunk = px;
+            for (int pass = 0; pass < 2; ++pass) {   // 0: 8 repeats everywhere, 1: the stored repeats
+                std::vector<uint8_t> img((size_t)X * px * (size_t)Y * px * 3, 0);
+                size_t differ = 0;
+                for (const cw::TerrainChunk& c0 : T.chunks) {
+                    cw::TerrainChunk c = c0;
+                    if (pass == 0) c.material.tilingCount = 0;
+                    else differ += cw::ground_repeats(c.material, 0) != 8 || cw::ground_repeats(c.material, 1) != 8;
+                    std::vector<uint8_t> rgb;
+                    if (!cw::bake_chunk_albedo(c, lookup, bs, rgb)) continue;
+                    for (int j = 0; j < px; ++j)   // chunk row 0 is the north edge; cy counts south: image row 0 = north
+                        std::copy_n(rgb.begin() + (size_t)j * px * 3, (size_t)px * 3,
+                                    img.begin() + (((size_t)c.cy * px + j) * (size_t)X * px + (size_t)c.cx * px) * 3);
+                }
+                const std::string path = bakeDir + "/map_" + std::to_string(id) + (pass ? "_stored.ppm" : "_fixed8.ppm");
+                std::ofstream of(path, std::ios::binary);
+                of << "P6\n" << X * px << " " << Y * px << "\n255\n";
+                of.write((const char*)img.data(), (std::streamsize)img.size());
+                std::printf("  baked %s (%dx%d)%s\n", path.c_str(), X * px, Y * px,
+                            pass ? (", " + std::to_string(differ) + " chunks do not repeat 8 times").c_str() : "");
+            }
+            texCache.clear();
+        }
+        if (tilingOnly) continue;   // a census over many maps: skip the page decode
 
         // 4: the paged image.
         auto pb = bytes(dat, M.pimgFileId);

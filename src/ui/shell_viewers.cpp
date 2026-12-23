@@ -44,6 +44,8 @@ std::vector<ViewerSpec> build() {
          ViewerHost::SlintCard, kRaw},
         {"audio.script", "Sound script", 71, [](const EntryFacts& f) { return f.loaded && f.audio_doc == 2; },
          ViewerHost::SlintCard, kRaw},
+        {"audio.bank", "Soundbank", 72, [](const EntryFacts& f) { return f.loaded && f.audio_doc == 3; },
+         ViewerHost::SlintCard, kRaw},
         // The composite data viewer (shell_composite.h): a Slint card of its own.
         {"composite", "Composite data", 73, [](const EntryFacts& f) { return f.loaded && f.composite_doc; },
          ViewerHost::SlintCard, kRaw},
@@ -51,9 +53,21 @@ std::vector<ViewerSpec> build() {
         // and Flash movies, read by their own bytes. Above "text" and "hex".
         {"web.doc", "Web browser file", 70, [](const EntryFacts& f) { return f.loaded && f.web_doc != 0; },
          ViewerHost::SlintCard, kRaw},
+        // The font viewers (shell_font.h): an outline font, the bitmap font table and its
+        // glyph files, read by their own bytes. Above "text" and "hex".
+        {"font.outline", "Font", 69, [](const EntryFacts& f) { return f.loaded && f.font_doc == 1; },
+         ViewerHost::SlintCard, kRaw},
+        {"font.table", "Bitmap font table", 69, [](const EntryFacts& f) { return f.loaded && f.font_doc == 2; },
+         ViewerHost::SlintCard, kRaw},
+        {"font.glyphs", "Bitmap font glyphs", 69, [](const EntryFacts& f) { return f.loaded && f.font_doc == 3; },
+         ViewerHost::SlintCard, kRaw},
         // The material viewer (shell_material.h): a Slint card with its techniques and shaders.
         {"material.amat", "Material", 70, [](const EntryFacts& f) { return f.loaded && f.material_doc == 1; },
          ViewerHost::SlintCard, kRaw},
+        // A model's collision file (shell_model_collision.h): the classic 3D pane draws it
+        // (the entry arrives as a model), under the shell's own bar. Above the model viewers.
+        {"collision.model", "Model collision", 96, [](const EntryFacts& f) { return f.loaded && f.model_collision_doc == 1; },
+         ViewerHost::LegacyPane, with_raw({"export.gltf"})},
         {"model.game11", "Model (Game 1:1)", 95,
          [](const EntryFacts& f) { return f.loaded && f.kind == PreviewKind::Model && f.has_model && f.game_view; },
          ViewerHost::LegacyPane, with_raw({"export.gltf", "export.gltf-atlas", "export.vrchat", "export.unity"})},
@@ -89,14 +103,23 @@ std::vector<ViewerSpec> build() {
          ViewerHost::LegacyPane, with_raw({"go.open-in-map-window", "export.world", "export.skybox", "export.unity"})},
         {"audio", "Audio", 70, [](const EntryFacts& f) { return f.loaded && f.kind == PreviewKind::Audio; },
          ViewerHost::LegacyPane, kRaw},
-        // The Game Content Portal viewer and the content database's XML (shell_portal.h).
+        // The Game Content Portal viewer and the content database's XML (shell_portal.h),
+        // then the content database itself (shell_content.h).
         {"portal", "Game Content Portal", 67, [](const EntryFacts& f) { return f.loaded && f.portal; },
          ViewerHost::SlintCard, kRaw},
+        // The table viewers (shell_tables.h): the map list and the collision manifest.
+        {"table.maps", "Map list", 67, [](const EntryFacts& f) { return f.loaded && f.table_doc == 1; },
+         ViewerHost::SlintCard, kRaw},
+        {"table.collision", "Model collision table", 67, [](const EntryFacts& f) { return f.loaded && f.table_doc == 2; },
+         ViewerHost::SlintCard, kRaw},
+        {"content.tree", "Object tree", 68,
+         [](const EntryFacts& f) { return f.loaded && f.kind == PreviewKind::Content && f.content_tree; },
+         ViewerHost::SlintCard, with_raw({"view.content-browser", "view.content-xml"})},
         {"content.xml", "Content XML", 66,
          [](const EntryFacts& f) { return f.loaded && f.kind == PreviewKind::Content && f.content_xml; },
-         ViewerHost::SlintCard, with_raw({"view.content-browser", "shell.save-content-xml"})},
-        {"content", "Content browser", 65, [](const EntryFacts& f) { return f.loaded && f.kind == PreviewKind::Content; },
-         ViewerHost::LegacyPane, with_raw({"view.content-xml"})},
+         ViewerHost::SlintCard, with_raw({"view.content-browser", "view.content-tree", "shell.save-content-xml"})},
+        {"content", "Game content", 65, [](const EntryFacts& f) { return f.loaded && f.kind == PreviewKind::Content; },
+         ViewerHost::SlintCard, with_raw({"view.content-tree", "view.content-xml"})},
         {"strings", "String table", 60, [](const EntryFacts& f) { return f.loaded && f.kind == PreviewKind::Strs; },
          ViewerHost::LegacyPane, kRaw},
         {"stars", "Star map", 55, [](const EntryFacts& f) { return f.loaded && f.kind == PreviewKind::StarField && f.star_ok; },
@@ -146,14 +169,21 @@ int view_kind_of(const std::string& vid, const EntryFacts& f, bool anim_ok) {
            : vid == "anim.graph" && anim_ok                ? 7
            : vid == "audio.index"                          ? 40
            : vid == "audio.script"                         ? 41
+           : vid == "audio.bank"                           ? 44
            : vid == "anim.sequences"                       ? 50
            : vid == "anim.emotes"                          ? 51
            : vid == "anim.bone-scales"                     ? 52
            : vid == "portal"                               ? 60
            : vid == "content.xml"                          ? 61
+           : vid == "content"                              ? 65
+           : vid == "content.tree"                         ? 68
            : vid.rfind("cinematic.timeline", 0) == 0       ? 42
            : vid == "composite"                            ? 62
+           : vid == "collision.model"                      ? 67
            : vid == "web.doc"                              ? 53
+           : vid == "table.maps"                           ? 63
+           : vid == "table.collision"                      ? 64
+           : vid.rfind("font.", 0) == 0                    ? 66
            : vid == "material.amat"                        ? 43
                                                            : 0;
 }

@@ -8,16 +8,19 @@
 // view (anim.slint) and plays that variant there.
 // Emotes: every emote with its variant count; the selected emote's timings, one per
 // model, with the intro / loop / outro bar, blend times and start offset; a model id
-// opens that model.
-// Bone scales: the file's body regions, the bones each one moves, and its morph weights.
+// opens that model, and a click on a bar plays it on its model below the table.
+// Bone scales: the file's body regions and the bones each one moves, with sliders, beside
+// the model the game puts the file on; without a model, or on request, the file as a table.
 //
 // Everything shown comes from the AnimDocsView global, which C++ fills
 // (src/shell/shell_anim_docs.cpp over castlemist/ui/shell_anim_docs.h); every click
 // goes back through its callbacks. The card takes the whole preview body: the native
-// pane is hidden for these viewers, so nothing here is drawn over a native surface.
+// pane is hidden for these viewers. The native surfaces are the emote's and the bone scales'
+// 3D views, which C++ keeps on the places emote-view-* and bone-view-* name; nothing here
+// is drawn over them.
 
 import { ListView } from "std-widgets.slint";
-import { Theme } from "theme.slint";
+import { Theme, Glyph } from "theme.slint";
 import { ScrollThumb, SearchBox } from "widgets.slint";
 import { VGlyph, ToolButton } from "viewer.slint";
 
@@ -94,6 +97,29 @@ export struct AnimDocBoneRow {
     translate: string,
 }
 
+// A line of the bone scale list: a region, or a bone under it.
+export struct AnimDocBoneEdit {
+    region: bool,
+    name: string,
+    step: int,          // the slider, 0..max
+    max: int,
+    zero: float,        // where 0 is, 0..1 of the slider
+    text: string,
+    present: bool,      // the model has the bone
+    changed: bool,
+    selected: bool,
+}
+
+// One of the selected bone's nine values.
+export struct AnimDocBoneValue {
+    name: string,
+    step: int,
+    max: int,
+    zero: float,
+    text: string,
+    changed: bool,
+}
+
 export global AnimDocsView {
     // What is open: 1 the anic file's sequences, 2 the emote file, 3 a bone scale file.
     in property <int> kind;
@@ -119,17 +145,86 @@ export global AnimDocsView {
     // ---- the selected emote ----
     in property <string> clip-line;
     in property <[AnimDocEmoteRow]> emote-rows;
+    // What plays (src/shell/shell_emote_play.cpp).
+    in property <int> play-row: -1;         // the row that plays or loads
+    in property <float> play-pos;           // the marker, 0..1 of the timeline column
+    in property <bool> playing;
+    in property <bool> play-loop: true;
+    in property <bool> play-busy;
+    in property <bool> play-ready;          // a body is on show
+    in property <string> play-status;       // "Human female · shake04 + shake08"
+    in property <string> play-error;        // why nothing plays
+    in property <string> play-time;         // "1.20 / 6.33 s"
 
     // ---- the bone scale file ----
     in property <string> summary;
     in property <[AnimDocBoneRow]> bone-rows;
+    // On its model (src/shell/shell_bone_play.cpp).
+    in property <int> bone-state;           // 0 no model, 1 on its way, 2 on show
+    in property <string> bone-line;         // why there is no model
+    in property <string> bone-model;        // "Model 2590979 · 1 of 14 · 2 bones are not on it"
+    in property <int> bone-model-count;
+    in property <bool> bone-before;         // the model without the scales
+    in property <bool> bone-table;          // the text table is asked for
+    in property <bool> bone-changed;
+    in property <[AnimDocBoneEdit]> bone-edits;
+    in property <[AnimDocBoneValue]> bone-values;
+    in property <string> bone-title;        // the selected bone
+    in property <string> bone-facts;
 
     callback filter-edited(string);
     callback item-clicked(int);
     callback item-moved(int);               // by the keys: shows once they rest
     callback card-play(int);                // a card of `cards`
     callback open-graph();
+    callback open-tree();                   // the blend tree, for the sequence on show
     callback emote-open(int);               // a row of `emote-rows`
+    callback emote-play(int);               // likewise
+    callback emote-play-toggled();
+    callback emote-loop-toggled();
+    callback emote-view-reset();
+    callback bone-slid(int, int);           // a row of `bone-edits`, the slider's step
+    callback bone-row-reset(int);
+    callback bone-clicked(int);
+    callback bone-value-slid(int, int);     // one of `bone-values`
+    callback bone-reset-all();
+    callback bone-before-set(bool);
+    callback bone-table-toggled();
+    callback bone-model-stepped(int);
+    callback bone-copy();
+    callback bone-view-reset();
+
+    // Where the emote's 3D view goes on a card of a given size. The native surface is
+    // laid on it from outside (shell.slint), so both sides ask here.
+    public pure function emote-list-width(w: length) -> length { return clamp(w * 0.22, 180px, 240px); }
+    // None on a very short card: the table and the buttons come first.
+    public pure function emote-view-height(h: length) -> length { return h < 340px ? 0px : (h - 190px) * 0.6; }
+    public pure function emote-view-x(w: length) -> length { return self.emote-list-width(w) + 16px; }
+    public pure function emote-view-width(w: length) -> length { return w - self.emote-list-width(w) - 28px; }
+    public pure function emote-view-y(h: length) -> length { return h - self.emote-view-height(h) - 10px; }
+
+    // Likewise the bone scales' 3D view: beside the list, or over it on a narrow card. The
+    // selected bone's sliders are under it.
+    public pure function bone-narrow(w: length) -> bool { return w < 740px; }
+    public pure function bone-list-width(w: length) -> length {
+        return self.bone-narrow(w) ? w - 28px : clamp(w * 0.4, 300px, 460px);
+    }
+    public pure function bone-values-height(h: length) -> length { return h < 480px ? 0px : 122px; }
+    public pure function bone-view-x(w: length) -> length {
+        return self.bone-narrow(w) ? 16px : self.bone-list-width(w) + 28px;
+    }
+    public pure function bone-view-width(w: length) -> length { return w - self.bone-view-x(w) - 12px; }
+    public pure function bone-view-y() -> length { return 112px; }
+    public pure function bone-view-height(w: length, h: length) -> length {
+        return self.bone-narrow(w) ? clamp(h * 0.36, 100px, 420px)
+            : max(0px, h - self.bone-view-y() - self.bone-values-height(h) - (h < 480px ? 10px : 20px));
+    }
+    public pure function bone-values-y(w: length, h: length) -> length {
+        return self.bone-view-y() + self.bone-view-height(w, h) + 10px;
+    }
+    public pure function bone-list-y(w: length, h: length) -> length {
+        return !self.bone-narrow(w) ? 78px : self.bone-values-y(w, h) + (h < 480px ? 0px : self.bone-values-height(h) + 10px);
+    }
 
     // A colour per trigger number, so the same number reads the same on every card.
     public pure function kind-color(k: int) -> color {
@@ -518,11 +613,18 @@ component SequencesView inherits Rectangle {
                                 vertical-alignment: center;
                                 overflow: elide;
                             }
-                            ToolButton {
+                            // The page's header has the same button; a narrow card leaves it there.
+                            if root.width - root.list-w > 480px : ToolButton {
                                 text: "State machines and 3D";
                                 tip: "Show this file as the animation graph, with its 3D view";
                                 enabled: AnimDocsView.can-play;
                                 clicked => { AnimDocsView.open-graph(); }
+                            }
+                            ToolButton {
+                                text: "Blend tree";
+                                tip: "The clips this sequence can play, in a proposed blend tree";
+                                enabled: AnimDocsView.can-play;
+                                clicked => { AnimDocsView.open-tree(); }
                             }
                         }
                         Text {
@@ -577,7 +679,10 @@ component LegendDot inherits HorizontalLayout {
 }
 
 component EmotesView inherits Rectangle {
-    property <length> list-w: clamp(root.width * 0.22, 180px, 240px);
+    property <length> list-w: AnimDocsView.emote-list-width(root.width);
+    property <length> view-h: AnimDocsView.emote-view-height(root.height);
+    property <length> strip-h: 30px;
+    property <length> strip-y: AnimDocsView.emote-view-y(root.height) - root.strip-h - 6px;
     property <color> intro-c: #5b9df0;
     property <color> loop-c: #f09a4b;
     property <color> outro-c: #6cc56f;
@@ -602,154 +707,244 @@ component EmotesView inherits Rectangle {
                 vertical-alignment: center;
                 wrap: word-wrap;
             }
-            if AnimDocsView.current >= 0 : VerticalLayout {
-                padding-left: 16px;
-                padding-right: 12px;
-                padding-top: 10px;
-                spacing: 6px;
-                HorizontalLayout {
-                    spacing: 10px;
-                    Text {
-                        text: AnimDocsView.title;
-                        color: Theme.text;
-                        font-size: Theme.title;
-                        font-family: "Consolas";
-                        font-weight: 700;
-                        vertical-alignment: center;
-                    }
-                    Text {
-                        horizontal-stretch: 1;
-                        text: AnimDocsView.subtitle;
-                        color: Theme.muted;
-                        font-size: Theme.body;
-                        vertical-alignment: center;
-                        overflow: elide;
-                    }
-                }
-                HorizontalLayout {
-                    spacing: 14px;
-                    alignment: start;
-                    LegendDot { text: "intro"; tone: root.intro-c; }
-                    LegendDot { text: "loop"; tone: root.loop-c; }
-                    LegendDot { text: "outro"; tone: root.outro-c; }
-                    Text {
-                        text: AnimDocsView.clip-line;
-                        color: Theme.muted;
-                        font-size: Theme.small;
-                        font-family: "Consolas";
-                        vertical-alignment: center;
-                        overflow: elide;
-                    }
-                }
-                Text {
-                    text: AnimDocsView.note;
-                    color: Theme.muted;
-                    font-size: 11px;
-                    wrap: word-wrap;
-                }
-                // The table.
-                HorizontalLayout {
-                    height: 26px;
-                    spacing: 10px;
-                    padding-right: 14px;
-                    StepCell { width: 82px; text: "Model file"; color: Theme.muted; }
-                    StepCell { width: 150px; text: "Catalogue"; color: Theme.muted; }
-                    StepCell { horizontal-stretch: 1; text: "Timeline"; color: Theme.muted; }
-                    StepCell { width: 96px; text: "Blend in / out"; color: Theme.muted; }
-                    StepCell { width: 62px; text: "Start"; color: Theme.muted; }
-                }
-                Rectangle { height: 1px; background: Theme.hairline; }
-                Rectangle {
-                    vertical-stretch: 1;
-                    elist := ListView {
-                        vertical-scrollbar-policy: always-off;
-                        horizontal-scrollbar-policy: always-off;
-                        accessible-label: "Timings";
-                        for r[i] in AnimDocsView.emote-rows : Rectangle {
-                            height: root.row-h;
-                            background: rt.has-hover ? Theme.hover : transparent;
-                            accessible-role: list-item;
-                            accessible-label: "Model " + r.file + ", " + r.parts;
-                            rt := TouchArea { }
-                            HorizontalLayout {
-                                spacing: 10px;
-                                padding-right: 14px;
-                                Rectangle {
-                                    width: 82px;
-                                    accessible-role: button;
-                                    accessible-enabled: r.link;
-                                    accessible-label: "Open model " + r.file;
-                                    accessible-action-default => { if r.link { AnimDocsView.emote-open(i); } }
-                                    Text {
-                                        x: 0;
-                                        text: r.file;
-                                        color: r.link ? (lt.has-hover ? Theme.accent.brighter(25%) : Theme.accent) : Theme.text;
-                                        font-size: Theme.body;
-                                        font-family: "Consolas";
-                                        vertical-alignment: center;
-                                    }
-                                    lt := TouchArea {
-                                        enabled: r.link;
-                                        mouse-cursor: r.link ? pointer : default;
-                                        clicked => { AnimDocsView.emote-open(i); }
-                                    }
-                                }
-                                StepCell { width: 150px; text: r.kind; color: Theme.muted; }
-                                Rectangle {
-                                    horizontal-stretch: 1;
-                                    Rectangle {
-                                        y: (parent.height - 16px) / 2;
-                                        height: 16px;
-                                        border-radius: 3px;
-                                        background: Theme.raised;
-                                    }
-                                    Rectangle {
-                                        x: 0;
-                                        y: (parent.height - 16px) / 2;
-                                        width: parent.width * r.intro;
-                                        height: 16px;
-                                        background: root.intro-c;
-                                    }
-                                    Rectangle {
-                                        x: parent.width * r.intro;
-                                        y: (parent.height - 16px) / 2;
-                                        width: parent.width * r.loop;
-                                        height: 16px;
-                                        background: root.loop-c;
-                                    }
-                                    Rectangle {
-                                        x: parent.width * (r.intro + r.loop);
-                                        y: (parent.height - 16px) / 2;
-                                        width: parent.width * r.outro;
-                                        height: 16px;
-                                        background: root.outro-c;
-                                    }
-                                    Text {
-                                        x: 6px;
-                                        width: parent.width - 12px;
-                                        text: r.total;
-                                        color: #0b1020;
-                                        font-size: 11px;
-                                        font-family: "Consolas";
-                                        horizontal-alignment: right;
-                                        vertical-alignment: center;
-                                    }
-                                    TouchArea { }
-                                    accessible-role: AccessibleRole.text;
-                                    accessible-label: r.parts;
-                                }
-                                StepCell { width: 96px; text: r.blend; font-family: "Consolas"; }
-                                StepCell { width: 62px; text: r.start; font-family: "Consolas"; color: Theme.muted; }
-                            }
+            // The table takes what the buttons and the 3D view leave; it never pushes them,
+            // so the native view cannot end up over the buttons.
+            if AnimDocsView.current >= 0 : Rectangle {
+                x: 0;
+                y: 0;
+                width: parent.width;
+                height: max(0px, root.strip-y - 6px);
+                clip: true;
+                VerticalLayout {
+                    x: 0;
+                    y: 0;
+                    width: parent.width;
+                    height: parent.height;
+                    padding-left: 16px;
+                    padding-right: 12px;
+                    padding-top: 10px;
+                    spacing: 6px;
+                    HorizontalLayout {
+                        spacing: 10px;
+                        Text {
+                            text: AnimDocsView.title;
+                            color: Theme.text;
+                            font-size: Theme.title;
+                            font-family: "Consolas";
+                            font-weight: 700;
+                            vertical-alignment: center;
+                        }
+                        Text {
+                            horizontal-stretch: 1;
+                            text: AnimDocsView.subtitle;
+                            color: Theme.muted;
+                            font-size: Theme.body;
+                            vertical-alignment: center;
+                            overflow: elide;
                         }
                     }
-                    ScrollThumb {
-                        x: parent.width - self.width - 1px;
-                        height: parent.height;
-                        content-y <=> elist.content-y;
-                        content-height: elist.content-height;
-                        visible-height: elist.visible-height;
+                    HorizontalLayout {
+                        spacing: 14px;
+                        alignment: start;
+                        LegendDot { text: "intro"; tone: root.intro-c; }
+                        LegendDot { text: "loop"; tone: root.loop-c; }
+                        LegendDot { text: "outro"; tone: root.outro-c; }
+                        Text {
+                            text: AnimDocsView.clip-line;
+                            color: Theme.muted;
+                            font-size: Theme.small;
+                            font-family: "Consolas";
+                            vertical-alignment: center;
+                            overflow: elide;
+                        }
                     }
+                    Text {
+                        text: AnimDocsView.note;
+                        color: Theme.muted;
+                        font-size: 11px;
+                        wrap: word-wrap;
+                    }
+                    // The table.
+                    HorizontalLayout {
+                        height: 26px;
+                        spacing: 10px;
+                        padding-right: 14px;
+                        StepCell { width: 82px; text: "Model file"; color: Theme.muted; }
+                        StepCell { width: 150px; text: "Catalogue"; color: Theme.muted; }
+                        StepCell { horizontal-stretch: 1; text: "Timeline"; color: Theme.muted; }
+                        StepCell { width: 96px; text: "Blend in / out"; color: Theme.muted; }
+                        StepCell { width: 62px; text: "Start"; color: Theme.muted; }
+                    }
+                    Rectangle { height: 1px; background: Theme.hairline; }
+                    Rectangle {
+                        vertical-stretch: 1;
+                        elist := ListView {
+                            vertical-scrollbar-policy: always-off;
+                            horizontal-scrollbar-policy: always-off;
+                            accessible-label: "Timings";
+                            for r[i] in AnimDocsView.emote-rows : Rectangle {
+                                height: root.row-h;
+                                background: i == AnimDocsView.play-row ? Theme.selected : rt.has-hover || bt.has-hover ? Theme.hover : transparent;
+                                accessible-role: list-item;
+                                accessible-label: "Model " + r.file + ", " + r.parts;
+                                rt := TouchArea { }
+                                HorizontalLayout {
+                                    spacing: 10px;
+                                    padding-right: 14px;
+                                    Rectangle {
+                                        width: 82px;
+                                        accessible-role: button;
+                                        accessible-enabled: r.link;
+                                        accessible-label: "Open model " + r.file;
+                                        accessible-action-default => { if r.link { AnimDocsView.emote-open(i); } }
+                                        Text {
+                                            x: 0;
+                                            text: r.file;
+                                            color: r.link ? (lt.has-hover ? Theme.accent.brighter(25%) : Theme.accent) : Theme.text;
+                                            font-size: Theme.body;
+                                            font-family: "Consolas";
+                                            vertical-alignment: center;
+                                        }
+                                        lt := TouchArea {
+                                            enabled: r.link;
+                                            mouse-cursor: r.link ? pointer : default;
+                                            clicked => { AnimDocsView.emote-open(i); }
+                                        }
+                                    }
+                                    StepCell { width: 150px; text: r.kind; color: Theme.muted; }
+                                    Rectangle {
+                                        horizontal-stretch: 1;
+                                        Rectangle {
+                                            y: (parent.height - 16px) / 2;
+                                            height: 16px;
+                                            border-radius: 3px;
+                                            background: Theme.raised;
+                                        }
+                                        Rectangle {
+                                            x: 0;
+                                            y: (parent.height - 16px) / 2;
+                                            width: parent.width * r.intro;
+                                            height: 16px;
+                                            background: root.intro-c;
+                                        }
+                                        Rectangle {
+                                            x: parent.width * r.intro;
+                                            y: (parent.height - 16px) / 2;
+                                            width: parent.width * r.loop;
+                                            height: 16px;
+                                            background: root.loop-c;
+                                        }
+                                        Rectangle {
+                                            x: parent.width * (r.intro + r.loop);
+                                            y: (parent.height - 16px) / 2;
+                                            width: parent.width * r.outro;
+                                            height: 16px;
+                                            background: root.outro-c;
+                                        }
+                                        Text {
+                                            x: 6px;
+                                            width: parent.width - 12px;
+                                            text: r.total;
+                                            color: #0b1020;
+                                            font-size: 11px;
+                                            font-family: "Consolas";
+                                            horizontal-alignment: right;
+                                            vertical-alignment: center;
+                                        }
+                                        if i == AnimDocsView.play-row && AnimDocsView.play-ready : Rectangle {
+                                            x: clamp(parent.width * AnimDocsView.play-pos - 1px, 0px, parent.width - 3px);
+                                            y: 3px;
+                                            width: 3px;
+                                            height: parent.height - 6px;
+                                            border-radius: 1px;
+                                            background: Theme.text;
+                                        }
+                                        bt := TouchArea {
+                                            mouse-cursor: pointer;
+                                            clicked => { AnimDocsView.emote-play(i); }
+                                        }
+                                        accessible-role: button;
+                                        accessible-label: "Play on model " + r.file + ", " + r.parts;
+                                        accessible-action-default => { AnimDocsView.emote-play(i); }
+                                    }
+                                    StepCell { width: 96px; text: r.blend; font-family: "Consolas"; }
+                                    StepCell { width: 62px; text: r.start; font-family: "Consolas"; color: Theme.muted; }
+                                }
+                            }
+                        }
+                        ScrollThumb {
+                            x: parent.width - self.width - 1px;
+                            height: parent.height;
+                            content-y <=> elist.content-y;
+                            content-height: elist.content-height;
+                            visible-height: elist.visible-height;
+                        }
+                    }
+                }
+            }
+            // What plays, and its buttons.
+            if AnimDocsView.current >= 0 : HorizontalLayout {
+                x: 16px;
+                y: root.strip-y;
+                width: parent.width - 28px;
+                height: root.strip-h;
+                spacing: 6px;
+                ToolButton {
+                    glyph: AnimDocsView.playing ? VGlyph.pause : VGlyph.play;
+                    tip: AnimDocsView.playing ? "Pause" : "Play";
+                    enabled: AnimDocsView.play-ready && !AnimDocsView.play-busy;
+                    clicked => { AnimDocsView.emote-play-toggled(); }
+                }
+                ToolButton {
+                    glyph: VGlyph.loop;
+                    tip: "Loop";
+                    checked: AnimDocsView.play-loop;
+                    clicked => { AnimDocsView.emote-loop-toggled(); }
+                }
+                ToolButton {
+                    glyph: VGlyph.reset;
+                    tip: "Reset the view";
+                    enabled: AnimDocsView.play-ready;
+                    clicked => { AnimDocsView.emote-view-reset(); }
+                }
+                Text {
+                    horizontal-stretch: 1;
+                    // Without room for the view, its messages come here.
+                    text: root.view-h > 0px ? AnimDocsView.play-status
+                        : AnimDocsView.play-error != "" ? AnimDocsView.play-error
+                        : AnimDocsView.play-ready ? "Make the window taller to see the model." : AnimDocsView.play-status;
+                    color: root.view-h <= 0px && AnimDocsView.play-error != "" ? Theme.warning : Theme.muted;
+                    font-size: Theme.small;
+                    vertical-alignment: center;
+                    wrap: word-wrap;    // two lines: the notes are long, and nothing can be shown over the view
+                    overflow: elide;
+                }
+                Text {
+                    text: AnimDocsView.play-time;
+                    color: Theme.text;
+                    font-size: Theme.small;
+                    font-family: "Consolas";
+                    vertical-alignment: center;
+                }
+            }
+            // The 3D view's place: AnimDocsView.emote-view-* name the same rectangle.
+            if AnimDocsView.current >= 0 && root.view-h > 0px : Rectangle {
+                x: 16px;
+                y: AnimDocsView.emote-view-y(root.height);
+                width: AnimDocsView.emote-view-width(root.width);
+                height: root.view-h;
+                border-radius: Theme.radius;
+                background: Theme.panel;
+                Text {
+                    x: 24px;
+                    width: parent.width - 48px;
+                    text: AnimDocsView.play-error != "" ? AnimDocsView.play-error
+                        : AnimDocsView.play-busy ? AnimDocsView.play-status : "Click a bar to play it here.";
+                    color: AnimDocsView.play-error != "" ? Theme.warning : Theme.muted;
+                    font-size: Theme.body;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                    wrap: word-wrap;
                 }
             }
         }
@@ -758,7 +953,8 @@ component EmotesView inherits Rectangle {
 
 // ----------------------------------------------------------- bone scales --
 
-component BoneScalesView inherits Rectangle {
+// The file as it is stored.
+component BoneTable inherits Rectangle {
     property <length> row-h: 26px;
     background: Theme.bg;
     VerticalLayout {
@@ -769,20 +965,7 @@ component BoneScalesView inherits Rectangle {
         height: parent.height;
         padding-left: 16px;
         padding-right: 12px;
-        padding-top: 10px;
         spacing: 6px;
-        Text {
-            text: AnimDocsView.summary;
-            color: Theme.text;
-            font-size: Theme.title;
-            font-weight: 600;
-        }
-        Text {
-            text: AnimDocsView.note;
-            color: Theme.muted;
-            font-size: 11px;
-            wrap: word-wrap;
-        }
         HorizontalLayout {
             height: 26px;
             spacing: 10px;
@@ -832,6 +1015,341 @@ component BoneScalesView inherits Rectangle {
                 visible-height: blist.visible-height;
             }
         }
+    }
+}
+
+// A slider that fills from its zero: `slid(step)` while dragged and when let go.
+component BoneSlider inherits Rectangle {
+    in property <int> step;
+    in property <int> max: 100;
+    in property <float> zero;
+    in property <bool> enabled: true;
+    in property <string> tip;
+    callback slid(int);
+    callback pressed();
+    property <float> drag;
+    property <float> shown: touch.pressed ? root.drag : (root.max > 0 ? root.step / root.max : 0);
+    property <length> run: self.width - 12px;
+    height: 22px;
+    min-width: 44px;
+    opacity: root.enabled ? 1 : 0.4;
+    accessible-role: slider;
+    accessible-label: root.tip;
+    accessible-value: root.step;
+    accessible-value-minimum: 0;
+    accessible-value-maximum: root.max;
+    accessible-enabled: root.enabled;
+    accessible-action-increment => { if root.enabled { root.slid(Math.min(root.max, root.step + 1)); } }
+    accessible-action-decrement => { if root.enabled { root.slid(Math.max(0, root.step - 1)); } }
+    accessible-action-set-value(v) => { if root.enabled { root.slid(clamp(round(v.to-float()), 0, root.max)); } }
+    Rectangle { x: 6px; width: root.run; y: 9px; height: 4px; border-radius: 2px; background: Theme.hairline; }
+    Rectangle {
+        x: 6px + root.run * min(root.zero, root.shown);
+        width: root.run * abs(root.shown - root.zero);
+        y: 9px;
+        height: 4px;
+        background: Theme.accent;
+    }
+    Rectangle { x: 5.5px + root.run * root.zero; width: 1px; y: 6px; height: 10px; background: Theme.muted; }
+    Rectangle {
+        x: root.run * root.shown;
+        y: 5px;
+        width: 12px;
+        height: 12px;
+        border-radius: 6px;
+        background: touch.pressed || touch.has-hover ? Theme.text : Theme.muted.brighter(20%);
+    }
+    touch := TouchArea {
+        enabled: root.enabled;
+        function follow() {
+            root.drag = clamp((self.mouse-x - 6px) / Math.max(1px, root.run), 0, 1);
+            root.slid(round(root.drag * root.max));
+        }
+        pointer-event(e) => {
+            if e.button == PointerEventButton.left && e.kind == PointerEventKind.down { root.pressed(); self.follow(); }
+        }
+        moved => { if self.pressed { self.follow(); } }
+    }
+}
+
+// The regions and their bones: how much of each change applies.
+component BoneEditList inherits Rectangle {
+    property <length> row-h: 28px;
+    border-radius: Theme.radius;
+    background: Theme.panel;
+    clip: true;
+    elist := ListView {
+        vertical-scrollbar-policy: always-off;
+        horizontal-scrollbar-policy: always-off;
+        accessible-label: "Bones";
+        for r[i] in AnimDocsView.bone-edits : Rectangle {
+            height: root.row-h;
+            background: r.region ? Theme.raised : r.selected ? Theme.selected : rt.has-hover ? Theme.hover : transparent;
+            accessible-role: list-item;
+            accessible-label: r.name + " " + r.text + (r.present ? "" : ", not on this model");
+            accessible-item-selected: r.selected;
+            accessible-action-default => { AnimDocsView.bone-clicked(i); }
+            rt := TouchArea { clicked => { AnimDocsView.bone-clicked(i); } }
+            HorizontalLayout {
+                padding-left: r.region ? 10px : 22px;
+                padding-right: 14px;
+                spacing: 8px;
+                Text {
+                    width: r.region ? 112px : 100px;
+                    text: r.name;
+                    color: r.present ? Theme.text : Theme.muted;
+                    font-size: Theme.small;
+                    font-family: "Consolas";
+                    font-weight: r.region ? 700 : 400;
+                    font-italic: !r.present;
+                    vertical-alignment: center;
+                    overflow: elide;
+                }
+                VerticalLayout {
+                    horizontal-stretch: 1;
+                    alignment: center;
+                    BoneSlider {
+                        step: r.step;
+                        max: r.max;
+                        zero: r.zero;
+                        enabled: r.present && r.max > 0;  // a bone whose min is its max has nothing to slide
+                        tip: r.name;
+                        pressed => { AnimDocsView.bone-clicked(i); }
+                        slid(v) => { AnimDocsView.bone-slid(i, v); }
+                    }
+                }
+                Text {
+                    width: 38px;
+                    text: r.text;
+                    color: r.changed ? Theme.accent : Theme.muted;
+                    font-size: Theme.small;
+                    font-family: "Consolas";
+                    horizontal-alignment: right;
+                    vertical-alignment: center;
+                }
+                Rectangle {
+                    width: 20px;
+                    if r.changed : Text {
+                        text: VGlyph.reset;
+                        font-family: Theme.icons;
+                        font-size: 11px;
+                        color: xt.has-hover ? Theme.text : Theme.muted;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                        accessible-role: button;
+                        accessible-label: "Reset " + r.name;
+                        accessible-action-default => { AnimDocsView.bone-row-reset(i); }
+                        xt := TouchArea { clicked => { AnimDocsView.bone-row-reset(i); } }
+                    }
+                }
+            }
+        }
+    }
+    ScrollThumb {
+        x: parent.width - self.width - 1px;
+        height: parent.height;
+        content-y <=> elist.content-y;
+        content-height: elist.content-height;
+        visible-height: elist.visible-height;
+    }
+}
+
+// The selected bone's nine values, three to a column: turn, size, move.
+component BoneValues inherits Rectangle {
+    border-radius: Theme.radius;
+    background: Theme.panel;
+    clip: true;
+    VerticalLayout {
+        padding: 10px;
+        padding-top: 7px;
+        spacing: 4px;
+        HorizontalLayout {
+            height: 20px;
+            spacing: 10px;
+            Text {
+                text: AnimDocsView.bone-title;
+                color: Theme.text;
+                font-size: Theme.body;
+                font-family: "Consolas";
+                font-weight: 700;
+                vertical-alignment: center;
+            }
+            Text {
+                horizontal-stretch: 1;
+                text: AnimDocsView.bone-facts;
+                color: Theme.muted;
+                font-size: 11px;
+                vertical-alignment: center;
+                overflow: elide;
+            }
+        }
+        HorizontalLayout {
+            spacing: 10px;
+            for c in 3 : VerticalLayout {
+                // By hand: from the texts, the last column went past the card's right edge.
+                width: (root.width - 40px) / 3;
+                spacing: 3px;
+                for k in 3 : HorizontalLayout {
+                    property <AnimDocBoneValue> v: AnimDocsView.bone-values[c * 3 + k];
+                    height: 22px;
+                    spacing: 3px;
+                    Text { width: 36px; text: parent.v.name; color: Theme.muted; font-size: 11px; vertical-alignment: center; }
+                    BoneSlider {
+                        horizontal-stretch: 1;
+                        min-width: 30px;
+                        preferred-width: 30px;
+                        step: parent.v.step;
+                        max: parent.v.max;
+                        zero: parent.v.zero;
+                        tip: parent.v.name;
+                        slid(s) => { AnimDocsView.bone-value-slid(c * 3 + k, s); }
+                    }
+                    Text {
+                        width: 44px;
+                        text: parent.v.text;
+                        color: parent.v.changed ? Theme.accent : Theme.text;
+                        font-size: 11px;
+                        font-family: "Consolas";
+                        horizontal-alignment: right;
+                        vertical-alignment: center;
+                    }
+                }
+            }
+        }
+    }
+}
+
+component BoneScalesView inherits Rectangle {
+    property <bool> on-model: AnimDocsView.bone-state > 0 && !AnimDocsView.bone-table;
+    background: Theme.bg;
+    VerticalLayout {
+        // Placed, not sized from its content: its widths follow the card's.
+        x: 16px;
+        y: 10px;
+        width: parent.width - 28px;
+        height: 62px;
+        spacing: 4px;
+        HorizontalLayout {
+            height: 28px;
+            spacing: 6px;
+            Text {
+                horizontal-stretch: 1;
+                text: AnimDocsView.summary;
+                color: Theme.text;
+                font-size: Theme.title;
+                font-weight: 600;
+                vertical-alignment: center;
+                overflow: elide;
+            }
+            if AnimDocsView.bone-state > 0 : ToolButton {
+                text: "Table";
+                tip: "Show the file as a table";
+                checked: AnimDocsView.bone-table;
+                clicked => { AnimDocsView.bone-table-toggled(); }
+            }
+            ToolButton {
+                glyph: VGlyph.copy;
+                text: "Copy JSON";
+                tip: "Copy the values, with your changes, as JSON";
+                clicked => { AnimDocsView.bone-copy(); }
+            }
+            if root.on-model : ToolButton {
+                glyph: VGlyph.reset;
+                text: "Reset all";
+                tip: "Back to the file's values";
+                enabled: AnimDocsView.bone-changed;
+                clicked => { AnimDocsView.bone-reset-all(); }
+            }
+        }
+        Text {
+            // One line about the model when there is none, then what the values are.
+            text: AnimDocsView.bone-state == 0 && AnimDocsView.bone-line != "" ? AnimDocsView.bone-line + "\n" + AnimDocsView.note : AnimDocsView.note;
+            color: Theme.muted;
+            font-size: 11px;
+            wrap: word-wrap;
+            overflow: elide;
+        }
+    }
+    if !root.on-model : BoneTable {
+        x: 0;
+        y: 78px;
+        width: parent.width;
+        height: parent.height - self.y;
+    }
+    if root.on-model : BoneEditList {
+        x: 16px;
+        y: AnimDocsView.bone-list-y(root.width, root.height);
+        width: AnimDocsView.bone-list-width(root.width);
+        height: max(0px, root.height - self.y - 10px);
+    }
+    if root.on-model : HorizontalLayout {
+        x: AnimDocsView.bone-view-x(root.width);
+        y: 78px;
+        width: AnimDocsView.bone-view-width(root.width);
+        height: 28px;
+        spacing: 4px;
+        ToolButton {
+            text: "Before";
+            tip: "The model without the scales";
+            checked: AnimDocsView.bone-before;
+            enabled: AnimDocsView.bone-state == 2;
+            clicked => { AnimDocsView.bone-before-set(true); }
+        }
+        ToolButton {
+            text: "After";
+            tip: "The model with the scales";
+            checked: !AnimDocsView.bone-before;
+            enabled: AnimDocsView.bone-state == 2;
+            clicked => { AnimDocsView.bone-before-set(false); }
+        }
+        Text {
+            horizontal-stretch: 1;
+            text: AnimDocsView.bone-model;
+            color: Theme.muted;
+            font-size: Theme.small;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+        if AnimDocsView.bone-model-count > 1 : ToolButton {
+            glyph: Glyph.chevron-left;
+            tip: "The model before";
+            clicked => { AnimDocsView.bone-model-stepped(-1); }
+        }
+        if AnimDocsView.bone-model-count > 1 : ToolButton {
+            glyph: Glyph.chevron-right;
+            tip: "The next model";
+            clicked => { AnimDocsView.bone-model-stepped(1); }
+        }
+        ToolButton {
+            glyph: VGlyph.fit;
+            tip: "Reset the view";
+            enabled: AnimDocsView.bone-state == 2;
+            clicked => { AnimDocsView.bone-view-reset(); }
+        }
+    }
+    // The 3D view's place: AnimDocsView.bone-view-* name the same rectangle.
+    if root.on-model : Rectangle {
+        x: AnimDocsView.bone-view-x(root.width);
+        y: AnimDocsView.bone-view-y();
+        width: AnimDocsView.bone-view-width(root.width);
+        height: AnimDocsView.bone-view-height(root.width, root.height);
+        border-radius: Theme.radius;
+        background: Theme.panel;
+        Text {
+            text: AnimDocsView.bone-line;
+            color: Theme.muted;
+            font-size: Theme.body;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+            wrap: word-wrap;
+        }
+    }
+    if root.on-model && AnimDocsView.bone-values.length == 9 && AnimDocsView.bone-values-height(root.height) > 0px : BoneValues {
+        x: AnimDocsView.bone-view-x(root.width);
+        y: AnimDocsView.bone-values-y(root.width, root.height);
+        width: AnimDocsView.bone-view-width(root.width);
+        height: AnimDocsView.bone-values-height(root.height);
     }
 }
 

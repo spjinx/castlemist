@@ -8,6 +8,7 @@
 #include "castlemist/extract/model_types.h"
 #include "castlemist/render/world_prep.h"
 #include "castlemist/render/world_view.h"
+#include "castlemist/world/terrain_bake.h"
 #include "castlemist/world/terrain_blend.h"
 
 #include "world_materials.h"
@@ -303,6 +304,71 @@ CM_TEST(world_materials, unresolved_chunk_draws_ao_look) {
     CHECK_FALSE(v.capture_chunk_albedo(0, 16, out));
 }
 
+CM_TEST(world_materials, chunk_albedo_repeat_one_matches_bake) {
+    // A chunk that stores one repeat (tiling 1, 1): the map view and the export's CPU bake must put
+    // the same ground texel on the same spot. The grounds are 16x16 ramps, so a wrong repeat count,
+    // shift or row order shows at once.
+    HWND wnd = hidden_window(64, 64);
+    if (!wnd) SKIP_NO_DEVICE("no window");
+    struct Closer { HWND h; ~Closer() { DestroyWindow(h); } } closer{wnd};
+    WorldView v;
+    CREATE_VIEW_OR_SKIP(v, wnd);
+    castlemist::world::WorldScene s = material_scene();
+    auto& m = s.terrain.chunks[0].material;
+    m.tilingCount = 3;
+    m.tiling[0] = 0; m.tiling[1] = 1; m.tiling[2] = 1;
+    m.uvScale = 1;
+    std::vector<std::shared_ptr<const CappedTexture>> tex;
+    for (int k = 0; k < 4; ++k)
+        tex.push_back(image(101u + k, 16, 16, [k](int x, int y, uint8_t* o) {
+            o[0] = static_cast<uint8_t>(20 + 14 * x);
+            o[1] = static_cast<uint8_t>(230 - 13 * y);
+            o[2] = static_cast<uint8_t>(40 + 50 * k);
+            o[3] = static_cast<uint8_t>(60 * k + 4 * (x + y));
+        }));
+    tex.push_back(image(201, 64, 64, [](int x, int y, uint8_t* o) {
+        o[0] = static_cast<uint8_t>(4 * x); o[1] = static_cast<uint8_t>(4 * y);
+        o[2] = static_cast<uint8_t>(255 - 4 * x); o[3] = static_cast<uint8_t>(2 * (x + y));
+    }));
+    tex.push_back(image(202, 64, 64, [](int x, int y, uint8_t* o) {
+        o[0] = static_cast<uint8_t>(128 + x); o[1] = static_cast<uint8_t>(128 - y); o[2] = 0; o[3] = 0;
+    }));
+    v.set_world(s);
+    v.add_textures(tex);
+    std::vector<uint8_t> out;
+    CHECK(v.capture_chunk_albedo(0, 16, out));
+    CHECK_EQ(out.size(), size_t(16 * 16 * 4));
+    if (out.size() != 16 * 16 * 4) return;
+
+    const castlemist::world::TextureLookup lookup = [&](uint32_t id) -> const CappedTexture* {
+        for (const auto& t : tex)
+            if (t->fileId == id) return t.get();
+        return nullptr;
+    };
+    castlemist::world::BakeSettings bs;
+    bs.texelsPerChunk = 16;
+    auto worst = [&](const castlemist::world::TerrainChunk& c) {
+        std::vector<uint8_t> baked;
+        if (!castlemist::world::bake_chunk_albedo(c, lookup, bs, baked) || baked.size() != 16 * 16 * 3) return 255;
+        int e = 0;
+        for (size_t p = 0; p < 16 * 16; ++p)
+            for (int ch = 0; ch < 3; ++ch) {
+                // The bake writes sRGB bytes, the capture linear ones.
+                const int want = static_cast<int>(std::lround(srgb_to_linear(baked[p * 3 + ch] / 255.0f) * 255.0f));
+                e = std::max(e, std::abs(want - static_cast<int>(out[p * 4 + ch])));
+            }
+        return e;
+    };
+    const int maxErr = worst(s.terrain.chunks[0]);
+    std::printf("    chunk_albedo_repeat_one_matches_bake: max per-channel error %d/255\n", maxErr);
+    CHECK(maxErr <= 4);   // 2 for the GPU, 2 for the bake's sRGB bytes
+    // The test can tell the repeats apart: the same chunk baked with 8 repeats is far off.
+    castlemist::world::TerrainChunk eight = s.terrain.chunks[0];
+    eight.material.tiling[1] = eight.material.tiling[2] = 8;
+    eight.material.uvScale = 8;
+    CHECK(worst(eight) > 20);
+}
+
 CM_TEST(world_materials, solid_page_is_one_texel) {
     HWND wnd = hidden_window(64, 64);
     if (!wnd) SKIP_NO_DEVICE("no window");
@@ -394,6 +460,25 @@ CM_TEST(world_materials, alpha_mode_rules) {
     ModelMaterialCPU fx;
     fx.isEffect = true;
     CHECK(world_alpha_mode(fx, false, false) == WorldAlpha::Additive);
+
+    // The state word alone (the Map window's load) settles what the pixels get wrong.
+    ModelMaterialCPU word;
+    word.blendWord = 0;   // solid: a dark grey rock is not a glow (AMAT 69856)
+    CHECK(world_alpha_mode(word, false, true) == WorldAlpha::Opaque);
+    CHECK(world_alpha_mode(word, true, true) == WorldAlpha::Clip);
+    CHECK(world_alpha_mode(word, true, false, true) == WorldAlpha::Blend);
+    word.isEffect = true;
+    CHECK(world_alpha_mode(word, false, false) == WorldAlpha::Opaque);
+    word.isEffect = false;
+    for (uint64_t w : {0x4242000ull, 0x2222000ull, 0x2225000ull}) {   // One/InvSrcColor, One/One, SrcAlpha/One
+        word.blendWord = w;   // adds light: a coloured glow on black (AMAT 71203)
+        CHECK(world_alpha_mode(word, false, false) == WorldAlpha::Additive);
+        CHECK(world_alpha_mode(word, true, false) == WorldAlpha::Additive);
+    }
+    word.blendWord = 0x10006565000ull;   // SrcAlpha/InvSrcAlpha: as without a word
+    CHECK(world_alpha_mode(word, false, false) == WorldAlpha::Opaque);
+    CHECK(world_alpha_mode(word, true, false) == WorldAlpha::Clip);
+    CHECK(world_alpha_mode(word, false, true) == WorldAlpha::Additive);
 
     ModelMaterialCPU blend;
     blend.hasRenderState = true;
@@ -1423,4 +1508,152 @@ CM_TEST(world_materials, ingame_animated_prop_fallbacks) {
         const std::vector<uint8_t> b = read_file(p);
         CHECK(pure_pixels(b, false) > 100);   // Smooth, unskinned: still there after the jump
     }
+}
+
+// ---------------------------------------------------------------------------
+// The model chosen in the Map window's prop list: its placements turn green
+// ---------------------------------------------------------------------------
+
+namespace {
+
+/// Pixels of @p bmp that are clearly green: more green than red and blue.
+long green_pixels(const std::vector<uint8_t>& bmp) {
+    long n = 0;
+    for (size_t i = 54; i + 2 < bmp.size(); i += 3) {
+        const int b = bmp[i], g = bmp[i + 1], r = bmp[i + 2];
+        if (g > 60 && g > r + 40 && g > b + 40) ++n;
+    }
+    return n;
+}
+
+} // namespace
+
+CM_TEST(world_materials, chosen_model_turns_green_in_every_look) {
+    HWND wnd = hidden_window(160, 120);
+    if (!wnd) SKIP_NO_DEVICE("no window");
+    struct Closer { HWND h; ~Closer() { if (h) DestroyWindow(h); } } closer{wnd};
+    WorldView v;
+    CREATE_VIEW_OR_SKIP(v, wnd);
+    // Two models: model 0 stands where the camera looks, model 1 far behind it.
+    castlemist::world::WorldScene s = cube_scene();
+    s.models.push_back({4322});
+    castlemist::world::PropInstance q = s.props[0];
+    q.model = 1;
+    q.world[12] = -3000;
+    s.props.push_back(q);
+    v.set_world(s);
+    v.add_models({{0u, split_cube()}, {1u, split_cube()}});
+    v.add_textures(cube_textures());
+    const WorldCamera cam = cube_camera();
+    auto shot = [&](const char* name) {
+        v.render(cam);
+        const std::string p = temp_path(name);
+        CHECK(v.save_screenshot(p.c_str()));
+        return read_file(p);
+    };
+
+    float c[3] = {}, radius = 0;
+    CHECK(v.prop_sphere(0, c, radius));
+    CHECK(std::fabs(c[2] + 500) < 1.0f);
+    CHECK(radius > 49.0f && radius < 100.0f);
+    CHECK_FALSE(v.prop_sphere(99, c, radius));
+
+    for (WorldShading look : {WorldShading::Geometry, WorldShading::Materials, WorldShading::Shader, WorldShading::InGame}) {
+        v.set_shading(look);
+        const std::vector<uint8_t> before = shot("cm_wm_pick_off.bmp");
+        CHECK_EQ(v.stats().highlighted, 0);
+        CHECK_EQ(green_pixels(before), 0L);
+        v.set_highlight(0, -1);
+        const std::vector<uint8_t> all = shot("cm_wm_pick_all.bmp");
+        CHECK_EQ(v.stats().highlighted, 1);
+        v.set_highlight(0, 0);   // the one placement the camera went to: brighter
+        const std::vector<uint8_t> one = shot("cm_wm_pick_one.bmp");
+        CHECK_EQ(v.stats().highlighted, 1);
+        v.set_highlight(1, -1);   // the other model: this one keeps its own colours
+        const std::vector<uint8_t> other = shot("cm_wm_pick_other.bmp");
+        v.set_highlight(-1, -1);
+        const std::vector<uint8_t> after = shot("cm_wm_pick_after.bmp");
+        std::printf("    look %d: green all %ld, one %ld, other model %ld, taken off %ld of %ld px\n",
+                    static_cast<int>(look), green_pixels(all), green_pixels(one), green_pixels(other),
+                    green_pixels(after), non_clear(before));
+        // Every pixel of the cube, on both of its materials.
+        CHECK(green_pixels(all) > non_clear(before) * 9 / 10);
+        CHECK(green_pixels(one) > non_clear(before) * 9 / 10);
+        CHECK(all != one);
+        CHECK_EQ(green_pixels(other), 0L);
+        CHECK(before == after);   // nothing of it stays behind
+    }
+
+    // Another map takes the choice off by itself.
+    v.set_highlight(0, 0);
+    v.set_world(cube_scene());
+    v.add_models({{0u, split_cube()}});
+    v.render(cam);
+    CHECK_EQ(v.stats().highlighted, 0);
+}
+
+CM_TEST(world_materials, chosen_moving_prop_stays_green_where_it_moves) {
+    HWND wnd = hidden_window(160, 120);
+    if (!wnd) SKIP_NO_DEVICE("no window");
+    struct Closer { HWND h; ~Closer() { if (h) DestroyWindow(h); } } closer{wnd};
+    WorldView v;
+    CREATE_VIEW_OR_SKIP(v, wnd);
+    castlemist::world::WorldScene s = cube_scene();
+    s.props[0].animSequence = 463;
+    v.set_world(s);
+    const castlemist::granny::Track jump = jump_track();
+    v.add_models({skinned_load(rigged_cube(2, &jump))});
+    v.set_highlight(0, 0);
+    const WorldCamera cam = cube_camera();
+    auto shot = [&](const char* name) {
+        v.render(cam);
+        const std::string p = temp_path(name);
+        CHECK(v.save_screenshot(p.c_str()));
+        return green_pixels(read_file(p));
+    };
+    v.set_time(0.1);
+    const long bind = shot("cm_wm_pick_skin_bind.bmp");
+    v.set_time(0.7);   // it has jumped out of view, and the green with it
+    const long moved = shot("cm_wm_pick_skin_moved.bmp");
+    std::printf("    moving prop: green %ld px in place, %ld after the jump\n", bind, moved);
+    CHECK(bind > 100);
+    CHECK_EQ(moved, 0L);
+}
+
+CM_TEST(world_materials, chosen_prop_is_green_over_its_game_shader) {
+    HWND wnd = hidden_window(160, 120);
+    if (!wnd) SKIP_NO_DEVICE("no window");
+    struct Closer { HWND h; ~Closer() { if (h) DestroyWindow(h); } } closer{wnd};
+    WorldView v;
+    CREATE_VIEW_OR_SKIP(v, wnd);
+    castlemist::world::WorldScene s = cube_scene();
+    s.props[0].animSequence = 463;
+    v.set_world(s);
+    v.set_highlight(0, 0);   // chosen in the list before its model has loaded
+    const WorldCamera cam = cube_camera();
+    v.render(cam);
+    CHECK_EQ(v.stats().highlighted, 0);
+    auto mp = game_rigged_cube(SkinFeed::Good);
+    v.add_models({skinned_load(mp)});
+    v.add_game_materials({{0u, mp}});
+    v.set_shading(WorldShading::InGame);
+    CHECK_EQ(v.prepare_shader(cam, 0), 0);
+    v.set_time(0.1);
+    auto shot = [&](const char* name) {
+        v.render(cam);
+        const std::string p = temp_path(name);
+        CHECK(v.save_screenshot(p.c_str()));
+        return read_file(p);
+    };
+    const std::vector<uint8_t> on = shot("cm_wm_pick_game_on.bmp");
+    CHECK_EQ(v.stats().highlighted, 1);
+    CHECK_EQ(v.stats().shaderInstances, 1);   // the game's own shader still draws it
+    v.set_highlight(-1);
+    const std::vector<uint8_t> off = shot("cm_wm_pick_game_off.bmp");
+    std::printf("    game shader (red): %ld red px; chosen: %ld green, %ld red left\n", pure_pixels(off, false),
+                green_pixels(on), pure_pixels(on, false));
+    CHECK(pure_pixels(off, false) > 100);
+    CHECK_EQ(pure_pixels(on, false), 0L);
+    CHECK(green_pixels(on) >= pure_pixels(off, false));
+    CHECK_EQ(green_pixels(off), 0L);
 }

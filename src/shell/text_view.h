@@ -12,13 +12,16 @@
 ///   TextViewer { slot: 1; }                     // the slot number add() returned
 ///   // 3. whenever the text changes (UI thread)
 ///   hub->set_text(slot, utf8_or_utf16);         // language picked from the text
-///   hub->set_text(slot, xml, {.detect = false, .lang = cm::TextLang::Markup});
+///   hub->set_text(slot, xml, {.detect = false, .lang = cm::TextLang::Xml});
 ///   hub->clear(slot, "Nothing to show");
 ///
 /// Building the document (castlemist/ui/shell_text.h: decoding, the show limit,
 /// colours) and breaking it into rows for the pane's width run on one worker thread.
 /// Only the newest request of a slot counts. Slint asks for the rows it draws; each
 /// is made then (text_row), so a text of millions of lines costs the rows on screen.
+///
+/// The search bar (Ctrl+F) needs nothing from the owner: each slot has its search
+/// (cm::TextFinder), scanned on a second thread, and a new text is searched again.
 ///
 /// UI thread only, except where a function says otherwise.
 
@@ -31,6 +34,7 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <thread>
 #include <variant>
@@ -39,6 +43,7 @@
 #include "shell.h"  // generated from ui/shell.slint (TextViews, TextState, TextRow, TextRun)
 
 #include "castlemist/ui/shell_text.h"
+#include "castlemist/ui/shell_text_search.h"
 
 namespace castlemist::shell {
 
@@ -82,6 +87,8 @@ public:
     int wrap_cols(int slot) const;
     /// What the toolbar says (the language, the notes).
     TextState state(int slot) const;
+    /// The search of @p slot, and what its bar shows.
+    const cm::TextFinder* finder(int slot) const { return valid(slot) ? &slots_[slot].find : nullptr; }
     /// The text between byte offsets @p a and @p b (either order) of @p slot; the
     /// whole text when @p a is negative.
     std::string copy_text(int slot, int a, int b) const;
@@ -111,6 +118,9 @@ public:
         std::function<void(std::function<int(int, int, int)>)> on_offset_at;
         std::function<void(std::function<int(int, int)>)> on_row_of;
         std::function<void(std::function<int(int, int)>)> on_col_of;
+        std::function<void(std::shared_ptr<slint::Model<TextFind>>)> set_finds;
+        std::function<void(std::function<void(int, slint::SharedString, bool, bool, int)>)> on_find;
+        std::function<void(std::function<void(int, int, int)>)> on_find_step;
     };
 
 private:
@@ -123,6 +133,8 @@ private:
         int want_cols = 0;          ///< the width Slint asked for (0: no wrap)
         int view_first = 0, view_count = 200;   ///< the columns on screen
         Timing timing;
+        cm::TextFinder find;
+        int find_shown = 0;         ///< the reveal_serial() Slint was told of
         uint64_t gen = 0;
         bool busy = false;
     };
@@ -159,12 +171,18 @@ private:
     void relayout(int slot, int cols);
     void view_cols(int slot, int first, int count);
     void apply_window(Slot& s);
+    void find(int slot, std::string needle, const cm::TextSearchOptions& options, int from);
+    void scan(int slot, std::optional<cm::TextFinder::Request> request);
+    void land_find(int slot, uint64_t gen, cm::TextSearchResult r);
+    void push_find(int slot);
     void push(int slot);
     bool valid(int slot) const { return slot >= 0 && slot < static_cast<int>(slots_.size()); }
 
     Binding binding_;
     std::shared_ptr<slint::VectorModel<TextState>> states_ = std::make_shared<slint::VectorModel<TextState>>();
+    std::shared_ptr<slint::VectorModel<TextFind>> finds_ = std::make_shared<slint::VectorModel<TextFind>>();
     std::vector<Slot> slots_;
+    std::unique_ptr<cm::TextSearchWorker> searcher_;
     std::function<void(const std::string&)> copy_;
     int serial_ = 0;
     bool down_ = false;
@@ -212,6 +230,15 @@ std::shared_ptr<TextHub> TextHub::create(const slint::ComponentHandle<Window>& w
     };
     b.on_col_of = [weak](std::function<int(int, int)> f) {
         if (auto w = weak.lock()) (*w)->template global<TextViews>().on_col_of(std::move(f));
+    };
+    b.set_finds = [weak](std::shared_ptr<slint::Model<TextFind>> m) {
+        if (auto w = weak.lock()) (*w)->template global<TextViews>().set_finds(std::move(m));
+    };
+    b.on_find = [weak](std::function<void(int, slint::SharedString, bool, bool, int)> f) {
+        if (auto w = weak.lock()) (*w)->template global<TextViews>().on_find(std::move(f));
+    };
+    b.on_find_step = [weak](std::function<void(int, int, int)> f) {
+        if (auto w = weak.lock()) (*w)->template global<TextViews>().on_find_step(std::move(f));
     };
     hub->bind(std::move(b));
     return hub;

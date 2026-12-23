@@ -11,6 +11,7 @@
 #include "castlemist/exportgltf/world_export.h"
 #include "castlemist/exportgltf/world_probe.h"
 #include "castlemist/exportgltf/world_unity_terrain.h"
+#include "castlemist/world/terrain_blend.h"
 #include "castlemist/world/frame.h"
 #include "castlemist/world/surface_rules.h"
 #include "castlemist/world/terrain.h"
@@ -151,7 +152,21 @@ json model_json(const ManifestModel& m, std::vector<std::string>& warnings) {
     return j;
 }
 
-json terrain_json(const cw::Terrain& t, const cw::ChunkRegion& r, std::vector<std::string>& warnings) {
+/// Whether the terrain has chunks in the cell's rect and every tile of them is a hole.
+template <class Cell>
+bool cell_ground_all_cut(const cw::Terrain& t, const Cell& cell) {
+    bool any = false;
+    for (const cw::TerrainChunk& c : t.chunks) {
+        if (c.cx < cell.cx0 || c.cx >= cell.cx0 + cell.w || c.cy < cell.cy0 || c.cy >= cell.cy0 + cell.h) continue;
+        any = true;
+        for (int j = 0; j + 1 < c.samples; ++j)
+            for (int i = 0; i + 1 < c.samples; ++i)
+                if (!cw::terrain_tile_is_hole(c, i, j)) return false;
+    }
+    return any;
+}
+
+json terrain_json(const cw::Terrain& t, const cw::ChunkRegion& r, float fallbackRepeats, std::vector<std::string>& warnings) {
     if (!t.present || t.chunks.empty()) return {{"present", false}};
     const cw::TerrainChunk& k = t.chunks.front();
     json region = r.whole() ? json{0, 0, t.chunksX - 1, t.chunksY - 1} : json{r.cx0, r.cy0, r.cx1, r.cy1};
@@ -165,9 +180,10 @@ json terrain_json(const cw::Terrain& t, const cw::ChunkRegion& r, std::vector<st
         j["chunkSize"] = vec(size, 2);
     else
         warnings.push_back("manifest: non-finite number at terrain.chunkSize; chunkSize left out");
-    // WP07: the hole diagnostics. Every hole comes from the UNPROVEN rule (tile code 2|3 in a chunk with
-    // chunkFlags & 6, docs/research/gw2-terrain-to-unity.md §1.6): status "rule-derived-unconfirmed", and the
-    // terrain-project transfer skips them by default (transferDefault "skip").
+    // WP07: the hole diagnostics. Every hole is a whole chunk the client leaves out (chunkFlags & 6: bit 2 not
+    // drawn, bit 4 no terrain collider; read from the client, docs/research/gw2-terrain-to-unity.md
+    // §1.6): ruleStatus "READ", status "client-rule". transferDefault stays "skip": whether the
+    // terrain-project transfer now takes them is the owner's call.
     const cw::TerrainHoleStats& hs = t.holeStats;
     json flags = json::array();
     for (const auto& [v, n] : hs.chunkFlags) flags.push_back({{"flags", v}, {"chunks", n}});
@@ -180,10 +196,28 @@ json terrain_json(const cw::Terrain& t, const cw::ChunkRegion& r, std::vector<st
         const size_t ci = size_t(c.cy) * size_t(t.chunksX) + size_t(c.cx);
         chunks.push_back({{"chunk", {c.cx, c.cy}}, {"tiles", n},
                           {"chunkFlags", ci < t.chunkFlags.size() ? json(t.chunkFlags[ci]) : json(nullptr)},
-                          {"status", "rule-derived-unconfirmed"}});
+                          {"status", "client-rule"}});
     }
-    j["holes"] = {{"rule", "tile code 2|3 (tileFlagArray) in a chunk with chunkFlags & 6"},
-                  {"ruleStatus", "UNPROVEN"},
+    // The ground repeats the bake used, for the chunks that do not store the common 8 (materials note §1.6:
+    // tiling[1], read in the game program). Left out when every chunk stores 8, so a manifest without the
+    // block means 8 everywhere, as every export before 2026-12-22 was baked.
+    {
+        json odd = json::array();
+        for (const cw::TerrainChunk& c : t.chunks) {
+            const cw::TerrainMaterial& m = c.material;
+            const float r1 = cw::ground_repeats_of_set(m, 1, fallbackRepeats), r0 = cw::ground_repeats(m, 0, fallbackRepeats);
+            if (r1 == fallbackRepeats && r0 == fallbackRepeats) continue;
+            json e = {{"chunk", {c.cx, c.cy}}, {"repeats", r1}};
+            if (r0 != r1) e["firstLayerRepeats"] = r0;
+            odd.push_back(std::move(e));
+        }
+        if (!odd.empty())
+            j["groundRepeats"] = {{"default", fallbackRepeats},
+                                  {"source", "docs/research/gw2-world-materials.md \xc2\xa7" "1.6"},
+                                  {"chunks", std::move(odd)}};
+    }
+    j["holes"] = {{"rule", "a whole chunk with chunkFlags & 6 (bit 2: not drawn, bit 4: no terrain collider)"},
+                  {"ruleStatus", "READ"},
                   {"source", "docs/research/gw2-terrain-to-unity.md \xc2\xa7" "1.6"},
                   {"read", hs.read},
                   {"why", str_or_null(hs.why)},
@@ -195,19 +229,11 @@ json terrain_json(const cw::Terrain& t, const cw::ChunkRegion& r, std::vector<st
                   {"tileCodesInFlaggedChunks",
                    {hs.tileCodesFlagged[0], hs.tileCodesFlagged[1], hs.tileCodesFlagged[2], hs.tileCodesFlagged[3]}},
                   {"transferDefault", "skip"}};
-    // R13-1: flagged chunks whose rule mask was judged noise and left solid (an inference; only when some were,
-    // so a map without any keeps its manifest as before).
-    if (hs.noiseChunks)
-        j["holes"]["noise"] = {{"chunks", hs.noiseChunks},
-                               {"tiles", hs.noiseTiles},
-                               {"basis", "inferred: a flagged chunk whose code-2|3 tiles fall into >= 16 pieces with "
-                                         ">= 8 single tiles is left solid (genuine masks on Comosus, Lion's Arch and "
-                                         "Janthir: <= 10 pieces, <= 3 single tiles)"}};
     return j;
 }
 
-/// The `lght` chunk's point and spot lights (2026-10-25). Colour: bytes 2, 1, 0 as R, G, B like
-/// the env lights' (UNPROVEN for `lght`; "colorBytes" keeps the file order). Positions and
+/// The `lght` chunk's point and spot lights (2026-10-25). Colour: through lightColorFromStored,
+/// the env lights' byte order (likely for `lght`, not proven; "colorBytes" keeps the file order). Positions and
 /// directions through map_to_unity; distances in map units; the group's first flicker curve.
 json map_lights_json(const castlemist::model::Extractor::MapLights& L, const castlemist::model::Extractor::MapLayers& layers) {
     std::unordered_map<uint64_t, const std::vector<uint32_t>*> groupLayers;
@@ -217,8 +243,10 @@ json map_lights_json(const castlemist::model::Extractor::MapLights& L, const cas
     for (const auto& l : L.lights) {
         float pu[3], du[3];
         cw::map_to_unity(l.position, pu);
+        float rgb[3];
+        castlemist::model::lightColorFromStored(l.color, rgb);
         json j = {{"unity", vec(pu, 3)},
-                  {"color", {l.color[2] / 255.0f, l.color[1] / 255.0f, l.color[0] / 255.0f}},
+                  {"color", {rgb[0], rgb[1], rgb[2]}},
                   {"colorBytes", {l.color[0], l.color[1], l.color[2]}},
                   {"intensity", l.intensity}, {"near", l.nearDistance}, {"far", l.farDistance},
                   {"flags", l.flags}, {"spot", l.spot}};
@@ -638,7 +666,9 @@ bool unity_trs(const float mapWorld[16], const float cellOrigin[3], UnityTrs& ou
 std::vector<ManifestSetting> world_export_settings(const WorldFolderOptions& o, const cw::WorldScene* scene) {
     const std::string kU = "UNPROVEN", kC = "castlemist's choice", kM = "measured";
     std::vector<ManifestSetting> v = {
-        {"groundRepeatsPerChunk", o.groundRepeats, kU, "T3D's guess, docs/research/gw2-world-materials.md \xc2\xa7" "1.6"},
+        {"groundRepeatsPerChunk", o.groundRepeats, kC,
+         "only for a chunk that stores no repeat; every other chunk uses its stored number, terrain.groundRepeats "
+         "(docs/research/gw2-world-materials.md \xc2\xa7" "1.6)"},
         {"srgbColourTextures", o.srgbColour, kC, "the map window's srgbColourTextures (sub-project 3)"},
         {"pickerSolidByteOrder", "as stored", kU, "docs/research/gw2-world-frame.md \xc2\xa7" "4.2"},
         {"waterPresetPairing", "preset k with lighting preset k", kU,
@@ -651,7 +681,8 @@ std::vector<ManifestSetting> world_export_settings(const WorldFolderOptions& o, 
         {"blendModes", "the VRChat export's renderPreset and raw factors (exact: false where approximated)", kC,
          "exportgltf/blend_mode.h; the map window's exact-factor table (sub-project 3 P7/P8) governs only the renderer"},
         {"collisionHullSelection", "animations[last]", kU, "docs/research/gw2-world-frame.md \xc2\xa7" "7.1"},
-        {"unityScale", o.unityScale, kU, "gltf_export.h:57 'GW2 inches'; spec D7"},
+        {"unityScale", o.unityScale, kM,
+         "one map unit is one inch: the game's audio scale is 1 / 39.37 (docs/research/gw2-world-frame.md \xc2\xa7" "1.3); spec D7"},
         {"clipPhase", "all at t = 0, looping; a sequence \"a+b\" (world/anim.h resolve_prop_sequence: the 04 intro, then the 08 loop) plays a once, then loops b", kU, "docs/research/gw2-world-materials.md \xc2\xa7" "5"},
         {"texelsPerChunk", o.texelsPerChunk, kC, "spec D3 (allowed 64, 128, 256, 512; 1024 added 2026-10-25 for close-up ground)"},
         {"waterTexelsPerChunk", o.waterTexelsPerChunk, kC, "spec D3"},
@@ -1135,6 +1166,10 @@ json world_manifest_json(const WorldManifestInput& in) {
     const bool boundsOk = s.hasBounds && finite_all(s.bounds, 4);
     if (s.hasBounds && !boundsOk) notes.push_back("manifest: non-finite number at map.bounds; bounds written as null");
     man["map"] = {{"fileId", s.mapFileId}, {"bounds", boundsOk ? vec(s.bounds, 4) : json(nullptr)}};
+    if (!s.mapName.empty()) {   // the game's own text, never a guess; left out when not known
+        man["map"]["name"] = s.mapName;
+        man["map"]["nameMapId"] = s.mapNameId;
+    }
     map_def_json(s.mapDef, man["map"]);   // WP13
 
     const auto root = map_to_gltf_root(1);
@@ -1144,11 +1179,11 @@ json world_manifest_json(const WorldManifestInput& in) {
         {"toBlender", conversion_rows(&cw::map_to_blender)},
         {"gltfRoot", vec(root.data(), 16)},
         {"units",
-         {{"perMetre", nullptr},
-          {"status", "UNPROVEN"},
+         {{"perMetre", cw::kMapUnitsPerMetre},
+          {"status", "measured"},
           {"source", "docs/research/gw2-world-frame.md \xc2\xa7" "1.3"},
           {"unityScale",
-           {{"value", o.unityScale}, {"status", "UNPROVEN"}, {"source", "gltf_export.h:57 'GW2 inches'"}}}}}};
+           {{"value", o.unityScale}, {"status", "measured"}, {"source", "one map unit is one inch (0.0254 m)"}}}}}};
 
     std::vector<std::string> settingWarnings;
     json settings = json::object();
@@ -1165,7 +1200,7 @@ json world_manifest_json(const WorldManifestInput& in) {
                                       st.source + ")");
     }
     man["settings"] = settings;
-    man["terrain"] = terrain_json(s.terrain, o.region, notes);
+    man["terrain"] = terrain_json(s.terrain, o.region, o.groundRepeats, notes);
 
     std::unordered_map<uint32_t, size_t> modelPos;   // scene index -> position in models[]
     json models = json::array();
@@ -1293,6 +1328,9 @@ json world_manifest_json(const WorldManifestInput& in) {
                          {"overBudget", c.overBudget}}},
              {"instances", instances},
              {"foliage", foliage}});
+        // 2026-12-21: every chunk of the cell is a hole, so its glb has no Terrain node: the importers
+        // must not look for one. Left out otherwise.
+        if (!c.all && cell_ground_all_cut(s.terrain, c)) cells.back()["terrain"] = false;
     }
     man["cells"] = cells;
     // World foliage (world-foliage spec "manifest.json additions"): the block as given,

@@ -207,6 +207,14 @@ struct LodViewLevelStats {
 ///        the same at LOD k as at LOD 0.
 std::vector<LodViewLevelStats> lod_view_level_stats(const ModelPreview& m);
 
+/// @brief How many of a mesh's @p vertices the index list @p indices uses.
+int lod_view_set_vertices(const std::vector<uint32_t>& indices, size_t vertices);
+
+/// @brief How many UV sets the vertex format @p fvf stores (ModelMeshCPU::fvf: bits 8-15
+///        full floats, bits 16-23 half floats). The vertices fill the sets a file does not
+///        store with a copy of the first.
+int mesh_uv_sets(uint32_t fvf);
+
 /// @brief True when @p stats has two levels or more and every level draws what the one
 ///        before it does: side by side would show identical copies.
 bool lod_view_levels_identical(const std::vector<LodViewLevelStats>& stats);

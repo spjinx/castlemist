@@ -246,6 +246,16 @@ void load_model_asset_paths(const std::function<void(uint32_t, const char*)>& cb
 /// returns the first nonzero link in manifest baseId and row order.
 std::optional<uint32_t> model_collision_file_id(uint32_t model_file_id);
 
+/// The model a collision file belongs to (the other way round), if indexed.
+struct CollisionModelLink {
+    uint32_t model_file_id = 0;
+    std::string asset_path;   ///< The manifest's path for the model, UTF-8; may be empty.
+};
+/// Takes any fileId of the collision file: the manifest lists one of them, so every
+/// fileId of the same baseId is tried. The first row with a model, in manifest baseId
+/// and row order, wins. Nothing unless the index has the manifest's rows.
+std::optional<CollisionModelLink> collision_model_link(uint32_t collision_file_id);
+
 /// One model per base id, even for repeated slots or aliases of either file.
 /// material_file_id is the actual reference in the model, for matching its meshes.
 struct MaterialModel {

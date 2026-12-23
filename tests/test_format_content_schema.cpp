@@ -14,6 +14,7 @@
 #include "castlemist/format/content_map.h"
 #include "castlemist/format/content_names.h"
 
+#include <algorithm>
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
@@ -147,7 +148,7 @@ CM_TEST(content_names, rejects_unanchored_parent_duplicates_and_cycles) {
         {u"o5W9b", 2, 999},
     };
     const std::vector<std::u16string> words{u"World", u"Common", u"Leaf", u"Missing.Child"};
-    const auto result = verify_namespace_names(rows, u"Gw2", words);
+    const auto result = verify_namespace_names(rows, u"Gw2", words, 3'000'000, {});  // the words alone
     CHECK(result.names[0] == u"Gw2");
     for (size_t i = 1; i < rows.size(); ++i) CHECK(result.names[i].empty());
     CHECK_EQ(result.ambiguous_rows, 2u);
@@ -167,7 +168,7 @@ CM_TEST(content_names, leaves_a_match_blank_for_colliding_words_or_incomplete_se
     CHECK_EQ(result.ambiguous_rows, 1u);
     CHECK_EQ(result.attempts, 2u);
 
-    const auto limited = verify_namespace_names(rows, u"Gw2", words, 1);
+    const auto limited = verify_namespace_names(rows, u"Gw2", words, 1, {});
     CHECK(limited.names[0] == u"Gw2");
     CHECK(limited.names[1].empty());
     CHECK(limited.attempt_budget_limited);
@@ -190,7 +191,7 @@ CM_TEST(content_names, caps_candidates_before_deduplication) {
     const std::vector<ContentNamespace> rows{{u"PhM58", 1, std::nullopt}, {u"o5W9b", 2, 0}};
     std::vector<std::u16string> words(kNamespaceCandidateLimit, u"Common");
     words.push_back(u"World");
-    const auto result = verify_namespace_names(rows, u"Gw2", words);
+    const auto result = verify_namespace_names(rows, u"Gw2", words, 3'000'000, {});  // the words alone
     CHECK(result.candidate_limit_reached);
     CHECK_FALSE(result.attempt_budget_limited);
     CHECK_FALSE(result.name_length_limited);
@@ -975,6 +976,229 @@ CM_TEST(content_map, skin_appearance_follows_relocation_or_legacy_variants) {
     cmap::clear();
 }
 
+namespace {
+
+// A skin of type `skin_type` (+128) whose appearance block names two dyes, and the two colours (type 9) after it in
+// the same pack. Colour 137 stores its shifts as cloth, metal, leather; the hue tells which is which.
+std::vector<uint8_t> dyed_back_pack(uint32_t skin_id, uint32_t skin_type) {
+    PackBuilder b;
+    constexpr uint32_t kColor1 = 400, kColor2 = 560, kEnd = 720, kBlock = 216, kModels = 288;
+    constexpr size_t ie = kArrDescEnd, fi = ie + 48, lo = fi + 16, content = 400;
+    const uint32_t offs[3] = {0, kColor1, kColor2};
+    for (size_t i = 0; i < 3; ++i) {
+        b.put_u32(ie + 16 * i, i ? castlemist::cmap::CONTENT_TYPE_COLOR : CONTENT_TYPE_SKINS);
+        b.put_u32(ie + 16 * i + 4, offs[i]);
+    }
+    b.ensure(ie + 48);
+    b.set_dynarray(3, 3, ie);
+    b.put_u32(fi, 48);
+    for (uint32_t i = 0; i < 3; ++i) b.put_u32(fi + 4 + 4 * i, kModels + 32 * i + 8);
+    b.set_dynarray(6, 4, fi);
+    const uint32_t local[4] = {56, 136, kBlock + 8, kBlock + 8 + 16};   // the block, channels 0 and 2, models
+    for (size_t i = 0; i < 4; ++i) b.put_u32(lo + 4 * i, local[i]);
+    b.set_dynarray(4, 4, lo);
+    // Three models: a Norn woman's (fileRefs index 1), a Norn man's (0) and a Charr's of either sex (1).
+    b.put_i64(content + 56, kModels);
+    b.put_u32(content + 64, 3);
+    const uint32_t models[3][3] = {{3, 1, 1}, {3, 0, 0}, {1, 3, 1}};
+    for (uint32_t i = 0; i < 3; ++i)
+        for (uint32_t k = 0; k < 3; ++k) b.put_u32(content + kModels + 32 * i + 4 * k, models[i][k]);
+    b.put_u32(content + 16, CONTENT_TYPE_SKINS);
+    b.put_u32(content + 40, skin_id);
+    b.put_u32(content + 48, 1);
+    b.put_u32(content + 128, skin_type);
+    b.put_i64(content + 136, kBlock);
+    b.put_i64(content + kBlock + 8, kColor1);
+    b.put_i64(content + kBlock + 24, kColor2);
+    b.put_u32(content + kBlock + 40, 3);   // channel 0: metal
+    b.put_u32(content + kBlock + 48, skin_type == 0 ? 5 : 0);   // channel 2: material not said (armor: its slot)
+    if (skin_type == 0) b.put_u32(content + kBlock + 52, 3);    // armor: its weight
+    if (skin_type == 24) b.put_u32(content + kBlock + 72, 16);  // weapon: its type
+    auto f32 = [&](size_t at, float v) {
+        uint32_t u;
+        std::memcpy(&u, &v, 4);
+        b.put_u32(at, u);
+    };
+    auto color = [&](uint32_t at, uint32_t id, const std::vector<std::pair<uint32_t, float>>& shifts) {
+        b.put_u32(content + at + 16, castlemist::cmap::CONTENT_TYPE_COLOR);
+        b.put_u32(content + at + 40, id);
+        b.put_i64(content + at + 48, at + 64);
+        b.put_u32(content + at + 56, static_cast<uint32_t>(shifts.size()));
+        for (size_t i = 0; i < shifts.size(); ++i) {
+            const size_t e = content + at + 64 + 24 * i;
+            f32(e, 128.0f + 5.0f);
+            f32(e + 4, 128.0f);
+            f32(e + 8, shifts[i].second);
+            f32(e + 12, 64.0f);
+            f32(e + 16, 256.0f);
+            b.put_u32(e + 20, shifts[i].first);
+        }
+    };
+    color(kColor1, 137, {{1, 10.0f}, {3, 30.0f}, {2, 20.0f}});
+    color(kColor2, 315, {{2, 40.0f}, {1, 180.0f}});
+    b.ensure(content + kEnd);
+    b.set_dynarray(10, kEnd, content);
+    return b.d;
+}
+
+} // namespace
+
+// Alita's cape (skin 10084): the API gives no dye slots for backs, so its own dyes come from the dat.
+CM_TEST(content_map, a_back_items_own_dyes_by_material_index_and_in_the_cache) {
+    namespace cmap = castlemist::cmap;
+    cmap::clear();
+    cmap::build_from_packs({{1, 0, dyed_back_pack(10084, 2)}, {2, 0, dyed_back_pack(77, 0)},
+                           {3, 0, dyed_back_pack(500, 24)}, {4, 0, file_refs_pack()}});
+    const auto check = [] {
+        const std::vector<cmap::BackDye>& d = cmap::back_dyes(10084);
+        CHECK_EQ(d.size(), size_t{2});
+        if (d.size() != 2) return;
+        CHECK_EQ(d[0].slot, 0u);
+        CHECK_EQ(d[0].color_id, 137u);
+        CHECK_EQ(d[0].material, 3u);
+        CHECK_EQ(d[0].shift.hue, 30.0f);   // metal's, though it is stored second
+        CHECK_EQ(d[0].shift.brightness, 5.0f);
+        CHECK_EQ(d[0].shift.saturation, 0.5f);
+        CHECK_EQ(d[0].shift.lightness, 2.0f);
+        CHECK_EQ(d[1].slot, 2u);
+        CHECK_EQ(d[1].color_id, 315u);
+        CHECK_EQ(d[1].shift.hue, 180.0f);  // no material said: cloth's
+        // Its models go by their race and sex tags, not by their place in the list.
+        CHECK_EQ(cmap::back_models(10084).size(), size_t{3});
+        CHECK_EQ(cmap::back_model(10084, "NornFemale"), 777u);
+        CHECK_EQ(cmap::back_model(10084, "NornMale"), 500u);
+        CHECK_EQ(cmap::back_model(10084, "CharrMale"), 777u);    // "either"
+        CHECK_EQ(cmap::back_model(10084, "CharrFemale"), 777u);
+        CHECK_EQ(cmap::back_model(10084, "HumanMale"), 0u);      // none for the race
+        CHECK_EQ(cmap::back_model(10084, "Norn"), 0u);
+        // What each skin is: the back, and an armor piece whose block has a weight.
+        CHECK_EQ(cmap::skin_facts().size(), size_t{3});
+        CHECK_EQ(int{cmap::skin_facts().at(10084).type}, int{cmap::SkinFacts::kBack});
+        CHECK_EQ(int{cmap::skin_facts().at(10084).part}, int{cmap::SkinFacts::kUnknown});
+        CHECK_EQ(int{cmap::skin_facts().at(77).type}, int{cmap::SkinFacts::kArmor});
+        CHECK_EQ(int{cmap::skin_facts().at(77).part}, 5);      // boots
+        CHECK_EQ(int{cmap::skin_facts().at(77).weight}, 3);    // heavy
+        CHECK_EQ(int{cmap::skin_facts().at(500).type}, int{cmap::SkinFacts::kWeapon});
+        CHECK_EQ(int{cmap::skin_facts().at(500).part}, 16);    // a shield
+    };
+    check();
+    CHECK(cmap::back_dyes(77).empty());   // armor holds other things there
+    CHECK(cmap::back_models(77).empty());
+    {   // the other sex of the race when its own is not listed; "either" before that
+        using M = cmap::BackModel;
+        CHECK_EQ(cmap::pick_back_model({M{0, 1, 11}, M{2, 0, 12}}, "AsuraMale"), 11u);
+        CHECK_EQ(cmap::pick_back_model({M{0, 1, 11}, M{0, 3, 13}}, "AsuraMale"), 13u);
+        CHECK_EQ(cmap::pick_back_model({M{0, 3, 13}, M{0, 0, 14}}, "AsuraMale"), 14u);
+        CHECK_EQ(cmap::pick_back_model({}, "AsuraMale"), 0u);
+    }
+    CHECK(cmap::back_dyes(1).empty());
+
+    const std::wstring path = (std::filesystem::temp_directory_path() / "cm_test_cmap_back.bin").wstring();
+    CHECK(cmap::save(path));
+    cmap::clear();
+    CHECK(cmap::back_dyes(10084).empty());
+    CHECK(cmap::back_models(10084).empty());
+    CHECK(cmap::skin_facts().empty());
+    CHECK(cmap::load(path));
+    check();
+    cmap::clear();
+    {   // a cache from before the facts were in it is built again
+        std::fstream old(std::filesystem::path(path), std::ios::binary | std::ios::in | std::ios::out);
+        CHECK(old.write("GCBN", 4).good());
+    }
+    CHECK_FALSE(cmap::load(path));
+    std::filesystem::remove(path);
+}
+
+namespace {
+
+// An outfit (type 51) with `count` said at +80 and three pointers in its array: a skin in the pack after the fileRefs
+// one, a skin in its own pack, and an object that is no skin.
+std::vector<uint8_t> outfit_pack(uint32_t outfit_id, uint32_t count) {
+    PackBuilder b;
+    constexpr uint32_t kSkin = 144, kOther = 304, kEnd = 400, kArray = 96;
+    constexpr size_t ie = kArrDescEnd, lo = ie + 48, eo = lo + 12, content = 400;
+    const std::pair<uint32_t, uint32_t> objs[3] = {{castlemist::cmap::CONTENT_TYPE_OUTFIT, 0}, {CONTENT_TYPE_SKINS, kSkin},
+                                                   {CONTENT_TYPE_ITEMS, kOther}};
+    for (size_t i = 0; i < 3; ++i) {
+        b.put_u32(ie + 16 * i, objs[i].first);
+        b.put_u32(ie + 16 * i + 4, objs[i].second);
+    }
+    b.ensure(ie + 48);
+    b.set_dynarray(3, 3, ie);
+    const uint32_t local[3] = {72, kArray + 8, kArray + 16};
+    for (size_t i = 0; i < 3; ++i) b.put_u32(lo + 4 * i, local[i]);
+    b.set_dynarray(4, 3, lo);
+    b.put_u32(eo, kArray);
+    b.put_u32(eo + 4, 1);   // one file after the fileRefs pack
+    b.set_dynarray(5, 1, eo);
+    b.put_u32(content + 16, castlemist::cmap::CONTENT_TYPE_OUTFIT);
+    b.put_u32(content + 40, outfit_id);
+    b.put_i64(content + 72, kArray);
+    b.put_u32(content + 80, count);
+    b.put_i64(content + kArray, 0);
+    b.put_i64(content + kArray + 8, kSkin);
+    b.put_i64(content + kArray + 16, kOther);
+    b.put_u32(content + kSkin + 16, CONTENT_TYPE_SKINS);
+    b.put_u32(content + kSkin + 40, 1212);
+    b.put_u32(content + kOther + 16, CONTENT_TYPE_ITEMS);
+    b.put_u32(content + kOther + 40, 5);
+    b.ensure(content + kEnd);
+    b.set_dynarray(10, kEnd, content);
+    return b.d;
+}
+
+} // namespace
+
+CM_TEST(content_map, an_outfit_names_its_skins_and_their_dyes_by_material) {
+    namespace cmap = castlemist::cmap;
+    cmap::clear();
+    cmap::build_from_packs({{1, 902, outfit_pack(20, 3)}, {2, 901, dyed_back_pack(77, 0)}, {3, 900, file_refs_pack()},
+                           {4, 903, outfit_pack(21, 0)}, {5, 904, outfit_pack(22, 4000000000u)}});
+    const auto check = [] {
+        CHECK(cmap::outfit_skins(20) == (std::vector<uint32_t>{77, 1212}));   // the item is left out
+        CHECK_EQ(cmap::outfits().size(), size_t{1});                          // no skins, or a count past the record
+        CHECK(cmap::outfit_skins(21).empty());
+        CHECK(cmap::outfit_skins(22).empty());
+        const std::vector<cmap::SkinDye>& d = cmap::outfit_dyes(77);
+        CHECK_EQ(d.size(), size_t{2});
+        if (d.size() != 2) return;
+        CHECK_EQ(d[0].slot, 0u);
+        CHECK_EQ(d[0].color_id, 137u);
+        CHECK_EQ(d[0].shifts[0].hue, 10.0f);   // cloth, leather, metal, whatever order they are stored in
+        CHECK_EQ(d[0].shifts[1].hue, 20.0f);
+        CHECK_EQ(d[0].shifts[2].hue, 30.0f);
+        CHECK_EQ(d[0].shifts[3].hue, 10.0f);   // no fur: the first
+        CHECK_EQ(d[1].slot, 2u);
+        CHECK_EQ(d[1].color_id, 315u);
+        CHECK_EQ(d[1].shifts[0].hue, 180.0f);
+        CHECK(cmap::outfit_dyes(1212).empty());
+    };
+    check();
+
+    const std::wstring path = (std::filesystem::temp_directory_path() / "cm_test_cmap_outfit.bin").wstring();
+    CHECK(cmap::save(path));
+    cmap::clear();
+    CHECK(cmap::outfits().empty());
+    CHECK(cmap::outfit_dyes(77).empty());
+    CHECK(cmap::load(path));
+    check();
+    cmap::clear();
+    // A cache in another format, older or another branch's, is built again.
+    for (const char* magic : {"GCAN", "GCBN", "GCCN", "GCDN", "GCEN"}) {
+        {
+            std::fstream old(std::filesystem::path(path), std::ios::binary | std::ios::in | std::ios::out);
+            CHECK(old.write(magic, 4).good());
+        }
+        CHECK_FALSE(cmap::load(path));
+    }
+    // The skin alone, in no outfit: its dyes are not kept.
+    cmap::build_from_packs({{2, 901, dyed_back_pack(77, 0)}, {3, 900, file_refs_pack()}});
+    CHECK(cmap::outfit_dyes(77).empty());
+    cmap::clear();
+    std::filesystem::remove(path);
+}
+
 CM_TEST(content_map, cmap_skin_token_recorded) {
     namespace cmap = castlemist::cmap;
     cmap::clear();
@@ -989,12 +1213,372 @@ CM_TEST(content_map, cmap_skin_token_recorded) {
     CHECK(cmap::load(path));
     CHECK_EQ(cmap::skin_token(517), 0x00000348C28A32A3ull);
     cmap::clear();
-    // Same payload layout, but a pre-fix cache can have an empty token table.
-    {
-        std::fstream old(std::filesystem::path(path), std::ios::binary | std::ios::in | std::ios::out);
-        CHECK(old.write("GC9N", 4).good());
+    // Every older cache is refused, whatever its payload: one written before a fix can have an
+    // empty token table (GC9N) or no file names (GCAN).
+    for (const char* magic : {"GC2N", "GC3N", "GC4N", "GC5N", "GC6N", "GC7N", "GC8N", "GC9N", "GCAN", "GCBN", "GCCN", "GCDN",
+                              "GCEN", "GCFN"}) {
+        {
+            std::fstream old(std::filesystem::path(path), std::ios::binary | std::ios::in | std::ios::out);
+            CHECK(old.write(magic, 4).good());
+        }
+        CHECK_FALSE(cmap::load(path));
     }
-    CHECK_FALSE(cmap::load(path));
+    std::filesystem::remove(path);
+}
+
+// Armor facts in one pack: two colours (ids 67, 19), a type-378 sibling record (uid 223),
+// armor skins 1001 (helm, heavy, dyes 67 + 19, sibling 223), 1002 (coat) and 1003 (boots),
+// weapon skin 1004, a type-317 list naming all four, and achievement 500 -> item 600 ->
+// the three armor skins. Offsets as measured on the live game (2026-12-21).
+std::vector<uint8_t> armor_pack() {
+    PackBuilder b;
+    struct Obj {
+        uint32_t off, type, id;
+    };
+    const Obj objs[] = {{64, 9, 67},      {128, 9, 19},     {192, 378, 0},    {256, 66, 1001}, {592, 66, 1002},
+                        {928, 66, 1003},  {1264, 66, 1004}, {1600, 317, 0},   {1936, 0, 500},  {2000, 35, 600}};
+    constexpr size_t ie = kArrDescEnd, lo = ie + 16 * std::size(objs), content = lo + 4 * 40;
+    uint32_t relocs = 0;
+    auto pointer = [&](uint32_t at, uint32_t target) {
+        b.put_u32(lo + 4 * relocs++, at);
+        b.put_i64(content + at, target);
+    };
+    for (size_t i = 0; i < std::size(objs); ++i) {
+        const Obj& o = objs[i];
+        b.put_u32(ie + 16 * i, o.type);
+        b.put_u32(ie + 16 * i + 4, o.off);
+        if (o.type == 317) continue;  // headerless: a GUID, then entries
+        b.put_u32(content + o.off + 16, o.type);
+        b.put_u32(content + o.off + 40, o.id);
+    }
+    b.put_u32(content + 192 + 20, 223);
+    const uint32_t skins[] = {256, 592, 928, 1264};
+    const uint32_t slots[] = {3, 0, 5, 0};
+    for (size_t i = 0; i < 4; ++i) {
+        const uint32_t s = skins[i], block = s + 216;
+        b.put_u32(content + s + 128, i == 3 ? 24 : 0);  // skin type: 0 armor, 24 weapon
+        pointer(s + 136, block);
+        b.put_i64(content + block, static_cast<int64_t>(0x00000348C28A32A3ull + i));
+        b.put_u32(content + block + 48, slots[i]);
+        b.put_u32(content + block + 52, 3);
+    }
+    b.put_u32(content + 256 + 84, 32);  // the helm is a norn piece
+    pointer(256 + 120, 192);
+    pointer(256 + 216 + 8, 64);
+    pointer(256 + 216 + 16, 128);
+    for (uint32_t g = 0; g < 16; ++g) b.put_bytes(content + 1600 + g, {static_cast<uint8_t>(0xA0 + g)});
+    for (uint32_t i = 0; i < 4; ++i) {
+        b.put_u32(content + 1600 + 96 + 64 * i, CONTENT_TYPE_SKINS);
+        pointer(1600 + 104 + 64 * i, skins[i]);
+    }
+    pointer(1936 + 48, 2000);
+    for (uint32_t i = 0; i < 3; ++i) pointer(2000 + 176 + 8 * i, skins[i]);
+    b.set_dynarray(3, static_cast<uint32_t>(std::size(objs)), ie);
+    b.set_dynarray(4, relocs, lo);
+    b.ensure(content + 2256);
+    b.set_dynarray(10, 2256, content);
+    return b.d;
+}
+
+CM_TEST(content_map, armor_facts_lists_and_achievements_are_recorded_and_cached) {
+    namespace cmap = castlemist::cmap;
+    cmap::clear();
+    cmap::build_from_packs({{20, 0, armor_pack()}});
+    auto check = [] {
+        CHECK_EQ(cmap::armor_skins().size(), size_t{3});
+        const cmap::ArmorSkinFacts* helm = cmap::armor_skin(1001);
+        CHECK(helm != nullptr);
+        if (helm) {
+            CHECK_EQ(int{helm->slot}, 3);
+            CHECK_EQ(int{helm->weight}, 3);
+            CHECK_EQ(helm->token, 0x00000348C28A32A3ull);
+            CHECK_EQ(helm->default_dyes[0], 67u);
+            CHECK_EQ(helm->default_dyes[1], 19u);
+            CHECK_EQ(helm->default_dyes[2], 0u);
+            CHECK_EQ(helm->sibling, 223u);
+            CHECK_EQ(int{helm->races}, int{cmap::kRaceNorn});
+        }
+        const cmap::ArmorSkinFacts* boots = cmap::armor_skin(1003);
+        CHECK(boots && boots->slot == 5 && boots->sibling == 0 && boots->races == 0);
+        CHECK(cmap::armor_skin(1004) == nullptr);  // a weapon skin
+        CHECK_EQ(cmap::skin_token(1004), 0x00000348C28A32A6ull);
+        CHECK_EQ(cmap::skin_lists().size(), size_t{1});
+        if (!cmap::skin_lists().empty()) {
+            const cmap::SkinList& l = cmap::skin_lists()[0];
+            CHECK_EQ(int{l.guid[0]}, 0xA0);
+            CHECK_EQ(int{l.guid[15]}, 0xAF);
+            CHECK(l.skins == (std::vector<uint32_t>{1001, 1002, 1003}));  // the weapon skin is left out
+        }
+        CHECK_EQ(cmap::achievement_skins().size(), size_t{1});
+        if (!cmap::achievement_skins().empty()) {
+            CHECK_EQ(cmap::achievement_skins()[0].achievement, 500u);
+            CHECK(cmap::achievement_skins()[0].skins == (std::vector<uint32_t>{1001, 1002, 1003}));
+        }
+        CHECK_EQ(cmap::item_links(600).size(), size_t{3});
+    };
+    check();
+
+    // The cache keeps them, and a cache from before them (GCAN, GCBN) is refused so it is rebuilt.
+    const std::filesystem::path path = std::filesystem::temp_directory_path() / "cm_test_cmap_armor.bin";
+    cmap::set_revision("cmrev1:A");
+    CHECK(cmap::save(path.wstring()));
+    cmap::clear();
+    CHECK(cmap::armor_skins().empty());
+    CHECK(cmap::load(path.wstring(), "cmrev1:A"));
+    check();
+    cmap::clear();
+    {
+        std::fstream old(path, std::ios::binary | std::ios::in | std::ios::out);
+        CHECK(old.write("GCAN", 4).good());
+    }
+    CHECK_FALSE(cmap::load(path.wstring()));
+    CHECK(cmap::armor_skins().empty());
+    cmap::clear();
+    std::filesystem::remove(path);
+}
+
+namespace {
+
+std::string read_bytes(const std::filesystem::path& p) {
+    std::ifstream in(p, std::ios::binary);
+    return {std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>()};
+}
+void write_bytes(const std::filesystem::path& p, const std::string& bytes) {
+    std::ofstream out(p, std::ios::binary | std::ios::trunc);
+    out.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+}
+// The cache's checksum (FNV-1a 64) of the first `n` bytes, then of the revision text.
+uint64_t cache_sum(const std::string& bytes, size_t n, const std::string& revision = "cmrev1:A") {
+    uint64_t h = 0xcbf29ce484222325ull;
+    for (size_t i = 0; i < n; ++i) h = (h ^ static_cast<uint8_t>(bytes[i])) * 0x100000001b3ull;
+    for (char c : revision) h = (h ^ static_cast<uint8_t>(c)) * 0x100000001b3ull;
+    return h;
+}
+
+}  // namespace
+
+// Review 2026-12-21: a cache cut or changed in the middle but with a good revision trailer
+// was accepted, with whatever records had been read. Now any damage fails the whole load
+// and leaves the map as it was, so the caller rebuilds from the dat.
+CM_TEST(content_map, a_damaged_cache_with_a_good_trailer_is_refused_whole) {
+    namespace cmap = castlemist::cmap;
+    cmap::clear();
+    cmap::build_from_packs({{20, 0, armor_pack()}});
+    cmap::set_revision("cmrev1:A");
+    const std::filesystem::path path = std::filesystem::temp_directory_path() / "cm_test_cmap_damaged.bin";
+    CHECK(cmap::save(path.wstring()));
+    const std::string good = read_bytes(path);
+    const size_t trailer = std::string("cmrev1:A").size() + 8;  // revision, length, tag
+    CHECK(good.size() > trailer + 8 + 64);
+    if (good.size() <= trailer + 8 + 64) return;
+    const size_t sum_at = good.size() - trailer - 8;
+    cmap::clear();
+
+    auto refused = [&](const std::string& bytes, const char* what) {
+        write_bytes(path, bytes);
+        const bool loaded = cmap::load(path.wstring(), "cmrev1:A");
+        if (loaded) std::printf("\n  accepted: %s\n", what);
+        CHECK_FALSE(loaded);
+        CHECK(cmap::armor_skins().empty());  // nothing of it was kept
+        CHECK(cmap::skin_lists().empty());
+        CHECK_EQ(cmap::skin_token(1001), 0ull);
+        CHECK(cmap::revision().empty());
+        cmap::clear();
+    };
+    auto resum = [&](std::string bytes, size_t at) {  // a damaged body under a checksum that matches it
+        const uint64_t sum = cache_sum(bytes, at);
+        std::memcpy(bytes.data() + at, &sum, 8);
+        return bytes;
+    };
+
+    std::string b = good;
+    b[sum_at / 2] = static_cast<char>(b[sum_at / 2] ^ 0x40);
+    refused(b, "one changed byte");
+    b = good;
+    b.erase(sum_at / 2, 16);
+    refused(b, "sixteen bytes missing from the middle");
+    b = good;
+    b.erase(40, sum_at - 40);  // most of the records gone, the checksum and trailer kept
+    refused(b, "the records cut off");
+    // The same damage with a checksum made to match: the records must still add up.
+    b = good;
+    b.erase(sum_at - 4, 4);
+    refused(resum(b, sum_at - 4), "a short last record");
+    b = good;
+    b.insert(sum_at, 4, '\0');
+    refused(resum(b, sum_at + 4), "bytes after the last record");
+    b = good;
+    const uint32_t huge = 0x7FFFFFFF;
+    std::memcpy(b.data() + 4, &huge, 4);  // the first count
+    refused(resum(b, sum_at), "a count the file cannot hold");
+
+    // The checksum covers the revision: a cache relabelled for another archive is refused.
+    b = good;
+    b[good.size() - 9] = 'B';  // "cmrev1:A" -> "cmrev1:B"
+    write_bytes(path, b);
+    CHECK_FALSE(cmap::load(path.wstring(), "cmrev1:B"));
+    CHECK_FALSE(cmap::load(path.wstring()));
+    CHECK(cmap::armor_skins().empty());
+    cmap::clear();
+
+    write_bytes(path, good);  // and the untouched cache still loads
+    CHECK(cmap::load(path.wstring(), "cmrev1:A"));
+    CHECK_EQ(cmap::armor_skins().size(), size_t{3});
+    cmap::clear();
+    std::filesystem::remove(path);
+}
+
+// 2026-12-22: branches had caches of their own under the same magics (GCBN to GCEN). The merged one keeps
+// the sections of all under a new magic, and refuses every older one even when its checksum is right.
+CM_TEST(content_map, one_cache_holds_armor_and_back_items_and_older_magics_are_refused) {
+    namespace cmap = castlemist::cmap;
+    cmap::clear();
+    cmap::build_from_packs({{20, 0, armor_pack()}, {21, 0, dyed_back_pack(10084, 2)}, {22, 0, file_refs_pack()}});
+    cmap::set_revision("cmrev1:A");
+    const auto check = [] {
+        CHECK_EQ(cmap::armor_skins().size(), size_t{3});
+        CHECK_EQ(cmap::skin_lists().size(), size_t{1});
+        CHECK_EQ(cmap::achievement_skins().size(), size_t{1});
+        CHECK_EQ(cmap::back_dyes(10084).size(), size_t{2});
+        CHECK_EQ(cmap::back_model(10084, "NornFemale"), 777u);
+        const cmap::ArmorSkinFacts* helm = cmap::armor_skin(1001);
+        CHECK(helm && helm->default_dyes[0] == 67u);
+    };
+    check();
+    const std::filesystem::path path = std::filesystem::temp_directory_path() / "cm_test_cmap_magics.bin";
+    CHECK(cmap::save(path.wstring()));
+    const std::string good = read_bytes(path);
+    cmap::clear();
+    CHECK(cmap::load(path.wstring(), "cmrev1:A"));
+    check();
+    cmap::clear();
+    const size_t trailer = std::string("cmrev1:A").size() + 8;
+    CHECK(good.size() > trailer + 8);
+    if (good.size() <= trailer + 8) return;
+    const size_t sum_at = good.size() - trailer - 8;
+    CHECK_EQ(good.substr(0, 4), std::string("GCGN"));
+    for (const char* magic : {"GC2N", "GC3N", "GC4N", "GC5N", "GC6N", "GC7N", "GC8N", "GC9N", "GCAN", "GCBN", "GCCN", "GCDN", "GCEN", "GCFN"}) {
+        std::string b = good;
+        b.replace(0, 4, magic);
+        const uint64_t sum = cache_sum(b, sum_at);
+        std::memcpy(b.data() + sum_at, &sum, 8);
+        write_bytes(path, b);
+        CHECK_FALSE(cmap::load(path.wstring(), "cmrev1:A"));
+        CHECK(cmap::armor_skins().empty());
+        CHECK(cmap::back_dyes(10084).empty());
+        cmap::clear();
+    }
+    std::filesystem::remove(path);
+}
+
+// A build with one section more or less writes the same magic until a release has it: its cache is
+// refused too, checksum or not. With no back items the last section is its count alone, a zero.
+CM_TEST(content_map, a_cache_with_a_section_more_or_less_is_refused) {
+    namespace cmap = castlemist::cmap;
+    cmap::clear();
+    cmap::build_from_packs({{20, 0, armor_pack()}, {22, 0, file_refs_pack()}});
+    cmap::set_revision("cmrev1:A");
+    const std::filesystem::path path = std::filesystem::temp_directory_path() / "cm_test_cmap_sections.bin";
+    CHECK(cmap::save(path.wstring()));
+    const std::string good = read_bytes(path);
+    const size_t trailer = std::string("cmrev1:A").size() + 8;
+    CHECK(good.size() > trailer + 12);
+    if (good.size() <= trailer + 12) return;
+    const size_t sum_at = good.size() - trailer - 8;
+    CHECK_EQ(good.substr(sum_at - 4, 4), std::string(4, '\0'));
+    const auto loads = [&](std::string b, size_t at) {
+        const uint64_t sum = cache_sum(b, at);
+        std::memcpy(b.data() + at, &sum, 8);
+        write_bytes(path, b);
+        cmap::clear();
+        return cmap::load(path.wstring(), "cmrev1:A");
+    };
+    CHECK(loads(good, sum_at));
+    std::string more = good, less = good;
+    more.insert(sum_at, 4, '\0');
+    less.erase(sum_at - 4, 4);
+    CHECK_FALSE(loads(more, sum_at + 4));
+    CHECK_FALSE(loads(less, sum_at - 4));
+    CHECK(cmap::armor_skins().empty());
+    cmap::clear();
+    std::filesystem::remove(path);
+}
+
+// Review 2026-12-22: an array count in a content pack is checked against the bytes left
+// before memory is reserved for it.
+CM_TEST(content_map, a_pack_array_count_larger_than_the_pack_is_cut_to_what_fits) {
+    namespace cmap = castlemist::cmap;
+    cmap::clear();
+    PackBuilder b;  // skin_pack(13497, 6506, 1), with counts no pack could hold
+    size_t ieTable = kArrDescEnd;
+    b.put_u32(ieTable, CONTENT_TYPE_SKINS);
+    b.ensure(ieTable + 16);
+    b.set_dynarray(3, 1, ieTable);
+    size_t fiTable = ieTable + 16;
+    b.put_u32(fiTable, 48);
+    b.set_dynarray(6, 1, fiTable);
+    size_t cOff = 300;
+    b.put_u32(cOff + 16, CONTENT_TYPE_SKINS);
+    b.put_u32(cOff + 20, 13497);
+    b.put_u32(cOff + 40, 6506);
+    b.put_u32(cOff + 48, 1);
+    b.ensure(cOff + 128);
+    b.set_dynarray(10, 128, cOff);
+    b.set_dynarray(4, 0x7FFFFFFFu, fiTable + 4);  // localOffsets
+    b.set_dynarray(5, 0xFFFFFFF0u, fiTable + 4);  // externalOffsets
+    b.set_dynarray(7, 0x7FFFFFFFu, fiTable + 4);  // stringIndices
+    cmap::build_from_packs({{50, 901, b.d}, {30, 900, file_refs_pack()}});
+    CHECK_EQ(cmap::resolve(cmap::CONTENT_TYPE_SKIN, 6506), 777u);  // read without asking for gigabytes
+    cmap::clear();
+}
+
+// Review 2026-12-21: boxes were cut at 64 skins (item 95080 grants 108) and the cache kept
+// the count in one byte.
+CM_TEST(content_map, a_box_of_more_than_64_skins_keeps_them_all) {
+    namespace cmap = castlemist::cmap;
+    cmap::clear();
+    constexpr uint32_t kSkins = 108;
+    LocalGraph g;
+    g.objs.push_back({CONTENT_TYPE_ITEMS, 95080});
+    for (uint32_t c = 0; c < 4; ++c) {  // four contents lists of 27 items
+        g.objs.push_back({cmap::CONTENT_TYPE_CONTAINER, 0});
+        g.links.push_back({0, 200 + 8 * c, 1 + c});
+    }
+    for (uint32_t i = 0; i < kSkins; ++i) {
+        const size_t item = g.objs.size();
+        g.objs.push_back({CONTENT_TYPE_ITEMS, 1000 + i});
+        g.objs.push_back({CONTENT_TYPE_SKINS, 5000 + i});
+        g.links.push_back({1 + i / 27, 64 + 8 * (i % 27), item});
+        g.links.push_back({item, 176, item + 1});
+    }
+    // An outfit points at two of the skins: they are its own pieces.
+    const size_t outfit = g.objs.size();
+    g.objs.push_back({cmap::CONTENT_TYPE_OUTFIT, 20});
+    g.links.push_back({outfit, 96, 6});   // skin 5000
+    g.links.push_back({outfit, 104, 8});  // skin 5001
+    std::sort(g.links.begin(), g.links.end(), [](const LocalGraph::Link& a, const LocalGraph::Link& b) {
+        return a.from * 288 + a.field < b.from * 288 + b.field;
+    });
+    cmap::build_from_packs({{5, 0, g.build()}, {10, 0, file_refs_pack()}});
+    auto check = [&] {
+        const auto& links = cmap::item_links(95080);
+        CHECK_EQ(links.size(), size_t{kSkins});
+        if (links.size() == kSkins) {
+            CHECK_EQ(links[0].id, 5000u);
+            CHECK_EQ(links[0].via_item, 1000u);
+            CHECK_EQ(links[kSkins - 1].id, 5000u + kSkins - 1);
+            CHECK_EQ(links[kSkins - 1].via_item, 1000u + kSkins - 1);
+        }
+        CHECK(cmap::outfit_skins() == (std::vector<uint32_t>{5000, 5001}));
+    };
+    check();
+    const std::filesystem::path path = std::filesystem::temp_directory_path() / "cm_test_cmap_bigbox.bin";
+    CHECK(cmap::save(path.wstring()));
+    cmap::clear();
+    CHECK(cmap::outfit_skins().empty());
+    CHECK(cmap::load(path.wstring()));
+    check();
+    cmap::clear();
     std::filesystem::remove(path);
 }
 
@@ -1177,7 +1761,7 @@ CM_TEST(content_map, the_cache_answers_only_for_its_archive_revision) {
     CHECK_EQ(cmap::revision(), std::string("cmrev1:A"));
     cmap::clear();
 
-    // A cache written before revisions were recorded: no trailer.
+    // A cache with its trailer cut off: the checksum covers the revision, so it is refused.
     std::string bytes;
     {
         std::ifstream in(path, std::ios::binary);
@@ -1191,9 +1775,169 @@ CM_TEST(content_map, the_cache_answers_only_for_its_archive_revision) {
         out.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
     }
     CHECK(!cmap::load(path.wstring(), "cmrev1:A"));
-    CHECK(cmap::load(path.wstring()));
+    CHECK(!cmap::load(path.wstring()));
     CHECK(cmap::revision().empty());
-    CHECK_EQ(cmap::skin_token(517), 0x00000348C28A32A3ull);
+    CHECK_EQ(cmap::skin_token(517), 0ull);
     cmap::clear();
     std::filesystem::remove(path);
+}
+
+// The code name of an object that uses a file survives the disk cache:
+// the Name column's content folder comes from it in a later session.
+CM_TEST(content_map, a_files_code_name_survives_the_cache) {
+    namespace cmap = castlemist::cmap;
+    PackBuilder b;
+    const size_t ie = kArrDescEnd, fi = ie + 16, si = fi + 4, strings = si + 8, text = strings + 8, c = 300;
+    b.put_u32(ie, CONTENT_TYPE_SKINS);
+    b.ensure(ie + 16);
+    b.set_dynarray(3, 1, ie);
+    b.put_u32(fi, 48);   // the file slot
+    b.set_dynarray(6, 1, fi);
+    b.put_u32(si, 56);   // the string slot
+    b.set_dynarray(7, 1, si);
+    b.put_u32(288, 24);  // the name field is a pointer (a local fixup) to that slot
+    b.set_dynarray(4, 1, 288);
+    b.put_i64(strings, static_cast<int64_t>(text - strings));
+    size_t at = text;
+    for (const char ch : std::string("vl8Av.4gynM")) b.put_bytes(at, {static_cast<uint8_t>(ch), 0}), at += 2;
+    b.put_bytes(at, {0, 0});
+    b.set_dynarray(9, 1, strings);
+    b.put_u32(c + 16, CONTENT_TYPE_SKINS);
+    b.put_u32(c + 40, 517);
+    b.put_u32(c + 24, 56); // the name field -> the slot
+    b.put_u32(c + 48, 1);  // fileRefs[1] = 777
+    b.put_u32(c + 56, 0);  // strings[0]
+    b.ensure(c + 128);
+    b.set_dynarray(10, 128, c);
+
+    cmap::clear();
+    cmap::build_from_packs({{20, 0, b.d}, {10, 0, file_refs_pack()}});
+    CHECK_EQ(cmap::name_for_fileid(777), std::string("vl8Av.4gynM"));
+    const auto path = std::filesystem::temp_directory_path() / "cm_test_cmap_code_names.bin";
+    CHECK(cmap::save(path.wstring()));
+    cmap::clear();
+    CHECK(cmap::name_for_fileid(777).empty());
+    CHECK(cmap::load(path.wstring()));
+    CHECK_EQ(cmap::name_for_fileid(777), std::string("vl8Av.4gynM"));
+    CHECK(cmap::name_for_fileid(500).empty());
+
+    // A cache cut off inside the section is refused whole.
+    std::vector<char> bytes;
+    {
+        std::ifstream in(path, std::ios::binary);
+        bytes.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+    }
+    bytes.resize(bytes.size() - 6);
+    {
+        std::ofstream out(path, std::ios::binary | std::ios::trunc);
+        out.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+    }
+    cmap::clear();
+    CHECK_FALSE(cmap::load(path.wstring()));
+    CHECK(cmap::file_code_names().empty());
+    cmap::clear();
+    std::filesystem::remove(path);
+}
+
+namespace {
+
+std::string code_of(std::u16string_view folder) {
+    const std::u16string c = castlemist::cschema::mangle_name(folder);
+    return std::string(c.begin(), c.end());
+}
+
+// file_refs_pack() (fileRefs[0] = 500, [1] = 777) that is also the root: its namespace table
+// is Gw2 > Common > @p folders, each stored as the hash of its name.
+std::vector<uint8_t> root_pack(const std::vector<std::u16string>& folders) {
+    PackBuilder b;
+    b.d = file_refs_pack();
+    std::vector<std::pair<std::u16string, uint32_t>> rows{{u"Gw2", UINT32_MAX}, {u"Gw2.Common", 0}};
+    for (const auto& f : folders) rows.push_back({f, 1});
+    const size_t table = 600, text = table + rows.size() * 16;
+    size_t at = text;
+    for (size_t i = 0; i < rows.size(); ++i) {
+        const size_t p = table + i * 16;
+        b.put_i64(p, static_cast<int64_t>(at) - static_cast<int64_t>(p));
+        b.put_u32(p + 8, 1);
+        b.put_u32(p + 12, rows[i].second);
+        for (const char16_t ch : castlemist::cschema::mangle_name(rows[i].first))
+            b.put_bytes(at, {static_cast<uint8_t>(ch), 0}), at += 2;
+        b.put_bytes(at, {0, 0});
+        at += 2;
+    }
+    b.set_dynarray(1, static_cast<uint32_t>(rows.size()), table);
+    return b.d;
+}
+
+// One object per code name, dataIds from @p first_id, each listing fileRefs[@p file_ref] twice.
+std::vector<uint8_t> named_objects_pack(const std::vector<std::string>& code_names, uint32_t first_id, uint32_t file_ref) {
+    PackBuilder b;
+    const uint32_t n = static_cast<uint32_t>(code_names.size());
+    const size_t ie = kArrDescEnd, fi = ie + n * 16, si = fi + n * 8, strings = si + n * 4 + 4, text = strings + n * 8;
+    const size_t c = text + n * 32, lo = c + n * 128;
+    b.ensure(lo + n * 4);
+    for (uint32_t i = 0; i < n; ++i) {
+        const uint32_t o = i * 128;
+        b.put_u32(ie + i * 16, CONTENT_TYPE_SKINS);
+        b.put_u32(ie + i * 16 + 4, o);
+        b.put_u32(fi + i * 8, o + 48);
+        b.put_u32(fi + i * 8 + 4, o + 52);
+        b.put_u32(si + i * 4, o + 56);
+        b.put_i64(strings + i * 8, static_cast<int64_t>(text + i * 32) - static_cast<int64_t>(strings + i * 8));
+        size_t at = text + i * 32;
+        for (const char ch : code_names[i]) b.put_bytes(at, {static_cast<uint8_t>(ch), 0}), at += 2;
+        b.put_u32(lo + i * 4, o + 24);  // the name field: a pointer to the string slot
+        b.put_u32(c + o + 24, o + 56);
+        b.put_u32(c + o + 16, CONTENT_TYPE_SKINS);
+        b.put_u32(c + o + 40, first_id + i);
+        b.put_u32(c + o + 48, file_ref);
+        b.put_u32(c + o + 52, file_ref);
+        b.put_u32(c + o + 56, i);
+    }
+    b.set_dynarray(3, n, ie);
+    b.set_dynarray(4, n, lo);
+    b.set_dynarray(6, n * 2, fi);
+    b.set_dynarray(7, n, si);
+    b.set_dynarray(9, n, strings);
+    b.set_dynarray(10, n * 128, c);
+    return b.d;
+}
+
+} // namespace
+
+// A file several objects use keeps the code name of the folder most of them are in
+// (not the last one read), a folder the shipped table names before any other.
+CM_TEST(content_map, a_shared_file_is_named_by_its_most_used_folder) {
+    namespace cmap = castlemist::cmap;
+    const std::u16string achievement = u"Gw2.Common.Achievement", skin = u"Gw2.Common.Skin";  // both in the table
+    const std::string a = code_of(achievement), s = code_of(skin);
+    const std::string lo = std::min(a, s), hi = std::max(a, s);
+    const uint32_t root = castlemist::cschema::CONTENT_ROOT_FILE_ID;
+    const auto name_after = [&](const std::vector<std::vector<uint8_t>>& packs) {
+        cmap::clear();
+        std::vector<cmap::PackBytes> in{{1, root, root_pack({achievement, skin})}};
+        for (const auto& p : packs) in.push_back({static_cast<uint32_t>(in.size() + 1), 0, p});
+        cmap::build_from_packs(in);
+        std::string first = cmap::name_for_fileid(777);
+        // The same packs the other way round name the file the same way.
+        std::reverse(in.begin(), in.end());
+        cmap::clear();
+        cmap::build_from_packs(in);
+        CHECK_EQ(cmap::name_for_fileid(777), first);
+        CHECK(cmap::name_for_fileid(500).empty());
+        cmap::clear();
+        return first;
+    };
+    // The folder with the most users, whichever is read last; one of its objects, the lowest.
+    CHECK_EQ(name_after({named_objects_pack({hi + ".bbbbb", hi + ".aaaaa"}, 1, 1), named_objects_pack({lo + ".aaaaa"}, 9, 1)}),
+             hi + ".aaaaa");
+    // A tie: the lowest folder code.
+    CHECK_EQ(name_after({named_objects_pack({hi + ".aaaaa"}, 1, 1), named_objects_pack({lo + ".zzzzz"}, 9, 1)}), lo + ".zzzzz");
+    // A folder with a known name beats an unknown one with more users.
+    CHECK_EQ(name_after({named_objects_pack({"00000.aaaaa", "00000.bbbbb", "00000.ccccc", hi + ".aaaaa"}, 1, 1)}), hi + ".aaaaa");
+    // Only unknown folders: the most used of them.
+    CHECK_EQ(name_after({named_objects_pack({"00000.aaaaa", "11111.bbbbb", "11111.ccccc"}, 1, 1)}), std::string("11111.bbbbb"));
+    // An object that lists the file twice is one user (two objects beat it).
+    CHECK_EQ(name_after({named_objects_pack({lo + ".aaaaa"}, 1, 1), named_objects_pack({hi + ".aaaaa", hi + ".bbbbb"}, 5, 1)}),
+             hi + ".aaaaa");
 }

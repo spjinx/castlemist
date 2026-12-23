@@ -136,6 +136,76 @@ std::string clean_clip_name(const std::string& granny_name);
 /// vector of `model` (bank, tokens, speeds, vis, consts, uvs) follows.
 void select_clips(ModelPreview& model, const std::vector<std::pair<uint64_t, std::string>>& keep);
 
+/// Which animation clips a plain model export keeps. A big creature rig
+/// carries hundreds of clips, and Blender bakes each one into the .fbx.
+enum class ClipChoice {
+    Auto,    ///< all when the model has at most kManyClips, else Basic
+    None,    ///< no clips
+    Basic,   ///< basic_clips: idle, walk, run, jump, swim and the like
+    Picked,  ///< the names in ClipPick::names
+    All,
+};
+
+/// Past this many clips a model export keeps only the basic ones unless told otherwise.
+/// Measured with Blender 4.5 (human rig 16010): about half a second, 1.3 MB of .fbx and
+/// 6 MB of .blend per clip, so 60 clips stay under a minute and about 80 MB of .fbx.
+inline constexpr size_t kManyClips = 60;
+
+/// Past this many clips a model export writes no .blend unless asked (about 900 MB). Higher
+/// than kManyClips: the basic clips of a player rig alone can be 80.
+inline constexpr size_t kBlendClips = 150;
+inline constexpr size_t kBlendMbPerClip = 6;
+
+struct ClipPick {
+    ClipChoice choice = ClipChoice::Auto;
+    /// For Picked: clean clip names (clean_clip_name) or their beginnings, any case.
+    std::vector<std::string> names;
+};
+
+struct ClipPickResult {
+    ClipChoice used = ClipChoice::All;  ///< what Auto turned into; otherwise the choice
+    size_t total = 0, kept = 0;
+    std::vector<char> keep;             ///< per clip of the model: 1 = kept
+    std::vector<std::string> unmatched; ///< Picked: names no clip starts with
+    /// One plain line when clips were left out or a big set was kept
+    /// ("Exported 49 of 648 animations (idle, walk, run and the like)."); empty when the
+    /// model keeps its few clips. How to get the rest is the caller's to say.
+    std::string note;
+};
+
+/// The basic clips of a model, by their names (docs/research/gw2-anim-blend-trees.md:
+/// stance, medium, kind). One entry per name: 1 = basic.
+///  - Unarmed movement (`u`, then `g` ground, `a` air or `w` water, then `m`): "ugmidle",
+///    "ugmrun    f ", "uamjump", "uwmswim   f ".
+///  - No unarmed idle, or no unarmed walk or run (creatures, mounts): all movement of the
+///    stance that has them ("wgm...", "rgm...", a mount's "umm..."). Failing an idle, its
+///    "alert"; failing a walk or run, its "swim".
+///  - The mounted idle, walk, run and sprint ("ummidle", "ummrun    f ") always.
+std::vector<char> basic_clips(const std::vector<std::string>& names);
+
+/// Which of idle, walk, run (else sprint, swim) the clips marked in `keep` really hold:
+/// "idle, walk, run"; empty when none.
+std::string clip_words(const ModelPreview& model, const std::vector<char>& keep);
+
+/// "auto", "none", "basic", "all", or clip names split by commas (Picked).
+/// False when the text is empty or holds no name.
+bool parse_clip_pick(const std::string& text, ClipPick& out);
+
+/// What `pick` keeps of the model's clips. Changes nothing.
+ClipPickResult plan_clip_pick(const ModelPreview& model, const ClipPick& pick);
+
+/// The question before a big export: "Export all 648 animations? ... No exports only the 49
+/// basic ones (idle, walk, run and the like)." Right for a Yes / No box.
+std::string clip_question(const ModelPreview& model);
+
+/// Picked names that match no clip at all: a plain error with some of the model's own names.
+/// Empty when the plan is fine.
+std::string clip_pick_error(const ModelPreview& model, const ClipPickResult& plan);
+
+/// Keeps the clips `keep` marks (one entry per clip; missing = dropped). Every parallel
+/// clip vector of `model` follows; clip names and order stay as they are.
+void keep_clips(ModelPreview& model, const std::vector<char>& keep);
+
 /// The plan for the editor script: states with their clip's export name,
 /// duration and authored ground speed (metres per second when `metres`),
 /// transitions, and the stance.

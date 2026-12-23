@@ -10,8 +10,8 @@ status: active
 
 # The Slint application shell (2026-12-18)
 
-Branch `cm/slint-shell`, started from `cm/integration` (44bc264) with the Slint prototype
-(`cm/proto-slint`, `proto/slint/`) merged in.
+Started from 44bc264 with the Slint prototype
+(`proto/slint/`) merged in.
 
 **The owner's decision:** "I like the look of slint. Have the same organization and layout as gw2
 browser as well as its implementations for stuff ui wise. Though I will say I'm missing my world browser
@@ -22,14 +22,14 @@ per-format viewers, toolbar, status bar, task area), provides equivalent viewers
 Castlemist feature. Nothing may be lost.
 
 **Licensing.** gw2rustbrowser is GPL-3.0. Its exe was not needed for this plan; its organisation is taken
-from `castlemist-audit/UI1-browser-redesign-study.md` §1, which describes what it shows. No code, Svelte,
+from a study of it, which describes what it shows. No code, Svelte,
 CSS, icons or text are copied. Every format fact comes from Castlemist's own template
 (`dumps/packfile/gw2_packfile.json`) and research notes. Icons are Segoe Fluent Icons code points, a
 font that ships with Windows.
 
 Sources read for this plan: `src/ui/*.cpp` and `src/ui/detail/app_state.h` (menus in
-`src/ui/window_proc.cpp` `build_menu`, commands in `MainWndProc`), `proto/slint/`, UI1 (gw2rustbrowser
-study), UI2 (lag diagnosis), and the shared prototype spec (`castlemist-audit/briefs/ui-prototype-shared-spec.md`).
+`src/ui/window_proc.cpp` `build_menu`, commands in `MainWndProc`), `proto/slint/`, the gw2rustbrowser
+study, a lag diagnosis, and the shared prototype spec.
 
 ---
 
@@ -346,7 +346,7 @@ During the transition the classic shell stays available with `--classic`, and no
 
 ### P1 status (2026-12-17)
 
-Done on `cm/slint-shell`:
+Done:
 
 - `castlemist.exe` opens the shell (`CASTLEMIST_SLINT_SHELL`, default ON). `--classic`,
   `CASTLEMIST_SHELL=classic`, Help > Use the classic window next time, and every GW2_* hook open the

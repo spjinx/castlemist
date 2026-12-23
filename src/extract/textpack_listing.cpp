@@ -173,8 +173,8 @@ std::wstring build_listing(const std::vector<uint8_t>& d, const TextIdResolver& 
         if (!castlemist::txtvari::read(d, rows))
             return s + L"The variant map does not read: its vari chunk, its record array or a variant list "
                        L"runs outside the file.\n";
-        s += std::to_wstring(rows.size()) + L" textIds with variant lines: the gender, race or profession forms of "
-             L"a line, chosen per character when it is shown.\n";
+        s += std::to_wstring(rows.size()) + L" textIds with variant voices: each variant is a voice ID for the same "
+             L"line (one per race and sex).\n";
         Lister list(s, resolve, rows.size(), max_records, max_chars);
         for (size_t i = 0; list.more_allowed(); ++i) {
             const castlemist::txtvari::VariantRecord& row = rows[i];
@@ -187,8 +187,6 @@ std::wstring build_listing(const std::vector<uint8_t>& d, const TextIdResolver& 
             for (uint32_t v = 0; v < row.count && v < 64 && !list.cut(); ++v) {
                 const uint32_t vtid = castlemist::txtvari::variant_id(d, row, v);
                 r += L"variant " + std::to_wstring(v) + L"  " + std::to_wstring(vtid);
-                const std::wstring vs = list.line(vtid);
-                if (!vs.empty()) r += L"  \"" + vs + L"\"";
                 r += L'\n';
             }
             if (row.count > 64) r += L"(" + std::to_wstring(row.count - 64) + L" more variants)\n";

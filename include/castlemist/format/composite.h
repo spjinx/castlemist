@@ -31,7 +31,8 @@ struct BlitRectSet {
     std::string name;  // "ArmorHeavy", "ArmorLight", "ArmorCharrHeavy", ...
     uint32_t width = 0, height = 0;
     std::vector<BlitRect> rects;
-    std::vector<uint8_t> rect_index;  // rectIndex: one byte per entry (meaning being decoded, 2026-11-02)
+    std::vector<uint8_t> rect_index;  // rectIndex: each of the 16 slots' first rect, then the rect count
+                                      // (slot names: ripper/atlas.h, docs/research/gw2-armor-atlas.md)
 };
 
 /// One appearance component for one race/gender. fileIds are 0 when unset.
@@ -144,6 +145,10 @@ struct Composite {
     std::vector<BlitRectSet> blit_sets;
     std::vector<CompositeRace> races;
     const CompositeRace* race(std::string_view name) const;
+    /// The race @p of takes the pieces it lacks from (variantRefRace: CharrFemale -> CharrMale), or null.
+    const CompositeRace* shared_race(const CompositeRace& of) const;
+    /// The piece @p race wears for a token: its own, else the shared race's; null when neither has one.
+    const CompositeFileData* piece(const CompositeRace& race, uint64_t token) const;
 };
 
 /// Parses the decompressed Composite packfile. nullopt if it isn't one or any

@@ -49,6 +49,8 @@ CM_TEST(type_names, names_confirmed_containers) {
     CHECK_EQ(std::string(castlemist::db::container_type_name("mapc")), std::string("Map"));
     CHECK_EQ(std::string(castlemist::db::container_type_name("mpsd")), std::string("Map Shadow"));
     CHECK_EQ(std::string(castlemist::db::container_type_name("PIMG")), std::string("Image Atlas"));
+    CHECK_EQ(std::string(castlemist::db::container_type_name("STAR")), std::string("Star Field"));
+    CHECK_EQ(std::string(castlemist::db::container_type_name("AFNT")), std::string("Font Table"));
     // Circumstantial rather than struct-variant confirmed (see type_names.cpp) --
     // still worth a test so a future edit can't silently drop them.
     CHECK_EQ(std::string(castlemist::db::container_type_name("cmaC")), std::string("Collision Model Manifest"));

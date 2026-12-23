@@ -44,6 +44,10 @@ export struct CineTrackItem {
     range: string,
     triggers: string,   // "1.50 s  hello · normal    3.20 s  …"
     plot: image,
+    record: bool,
+    fields: string,
+    values: string,
+    swatch: color,
 }
 
 export struct CineLineItem {
@@ -51,6 +55,7 @@ export struct CineLineItem {
     shown: string,
     style: string,
     text: string,
+    speaker: string,    // who says it, when the line's text names them; "" otherwise
     known: bool,        // the text is the line itself, not a note
     voice: string,
     playable: bool,
@@ -110,6 +115,11 @@ export global CineView {
     callback strip-resized(length);             // the strips' width, to paint them at
     callback group-filter-edited(string);
     callback group-clicked(int);
+    in-out property <bool> hide-empty;
+    in-out property <bool> show-records;
+    in-out property <bool> show-swatches;
+    in property <bool> has-swatches;
+    callback detail-changed();
     callback close-detail();
     callback zoom(float, float);                // factor (> 1 in), anchor 0..1 of the strip
     callback pan-to(float);                     // the window's start, 0..1 of the whole span
@@ -429,11 +439,29 @@ component TrackPanel inherits Rectangle {
                 vertical-alignment: center;
                 overflow: elide;
             }
-            Text {
-                text: "Curves drawn through their tangents (UNPROVEN)";
-                color: Theme.muted;
-                font-size: 11px;
-                vertical-alignment: center;
+            ToolButton {
+                text: "Hide empty tracks";
+                checked: CineView.hide-empty;
+                enabled: !CineView.show-records && !(CineView.show-swatches && CineView.has-swatches);
+                clicked => { CineView.hide-empty = !CineView.hide-empty; CineView.detail-changed(); }
+            }
+            ToolButton {
+                text: "Keys & properties";
+                checked: CineView.show-records;
+                clicked => {
+                    CineView.show-swatches = false;
+                    CineView.show-records = !CineView.show-records;
+                    CineView.detail-changed();
+                }
+            }
+            if CineView.has-swatches : ToolButton {
+                text: "Swatches";
+                checked: CineView.show-swatches;
+                clicked => {
+                    CineView.show-records = false;
+                    CineView.show-swatches = !CineView.show-swatches;
+                    CineView.detail-changed();
+                }
             }
             ToolButton {
                 y: 2px;
@@ -452,8 +480,29 @@ component TrackPanel inherits Rectangle {
                 for t in CineView.tracks : Rectangle {
                     height: root.row-h;
                     accessible-role: list-item;
-                    accessible-label: t.name + ", " + t.type + ", " + t.counts;
-                    VerticalLayout {
+                    accessible-label: t.record ? t.name + ", " + t.fields + ", " + t.values
+                                               : t.name + ", " + t.type + ", " + t.counts;
+                    if t.record : HorizontalLayout {
+                        padding-left: 12px;
+                        padding-right: 16px;
+                        spacing: 10px;
+                        if t.swatch.alpha > 0 : Rectangle {
+                            width: 42px;
+                            height: 42px;
+                            y: 16px;
+                            background: t.swatch;
+                            border-color: Theme.hairline;
+                            border-width: 1px;
+                        }
+                        VerticalLayout {
+                            padding-top: 6px;
+                            padding-bottom: 6px;
+                            Text { text: t.name; color: Theme.text; font-size: Theme.small; }
+                            Text { text: t.fields; color: Theme.text; font-size: 12px; font-family: "Consolas"; }
+                            Text { text: t.values; color: Theme.muted; font-size: 12px; font-family: "Consolas"; }
+                        }
+                    }
+                    if !t.record : VerticalLayout {
                         x: 12px;
                         width: CineLayout.gutter - 18px;
                         padding-top: 6px;
@@ -463,7 +512,7 @@ component TrackPanel inherits Rectangle {
                         Text { text: t.range; color: Theme.muted; font-size: 11px; overflow: elide; }
                         Text { text: t.triggers; color: #f08a4b; font-size: 11px; overflow: elide; }
                     }
-                    Image {
+                    if !t.record : Image {
                         x: CineLayout.gutter;
                         y: 4px;
                         width: parent.width - CineLayout.gutter - 14px;
@@ -473,6 +522,12 @@ component TrackPanel inherits Rectangle {
                     }
                     Rectangle { y: parent.height - 1px; height: 1px; background: Theme.hairline.with-alpha(0.45); }
                 }
+            }
+            if CineView.tracks.length == 0 : Text {
+                text: CineView.show-records ? "No keys or properties" : "No tracks to show";
+                color: Theme.muted;
+                horizontal-alignment: center;
+                vertical-alignment: center;
             }
             ScrollThumb {
                 x: parent.width - self.width - 1px;
@@ -546,7 +601,8 @@ component TimelineView inherits Rectangle {
             Text { text: "\u{25C6} trigger"; color: #f08a4b; font-size: 11px; vertical-alignment: center; }
             Text {
                 horizontal-stretch: 1;
-                text: "Click a group to see its tracks. Group kinds are inferred from names (UNPROVEN).";
+                text: CineView.detail == "" ? "Click a group to see its tracks. Group kinds are inferred."
+                    : "Provisional curves (per-second tangents). Channel names are inferred.";
                 color: Theme.muted;
                 font-size: 11px;
                 vertical-alignment: center;
@@ -560,6 +616,10 @@ component TimelineView inherits Rectangle {
 
 component DialogueView inherits Rectangle {
     property <length> row-h: 44px;
+    // Little room: the style goes and the speaker gets less, so the line and the voice stay.
+    property <bool> narrow: root.width < 640px;
+    property <length> speaker-w: root.narrow ? 84px : 132px;
+    clip: true;
     VerticalLayout {
         HorizontalLayout {
             height: 32px;
@@ -578,12 +638,18 @@ component DialogueView inherits Rectangle {
             background: Theme.panel;
             Rectangle { y: parent.height - 1px; height: 1px; background: Theme.hairline; }
             HorizontalLayout {
+                // Placed, not sized from its content: `narrow` follows the width.
+                x: 0;
+                y: 0;
+                width: parent.width;
+                height: parent.height;
                 padding-left: 12px;
                 padding-right: 18px;
                 spacing: 10px;
                 HeadText { width: 64px; text: "TIME"; }
-                HeadText { width: 96px; text: "STYLE"; }
-                HeadText { horizontal-stretch: 1; text: "LINE"; }
+                if !root.narrow : HeadText { width: 96px; text: "STYLE"; }
+                HeadText { width: root.speaker-w; text: "SPEAKER"; }
+                HeadText { horizontal-stretch: 1; min-width: 0px; text: "LINE"; }
                 HeadText { width: 96px; text: "VOICE"; }
             }
         }
@@ -598,7 +664,7 @@ component DialogueView inherits Rectangle {
                     height: root.row-h;
                     background: l.playing ? Theme.selected : touch.has-hover ? Theme.hover : transparent;
                     accessible-role: list-item;
-                    accessible-label: l.time + ", " + l.text;
+                    accessible-label: l.time + ", " + (l.speaker != "" ? l.speaker + ": " : "") + l.text;
                     touch := TouchArea { }
                     HorizontalLayout {
                         padding-left: 12px;
@@ -610,7 +676,7 @@ component DialogueView inherits Rectangle {
                             Text { text: l.time; color: Theme.text; font-size: Theme.small; font-family: "Consolas"; }
                             Text { text: l.sequence; color: Theme.muted; font-size: 11px; overflow: elide; }
                         }
-                        Text {
+                        if !root.narrow : Text {
                             width: 96px;
                             text: l.style;
                             color: Theme.muted;
@@ -619,8 +685,18 @@ component DialogueView inherits Rectangle {
                             vertical-alignment: center;
                             overflow: elide;
                         }
+                        Text {
+                            width: root.speaker-w;
+                            text: l.speaker;
+                            color: Theme.text;
+                            font-size: Theme.small;
+                            vertical-alignment: center;
+                            wrap: word-wrap;  // a long name takes two lines
+                            overflow: elide;
+                        }
                         VerticalLayout {
                             horizontal-stretch: 1;
+                            min-width: 0px;
                             alignment: center;
                             Text {
                                 text: l.text;
@@ -629,7 +705,7 @@ component DialogueView inherits Rectangle {
                                 font-size: Theme.body;
                                 overflow: elide;
                             }
-                            if l.shown != "" : Text { text: l.shown; color: Theme.muted; font-size: 11px; }
+                            if l.shown != "" : Text { text: l.shown; color: Theme.muted; font-size: 11px; overflow: elide; }
                         }
                         HorizontalLayout {
                             width: 96px;
@@ -690,7 +766,7 @@ component DialogueView inherits Rectangle {
                 }
                 Text {
                     horizontal-stretch: 1;
-                    text: CineView.playback != "" ? CineView.playback : "Style is how the game shows the subtitle. Who speaks is not stored here.";
+                    text: CineView.playback != "" ? CineView.playback : "Style is how the game shows the subtitle. A name shows only when the line starts with one.";
                     color: CineView.playback-error ? Theme.warning : Theme.muted;
                     font-size: Theme.small;
                     vertical-alignment: center;

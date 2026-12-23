@@ -907,6 +907,21 @@ CM_TEST(name_guess_reader, a_text_manifest_lists_its_string_tables_by_language) 
     bool failed = true;
     CHECK(ex::read_text_manifest_files(txtm, 100, &failed) == (Files{{7001, 0}, {7002, 0}, {7101, 2}, {7102, 2}}));
     CHECK_FALSE(failed);
+    // The slot-keeping form: a null filename leaves a zero, so later blocks keep their place.
+    ex::TextManifest slots;
+    ex::read_text_manifest_files(txtm, 100, &failed, &slots);
+    CHECK_EQ(slots.per_file, uint32_t{1024});
+    CHECK_EQ(slots.files.size(), size_t{3});
+    if (slots.files.size() == 3) CHECK(slots.files[2] == (std::vector<uint32_t>{7101, 0, 7102}));
+    CHECK_EQ(slots.file(0, 1023), uint32_t{7001});
+    CHECK_EQ(slots.file(0, 1024), uint32_t{7002});
+    CHECK_EQ(slots.file(2, 1024), uint32_t{0});      // the null filename
+    CHECK_EQ(slots.file(2, 2048), uint32_t{7102});
+    CHECK_EQ(slots.file(2, 3072), uint32_t{0});      // past the list
+    CHECK_EQ(slots.file(9, 0), uint32_t{0});         // no such language
+    CHECK_EQ(ex::TextManifest{}.file(0, 0), uint32_t{0});   // nothing read: no division by zero
+    ex::read_text_manifest_files(txtm, 4, &failed, &slots);  // a failed read leaves it empty
+    CHECK(slots.files.empty());
     // Five filename slots (the null one counts): a budget of five reads them, four fails.
     CHECK_EQ(ex::read_text_manifest_files(txtm, 5).size(), size_t{4});
     CHECK(ex::read_text_manifest_files(txtm, 4, &failed).empty());
@@ -1051,6 +1066,52 @@ std::vector<uint16_t> font_ref(uint32_t file_id) {
 }
 
 } // namespace
+
+CM_TEST(name_guess_reader, font_links_of_a_real_table_are_its_slots_only) {
+    // A table in the AFNT layout: 2 fonts of 68 bytes, each with a style key whose
+    // bytes read as a file reference (as twelve fonts of the real table do) and one
+    // or two slots that name a file.
+    std::vector<uint8_t> b = {'P', 'F', 1, 0, 0, 0, 12, 0, 'A', 'F', 'N', 'T', 'A', 'F', 'N', 'T'};
+    auto put32 = [&](uint32_t v) {
+        for (int i = 0; i < 4; ++i) b.push_back(static_cast<uint8_t>(v >> (8 * i)));
+    };
+    auto set32 = [&](size_t at, uint32_t v) {
+        for (int i = 0; i < 4; ++i) b[at + i] = static_cast<uint8_t>(v >> (8 * i));
+    };
+    const size_t size_at = b.size();
+    put32(0);
+    b.insert(b.end(), {0, 0, 16, 0});  // version 0, header size 16
+    put32(0);
+    put32(2);  // fonts
+    put32(4);  // the array follows this field
+    const size_t fonts = b.size();
+    b.resize(fonts + 2 * 68, 0);
+    for (size_t f = 0; f < 2; ++f) {
+        const std::vector<uint16_t> key = font_ref(7777);  // looks like a reference, is not a slot
+        for (size_t k = 0; k < 3; ++k) {
+            b[fonts + f * 68 + 4 + k * 2] = static_cast<uint8_t>(key[k]);
+            b[fonts + f * 68 + 5 + k * 2] = static_cast<uint8_t>(key[k] >> 8);
+        }
+    }
+    auto name = [&](size_t font, size_t slot, uint32_t file_id) {
+        const size_t field = fonts + font * 68 + 16 + slot * 4;
+        set32(field, static_cast<uint32_t>(b.size() - field));
+        for (uint16_t w : font_ref(file_id)) {
+            b.push_back(static_cast<uint8_t>(w));
+            b.push_back(static_cast<uint8_t>(w >> 8));
+        }
+    };
+    name(0, 0, 9002);
+    name(0, 10, 9001);
+    name(1, 0, 9002);
+    set32(size_at, static_cast<uint32_t>(b.size() - size_at - 4));
+    bool failed = true;
+    CHECK(ex::read_font_links(b, 100, &failed) == (std::vector<uint32_t>{9001, 9002}));
+    CHECK_FALSE(failed);
+    // More files than a clue holds: Failed, as the scan.
+    CHECK(ex::read_font_links(b, 1, &failed).empty());
+    CHECK(failed);
+}
 
 CM_TEST(name_guess_reader, font_links_are_scanned_in_chunks_with_a_bounded_set) {
     std::vector<uint16_t> words;

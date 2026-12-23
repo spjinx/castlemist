@@ -143,6 +143,18 @@ CM_TEST(model_view, the_list_names_every_state_variable) {
         }
 }
 
+// What opens a quarter turn further: hand-held things stored end-on or edge-on, nothing else.
+CM_TEST(model_view, side_on_start_is_for_weapons_and_shields) {
+    CHECK(r::opens_on_its_side(6.0f, 60.0f, 12.0f));             // a sword along Y
+    CHECK(r::opens_on_its_side(8.0f, 40.0f, 45.0f));             // a shield flat in X
+    CHECK_FALSE(r::opens_on_its_side(100.0f, 100.0f, 2.0f));     // a rug
+    CHECK_FALSE(r::opens_on_its_side(40.0f, 20.0f, 75.0f));      // a character
+    CHECK_FALSE(r::opens_on_its_side(20.0f, 900.0f, 60.0f));     // a wall
+    CHECK_FALSE(r::opens_on_its_side(0.0f, 0.0f, 0.0f));
+    CHECK(r::home_look_down(100.0f, 100.0f, 2.0f) > 0.0f);       // the rug is seen from above
+    CHECK_EQ(r::home_look_down(40.0f, 20.0f, 75.0f), 0.0f);
+}
+
 // A view's camera is read and put back: set_model() resets it, and a preview that shows
 // the same subject composed anew keeps the orbit and the zoom the user left.
 CM_TEST(model_view, a_camera_is_read_and_put_back) {
@@ -229,6 +241,108 @@ CM_TEST(model_view, settings_belong_to_their_view) {
     r::set_light_intensity(main_light);
     r::set_show_grid(main_grid);
     r::set_mode(r::RenderMode::Full);
+}
+
+// Parts: a mesh follows the bone it names through the clip and at rest, a picked part stays as
+// picked, and what is hidden is in no draw mode. The playback speed is one view's own.
+CM_TEST(model_view, parts_follow_the_clip_and_the_picks) {
+    if (!view_have_device()) SKIP_NO_DEVICE("no D3D11 device (hardware or WARP)");
+    HWND wnd = view_window(200, 200);
+    r::View* view = r::create_view();
+    {
+        r::ViewScope scope(view);
+        CHECK(r::initialize(wnd));
+        r::set_show_grid(false);
+        r::set_gizmo_mode(r::GizmoMode::None);
+        ModelPreview mp = square_model(0.4f);                // small, always there
+        mp.meshes.push_back(square_model(1.0f).meshes[0]);   // big, on bone 7
+        mp.meshes[0].sourceIndex = 0;
+        mp.meshes[1].sourceIndex = 4;
+        mp.meshes[1].visBone = 7;
+        castlemist::granny::Anim rest, swap;
+        rest.name = "zeropose";
+        swap.name = "swap";
+        rest.valid = swap.valid = true;
+        rest.duration = 0.1f;
+        swap.duration = 2.0f;
+        mp.animClips = {rest, swap};
+        mp.animClipVis = {{{7, {0.0f}}}, {{7, {1.0f}}}};   // hidden at rest; gone after 1 s of "swap"
+        r::set_model(mp);
+        for (r::RenderMode mode : {r::RenderMode::Full, r::RenderMode::Plain, r::RenderMode::Wireframe}) {
+            r::set_mode(mode);
+            r::set_animation(-1);
+            const int small = covered_pixels();
+            r::set_animation(1);
+            const int big = covered_pixels();
+            CHECK(small > 0);
+            CHECK(big > small * 3 / 2);
+            r::set_anim_time(1.5f);
+            CHECK_EQ(covered_pixels(), small);
+            r::set_part_shown(1, true);
+            CHECK_EQ(covered_pixels(), big);
+            CHECK(r::part_picked(1) && !r::part_picked(0));
+            r::reset_parts();
+            CHECK_EQ(covered_pixels(), small);
+            r::set_anim_time(0.5f);   // scrubbed back
+            CHECK_EQ(covered_pixels(), big);
+        }
+        CHECK_EQ(r::part_slot(1), 4u);
+        CHECK(r::part_shown(1));
+        CHECK_EQ(r::shown_numbers().triangles, 4ll);
+        r::set_part_shown(1, false);
+        CHECK_EQ(r::shown_numbers().triangles, 2ll);
+        CHECK(r::submesh_visible(1));   // that is the LOD view's word
+        CHECK(r::animation_has_motion(1));
+        CHECK(!r::animation_has_motion(0));
+        CHECK_EQ(r::first_motion_animation(), 1);
+        r::set_playback_speed(2.0f);
+        CHECK_NEAR(r::playback_speed(), 2.0f, 1e-6f);
+    }
+    CHECK_NEAR(r::playback_speed(), 1.0f, 1e-6f);   // the main view's
+    r::destroy_view(view);
+    DestroyWindow(wnd);
+}
+
+// Twice the speed is twice the way in the same time, once and not twice over, in that view only.
+CM_TEST(model_view, playback_speed_is_the_views_own) {
+    if (!view_have_device()) SKIP_NO_DEVICE("no D3D11 device (hardware or WARP)");
+    HWND wa = view_window(64, 64), wb = view_window(64, 64);
+    r::View *a = r::create_view(), *b = r::create_view();
+    ModelPreview mp = square_model(1.0f);
+    mp.meshes[0].visBone = 7;
+    castlemist::granny::Anim clip;
+    clip.valid = true;
+    clip.duration = 60.0f;
+    mp.animClips = {clip};
+    mp.animClipVis = {{{7, {30.0f}}}};
+    const auto start = [&](r::View* v, HWND w, float speed) {
+        r::ViewScope scope(v);
+        CHECK(r::initialize(w));
+        r::set_model(mp);
+        r::set_animation(0);
+        r::set_playback_speed(speed);
+        r::set_playing(true);
+    };
+    const auto time = [](r::View* v) {
+        r::ViewScope scope(v);
+        r::render();
+        return r::anim_time();
+    };
+    start(a, wa, 1.0f);
+    start(b, wb, 2.0f);
+    const float a0 = time(a), b0 = time(b);
+    for (int i = 0; i < 10; ++i) {
+        Sleep(30);
+        (void)time(a);
+        (void)time(b);
+    }
+    const float da = time(a) - a0, db = time(b) - b0;
+    std::printf("  %.3f s at 1x, %.3f s at 2x\n", da, db);
+    CHECK(da > 0.25f);
+    CHECK_NEAR(db / da, 2.0f, 0.2f);
+    for (r::View* v : {a, b}) r::destroy_view(v);
+    DestroyWindow(wa);
+    DestroyWindow(wb);
 }
 
 // Two views, two windows, two models: each draws its own model with its own camera, and

@@ -14,6 +14,8 @@ int64_t clamp_scroll(int64_t scroll, size_t rows, int row_h, int viewport_h) {
     return std::clamp<int64_t>(scroll, 0, top);
 }
 
+bool new_search(const std::string& before, const std::string& now) { return !now.empty() && now != before; }
+
 Result reanchor(const std::vector<uint32_t>& before, const std::vector<uint32_t>& after, uint32_t selected,
                 const View& view) {
     const int h = std::max(1, view.row_h);

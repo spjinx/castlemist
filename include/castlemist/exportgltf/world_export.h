@@ -26,7 +26,7 @@ struct WorldExportOptions {
     bool animations = false;  ///< Bake skinned props' clips (written per instance, so it multiplies size).
     int animFps = 30;
     /// @brief Uniform scale on the root node; 1 writes the map's own units.
-    ///        Map units per metre are UNPROVEN (docs/research/gw2-world-frame.md §1.3).
+    ///        One map unit is one inch, 39.37 to the metre (world/frame.h; docs/research/gw2-world-frame.md §1.3).
     double rootScale = 1.0;
     /// @brief Called as the export advances, on the calling thread: @p stage
     ///        is "terrain", "props", "collision" or "save"; @p done of @p total

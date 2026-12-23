@@ -409,6 +409,7 @@ void apply_solo() {
         any = any || !mask[i];
     }
     render::set_effect_solo(any ? mask : std::vector<bool>{});
+    if (g_app && g_app->hwnd_model) InvalidateRect(g_app->hwnd_model, nullptr, FALSE);
 }
 
 // ---- actions -----------------------------------------------------------------------
@@ -440,12 +441,18 @@ void save_stats() {
     pb::write_stats_json(std::filesystem::path(file), g_pb->stats, g_pb->seedValue, g_pb->approximations);
 }
 
+/// The 3D view repaints by itself only while something moves: a change made here asks for one.
+void repaint_main_view() {
+    if (g_app && g_app->hwnd_model) InvalidateRect(g_app->hwnd_model, nullptr, FALSE);
+}
+
 void set_time_from_slider() {
     const int pos = static_cast<int>(SendMessageW(g_pb->time, TBM_GETPOS, 0, 0));
     g_pb->paused = true;
     render::set_effects_paused(true);
     SetWindowTextW(g_pb->play, L"Play");
     render::set_effect_time(static_cast<float>(pos) * kStep);
+    repaint_main_view();
 }
 
 void read_seed_speed() {
@@ -455,6 +462,7 @@ void read_seed_speed() {
     if (seed && seed != g_pb->seedValue) {
         g_pb->seedValue = seed;
         render::restart_effects(seed);
+        repaint_main_view();
         start_stats();   // the same model: the tree and the solo mask stay
     }
     const float speeds[] = {0.1f, 0.25f, 0.5f, 1.0f, 2.0f, 4.0f};
@@ -599,10 +607,12 @@ LRESULT CALLBACK BrowserWndProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lpara
         else if (id == ID_PB_PLAY) {
             g_pb->paused = !g_pb->paused;
             render::set_effects_paused(g_pb->paused);
+            repaint_main_view();
             SetWindowTextW(g_pb->play, g_pb->paused ? L"Play" : L"Pause");
         } else if (id == ID_PB_RESTART) {
             read_seed_speed();
             render::restart_effects(g_pb->seedValue);
+            repaint_main_view();
             SendMessageW(g_pb->time, TBM_SETPOS, TRUE, 0);
         } else if (id == ID_PB_EXPORT && g_app) {
             PostMessageW(g_app->hwnd_main, WM_COMMAND, ID_FILE_EXPORT_GLTF_MODEL, 0);
@@ -643,6 +653,7 @@ LRESULT CALLBACK BrowserWndProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lpara
         render::set_effect_solo({});
         render::set_effects_paused(false);
         render::set_effect_speed(1.0f);
+        repaint_main_view();
         MSG m;
         while (PeekMessageW(&m, hwnd, WM_APP_PB_EFFECTS, WM_APP_PB_EFFECTS, PM_REMOVE))
             delete reinterpret_cast<EffectsDone*>(m.lParam);

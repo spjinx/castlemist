@@ -18,7 +18,9 @@
 #include <map>
 #include <optional>
 #include <string>
+#include <vector>
 
+#include "castlemist/character/manifest.h"
 #include "castlemist/extract/model_types.h"
 #include "castlemist/ripper/dye.h"
 
@@ -55,8 +57,18 @@ ShaderUniforms shader_dye_uniforms(const std::array<std::optional<ColorMatrix>, 
 /// reconstruction (Full mode), a copy of each dyed material's diffuse with the
 /// dyes baked through its dyemask. Starts from @p pristine, the model as
 /// extracted, so it can be called again with other dyes; @p model must be a
-/// copy of it. Returns the number of materials changed.
+/// copy of it. Returns the number of materials changed. A material whose diffuse was
+/// baked gets the constant `dyebaked` = 1 (glTF extra gw2_dyebaked): its dyemask is
+/// already used up, and no later tool should dye it again.
 int set_shader_dyes(ModelPreview& model, const ModelPreview& pristine, const ShaderUniforms& uniforms);
+
+/// The uniforms for a manifest piece's dyes (by slot 0-3; a dye with no shift, and a
+/// slot with no dye, leave the channel as authored).
+ShaderUniforms manifest_dye_uniforms(const std::vector<character::ManifestDye>& dyes);
+
+/// set_shader_dyes() with a piece's dyes, on a model as extracted. A model that is not
+/// dyed in the shader, or a piece with no dyes, stays as it is.
+void apply_manifest_dyes(ModelPreview& model, const std::vector<character::ManifestDye>& dyes);
 
 } // namespace castlemist::ripper
 

@@ -75,6 +75,14 @@ cmake --build --preset debug --target world_measure_terrain world_measure_materi
 What each line means is in the program's header comment and in the note's
 "Evidence base" subsections of §3 and §4.
 
+`world_measure_materials` has two options, given before the map ids:
+
+- `--tiling-only`: print each map's `census` lines (the `tiling` bytes per
+  terrain shader) and skip the page decode. Fast enough for every map.
+- `--bake <dir>`: also write two pictures of the map's ground,
+  `map_<id>_fixed8.ppm` (8 repeats on every chunk) and `map_<id>_stored.ppm`
+  (each chunk's stored repeats). They are game data: do not commit them.
+
 ## Spaces
 
 - **Map space**: GW2 coordinates as stored in the map file.

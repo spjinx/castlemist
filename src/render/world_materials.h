@@ -64,6 +64,10 @@ using castlemist::world::dark_coverage;   // moved to world/surface_rules.h
 /// Unmapped (ruling P7: no guessed factors). Without a render state, a cutout
 /// whose diffuse is @p diffuseDarkCoverage (dark_coverage) blends instead of
 /// clipping: clipped, a black decal is a solid black splat (ruling P7).
+/// Without a render state but with ModelMaterialCPU::blendWord (the Map window's
+/// load): a word that only adds light (destination One, or One / InvSrcColor) is
+/// Additive, weighted by the diffuse's alpha since no shader does it here; a word
+/// with no blend is never Additive; any other word leaves the rules above.
 WorldAlpha world_alpha_mode(const ModelMaterialCPU& mat, bool diffuseHasCutout, bool diffuseLooksLikeEffect,
                             bool diffuseDarkCoverage = false);
 
@@ -184,6 +188,7 @@ public:
     struct Info {
         bool hasCutout = false, looksLikeEffect = false;
         bool darkCoverage = false;   ///< dark_coverage(mip 0), measured on upload
+        bool solidWhite = false;     ///< solid_white_mask(mip 0), measured on upload (detail/backlight_hold.h)
     };
     Info info(uint32_t fileId) const;
     int ready() const { return ready_; }

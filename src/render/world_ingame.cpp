@@ -5,13 +5,16 @@
 
 #include "world_camera.h"
 
+#include "castlemist/world/terrain_blend.h"
+
 #include <algorithm>
 #include <cmath>
 
 namespace castlemist::render {
 
 std::vector<GameTerrainVtx> game_terrain_vertices(int n, const std::vector<float>& pos, const std::vector<float>& nrm,
-                                                  const float pickerOffset[2], float pickerScale, float groundRepeats) {
+                                                  const float pickerOffset[2], float pickerScale, float groundRepeats,
+                                                  float groundRepeats2) {
     std::vector<GameTerrainVtx> v;
     if (n < 2) return v;
     const size_t count = static_cast<size_t>(n) * static_cast<size_t>(n);
@@ -39,8 +42,11 @@ std::vector<GameTerrainVtx> game_terrain_vertices(int n, const std::vector<float
             const float s = static_cast<float>(i) * inv, tt = static_cast<float>(j) * inv;
             o.u0 = pickerOffset[0] + pickerScale * s;
             o.v0 = pickerOffset[1] + pickerScale * tt;
-            o.u1 = o.u2 = s * groundRepeats;
-            o.v1 = o.v2 = tt * groundRepeats;
+            float g1[2], g2[2];
+            castlemist::world::ground_uv(s, tt, groundRepeats, g1);
+            castlemist::world::ground_uv(s, tt, groundRepeats2 >= 0 ? groundRepeats2 : groundRepeats, g2);
+            o.u1 = g1[0]; o.v1 = g1[1];
+            o.u2 = g2[0]; o.v2 = g2[1];
         }
     return v;
 }

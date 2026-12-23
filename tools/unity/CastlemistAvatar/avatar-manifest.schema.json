@@ -10,6 +10,7 @@
   "properties": {
     "format": { "const": "castlemist-avatar" },
     "manifestVersion": { "const": 1 },
+    "kind": { "const": "model", "description": "Present only in the manifest of a plain model export (not a Character Ripper avatar) whose skeleton is a humanoid: the bones keep their GW2 names ('joints' maps each to itself), units are GW2's, and meshes, materials, physBones and clips are empty." },
     "castlemistCommit": { "type": "string", "description": "The commit the exporting binary was built from (embedded at build time by cmake/BuildCommit.cmake), or 'unknown' when the build had no git or no checkout." },
     "castlemistCommitDirty": { "type": ["boolean", "null"], "description": "True when tracked files differed from that commit at build time; null when unknown. Optional: absent in manifests written before it existed; a reader treats absent as null (unknown)." },
     "frame": {

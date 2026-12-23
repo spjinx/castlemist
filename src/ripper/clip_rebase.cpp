@@ -206,14 +206,54 @@ int parent_of(const std::vector<ModelJoint>& joints, size_t j) {
     return p >= 0 && static_cast<size_t>(p) < joints.size() && static_cast<size_t>(p) != j ? p : -1;
 }
 
-// Every joint's local at `t` (with `pre` first, when given).
+using Sizes = std::vector<std::array<double, 3>>;
+
+bool is_one(const std::array<double, 3>& s) { return s[0] == 1 && s[1] == 1 && s[2] == 1; }
+
+// Every joint's local at `t` (with `pre` first, when given). With `passed` (the size each joint
+// hands to the joints under it, clip_rebase.h) a joint's place on its parent is stretched by
+// what the joints above it pass on, as that stretch looks in the parent's own unit-scale frame.
 std::vector<Mat> locals_at(const std::vector<ModelJoint>& joints, const std::vector<const granny::Track*>& tracks,
-                           const std::vector<Mat>& pre, float t) {
-    std::vector<Mat> local(joints.size());
-    for (size_t j = 0; j < joints.size(); ++j) {
+                           const std::vector<Mat>& pre, const Sizes& passed, float t) {
+    const size_t n = joints.size();
+    std::vector<Mat> local(n);
+    for (size_t j = 0; j < n; ++j) {
         local[j] = to_matrix(sample_local(joints[j], tracks.empty() ? nullptr : tracks[j], t));
         if (!pre.empty() && !is_identity(pre[j])) local[j] = mul(pre[j], local[j]);
     }
+    if (passed.empty()) return local;
+    // stretch[j]: the sized frame of j seen from its unit-scale frame. Sized: passed * local *
+    // parent's sized frame; unit-scale: local * parent's. So stretch = passed * K * stretch[parent]
+    // * K^-1, K the local's linear part. A K with no inverse (a clip's zero scale) keeps `passed`.
+    std::vector<Mat> stretch(n, identity());
+    std::vector<char> state(n, 0);  // as worlds_of
+    auto solve = [&](auto&& self, size_t j) -> void {
+        if (state[j]) return;
+        state[j] = 1;
+        const int p = parent_of(joints, j);
+        bool above = false;
+        if (p >= 0 && state[static_cast<size_t>(p)] != 1) {
+            self(self, static_cast<size_t>(p));
+            const Mat& up = stretch[static_cast<size_t>(p)];
+            if (!is_identity(up)) {
+                above = true;
+                const double at[3] = {local[j][12], local[j][13], local[j][14]};
+                for (size_t c = 0; c < 3; ++c) local[j][12 + c] = at[0] * up[c] + at[1] * up[4 + c] + at[2] * up[8 + c];
+            }
+        }
+        if (above || !is_one(passed[j])) {
+            Mat own = identity();
+            own[0] = passed[j][0], own[5] = passed[j][1], own[10] = passed[j][2];
+            if (above) {
+                Mat k = local[j], k_inv;
+                k[12] = k[13] = k[14] = 0;
+                if (inverse(k, k_inv)) own = mul(mul(mul(own, k), stretch[static_cast<size_t>(p)]), k_inv);
+            }
+            stretch[j] = own;
+        }
+        state[j] = 2;
+    };
+    for (size_t j = 0; j < n; ++j) solve(solve, j);
     return local;
 }
 
@@ -235,8 +275,8 @@ std::vector<Mat> worlds_of(const std::vector<ModelJoint>& joints, const std::vec
 }
 
 std::vector<Mat> worlds_at(const std::vector<ModelJoint>& joints, const std::vector<const granny::Track*>& tracks,
-                           const std::vector<Mat>& pre, float t) {
-    return worlds_of(joints, locals_at(joints, tracks, pre, t));
+                           const std::vector<Mat>& pre, const Sizes& passed, float t) {
+    return worlds_of(joints, locals_at(joints, tracks, pre, passed, t));
 }
 
 // The angle between the two matrices' rotations (rows normalized); pi when exactly one of them
@@ -285,12 +325,23 @@ double position_error(const Mat& a, const Mat& b) {
 }
 
 // A linear curve keyed at `times` (strictly increasing) with `dim` floats per key: sampled at
-// a key it returns that key's values exactly (granny::sample, degree 1).
+// a key it returns that key's values (granny::sample, degree 1).
 granny::Curve linear_curve(const std::vector<float>& times, std::vector<float> controls, int dim) {
     granny::Curve c;
     c.fmt = granny::F_K32fC32f;
     c.degree = 1;
     c.dim = dim;
+    // A channel that holds still (most sizes do) is one key: a clip has hundreds of joints.
+    const size_t d = static_cast<size_t>(dim);
+    bool still = controls.size() >= d;
+    for (size_t i = d; i < controls.size() && still; ++i) still = std::fabs(controls[i] - controls[i % d]) <= 1e-6f;
+    if (still) {
+        controls.resize(d);
+        controls.shrink_to_fit();
+        c.knots = {times.empty() ? 0.0f : times.front()};
+        c.controls = std::move(controls);
+        return c;
+    }
     c.knots = times;
     c.controls = std::move(controls);
     return c;
@@ -299,16 +350,40 @@ granny::Curve linear_curve(const std::vector<float>& times, std::vector<float> c
 } // namespace
 
 std::vector<JointMatrix> clip_world_pose(const ModelPreview& model, size_t clip, float t) {
-    if (clip >= model.animClips.size()) return worlds_at(model.joints, std::vector<const granny::Track*>(model.joints.size()), {}, t);
-    return worlds_at(model.joints, tracks_of(model.joints, model.animClips[clip]), {}, t);
+    if (clip >= model.animClips.size()) return worlds_at(model.joints, std::vector<const granny::Track*>(model.joints.size()), {}, {}, t);
+    return worlds_at(model.joints, tracks_of(model.joints, model.animClips[clip]), {}, {}, t);
 }
 
 ClipRebaseReport rebase_clips(ModelPreview& model, const std::vector<ModelJoint>& authored, const std::vector<Mat>& pre,
-                              int fps) {
+                              int fps, const std::vector<std::array<double, 3>>& passed) {
     ClipRebaseReport rep;
     if (model.animClips.empty() || authored.empty()) return rep;
     const std::vector<Mat> no_pre;
     const std::vector<Mat>& pre_ok = pre.size() == authored.size() ? pre : no_pre;
+    const Sizes no_sizes;
+    const Sizes& passed_ok =
+        passed.size() == authored.size() && !std::all_of(passed.begin(), passed.end(), is_one) ? passed : no_sizes;
+    // Per authored joint: a joint above it passes a size on (its place is stretched), and that
+    // stretch can be uneven (then it turns with every animated joint on the way down).
+    std::vector<char> sized_above(authored.size(), 0), uneven(authored.size(), 0);
+    std::vector<double> even(authored.size(), 1.0);  // while not uneven: the size a joint hands down
+    if (!passed_ok.empty()) {
+        std::vector<char> done(authored.size(), 0);
+        auto solve = [&](auto&& self, size_t a) -> void {
+            if (done[a]) return;
+            done[a] = 1;
+            const std::array<double, 3>& s = passed_ok[a];
+            uneven[a] = s[0] != s[1] || s[1] != s[2];
+            even[a] = s[0];
+            const int p = parent_of(authored, a);
+            if (p < 0) return;
+            self(self, static_cast<size_t>(p));
+            sized_above[a] = sized_above[static_cast<size_t>(p)] || !is_one(passed_ok[static_cast<size_t>(p)]);
+            uneven[a] = uneven[a] || uneven[static_cast<size_t>(p)];
+            even[a] *= even[static_cast<size_t>(p)];
+        };
+        for (size_t a = 0; a < authored.size(); ++a) solve(solve, a);
+    }
     const size_t n = model.joints.size(), na = authored.size();
 
     // Each joint's authored counterpart by name (the first of a name).
@@ -333,6 +408,7 @@ ClipRebaseReport rebase_clips(ModelPreview& model, const std::vector<ModelJoint>
     };
     std::vector<std::vector<long>> up(n), down(n);
     std::vector<char> changed(n, 0);
+    std::vector<double> grow(n, 0);  // not 0: all that changes on a joint is its place, by this factor
     bool any_changed = false;
     for (size_t j = 0; j < n; ++j) {
         if (src[j] < 0) continue;
@@ -341,10 +417,13 @@ ClipRebaseReport rebase_clips(ModelPreview& model, const std::vector<ModelJoint>
         const long b = p >= 0 ? src[static_cast<size_t>(p)] : -1;
         if (p >= 0 && b < 0) continue;  // a parent the clips never knew: left as it is
         const bool same_parent = parent_of(authored, static_cast<size_t>(a)) == b;
-        const bool has_pre = !pre_ok.empty() && !is_identity(pre_ok[static_cast<size_t>(a)]);
+        const bool has_pre = (!pre_ok.empty() && !is_identity(pre_ok[static_cast<size_t>(a)])) || sized_above[static_cast<size_t>(a)];
         if (same_parent && !has_pre) continue;  // its local is the clip's local: the track stays as it is
         changed[j] = 1;
         any_changed = true;
+        if (same_parent && b >= 0 && (pre_ok.empty() || is_identity(pre_ok[static_cast<size_t>(a)])) &&
+            !uneven[static_cast<size_t>(b)])
+            grow[j] = even[static_cast<size_t>(b)];
         const std::vector<long> ca = chain(a), cb = chain(b);
         for (long x : ca) {
             if (std::find(cb.begin(), cb.end(), x) != cb.end()) break;
@@ -385,7 +464,7 @@ ClipRebaseReport rebase_clips(ModelPreview& model, const std::vector<ModelJoint>
     // elsewhere it gets a constant track like any re-keyed joint.
     std::vector<char> needs_static(n, 0);
     {
-        const std::vector<Mat> al = locals_at(authored, {}, pre_ok, 0.0f);
+        const std::vector<Mat> al = locals_at(authored, {}, pre_ok, passed_ok, 0.0f);
         for (size_t j = 0; j < n; ++j) {
             if (!changed[j]) continue;
             bool singular = false;
@@ -400,13 +479,38 @@ ClipRebaseReport rebase_clips(ModelPreview& model, const std::vector<ModelJoint>
     for (granny::Anim& clip : model.animClips) {
         if (!clip.valid || clip.duration <= 0.0f) continue;
         const std::vector<const granny::Track*> atracks = tracks_of(authored, clip);
-        // Joints whose new local moves: a changed relation with an animated joint on its path.
+        // Where the stretch a joint hands down turns in this clip: an uneven stretch from above
+        // and an animated joint to turn it, there or further up.
+        std::vector<char> turning(na, 0);
+        if (!passed_ok.empty()) {
+            std::vector<char> done(na, 0);
+            auto solve = [&](auto&& self, size_t a) -> void {
+                if (done[a]) return;
+                done[a] = 1;
+                const int p = parent_of(authored, a);
+                if (p < 0) return;
+                self(self, static_cast<size_t>(p));
+                turning[a] = turning[static_cast<size_t>(p)] || (uneven[static_cast<size_t>(p)] && atracks[a] != nullptr);
+            };
+            for (size_t a = 0; a < na; ++a) solve(solve, a);
+        }
+        // Joints whose new local moves: a changed relation with an animated joint on its path, or
+        // a place on a parent whose stretch turns.
         std::vector<size_t> bake;
+        std::vector<char> stretched(n, 0);
         for (size_t j = 0; j < n; ++j) {
             if (!changed[j]) continue;
+            if (grow[j] != 0 && !needs_static[j]) {  // the bind has the new place already
+                const granny::Track* t = atracks[static_cast<size_t>(src[j])];
+                stretched[j] = t && !t->pos.controls.empty();
+                continue;
+            }
             bool animated = false;
             for (const std::vector<long>* side : {&up[j], &down[j]})
-                for (long x : *side) animated = animated || atracks[static_cast<size_t>(x)] != nullptr;
+                for (long x : *side) {
+                    const int px = parent_of(authored, static_cast<size_t>(x));
+                    animated = animated || atracks[static_cast<size_t>(x)] != nullptr || (px >= 0 && turning[static_cast<size_t>(px)]);
+                }
             if (animated) bake.push_back(j);
         }
         // The writer emits a clip only when a track names a joint (clip_emits_animation): one that
@@ -414,6 +518,7 @@ ClipRebaseReport rebase_clips(ModelPreview& model, const std::vector<ModelJoint>
         // the contract. One it emits also gets a constant track on every changed joint whose
         // static bind local is not the one the clip wants.
         bool emits = !bake.empty();
+        const bool any_stretched = std::find(stretched.begin(), stretched.end(), 1) != stretched.end();
         for (const granny::Track& t : clip.tracks)
             emits = emits || std::any_of(model.joints.begin(), model.joints.end(), [&](const ModelJoint& j) { return j.name == t.name; });
         if (emits)
@@ -425,6 +530,17 @@ ClipRebaseReport rebase_clips(ModelPreview& model, const std::vector<ModelJoint>
         const granny::Anim original = clip;
         const std::vector<const granny::Track*> otracks = tracks_of(authored, original);
         const std::vector<float> times = exportgltf::animation_sample_times(clip.duration, fps);
+        if (any_stretched) {
+            for (size_t j = 0; j < n; ++j) {
+                if (!stretched[j]) continue;
+                for (granny::Track& t : clip.tracks) {
+                    if (t.name != model.joints[j].name) continue;
+                    for (float& c : t.pos.controls) c = static_cast<float>(c * grow[j]);
+                    ++rep.stretched;
+                }
+            }
+            if (bake.empty()) ++rep.clips;
+        }
 
         if (!bake.empty()) {
             std::vector<float> knots;  // strictly increasing (as the writer's times are)
@@ -432,7 +548,7 @@ ClipRebaseReport rebase_clips(ModelPreview& model, const std::vector<ModelJoint>
                 if (knots.empty() || t > knots.back()) knots.push_back(t);
             std::vector<std::vector<float>> tv(bake.size()), rv(bake.size()), sv(bake.size());
             for (float t : knots) {
-                const std::vector<Mat> al = locals_at(authored, otracks, pre_ok, t);
+                const std::vector<Mat> al = locals_at(authored, otracks, pre_ok, passed_ok, t);
                 for (size_t b = 0; b < bake.size(); ++b) {
                     bool singular = false;
                     const Mat local = rebased_local(bake[b], al, singular);
@@ -482,8 +598,8 @@ ClipRebaseReport rebase_clips(ModelPreview& model, const std::vector<ModelJoint>
         // the clip gives it on the authored skeleton -- origin, rotation, scale, sign and shear.
         const std::vector<const granny::Track*> ftracks = tracks_of(model.joints, clip);
         for (float t : times) {
-            const std::vector<Mat> aw = worlds_at(authored, otracks, pre_ok, t);
-            const std::vector<Mat> fw = worlds_at(model.joints, ftracks, {}, t);
+            const std::vector<Mat> aw = worlds_at(authored, otracks, pre_ok, passed_ok, t);
+            const std::vector<Mat> fw = worlds_at(model.joints, ftracks, {}, {}, t);
             for (size_t j = 0; j < n; ++j) {
                 if (src[j] < 0) continue;
                 const Mat& a = aw[static_cast<size_t>(src[j])];

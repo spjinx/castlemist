@@ -14,6 +14,8 @@
 /// Without both, the Ripper's stop is skipped and the log says so. The tour never
 /// saves a look.
 ///
+/// CASTLEMIST_SHELL_ARMOR_TOUR=<dir> walks the Armor sets window the same way.
+///
 /// The pictures are DWM's copies of the windows (save_window_png), and the log
 /// counts the frames Slint drew on each. When they were first taken (2026-12-18)
 /// that copy was white wherever a GPU renderer had drawn, on the shell's main
@@ -25,6 +27,7 @@
 #include "shell_win32.h"
 
 #include "castlemist/ui/model_surface.h"
+#include "castlemist/ui/shell_armor.h"
 #include "castlemist/ui/shell_character.h"
 #include "castlemist/ui/shell_npc.h"
 
@@ -42,13 +45,14 @@ using castlemist::ui::ModelSurface;
 
 class ToolsTour {
 public:
-    ToolsTour(App& a, std::filesystem::path d) : app(a), dir(std::move(d)) {
+    ToolsTour(App& a, std::filesystem::path d, bool armor) : app(a), dir(std::move(d)) {
         std::error_code ec;
         std::filesystem::create_directories(dir, ec);
         log.open(dir / "tools-tour.txt");
         const char* f = std::getenv("CASTLEMIST_TOOLS_TOUR_NPC");
         if (f && *f) npc_filter = f;
-        build();
+        if (armor) build_armor();
+        else build();
         // Once the index's category tree is on show: the archive and its index are open.
         wait_until([this] { return app.cat && app.cat->indexed && !app.list_busy; }, [this] {
             log << "archive and index open: " << (app.cat && app.cat->indexed ? "yes" : "NO") << "\n";
@@ -97,7 +101,7 @@ private:
         log << "  window " << w << " x " << h << " in a work area of " << (work.right - work.left) << " x "
             << (work.bottom - work.top) << "\n";
     }
-    void shot(HWND top, ModelSurface* surface, const char* name, std::function<void()> then) {
+    void shot(HWND top, ModelSurface* surface, const std::string& name, std::function<void()> then) {
         if (!top) {
             log << "shot " << name << " FAILED (no window)\n";
             return then();
@@ -166,6 +170,152 @@ private:
                 << "\n";
             shot(npc_top(), t->surface(), file, then);
         }, 180000);
+    }
+
+    // ---- the Armor sets window (CASTLEMIST_SHELL_ARMOR_TOUR)
+
+    static long long ms_since(Clock::time_point t) { return std::chrono::duration_cast<milliseconds>(Clock::now() - t).count(); }
+
+    // Runs @p change on the tool, waits for the preview it asks for, logs it and takes a picture.
+    void armor_stop(const char* file, std::function<bool(cm::ArmorTool&)> change, std::function<void()> then) {
+        cm::ArmorTool* t = armor_tool();
+        if (!t) return then();
+        const unsigned before = t->previews_done();
+        const auto started = Clock::now();
+        if (!change(*t)) {
+            log << file << ": NOT found | " << t->status() << "\n";
+            return then();
+        }
+        const long long ui_ms = ms_since(started);
+        wait_until([before] {
+            const cm::ArmorTool* t = armor_tool();
+            return !t || (!t->preview_busy() && t->previews_done() > before);
+        }, [this, file, then, started, ui_ms] {
+            cm::ArmorTool* t = armor_tool();
+            if (!t) return then();
+            log << file << ": UI " << ui_ms << " ms, preview after " << ms_since(started) << " ms: " << t->preview_note()
+                << " | model on show " << (t->surface() && t->surface()->has_model() ? "yes" : "NO") << " | " << t->status() << "\n";
+            for (const cm::ArmorTool::PieceRow& p : t->pieces())
+                log << "    " << p.slot << ": " << p.name << (p.note.empty() ? "" : " (" + p.note + ")") << "\n";
+            shot(armor_top(), t->surface(), file, then);
+        }, 180000);
+    }
+
+    void build_armor() {
+        steps.push_back([this](std::function<void()> then) {
+            log << "Armor sets\n";
+            const auto started = Clock::now();
+            open_armor_window(app.top);
+            wait_until([] { return armor_tool() != nullptr; }, [this, then, started] {
+                fit(armor_top(), 1440, 900);
+                // The first time: the content map is built from the archive.
+                const auto listed = [this, then, started] {
+                    wait_until([] {
+                        const cm::ArmorTool* t = armor_tool();
+                        return !t || t->loaded();
+                    }, [this, then, started] {
+                        cm::ArmorTool* t = armor_tool();
+                        if (!t) return then();
+                        log << "  list after " << ms_since(started) << " ms: " << t->count_text() << " | " << t->status() << "\n";
+                        shot(armor_top(), t->surface(), "armor-list.png", then);
+                    }, 1500000);
+                };
+                if (!armor_tool() || armor_tool()->loaded() || armor_tool()->busy()) return listed();
+                log << "  no content map yet: " << armor_tool()->status() << "\n";
+                shot(armor_top(), armor_tool()->surface(), "armor-no-map.png", listed);
+            }, 20000);
+        });
+        const auto pick = [](cm::ArmorTool& t, const char* name, int weight) {
+            t.set_weight(-1);
+            const int row = t.find_row(name, weight);
+            t.select_set(row, true);
+            t.set_weight(weight);   // brings the picked row into the list on show
+            return row >= 0;
+        };
+        steps.push_back([this, pick](std::function<void()> then) {
+            armor_stop("armor-draconic.png", [pick](cm::ArmorTool& t) { return pick(t, "Draconic", castlemist::armor::Heavy); }, then);
+        });
+        steps.push_back([this](std::function<void()> then) {
+            armor_stop("armor-dyed.png", [this](cm::ArmorTool& t) {
+                t.open_channel(0);
+                if (t.palette().empty()) return false;
+                // A blue and a gold, by name; the last dye of the palette stands in for one that is gone.
+                const auto dye = [&t](const char* name) {
+                    for (const cm::ArmorTool::DyeCell& d : t.palette())
+                        if (d.name == name) return d.id;
+                    return t.palette().back().id;
+                };
+                const uint32_t gold = dye("Gold");
+                t.set_dye(1, gold);
+                // As the user does it: find the name, click the cell.
+                t.set_dye_filter("cobalt");
+                log << "  palette \"cobalt\": " << t.palette().size() << " dyes\n";
+                t.pick_dye(0);
+                t.set_dye_filter("");
+                log << "  palette: " << t.palette().size() << " dyes, picked cell " << t.palette_current() << "\n";
+                return true;
+            }, then);
+        });
+        steps.push_back([this](std::function<void()> then) {
+            armor_stop("armor-piece-off.png", [](cm::ArmorTool& t) {
+                t.open_channel(-1);
+                t.set_piece_on(0, false);
+                return t.pieces()[0].fits;
+            }, then);
+        });
+        steps.push_back([this, pick](std::function<void()> then) {
+            armor_stop("armor-charr.png", [pick](cm::ArmorTool& t) {
+                t.clear_dyes();
+                t.set_race(1);
+                return pick(t, "Magus", castlemist::armor::Light);
+            }, then);
+        });
+        steps.push_back([this](std::function<void()> then) {
+            armor_stop("armor-asura.png", [](cm::ArmorTool& t) {
+                t.set_race(0);
+                t.set_female(true);
+                return true;
+            }, then);
+        });
+        // The search as it is typed, over every group there is.
+        steps.push_back([this](std::function<void()> then) {
+            cm::ArmorTool* t = armor_tool();
+            if (!t) return then();
+            t->set_full_only(false);
+            t->set_weight(-1);
+            log << "search, every set (" << t->count_text() << "):";
+            const std::string text = "sheepskin";
+            for (size_t n = 1; n <= text.size(); ++n) {
+                const auto started = Clock::now();
+                t->set_filter(text.substr(0, n));
+                log << " " << std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - started).count() << " us";
+            }
+            log << " | " << t->count_text() << "\n";
+            armor_stop("armor-search.png", [](cm::ArmorTool& t) {
+                t.select_set(0, true);
+                return t.set_count() > 0;
+            }, then);
+        });
+        for (const auto kind : {cm::ArmorTool::Export::Character, cm::ArmorTool::Export::Pieces, cm::ArmorTool::Export::VRChat})
+            steps.push_back([this, kind](std::function<void()> then) {
+                cm::ArmorTool* t = armor_tool();
+                if (!t) return then();
+                const auto started = Clock::now();
+                t->export_set(kind, kind == cm::ArmorTool::Export::Character ? (dir / "set.glb").wstring() : dir.wstring());
+                wait_until([] {
+                    const cm::ArmorTool* t = armor_tool();
+                    return !t || !t->busy();
+                }, [this, then, started, kind] {
+                    const cm::ArmorTool* t = armor_tool();
+                    if (t) log << "export after " << ms_since(started) << " ms: " << t->status() << "\n";
+                    if (!t || kind != cm::ArmorTool::Export::Character) return then();
+                    shot(armor_top(), armor_tool()->surface(), "armor-export.png", then);
+                }, 600000);
+            });
+        steps.push_back([this](std::function<void()> then) {
+            close_tool_window(armor_top());
+            wait_ms(300, then);
+        });
     }
 
     void build() {
@@ -348,6 +498,31 @@ private:
                 });
             }, 600000);
         });
+        // The face details: every slider as saved, then all at one end and at the other.
+        for (const int percent : {50, 0, 100})
+            steps.push_back([this, percent](std::function<void()> then) {
+                cm::RipperTool* t = ripper_tool();
+                if (!t || !t->has_character()) return then();
+                t->set_look_tab(4);
+                const auto rows = t->face_sliders();
+                size_t dead = 0;
+                for (size_t i = 0; i < rows.size(); ++i) {
+                    dead += !rows[i].note.empty();
+                    t->set_face_slider(static_cast<int>(i), percent, true);
+                }
+                wait_ms(500, [this, then, percent, dead] {
+                    wait_until([] {
+                        const cm::RipperTool* t = ripper_tool();
+                        return !t || (!t->face_busy() && !t->preview_busy());
+                    }, [this, then, percent, dead] {
+                        cm::RipperTool* t = ripper_tool();
+                        if (!t) return then();
+                        log << "  face details at " << percent << " %: " << t->face_sliders().size() << " sliders, " << dead
+                            << " do nothing here\n";
+                        shot(ripper_top(), t->surface(), "ripper-face-" + std::to_string(percent) + ".png", then);
+                    }, 60000);
+                });
+            });
         steps.push_back([this](std::function<void()> then) {
             close_tool_window(ripper_top());
             wait_ms(300, then);
@@ -359,12 +534,15 @@ std::unique_ptr<ToolsTour> g_tour;
 
 } // namespace
 
-void start_tools_tour(App& app, const std::string& dir) {
+static void start_tour(App& app, const std::string& dir, bool armor) {
     // On the next turn: the shell is still starting when the tool windows are installed.
-    slint::invoke_from_event_loop([&app, dir] {
-        if (!g_tour && !app.quitting) g_tour = std::make_unique<ToolsTour>(app, std::filesystem::path(dir));
+    slint::invoke_from_event_loop([&app, dir, armor] {
+        if (!g_tour && !app.quitting) g_tour = std::make_unique<ToolsTour>(app, std::filesystem::path(dir), armor);
     });
 }
+
+void start_tools_tour(App& app, const std::string& dir) { start_tour(app, dir, false); }
+void start_armor_tour(App& app, const std::string& dir) { start_tour(app, dir, true); }
 
 void stop_tools_tour() { g_tour.reset(); }
 

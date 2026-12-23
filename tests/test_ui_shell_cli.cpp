@@ -343,6 +343,15 @@ CM_TEST(shell_cli, output_paths_default_to_a_new_folder) {
     const shell::CliForm world = shell::make_form(*ref::find_command("gw2dat_cli", "world-export"), ctx);
     CHECK_EQ(value_of(world, "out-dir"), root + "world-export-20261218-101500");
     CHECK_EQ(value_of(world, "out"), std::string());
+    // The user's own choice of the group takes the filled-in one out (the program
+    // refuses both): the reference's own example, typed in the command bar.
+    shell::CliForm typed = extract;
+    CHECK_EQ(shell::apply_args(typed, {"--base-id", "477426", "--out-dir", "files"}), std::string());
+    CHECK_EQ(value_of(typed, "out-dir"), std::string("files"));
+    CHECK_EQ(value_of(typed, "out"), std::string());
+    CHECK_EQ(value_of(typed, "base-id"), std::string("477426"));
+    CHECK_EQ(value_of(typed, "file-id"), std::string());
+    CHECK(shell::form_error(typed).empty());
     // A file with a name of its own; an optional output stays empty.
     const shell::CliForm tpl = shell::make_form(*ref::find_command("gw2dat_cli", "gen-template"), ctx);
     CHECK_EQ(value_of(tpl, "out"), root + "gen-template-20261218-101500\\gw2_packfile.json");
@@ -358,7 +367,8 @@ CM_TEST(shell_cli, output_paths_default_to_a_new_folder) {
     // The line of a write command quotes each path once, spaces and all.
     CHECK_EQ(shell::form_command_line(extract),
              std::string("gw2dat_cli extract --dat \"G:\\Games\\Guild Wars 2\\Gw2.dat\" --file-id 1200313 --out "
-                         "\"C:\\Users\\me\\Documents\\Castlemist\\cli output\\extract-20261218-101500\\extract.bin\""));
+                         "\"C:\\Users\\me\\Documents\\Castlemist\\cli output\\extract-20261218-101500\\extract.bin\" "
+                         "--template \"C:\\cm data\\gw2_packfile.json\""));  // extract names the file's type too
     const auto targets = shell::write_targets(extract);
     CHECK_EQ(targets.size(), size_t{1});
     if (!targets.empty()) {
@@ -377,9 +387,10 @@ CM_TEST(shell_cli, typed_arguments_go_through_the_command_table) {
         CHECK_EQ(value_of(form, "base-id"), std::string("77"));
         CHECK_EQ(value_of(form, "dat"), std::string("D:\\other folder\\Gw2.dat"));
         CHECK_FALSE(field(form, "dat")->prefilled);
+        CHECK_EQ(value_of(form, "file-id"), std::string());  // the selection's id gives way to the typed one
         // The argument vector keeps each value whole; nothing is joined into a shell line.
         CHECK_EQ(shell::form_args(form),
-                 (std::vector<std::string>{"lookup", "--dat", "D:\\other folder\\Gw2.dat", "--file-id", "1200313", "--base-id", "77"}));
+                 (std::vector<std::string>{"lookup", "--dat", "D:\\other folder\\Gw2.dat", "--base-id", "77"}));
     }
     {   // Switches, and --help alone.
         shell::CliForm form = shell::make_form(*ref::find_command("gw2dat_cli", "texture"), ctx);

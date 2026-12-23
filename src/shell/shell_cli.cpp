@@ -342,8 +342,7 @@ void CliController::wire() {
         cm::CliField& field = form_.fields[i];
         std::string value = str(text);
         if (field.value == value) return;
-        field.value = std::move(value);
-        field.prefilled = false;
+        cm::set_field(form_, field, std::move(value));
         refresh_form(true);
     });
     g_.on_field_toggled([this](int i) {

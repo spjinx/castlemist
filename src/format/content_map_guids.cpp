@@ -9,11 +9,20 @@
 
 #include <algorithm>
 #include <cstring>
+#include <span>
 
 namespace castlemist::format {
 namespace {
 
 constexpr size_t kHeadBytes = 512;      ///< kept per map object until the GUID offset is known
+
+constexpr size_t kTypeOffset = 44, kNameTextOffset = 360;   // map_names.h says how both were checked
+
+uint32_t u32_at(std::span<const uint8_t> b, size_t at, uint32_t absent) {
+    uint32_t v = absent;
+    if (b.size() >= at + 4) std::memcpy(&v, b.data() + at, 4);
+    return v;
+}
 
 std::string utf8(const std::wstring& w) {
     if (w.empty()) return {};
@@ -46,6 +55,8 @@ void ContentMapDirectory::add_pack(const std::vector<uint8_t>& bytes) {
         p.ref.uid = o.unique_id();
         p.ref.data_id = o.data_id();
         p.ref.codename = utf8(f.codename);
+        p.ref.type = u32_at(o.bytes, kTypeOffset, 0xff);
+        p.ref.name_text = u32_at(o.bytes, kNameTextOffset, 0);
         pending_.push_back(std::move(p));
     }
 }

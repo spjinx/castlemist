@@ -197,6 +197,36 @@ const CompositeRace* Composite::race(std::string_view name) const {
     return nullptr;
 }
 
+namespace {
+
+// A name 5-bit packed the way Composite tokens are (a = 1 ... z = 26, first letter lowest, 12 letters at most).
+uint64_t pack_name(std::string_view name) {
+    uint64_t t = 0;
+    for (size_t i = 0; i < name.size() && i < 12; ++i) {
+        const char c = static_cast<char>(name[i] >= 'A' && name[i] <= 'Z' ? name[i] + 32 : name[i]);
+        if (c < 'a' || c > 'z') return 0;
+        t |= static_cast<uint64_t>(c - 'a' + 1) << (5 * i);
+    }
+    return t;
+}
+
+} // namespace
+
+const CompositeRace* Composite::shared_race(const CompositeRace& of) const {
+    const uint64_t name = of.variant_ref_race & ((uint64_t{1} << 60) - 1);   // the top nibble is a variant digit
+    if (!name) return nullptr;
+    for (const CompositeRace& r : races)
+        if (pack_name(r.name) == name) return &r == &of ? nullptr : &r;
+    return nullptr;
+}
+
+const CompositeFileData* Composite::piece(const CompositeRace& race, uint64_t token) const {
+    if (const auto it = race.file_data.find(token); it != race.file_data.end()) return &it->second;
+    if (const CompositeRace* shared = shared_race(race))
+        if (const auto it = shared->file_data.find(token); it != shared->file_data.end()) return &it->second;
+    return nullptr;
+}
+
 std::optional<Composite> parse_composite(std::span<const uint8_t> d, std::string* error) {
     if (error) error->clear();
     if (d.size() < kRoot || std::memcmp(d.data(), "PF", 2) != 0 || !(d[2] & 4) ||

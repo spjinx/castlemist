@@ -313,3 +313,129 @@ CM_TEST(audio, unload_drops_the_clip_that_stop_keeps) {
     CHECK_FALSE(castlemist::snd::seek(0.0));
     CHECK_FALSE(castlemist::snd::is_playing());
 }
+
+// ---- 2026-12-22: the shape of a script sound in the preview ----
+
+namespace {
+castlemist::snd::Pcm count_up(size_t frames, unsigned channels = 1, unsigned rate = 100) {
+    castlemist::snd::Pcm p;
+    p.channels = channels;
+    p.sampleRate = rate;
+    for (size_t f = 0; f < frames; ++f)
+        for (unsigned c = 0; c < channels; ++c) p.samples.push_back(static_cast<int16_t>(f + 1));
+    return p;
+}
+} // namespace
+
+CM_TEST(audio, a_start_offset_drops_the_head_of_the_clip) {
+    castlemist::snd::Pcm p = count_up(100, 2);
+    castlemist::snd::trim_start(p, 0.25);   // 25 frames of 100 Hz
+    CHECK_EQ(p.samples.size(), size_t(150));
+    CHECK_EQ(p.samples[0], int16_t(26));
+    CHECK_EQ(p.samples[1], int16_t(26));
+    // Nothing, a negative or a NaN offset: the clip as it is.
+    for (double s : {0.0, -1.0, std::nan("")}) {
+        castlemist::snd::Pcm q = count_up(100);
+        castlemist::snd::trim_start(q, s);
+        CHECK_EQ(q.samples.size(), size_t(100));
+    }
+}
+
+// A loop's start offset may be any place in it; one past the end goes around.
+CM_TEST(audio, a_start_offset_past_the_end_wraps_and_never_empties_the_clip) {
+    castlemist::snd::Pcm p = count_up(100);
+    castlemist::snd::trim_start(p, 1.3);   // 130 frames into a clip of 100: frame 30
+    CHECK_EQ(p.samples.size(), size_t(70));
+    CHECK_EQ(p.samples[0], int16_t(31));
+    castlemist::snd::Pcm whole = count_up(100);
+    castlemist::snd::trim_start(whole, 1.0);   // exactly its length: from the top
+    CHECK_EQ(whole.samples.size(), size_t(100));
+    castlemist::snd::Pcm huge = count_up(100);
+    castlemist::snd::trim_start(huge, 1e300);
+    CHECK(!huge.samples.empty());
+    castlemist::snd::Pcm one = count_up(1);
+    castlemist::snd::trim_start(one, 5.0);
+    CHECK_EQ(one.samples.size(), size_t(1));
+    castlemist::snd::Pcm none;
+    castlemist::snd::trim_start(none, 1.0);   // no format: left alone
+    CHECK(none.samples.empty());
+}
+
+CM_TEST(audio, a_loop_repeats_the_clip_within_the_ceiling) {
+    castlemist::snd::Pcm p = count_up(10, 2);
+    CHECK_EQ(castlemist::snd::repeat(p, 3), 3u);
+    CHECK_EQ(p.samples.size(), size_t(60));
+    CHECK_EQ(p.samples[20], int16_t(1));    // the second pass starts with the first frame
+    CHECK_EQ(p.samples[59], int16_t(10));
+    castlemist::snd::Pcm once = count_up(10);
+    CHECK_EQ(castlemist::snd::repeat(once, 1), 1u);
+    CHECK_EQ(castlemist::snd::repeat(once, 0), 1u);
+    CHECK_EQ(once.samples.size(), size_t(10));
+    // Four passes asked, room for two and a half: two whole ones.
+    castlemist::snd::Pcm tight = count_up(10);
+    CHECK_EQ(castlemist::snd::repeat(tight, 4, 25), 2u);
+    CHECK_EQ(tight.samples.size(), size_t(20));
+    // A ceiling below one pass still leaves the clip.
+    castlemist::snd::Pcm small = count_up(10);
+    CHECK_EQ(castlemist::snd::repeat(small, 4, 3), 1u);
+    CHECK_EQ(small.samples.size(), size_t(10));
+    castlemist::snd::Pcm none;
+    CHECK_EQ(castlemist::snd::repeat(none, 4), 0u);
+}
+
+CM_TEST(audio, fades_ramp_the_ends_and_leave_the_middle) {
+    castlemist::snd::Pcm p;
+    p.channels = 1;
+    p.sampleRate = 100;
+    p.samples.assign(100, 1000);
+    castlemist::snd::apply_fades(p, 0.1, 0.2);   // 10 frames in, 20 out
+    CHECK_EQ(p.samples[0], int16_t(0));
+    CHECK_EQ(p.samples[5], int16_t(500));
+    CHECK_EQ(p.samples[10], int16_t(1000));
+    CHECK_EQ(p.samples[50], int16_t(1000));
+    CHECK_EQ(p.samples[79], int16_t(1000));
+    CHECK_EQ(p.samples[89], int16_t(500));
+    CHECK_EQ(p.samples[99], int16_t(0));
+    // No fade asked: untouched.
+    castlemist::snd::Pcm same;
+    same.channels = 1;
+    same.sampleRate = 100;
+    same.samples.assign(100, 1000);
+    castlemist::snd::apply_fades(same, 0.0, std::nan(""));
+    CHECK(std::all_of(same.samples.begin(), same.samples.end(), [](int16_t v) { return v == 1000; }));
+}
+
+// Fades longer than the clip are held to half of it each, so they never cross.
+CM_TEST(audio, fades_longer_than_the_clip_meet_in_the_middle) {
+    castlemist::snd::Pcm p;
+    p.channels = 2;
+    p.sampleRate = 100;
+    p.samples.assign(40, 1000);   // 20 frames
+    castlemist::snd::apply_fades(p, 60.0, 1e300);
+    CHECK_EQ(p.samples[0], int16_t(0));
+    CHECK_EQ(p.samples[39], int16_t(0));
+    CHECK(p.samples[18] > 0 && p.samples[18] < 1000);
+    CHECK_EQ(p.samples.size(), size_t(40));
+}
+
+// Voices sound beside each other, at most kMaxVoices of them, and leave the player's clip alone.
+CM_TEST(audio_voices, play_side_by_side_and_stop) {
+    namespace s = castlemist::snd;
+    const auto silence = [] {
+        s::Pcm p;
+        p.channels = 1;
+        p.sampleRate = 44100;
+        p.samples.assign(44100, 0);   // a second
+        return p;
+    };
+    CHECK(!s::play_voice(s::Pcm{}));
+    CHECK_EQ(s::voices_playing(), size_t{0});
+    if (!s::play_voice(silence())) return;   // no sound device here
+    CHECK(s::play_voice(silence()));
+    CHECK_EQ(s::voices_playing(), size_t{2});
+    CHECK(!s::is_playing());
+    for (int i = 0; i < 12; ++i) CHECK(s::play_voice(silence()));
+    CHECK_EQ(s::voices_playing(), s::kMaxVoices);
+    s::stop_voices();
+    CHECK_EQ(s::voices_playing(), size_t{0});
+}

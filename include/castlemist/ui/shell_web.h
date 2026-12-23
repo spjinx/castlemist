@@ -121,7 +121,7 @@ constexpr uint32_t kMaxWebImageDimension = 8192;
 /// decoding when either dimension exceeds kMaxWebImageDimension or its size is unknown.
 bool web_decode_image(const uint8_t* d, size_t n, ImagePixels& out, std::string& why);
 
-/// The text viewer's language for a resource of @p kind.
+/// The text viewer's language for a resource of @p kind; Plain when it is not text.
 TextLang pak_text_lang(castlemist::format::web::PakKind kind);
 
 /// A font drawn as a sample sheet: the family, then the alphabet and a pangram at
@@ -131,6 +131,9 @@ TextLang pak_text_lang(castlemist::format::web::PakKind kind);
 /// process for the drawing and removed after. False, with @p why, when it does not
 /// load. Any thread.
 bool font_sample_sheet(const uint8_t* d, size_t n, int width, ImagePixels& out, std::string& family, std::string& why);
+/// A WOFF or WOFF2 font unpacked to its sfnt (TrueType or OpenType) by DirectWrite,
+/// after the same length checks the sheet makes. Any thread.
+bool web_font_sfnt(const uint8_t* d, size_t n, std::vector<uint8_t>& sfnt, std::string& why);
 /// The family and subfamily names of an sfnt font (the 'name' table, Windows Unicode
 /// records first); empty when it has none.
 std::string sfnt_family(const uint8_t* d, size_t n, std::string* subfamily = nullptr);

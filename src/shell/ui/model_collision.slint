@@ -1,0 +1,133 @@
+// The bar over a model's collision file (hvkC, view kind 67). The 3D picture itself is
+// the classic model surface under it: the entry arrives as a model whose meshes are the
+// collision parts (castlemist/ui/shell_model_collision.h), so orbit and zoom are the
+// model viewer's own.
+//
+// Nothing here opens over the native surface (it would be hidden): the state list is a
+// native popup menu (state-open), as the model toolbar's choices are.
+
+import { Theme } from "theme.slint";
+import { TextButton } from "widgets.slint";
+import { ToolButton, ToolSep, ChoiceButton, VGlyph } from "viewer.slint";
+
+export global ModelCollisionView {
+    in property <string> summary;        // "6 parts · 143,224 triangles · 3 states"
+    in property <string> state-text;     // the picked row of the state list
+    in property <bool> has-states;       // the file lists states to pick from
+    in property <bool> has-blockers;
+    in property <bool> blockers;
+    in property <bool> wireframe;
+    in property <bool> has-model;        // a model is known to use this file
+    in property <bool> model-on;
+    in property <bool> model-loading;
+    in property <string> model-note;     // the model's name, "Loading...", or why there is none
+    in property <bool> model-problem;    // it could not be read, or there is none
+    in property <string> note;           // the line under the bar: the colours, or "no shapes"
+    callback state-open(length, length);
+    callback toggle-blockers();
+    callback toggle-wireframe();
+    callback toggle-model();
+    callback open-model();
+    callback reset-view();
+}
+
+export component ModelCollisionBar inherits Rectangle {
+    // Narrow: glyphs for the last two buttons, and what the model is doing moves to the second row.
+    in property <bool> compact;
+    property <bool> model-row: root.compact && (ModelCollisionView.model-on || ModelCollisionView.model-loading || ModelCollisionView.model-problem);
+    height: 64px;
+    min-width: 0px;
+    clip: true;
+    background: Theme.panel;
+    Rectangle { y: parent.height - 1px; height: 1px; background: Theme.hairline; }
+    VerticalLayout {
+        // Placed by hand: the state list's width reads the bar's, which must not depend on this.
+        x: 0px;
+        y: 0px;
+        width: root.width;
+        height: root.height;
+        HorizontalLayout {
+            height: 40px;
+            padding-left: 10px;
+            padding-right: 10px;
+            padding-top: 6px;
+            padding-bottom: 6px;
+            spacing: 2px;
+            ChoiceButton {
+                width: root.compact ? clamp(root.width - 340px, 90px, 260px) : 260px;
+                text: ModelCollisionView.state-text;
+                enabled: ModelCollisionView.has-states;
+                tip: "Collision state: which parts are in use";
+                open(x, y) => { ModelCollisionView.state-open(x, y); }
+            }
+            ToolSep { }
+            ToolButton {
+                text: "Blockers";
+                tip: "Show the blockers (red lines)";
+                visible: ModelCollisionView.has-blockers;
+                width: self.visible ? self.preferred-width : 0;
+                checked: ModelCollisionView.blockers;
+                clicked => { ModelCollisionView.toggle-blockers(); }
+            }
+            ToolButton {
+                text: "Model";
+                tip: ModelCollisionView.has-model ? "Show the model that uses this collision (grey)" : ModelCollisionView.model-note;
+                enabled: ModelCollisionView.has-model;
+                checked: ModelCollisionView.model-on;
+                clicked => { ModelCollisionView.toggle-model(); }
+            }
+            ToolButton {
+                text: "Wireframe";
+                tip: "Draw the triangles as lines";
+                checked: ModelCollisionView.wireframe;
+                clicked => { ModelCollisionView.toggle-wireframe(); }
+            }
+            ToolSep { }
+            Text {
+                horizontal-stretch: 1;
+                min-width: 0px;
+                text: root.compact ? "" : ModelCollisionView.model-note;
+                color: ModelCollisionView.has-model && !ModelCollisionView.model-loading ? Theme.text : Theme.muted;
+                font-size: Theme.small;
+                vertical-alignment: center;
+                overflow: elide;
+            }
+            if ModelCollisionView.has-model && root.compact : ToolButton {
+                glyph: VGlyph.open;
+                tip: "Open model";
+                clicked => { ModelCollisionView.open-model(); }
+            }
+            if ModelCollisionView.has-model && !root.compact : TextButton {
+                text: "Open model";
+                clicked(x, y) => { ModelCollisionView.open-model(); }
+            }
+            ToolButton {
+                glyph: VGlyph.reset;
+                text: root.compact ? "" : "Reset view";
+                tip: "Reset the camera (double-click the view does the same)";
+                clicked => { ModelCollisionView.reset-view(); }
+            }
+        }
+        HorizontalLayout {
+            padding-left: 14px;
+            padding-right: 14px;
+            padding-bottom: 6px;
+            spacing: 14px;
+            if !root.model-row : Text {
+                text: ModelCollisionView.summary;
+                color: Theme.accent;
+                font-size: Theme.small;
+                vertical-alignment: center;
+            }
+            Text {
+                horizontal-stretch: 1;
+                min-width: 0px;
+                text: root.model-row ? ModelCollisionView.model-note : ModelCollisionView.note;
+                color: Theme.muted;
+                font-size: Theme.small;
+                vertical-alignment: center;
+                overflow: elide;
+            }
+        }
+    }
+}

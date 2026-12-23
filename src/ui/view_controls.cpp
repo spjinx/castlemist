@@ -2,6 +2,8 @@
 /// @brief Toolbar commands: zoom, fit, render mode, gizmo mode, LOD selectors.
 
 #include "detail/app_state.h"
+
+#include "castlemist/render/model_view.h"
 #include "detail/submesh_names.h"
 
 #include "castlemist/core/text.h"
@@ -103,16 +105,25 @@ void set_model_mode(castlemist::render::RenderMode mode) {
         relayout();
     }
     castlemist::render::set_mode(mode);
+    update_cutoff_state();
+    update_light_state();
     sync_anim_timer();   // Shader mode may show a scrolling material
     update_anim_seek_ui(false);
     InvalidateRect(g_app->hwnd_model, nullptr, FALSE);
 }
 
+bool view_moves_by_itself() {
+    if (model_sounds_need_the_clock()) return true;
+    return g_app->bgfx_view_active ? castlemist::gw2bgfxview::moves_by_itself() : castlemist::render::moves_by_itself();
+}
+
 void sync_anim_timer() {
     if (g_app == nullptr || g_app->hwnd_main == nullptr) return;
-    namespace r = castlemist::render;
-    const bool moving = r::is_playing() || r::cloth_enabled() || (r::has_effects() && r::show_effects()) ||
-                        r::has_scrolling_materials();
+    follow_model_sounds();
+    // Only the surface on screen counts: the other paints nothing.
+    const bool moving = view_moves_by_itself();
+    if (moving == g_app->anim_timer_on) return;   // SetTimer again would start its 16 ms over
+    g_app->anim_timer_on = moving;
     if (moving) SetTimer(g_app->hwnd_main, TIMER_ANIM, 16, nullptr);   // ~60 fps
     else KillTimer(g_app->hwnd_main, TIMER_ANIM);
 }
@@ -147,6 +158,8 @@ void carry_anim_to_bgfx() {
     gv::set_animation(clip);   // -1 when this view could not decode that clip
     if (clip >= 0 && gv::current_animation() == clip) gv::set_anim_time(r::anim_time());
     gv::set_playing(r::is_playing());
+    gv::set_playback_speed(r::playback_speed());
+    shell::carry_parts_to_game_view();
 }
 
 void carry_anim_from_bgfx() {
@@ -158,6 +171,12 @@ void carry_anim_from_bgfx() {
     r::set_playing(gv::is_playing());   // re-anchors the clock: hidden, it was not ticking
 }
 
+void home_main_view() {
+    RECT rc{};
+    if (g_app == nullptr || !GetClientRect(g_app->hwnd_model, &rc) || rc.right <= 0 || rc.bottom <= 0) rc = {0, 0, 4, 3};
+    castlemist::render::home_view(static_cast<float>(rc.right) / static_cast<float>(rc.bottom));
+}
+
 void reset_model_view() {
     // Reset whichever surface is actually on screen.
     if (g_app != nullptr && g_app->bgfx_view_active) {
@@ -165,7 +184,7 @@ void reset_model_view() {
         InvalidateRect(g_app->hwnd_model_bgfx, nullptr, FALSE);
         return;
     }
-    castlemist::render::reset_view();
+    home_main_view();
     InvalidateRect(g_app->hwnd_model, nullptr, FALSE);
 }
 
@@ -289,6 +308,61 @@ void update_lod_control_state() {
     if (g_app->hwnd_lod_side) EnableWindow(g_app->hwnd_lod_side, st.sideBySide ? TRUE : FALSE);
     // The colour-by view is the reconstruction renderer's; Game 1:1 draws with its own.
     if (g_app->hwnd_color_by) EnableWindow(g_app->hwnd_color_by, g_app->bgfx_view_active ? FALSE : TRUE);
+    update_cutoff_state();
+    update_light_state();
+}
+
+void apply_rig_turn() {
+    const float turn = static_cast<float>(SendMessageW(g_app->hwnd_rig_turn, TBM_GETPOS, 0, 0) - 180);
+    const float height = static_cast<float>(SendMessageW(g_app->hwnd_rig_height, TBM_GETPOS, 0, 0) - 90);
+    castlemist::render::set_rig_turn(turn, height);
+    castlemist::gw2bgfxview::set_rig_turn(turn, height);
+    update_light_state();
+    InvalidateRect(g_app->hwnd_model, nullptr, FALSE);
+    if (g_app->hwnd_model_bgfx) InvalidateRect(g_app->hwnd_model_bgfx, nullptr, FALSE);
+}
+
+void update_light_state() {
+    namespace r = castlemist::render;
+    if (g_app == nullptr || g_app->hwnd_rig_turn == nullptr) return;
+    // Game 1:1 has the game's rig and nothing else; the other views have all of these but its turn.
+    const bool game = g_app->bgfx_view_active;
+    const bool shader = !game && g_app->model_mode == r::RenderMode::GameShader;
+    for (HWND h : {g_app->hwnd_light_toggle, g_app->hwnd_light_slider, g_app->hwnd_light_gw2rig, g_app->hwnd_light_follow})
+        EnableWindow(h, game ? FALSE : TRUE);
+    EnableWindow(g_app->hwnd_light_angle, !game && r::light_follow() ? TRUE : FALSE);
+    const bool rig = game || (shader && r::preview_rig() && !r::light_follow());
+    EnableWindow(g_app->hwnd_rig_turn, rig ? TRUE : FALSE);
+    EnableWindow(g_app->hwnd_rig_height, rig ? TRUE : FALSE);
+    const bool turned = SendMessageW(g_app->hwnd_rig_turn, TBM_GETPOS, 0, 0) != 180 ||
+                        SendMessageW(g_app->hwnd_rig_height, TBM_GETPOS, 0, 0) != 90;
+    EnableWindow(g_app->hwnd_rig_reset, rig && turned ? TRUE : FALSE);
+}
+
+void update_cutoff_state() {
+    namespace r = castlemist::render;
+    if (g_app == nullptr || g_app->hwnd_alpha_cutoff == nullptr) return;
+    const bool shader = !g_app->bgfx_view_active && g_app->model_mode == r::RenderMode::GameShader;
+    const bool on = shader && r::alpha_cutoff_state() == r::CutoffState::Ok;
+    const bool own = r::alpha_cutoff() < 0.0f;
+    EnableWindow(g_app->hwnd_alpha_cutoff, on ? TRUE : FALSE);
+    EnableWindow(g_app->hwnd_alpha_cutoff_reset, on && !own ? TRUE : FALSE);
+    SendMessageW(g_app->hwnd_alpha_cutoff, TBM_SETPOS, TRUE,
+                 std::lround((own ? r::alpha_cutoff_own() : r::alpha_cutoff()) * 100.0f));
+}
+
+void update_game_view_state() {
+    if (g_app == nullptr || g_app->hwnd_mode_gw2bgfx == nullptr) return;
+    const bool content = g_app->has_loaded_entry && g_app->current_entry().kind == PreviewKind::Content;
+    const ModelPreview* model = nullptr;
+    if (g_app->has_loaded_entry && g_app->current_entry().kind == PreviewKind::Model) model = g_app->current_entry().model.get();
+    else if (content && g_app->content_sub_loaded && g_app->content_sub.kind == PreviewKind::Model) model = g_app->content_sub.model.get();
+    const bool in_archive = content || g_app->anim_host_base != 0 ||
+                            g_app->current_mft_index < g_app->data_gw2.mft_data_list.size();
+    g_app->game_view_note = model ? game_view_reason(!model->meshes.empty(), in_archive, g_app->game_view_error) : L"";
+    const bool ok = g_app->game_view_note.empty();
+    EnableWindow(g_app->hwnd_mode_gw2bgfx, ok ? TRUE : FALSE);
+    if (!ok && g_app->bgfx_view_active) set_model_mode(g_app->model_mode);
 }
 
 // Rebuild the submesh selector for a freshly loaded model.

@@ -16,6 +16,9 @@ import { ControlItem, Ctl, VGlyph, ToolButton, ToolSep, ChoiceButton } from "vie
 
 export struct AnimClipItem {
     name: string,
+    heading: bool,      // a stance's heading: its name, and in `length` how many clips
+    direction: string,  // "Forward", "Left", ...; "" = none in its name
+    speed: string,      // "5.3 m/s", "" when the file stores none
     length: string,     // "1.53 s", "" when the file does not say
     facts: string,      // "46 frames · 149 bones · streamed · 3 events"
     tip: string,
@@ -42,7 +45,8 @@ export struct AnimNodeItem {
     text: string,
     detail: string,
     depth: int,
-    kind: int,          // ui::shell::AnimNodeKind: 0 machine, 1 state, 2 action, 3 transition, 4 note, 5 sequence, 6 variant
+    kind: int,          // ui::shell::AnimNodeKind: 0 machine, 1 state, 2 action, 3 transition, 4 note, 5 sequence, 6 variant,
+                        // 7 a blend tree group, 8 its clip
     expandable: bool,
     expanded: bool,
     playable: bool,
@@ -50,7 +54,8 @@ export struct AnimNodeItem {
 }
 
 export global AnimView {
-    // What is open: 1 an animation file, 2 the graph.
+    // What is open: 1 an animation file, 2 the graph, 3 a model with clips of its own
+    // (the classic strip under the view plays those: no model to pick, no timeline).
     in property <int> kind;
     in property <string> summary;
     in property <string> status;
@@ -60,7 +65,6 @@ export global AnimView {
 
     // The model the clips play on.
     in property <bool> has-host;
-    in property <bool> host-self;           // the entry's own rig: Game 1:1 can show it too
     in property <string> host-label;
     in property <string> fit-label;
     in property <bool> fit-poor;
@@ -78,7 +82,11 @@ export global AnimView {
 
     // The graph.
     in property <[AnimNodeItem]> nodes;
-    in property <int> graph-mode;           // 0 machines, 1 sequences
+    in property <int> graph-mode;           // 0 machines, 1 sequences, 2 the proposed blend tree
+    in property <int> clip-mode;            // 0 the clips, 1 the proposed blend tree
+    in property <bool> tree-on;             // `nodes` is the blend tree
+    in property <bool> tree-busy;
+    in property <string> tree-summary;
     in-out property <string> graph-filter;
     in-out property <int> current-node: -1;
     in-out property <length> graph-scroll-y;
@@ -101,6 +109,7 @@ export global AnimView {
     callback node-clicked(int);
     callback node-toggled(int);
     callback graph-mode-selected(int);
+    callback clip-mode-selected(int);
     callback graph-filter-edited(string);
     callback host-open(length, length);
     callback stance-open(length, length);
@@ -199,8 +208,7 @@ component Segments inherits Rectangle {
 // ----------------------------------------------------------------- toolbar --
 
 // The model toolbar for a clip's host: the display modes, grid, skeleton and the
-// camera reset. "Game 1:1" loads an entry by its own archive row, so it is offered
-// only when the model on show is the entry's own rig.
+// camera reset.
 export component AnimToolbar inherits Rectangle {
     in property <[ControlItem]> controls;
     in property <bool> compact;
@@ -224,7 +232,7 @@ export component AnimToolbar inherits Rectangle {
             modes := HorizontalLayout {
                 padding: 0;
                 for id in [Ctl.mode-full, Ctl.mode-plain, Ctl.mode-wire, Ctl.mode-shader, Ctl.mode-game] : ToolButton {
-                    visible: root.controls[id].applies && (id != Ctl.mode-game || AnimView.host-self);
+                    visible: root.controls[id].applies;
                     width: self.visible ? self.preferred-width : 0;
                     text: root.controls[id].label;
                     checked: root.controls[id].checked;
@@ -238,21 +246,32 @@ export component AnimToolbar inherits Rectangle {
         ToolButton {
             glyph: VGlyph.grid;
             text: root.compact ? "" : "Grid";
-            tip: "Grid";
+            tip: root.controls[Ctl.mode-game].checked ? "Grid: not in Game 1:1" : "Grid";
             visible: root.controls[Ctl.grid].applies;
             checked: root.controls[Ctl.grid].checked;
+            enabled: root.controls[Ctl.grid].enabled;
             clicked => { root.click(Ctl.grid); }
         }
         ToolButton {
             glyph: VGlyph.skeleton;
             text: root.compact ? "" : "Skeleton";
-            tip: "Skeleton";
+            tip: root.controls[Ctl.mode-game].checked ? "Skeleton: not in Game 1:1" : "Skeleton";
             visible: root.controls[Ctl.skeleton].applies;
             checked: root.controls[Ctl.skeleton].checked;
             enabled: root.controls[Ctl.skeleton].enabled;
             clicked => { root.click(Ctl.skeleton); }
         }
-        Rectangle { horizontal-stretch: 1; }
+        // Why "Game 1:1" is greyed out, or just the space before the camera reset.
+        Text {
+            horizontal-stretch: 1;
+            min-width: 0px;
+            text: root.controls[Ctl.mode-game].applies ? root.controls[Ctl.mode-game].text : "";
+            color: Theme.muted;
+            font-size: Theme.small;
+            horizontal-alignment: right;
+            vertical-alignment: center;
+            overflow: elide;
+        }
         ToolButton {
             glyph: VGlyph.reset;
             text: root.compact ? "" : "Reset view";
@@ -530,10 +549,18 @@ export component AnimCard inherits Rectangle {
 
 component ClipList inherits Rectangle {
     property <length> row-h: 42px;
+    // No room for the columns: direction and speed go on the second line.
+    property <bool> narrow: root.width < 300px;
     property <int> page: max(1, floor(list.visible-height / root.row-h) - 1);
+    // Two headings never stand together, so one step is enough.
+    pure function clip-at(row: int, down: bool) -> int {
+        if !AnimView.clips[row].heading { return row; }
+        return down || row == 0 ? min(row + 1, AnimView.clips.length - 1) : row - 1;
+    }
     function move-to(row: int) {
         if AnimView.clips.length == 0 { return; }
-        AnimView.current-clip = clamp(row, 0, AnimView.clips.length - 1);
+        // A heading is passed over the way the move goes, at the top the other way.
+        AnimView.current-clip = root.clip-at(clamp(row, 0, AnimView.clips.length - 1), row >= AnimView.current-clip);
         if AnimView.current-clip * root.row-h < -list.content-y {
             list.content-y = -AnimView.current-clip * root.row-h;
         } else if (AnimView.current-clip + 1) * root.row-h > -list.content-y + list.visible-height {
@@ -559,13 +586,14 @@ component ClipList inherits Rectangle {
             accessible-label: "Clips";
             for clip[i] in AnimView.clips : Rectangle {
                 height: root.row-h;
-                background: i == AnimView.current-clip ? Theme.selected : touch.has-hover ? Theme.hover : transparent;
+                background: i == AnimView.current-clip ? Theme.selected : touch.has-hover && !clip.heading ? Theme.hover : transparent;
                 accessible-role: list-item;
-                accessible-label: clip.name + ", " + clip.length + ", " + clip.facts + ". " + clip.tip;
+                accessible-label: clip.name + ", " + clip.direction + ", " + clip.speed + ", " + clip.length + ", " + clip.facts + ". " + clip.tip;
                 accessible-item-selected: i == AnimView.current-clip;
                 accessible-item-index: i;
                 accessible-action-default => { touch.clicked(); }
                 touch := TouchArea {
+                    enabled: !clip.heading;
                     clicked => {
                         keys.focus();
                         AnimView.current-clip = i;
@@ -577,7 +605,17 @@ component ClipList inherits Rectangle {
                     width: 2px;
                     background: i == AnimView.current-clip ? Theme.accent : transparent;
                 }
-                VerticalLayout {
+                if clip.heading : HorizontalLayout {
+                    padding-left: 12px;
+                    padding-right: 14px;
+                    padding-top: 16px;
+                    padding-bottom: 4px;
+                    spacing: 8px;
+                    Text { horizontal-stretch: 1; text: clip.name; color: Theme.text; font-size: Theme.body; font-weight: 600; vertical-alignment: center; overflow: elide; }
+                    Text { text: clip.length; color: Theme.muted; font-size: 11px; vertical-alignment: center; }
+                }
+                if clip.heading : Rectangle { y: parent.height - 1px; height: 1px; background: Theme.hairline; }
+                if !clip.heading : VerticalLayout {
                     padding-left: 12px;
                     padding-right: 14px;
                     padding-top: 5px;
@@ -593,7 +631,25 @@ component ClipList inherits Rectangle {
                             vertical-alignment: center;
                             overflow: elide;
                         }
+                        if !root.narrow : Text {
+                            width: 78px;  // "Backward right"
+                            text: clip.direction;
+                            color: Theme.muted;
+                            font-size: 11px;
+                            vertical-alignment: center;
+                            overflow: elide;
+                        }
+                        if !root.narrow : Text {
+                            width: 54px;
+                            text: clip.speed;
+                            color: Theme.muted;
+                            font-size: 11px;
+                            horizontal-alignment: right;
+                            vertical-alignment: center;
+                        }
                         Text {
+                            width: 50px;
+                            horizontal-alignment: right;
                             text: clip.length;
                             color: i == AnimView.current-clip ? Theme.accent : Theme.muted;
                             font-size: Theme.small;
@@ -602,7 +658,7 @@ component ClipList inherits Rectangle {
                         }
                     }
                     Text {
-                        text: clip.facts;
+                        text: (root.narrow && clip.direction != "" ? clip.direction + "  " : "") + (root.narrow && clip.speed != "" ? clip.speed + "  " : "") + clip.facts;
                         color: Theme.muted;
                         font-size: 11px;
                         vertical-alignment: center;
@@ -636,7 +692,7 @@ component GraphTree inherits Rectangle {
     list := ListView {
         vertical-scrollbar-policy: always-off;
         horizontal-scrollbar-policy: always-off;
-        accessible-label: "Animation graph";
+        accessible-label: AnimView.tree-on ? "Proposed blend tree" : "Animation graph";
         content-y <=> AnimView.graph-scroll-y;
         for node[i] in AnimView.nodes : Rectangle {
             height: Theme.row-h;
@@ -692,7 +748,7 @@ component GraphTree inherits Rectangle {
                     text: node.text;
                     color: node.kind == 4 ? Theme.muted : node.jump ? Theme.accent : Theme.text;
                     font-size: Theme.body;
-                    font-weight: node.kind == 0 || node.kind == 5 ? 600 : 400;
+                    font-weight: node.kind == 0 || node.kind == 5 || node.kind == 7 ? 600 : 400;
                     vertical-alignment: center;
                     overflow: elide;
                 }
@@ -712,7 +768,9 @@ component GraphTree inherits Rectangle {
         visible: AnimView.nodes.length == 0;
         x: 16px;
         width: parent.width - 32px;
-        text: AnimView.busy ? "Reading the graph\u{2026}" : AnimView.graph-filter != "" ? "Nothing matches the filter." : "No machines in this file.";
+        text: AnimView.tree-busy ? "Building the tree\u{2026}" : AnimView.busy ? "Reading the graph\u{2026}"
+            : AnimView.tree-on ? (AnimView.graph-filter != "" ? "No clip of this model matches the filter." : "No clips to show.")
+            : AnimView.graph-filter != "" ? "Nothing matches the filter." : "No machines in this file.";
         color: Theme.muted;
         font-size: Theme.small;
         horizontal-alignment: center;
@@ -737,7 +795,7 @@ export component AnimSide inherits Rectangle {
             padding-top: 8px;
             padding-bottom: 6px;
             spacing: 6px;
-            HorizontalLayout {
+            if AnimView.kind != 3 : HorizontalLayout {
                 spacing: 6px;
                 ChoiceButton {
                     horizontal-stretch: 1;
@@ -777,36 +835,50 @@ export component AnimSide inherits Rectangle {
             if AnimView.kind == 2 : HorizontalLayout {
                 alignment: start;
                 Segments {
-                    labels: ["Machines", "Sequences"];
+                    labels: ["Machines", "Sequences", "Blend tree"];
                     current: AnimView.graph-mode;
                     selected(i) => { AnimView.graph-mode-selected(i); }
                 }
             }
-            if AnimView.kind == 1 : SearchBox {
+            if AnimView.kind == 1 || AnimView.kind == 3 : HorizontalLayout {
+                alignment: start;
+                Segments {
+                    labels: ["Clips", "Blend tree"];
+                    current: AnimView.clip-mode;
+                    selected(i) => { AnimView.clip-mode-selected(i); }
+                }
+            }
+            if AnimView.tree-on : Text {
+                text: "Proposed: made from the clip names. The game file does not store this tree.";
+                color: Theme.muted;
+                font-size: 11px;
+                wrap: word-wrap;
+            }
+            if (AnimView.kind == 1 || AnimView.kind == 3) && !AnimView.tree-on : SearchBox {
                 height: 30px;
                 text <=> AnimView.clip-filter;
                 placeholder: "Filter clips";
                 edited(t) => { AnimView.clip-filter-edited(t); }
             }
-            if AnimView.kind == 2 : SearchBox {
+            if AnimView.kind == 2 || AnimView.tree-on : SearchBox {
                 height: 30px;
                 text <=> AnimView.graph-filter;
-                placeholder: AnimView.graph-mode == 0 ? "Filter states" : "Filter sequences";
+                placeholder: AnimView.tree-on ? "Filter clips and groups" : AnimView.graph-mode == 0 ? "Filter states" : "Filter sequences";
                 edited(t) => { AnimView.graph-filter-edited(t); }
             }
             Text {
-                text: AnimView.summary;
+                text: AnimView.tree-on && AnimView.tree-summary != "" ? AnimView.tree-summary : AnimView.summary;
                 color: Theme.muted;
                 font-size: 11px;
                 overflow: elide;
             }
         }
         Rectangle { height: 1px; background: Theme.hairline; }
-        if AnimView.kind == 1 : ClipList { vertical-stretch: 1; }
-        if AnimView.kind == 2 : GraphTree { vertical-stretch: 1; }
-        if AnimView.kind != 1 && AnimView.kind != 2 : Rectangle { vertical-stretch: 1; }
-        Rectangle { height: 1px; background: Theme.hairline; }
-        HorizontalLayout {
+        if (AnimView.kind == 1 || AnimView.kind == 3) && !AnimView.tree-on : ClipList { vertical-stretch: 1; }
+        if AnimView.kind == 2 || AnimView.tree-on : GraphTree { vertical-stretch: 1; }
+        if AnimView.kind < 1 || AnimView.kind > 3 : Rectangle { vertical-stretch: 1; }
+        if AnimView.kind != 3 : Rectangle { height: 1px; background: Theme.hairline; }
+        if AnimView.kind != 3 : HorizontalLayout {
             height: 34px;
             padding-left: 12px;
             padding-right: 8px;

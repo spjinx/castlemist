@@ -137,6 +137,13 @@ GltfExportResult export_model_gltf(const ModelPreview& model, const std::string&
         const std::string nodeName = mesh_node_name(model, mesh.sourceIndex, stem);
         json node{{"name", nodeName}, {"mesh", mesh.meshIndex}};
         if (skinIndex >= 0 && model.meshes[mesh.sourceIndex].hasSkin) node["skin"] = skinIndex;
+        if (const std::optional<MeshPartNote>& note = model.meshes[mesh.sourceIndex].partNote) {
+            json& extras = node["extras"];
+            extras["castlemist_part"] = note->part;
+            extras["castlemist_uv_tile"] = note->uvTile;
+            if (!note->coveredBy.empty()) extras["castlemist_covered_by"] = note->coveredBy;
+            if (!note->paintedMaterial.empty()) extras["castlemist_painted_material"] = note->paintedMaterial;
+        }
         const int nodeIndex = w.add_node(std::move(node));
         result.meshNodes.push_back({mesh.sourceIndex, nodeIndex, nodeName, mesh.morphTargets});
         rootChildren.push_back(nodeIndex);

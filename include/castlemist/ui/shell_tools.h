@@ -19,17 +19,41 @@
 
 #include <windows.h>
 
+struct Gw2Dat;
+namespace castlemist::character {
+struct CharacterManifest;
+struct WornOutfit;
+}
+
 #include <functional>
 #include <optional>
 #include <span>
 #include <string>
+
+namespace castlemist::ripper {
+struct AssemblyOptions;
+}
 
 namespace castlemist::ui::shell {
 
 struct ToolOpeners {
     std::function<void(HWND owner)> character;                                  ///< Tools > Character Ripper
     std::function<void(HWND owner)> npc;                                        ///< Tools > NPC catalogue
+    /// Tools > Armor sets (castlemist/ui/shell_armor.h). It has no classic dialog.
+    std::function<void(HWND owner)> armor;
     std::function<void(HWND owner, std::function<void()> on_changed)> keys;     ///< Manage keys
+    /// Tools > Character Creation: the editor (castlemist/ui/char_editor.h) over the
+    /// open archive, with a 3D pane of its own (castlemist/ui/char_creator.h). It
+    /// has no classic dialog: with no shell the command says it needs the shell.
+    std::function<void(HWND owner, Gw2Dat& dat)> char_editor;
+    /// After char_editor opened the window: build this ripped character in it (the
+    /// Character Ripper's "Game 1:1" button), its face, hair, ears and colours from @p look, in @p outfit over its armor. Waits for the window when it is new.
+    std::function<void(const castlemist::character::CharacterManifest& manifest,
+                       const castlemist::ripper::AssemblyOptions& look,
+                       const castlemist::character::WornOutfit& outfit)> char_editor_build;
+    /// Another archive was put in the Gw2Dat char_editor was given: its character and what it was
+    /// reading go, before anything else runs. Whether its window is open.
+    std::function<bool()> char_editor_archive;
 };
 
 /// Registers the shell's windows ({} takes them back: the shell is closing).

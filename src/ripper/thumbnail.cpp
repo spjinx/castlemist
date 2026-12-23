@@ -2,7 +2,9 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
 #include <limits>
+#include <map>
 #include <vector>
 
 namespace castlemist::ripper {
@@ -25,10 +27,9 @@ std::array<float, 3> cross(const std::array<float, 3>& a, const std::array<float
 
 } // namespace
 
-ThumbnailView view_along(std::array<float, 3> forward) {
+ThumbnailView view_along(std::array<float, 3> forward, std::array<float, 3> world_up) {
     ThumbnailView v;
     v.forward = normalized(forward);
-    const std::array<float, 3> world_up{0, 0, -1};
     const float d = world_up[0] * v.forward[0] + world_up[1] * v.forward[1] + world_up[2] * v.forward[2];
     v.up = normalized({world_up[0] - d * v.forward[0], world_up[1] - d * v.forward[1], world_up[2] - d * v.forward[2]});
     v.right = cross(v.up, v.forward);
@@ -44,19 +45,152 @@ ThumbnailView three_quarter_top_view() {
     return view_along({std::cos(pitch) * std::sin(yaw), std::cos(pitch) * std::cos(yaw), std::sin(pitch)});
 }
 
-ImageRgba render_thumbnail(const ModelPreview& model, int size, const ThumbnailView& view) {
+namespace {
+
+/// A box on the image plane, in model units.
+struct Frame {
+    float x0 = std::numeric_limits<float>::max(), x1 = -x0, y0 = x0, y1 = -x0;
+    void add(float x, float y) {
+        x0 = std::min(x0, x); x1 = std::max(x1, x);
+        y0 = std::min(y0, y); y1 = std::max(y1, y);
+    }
+    void add(const Frame& f) {
+        if (f.empty()) return;
+        add(f.x0, f.y0);
+        add(f.x1, f.y1);
+    }
+    bool empty() const { return x1 < x0; }
+    float span() const { return empty() ? 0 : std::max(x1 - x0, y1 - y0); }
+    /// How far @p f lies outside this box, along the worse axis; 0 when it touches it.
+    float gap(const Frame& f) const { return std::max({0.0f, f.x0 - x1, x0 - f.x1, f.y0 - y1, y0 - f.y1}); }
+};
+
+/// The projected bounding box of every vertex.
+Frame frame_of_vertices(const ModelPreview& model, const ThumbnailView& view) {
+    Frame f;
+    for (const ModelMeshCPU& m : model.meshes)
+        for (const GVertex& v : m.vertices)
+            f.add(dot(view.right, v.px, v.py, v.pz), dot(view.up, v.px, v.py, v.pz));
+    return f;
+}
+
+/// ThumbnailView::frame_drawn: the triangles' box without far-away strays. Two things
+/// count as stray, both only when they are at most 1% of the model and farther from the
+/// rest than twice its size: a single vertex on its own (a spike), and a separate piece.
+/// A long thin part that hangs on the model (a staff's shaft) is neither.
+Frame frame_of_triangles(const ModelPreview& model, const ThumbnailView& view) {
+    struct Point {
+        float x, y;
+        uint32_t parent;
+        bool spike = false;
+    };
+    std::vector<Point> points;                        // one per distinct position in use
+    std::vector<std::array<uint32_t, 3>> triangles;
+    std::map<std::array<float, 3>, uint32_t> ids;
+    for (const ModelMeshCPU& m : model.meshes) {
+        std::vector<uint32_t> of(m.vertices.size(), UINT32_MAX);
+        for (size_t i = 0; i + 2 < m.indices.size(); i += 3) {
+            std::array<uint32_t, 3> t{};
+            bool ok = true;
+            for (size_t k = 0; k < 3 && ok; ++k) {
+                const uint32_t idx = m.indices[i + k];
+                ok = idx < m.vertices.size();
+                if (!ok) break;
+                if (of[idx] == UINT32_MAX) {
+                    const GVertex& v = m.vertices[idx];
+                    ok = std::isfinite(v.px) && std::isfinite(v.py) && std::isfinite(v.pz);
+                    if (!ok) break;
+                    const auto next = static_cast<uint32_t>(points.size());
+                    const auto [it, fresh] = ids.try_emplace({v.px, v.py, v.pz}, next);
+                    if (fresh)
+                        points.push_back({dot(view.right, v.px, v.py, v.pz), dot(view.up, v.px, v.py, v.pz), next});
+                    of[idx] = it->second;
+                }
+                t[k] = of[idx];
+            }
+            if (ok && t[0] != t[1] && t[1] != t[2] && t[0] != t[2]) triangles.push_back(t);
+        }
+    }
+    if (triangles.empty()) return {};
+
+    // The bulk: where 96% of the positions are, along each axis.
+    Frame bulk;
+    {
+        std::vector<float> xs, ys;
+        for (const Point& p : points) { xs.push_back(p.x); ys.push_back(p.y); }
+        std::sort(xs.begin(), xs.end());
+        std::sort(ys.begin(), ys.end());
+        const size_t cut = points.size() / 50;
+        bulk.add(xs[cut], ys[cut]);
+        bulk.add(xs[xs.size() - 1 - cut], ys[ys.size() - 1 - cut]);
+    }
+    // Spikes: far from the bulk, and from every other position.
+    std::vector<uint32_t> far;
+    for (uint32_t i = 0; i < points.size(); ++i) {
+        Frame p;
+        p.add(points[i].x, points[i].y);
+        if (bulk.gap(p) > 2 * bulk.span()) far.push_back(i);
+    }
+    if (far.size() * 20 <= points.size()) {
+        std::vector<uint32_t> alone;
+        for (const uint32_t i : far) {
+            const bool company = std::any_of(points.begin(), points.end(), [&](const Point& p) {
+                return &p != &points[i] && std::max(std::fabs(points[i].x - p.x), std::fabs(points[i].y - p.y)) < bulk.span();
+            });
+            if (!company) alone.push_back(i);
+        }
+        if (alone.size() * 100 <= points.size())
+            for (const uint32_t i : alone) points[i].spike = true;
+    }
+    // The separate pieces, by shared positions.
+    auto root = [&](uint32_t i) {
+        while (points[i].parent != i) i = points[i].parent = points[points[i].parent].parent;
+        return i;
+    };
+    for (const auto& t : triangles)
+        for (const uint32_t other : {t[1], t[2]})
+            if (!points[t[0]].spike && !points[other].spike) points[root(other)].parent = root(t[0]);
+    struct Piece {
+        Frame box;
+        size_t triangles = 0;
+    };
+    std::map<uint32_t, Piece> pieces;
+    for (const auto& t : triangles) {
+        // The piece of the triangle's first vertex that is no spike.
+        const auto anchor = std::find_if(t.begin(), t.end(), [&](uint32_t i) { return !points[i].spike; });
+        if (anchor == t.end()) continue;
+        Piece& piece = pieces[root(*anchor)];
+        ++piece.triangles;
+        for (const uint32_t i : t)
+            if (!points[i].spike) piece.box.add(points[i].x, points[i].y);
+    }
+    Frame out;
+    std::vector<Frame> small;
+    for (const auto& [id, piece] : pieces) {
+        if (piece.triangles * 100 > triangles.size()) out.add(piece.box);
+        else small.push_back(piece.box);
+    }
+    if (out.empty()) out = bulk;   // all small pieces: grow from where most of them are
+    // A small piece near what is framed so far belongs to it, and may bring the next one near.
+    for (bool grew = true; grew;) {
+        grew = false;
+        for (size_t i = 0; i < small.size();) {
+            if (out.gap(small[i]) > 2 * out.span()) { ++i; continue; }
+            out.add(small[i]);
+            small[i] = small.back();
+            small.pop_back();
+            grew = true;
+        }
+    }
+    return out;
+}
+
+ImageRgba render_framed(const ModelPreview& model, int size, const ThumbnailView& view, const Frame& frame) {
     ImageRgba img{size, size, std::vector<uint8_t>(static_cast<size_t>(size) * size * 4)};
     for (size_t i = 0; i < img.px.size(); i += 4)
         for (int c = 0; c < 4; ++c) img.px[i + c] = view.background[static_cast<size_t>(c)];
 
-    // Frame: the bounding box of every vertex, projected.
-    float x0 = std::numeric_limits<float>::max(), x1 = -x0, y0 = x0, y1 = -x0;
-    for (const ModelMeshCPU& m : model.meshes)
-        for (const GVertex& v : m.vertices) {
-            const float x = dot(view.right, v.px, v.py, v.pz), y = dot(view.up, v.px, v.py, v.pz);
-            x0 = std::min(x0, x); x1 = std::max(x1, x);
-            y0 = std::min(y0, y); y1 = std::max(y1, y);
-        }
+    float x0 = frame.x0, x1 = frame.x1, y0 = frame.y0, y1 = frame.y1;
     if (x1 <= x0 || y1 <= y0) return img;
     const float span = std::max(x1 - x0, y1 - y0);
     const float scale = size * (1 - 2 * view.margin) / span;
@@ -140,6 +274,34 @@ ImageRgba render_thumbnail(const ModelPreview& model, int size, const ThumbnailV
     return img;
 }
 
+} // namespace
+
+ImageRgba render_thumbnail(const ModelPreview& model, int size, const ThumbnailView& view) {
+    if (!view.frame_drawn) return render_framed(model, size, view, frame_of_vertices(model, view));
+    const Frame frame = frame_of_triangles(model, view);
+    // Cut-out texels draw nothing: close in on the pixels that did get drawn.
+    ThumbnailView clear = view;
+    clear.background = {0, 0, 0, 0};
+    const ImageRgba first = render_framed(model, size, clear, frame);
+    int px0 = size, px1 = -1, py0 = size, py1 = -1;
+    for (int y = 0; y < size; ++y)
+        for (int x = 0; x < size; ++x)
+            if (first.px[(static_cast<size_t>(y) * size + x) * 4 + 3]) {
+                px0 = std::min(px0, x); px1 = std::max(px1, x);
+                py0 = std::min(py0, y); py1 = std::max(py1, y);
+            }
+    if (px1 < 0) return render_framed(model, size, view, frame);
+    const float per_px = frame.span() / (size * (1 - 2 * view.margin));
+    const float cx = (frame.x0 + frame.x1) / 2, cy = (frame.y0 + frame.y1) / 2, half = size / 2.0f;
+    Frame drawn;
+    drawn.add(cx + (px0 - half) * per_px, cy - (py0 - half) * per_px);
+    drawn.add(cx + (px1 + 1 - half) * per_px, cy - (py1 + 1 - half) * per_px);
+    // A spike left out of the frame may still cross the margin.
+    drawn.x0 = std::max(drawn.x0, frame.x0); drawn.x1 = std::min(drawn.x1, frame.x1);
+    drawn.y0 = std::max(drawn.y0, frame.y0); drawn.y1 = std::min(drawn.y1, frame.y1);
+    return render_framed(model, size, view, drawn);
+}
+
 ImageRgba missing_thumbnail(int size, const ThumbnailView& view) {
     ImageRgba img{size, size, std::vector<uint8_t>(static_cast<size_t>(size) * size * 4)};
     for (size_t i = 0; i < img.px.size(); i += 4)
@@ -153,6 +315,10 @@ ImageRgba missing_thumbnail(int size, const ThumbnailView& view) {
                 for (int c = 0; c < 3; ++c) d[c] = static_cast<uint8_t>(view.background[static_cast<size_t>(c)] * 0.6f);
             }
     return img;
+}
+
+bool is_missing_thumbnail(const ImageRgba& tile) {
+    return tile.w > 0 && tile.w == tile.h && tile.px == missing_thumbnail(tile.w).px;
 }
 
 int glow_into_diffuse(ModelPreview& model) {

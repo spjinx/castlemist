@@ -23,6 +23,7 @@
 #pragma once
 
 #include <cstdint>
+#include <string>
 #include <vector>
 
 namespace castlemist::ui::anchor {
@@ -52,6 +53,11 @@ struct Result {
 /// @p before (an entry opened from elsewhere). Keys are unique within a list.
 Result reanchor(const std::vector<uint32_t>& before, const std::vector<uint32_t>& after, uint32_t selected,
                 const View& view);
+
+/// Whether the rows of search @p now start at the top instead of keeping the view of search
+/// @p before: they do when other words were typed. A cleared search keeps the view, so the
+/// entry it found stays on screen in the whole list.
+bool new_search(const std::string& before, const std::string& now);
 
 /// The scroll offset that keeps the view within a list of @p rows.
 int64_t clamp_scroll(int64_t scroll, size_t rows, int row_h, int viewport_h);

@@ -73,6 +73,11 @@ struct WorldViewStats {
     float ms = 0;                            ///< CPU time of the last render()
     /// Models uploaded / rejected by add_models since set_world; chunks = terrain chunks uploaded.
     int modelsLoaded = 0, modelsFailed = 0, chunks = 0;
+    /// Models that loaded and have no mesh (particles or sounds only): nothing to upload, not failed.
+    int modelsEmpty = 0;
+    /// Loaded placements that draw with their own textures (prp2 blitTextures), and
+    /// the distinct (model, textures) sets they make (cumulative since set_world).
+    int swappedProps = 0, swapSets = 0;
     /// Collision meshes on the GPU: 0 until the Collision layer is first shown
     /// after set_world (they upload lazily, then stay).
     int collisionMeshes = 0;
@@ -179,6 +184,7 @@ struct WorldViewStats {
     /// waterMB: the water mesh and its targets on the GPU.
     int waterGame = 0, waterGameState = 0, waterReflDraws = 0;
     float waterMB = 0;
+    int highlighted = 0;   ///< Last frame's placements drawn in green (set_highlight).
 };
 
 /// @brief WorldView::bench's frame times, ms: median and max of each.
@@ -269,6 +275,15 @@ public:
     ///        hits, or -1 (none, or the Props layer is hidden). Terrain does
     ///        not block it. CPU only; works while device_lost().
     int pick(int sx, int sy, const WorldCamera& cam) const;
+    /// @brief Paints every placement of prop model @p model (index into the scene's
+    ///        `models`) green over the frame, whatever the shading, and placement @p prop
+    ///        (index into `props`, -1 for none) in a brighter green. It is drawn with the
+    ///        Props layer off too. A @p model < 0 takes it off, as do set_world() and
+    ///        create(). View state only: the scene is not touched. Foliage is not painted.
+    void set_highlight(int model, int prop = -1);
+    /// @brief The world sphere of placement @p prop (index into the scene's `props`).
+    ///        False, outputs untouched, until its model has loaded.
+    bool prop_sphere(uint32_t prop, float centre[3], float& radius) const;
     /// @brief Shows or hides one layer (all but Collision are on after create()).
     void set_layer(WorldLayer l, bool on);
     /// @brief Whether layer @p l is shown.

@@ -29,6 +29,7 @@
 #include "castlemist/core/env.h"
 #include "castlemist/extract/model_types.h"
 #include "castlemist/render/world_view.h"
+#include "castlemist/ui/shell_map_names.h"
 #include "castlemist/render/world_sky.h"
 #include "castlemist/world/stream.h"
 #include "castlemist/world/walk.h"
@@ -261,6 +262,8 @@ struct MapWin {
     std::unique_ptr<castlemist::world::Walker> walker;
     /// Every model the pool delivered (kept to re-add after a lost device).
     std::vector<castlemist::render::WorldModelLoad> models;
+    /// The prop list's choice (mapwin_show_prop), painted green; -1: none.
+    int pickModel = -1, pickProp = -1;
     size_t modelsArrived = 0;
     int workers = 0, workersDone = 0;
     /// The models not yet taken by the pool; re-sorted around the camera in tick().
@@ -719,6 +722,7 @@ void recover_device(MapWin& m) {
         if (!m.gameLoads.empty()) m.view.add_game_materials(m.gameLoads);
         if (!m.terrainLoads.empty()) m.view.add_terrain_game_materials(m.terrainLoads);
         for (const auto& l : m.waterLoads) m.view.add_water_game_material(l);
+        m.view.set_highlight(m.pickModel, m.pickProp);
     }
     if (!current_sky(m).empty()) m.view.set_sky(current_sky(m));
     apply_layer_buttons(m);
@@ -746,7 +750,8 @@ void update_status(MapWin& m) {
     std::wstring s = m.stage;
     wchar_t buf[512];
     if (m.scene) {
-        swprintf(buf, 512, L"  |  models %d/%zu", st.modelsLoaded + st.modelsFailed, models_total(m));
+        swprintf(buf, 512, L"  |  models %d/%zu", st.modelsLoaded + st.modelsFailed + st.modelsEmpty,
+                 models_total(m));
         s += buf;
         if (st.modelsFailed) {
             swprintf(buf, 512, L" (%d failed)", st.modelsFailed);
@@ -773,6 +778,21 @@ void update_status(MapWin& m) {
     wchar_t cur[1024];
     GetWindowTextW(m.status, cur, 1024);
     if (s != cur) SetWindowTextW(m.status, s.c_str());
+}
+
+/// GW2_MAPWIN_FOCUS=prop:<model fileId>[:<n>]: the camera the prop list flies to for
+/// the model's placement number n (0 first, scene order), without its green.
+void focus_prop_shot(MapWin& m) {
+    const std::string want = castlemist::core::env::text("GW2_MAPWIN_FOCUS");
+    unsigned long file = 0, n = 0;
+    if (std::sscanf(want.c_str(), "prop:%lu:%lu", &file, &n) < 1) return;
+    for (size_t i = 0; i < m.scene->props.size(); ++i) {
+        const uint32_t mi = m.scene->props[i].model;
+        if (m.scene->models[mi].fileId != file || n-- > 0) continue;
+        mapwin_show_prop(mi, static_cast<uint32_t>(i));
+        mapwin_clear_prop();
+        return;
+    }
 }
 
 /// GW2_MAPWIN: one frame at 1280x720, the BMP, one stats line, then quit.
@@ -810,6 +830,7 @@ void headless_capture(MapWin& m) {
         if (castlemist::core::env::text("GW2_MAPWIN_FOCUS") == "animatedclear")
             focus_animated_clear_shot(m.view, m.coll.get(), cam);
         set_camera(m, cam);
+        focus_prop_shot(m);
         if (m.headless->fixedTime) m.view.set_time(m.headless->time);
         // Shader: everything in range is built before the shot (no budget),
         // timed apart from the interactive per-frame budget.
@@ -909,20 +930,20 @@ void headless_capture(MapWin& m) {
                   benchedNoWater ? benchNoWater.gpuMax : 0.0f);
     char line[5120];
     std::snprintf(line, sizeof line,
-                  "map=%u ok=%d models=%zu loaded=%d failed=%d props=%zu visible=%d draws=%d ktris=%d ms=%.2f "
+                  "map=%u ok=%d models=%zu loaded=%d failed=%d empty=%d props=%zu visible=%d draws=%d ktris=%d ms=%.2f "
                   "chunks=%d collisionTris=%zu warnings=%zu world_s=%.2f collision_s=%.2f models_s=%.2f total_s=%.2f "
                   "add_batches=%zu add_ms_median=%.2f add_ms_max=%.2f "
                   "shading=%s time=%.2f textures=%d textureMB=%.1f texturesFailed=%d animated=%d unresolvedClips=%d clipsFailedDecode=%d "
                   "chunksUntextured=%d materialsUntextured=%d waterPreset=%d animRect=%d,%d,%d,%d "
-                  "%s%sshot=%d timeout=%d error=\"%s\"\n",
-                  m.mapFileId, (m.scene && m.viewOk) ? 1 : 0, models_total(m), st.modelsLoaded, st.modelsFailed,
+                  "swappedProps=%d swapSets=%d %s%sshot=%d timeout=%d error=\"%s\"\n",
+                  m.mapFileId, (m.scene && m.viewOk) ? 1 : 0, models_total(m), st.modelsLoaded, st.modelsFailed, st.modelsEmpty,
                   m.scene ? m.scene->props.size() : size_t(0), st.visible, st.draws, st.ktris, st.ms, st.chunks,
                   m.coll ? m.coll->triangle_count() : size_t(0), m.scene ? m.scene->warnings.size() : size_t(0),
                   m.worldSeconds, m.collSeconds, m.modelsSeconds, elapsed, add.size(), addMedian, addMax,
                   shadingName,
                   m.view.time(), st.textures, st.textureMB, st.texturesFailed, st.animated, st.unresolvedClips, st.clipsFailedDecode,
                   st.chunksUntextured, st.materialsUntextured, st.waterPreset ? 1 : 0, animRect[0], animRect[1],
-                  animRect[2], animRect[3], extra, fol, shot ? 1 : 0,
+                  animRect[2], animRect[3], st.swappedProps, st.swapSets, extra, fol, shot ? 1 : 0,
                   elapsed >= kHeadlessTimeout ? 1 : 0, m.error.c_str());
     if (std::ofstream f(m.headless->statsPath, std::ios::binary); f) f << line;
     if (m.headless->quitWindow) PostMessageW(m.headless->quitWindow, WM_CLOSE, 0, 0);
@@ -1093,8 +1114,9 @@ void on_models(MapWin& m, std::unique_ptr<MapWinModelsMsg> r) {
             m.modelsSeconds = std::chrono::duration<double>(Clock::now() - m.opened).count() - m.worldSeconds;
         const auto st = m.view.stats();
         wchar_t buf[256];
+        // One without a mesh is loaded: its particles or sounds are all it has.
         swprintf(buf, 256, L"Map %u: %d models loaded, %d failed (models %.1f s after the world)", m.mapFileId,
-                 st.modelsLoaded, st.modelsFailed, m.modelsSeconds);
+                 st.modelsLoaded + st.modelsEmpty, st.modelsFailed, m.modelsSeconds);
         m.stage = buf;
         if (!m.warningsFinal) {   // once the last model is in, the view's warnings are settled
             m.warningsFinal = true;
@@ -1177,6 +1199,7 @@ void pick_at(MapWin& m, int x, int y) {
         flash(m, L"Nothing picked (props must be loaded and the Props layer on).");
         return;
     }
+    if (m.bare && mapwin_host_hooks().prop_picked && mapwin_host_hooks().prop_picked(static_cast<uint32_t>(i))) return;
     const uint32_t mi = m.scene->props[static_cast<size_t>(i)].model;
     const uint32_t fid = mi < m.scene->models.size() ? m.scene->models[mi].fileId : 0;
     wchar_t buf[160];
@@ -1212,6 +1235,12 @@ LRESULT CALLBACK SurfaceProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) 
             case VK_TAB: if (m->walking) enter_fly(*m); else enter_walk(*m); break;
             case VK_SPACE: if (m->walking && m->walker) m->walker->jump(); break;
             case 'F': frame_map(*m); break;
+            case 'N':
+            case 'P':
+            case VK_ESCAPE:
+                if (m->bare && mapwin_host_hooks().prop_step)
+                    mapwin_host_hooks().prop_step(wparam == 'N' ? 1 : wparam == 'P' ? -1 : 0);
+                break;
             }
         }
         return 0;
@@ -1602,8 +1631,8 @@ bool open_map_window_in(HWND owner, uint32_t mapFileId, const MapWinHeadless* he
     RECT r{0, 0, kSurfaceW, kToolbarH + kSurfaceH + kStatusH};
     const DWORD style = WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN;
     AdjustWindowRectEx(&r, style, FALSE, 0);
-    wchar_t title[96];
-    swprintf(title, 96, L"Map Window - %u", mapFileId);
+    read_map_names();
+    const std::wstring title = L"Map Window - " + utf8_to_wide(shell::map_file_title(shell::map_names(), mapFileId));
     // Not owned by the main window: an owned window always stays above its
     // owner and minimises with it, which would hide the preview a pick opens
     // there. The main window destroys it explicitly instead (close_map_window).
@@ -1612,10 +1641,10 @@ bool open_map_window_in(HWND owner, uint32_t mapFileId, const MapWinHeadless* he
         // its viewport (shell::map_place).
         RECT hc{};
         GetClientRect(host, &hc);
-        m->wnd = CreateWindowExW(0, kWndClass, title, WS_CHILD | WS_CLIPCHILDREN, 0, 0, std::max<LONG>(64, hc.right),
+        m->wnd = CreateWindowExW(0, kWndClass, title.c_str(), WS_CHILD | WS_CLIPCHILDREN, 0, 0, std::max<LONG>(64, hc.right),
                                  std::max<LONG>(64, hc.bottom), host, nullptr, g_hinstance, nullptr);
     } else {
-        m->wnd = CreateWindowExW(0, kWndClass, title, style, CW_USEDEFAULT, CW_USEDEFAULT, r.right - r.left,
+        m->wnd = CreateWindowExW(0, kWndClass, title.c_str(), style, CW_USEDEFAULT, CW_USEDEFAULT, r.right - r.left,
                                  r.bottom - r.top, nullptr, nullptr, g_hinstance, nullptr);
     }
     if (!m->wnd) {
@@ -1776,6 +1805,99 @@ bool mapwin_frame_props() {
     return true;
 }
 
+bool mapwin_prop_source(MapWinPropSource& out) {
+    out = {};
+    if (!g_mw || !g_mw->viewOk || !g_mw->scene) return false;
+    out.gen = g_mw->gen;
+    out.archive = g_mw->archive;
+    out.scene = g_mw->scene;
+    out.dat = g_mw->dat;
+    return true;
+}
+
+std::shared_ptr<const ModelPreview> mapwin_model_preview(uint32_t model) {
+    if (g_mw)
+        for (const auto& l : g_mw->models)
+            if (l.model == model) return l.preview;
+    return nullptr;
+}
+
+bool mapwin_show_prop(uint32_t model, uint32_t prop) {
+    if (!g_mw || !g_mw->viewOk || !g_mw->scene) return false;
+    MapWin& m = *g_mw;
+    if (prop >= m.scene->props.size() || m.scene->props[prop].model != model) return false;
+    const castlemist::world::PropInstance& p = m.scene->props[prop];
+    m.pickModel = static_cast<int>(model);
+    m.pickProp = static_cast<int>(prop);
+    m.view.set_highlight(m.pickModel, m.pickProp);
+    m.dirty = true;
+    // Its model may still be loading: then its place, and a guess at its size.
+    float c[3] = {p.world[12], p.world[13], p.world[14]}, r = 300;
+    m.view.prop_sphere(prop, c, r);
+    if (!std::isfinite(c[0]) || !std::isfinite(c[1]) || !std::isfinite(c[2]) || !std::isfinite(r)) return true;
+    const castlemist::world::CollisionIndex* coll = m.coll.get();
+    auto clear = [coll](const float eye[3], const float centre[3], float reach) {
+        if (!coll || coll->empty()) return 1.0f;
+        const float dir[3] = {centre[0] - eye[0], centre[1] - eye[1], centre[2] - eye[2]};
+        const auto hit = coll->raycast(eye, dir, reach);
+        return hit && reach > 0 ? hit->t / reach : 1.0f;
+    };
+    const castlemist::render::WorldCamera cam = mapwin_prop_camera(camera(m), c, r, clear);
+    if (m.walking) enter_fly(m);
+    set_camera(m, cam);
+    // Slow enough to look around it; a speed the user already set lower stays.
+    const float d = std::sqrt((cam.pos[0] - c[0]) * (cam.pos[0] - c[0]) + (cam.pos[1] - c[1]) * (cam.pos[1] - c[1]) +
+                              (cam.pos[2] - c[2]) * (cam.pos[2] - c[2]));
+    m.fly.speed = std::min(m.fly.speed, std::max(d, 300.0f));
+    return true;
+}
+
+void mapwin_clear_prop() {
+    if (!g_mw) return;
+    g_mw->pickModel = g_mw->pickProp = -1;
+    if (g_mw->viewOk) g_mw->view.set_highlight(-1);
+    g_mw->dirty = true;
+}
+
+bool mapwin_camera_pos(float out[3]) {
+    if (!g_mw || !g_mw->scene) return false;
+    for (int k = 0; k < 3; ++k) out[k] = g_mw->fly.pos[k];
+    return true;
+}
+
+castlemist::render::WorldCamera mapwin_prop_camera(
+    const castlemist::render::WorldCamera& from, const float centre[3], float radius,
+    const std::function<float(const float eye[3], const float centre[3], float reach)>& clear) {
+    constexpr float kPi = 3.14159265f;
+    const float r = std::isfinite(radius) ? std::max(radius, 10.0f) : 300.0f;
+    // The whole sphere in the vertical field of view, with some room round it; a
+    // map-sized prop (a sky dome, a far mountain) stays inside the far plane.
+    const float half = std::clamp(from.fovY * 0.5f, 0.1f, 1.5f);
+    const float back = std::min(std::max(r / std::sin(half) * 1.25f, 120.0f), std::max(from.farDist * 0.5f, 120.0f));
+    const float h0 = std::fabs(from.fwd[0]) + std::fabs(from.fwd[1]) > 1e-4f ? std::atan2(from.fwd[1], from.fwd[0]) : 0.0f;
+    auto look = [&](float heading, float pitch) {
+        castlemist::render::WorldCamera c = from;
+        const float hx = std::cos(heading), hy = std::sin(heading), pc = std::cos(pitch), ps = std::sin(pitch);
+        c.fwd[0] = hx * pc; c.fwd[1] = hy * pc; c.fwd[2] = ps;   // +Z is down
+        c.up[0] = hx * ps; c.up[1] = hy * ps; c.up[2] = -pc;
+        for (int k = 0; k < 3; ++k) c.pos[k] = centre[k] - c.fwd[k] * back;
+        return c;
+    };
+    castlemist::render::WorldCamera best = look(h0, 0.35f);
+    if (!clear) return best;
+    // Up to the prop's own sphere: its own walls do not count as in the way.
+    const float reach = std::max(back - r, back * 0.1f);
+    float most = -1;
+    for (const float pitch : {0.35f, 0.96f})
+        for (int k = 0; k < 8; ++k) {
+            const castlemist::render::WorldCamera c = look(h0 + static_cast<float>(k) * kPi / 4, pitch);
+            const float open = clear(c.pos, centre, reach);
+            if (open >= 1.0f) return c;
+            if (open > most) { most = open; best = c; }
+        }
+    return best;
+}
+
 bool mapwin_look_at(uint32_t file, const float pos[3], float radius) {
     const uint64_t archive = archive_generation();
     if (!g_look_at.ask(file, pos, radius, archive)) return false;
@@ -1831,7 +1953,7 @@ bool mapwin_parts(MapWinParts& out) {
     out.modelsTotal = models_total(m);
     if (m.viewOk) {
         const auto st = m.view.stats();
-        out.modelsDone = static_cast<size_t>(std::max(0, st.modelsLoaded + st.modelsFailed));
+        out.modelsDone = static_cast<size_t>(std::max(0, st.modelsLoaded + st.modelsFailed + st.modelsEmpty));
     }
     out.modelsFinished =
         m.scene && (m.modelsArrived >= models_total(m) || (m.workers > 0 && m.workersDone >= m.workers));

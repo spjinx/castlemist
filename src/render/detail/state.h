@@ -26,14 +26,21 @@
 #include <vector>
 #include <wrl/client.h>
 
+#include "castlemist/extract/clip_material_anim.h"
+#include "castlemist/extract/clip_visibility.h"
 #include "castlemist/extract/model_lod_view.h"
+#include "castlemist/extract/skeleton_nodes.h"
 #include "castlemist/render/model_renderer.h"
 #include "castlemist/sim/cloth_sim.h"
 #include "castlemist/fxsim/sim.h"
 
 #include "debug_colors.h"
+#include "dxbc_patch.h"
+#include "detail/game_light_axes.h"
+#include "detail/effect_alpha.h"
 #include "detail/game_uniforms.h"
 #include "detail/math.h"
+#include "detail/particle_sprites.h"
 
 namespace castlemist::render {
 
@@ -52,6 +59,7 @@ struct CB {
 
 struct LineVtx {
     float x, y, z;
+    float r, g, b;
 };
 
 struct ColVtx {
@@ -59,13 +67,58 @@ struct ColVtx {
     float r, g, b, a;
 };
 
+/// Where a glass material's opacity comes from (GlassCB::opacity).
+/// Gate is no glass: a coloured glow made of two textures (build_gate).
+enum class GlassOpacity { Full = 0, Mask = 1, Cover = 2, Rim = 3, Gate = 4 };
+
+/// kGlass's own constant buffer (register b1). The eye is filled per draw, the rest by build_glass.
+struct GlassCB {
+    float eye[3] = {0, 0, 0}, shine = 0;
+    float tint[3] = {1, 1, 1}, maskTint = 0;
+    float spec[4] = {0, 0, 0, 1};
+    float maskSel[4] = {0, 0, 0, 0};
+    float opacity = 0, cover = 0, glow = 0, pane = 0;
+    uint32_t coverUv = 0, maskUv = 0, paneUv = 0, pad1 = 0;
+    float gateHi[3] = {0, 0, 0}, gateMult = 1;
+    float gateLo[3] = {0, 0, 0}, pad2 = 0;
+};
+static_assert(sizeof(GlassCB) == 128);
+
+/// A material whose own shader draws a tinted copy of the scene: glass, water, heat haze
+/// (glass_material.cpp). Full draws it see-through.
+struct GlassGPU {
+    bool on = false;
+    bool blended = false;   // the game blends it too: drawn among the sorted effects, no depth
+    GlassCB cb;
+    ComPtr<ID3D11ShaderResourceView> cover, mask, glow, pane;
+};
+
+// A material whose constants a clip animates: what update_clip_materials works its look out from.
+struct WatchedMaterial {
+    ModelMaterialCPU material;
+    castlemist::extract::ClipMaterialPlan plan;
+};
+
 struct MaterialGPU {
+    GlassGPU glass;
     ComPtr<ID3D11ShaderResourceView> srv;              // diffuse (full res)
     ComPtr<ID3D11ShaderResourceView> srvNormal;        // normal map (full res)
     ComPtr<ID3D11ShaderResourceView> srvReduced;       // diffuse, half res ("reduced sibling")
     ComPtr<ID3D11ShaderResourceView> srvNormalReduced; // normal map, half res
     float tint[4] = {1, 1, 1, 1};
     bool isEffect = false;
+    ModelMaterialCPU::Flat flat{};   // the CPU material's; set: never an effect, glass or hidden
+    float effectMode = 1;   // the effect pass's alpha rule (detail/effect_alpha.h)
+    // Full does not draw it now: it draws nothing in the game (material_draws_nothing), or
+    // its colours are black at the playhead (effect_look; update_clip_materials). Glass is
+    // still drawn unless `gateBlack`.
+    bool hidden = false;
+    bool gateBlack = false;   // colhi and collow are both black now: not even glass is drawn
+    // Set when a clip animates one of its constants: its look is worked out again when the
+    // playhead moves.
+    std::shared_ptr<const WatchedMaterial> watched;
+    int watchClip = -2;              // -2: not read yet
+    float watchTime = 0;
     bool cutout = false; // diffuse alpha is a coverage mask -> run the game's alpha test
     int kind = 0; // 0 normal, 1 terrain, 2 water, 3 collision, 4 navmesh
     // Real per-material blend state decoded from the AMAT's bgfx render state
@@ -73,6 +126,10 @@ struct MaterialGPU {
     // resolved one for this material. Null => caller falls back to the single
     // shared g_blendAlpha (SrcAlpha/InvSrcAlpha) for the effect pass.
     ComPtr<ID3D11BlendState> blend;
+    // Particle sprites on this material: the blend's source factor is SrcAlpha (so the pixel
+    // shader must not multiply by alpha too), and the game's shader writes 2 x texture x colour.
+    bool partStraight = false;
+    float partGain = 1;   // particle sprites: x colour; -1 a screen distortion, not drawn
 };
 struct SubMesh {
     UINT indexStart = 0, indexCount = 0;   // ACTIVE range (the currently selected LOD)
@@ -80,11 +137,18 @@ struct SubMesh {
     // detail), lodRanges[k] = LOD k. `lod` selects which one is active; changing it
     // just copies the range into indexStart/indexCount so every draw loop follows.
     std::vector<std::pair<UINT, UINT>> lodRanges;
+    // Per lodRanges entry: how many of its indices are reversed pairs, which come first in
+    // g_ibTwins (reversed_twins.h). Empty when the model has none.
+    std::vector<UINT> lodPaired;
     int lod = 0;                 // selected LOD index (clamped to lodRanges)
     // Drawn at the LOD view's level (lod_view.cpp). False hides the submesh from every
     // draw loop, the selection highlight included: a stand-in mesh at LOD 0, an ordinary
     // one at the stand-in level. Its index in g_subs never changes.
     bool visible = true;
+    bool discarded = false;      // ModelMeshCPU::uvDiscarded: never visible, whatever the level
+    // Shown by the clip and the user's picks (part_view.cpp).
+    bool partShown = true;
+    bool drawn() const { return visible && partShown; }
     // What the LOD view knows of it: its index-set count and ModelMeshDataV66.flags.
     castlemist::extract::LodViewMesh view;
     bool texReduced = false;     // per-submesh: bind the half-res ("reduced") texture
@@ -92,6 +156,8 @@ struct SubMesh {
     bool hasSkin = false;
     float center[3] = {0, 0, 0}; // submesh centroid (model space), for game-shader transparent sort
     std::string label;           // "mesh k (matN, T tris)" for the UI submesh list
+    std::vector<int> lodVerts;   // vertices each lodRanges set draws (a set may leave some out)
+    int uvSets = 0;              // UV sets the file stores for this mesh
     int ordinal = 0;             // k in the label: the file's mesh number (empty meshes count, so
                                  // it can run ahead of the index in g_subs); every mode of the
                                  // colour-by legend names a mesh by it
@@ -104,6 +170,7 @@ struct SubMesh {
 // reflection, DYNAMIC cbuffers refilled from a shared uniform map each frame,
 // and one SRV per PS sampler slot. Mirrors gw2gsviewer.cpp::MatGPU.
 struct GameMatGPU {
+    uint32_t index = 0;   // GameMaterial::index, the file's own number (the lists hold these by position)
     ComPtr<ID3D11VertexShader> vs;
     ComPtr<ID3D11PixelShader> ps;
     ComPtr<ID3D11InputLayout> layout;
@@ -111,6 +178,7 @@ struct GameMatGPU {
     ComPtr<ID3D11ShaderResourceView> srv[16];
     std::vector<GameShaderUniform> vsU, psU;
     std::vector<GameConstOverride> vsConsts, psConsts; // per-material MatConstant values
+    float heldBlint = 0.0f;   // the file's `blint` when nothing masks the back light (hold_blint), else 0
     // The material's MODL texTransforms (UV scroll per UV set), and reused scratch for
     // the per-frame constants that scroll them (game_update_mat_cbs).
     std::vector<ModelTexTransformCPU> texTransforms;
@@ -144,7 +212,23 @@ struct GameMatGPU {
     // our reconstructed light buffer (g_lightSRV) at these slots instead of the
     // flat grey stand-in, giving the game's albedo*light term real directional shading.
     uint16_t lightSlots = 0;
+    // The slots that read the scene behind the surface (AMAT role 36: glass, water, heat haze).
+    // render_game draws these materials after the solid ones and binds a copy of the picture so
+    // far. The light buffer used to be bound here too, and the glass came out solid white.
+    uint16_t sceneSlots = 0;
     bool ok = false;
+    // The Shader view's debug tools (normal_view.cpp), for the single model only.
+    // psBytes: the game's pixel shader, which they edit. cutBytes: the same shader with its
+    // alpha test reading g_cutCB (dxbc_patch::with_cutoff), empty when it has none that can be
+    // moved. The Direct3D objects are made the first time each is drawn with.
+    std::vector<uint8_t> psBytes, cutBytes;
+    dxbc_patch::Cutout cut;
+    float cutOwn = 0.25f;      // the material's own cutoff
+    bool hasCutout = false;    // its shader cuts by a texture at all, movable or not
+    int normalSlot = -1;       // the pixel slot of its normal map, or -1
+    ComPtr<ID3D11PixelShader> cutPs;
+    ComPtr<ID3D11PixelShader> normalPs[2];   // [1]: with the moved cutoff
+    bool cutTried = false, normalTried[2] = {false, false};
 };
 
 // Overall light intensity for the reconstruction (Full/Plain) shading. Multiplies
@@ -165,6 +249,17 @@ inline float g_light_intensity = 1.0f;
 // toggle for inspecting a dark side of a model.
 inline bool  g_light_follow = false;
 inline float g_light_angle  = 0.22f;
+// Headlight turn, degrees (-180..180): swings the followed light around the
+// model's up axis, left and right. 0 = from the camera, as before.
+inline float g_light_turn   = 0.0f;
+// The user's turn of the whole studio rig in Shader mode, without the headlight.
+inline RigTurn g_rig_turn;
+// Ambient scale for the lone-model view (0..3, 1 = as built): the Full/Plain
+// hemisphere ambient and, in Shader mode, the SH ambient of the rig.
+inline float g_ambient      = 1.0f;
+// The sun's strength in Shader mode (0..4, 1 = as the rig builds it). Only a
+// tool preview sets it; the main view keeps 1.
+inline float g_sun_scale    = 1.0f;
 
 // Single-model (skin) view: light it with GW2's OWN preview rig -- the fixed
 // 8-light studio table the client's Equipment Preview / paper-doll windows use --
@@ -177,12 +272,18 @@ inline float g_light_angle  = 0.22f;
 // chunk lighting, which is equally what the game does for them.
 inline bool g_preview_rig = true;
 
+// Whether that rig lights the model now: then the lights of g_game_vals are in the camera's
+// axes (up is +Y), not the game's (detail/game_light_axes.h).
+bool preview_rig_lights();
+
 // "Toward-light" unit vector (world) for the headlight. The camera looks along
 // +Z (eye on -Z), so angle 0 = (0,0,-1) straight at the front; increasing the
 // angle lifts the light up and over so the front falls into shadow.
 inline Vec3 headlight_toward() {
     float a = 0.14f + std::clamp(g_light_angle, 0.0f, 1.0f) * 1.70f; // ~8deg .. ~105deg
-    return norm({0.0f, std::sin(a), -std::cos(a)});
+    const float t = std::clamp(g_light_turn, -180.0f, 180.0f) * 0.017453293f;
+    // Turned about the vertical: x = z sin(turn), z = z cos(turn), z = -cos(a).
+    return norm({-std::cos(a) * std::sin(t), std::sin(a), -std::cos(a) * std::cos(t)});
 }
 // Reconstruction uLightDir (light *travel* direction = -toward): the headlight
 // when following, else the fixed world key the scene/map paths have always used.
@@ -190,6 +291,9 @@ inline Vec3 recon_light_dir() {
     if (g_light_follow) { Vec3 t = headlight_toward(); return {-t.x, -t.y, -t.z}; }
     return norm({-0.4f, -0.8f, -0.4f});
 }
+// The ambient scale as the model shader's CB carries it (_cbpad): never 0, which
+// the shader reads as "unset" (1).
+inline float ambient_cb() { return std::max(std::clamp(g_ambient, 0.0f, 3.0f), 1e-4f); }
 
 inline HWND g_hwnd = nullptr;
 inline ComPtr<ID3D11Device> g_dev;
@@ -204,6 +308,11 @@ inline ComPtr<ID3D11DepthStencilView> g_dsv;
 inline ComPtr<ID3D11Texture2D> g_sceneTex;
 inline ComPtr<ID3D11RenderTargetView> g_sceneRTV;
 inline ComPtr<ID3D11ShaderResourceView> g_sceneSRV;
+// The scene behind a refracting surface, made when a model first has one (GameMatGPU::sceneSlots).
+inline ComPtr<ID3D11Texture2D> g_behindTex;
+inline ComPtr<ID3D11RenderTargetView> g_behindRTV;
+inline ComPtr<ID3D11ShaderResourceView> g_behindSRV;
+inline ComPtr<ID3D11PixelShader> g_behindPS;
 inline ComPtr<ID3D11VertexShader> g_postVS;
 inline ComPtr<ID3D11PixelShader> g_postPS;
 inline ComPtr<ID3D11Buffer> g_postCB;
@@ -283,6 +392,14 @@ inline bool g_lightprepass_on = true;
 inline ComPtr<ID3D11VertexShader> g_vs;
 inline ComPtr<ID3D11PixelShader> g_ps;
 inline ComPtr<ID3D11InputLayout> g_il;
+// Glass in the Full view (glass_material.cpp, shaders::kGlass): its shaders, a dual-source blend,
+// a blend that writes no colour (the depth laid first) and a depth test that passes on equal.
+inline ComPtr<ID3D11VertexShader> g_glassVs;
+inline ComPtr<ID3D11PixelShader> g_glassPs;
+inline ComPtr<ID3D11InputLayout> g_glassIl;
+inline ComPtr<ID3D11Buffer> g_glassCb;
+inline ComPtr<ID3D11BlendState> g_blendGlass, g_blendPane, g_blendNoColour;
+inline ComPtr<ID3D11DepthStencilState> g_dssEqual;
 // "Which submesh is selected" wireframe overlay. Shares g_il: kHighlight's
 // input signature is deliberately identical to kModel's, so no second input
 // layout is needed. -1 = no submesh highlighted.
@@ -313,6 +430,17 @@ inline std::vector<IslandRange> g_island_ranges;
 inline std::vector<std::vector<int>> g_island_lookup;
 inline bool g_islands_tried = false;    // built, or failed, for this model
 inline ComPtr<ID3D11ShaderResourceView> g_island_srv;
+// The normal views and the movable alpha cutoff (normal_view.cpp). g_nv*: this renderer's own
+// shaders for both, compiled on first use; g_nvDepth: a copy of the depth the normal maps were
+// drawn with, which tells the world-normal pass what was cut away. g_alpha_cutoff < 0: every
+// material's own.
+inline ComPtr<ID3D11VertexShader> g_nvVs;
+inline ComPtr<ID3D11PixelShader> g_nvMapPs, g_nvWorldPs;
+inline bool g_nv_tried = false;
+inline ComPtr<ID3D11Texture2D> g_nvDepth;
+inline ComPtr<ID3D11ShaderResourceView> g_nvDepthSRV;
+inline ComPtr<ID3D11Buffer> g_cutCB;
+inline float g_alpha_cutoff = -1.0f;
 inline ComPtr<ID3D11Buffer> g_cb;
 inline ComPtr<ID3D11SamplerState> g_samp;
 inline ComPtr<ID3D11RasterizerState> g_rsSolid;
@@ -331,6 +459,9 @@ inline ComPtr<ID3D11BlendState> g_blendAlpha;
 
 inline ComPtr<ID3D11Buffer> g_vb;
 inline ComPtr<ID3D11Buffer> g_ib;
+// g_ib with every range's reversed pairs moved to its front (SubMesh::lodPaired), for the
+// game-shader draws; null when the model has none. g_ib keeps the file's triangle order.
+inline ComPtr<ID3D11Buffer> g_ibTwins;
 // GW2's material (game) vertex shaders take ALREADY-skinned vertices (they have
 // no blend inputs / bone uniform -- the engine skins in a prior pass). So for the
 // game-shader path we CPU-skin into this DYNAMIC buffer each posed frame. g_cpu_verts
@@ -373,6 +504,7 @@ inline bool g_has_model = false;
 // model, so drawing them with the full meshes put two models on top of each other.
 inline std::vector<castlemist::extract::LodViewLevel> g_lod_levels;
 inline int g_lod_level = 0;
+inline uint64_t g_model_generation = 0;   // set_model() calls (model_generation)
 inline bool g_lod_side_by_side = false;   // off for every model set_model loads
 // Each level's triangle count and whether it draws what the level before does
 // (extract::lod_view_level_stats), for the side-by-side summary; one per g_lod_levels entry.
@@ -396,6 +528,10 @@ struct LodSaved {
     UINT start, count;
 };
 inline std::vector<LodSaved> g_lod_saved;
+// One part per g_subs entry, in its order: what the clip and the user show (part_view.cpp).
+inline castlemist::extract::PartVisibility g_parts;
+// How fast this view plays its clip and its effects; 1 = as authored.
+inline float g_playback_speed = 1.0f;
 
 // Game-shader (real DXBC) materials, indexed by material.index, + a shared
 // uniform environment (camera refilled each frame, lighting rig static).
@@ -430,6 +566,8 @@ inline UINT g_skel_vert_count = 0;
 inline UINT g_skel_vert_cap = 0;      // capacity of the dynamic line buffer
 inline bool g_has_skeleton = false;
 inline bool g_show_skeleton = false;
+inline std::vector<castlemist::extract::RigNodeKind> g_joint_kinds;   // one per g_joints entry
+inline bool g_show_skel_helpers = false;   // the overlay's nodes that are neither bone nor attach point
 
 // --- interactive gizmo (colored line pipeline + object transform) ----------
 inline ComPtr<ID3D11VertexShader> g_gizVs;
@@ -530,6 +668,7 @@ inline float g_half_extent[3] = {1.0f, 1.0f, 1.0f};
 inline Mat4 g_rot = identity(); // accumulated free-trackball model rotation
 inline constexpr float kDefaultViewDist = 1.7f;   // g_dist after reset_view
 inline float g_dist = kDefaultViewDist;   // camera distance in bounding-radius units (zoom)
+inline float g_home_dist = kDefaultViewDist;   // g_dist where the view starts: a zoom of 1 for the LOD row
 inline RenderMode g_mode = RenderMode::Full;
 
 // THE single-model camera. Every pass that shares the depth buffer must project
@@ -575,7 +714,7 @@ inline std::vector<ParticleEmitterCPU> g_fxEmitters;   // in the sim's emitter o
 inline std::vector<EffectLightCPU>     g_fxLights;
 inline std::unique_ptr<castlemist::fxsim::Sim> g_fxSim;
 inline bool                            g_show_effects = true;
-inline float                           g_fxIntensity = 0.55f; // additive moderation (GW2_FXINTENSITY)
+inline float                           g_fxIntensity = kSpriteIntensity; // additive moderation (GW2_FXINTENSITY)
 inline Vec3                            g_fxWindDir{0.94f, 0.33f, 0.10f}; // GW2_WINDDIR; not used until fxsim models wind
 inline float                           g_fxWindGust = 1.0f;   // GW2_WIND; likewise
 inline LARGE_INTEGER                   g_fx_qpc_last{};
@@ -586,9 +725,12 @@ inline uint32_t                        g_fxSeed = 1;
 inline float                           g_fxSpeed = 1.0f;
 inline bool                            g_fxPaused = false;
 inline std::vector<bool>               g_fxSolo;   // per SimInput emitter; empty or mismatched = all drawn
+inline std::vector<int>                g_fxBones;  // per SimInput emitter: its bone in g_joints, -1 none (by token, once per model)
+inline bool                            g_fxPosed = false;   // a clip has moved the emitters off their bind-pose joints
 
 inline ComPtr<ID3D11VertexShader>      g_partVs;
 inline ComPtr<ID3D11PixelShader>       g_partPs;
+inline ComPtr<ID3D11PixelShader>       g_partPsStraight;   // SrcAlpha source blends (shaders.h)
 inline ComPtr<ID3D11InputLayout>       g_partIl;
 inline ComPtr<ID3D11Buffer>            g_partVb;          // dynamic, rebuilt each frame
 inline ComPtr<ID3D11Buffer>            g_partCb;          // mvp
@@ -597,8 +739,6 @@ inline ComPtr<ID3D11BlendState>        g_blendAdd;        // additive (glow)
 inline ComPtr<ID3D11ShaderResourceView> g_softDisc;       // procedural soft radial sprite
 
 ComPtr<ID3D11ShaderResourceView> make_srv(const std::vector<uint8_t>& px, int w, int h); // fwd
-
-struct PartVtx { float x, y, z, u, v, lu, lv, r, g, b, a; };
 
 // ---------------------------------------------------------------------------
 // Cross-file entry points. Each is defined in the .cpp named beside it.
@@ -614,6 +754,20 @@ ComPtr<ID3D11ShaderResourceView> make_solid(uint8_t r, uint8_t g, uint8_t b, uin
 ComPtr<ID3D11ShaderResourceView> make_solid_cube(uint8_t level);
 ComPtr<ID3D11ShaderResourceView> make_solid_float(float v);
 LONGLONG now_qpc();
+
+// glass_material.cpp
+/// Compiles kGlass and makes its states. On failure g_glassPs stays null and no material is glass.
+void init_glass_pipeline();
+void release_glass_pipeline();
+/// The glass of @p m, or one with `on` false when its shader does not draw the scene.
+GlassGPU build_glass(const GameMaterial& m, const ModelPreview& model);
+/// A two-texture coloured glow (kGateShader), drawn by the glass pass; off for any other shader.
+GlassGPU build_gate(const GameMaterial& m, const ModelMaterialCPU& mat, const ModelPreview& model);
+/// Its colours at rest, or with the constants a clip sets (@p now). Nothing on real glass.
+void set_gate_colours(GlassCB& cb, const ModelMaterialCPU& m, const LiveConstants* now);
+/// Draws @p s with @p mat's glass over what is on the target, then binds the Full pipeline back.
+/// g_cb, the vertex and index buffers must already be set for @p s.
+void draw_glass(const SubMesh& s, const MaterialGPU& mat, Vec3 eye);
 
 // game_material.cpp
 UINT8 game_write_mask(uint32_t passFlags);
@@ -642,11 +796,23 @@ UINT game_sem_off(const char* semantic, UINT index);
 bool build_one_game_mat(const GameMaterial& c, const ModelPreview& model, GameMatGPU& g,
                         const std::vector<ComPtr<ID3D11ShaderResourceView>>& srvs);
 /// As above with the material's own textures; albLumSum/albWSum (may be null) accumulate albedo luminance.
+/// `uploaded` (may be null; one entry per model texture) keeps each texture's upload for the next material.
 bool build_one_game_mat(const GameMaterial& c, const ModelPreview& model, GameMatGPU& g, double* albLumSum,
-                        double* albWSum);
+                        double* albWSum, std::vector<ComPtr<ID3D11ShaderResourceView>>* uploaded = nullptr);
 void build_game_materials(const ModelPreview& model);
 void setup_game_uniforms();
 void apply_env_uniforms();
+
+// part_view.cpp
+void init_parts(const ModelPreview& model);   ///< one part per g_subs entry; needs their `ordinal`
+void set_part_clips(const ModelPreview& model);
+void update_parts();                          ///< SubMesh::partShown for the selected clip and playhead
+/// Whether anything of material @p material is shown: its cloth is drawn only then.
+bool material_parts_shown(uint32_t material);
+
+// material_preview.cpp
+/// Frees the thumbnail targets and sphere when they were made on the current view's device.
+void release_material_preview();
 
 // geometry.cpp
 bool upload_scene_model(const ModelPreview& model, SceneModelGPU& out);
@@ -656,6 +822,11 @@ void build_skeleton(const ModelPreview& model);
 void rebuild_skel_lines();
 void update_bone_palette();
 bool cpu_skin_into(ID3D11Buffer* dst);
+
+// model_renderer.cpp: draws s with the bound shaders as the client does: a triangle with a
+// reversed copy is culled by its material (passFlags), or both copies tie on depth and the
+// inward one shows in patches; the rest stay two-sided. Leaves g_ib and g_rsSolid bound.
+void draw_game_geometry(const SubMesh& s, uint32_t passFlags);
 
 // lighting.cpp
 void post_process_relight();
@@ -672,6 +843,28 @@ void clear_color_by_model();   // drops this model's islands (clear_model)
 /// first call) and, colouring by UV island, the model's islands built. False falls back to
 /// the ordinary draw, and the legend says the colouring is unavailable.
 bool color_by_drawable();
+
+// normal_view.cpp
+inline bool normal_mode(ColorBy by) { return by == ColorBy::NormalMap || by == ColorBy::WorldNormal; }
+/// Reads off @p c what the normal views and the cutoff slider need of @p g (single model only).
+void prepare_debug_shaders(const GameMaterial& c, GameMatGPU& g);
+/// The pixel shader to shade @p g with: its own, or with the cutoff moved the edited one.
+ID3D11PixelShader* game_ps(GameMatGPU& g);
+/// Whether @p g is drawn with a moved cutoff now.
+bool cutoff_moved(const GameMatGPU& g);
+/// Binds the moved cutoff's value at dxbc_patch::kCutoffRegister. Nothing while it is not moved.
+void bind_cutoff();
+/// lighting.cpp: the picture so far into g_behindSRV, for GameMatGPU::sceneSlots.
+bool copy_scene_behind();
+bool normal_view_drawable();
+void render_normal_view(const Mat4& view, const Mat4& proj);
+/// One copy's normal maps, called by render_game_copy with every game constant set.
+void draw_normal_maps(ID3D11Buffer* vbUse, const Mat4& model, const Mat4& mvp);
+std::vector<ColorByRow> normal_view_legend(size_t max_rows);
+
+// model_renderer.cpp
+/// render_game's draw with the normal maps in place of the shading.
+void render_game_normals(ID3D11Buffer* vbUse);
 
 // particles.cpp
 void capture_effects(const ModelPreview& model);
@@ -724,7 +917,7 @@ void for_each_lod_copy(F&& fn) {
         const LodCell* row = g_lod_cells.data() + i * m;
         for (size_t k = 0; k < m; ++k) {
             SubMesh& s = g_subs[k];
-            s.visible = row[k].set >= 0;
+            s.visible = row[k].set >= 0 && !s.discarded;
             if (!s.visible) continue;
             s.lod = row[k].set;
             s.indexStart = row[k].start;

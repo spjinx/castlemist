@@ -1,14 +1,14 @@
 {
   "name": "com.castlemist.avatar",
   "displayName": "Castlemist Avatar",
-  "version": "0.6.1",
+  "version": "0.6.2",
   "unity": "2022.3",
   "description": "Castlemist character exports as Unity humanoids with the GW2 animator, and the VRChat avatar steps. Add the Castlemist package first.",
   "dependencies": {
-    "com.castlemist.unity": "0.6.1"
+    "com.castlemist.unity": "0.6.2"
   },
   "vpmDependencies": {
-    "com.castlemist.unity": "0.6.1"
+    "com.castlemist.unity": "0.6.2"
   },
   "author": {
     "name": "spjinx",
@@ -17,5 +17,5 @@
   "license": "MIT",
   "documentationUrl": "https://spjinx.github.io/castlemist/unity/avatars/",
   "changelogUrl": "https://spjinx.github.io/castlemist/release-notes/",
-  "url": "https://github.com/spjinx/castlemist/releases/download/v0.6.1/com.castlemist.avatar-0.6.1.zip"
+  "url": "https://github.com/spjinx/castlemist/releases/download/v0.6.2/com.castlemist.avatar-0.6.2.zip"
 }

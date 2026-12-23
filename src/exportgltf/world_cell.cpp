@@ -323,11 +323,12 @@ bool write_cell_gltf(const std::string& glbPathUtf8, const cw::Cell& c, const Ce
     json children = json::array();
     const bool hasTerrain = terrain.vertices() > 0 && !terrain.idx.empty();
     const bool hasWater = water && water->vertices() > 0 && !water->idx.empty();
-    // Images in a fixed order: albedo, then water.
+    // Images in a fixed order: albedo, then water. Each covers its cell once, edge to
+    // edge: clamped, or the cell's border would show its far side (a line between cells).
     const int albedoTex = hasTerrain && !images.albedoUri.empty()
-                              ? w.add_texture_uri(0, images.albedoUri, c.id + "_albedo") : -1;
+                              ? w.add_texture_uri(0, images.albedoUri, c.id + "_albedo", true) : -1;
     const int waterTex = hasWater && !images.waterUri.empty()
-                             ? w.add_texture_uri(0, images.waterUri, c.id + "_water") : -1;
+                             ? w.add_texture_uri(0, images.waterUri, c.id + "_water", true) : -1;
 
     if (hasTerrain) {
         const int mat = w.add_material(json{{"name", "Terrain"}, {"pbrMetallicRoughness", textured_pbr(albedoTex)}});

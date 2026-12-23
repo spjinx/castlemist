@@ -1,7 +1,7 @@
 #ifndef CASTLEMIST_FORMAT_TEXT_VARIANTS_H
 #define CASTLEMIST_FORMAT_TEXT_VARIANTS_H
 
-// The txtV variant map (TextPackVariants, chunk "vari": {textId, variantTextIds[]}[]),
+// The txtV variant map (TextPackVariants, chunk "vari": {textId, variantVoiceIds[]}[]),
 // read with every bound checked, as text_voices.h reads txtv.
 //
 // Callers: the shell's TextPack listing (extract/textpack_listing.cpp) and the classic
@@ -14,12 +14,12 @@
 
 namespace castlemist::txtvari {
 
-/// One record, checked: its textId, and where its variant textIds lie in the blob.
+/// One record, checked: its textId, and where its variant voiceIds lie in the blob.
 /// The ids themselves are read on demand (variant_id), so records that share one
 /// variant array cost nothing more than records that do not.
 struct VariantRecord {
     uint32_t text_id = 0;
-    uint32_t count = 0;    ///< variant textIds; all of them inside the chunk
+    uint32_t count = 0;    ///< variant voiceIds; all of them inside the chunk
     size_t first = 0;      ///< blob offset of the first one (dwords)
 };
 

@@ -6,6 +6,7 @@
 #include <functional>
 #include <optional>
 #include <unordered_map>
+#include <utility>
 
 namespace castlemist::ripper {
 namespace {
@@ -121,15 +122,16 @@ const std::vector<Slider>& sliders() {
     return k;
 }
 
-// The edit at sign s (+1 / -1): scales invert, rotations and moves negate.
-Mat edit_matrix(const Edit& e, const ModelJoint& j, double centre_x, int s) {
+// The edit at sign s (+1 / -1): scales invert, rotations and moves negate. A move grows with
+// the head (`size`), so a slider does as much on a big face as on a small one.
+Mat edit_matrix(const Edit& e, const ModelJoint& j, double centre_x, int s, double size) {
     const double cx = j.pos[0], cy = j.pos[1], cz = j.pos[2];
     auto sc = [&](double v) { return s > 0 ? v : 1.0 / v; };
     const double side = j.pos[0] >= centre_x ? 1.0 : -1.0;
     Mat m = translate(-cx, -cy, -cz);
     m = mul(m, scale(sc(e.scale[0]), sc(e.scale[1]), sc(e.scale[2])));
     m = mul(m, rotate_x(s * e.rot_x));
-    m = mul(m, translate(cx + s * (e.move[0] + side * e.out), cy + s * e.move[1], cz + s * e.move[2]));
+    m = mul(m, translate(cx + s * size * (e.move[0] + side * e.out), cy + s * size * e.move[1], cz + s * size * e.move[2]));
     return m;
 }
 
@@ -145,6 +147,10 @@ const std::vector<std::string>& face_slider_names() {
 }
 
 namespace {
+
+// Human, norn and sylvari men and the charr have no bone:EyeParentL/R: there the eye, its lids and its
+// brow hang from the head. The same edit on each of them about the eye does what the parent would.
+constexpr const char* kEyeParts[] = {"bone:Eye", "bone:EyelidUpper", "bone:EyelidBotm", "bone:BrowInner", "bone:BrowOuter"};
 
 // A shape key: every joint's effective deformation (its own edit, then its
 // parents'), and whether it moves at all.
@@ -176,12 +182,26 @@ Key make_key(const Rig& rig, std::string name, float weight, const std::vector<E
           std::vector<bool>(model.joints.size(), false)};
     std::vector<Mat> own(model.joints.size(), identity());
     std::vector<bool> has(model.joints.size(), false);
+    const auto joint = [&](const std::string& n) {
+        const auto it = rig.by_name.find(n);
+        return it == rig.by_name.end() ? -1 : it->second;
+    };
+    const auto edit = [&](int ji, const Edit& e, int pivot) {
+        const size_t j = static_cast<size_t>(ji);
+        own[j] = mul(own[j], edit_matrix(e, model.joints[static_cast<size_t>(pivot)], rig.centre_x, sign, model.headSize));
+        has[j] = true;
+    };
     for (const Edit& e : edits) {
-        auto it = rig.by_name.find(e.joint);
-        if (it == rig.by_name.end()) continue;
-        const size_t ji = static_cast<size_t>(it->second);
-        own[ji] = mul(own[ji], edit_matrix(e, model.joints[ji], rig.centre_x, sign));
-        has[ji] = true;
+        const std::string name_of = e.joint;
+        if (const int ji = joint(name_of); ji >= 0) {
+            edit(ji, e, ji);
+        } else if (name_of == "bone:EyeParentL" || name_of == "bone:EyeParentR") {
+            const std::string side = name_of.substr(name_of.size() - 1);
+            const int eye = joint("bone:Eye" + side);
+            if (eye < 0) continue;
+            for (const char* part : kEyeParts)
+                if (const int pj = joint(part + side); pj >= 0) edit(pj, e, eye);
+        }
     }
     std::vector<int> done(model.joints.size(), 0);
     std::function<void(size_t)> resolve = [&](size_t ji) {
@@ -294,15 +314,64 @@ const std::vector<NamedKey>& vrchat_keys() {
 
 } // namespace
 
+namespace {
+
+// A slider's value (0..1, missing = 0.5) as the weight of its "+" (sign +1) or "-" key.
+float slider_weight(const std::map<std::string, float>& values, const std::string& slider, int sign) {
+    const auto v = values.find(slider);
+    const float value = v == values.end() ? 0.5f : std::clamp(v->second, 0.0f, 1.0f);
+    return std::max(0.0f, (value - 0.5f) * 2 * static_cast<float>(sign));
+}
+
+// The slider a morph is a key of and its sign, or -1.
+std::pair<int, int> slider_of(const std::string& morph) {
+    if (morph.empty() || (morph.back() != '+' && morph.back() != '-')) return {-1, 0};
+    const std::vector<std::string>& names = face_slider_names();
+    for (size_t i = 0; i < names.size(); ++i)
+        if (names[i].size() + 1 == morph.size() && morph.compare(0, names[i].size(), names[i]) == 0)
+            return {static_cast<int>(i), morph.back() == '+' ? 1 : -1};
+    return {-1, 0};
+}
+
+} // namespace
+
+std::vector<float> face_morph_weights(const ModelMeshCPU& mesh, const std::map<std::string, float>& values) {
+    std::vector<float> out;
+    for (const MorphTargetCPU& t : mesh.morphs) {
+        const auto [slider, sign] = slider_of(t.name);
+        out.push_back(slider < 0 ? t.weight : slider_weight(values, face_slider_names()[static_cast<size_t>(slider)], sign));
+    }
+    return out;
+}
+
+std::vector<float> face_slider_reach(const ModelPreview& model) {
+    std::vector<float> out(face_slider_names().size(), 0.0f);
+    for (const ModelMeshCPU& mesh : model.meshes) {
+        if (mesh.uvDiscarded || mesh.morphs.empty()) continue;
+        std::vector<bool> drawn(mesh.vertices.size(), false);
+        for (const uint32_t i : mesh.indices)
+            if (i < drawn.size()) drawn[i] = true;
+        for (const MorphTargetCPU& t : mesh.morphs) {
+            const int slider = slider_of(t.name).first;
+            if (slider < 0 || t.delta.size() != mesh.vertices.size() * 3) continue;
+            float& best = out[static_cast<size_t>(slider)];
+            for (size_t v = 0; v < drawn.size(); ++v) {
+                if (!drawn[v]) continue;
+                const float* d = &t.delta[v * 3];
+                best = std::max(best, std::sqrt(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]));
+            }
+        }
+    }
+    return out;
+}
+
 size_t add_face_morphs(ModelPreview& model, const std::map<std::string, float>& values) {
     const std::optional<Rig> rig = rig_of(model);
     if (!rig) return 0;
     std::vector<Key> keys;
     for (const Slider& sl : sliders()) {
-        auto v = values.find(sl.name);
-        const float value = v == values.end() ? 0.5f : std::clamp(v->second, 0.0f, 1.0f);
-        keys.push_back(make_key(*rig, std::string(sl.name) + "+", std::max(0.0f, (value - 0.5f) * 2), sl.edits, +1));
-        keys.push_back(make_key(*rig, std::string(sl.name) + "-", std::max(0.0f, (0.5f - value) * 2), sl.edits, -1));
+        keys.push_back(make_key(*rig, std::string(sl.name) + "+", slider_weight(values, sl.name, +1), sl.edits, +1));
+        keys.push_back(make_key(*rig, std::string(sl.name) + "-", slider_weight(values, sl.name, -1), sl.edits, -1));
     }
     return bake_keys(model, keys);
 }

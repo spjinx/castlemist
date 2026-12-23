@@ -49,6 +49,7 @@ struct ClipMaterialFrame {
     struct Const {
         uint32_t token = 0;
         float value[4] = {0, 0, 0, 0};
+        bool operator==(const Const&) const = default;
     };
     uint8_t uvDriven = 0;                     ///< Bit n: UV set n carries a clip offset.
     float uvOffset[kClipUvSets][2] = {};      ///< (U, V) added to UV set n, where uvDriven says so.
@@ -61,6 +62,7 @@ struct ClipMaterialFrame {
 
     void clear() { *this = ClipMaterialFrame{}; }
     bool empty() const { return uvDriven == 0 && consts.empty(); }
+    bool operator==(const ClipMaterialFrame&) const = default;
 };
 
 /// @brief The uvAnimId hooks of a parsed material (ModelMaterialCPU::uvAnimBindings).

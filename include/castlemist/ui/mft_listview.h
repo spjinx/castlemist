@@ -80,6 +80,20 @@ void set_name_provider(HWND listview, NameProvider provider);
 using AssetPathProvider = std::function<const std::wstring*(uint32_t base_id)>;
 void set_asset_path_provider(HWND listview, AssetPathProvider provider);
 
+/// A content folder's name: whole ("Gw2.Common.Effect.MTX", the row's tooltip), and as the
+/// Name cell shows it behind the asset marker ("Effect.MTX").
+struct ContentFolderName {
+    std::wstring full;
+    std::wstring label;
+};
+
+/// Optional provider for the content folder of an object that uses the row's files. Asked
+/// last: a folder says less than a game name, an asset path or a guess, so it shows only
+/// while the row has none of those (a guess that arrives later replaces it).
+/// The returned name is used immediately. Return nullptr when the row has none.
+using ContentFolderProvider = std::function<const ContentFolderName*(const std::vector<uint32_t>& file_ids)>;
+void set_content_folder_provider(HWND listview, ContentFolderProvider provider);
+
 /// Optional provider for a GUESSED name (name_guess.h), asked only for rows with
 /// neither an API name nor an asset path. The list shows it as "~ <text>" in the theme's
 /// subtle (grey) colour -- the selected or hot row keeps the control's own text
@@ -124,12 +138,12 @@ void redraw_visible_rows(HWND listview);
 size_t redraw_rows_showing(HWND listview, const std::vector<uint32_t>& base_ids);
 
 /// The Name cell of @p base_id's row as this list draws it, from the same providers and
-/// in the same tiers (API name, then asset path leaf, then guess): the browser shell's
+/// in the same tiers (API name, asset path leaf, guess, content folder): the browser shell's
 /// list shows the classic list's names this way. @p fetch asks the providers for what
 /// they do not have yet (a name request, a guess job), as painting a row does.
-/// @p path receives the asset path an AssetPath name came from. Pending: no name yet,
-/// but a name request is out (text is empty).
-enum class RowNameTier : uint8_t { Api, AssetPath, Guess, Blank, Pending };
+/// @p path receives the asset path an AssetPath name came from, or a Folder's whole
+/// name. Pending: no name yet, but a name request is out (text is empty).
+enum class RowNameTier : uint8_t { Api, AssetPath, Guess, Folder, Blank, Pending };
 RowNameTier row_name_of(HWND listview, uint32_t base_id, bool fetch, std::wstring& text, std::wstring* path = nullptr);
 
 /// Called after redraw_visible_rows (@p base_ids null: any row may read differently)

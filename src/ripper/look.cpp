@@ -94,4 +94,48 @@ void apply_look(AssemblyOptions& options, const character::CharacterLook& look, 
                 }
 }
 
+namespace {
+
+/// The colour a new character has from each palette race_palettes() names for a skin, a head of hair and an eye.
+struct FirstColour {
+    uint32_t palette;
+    character::DyeShift shift;
+    uint32_t color = 0;  // 0: the palette's first
+};
+constexpr FirstColour kFirstColours[] = {
+    {67, {-8, 1, 4, 1.03125f, 0.8984375f}, 416},           // skin: human, norn. "Mid 1": the first is almost white
+    {89, {0, 0.7890625f, 8, 0.234375f, 1.546875f}},        // asura
+    {20, {5, 0.796875f, 10, 0.0625f, 1.828125f}},          // charr
+    {70, {17, 1.2109375f, 85, 0.328125f, 1.25f}},          // sylvari
+    {72, {-46, 0.7578125f, 257, 0.140625f, 1.5234375f}},   // hair: human, norn, asura
+    {57, {5, 0.796875f, 10, 0.0625f, 1.828125f}},          // charr
+    {50, {45, 1.4453125f, 10, 0.0234375f, 1.5625f}},       // sylvari
+    {6, {0, 1, 40, 0.234375f, 0.3984375f}},                // eyes: human, norn
+    {15, {0, 1, 80, 0.125f, 0.71875f}},                    // asura, charr
+    {25, {4, 1.25f, 5, 0.28125f, 1.9921875f}},             // sylvari
+};
+
+std::optional<character::DyeShift> first_colour(uint32_t palette_uid, bool read_map) {
+    const auto* known = std::find_if(std::begin(kFirstColours), std::end(kFirstColours),
+                                     [&](const FirstColour& c) { return c.palette == palette_uid; });
+    if (known == std::end(kFirstColours)) known = nullptr;
+    if (read_map && cmap::built()) {
+        if (known && known->color)
+            if (const auto shift = palette_shift(palette_uid, known->color)) return shift;
+        if (const cmap::Palette* p = cmap::palette(palette_uid))
+            if (!p->colors.empty() && !p->colors.front().materials.empty())
+                return to_dye_shift(p->colors.front().materials[0]);
+    }
+    return known ? std::optional(known->shift) : std::nullopt;
+}
+
+} // namespace
+
+void apply_first_colours(AssemblyOptions& options, const std::string& race, const std::string& gender, bool read_map) {
+    const RacePalettes pal = race_palettes(race, gender);
+    options.skin_tint = first_colour(pal.skin, read_map);
+    options.hair_tint = options.hair_tint2 = first_colour(pal.hair, read_map);
+    options.eye_tint = first_colour(pal.eye, read_map);
+}
+
 } // namespace castlemist::ripper

@@ -26,6 +26,15 @@ namespace castlemist::render {
 /// bgfx uniform name -> value (float4 blocks, matrices as 16 floats).
 using GameVals = std::map<std::string, std::vector<float>>;
 
+/// @brief `CharLightCurve`: what the character shaders make of a light level of 0, 0.5 and 1
+///        (straight lines between, base colour times the result; AMAT 16082 PS 29).
+///
+/// The client's own start value, the curve that changes nothing: its graphics start-up sets
+/// the global `chrltcr` to (0, 0.5, 1, 0) (Gw2-64.exe build of 2026-12-17, RVA 0xA6D424,
+/// constant at 0x1C11E60). A map may set another through its character lighting (RVA 0xC71693;
+/// (0.5, 0.65, 1) and (0.62, 0.76, 1) are its stock ones); all of them end at 1.
+inline constexpr float kCharLightCurve[4] = {0.0f, 0.5f, 1.0f, 0.0f};
+
 /// @brief The engine uniforms that do not come from the light rig or the
 ///        camera: TexTransforms, LightBuffer, fxclr, AlphaRef, fog / shadow /
 ///        local-light switches (game_material.cpp documents each value).

@@ -11,6 +11,7 @@
 #include "castlemist/extract/shader_recipe.h"
 #include "castlemist/native/dxbc_ir.hpp"
 #include "castlemist/native/gw2model.hpp"
+#include "detail/time_use.h"
 
 #include <d3dcompiler.h>
 
@@ -296,6 +297,33 @@ float4 main(PI i) : SV_TARGET {
     CHECK(g && g->bound && g->kind == "material");
 }
 
+// The soft-edge shape of the game's effect shaders (AMAT 20760): the compiler ends with
+// `mul r0.xyzw, r0.xxxx, r1.xyzw`, whose alpha takes the old r0.x and not the red just written.
+CM_TEST(shader_recipe, fade_written_over_itself_keeps_the_channels_apart) {
+    namespace dxbc = castlemist::dxbc;
+    const AmatSet set = make_set(R"(
+float4 main(PI i) : SV_TARGET {
+    float f = saturate(i.uv.z);
+    f = f * f * (3 - 2 * f);
+    float4 c = t0.Sample(s0, i.uv.xy) * i.col.a;
+    c.rgb *= i.col.rgb;
+    c.rgb = c.rgb + c.rgb;
+    return c * f * (1 - i.uv.w);
+})", {});
+    const auto p = dxbc::decodeBgfx(set.shaders[1].dxbc.data(), set.shaders[1].dxbc.size());
+    CHECK(std::any_of(p.code.begin(), p.code.end(), [](const auto& i) {
+        return i.opcode == dxbc::kMul && i.ops[0].type == dxbc::kOpTemp && i.ops[0].mask == 15 &&
+               std::any_of(i.ops.begin() + 1, i.ops.end(), [&](const auto& o) {
+                   return o.type == dxbc::kOpTemp && o.reg() == i.ops[0].reg() && o.swz[3] != 3;
+               });
+    }));
+    const auto r = recipe(set);
+    const auto* t0 = sampler(*r, 0);
+    CHECK(t0 != nullptr);
+    for (size_t c = 0; c < 3; ++c) CHECK(!has(t0->channels[c].uses, "opacity"));
+    CHECK(has(t0->channels[3].uses, "opacity"));
+}
+
 // The env tint read as a scalar: only envcr.x.
 CM_TEST(shader_recipe, envcr_components_read) {
     const AmatSet set = make_set(R"(
@@ -497,4 +525,63 @@ CM_TEST(shader_recipe_fixtures, research_note_spot_checks) {
         CHECK(r->decoded);
         CHECK(r->psHash != 0 && r->psNormHash != 0 && r->vsHash != 0);
     }
+}
+
+// Does the clock move the picture (render/detail/time_use.h)? One scrolling glow, asked with
+// different constants and textures.
+CM_TEST(time_use, follows_time_to_the_picture) {
+    const char* vs = R"(
+cbuffer C : register(b0) { float4 Time; float4 speed; float4 wind; };
+struct VO { float4 uv : TEXCOORD0; float4 pos : SV_POSITION; };
+VO main(float3 pos : POSITION, float2 uv : TEXCOORD0) {
+    VO o;
+    o.uv = float4(uv, uv + frac(Time.x * speed.xy));
+    o.pos = float4(pos + sin(Time.x) * wind.xyz, 1);
+    return o;
+}
+)";
+    const char* ps = R"(
+cbuffer C : register(b0) { float4 Time; float4 pulse; float4 edge; };
+Texture2D base : register(t0); Texture2D glow : register(t1); SamplerState s : register(s0);
+float4 main(float4 uv : TEXCOORD0) : SV_TARGET {
+    float4 c = base.Sample(s, uv.xy);
+    clip(c.a + Time.x * edge.x - 0.25);
+    return float4(c.rgb + glow.Sample(s, uv.zw).rgb * (1 - pulse.x * Time.z), c.a * Time.z);
+}
+)";
+    using castlemist::render::TimeInputs;
+    using castlemist::render::TimeUse;
+    const auto v = bgfx('V', {{"Time", 0, 1}, {"speed", 16, 1}, {"wind", 32, 1}}, compile(vs, "vs_5_0"));
+    const auto p = bgfx('F', {{"Time", 0, 1}, {"pulse", 16, 1}, {"edge", 32, 1}}, compile(ps, "ps_5_0"));
+    CHECK(TimeUse::declares_time(v));
+    const TimeUse use(v, p);
+    const auto moves = [&](std::map<std::string, float> set, std::optional<float> glow, bool colour, bool alpha) {
+        TimeInputs in;
+        in.uniform = [&](const std::string& name, int) -> std::optional<float> { return set[name]; };
+        in.texel = [&](int slot, int) { return slot == 1 ? glow : std::nullopt; };
+        in.colour = colour;
+        in.alpha = alpha;
+        return use.moves(in);
+    };
+    CHECK(!moves({}, std::nullopt, true, false));                       // declared, all speeds 0
+    CHECK(moves({{"speed", 0.1f}}, std::nullopt, true, false));         // the glow scrolls
+    CHECK(!moves({{"speed", 0.1f}}, 0.0f, true, false));                // a black glow map
+    CHECK(!moves({{"speed", 0.1f}}, 1.0f, true, false));                // or a plain one
+    CHECK(!moves({{"speed", 1e-20f}}, std::nullopt, true, false));      // a file's idea of 0
+    CHECK(moves({{"pulse", 0.4f}}, 1.0f, true, false));                 // it pulses instead
+    CHECK(!moves({{"pulse", 0.4f}}, 0.0f, true, false));
+    CHECK(!moves({{"pulse", 0.4f}}, 1.0f, false, false));               // no colour written
+    CHECK(moves({{"wind", 0.5f}}, 0.0f, false, false));                 // the shape itself sways
+    CHECK(moves({{"edge", 0.5f}}, 0.0f, true, false));                  // or is cut away
+    CHECK(moves({}, 0.0f, true, true));                                 // alpha, when it blends
+}
+
+CM_TEST(time_use, blend_factors_that_read_an_alpha) {
+    using castlemist::render::blend_reads_source_alpha;
+    using castlemist::render::blend_reads_target_alpha;
+    CHECK(blend_reads_source_alpha(0x6565) && !blend_reads_target_alpha(0x6565));   // SrcAlpha, InvSrcAlpha
+    CHECK(!blend_reads_source_alpha(0x2222) && !blend_reads_target_alpha(0x2222));  // One, One
+    CHECK(!blend_reads_source_alpha(0x2828) && blend_reads_target_alpha(0x2828));   // One, InvDstAlpha
+    CHECK(blend_reads_source_alpha(0x222b) && blend_reads_target_alpha(0x222b));    // SrcAlphaSat, One
+    CHECK(!blend_reads_target_alpha(0x7722));   // the alpha's own factors change no colour
 }

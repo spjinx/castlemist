@@ -114,6 +114,66 @@ CM_TEST(terrain_blend, ground_uv_repeats) {
     ground_uv(0.5f, 0.25f, 8, uv);
     CHECK(near(uv[0], 4) && near(uv[1], 2));
     CHECK(kGroundRepeatsPerChunk == 8.0f);
+    // 8 is exactly (s, t) * 8, as before the stored number was used: no shift.
+    ground_uv(0.3f, 0.7f, 8, uv);
+    CHECK(uv[0] == 0.3f * 8.0f && uv[1] == 0.7f * 8.0f);
+}
+
+// The game writes (s, t) * n - n / 2: the pattern is centred on the chunk. With wrap
+// addressing only frac(n / 2) shows: nothing for 2, 4, 8; half a texture for 1.
+CM_TEST(terrain_blend, ground_uv_is_centred) {
+    CHECK_EQ(ground_uv_shift(8), 0.0f);
+    CHECK_EQ(ground_uv_shift(4), 0.0f);
+    CHECK_EQ(ground_uv_shift(2), 0.0f);
+    CHECK_EQ(ground_uv_shift(1), 0.5f);
+    CHECK_EQ(ground_uv_shift(0), 0.0f);
+    float uv[2];
+    ground_uv(0.5f, 0.5f, 1, uv);      // the chunk's centre is the texture's corner (0 mod 1)
+    CHECK(near(uv[0], 0) && near(uv[1], 0));
+    ground_uv(0.0f, 1.0f, 1, uv);      // the chunk's corners are the texture's centre
+    CHECK(near(uv[0], -0.5f) && near(uv[1], 0.5f));
+    for (float n : {1.0f, 2.0f, 4.0f, 8.0f}) {   // equal to the game's formula up to whole repeats
+        ground_uv(0.3f, 0.9f, n, uv);
+        const float gu = 0.3f * n - n / 2, gv = 0.9f * n - n / 2;
+        CHECK(near(uv[0] - gu, std::round(uv[0] - gu)) && near(uv[1] - gv, std::round(uv[1] - gv)));
+    }
+    // 0 repeats: every point of the chunk reads the same texel.
+    ground_uv(0.1f, 0.8f, 0, uv);
+    CHECK(uv[0] == 0.0f && uv[1] == 0.0f);
+    ground_uv(0.9f, 0.2f, 0, uv);
+    CHECK(uv[0] == 0.0f && uv[1] == 0.0f);
+}
+
+// A chunk's repeats: its stored tiling byte of the UV set the slot is drawn with; 8 where it stores none.
+CM_TEST(terrain_blend, ground_repeats_from_the_stored_tiling) {
+    castlemist::world::TerrainMaterial m;
+    CHECK_EQ(ground_repeats(m, 0), 8.0f);              // nothing stored: the common 8
+    CHECK_EQ(ground_repeats(m, 0, 3.0f), 3.0f);        // or the caller's fallback
+    m.tilingCount = 3;
+    m.tiling[0] = 8; m.tiling[1] = 1; m.tiling[2] = 4;
+    for (int k = 0; k < 4; ++k) CHECK_EQ(ground_repeats(m, k), 1.0f);   // tiling[0] is never used
+    CHECK_EQ(ground_repeats_of_set(m, 1), 1.0f);
+    CHECK_EQ(ground_repeats_of_set(m, 2), 4.0f);
+    CHECK_EQ(ground_repeats_of_set(m, 0), 8.0f);       // set 0 is the page UV: not tiled, the fallback
+    m.groundUvSet[0] = 2;                              // a shader that draws the first texture with the third set
+    CHECK_EQ(ground_repeats(m, 0), 4.0f);
+    CHECK_EQ(ground_repeats(m, 1), 1.0f);
+    m.tiling[1] = 0;                                   // a stored 0 is a number, not "unknown"
+    CHECK_EQ(ground_repeats(m, 1), 0.0f);
+    m.tilingCount = 1;                                 // an old version with one byte: unknown
+    CHECK_EQ(ground_repeats(m, 1), 8.0f);
+    // The five terrain shaders whose first ground texture is on the third UV set.
+    for (uint32_t id : {184991u, 197591u, 293481u, 1151160u, 1840602u}) CHECK_EQ(terrain_slot0_uv_set(id), 2);
+    for (uint32_t id : {187795u, 184989u, 421456u, 0u}) CHECK_EQ(terrain_slot0_uv_set(id), 1);
+    // All 27 shaders whose UV sets were read are known; any other id is not (terrain.cpp warns once per map).
+    size_t known = 0;
+    for (uint32_t id : {197591u, 187795u, 184989u, 421456u, 679005u, 195296u, 908244u, 198157u, 1151160u, 184796u,
+                        190649u, 969752u, 184993u, 274867u, 196664u, 198156u, 450157u, 293481u, 184991u, 2065708u,
+                        1262387u, 283811u, 465193u, 196663u, 283812u, 1840602u, 274862u})
+        known += terrain_shader_known(id);
+    CHECK_EQ(known, size_t(27));
+    CHECK_FALSE(terrain_shader_known(0));
+    CHECK_FALSE(terrain_shader_known(123456));
 }
 
 CM_TEST(anim, resolve_exact_hit) {

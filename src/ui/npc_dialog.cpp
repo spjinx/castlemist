@@ -34,7 +34,7 @@ constexpr UINT WM_APP_NPC_BUILT = WM_APP + 30;  // lParam: BuildResult* (owned b
 constexpr UINT WM_APP_NPC_NAMES = WM_APP + 31;  // lParam: NamesResult* (owned by the receiver)
 constexpr int ID_NPC_FILTER = 2200, ID_NPC_CREATURES = 2201, ID_NPC_LIST = 2202, ID_NPC_CLIPS = 2203;
 constexpr UINT_PTR ID_NPC_SHOW_CLIPS = 2204, ID_NPC_OPEN_MODEL = 2205, ID_NPC_EXPORT = 2206, ID_NPC_CLOSE = 2207,
-                ID_NPC_FETCH_NAMES = 2208, ID_NPC_UNITY = 2209;
+                ID_NPC_FETCH_NAMES = 2208, ID_NPC_UNITY = 2209, ID_NPC_BODY = 2214;
 
 struct BuildResult {
     unsigned generation = 0;
@@ -273,7 +273,7 @@ void show_clips() {
 }
 
 // A body file opens in the main browser. A race-body NPC has none: the Character Ripper dresses
-// one from its first look, the same body export writes as body.glb, and the viewer shows it.
+// one from its first look and the viewer shows it as in game, without the body under the armor.
 void open_model() {
     const npc::NpcRecord* n = current_npc();
     if (!n) return;
@@ -299,6 +299,9 @@ void open_model() {
                L" in the viewer (" + std::to_wstring(m.notes.size()) + L" notes)");
 }
 
+// Both exports keep the body parts the NPC's armor covers, unless "Hide body under armor" is ticked.
+bool keep_body() { return IsDlgButtonChecked(g_wnd, static_cast<int>(ID_NPC_BODY)) != BST_CHECKED; }
+
 void export_selected() {
     const npc::NpcRecord* n = current_npc();
     if (!n) return;
@@ -315,7 +318,9 @@ void export_selected() {
     if (!ok) return;
     set_status(L"Exporting...");
     HCURSOR old = SetCursor(LoadCursorW(nullptr, IDC_WAIT));
-    npc::ExportResult r = npc::export_npc(g_app->data_gw2, *n, std::filesystem::path(folder));
+    npc::ExportOptions options;
+    options.hide_covered_body = !keep_body();
+    npc::ExportResult r = npc::export_npc(g_app->data_gw2, *n, std::filesystem::path(folder), options);
     SetCursor(old);
     set_status((r.ok ? L"Exported to " : L"Export failed: ") + r.folder.wstring() + L" (" + std::to_wstring(r.files.size()) +
                L" files, " + std::to_wstring(r.notes.size()) + L" notes)" +
@@ -328,7 +333,7 @@ void export_unity_selected() {
     const npc::NpcRecord* n = current_npc();
     if (!n) return;
     if (!g_app->dat_loaded) { set_status(L"Open Gw2.dat first - the models come from it."); return; }
-    export_unity_npc(g_wnd, *n, g_app->data_gw2.file_info.file_path, [](bool, const std::string& status) {
+    export_unity_npc(g_wnd, *n, g_app->data_gw2.file_info.file_path, keep_body(), [](bool, const std::string& status) {
         if (g_wnd) set_status(utf8_to_wide(status));
     });
 }
@@ -450,6 +455,7 @@ void open_npc_catalogue(HWND owner) {
     mk(L"BUTTON", L"Export...", BS_PUSHBUTTON, 220, 524, 100, 28, ID_NPC_EXPORT);
     mk(L"BUTTON", L"Export to Unity...", BS_PUSHBUTTON, 325, 524, 130, 28, ID_NPC_UNITY);
     mk(L"BUTTON", L"Fetch names (GW2 API)", BS_PUSHBUTTON, 460, 524, 170, 28, ID_NPC_FETCH_NAMES);
+    mk(L"BUTTON", L"Hide body under armor", BS_AUTOCHECKBOX | WS_TABSTOP, 640, 528, 165, 20, ID_NPC_BODY);
     mk(L"BUTTON", L"Close", BS_PUSHBUTTON, 810, 524, 80, 28, ID_NPC_CLOSE);
     g_status = mk(L"STATIC", L"", SS_LEFT, 10, 566, 880, 20, 0);
 

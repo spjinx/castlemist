@@ -312,3 +312,312 @@ clamped to the constant at 0x141932f24:
   life fraction: not traced). Alpha is then multiplied by a fade from the point's u along the
   strip, `((u - u0) / span) / 2x`, clamped 0..1, unless ring flag 2. A point with flag
   0x40000000 ends a strip (no fade, no join to the next).
+
+## Amendment 2026-12-21: joints, cloud space, and upstream 2551388
+
+Upstream commit 2551388 (Ridwan Hidayatullah, MIT) changed its preview's particle sim in five
+ways. Each was checked against the client reads above, the files and the game's shaders. No
+upstream code was taken: its sim reads spawnShape and the flags differently from the client.
+
+**Sample.** `gw2dat_cli fx-census --emitters`, 21 slices of 2,000 models spread evenly over the
+201,165 models (41,165 models, 4,550 with effects, 55,707 emitters, 2026-12 dat). Joints are
+in the bind pose, on the model's own skeleton or the external rig it names (1,137 of the
+models, 32.5 % of the emitters; counted since 2026-12-22, which changed the joint rows).
+
+| What | Emitters | Share |
+|---|---|---|
+| on a joint that is turned or scaled | 38,114 | 68.4 % |
+| ... scaled | 7,869 | 14.1 % |
+| ... scaled unevenly | 1,984 | 3.6 % |
+| file flags 0x4 (cloud matrix) | 28,129 | 50.5 % |
+| ... on a turned or scaled joint | 22,277 | 40.0 % |
+| ... with a transform of its own | 14,729 | 26.4 % |
+| emitterFlags 0x100 | 25,097 | 45.1 % |
+| spawnShape 4 / 5 (sphere / cylinder) | 32,187 | 57.8 % |
+| a size rate (scaleChange) | 27,659 | 49.7 % |
+| a Y size rate, flags 0x10 clear (two extents) | 5,824 | 10.5 % |
+| a Y size rate, flags 0x10 set (square all the same) | 3,995 | 7.2 % |
+| flipbook of more than one frame | 31,728 | 57.0 % |
+| ... whose pixel shader blends two frames | 1,149 | 2.1 % |
+| shader with `scalep`, `scaleb` and `TexTransform3A` | 3,849 | 6.9 % |
+
+**1. Emitters follow the joint's whole transform: taken.**
+- Read (2026-10-23): spawn multiplies position and velocity by the emitter's whole 3x3.
+- Measured: the Royal Flame Sword 2212721 hangs a spawn ball of radius 4 on a joint scaled
+  (0.51, 3.93, 1.0), 3.93 along the blade; its second emitter's joint is turned so its X runs
+  along the blade, x3.9. 84108's dust joints are scaled x5.2 to x32.6.
+- Assumed: the 3x3 the client uses includes the joint's (not re-read in the binary); sprite
+  sizes take the geometric mean of the three axis lengths of joint x transform (the read says
+  "|transform row|", which row is not known; they agree for an even scale).
+- fxsim: `EmitterIn::joint` / `jointScale` from the bind pose; shape offset, velocity and
+  acceleration go through the emitter's transform, then the joint; sizes x `jointScale`
+  unless flags 0x4. Without 0x4 the cloud's own velocity and acceleration stay in model axes.
+- ParticleEffects.cs divided speeds and the spawn shape back by the bone's scale (2026-11-06,
+  after a video of Searing Spell). That divide is gone (2026-12-22, below): Unity now does
+  what the sim does. Not checked in Unity or against the game.
+
+**2. "Local volume" emitters: taken, by another flag.**
+- Upstream keys on emitterFlags 0x100 with spawnShape 4 / 5 and a joint. 0x100 is on 45 % of
+  emitters (a distance tier, 2026-10-22) and shape 4 / 5 are the sphere and the cylinder here.
+- Measured on the aquarium shield 1601555: the bubbles spawn in a ball of radius 23 and the
+  cloud drifts at (0, 0, -40) on emitter joints scaled x0.103, while the cloud's own joint is
+  unscaled; the splash's cloud acceleration (0, 0, 25) points back into the bowl only through
+  the emitter's joint. Both emitters set file flags 0x4.
+- fxsim: under flags 0x4 the cloud's velocity and acceleration go through the emitter's
+  transform and joint with the particle's own.
+- Inferred from the files, not read in the client: the 2026-10-22 note says the positions
+  are "drawn through the cloud matrix" and does not say which matrix that is. The files
+  above only make sense if it is the emitter's joint x the emitter's transform, and if the
+  cloud's drift is in that space. Listed in `Sim::approximations()`.
+
+**3. Size change rates: already right.** Each extent grows by its own `scaleChange` per second
+and stops at 0; Y = X under file flags 0x10. Upstream reads the second size as an aspect
+unless it has a rate of its own, which differs on the 7.2 % above (1601555's spray stores a Y
+rate and sets 0x10). Not taken.
+
+**4. Frame blending: true, not in the sim.** Measured: the pixel shaders of AMAT 3107322
+sample the same texture at `v0.xy` and at `v0.zw` (the vertex shader packs uv0 and uv1, the
+next frame, into one register) and mix them. Which shader blends is per material: 2.1 % of
+emitters. The Unity export already does it (`_FrameBlend` per material, the texture sheet's
+second UV and blend stream). The app's two previews draw one frame with a stand-in sprite
+shader; to blend they need a per-material flag from the shader (the test in
+`fx_shader_facts`, tools/gw2dat_cli/main.cpp) and a second sample. Left for its own job.
+Not read: how the client fills the blend value.
+
+**5. Noise planes: not taken.** Upstream feeds its guess (a per-particle seed and the age) to
+the game's shaders that have `scalep`, `scaleb` and `TexTransform3A` (6.9 % of emitters), in
+its bgfx view. Castlemist's previews do not run the game's particle shaders, and what the
+client writes to uv1..uv3 is not read. The Unity shader gives those inputs per-particle
+randoms (GW2Particle.cginc). Nothing in fxsim depends on it.
+
+## Amendment 2026-12-22: review of the joint changes
+
+Corrections after review. Commits cfa1489 and af6e74e quote the 2026-10-22 note as "the
+emitter's matrix"; the note says "cloud matrix". The text above is corrected.
+
+**Flags 0x4 keeps the emitter's transform.** The first version dropped `transform` under
+0x4. 14,729 of the 28,129 sampled 0x4 emitters have one (52 %). 779344 has two emitter pairs on one bone with one transform
+(offset (0, 1.14, -2.89), scale about 2); one pair sets 0x4. Both pairs now start in the
+same place: over 20 seeds the 0x4 pair's spawn centre is 0.39 from the other pair's and
+3.43 from the bone. The transform is always applied to offset, velocity and acceleration,
+then the joint; under 0x4 the cloud's drift goes through both; 0x4 sizes stay unscaled.
+Inferred from the files.
+
+**Sizes** without 0x4 take the geometric mean scale of joint x transform (779344's plain
+pair: stored 7, drawn 10.6 to 14.3). A finite zero scale gives size 0; only a scale that is
+not finite falls back to 1.
+
+**External rigs.** A model without bones of its own names another model's rig. The bone
+lookup for clouds and emitters read the model's own, empty list, so those emitters sat at
+the model origin with no bone name (in the previews and in `_particles.json`). It now
+reads the rig in use. In the sample that is 1,137 models and 18,088 emitters (32.5 %). Test model: 34651.
+
+**Alpha blends.** AMAT 19255 (84108's dust) blends SrcAlpha / InvSrcAlpha and its pixel
+shader ends in `mul r1, sample, v1`, `add r1.xyz, r1, r1`, `o0.w = alpha`: it writes
+2 x texture x colour and leaves the alpha to the blend. Both previews multiplied the
+colour by alpha as well. A SrcAlpha source blend now gets the colour as it is. The x2 is
+read per shader (`ModelMaterialCPU::colourTimesTwo`, exactly that instruction pattern) and
+used only where it is found. Other blends are drawn as before; whether their shaders
+premultiply was not checked. The vertex shader was not read: if it halves the colour, the
+x2 only undoes that.
+
+**Hidden bones at rest.** A clip's visibility keys toggle a bone; a key at 0 means hidden
+from the start (the reading the Unity importer already uses). 84108's zeropose hides all
+nine dust bones. The previews now apply the zeropose keys (else zeropose04) while no clip
+plays: `make_input(model, Bones::AtRest)`, `fx-sim --rest-pose`. `_fxstats.json` still
+counts every bone as shown, so the Unity comparison numbers do not change. The previews
+do not play clips, so such emitters cannot be seen there yet.
+
+**`_particles.json`: new key `joint`** per emitter on a bone: the bone's 3x3 in the bind
+pose, row-major, model = joint x local. Nothing else changed. The Unity importer turns the
+emitter by joint x transform, lets the scale reach shape and speeds (the divide is gone),
+keeps the cloud's drift in model axes without 0x4, and multiplies shape, speeds and drift
+by the joint scale under 0x4. An animated model's emitter follows its bone's live rotation;
+the cloud's drift is set in the bind pose and so turns with the bone there (GW2 keeps it in
+model axes). Compiled with Unity 2022.3.22f1's compiler; not run in Unity.
+
+**Frame blending in the previews: still not done.** The blend fraction is not read in the
+client, so any value would be a guess.
+
+## Amendment 2026-12-22: the mesh spawn shapes, counted (not taken)
+
+Upstream castlemist (Ridwan Hidayatullah, MIT; 5028893 and later) spawns particles on
+the model's own triangles, picked by area, for file spawnShape 4 and 5. Here 4 and 5
+are the sphere and the cylinder (2026-10-22 read); the client's table names file
+shapes **2 "mesh surface"** and **6 "mesh"**, and fxsim spawns those at the emitter.
+Before writing a triangle sampler for 2 and 6, every model was read (185,893 MODL
+entries, 22,582 with emitters, 285,949 emitters; `extractEffects`, scratch probe).
+
+| File spawnShape | Emitters | Share | Models |
+|---|---:|---:|---:|
+| 0 disc | 95,891 | 33.5 % | 13,413 |
+| 1 line | 20,562 | 7.2 % | 3,481 |
+| 2 mesh surface | 1,744 | 0.61 % | 615 |
+| 3 rectangle | 13,797 | 4.8 % | 2,483 |
+| 4 sphere | 119,637 | 41.8 % | 15,376 |
+| 5 cylinder | 34,284 | 12.0 % | 5,370 |
+| 6 mesh | 34 | 0.01 % | 13 |
+
+Then the 625 models with a shape 2 or 6 emitter were read whole:
+
+| The 1,744 shape 2 emitters (and the 34 of shape 6) | Shape 2 | Shape 6 |
+|---|---:|---:|
+| **The model has no mesh at all** | **929** | **13** |
+| The model has meshes, none tied to the emitter's bone | 762 | 21 |
+| The emitter's bone is in a mesh's bone bindings | 53 | 0 |
+| The emitter's bone is a mesh's visibility bone | 0 | 0 |
+| Has a bone of its own | 1,744 | 34 |
+| ... a leaf bone | 1,651 | 34 |
+| A spawn radius that is not 0 | 1,393 | 27 |
+| A sprite emitter (no mesh particle) | 1,744 | 34 |
+
+295 of the 625 models hold no geometry. Example: 216674, five shape 2 emitters on
+bones `bubblesaemit`, `gasemit` ..., radius 0 to 10 or 15, no mesh in the file.
+
+**So "the model's own surface" cannot be what shape 2 means.** More than half of
+these emitters have no mesh in their model to sample, and only 3 % sit on a bone that
+any mesh is bound to. Whatever mesh the client uses is not in the file: most likely
+the object the effect is attached to (a character, a weapon), which a single-model
+view does not have. The 80 % with a radius also say the shape is not a bare surface.
+
+**Not taken, and no sampler written.** It could not be shown to be right: there is
+no surface to sample for most emitters, no client read of how shapes 2 and 6 pick a
+point, and no before / after picture would mean anything. fxsim keeps spawning them at
+the emitter, as `Sim::approximations()` says. It touches 0.62 % of emitters. To
+settle it, read the shape 2 and 6 branches of the spawn function (`FUN_140ace900` in
+the 2026-09 Ghidra project) for where the triangle list comes from.
+
+## Amendment 2026-12-22 (2): scene distortions, the warclaw 3376226
+
+The report: solid white flames with red rims and a red disc as wide as the model.
+
+**Read** (fxc disassembly of the shaders `gw2dat_cli amat --out-dir` writes):
+- AMAT 2329257, ps 49, two of the warclaw's three clouds (25 emitters, half-sizes 23 to 86
+  growing 6 to 50 a second). It samples texture role 36, the scene behind the surface,
+  three times at offset coordinates. The vertex colour (v3) is its parameters:
+  `t2 x v3.xxxw` (x a brightness, w the opacity), `o0 = lerp(2 x colour x scene, colour, v3.y)`,
+  offsets `x v3.z`, and `alpha = t0.r x t2.a x v3.w x sat(1 - v3.z) x soft depth x distance fade`.
+  t0 (the "diffuse" role) is only the shape. The emitters store (0.5, 1, 1, 1) to
+  (0.4, 0, 0.71, 0): with z from 1 to 0.71 the alpha never passes 0.29 x the rest. Blend
+  SrcAlpha / One. In the game: a faint red haze.
+- AMAT 1861600, ps 31, the third cloud's sparks (half-sizes 1.6 to 5.1):
+  `mul r1, sample, v1`, `add r2.xyz, r1, r1`, x `sat(4 x luma(texture))`, x alpha
+  (texture.a x v1.a x soft depth), written premultiplied for its One / InvSrcColor blend.
+- Vertex shader 3 of both: `mov o1, v2`. The colour goes through as it is, so the x2 is real.
+- AMAT 2329258, ps 30, the flames, which are a **mesh** (no vertex colour): colour = the
+  dyed texture, `alpha = texture.a x ramp(|N.V|) x a uniform x soft depth`, colour x alpha out.
+- Every emitter of the file sets flags 0x10 (Y = X), so its second size pair (0.10 to 0.51)
+  is not used. No evidence here for upstream's aspect reading; the 2026-10-22 client read
+  stands.
+
+**Taken:**
+- `ModelMaterialCPU::sceneDistortion`: the shader samples role 36 (`extract::samples_scene`).
+  Such a cloud's sprites are not drawn in the three previews, and `_particles.json` sets
+  `isDistortion` on its emitters, which the Unity importer already skips. The old test, a
+  normal stored as the colour, stays beside it.
+- The x2 pattern also counts when the sum goes to another register (1861600).
+- Direct3D 11 view, effect pass: where the shader was read and takes its opacity from the
+  diffuse alpha, alpha = that alpha (not max(brightness, alpha)), colour x alpha when the
+  shader writes it so, and no lighting or brightening for a shader without lighting
+  (`detail/effect_alpha.h`). The flames' texture is white where its alpha is 0.
+
+**Not done:** drawing the haze itself (it needs the scene copy and the shader's own maths per
+material); 1861600's `sat(4 x luma)`; the flames' view-angle ramp. Whether the client halves
+the colour bytes it builds on the CPU is not read.
+
+**The door 499261's white line at rest** is its two energy planes and its distortion plane
+(meshes 8 to 10, AMAT 45571 and 47396), seen edge on. 45571 writes
+`x = texmult x t1 - t0`, `rgb = x.r x sat(colhi x (1 - x) + collow x x)`: the file sets
+colhi and collow to black, so the game draws nothing until a clip changes them. The
+Direct3D 11 view does not run that shader and draws the texture. Not fixed.
+
+## Amendment 2026-12-22 (3): effects follow their bone
+
+Before, both 3D views built the sim at the bind pose and left it there, so an emitter stayed
+at its rest place while a clip moved its bone.
+
+- `Sim::set_joint(ei, origin, linear)` gives one emitter its bone's place and 3x3 in model
+  space. `joint_scale` is the scale maths of `make_input`, shared by both. `reset_joints`
+  goes back to the bind pose. `input()` keeps the bind pose.
+- `fxsim::emitter_bones` maps each emitter to its bone by token, once per model. While a
+  clip plays, the Direct3D 11 view (`compute_world`) and Game 1:1 (`g.pose`) set every
+  emitter's joint before `step()`. With no clip nothing is set: same input and seed give the
+  same frames as before (test `set_joint_to_the_bind_pose_changes_nothing`).
+- **Live particles stay** where they are; new ones spawn at the new place.
+- **File flags 0x4 is the "local to its bone" flag.** The client draws those positions
+  through the cloud matrix (read 2026-10-22). So when the joint moves, the sim moves their
+  live particles with it. They are simulated in the bone's space and the joint is applied
+  when the frame is built, so a bone scaled to 0 and back (54444, 2117486) loses nothing. That
+  the cloud matrix is the posed joint x the emitter's transform is taken, not read
+  (the same assumption as the 2026-12-21 amendment).
+
+**Seen on real data:** warclaw 3376226, clip `ummidle` at 1.0 s: 45 of 45 emitters leave
+their bind place, emitter 32 by 42 units; both views agree within 0.05. Comet 3560854,
+clip `CastC`: 120 to 193 units. The props tried (door 499261, tower 84108, furnace 2192199,
+cart 74329, 1727682, 1601555, 1450958) do not move an emitter bone in any clip.
+
+**Not done:** spawning along the bone's path inside one step (a fast bone spawns at its
+place of that step); the Particle Browser preview and the export, which have no clip.
+
+## Amendment 2026-12-22 (4): effect meshes in Full, after review
+
+Direct3D 11 view, Full mode. Read = in the shader; choice = the preview's own.
+
+- **`diffade` is an opacity, not a colour** (read: AMAT 23497 ps 30). alpha = ramp(|N.V|) x
+  diffuse alpha x diffade.x, colour = diffuse x alpha. The recipe says the same for 23496,
+  23507 and 21471. The old rule took any single constant as the tint, so (1,0,0,0) was "red,
+  alpha 0". Now only names that are colours count (`is_tint_constant`); fades are the next
+  amendment.
+- The same change reaches exports: `baseColorFactor` no longer takes `speccp` and the like,
+  so those materials export white, alpha 1.
+- **`colhi` / `collow` both black** (AMAT 45571, the door 499261): not drawn, asked again at
+  each clip time. While open, the tint is halfway between the two (choice: the shader mixes
+  them by a value Full does not work out).
+- **Blended distortion meshes with no diffuse** (the door's AMAT 47396): drawn by the glass pass
+  when there is one (`glass_material.cpp`), else not drawn; a black colour gate hides them either
+  way. Full had nothing to draw them with and drew them white.
+- **No render state and `opacity` 0** (the aquarium 1601555): not drawn.
+- **Solid, diffuse black all over, with a specular map**: the specular map is the base colour
+  (choice: the game lights these by specular and reflection). It helps AMAT 2329259, the
+  warclaw's crystal. The ice crystals on AMAT 2202288 (2202300, 2592627) stay black in Full:
+  not one pixel changed. Where their colour comes from is not read.
+- **Role 36 counts by its colour channels**, and only when r, g or b reaches the output colour; a
+  discard, an opacity or an offset does not count. Volumes and ground decals read only its alpha.
+- **Effect lights** (choice, the game draws no disc): none at strength 0, and the radius is at
+  most a quarter of the model's size.
+
+**Checked** on 406 models (367 with an effect mesh under rules 2 to 5) against c43d83b. 21 are
+empty in Full at rest now. 20 of them are empty in Game 1:1 too: a mesh with `diffade` 0 or 0.001
+at rest, or only haze. The other, 50104, is a flat wing: Full's first view sees it edge-on, Game
+1:1 from the side.
+
+## Amendment 2026-12-22 (5): fades and colours in Full and in exports
+
+- **Four constants are fades** (`is_fade_constant`): `diffade`, `fadedif`, `opacity`, `firefad`.
+  The shader multiplies by their x (read: AMATs 23497, 19116, 185120, 54544, 958072, 1761637,
+  2351649). The recipe lists `fadedif` as kind "fade", not bound: that is not "not read".
+- **Where a fade goes** follows the recipe's `feeds`: opacity, the alpha; the colour alone
+  (54544, a subtractive shadow), the colour. Both, with a One source and no colour x alpha in
+  our pass: both (read: 19116 writes rgba x diffade.x). A multiply blend is left alone.
+- **`color`** (read: 2591868): rgb x color.rgb, all of it x color.a. 2592265's hulls set
+  (0,0,0,1) and subtract nothing.
+- **Rule 6**, fire shaders with a shape map (read: 2351649, 2477493): the first texture is read
+  by its green alone and no texture is named diffuse. Alpha = green, colour = halfway between
+  `colorl` and `colorh` (choice) x alpha. 2752518's `firefad` is 0 at rest: nothing is drawn
+  until a clip lights it.
+- All of these take the clip's value at the playhead, and so does "draws nothing" (`opacity` 0).
+- **Exports** (`lone_constant_tint`, the glTF's `baseColorFactor`): a material's one constant,
+  when it is a fade, is its alpha. A `fadedif` or `diffade` that only feeds the colour multiplies
+  the RGB; at 0 its alpha is 0 too, or a viewer without the blend draws black. A `ghotint` of four
+  zeros has alpha 0; its w is not an opacity otherwise (read: 16068 multiplies the diffuse by w).
+- **Not done:** many lit shaders write 2 x texture x `modxcol` or `tinter`. Full and exports
+  multiply once, so those are darker than in the game. Which shaders do it is not worked out, and
+  `baseColorFactor` must not go over 1.
+- **Limits seen:** in a clip, 2592265 still fills Full with black and 2899931 with white, as before this change.
+  Game 1:1 does not. Full has no fresnel, depth fade or second texture; that this is the reason is
+  not checked.
+
+**Checked** on 676 models (16 named, 660 random) against c43d83b, at rest and halfway through the
+longest clip. No shape is newly black. The models that went empty are empty in Game 1:1 too. Nine
+decals and planes that were missing draw now. Exports: 198 of 1348 materials changed colour, each
+one a lone constant.

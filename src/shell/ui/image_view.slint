@@ -6,19 +6,35 @@
 // draws the image C++ put in that slot (src/shell/image_view.h, ImageHub) with its
 // own toolbar: the R, G, B and A channel buttons, Fit, 1:1, zoom out and in with the
 // percentage, a quarter turn, and the background behind transparency (checker,
-// black, white). The wheel zooms about the pointer, a drag pans, a double click
+// black, white, or a colour of the user's). The wheel zooms about the pointer, a drag pans, a double click
 // switches between Fit and 1:1, and with the keyboard: + and - zoom, 0 or F fits,
 // 1 is 1:1, the arrows pan, R, G, B and A switch a channel. The image is never
 // stretched: one zoom factor scales both sides.
 //
 // Zoom and pan live in the component. The channels and the turn live with the slot
 // (the pixels are made in C++), so they stay when the component is rebuilt. The
-// background choice is shared by every viewer (ImageViews.background).
+// background choice is shared by every viewer (ImageViews.background) and kept between
+// runs. It is only the view: copies and exports never have it.
 //
 // Extra toolbar buttons go in as children; `export-requested` shows an Export button.
+//
+// A map too large for one picture (ImageFrame.paged; ImageHub::set_paged) is drawn in
+// the same view: `image` is then a small picture of the whole map, stretched over the
+// map's full size, and `tiles` are the sharper pieces C++ loads for what is on screen.
+// The view tells C++ what it shows (ImageViews.view-changed) whenever that changes.
 
 import { Theme, Glyph } from "theme.slint";
 import { ToolButton, ToolSep, VGlyph } from "viewer.slint";
+import { ColourEditor } from "colour_editor.slint";
+
+// One loaded piece of a large map: where it goes, in the map's own pixels.
+export struct ImageTile {
+    image: image,
+    x: float,
+    y: float,
+    w: float,
+    h: float,
+}
 
 // What one slot shows. Filled by ImageHub.
 export struct ImageFrame {
@@ -32,17 +48,29 @@ export struct ImageFrame {
     channels: int,      // bit 0 red, 1 green, 2 blue, 3 alpha: the buttons
     turns: int,         // quarter turns clockwise, 0 to 3
     serial: int,        // grows with every new image: the view goes back to Fit
+    paged: bool,        // a large map: width and height are its full size, `image` a small picture of all of it
+    saving: bool,       // paged: a map is being saved; the Save button stops it
+    tiles-alone: bool,  // paged: the tiles are see-through and all there: `image` is not drawn under them
+    tiles: [ImageTile], // paged: the sharper pieces for what is on screen, drawn over `image`
 }
 
 export global ImageViews {
     in property <[ImageFrame]> frames;            // by slot
     in property <image> checker;                  // the tile behind transparency
-    in-out property <int> background: 0;          // 0 checker, 1 black, 2 white
+    in-out property <int> background: 0;          // 0 checker, 1 black, 2 white, 3 `colour`
+    in-out property <color> colour: #808080;
+    // The user chose this background: keep it for the next run.
+    callback remember-background(int, color);
     // Draw slot's image with these channel bits and quarter turns.
     callback render(int, int, int);
     // castlemist/ui/shell_image.h: image_zoom_step and image_fit_zoom.
     pure callback zoom-step(float, int) -> float;
     pure callback fit-zoom(int, int, float, float) -> float;
+    // A paged slot shows this now: slot, zoom, then the part of the map on screen in
+    // the map's pixels (x, y, width, height).
+    callback view-changed(int, float, float, float, float, float);
+    // Save a paged slot's map as pictures: slot, then where the menu goes.
+    callback save-requested(int, length, length);
 }
 
 // One of R, G, B, A: filled with its colour while on.
@@ -78,13 +106,15 @@ component ChannelButton inherits Rectangle {
     touch := TouchArea { clicked => { root.clicked(); } }
 }
 
-// One background choice: 0 checker, 1 black, 2 white.
+// One background choice: 0 checker, 1 black, 2 white, 3 the user's colour (with a word
+// beside it when `text` is set).
 component Swatch inherits Rectangle {
     in property <int> kind;
+    in property <string> text;
     in property <bool> current;
     in property <string> tip;
     callback clicked;
-    width: 24px;
+    width: root.text == "" ? 24px : 24px + word.preferred-width + 8px;
     height: 24px;
     y: 2px;
     border-radius: 5px;
@@ -102,9 +132,18 @@ component Swatch inherits Rectangle {
         height: 16px;
         border-radius: 3px;
         clip: true;
-        background: root.kind == 1 ? #000000 : root.kind == 2 ? #ffffff : #8c8f96;
+        background: root.kind == 1 ? #000000 : root.kind == 2 ? #ffffff : root.kind == 3 ? ImageViews.colour : #8c8f96;
         if root.kind == 0 : Rectangle { x: 0px; y: 0px; width: 8px; height: 8px; background: #d9dbe0; }
         if root.kind == 0 : Rectangle { x: 8px; y: 8px; width: 8px; height: 8px; background: #d9dbe0; }
+    }
+    word := Text {
+        x: 24px;
+        height: 100%;
+        text: root.text;
+        visible: root.text != "";
+        color: Theme.text;
+        font-size: Theme.small;
+        vertical-alignment: center;
     }
     touch := TouchArea { clicked => { root.clicked(); } }
 }
@@ -117,6 +156,8 @@ export component ImageViewer inherits Rectangle {
     // More for the corner, after the size and format ("10 mips").
     in property <string> detail;
     in property <bool> can-export;
+    // False for a picture with no colour to split (a glyph page): no R, G, B, A buttons.
+    in property <bool> channels: true;
     callback export-requested(length, length);
     out property <float> zoom: root.fit-mode ? root.fit : root.free-zoom;
     out property <bool> fitted: root.fit-mode;
@@ -134,9 +175,52 @@ export component ImageViewer inherits Rectangle {
     property <length> img-h: root.frame.height * 1px * root.zoom;
     property <int> frame-serial: root.frame.serial;
     property <string> zoom-text: root.zoom < 0.1 ? (round(root.zoom * 1000) / 10) + " %" : round(root.zoom * 100) + " %";
+    // The part of the image on screen, in image pixels (a paged map loads what it covers).
+    property <float> view-x: (0px - img.x) / 1px / root.zoom;
+    property <float> view-y: (0px - img.y) / 1px / root.zoom;
+    property <float> view-w: canvas.width / 1px / root.zoom;
+    property <float> view-h: canvas.height / 1px / root.zoom;
+    property <bool> is-paged: root.frame.paged;
+
+    // What is drawn straight on the background is dark on a light one.
+    property <bool> light: ImageViews.background == 2
+        || (ImageViews.background == 3 && ImageViews.colour.red * 0.299 + ImageViews.colour.green * 0.587 + ImageViews.colour.blue * 0.114 > 140);
+    // The narrow toolbar's one swatch: checker while the user's colour is on.
+    property <int> plain-background: ImageViews.background == 3 ? 0 : ImageViews.background;
+    property <float> pick-hue;
+    property <float> pick-sat;
+    property <float> pick-val;
+    property <length> pick-x;
+    property <length> pick-y;
+
+    function set-background(kind: int) {
+        ImageViews.background = kind;
+        ImageViews.remember-background(kind, ImageViews.colour);
+    }
+    function pick-colour() {
+        root.set-background(3);
+        root.pick-hue = ImageViews.colour.to-hsv().hue;
+        root.pick-sat = ImageViews.colour.to-hsv().saturation;
+        root.pick-val = ImageViews.colour.to-hsv().value;
+        root.pick-x = max(0px, min(colour-button.absolute-position.x - root.absolute-position.x, root.width - 224px));
+        root.pick-y = max(0px, min(colour-button.absolute-position.y - root.absolute-position.y + 30px, root.height - 170px));
+        colour-popup.show();
+    }
 
     // A new image starts fitted and centred.
-    changed frame-serial => { root.fit-view(); }
+    changed frame-serial => { root.fit-view(); root.tell-view(); }
+    changed view-x => { root.tell-view(); }
+    changed view-y => { root.tell-view(); }
+    changed view-w => { root.tell-view(); }
+    changed view-h => { root.tell-view(); }
+    changed is-paged => { root.tell-view(); }
+    init => { root.tell-view(); }
+
+    function tell-view() {
+        if root.frame.paged && root.has-image {
+            ImageViews.view-changed(root.slot, root.zoom, root.view-x, root.view-y, root.view-w, root.view-h);
+        }
+    }
 
     public function fit-view() {
         root.fit-mode = true;
@@ -172,6 +256,7 @@ export component ImageViewer inherits Rectangle {
         root.keep-in-view();
     }
     function toggle-channel(bit: int) {
+        if !root.channels { return; }
         // The bits are 1, 2, 4, 8: adding or taking one away flips it.
         ImageViews.render(root.slot, Math.mod(Math.floor(root.frame.channels / bit), 2) == 1 ? root.frame.channels - bit : root.frame.channels + bit, root.frame.turns);
     }
@@ -189,15 +274,16 @@ export component ImageViewer inherits Rectangle {
             background: Theme.panel;
             Rectangle { y: parent.height - 1px; height: 1px; background: Theme.hairline; }
             HorizontalLayout {
-                padding-left: 10px;
-                padding-right: 10px;
+                // Closer together when narrow, so the last background stays in view.
+                padding-left: root.compact ? 6px : 10px;
+                padding-right: root.compact ? 6px : 10px;
                 padding-top: 6px;
                 padding-bottom: 6px;
-                spacing: 3px;
-                ChannelButton { letter: "R"; tone: #d9534f; on: root.channel-on(1); tip: "Red channel (R)"; clicked => { root.toggle-channel(1); } }
-                ChannelButton { letter: "G"; tone: #3fa860; on: root.channel-on(2); tip: "Green channel (G)"; clicked => { root.toggle-channel(2); } }
-                ChannelButton { letter: "B"; tone: #3d7fe0; on: root.channel-on(4); tip: "Blue channel (B)"; clicked => { root.toggle-channel(4); } }
-                ChannelButton {
+                spacing: root.compact ? 1px : 3px;
+                if root.channels : ChannelButton { letter: "R"; tone: #d9534f; on: root.channel-on(1); tip: "Red channel (R)"; clicked => { root.toggle-channel(1); } }
+                if root.channels : ChannelButton { letter: "G"; tone: #3fa860; on: root.channel-on(2); tip: "Green channel (G)"; clicked => { root.toggle-channel(2); } }
+                if root.channels : ChannelButton { letter: "B"; tone: #3d7fe0; on: root.channel-on(4); tip: "Blue channel (B)"; clicked => { root.toggle-channel(4); } }
+                if root.channels : ChannelButton {
                     letter: "A";
                     tone: #7f8794;
                     on: root.channel-on(8);
@@ -205,7 +291,7 @@ export component ImageViewer inherits Rectangle {
                     tip: root.frame.opaque ? "Alpha (A): this image is opaque" : "Alpha: transparency (A)";
                     clicked => { root.toggle-channel(8); }
                 }
-                ToolSep { }
+                if root.channels : ToolSep { }
                 ToolButton {
                     glyph: root.compact ? VGlyph.fit : "";
                     text: root.compact ? "" : "Fit";
@@ -223,7 +309,7 @@ export component ImageViewer inherits Rectangle {
                 // Sized on its own: the zoom follows the pane's size, so the toolbar's
                 // layout must not follow the zoom.
                 Rectangle {
-                    width: 52px;
+                    width: root.compact ? 46px : 52px;
                     height: 28px;
                     Text {
                         x: 0px;
@@ -240,17 +326,39 @@ export component ImageViewer inherits Rectangle {
                     }
                 }
                 ToolButton { glyph: VGlyph.zoom-in; tip: "Zoom in (+)"; enabled: root.has-image; clicked => { root.step-zoom(1, canvas.width / 2, canvas.height / 2); } }
-                ToolButton {
+                // A large map is not rotated.
+                if !root.frame.paged : ToolButton {
                     glyph: VGlyph.rotate;
                     tip: "Rotate 90°";
                     enabled: root.has-image;
                     clicked => { ImageViews.render(root.slot, root.frame.channels, Math.mod(root.frame.turns + 1, 4)); }
                 }
                 ToolSep { }
-                Swatch { tip: "Checkerboard background"; current: ImageViews.background == 0; clicked => { ImageViews.background = 0; } }
-                Swatch { kind: 1; tip: "Black background"; current: ImageViews.background == 1; clicked => { ImageViews.background = 1; } }
-                Swatch { kind: 2; tip: "White background"; current: ImageViews.background == 2; clicked => { ImageViews.background = 2; } }
+                // Narrow: one swatch that steps through the three, and the colour's.
+                if root.compact : Swatch {
+                    kind: root.plain-background;
+                    tip: "Background: checkerboard, black or white";
+                    current: ImageViews.background != 3;
+                    clicked => { root.set-background(ImageViews.background == 3 ? root.plain-background : Math.mod(ImageViews.background + 1, 3)); }
+                }
+                if !root.compact : Swatch { tip: "Checkerboard background"; current: ImageViews.background == 0; clicked => { root.set-background(0); } }
+                if !root.compact : Swatch { kind: 1; tip: "Black background"; current: ImageViews.background == 1; clicked => { root.set-background(1); } }
+                if !root.compact : Swatch { kind: 2; tip: "White background"; current: ImageViews.background == 2; clicked => { root.set-background(2); } }
+                colour-button := Swatch {
+                    kind: 3;
+                    text: root.compact ? "" : "Colour\u{2026}";
+                    tip: "Pick a background colour";
+                    current: ImageViews.background == 3;
+                    clicked => { root.pick-colour(); }
+                }
                 @children
+                if root.frame.paged : ToolSep { }
+                if root.frame.paged : ToolButton {
+                    glyph: !root.compact ? "" : root.frame.saving ? Glyph.stop : Glyph.export;
+                    text: root.compact ? "" : root.frame.saving ? "Cancel save" : "Save picture…";
+                    tip: root.frame.saving ? "Stop saving the map" : "Save this map as a PNG picture, at a size you pick";
+                    clicked => { ImageViews.save-requested(root.slot, self.absolute-position.x, self.absolute-position.y + self.height); }
+                }
                 Rectangle { horizontal-stretch: 1; min-width: 4px; }
                 if root.can-export : ToolSep { }
                 if root.can-export : ToolButton {
@@ -265,7 +373,7 @@ export component ImageViewer inherits Rectangle {
         canvas := Rectangle {
             vertical-stretch: 1;
             clip: true;
-            background: ImageViews.background == 1 ? #000000 : ImageViews.background == 2 ? #ffffff : Theme.dark ? #26282d : #ececec;
+            background: ImageViews.background == 1 ? #000000 : ImageViews.background == 2 ? #ffffff : ImageViews.background == 3 ? ImageViews.colour : Theme.dark ? #26282d : #ececec;
 
             if ImageViews.background == 0 : Image {
                 width: 100%;
@@ -286,7 +394,7 @@ export component ImageViewer inherits Rectangle {
                 width: img.width + 2px;
                 height: img.height + 2px;
                 border-width: 1px;
-                border-color: ImageViews.background == 2 ? #00000030 : #ffffff28;
+                border-color: root.light ? #00000030 : #ffffff28;
             }
             img := Image {
                 source: root.frame.image;
@@ -296,10 +404,23 @@ export component ImageViewer inherits Rectangle {
                 width: root.img-w;
                 height: root.img-h;
                 image-fit: fill;
-                image-rendering: root.zoom >= 1 ? pixelated : smooth;
-                visible: root.has-image;
+                // A paged map's small picture is always enlarged: smooth, so it reads
+                // as "not sharp yet" rather than as blocks.
+                image-rendering: root.zoom >= 1 && !root.frame.paged ? pixelated : smooth;
+                visible: root.has-image && !root.frame.tiles-alone;
                 accessible-role: image;
                 accessible-label: root.frame.label;
+            }
+            // A paged map's loaded pieces, over its small picture. Each from its own
+            // edge to the next one's, on whole pixels, so neighbours meet without seams.
+            for t in root.frame.tiles : Image {
+                x: round((img.x + t.x * 1px * root.zoom) / 1px) * 1px;
+                y: round((img.y + t.y * 1px * root.zoom) / 1px) * 1px;
+                width: round((img.x + (t.x + t.w) * 1px * root.zoom) / 1px) * 1px - self.x;
+                height: round((img.y + (t.y + t.h) * 1px * root.zoom) / 1px) * 1px - self.y;
+                source: t.image;
+                image-fit: fill;
+                image-rendering: root.zoom >= 1 ? pixelated : smooth;
             }
 
             keys := FocusScope {
@@ -388,11 +509,37 @@ export component ImageViewer inherits Rectangle {
                 x: 24px;
                 width: parent.width - 48px;
                 text: root.frame.status;
-                color: ImageViews.background == 2 ? #50545c : Theme.muted;
+                color: root.light ? #50545c : Theme.muted;
                 font-size: Theme.body;
                 horizontal-alignment: center;
                 vertical-alignment: center;
                 wrap: word-wrap;
+            }
+        }
+    }
+
+    colour-popup := PopupWindow {
+        x: root.pick-x;
+        y: root.pick-y;
+        width: 216px;
+        height: 166px;
+        close-policy: PopupClosePolicy.close-on-click-outside;
+        Rectangle {
+            background: Theme.panel;
+            border-radius: Theme.radius;
+            border-width: 1px;
+            border-color: Theme.hairline.brighter(30%);
+            drop-shadow-blur: 12px;
+            drop-shadow-color: #00000066;
+            ColourEditor {
+                has-alpha: false;
+                hue <=> root.pick-hue;
+                sat <=> root.pick-sat;
+                val <=> root.pick-val;
+                changed(done) => {
+                    ImageViews.colour = hsv(self.hue, self.sat, self.val);
+                    if done { ImageViews.remember-background(3, ImageViews.colour); }
+                }
             }
         }
     }

@@ -109,9 +109,8 @@ std::vector<std::string> absent_chunk_warnings(const std::vector<std::pair<std::
 /// placements the props and collision sections read; it appends zone-only
 /// models to `models` after the prop models. `bounds` is `parm.rect` (§2). Every chunk in the packfile that no
 /// section reads is listed as `"chunk <fourcc> v<ver> not read"`, a missing
-/// `prp2` or `havk` chunk is warned (absent_chunk_warnings), and a
-/// `"units: ..."` warning records that map units per metre are UNPROVEN
-/// (§1.3).
+/// `prp2` or `havk` chunk is warned (absent_chunk_warnings). Coordinates are
+/// kept as stored: one map unit is one inch (world/frame.h, §1.3).
 /// @throws DatIoError when the dat cannot be read, for the map file
 ///         ("file <id>: cannot read: ...") or any file a section reads (the
 ///         terrain's PIMG).

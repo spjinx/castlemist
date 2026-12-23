@@ -102,8 +102,10 @@ The full list is in the export's log and `.json` report. For a map,
 
 ## Broken humanoid
 
-- Use **Castlemist > Avatar > Import Humanoid from Manifest**, not Unity's own
-  **Humanoid** setting. Unity's guess gets GW2 bones wrong.
+- Use **Castlemist > Avatar > Import Humanoid from Manifest** for an avatar, or
+  **Castlemist > Make Humanoid (selected models)** for a model. Don't use Unity's
+  own **Humanoid** setting: its guess gets GW2 bones wrong, and tail, cloth and
+  hair stop moving.
 - The `.avatar.json` file must sit beside the `.fbx`, from the same export.
 - If it fails, the Console names the bone. Castlemist then puts back your old
   rig settings.

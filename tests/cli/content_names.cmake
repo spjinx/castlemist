@@ -17,8 +17,22 @@ endfunction()
 
 file(MAKE_DIRECTORY "${DIR}")
 set(verify --namespaces --verify-names)
-check_error("content requires --namespaces" --verify-names)
+check_error("content requires --namespaces or --objects" --verify-names)
+check_error("content takes --namespaces or --objects, not both" --namespaces --objects)
+check_error("--verify-names and --max-name-attempts go with --namespaces" --objects --verify-names)
+check_error("--verify-names and --max-name-attempts go with --namespaces" --objects --max-name-attempts 5)
+check_error("--type, --name, --folder, --proven, --limit and --guess-names go with --objects"
+            --namespaces --type 35)
+check_error("--type, --name, --folder, --proven, --limit and --guess-names go with --objects"
+            --namespaces --guess-names)
+check_error("name source options require --guess-names" --objects --name-source devtools)
+check_error("name source options require --guess-names" --objects --literal-words)
+check_error("--name-source must be combined, schema, name-guess, devtools, strings or word-list"
+            --objects --guess-names --name-source unknown)
+check_error("missing required argument --dat" --objects --type 35 --name sword --folder Item --proven --limit 5)
+check_error("missing required argument --dat" --objects --guess-names --name-source devtools --no-known-names)
 check_error("name source options require --verify-names" --namespaces --literal-words)
+check_error("name source options require --verify-names" --namespaces --no-known-names)
 check_error("--name-source must be combined, schema, name-guess, devtools, strings or word-list"
             ${verify} --name-source unknown)
 check_error("missing required argument --dat" ${verify} --name-source devtools)

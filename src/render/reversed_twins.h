@@ -18,7 +18,9 @@
 /// So the view splits each forced-two-sided draw: triangles that have a reversed
 /// twin keep the material's own cull, and only the lone ones are forced two-sided.
 /// The split order lives in a second index buffer; the material's normal draw and
-/// the UV bake keep the mesh's own triangle order.
+/// the UV bake keep the mesh's own triangle order. The Shader view does the same
+/// (g_ibTwins): undivided, the coat skirts and flaps of armor showed dark patches of
+/// their inward copy, and its light pass kept the other copy's normal.
 
 #include <algorithm>
 #include <array>
@@ -26,7 +28,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
-#include <map>
+#include <unordered_set>
 #include <vector>
 
 namespace castlemist::render {
@@ -38,7 +40,7 @@ using CornerInfluence = std::array<uint32_t, 4>;
 
 /// The influence lookup for draws whose vertices all move together.
 struct NoInfluence {
-    CornerInfluence operator()(uint16_t) const { return {0, 0, 0, 0}; }
+    CornerInfluence operator()(uint32_t) const { return {0, 0, 0, 0}; }
 };
 
 /// Reorders the whole triangles of `indices` so every triangle with a reversed twin
@@ -54,8 +56,8 @@ struct NoInfluence {
 ///
 /// `position(i)` returns vertex i's position as three floats; `influence(i)` its
 /// CornerInfluence.
-template <class PositionFn, class InfluenceFn = NoInfluence>
-size_t partitionReversedTwins(std::vector<uint16_t>& indices, PositionFn&& position,
+template <class Index, class PositionFn, class InfluenceFn = NoInfluence>
+size_t partitionReversedTwins(std::vector<Index>& indices, PositionFn&& position,
                               InfluenceFn&& influence = InfluenceFn{}) {
     using Key = std::array<uint32_t, 7>;   // x, y, z bits, then the influence
     using Tri = std::array<Key, 3>;
@@ -66,7 +68,7 @@ size_t partitionReversedTwins(std::vector<uint16_t>& indices, PositionFn&& posit
         if (!std::isfinite(f)) finite = false;
         return std::bit_cast<uint32_t>(f == 0.0f ? 0.0f : f);   // -0 == +0
     };
-    auto keyOf = [&](uint16_t i) {
+    auto keyOf = [&](Index i) {
         const auto p = position(i);
         const CornerInfluence w = influence(i);
         return Key{bitsOf(static_cast<float>(p[0])), bitsOf(static_cast<float>(p[1])),
@@ -84,7 +86,16 @@ size_t partitionReversedTwins(std::vector<uint16_t>& indices, PositionFn&& posit
 
     std::vector<Tri> canon(triCount);
     std::vector<bool> unpairable(triCount, false);
-    std::map<Tri, size_t> seen;
+    struct TriHash {
+        size_t operator()(const Tri& t) const {
+            uint64_t h = 1469598103934665603ull;
+            for (const Key& k : t)
+                for (const uint32_t v : k) h = (h ^ v) * 1099511628211ull;
+            return static_cast<size_t>(h ^ (h >> 32));
+        }
+    };
+    std::unordered_set<Tri, TriHash> seen;
+    seen.reserve(triCount);
     for (size_t t = 0; t < triCount; ++t) {
         finite = true;
         const Tri tri{keyOf(indices[t * 3]), keyOf(indices[t * 3 + 1]), keyOf(indices[t * 3 + 2])};
@@ -92,10 +103,10 @@ size_t partitionReversedTwins(std::vector<uint16_t>& indices, PositionFn&& posit
                         samePoint(tri[0], tri[2]);
         if (unpairable[t]) continue;
         canon[t] = canonical(tri);
-        ++seen[canon[t]];
+        seen.insert(canon[t]);
     }
 
-    std::vector<uint16_t> paired, lone;
+    std::vector<Index> paired, lone;
     paired.reserve(indices.size());
     lone.reserve(indices.size());
     for (size_t t = 0; t < triCount; ++t) {

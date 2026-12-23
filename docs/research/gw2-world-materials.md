@@ -208,11 +208,11 @@ only `POSITION, TEXCOORD0-2`; both have `TexTransform2A/B = cb0[25..26]`.) So:
 | parameter | meaning | status |
 |---|---|---|
 | `pickerOffset`, `pickerScale` | the chunk's sub-rect of its 512² page, in page UV (`gw2-world-frame.md` §4.2-4.3); in the game this is what TEXCOORD0 · TexTransform0 must produce | sub-rect PROVEN (seam test); which of TEXCOORD0 or TexTransform0 carries it, UNPROVEN (both reach the shader the same way) |
-| page edge inset | T3D insets by 1/1024 (`TerrainShader.ts:54-55`) | UNPROVEN; the game's inset, if any, is in the client's TEXCOORD0/TexTransform0 |
-| `uvScale` (`TerrainMaterial::uvScale = 0`) | ground repeats per chunk | **UNPROVEN**: not in the shader (§1.5); T3D's 8 is a hard-coded guess (`TerrainRenderer.ts:405-406`). Proof: the client's terrain vertex/TexTransform1 builder, or a capture of `TexTransform1` and a chunk's TEXCOORD1 range |
-| `tiling` byte[3] | — | **UNPROVEN**. Not per ground texture (all four share TEXCOORD1, §1.5). Spirit Vale: `[8,8,8]` 130 chunks, `[0,8,8]` 108, `[0,8,4]` 12, with no clean link to the AMAT (184989 has both `[8,8,8]` and `[0,8,8]`). Three bytes for hi/lo/fader materials is a hypothesis the data does not support (`faderMaterial` is null on every Spirit Vale chunk while `tiling[0]` is 8 on 130). Proof: as `uvScale` |
+| page edge | the pages do not tile: sample them **clamped** (all three looks and the bakes do; the In-game pass wrapped until 2026-12-21, which drew a line one texel wide on every page edge, a cross where four pages meet) | PROVEN by the data: over 2644196, 191000, 3415804, 192711 and 1151420 the wrapped texel is 77-85 levels away, the next page's first texel 2-6. The step across an edge is about 0.4 of the step between any two texels inside a page, so neighbours very likely store the **same border texel** (the rest being DXT5 noise). That fits T3D's inset of 1/1024 (`TerrainShader.ts:54-55`), half a texel; castlemist does not inset (at most half a texel, 12 units, of shift at an edge). **The game's own inset is PROVEN 2026-12-22: 1/1024 on each side, in the chunk's vertices** ([gw2-proofs.md](gw2-proofs.md) §3.1) |
+| `uvScale` (`TerrainMaterial::uvScale = 0`) | ground repeats per chunk | **PROVEN 2026-12-22: it is `tiling[1]`** ([gw2-proofs.md](gw2-proofs.md) §3.1). Older text: not in the shader (§1.5); T3D's 8 is a hard-coded guess (`TerrainRenderer.ts:405-406`). Proof: the client's terrain vertex/TexTransform1 builder, or a capture of `TexTransform1` and a chunk's TEXCOORD1 range |
+| `tiling` byte[3] | — | **PROVEN 2026-12-22: one byte per UV set; set 0 is unused, sets 1 and 2 are the repeats per chunk** ([gw2-proofs.md](gw2-proofs.md) §3.1). Older text: Not per ground texture (all four share TEXCOORD1, §1.5). Spirit Vale: `[8,8,8]` 130 chunks, `[0,8,8]` 108, `[0,8,4]` 12, with no clean link to the AMAT (184989 has both `[8,8,8]` and `[0,8,8]`). Three bytes for hi/lo/fader materials is a hypothesis the data does not support (`faderMaterial` is null on every Spirit Vale chunk while `tiling[0]` is 8 on 130). Proof: as `uvScale` |
 | `uvData` {translation, xScaleRange, yScaleRange, scaleSpeed, rotation} | per-chunk UV animation | values read (Spirit Vale chunks 121-126: translation (0, 0.2), scale ranges (1, 1), scaleSpeed 0, rotation 0; chunks 131-132: (0.028169, 0.150235)); the same `(0, 0.2)` as the commonest prop `scroll` (§4). Units (per second?) and target (`TexTransform2`) UNPROVEN |
-| `hiResMaterial` vs `loResMaterial` | same textures, different shader (§1.2) | which is drawn when is UNPROVEN; `trn.swapDistance` (Queensdale 39936, Spirit Vale 24576) is the natural candidate for the switch distance. Proof: the client code that reads `swapDistance` |
+| `hiResMaterial` vs `loResMaterial` | same textures, different shader (§1.2) | which is drawn when is UNPROVEN; `trn.swapDistance` (Queensdale 39936, Spirit Vale 24576) is read ([gw2-sky.md](gw2-sky.md) §7.1), but no switch of material was found there |
 | `pickerSolid` | 1×1 page colour | channel order UNPROVEN (`gw2-world-frame.md` §4.2); the shader reads the page as RGBA weights (§1.2), so the order decides which ground texture a solid page selects. Proof: a solid page whose chunk is visibly one ground texture in game |
 | `midFade`, `farFade`, `constArray` | — | (0, 0), (0, 0) and empty on Queensdale and Spirit Vale; nothing to read |
 
@@ -291,14 +291,33 @@ device parameter; but the deferred PS families also need the light buffer.
   diffuse alpha is holes (< 64, `gw2-material-channels.md` §1-2), shine, or an
   intensity. Normal maps need tangents, which the 16-byte `MapVtx` does not
   carry.
-- **Per-placement data the map stores and nothing reads yet**
+- **Per-placement data the map stores**
   (`PackMapPropObjV21`): `color` byte4 (Spirit Vale `propArray`: `80 80 80 80`
-  928, `00 00 00 00` 39, tinted e.g. `4A 81 64 80` 4); `constants`
-  (`PackMapPropConstantV18 {token, constant, submodel}`, 22 placements);
-  `blitTextures` (151 placements with a non-null entry). What they do is
-  **UNPROVEN** (`color` as a ×2 tint with `0x80` neutral is the obvious
-  reading; proof: a capture of a tinted placement, or the client's use of
-  `PrProp` colour).
+  928, `00 00 00 00` 39, tinted e.g. `4A 81 64 80` 4); what it does is
+  **UNPROVEN** (a ×2 tint with `0x80` neutral is the obvious reading; proof: a
+  capture of a tinted placement, or the client's use of `PrProp` colour). The
+  Map Window does not use it.
+- **`blitTextures` and `constants`** (2026-12-22, all 289 maps, 2,431,027
+  placements):
+  - `blitTextures`: 727,239 placements on 264 maps. Entry k replaces the model
+    texture whose `blitId` is propmata, propmatb, propmatc, propmatd, proplod,
+    propmate, propmatf. Map 1839188 places the yellow rock 1493553 only with
+    other textures. Drawn by the Map Window (Materials, Shader, In-game), the
+    Blender import and the Unity import. An entry whose name the model does not
+    have does nothing here. A second mesh that holds the same texture without a
+    `blitId` keeps it (rock 71469's snow layer).
+  - `constants` (`{token, constant, submodel}`): 208,951 placements on 224 maps,
+    770,012 values; 236,212 of them are the model's own value again. `token` is
+    a material constant (`prkfall`, `envcol`, ...). `submodel` is the number of
+    the mesh, **LIKELY**: of 29,005 values where the mesh's number and its
+    material's differ, 13,437 fit only the mesh and 5,487 only the material
+    (among them models without that mesh, whose materials are effects').
+    106,162 values name a mesh the model does not have. The client's code was
+    not read. The Map Window's Shader and In-game looks use them; the exports
+    do not.
+  - `permutation`: 552 placements on 10 maps (`nopaint` 285, `projector` 195,
+    `smoke` 40, `ghost` 20, `winter` 9, `bloodstone` 3). Castlemist always
+    draws the first permutation.
 
 ---
 
@@ -443,7 +462,10 @@ and the coverage UNPROVEN. New here is the **material**:
 - **AMAT 188555**: castlemist's selector finds no colour effect (`psIndex
   -1`, 6 PS). What it draws (underwater? a depth pass?) is **UNPROVEN**.
 - Which preset applies where: one per lighting preset (three per block,
-  `gw2-world-frame.md` §6.1) and per zone block; the pairing is UNPROVEN.
+  `gw2-world-frame.md` §6.1) and per zone block; the pairing is by slot number, LIKELY
+  (2026-12-22, 2,037 env blocks with three of each: a block that repeats a light preset in two slots
+  repeats the water preset in the same two slots 2.5 to 4 times as often as other blocks do:
+  [gw2-proofs.md](gw2-proofs.md)).
 
 > **Correction (2026-10-15, sub-project 3).** The first-preset values quoted
 > above (`surfaceShallowColor A5 DF 5C`, `surfaceDeepColor 36 4F 21`,
@@ -476,16 +498,15 @@ only stored values plus UNPROVEN units.
 | item | what would prove it |
 |---|---|
 | terrain binds `texIndexArray` by position (§1.1) | client code building the chunk material |
-| ground repeats per chunk (`uvScale`), TEXCOORD1 / TexTransform1 values (§1.5-1.6) | client terrain vertex/TexTransform builder, or a capture |
-| `tiling` bytes (§1.6) | same |
+| TexTransform1 values (§1.5-1.6) | client TexTransform builder, or a capture |
 | `uvData` -> `TexTransform2`, its units (§1.5-1.6) | client code, or a capture of a Spirit Vale soul-river chunk |
-| hi- vs lo-res switch; `swapDistance` as the distance (§1.6) | client code reading `swapDistance` |
+| hi- vs lo-res switch (§1.6) | the code that picks a material; `swapDistance` itself is read ([gw2-sky.md](gw2-sky.md) §7.1) |
 | `pickerSolid` channel order (§1.6) | a solid-page chunk compared with the game |
-| page edge inset (§1.6) | TEXCOORD0/TexTransform0 capture |
 | `texTransforms` -> `TexTransform*`: unit, wrap, `scale`/`rotate` (§4) | client code, or two captures |
 | `uvAnimData` / `matConstAnim` track decoding (§4) | `ModelTrackTypeDataV25` decoded |
 | clip fallback when `animSequence` names no clip (§5, 4 of 41) | `ModelAnimBank_FindAnimation` miss path |
 | per-placement animation phase and looping (§5) | client prop-animation start |
-| per-placement `color`, `constants`, `blitTextures` (§3) | capture of a tinted/overridden placement |
+| per-placement `color` (§3) | capture of a tinted placement |
+| `constants[].submodel` is the mesh number (§3) | the client code that applies it |
 | water area, `waterPlaneZ` as the drawn height (`gw2-world-frame.md` §6.2) | as there |
 | `wtrprm*` from the preset fields; AMAT 188555's role; preset per zone/time (§6) | client water setup |

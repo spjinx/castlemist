@@ -101,6 +101,10 @@ std::optional<ContentMetadata> parse_content_metadata(std::span<const uint8_t> d
 std::optional<std::vector<ContentTypeInfo>> parse_content_type_infos(
     std::span<const uint8_t> decompressed);
 
+/// Parse array 2 alone: the file ids a file slot indexes (0 = unset). Only the root pack's
+/// is not empty. Nullopt means a malformed pack or array.
+std::optional<std::vector<uint32_t>> parse_content_file_refs(std::span<const uint8_t> decompressed);
+
 /// Read a bounded prefix of array 9, independently of the other arrays. Each
 /// string is limited to max_length UTF-16 units. Nullopt means a malformed array.
 std::optional<std::vector<std::wstring>> parse_content_strings(
@@ -181,6 +185,7 @@ enum class ItemType : uint32_t {
 };
 enum class ItemRarity : uint32_t {
     Junk = 0, Basic = 1, Fine = 2, Masterwork = 3, Rare = 4, Exotic = 5, Ascended = 6,
+    Legendary = 7,
 };
 enum class ArmorSlot : uint32_t { Coat = 0, Leggings = 1, Gloves = 2, Helm = 3, HelmAquatic = 4, Boots = 5, Shoulders = 6 };
 enum class ArmorWeightClass : uint32_t { Light = 1, Medium = 2, Heavy = 3 };

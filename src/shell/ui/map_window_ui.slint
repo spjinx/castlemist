@@ -11,13 +11,15 @@
 // Nothing here may be drawn over the native view (it would be hidden): the
 // toolbar, the warnings pane and the status lines all sit around `host`.
 //
-// MapPrompt is Tools > Map Window...: the fileId prompt.
+// MapPrompt is Tools > Map Window...: a map's name to search, or its fileId.
 
+import { ListView } from "std-widgets.slint";
 import { Theme, Glyph } from "theme.slint";
-import { ScrollThumb, ProgressBar } from "widgets.slint";
+import { ScrollThumb, ProgressBar, Splitter } from "widgets.slint";
 import { ToolButton, ToolSep, VGlyph } from "viewer.slint";
+import { MapPropsPanel, PropRow } from "map_props.slint";
 
-export { Theme }
+export { Theme, PropRow }
 
 export struct MapItem {
     label: string,
@@ -114,6 +116,36 @@ export component MapWindow inherits Window {
     in property <string> keys;              // the keys line
     callback click(int);
 
+    // The prop list, left of the view (map_props.slint; shell_map_props.cpp).
+    in property <bool> props-open;
+    in property <[PropRow]> prop-rows;
+    in property <string> prop-summary;
+    in property <string> prop-empty;
+    in property <bool> prop-has-choice;
+    in property <string> prop-name;
+    in property <string> prop-detail;
+    in property <string> prop-textures;     // "Textures changed: 3 (...)", or empty
+    in property <string> prop-position;
+    in property <image> prop-picture;
+    in property <bool> prop-can-step;
+    in property <bool> prop-keys-elsewhere;
+    in-out property <string> prop-filter;
+    in-out property <length> prop-scroll-y;
+    out property <length> prop-list-h;
+    out property <length> prop-row-h: 40px;
+    callback props-toggled;
+    callback prop-edited(string);
+    callback prop-accepted;
+    callback prop-focus-wanted;
+    callback prop-row(int);
+    callback prop-step(int);
+    callback prop-take-off;
+    callback prop-open-model;
+    // A new number puts the caret in the filter box (the panel is made anew each time it opens).
+    in property <int> prop-focus-ask;
+    property <length> props-w: 330px;
+    property <length> props-drag-w;
+
     // Where the native view goes, in window coordinates.
     out property <length> host-x: host.absolute-position.x;
     out property <length> host-y: host.absolute-position.y;
@@ -181,6 +213,15 @@ export component MapWindow inherits Window {
         }
         // Row 2: what is drawn.
         ToolRow {
+            ToolButton {
+                glyph: "\u{E8FD}";
+                text: "Prop list";
+                checked: root.props-open;
+                enabled: root.map-open;
+                tip: "Show or hide the list of props on this map";
+                clicked => { root.props-toggled(); }
+            }
+            ToolSep { }
             Caption { text: "Layers"; }
             for id in [MapCtl.terrain, MapCtl.props, MapCtl.collision, MapCtl.water] : ToolButton {
                 text: root.controls[id].label;
@@ -217,19 +258,55 @@ export component MapWindow inherits Window {
             }
         }
 
-        // The world view's place. What is drawn here shows only until the view is placed.
-        host := Rectangle {
+        HorizontalLayout {
             vertical-stretch: 1;
-            background: #000000;
-            Text {
-                x: 24px;
-                width: parent.width - 48px;
-                text: root.failed ? "The map could not be loaded. The reason is in the warnings pane." : root.map-open ? root.stage : "No map is open.";
-                color: Theme.muted;
-                font-size: Theme.body;
-                horizontal-alignment: center;
-                vertical-alignment: center;
-                wrap: word-wrap;
+            if root.props-open : panel := MapPropsPanel {
+                width: root.props-w;
+                rows: root.prop-rows;
+                summary: root.prop-summary;
+                empty: root.prop-empty;
+                has-choice: root.prop-has-choice;
+                chosen-name: root.prop-name;
+                chosen-detail: root.prop-detail;
+                chosen-textures: root.prop-textures;
+                chosen-position: root.prop-position;
+                chosen-picture: root.prop-picture;
+                can-step: root.prop-can-step;
+                keys-elsewhere: root.prop-keys-elsewhere;
+                filter <=> root.prop-filter;
+                scroll-y <=> root.prop-scroll-y;
+                property <length> seen-h: self.list-h;
+                changed seen-h => { root.prop-list-h = self.seen-h; }
+                init => { root.prop-list-h = self.list-h; }
+                property <int> focus-ask: root.prop-focus-ask;
+                changed focus-ask => { self.focus-filter(); }
+                edited(t) => { root.prop-edited(t); }
+                accepted => { root.prop-accepted(); }
+                focus-wanted => { root.prop-focus-wanted(); }
+                row-clicked(i) => { root.prop-row(i); }
+                step(by) => { root.prop-step(by); }
+                take-off => { root.prop-take-off(); }
+                open-model => { root.prop-open-model(); }
+            }
+            if root.props-open : Splitter {
+                drag-started => { root.props-drag-w = root.props-w; }
+                dragged(by) => { root.props-w = clamp(root.props-drag-w + by, 260px, 500px); }
+            }
+            // The world view's place. What is drawn here shows only until the view is placed.
+            host := Rectangle {
+                vertical-stretch: 1;
+                horizontal-stretch: 1;
+                background: #000000;
+                Text {
+                    x: 24px;
+                    width: parent.width - 48px;
+                    text: root.failed ? "The map could not be loaded. The reason is in the warnings pane." : root.map-open ? root.stage : "No map is open.";
+                    color: Theme.muted;
+                    font-size: Theme.body;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                    wrap: word-wrap;
+                }
             }
         }
 
@@ -388,16 +465,32 @@ component DialogButton inherits Rectangle {
     }
 }
 
+export struct MapChoiceItem {
+    name: string,       // "Queensdale"
+    detail: string,     // "map 15, Public"
+    file: string,       // "192711"
+    asset: bool,        // the name is the developers' word
+}
+
 export component MapPrompt inherits Window {
     title: "Map Window";
-    width: 420px;
-    height: 176px;
+    width: 480px;
+    height: 460px;
     background: Theme.panel;
     default-font-family: Theme.font;
     default-font-size: Theme.body;
 
     in-out property <string> value <=> input.text;
-    in property <bool> valid;            // the text is a map fileId (C++: parse_map_file_id)
+    in property <bool> valid;            // the text is a map fileId (C++: parse_map_file_id), or a map is picked
+    in property <[MapChoiceItem]> choices;
+    in-out property <int> current: -1;   // the picked row of choices
+    in property <string> list-note;      // over an empty list: why
+    callback moved(int);                 // Up and Down
+    callback picked(int);                // a click on a row: opens it
+    public function show-row(row: int) {
+        if row * list.row-h < -list.content-y { list.content-y = -row * list.row-h; }
+        if (row + 1) * list.row-h > list.visible-height - list.content-y { list.content-y = list.visible-height - (row + 1) * list.row-h; }
+    }
     in property <string> error;          // shown after a refused Open
     callback edited(string);
     callback accepted(string);
@@ -411,7 +504,7 @@ export component MapPrompt inherits Window {
         spacing: 8px;
         Text { text: "Open a map in the Map Window"; color: Theme.text; font-size: Theme.title; font-weight: 600; }
         Text {
-            text: "Map fileId (e.g. 192711 Queensdale, 191000 Lion's Arch)";
+            text: "Type a map's name, or its file id (192711 is Queensdale)";
             color: Theme.muted;
             font-size: Theme.small;
         }
@@ -433,11 +526,10 @@ export component MapPrompt inherits Window {
                 color: Theme.text;
                 font-size: Theme.body;
                 vertical-alignment: center;
-                input-type: number;
                 selection-background-color: Theme.accent.with-alpha(0.35);
                 selection-foreground-color: Theme.text;
                 accessible-role: text-input;
-                accessible-label: "Map fileId";
+                accessible-label: "Map name or file id";
                 edited => { root.edited(self.text); }
                 accepted => { root.accepted(self.text); }
                 key-pressed(e) => {
@@ -445,8 +537,88 @@ export component MapPrompt inherits Window {
                         root.cancelled();
                         return accept;
                     }
+                    if e.text == Key.DownArrow {
+                        root.moved(1);
+                        return accept;
+                    }
+                    if e.text == Key.UpArrow {
+                        root.moved(-1);
+                        return accept;
+                    }
                     reject
                 }
+            }
+        }
+        Rectangle {
+            vertical-stretch: 1;
+            border-radius: Theme.radius;
+            border-width: 1px;
+            border-color: Theme.hairline;
+            background: Theme.bg;
+            list := ListView {
+                x: 1px;
+                y: 1px;
+                width: parent.width - 2px;
+                height: parent.height - 2px;
+                out property <length> row-h: 26px;
+                vertical-scrollbar-policy: always-off;
+                horizontal-scrollbar-policy: always-off;
+                accessible-label: "Maps";
+                for c[i] in root.choices : Rectangle {
+                    height: 26px;
+                    background: i == root.current ? Theme.selected : row-touch.has-hover ? Theme.hover : transparent;
+                    accessible-role: list-item;
+                    accessible-label: c.name + ", " + c.detail + ", file " + c.file;
+                    accessible-item-selected: i == root.current;
+                    accessible-item-index: i;
+                    accessible-action-default => { root.picked(i); }
+                    row-touch := TouchArea { clicked => { root.picked(i); } }
+                    HorizontalLayout {
+                        padding-left: 10px;
+                        padding-right: 14px;
+                        spacing: 10px;
+                        Text {
+                            horizontal-stretch: 1;
+                            preferred-width: 0px;
+                            text: c.asset ? "\u{25C7} " + c.name : c.name;
+                            color: c.asset ? Theme.muted : Theme.text;
+                            font-size: Theme.small;
+                            vertical-alignment: center;
+                            overflow: elide;
+                        }
+                        Text {
+                            width: 150px;
+                            text: c.detail;
+                            color: Theme.muted;
+                            font-size: 11px;
+                            vertical-alignment: center;
+                            overflow: elide;
+                        }
+                        Text {
+                            width: 60px;
+                            text: c.file;
+                            color: Theme.muted;
+                            font-family: "Consolas";
+                            font-size: Theme.small;
+                            horizontal-alignment: right;
+                            vertical-alignment: center;
+                        }
+                    }
+                }
+            }
+            if root.choices.length == 0 : Text {
+                text: root.list-note;
+                color: Theme.muted;
+                font-size: Theme.small;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+            }
+            ScrollThumb {
+                x: parent.width - self.width - 1px;
+                height: parent.height;
+                content-y <=> list.content-y;
+                content-height: list.content-height;
+                visible-height: list.visible-height;
             }
         }
         Text {

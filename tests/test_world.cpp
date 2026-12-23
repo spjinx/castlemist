@@ -3,6 +3,8 @@
 
 #include "test_framework.h"
 
+#include "castlemist/world/prop_swaps.h"
+#include "castlemist/world/terrain_blend.h"
 #include "castlemist/world/world_scene.h"
 
 CM_TEST(world, default_scene_is_empty) {
@@ -294,6 +296,9 @@ CM_TEST(world, terrain_material_index_out_of_range) {
     m.chunks[1].materialFileId = 7;
     m.chunks[1].texIndices = {0, 1, 2, (uint32_t)m.texFileIds.size()};
     m.chunks[1].hasUvData = true;
+    // Chunk 0 stores one tiling byte per UV set (2 repeats on set 1, 4 on set 2); chunk 1 stores none.
+    m.chunks[0].tilingCount = 3;
+    m.chunks[0].tiling[0] = 0; m.chunks[0].tiling[1] = 2; m.chunks[0].tiling[2] = 4;
 
     Gw2Dat dat;   // never read: the map has no paged image
     warnings.clear();
@@ -311,8 +316,17 @@ CM_TEST(world, terrain_material_index_out_of_range) {
         for (const auto& w : warnings) n += w.rfind(prefix, 0) == 0;
         return n;
     };
-    CHECK_EQ(count("terrain materials: uvScale UNPROVEN on all 2 chunks"), size_t(1));
-    CHECK_EQ(count("terrain materials: tiling bytes kept as stored on 2 chunks"), size_t(1));
+    // The ground repeat is the chunk's stored tiling[1]; nothing about it is a warning any more,
+    // except for a chunk of a file version that stores none (it is drawn with the common 8).
+    CHECK_EQ(count("terrain materials: uvScale UNPROVEN"), size_t(0));
+    CHECK_EQ(count("terrain materials: tiling bytes kept as stored"), size_t(0));
+    CHECK_EQ(count("terrain materials: 1 chunks store no ground repeat per UV set"), size_t(1));
+    CHECK_EQ(terr.chunks[0].material.tilingCount, 3);
+    CHECK_EQ(terr.chunks[0].material.uvScale, 2.0f);
+    CHECK_EQ(castlemist::world::ground_repeats(terr.chunks[0].material, 0), 2.0f);
+    CHECK_EQ(castlemist::world::ground_repeats_of_set(terr.chunks[0].material, 2), 4.0f);
+    CHECK_EQ(terr.chunks[1].material.tilingCount, 0);
+    CHECK_EQ(castlemist::world::ground_repeats(terr.chunks[1].material, 0), 8.0f);
     CHECK_EQ(count("terrain materials: materialFileId is loResMaterial on 2 chunks"), size_t(1));
     CHECK_EQ(count("terrain materials: 1 chunks have a uvData"), size_t(1));
     CHECK_EQ(count("terrain materials: 0 chunk blend pages"), size_t(0));   // no solid pages: no line
@@ -862,4 +876,52 @@ CM_TEST(zones, walk_count_value_runs) {
     size_t n = 0;
     Ex::walkZoneFlags(flat, [&](uint32_t, int32_t, int32_t, uint8_t) { ++n; });
     CHECK_EQ(n, size_t(0));
+}
+
+CM_TEST(world, prop_swaps_are_distinct_per_model) {
+    namespace cw = castlemist::world;
+    cw::WorldScene s;
+    s.models = {{10}, {11}};
+    auto add = [&](uint32_t model, std::initializer_list<uint32_t> blit) {
+        cw::PropInstance p;
+        p.model = model;
+        std::copy(blit.begin(), blit.end(), p.blit);
+        s.props.push_back(p);
+    };
+    add(0, {});
+    add(0, {5, 6});
+    add(1, {5, 6});
+    add(0, {5, 6});
+    add(0, {5, 7});
+    add(9, {5, 6});   // no such model
+    const cw::PropSwaps w = cw::prop_swaps(s);
+    CHECK_EQ(w.sets.size(), size_t(3));
+    CHECK(w.ofProp == (std::vector<int32_t>{-1, 0, 1, 0, 2, -1}));
+    CHECK(w.ofModel == (std::vector<std::vector<uint32_t>>{{0, 2}, {1}}));
+}
+
+CM_TEST(world, prop_swaps_tell_shader_values_apart) {
+    namespace cw = castlemist::world;
+    cw::WorldScene s;
+    s.models = {{10}};
+    s.props.resize(4);
+    s.props[1].constants = {{"prkfall", {0.9f, 1, 0, 0}, 1}};
+    s.props[2].constants = {{"prkfall", {0.9f, 1, 0, 0}, 0}};   // another mesh
+    s.props[3].constants = s.props[1].constants;
+    const cw::PropSwaps w = cw::prop_swaps(s);
+    CHECK_EQ(w.sets.size(), 2u);
+    CHECK(w.ofProp == (std::vector<int32_t>{-1, 0, 1, 0}));
+}
+
+CM_TEST(world, swapped_texture_follows_the_blit_names) {
+    namespace cw = castlemist::world;
+    const cw::BlitSlots slots = {{100, "propmata"}, {101, "propmatf"}, {102, "somethingelse"}, {103, "proplod"}};
+    const cw::PropBlit b = {200, 201, 0, 0, 103, 0, 206, 0};
+    CHECK_EQ(cw::swapped_texture(slots, 100, b), 200u);
+    CHECK_EQ(cw::swapped_texture(slots, 101, b), 206u);
+    CHECK_EQ(cw::swapped_texture(slots, 102, b), 102u);   // not a slot of a placement
+    CHECK_EQ(cw::swapped_texture(slots, 555, b), 555u);   // not swappable
+    CHECK_EQ(cw::swapped_texture(slots, 0, b), 0u);
+    // Slot 1 names nothing here and slot 4 names the texture that is there already.
+    CHECK(cw::effective_blit(slots, b) == (cw::PropBlit{200, 0, 0, 0, 0, 0, 206, 0}));
 }

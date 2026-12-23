@@ -87,7 +87,8 @@ struct Effect {
 /// @brief fileId -> its container fourcc ("MODL", "AMSP", ...), "" when unknown (the index DB, injected).
 using ContainerOf = std::function<std::string(uint32_t)>;
 
-/// @brief The first string slot shaped like a content slug ("Bp5rI.EWIp2"); "" if none.
+/// @brief The code name from the object's name field ("Bp5rI.EWIp2"); a part of another
+///        object has that one's; "" if none.
 std::string codename(const cntc::Object& o);
 
 /// @brief The object's first 16 bytes.

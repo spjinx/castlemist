@@ -15,6 +15,8 @@
 /// @ingroup exportgltf
 #pragma once
 
+#include "castlemist/core/job_progress.h"
+#include "castlemist/world/frame.h"
 #include "castlemist/world/cells.h"
 #include "castlemist/world/terrain_blend.h"
 #include "castlemist/world/world_scene.h"
@@ -62,9 +64,9 @@ struct WorldFolderOptions {
     int texelsPerChunk = 256, waterTexelsPerChunk = 32, maxTextureSize = 512, threads = 0;   ///< threads 0 = hardware_concurrency
     castlemist::world::CellBudget budget;
     castlemist::world::ChunkRegion region;
-    float groundRepeats = castlemist::world::kGroundRepeatsPerChunk;   ///< UNPROVEN, materials note §1.6
+    float groundRepeats = castlemist::world::kGroundRepeatsPerChunk;   ///< only for a chunk that stores no repeat (materials note §1.6)
     bool srgbColour = true;
-    float unityScale = 0.0254f;          ///< UNPROVEN, gltf_export.h:57 "GW2 inches" (spec D7)
+    float unityScale = castlemist::world::kMetresPerMapUnit;   ///< metres per map unit: one map unit is one inch (world/frame.h)
     bool sky = true, collision = true, overwrite = false;
     /// Bake the approximate sky (sky_export.h SkyExportOptions::approximate);
     /// off by default, recorded as the manifest setting skyApproximate.
@@ -76,12 +78,18 @@ struct WorldFolderOptions {
     /// Model sounds (2026-10-25, sound_export.h): each model's sound script as a sounds sidecar
     /// and its audio files; CLI --no-sounds clears it.
     bool sounds = true;
+    /// "Prop and weather sounds" (map_sound_export.h): the sound scripts the content packs bind to
+    /// placed props and to the env blocks' weather words, as audio/map_sounds.json and its sound files;
+    /// CLI --no-map-sounds clears it. Needs the map's content read (WorldScene::mapDef.soundsRead).
+    bool mapSounds = true;
     /// When set and it becomes true, export_world_folder stops at the next
     /// model, cell or stage with error "export cancelled" and no manifest.json
     /// (review I5: the GUI sets it when the app is closed during an export).
     /// The sky stage gets it too (SkyExportOptions::cancel, R24 M1), so a
     /// sky file another program holds is not waited out after it is set.
     const std::atomic<bool>* cancel = nullptr;
+    /// Told each stage as a step, with how many models and cells are done: 3 steps, 4 with the sky.
+    core::JobProgress* progress = nullptr;
 };
 
 /// @brief One entry of the manifest's `settings`: status is "UNPROVEN",
@@ -110,6 +118,8 @@ struct ManifestModel { uint32_t index = 0, fileId = 0; bool ok = false;
                        std::string error, folder, glb, materials;
                        /// The model's sounds sidecar (sound_export.h), "" = none.
                        std::string sounds;
+                       /// The model's own sound script (ModelFileData.soundScript), 0 = none.
+                       uint32_t soundScript = 0;
                        uint64_t triangles = 0, textureBytes = 0; std::vector<std::string> clips, darkDecalMaterials;
                        nlohmann::json uvScroll = nlohmann::json::array();
                        int meshes = 0, materialCount = 0; nlohmann::json wind;

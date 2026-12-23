@@ -1,5 +1,6 @@
 #include "castlemist/ripper/vrchat.h"
 
+#include <optional>
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -11,9 +12,11 @@
 #include <map>
 #include <mutex>
 #include <set>
+#include <sstream>
 #include <unordered_map>
 
 #include "castlemist/character/key_store.h"
+#include "castlemist/exportgltf/humanoid_map.h"
 #include "castlemist/exportgltf/vrchat_export.h"
 #include "castlemist/exportgltf/world_manifest.h"
 #include "castlemist/ripper/avatar_manifest.h"
@@ -109,39 +112,14 @@ const std::vector<std::string> kVrchatActionpoints = {
 };
 
 std::string humanoid_name(const std::string& j) {
-    static const std::unordered_map<std::string, std::string> map = [] {
-        std::unordered_map<std::string, std::string> m = {
-            // VRChat: the shoulders and neck must be direct children of the Chest,
-            // and GW2 hangs them on Spine03 -- so Spine03 is the Chest and Spine02
-            // folds into Spine (fold_joints).
-            {"bone:COG", "Hips"}, {"bone:Spine01", "Spine"}, {"bone:Spine03", "Chest"},
-            // bone:Jaw is exported as "JawBone" (the name GW2Face and earlier exports
-            // bind to) and mapped as the humanoid Jaw in the manifest (record_prep;
-            // owner Q8). Lip sync still runs on the vrc.v_* blend shapes.
-            {"bone:Neck01", "Neck"}, {"bone:Head", "Head"}, {"bone:Jaw", "JawBone"},
-        };
-        for (const char* side : {"L", "R"}) {
-            const std::string s = side, u = s == "L" ? "Left" : "Right";
-            m["bone:Clavicle" + s] = u + "Shoulder";
-            m["bone:Shoulder" + s] = u + "UpperArm";
-            m["bone:Elbow" + s] = u + "LowerArm";
-            m["bone:Wrist" + s] = u + "Hand";
-            m["bone:Hip" + s] = u + "UpperLeg";
-            m["bone:Knee" + s] = u + "LowerLeg";
-            m["bone:Ankle" + s] = u + "Foot";
-            m["bone:Ball" + s] = u + "Toes";
-            m["bone:Eye" + s] = u + "Eye";
-            for (const auto& [gw2, unity] : std::vector<std::pair<std::string, std::string>>{
-                     {"Thumb", "Thumb"}, {"Index", "Index"}, {"Middle", "Middle"}, {"Ring", "Ring"}, {"Pinky", "Little"}}) {
-                m["bone:" + gw2 + s + "01"] = u + unity + "Proximal";
-                m["bone:" + gw2 + s + "02"] = u + unity + "Intermediate";
-                m["bone:" + gw2 + s + "03"] = u + unity + "Distal";
-            }
-        }
-        return m;
-    }();
-    auto it = map.find(j);
-    return it == map.end() ? std::string() : it->second;
+    // The one table is exportgltf's (humanoid_map.h); this is its view for the VRChat
+    // export: "bone:" joints only, and the name each exported bone gets.
+    // bone:Jaw is exported as "JawBone" (the name GW2Face and earlier exports
+    // bind to) and mapped as the humanoid Jaw in the manifest (record_prep;
+    // owner Q8). Lip sync still runs on the vrc.v_* blend shapes.
+    if (j.rfind("bone:", 0) != 0) return std::string();
+    const std::string h = exportgltf::humanoid_bone_name(j.substr(5));
+    return h == "Jaw" ? std::string("JawBone") : h;
 }
 
 namespace {
@@ -508,13 +486,60 @@ std::wstring quote_arg(const std::wstring& a) {
     return q + L"\"";
 }
 
+// Follows Blender's output file while it runs: whole new lines go to read_blender_line.
+class BlenderOutput {
+public:
+    BlenderOutput(const std::string& pathUtf8, core::JobProgress* progress) : path_(from_utf8(pathUtf8)), progress_(progress) {}
+    void poll() {
+        if (!progress_) return;
+        std::ifstream f(path_, std::ios::binary);
+        if (!f || !f.seekg(at_)) return;
+        char buf[16384];
+        for (;;) {
+            f.read(buf, sizeof buf);
+            const std::streamsize n = f.gcount();
+            if (n <= 0) return;
+            at_ += n;
+            for (std::streamsize i = 0; i < n; ++i) {
+                if (buf[i] != '\n') { if (line_.size() < 512) line_ += buf[i]; continue; }
+                read_blender_line(line_, *progress_);
+                line_.clear();
+            }
+        }
+    }
+
+private:
+    fs::path path_;
+    core::JobProgress* progress_;
+    std::streamoff at_ = 0;
+    std::string line_;
+};
+
 // Runs `<blender> -b --factory-startup --python-exit-code 1 -P <script> -- <args...>` headless;
 // true when it exits with 0 inside `timeoutMs`, else false + `log`. With
 // `logPath`, Blender's stdout and stderr go to that file, and on failure
-// castlemist's reason is appended after them.
+// castlemist's reason is appended after them. `progress` follows what the script prints.
 bool run_blender(const std::string& blender, const std::string& script, const std::vector<std::string>& args,
-                 std::string& log, const std::string& logPath, unsigned long timeoutMs,
-                 const std::atomic<bool>* cancel = nullptr) {
+                 std::string& log, const std::string& logPathIn, unsigned long timeoutMs,
+                 const std::atomic<bool>* cancel = nullptr, core::JobProgress* progress = nullptr) {
+    // Progress is read from the output, so an export that keeps no log gets one in the temp folder.
+    std::string logPath = logPathIn;
+    struct TempLog {
+        fs::path path;
+        ~TempLog() {
+            std::error_code ec;
+            if (!path.empty()) fs::remove(path, ec);
+        }
+    } temp;
+    if (progress && logPath.empty()) {
+        static std::atomic<unsigned> serial{0};
+        std::error_code ec;
+        const fs::path dir = fs::temp_directory_path(ec);
+        if (!ec) {
+            temp.path = dir / ("castlemist_blender_" + std::to_string(GetCurrentProcessId()) + "_" + std::to_string(++serial) + ".log");
+            logPath = to_utf8(temp.path);
+        }
+    }
     if (cancel && cancel->load()) {
         log = "Blender stopped: export cancelled";
         return false;
@@ -583,6 +608,7 @@ bool run_blender(const std::string& blender, const std::string& script, const st
     }
     ResumeThread(pi.hThread);
     // Waits in slices so a cancel (the app closing) stops Blender promptly.
+    BlenderOutput output(logPath, capture ? progress : nullptr);
     const ULONGLONG start = GetTickCount64();
     DWORD w = WAIT_TIMEOUT;
     bool cancelled = false;
@@ -592,7 +618,9 @@ bool run_blender(const std::string& blender, const std::string& script, const st
         w = WaitForSingleObject(pi.hProcess, static_cast<DWORD>(std::min<ULONGLONG>(250, timeoutMs - used)));
         if (w != WAIT_TIMEOUT) break;
         if (cancel && cancel->load()) { cancelled = true; break; }
+        output.poll();
     }
+    output.poll();
     if (w != WAIT_OBJECT_0) {
         TerminateProcess(pi.hProcess, 1);
         WaitForSingleObject(pi.hProcess, 10 * 1000);   // let it go before the log is appended to
@@ -623,7 +651,8 @@ bool complete_fbx(const fs::path& path) {
 
 // The model / avatar conversion: <glb> <fbx> [--mode <mode>]; it must also leave the .fbx.
 bool run_blender(const std::string& blender, const std::string& script, const std::string& glb, const std::string& fbx,
-                 std::string& log, const char* mode, const std::string& logPath, const VrchatOptions& vrc) {
+                 std::string& log, const char* mode, const std::string& logPath, const VrchatOptions& vrc,
+                 unsigned long timeoutMs = 10 * 60 * 1000) {
     std::vector<std::string> args = {glb, fbx};
     if (mode) {
         args.push_back("--mode");
@@ -631,9 +660,11 @@ bool run_blender(const std::string& blender, const std::string& script, const st
     }
     if (!vrc.save_blend) args.push_back("--no-blend");
     std::string why;
-    const bool ran = run_blender(blender, script, args, why, logPath, 10 * 60 * 1000, vrc.cancel);
+    const bool ran = run_blender(blender, script, args, why, logPath, timeoutMs, vrc.cancel, vrc.progress);
     if (ran && complete_fbx(from_utf8(fbx))) return true;
     if (!ran) {   // the reason is already in the log
+        std::error_code ec;   // stopped or crashed while writing: no cut-off .fbx stays
+        if (!complete_fbx(from_utf8(fbx))) fs::remove(from_utf8(fbx), ec);
         log = why;
         return false;
     }
@@ -659,7 +690,35 @@ std::string safe_name(std::string s) {
     return s.empty() ? "avatar" : s;
 }
 
+// The steps the model / avatar script takes: open, textures, .blend, animations, .fbx.
+int blender_steps(bool blend, bool clips) { return 3 + (blend ? 1 : 0) + (clips ? 1 : 0); }
+
+constexpr char kOpenInBlender[] = "Opening the model in Blender";
+
 } // namespace
+
+bool read_blender_line(const std::string& raw, core::JobProgress& p) {
+    std::istringstream in(raw);
+    std::string key;
+    in >> key;
+    if (key == "CM_COUNT") {
+        size_t done = 0, total = 0;
+        std::string unit;
+        if (!(in >> done >> total) || !total) return false;
+        in >> unit;
+        p.count(done, total, unit);
+        return true;
+    }
+    if (key != "CM_STEP") return false;
+    std::string step;
+    in >> step;
+    if (step == "textures") p.next("Saving the textures in Blender");
+    else if (step == "blend") p.next("Saving the .blend file");
+    else if (step == "clips") p.next("Adding the animations in Blender");
+    else if (step == "fbx") p.last("Making the FBX in Blender");
+    else return false;
+    return true;
+}
 
 std::string write_vrchat_maps(const ModelPreview& model, const std::string& glb_path,
                               std::vector<std::pair<std::string, std::string>>* written, std::string* error) {
@@ -698,8 +757,10 @@ std::string write_vrchat_maps(const ModelPreview& model, const std::string& glb_
         return i >= 0 && static_cast<size_t>(i) < model.textures.size() ? &model.textures[static_cast<size_t>(i)] : nullptr;
     };
     for (const ModelMaterialCPU& mat : model.materials) {
-        if (mat.materialName != "CharacterAtlas" && mat.materialName != "BodyAtlas") continue;
+        // CharacterAtlas, and its extra pages (CharacterAtlas2, ...: armor on another layout, assemble.cpp);
+        // a glow material shares its page's maps.
         const std::string n = mat.materialName;
+        if (n != "BodyAtlas" && (n.rfind("CharacterAtlas", 0) != 0 || n.rfind("CharacterAtlasGlow", 0) == 0)) continue;
         if (const ModelTextureCPU* t = tex(mat.diffuseTex)) save(n + " - BaseColor", t->width, t->height, t->rgba);
         if (const ModelTextureCPU* t = tex(mat.normalTex)) save(n + " - Normal", t->width, t->height, t->rgba);
         if (const ModelTextureCPU* t = tex(mat.emissiveTex)) save(n + " - Emission", t->width, t->height, t->rgba);
@@ -719,9 +780,37 @@ std::string write_vrchat_maps(const ModelPreview& model, const std::string& glb_
     return any ? to_utf8(dir) : std::string();
 }
 
-VrchatModelReport export_vrchat_model(const ModelPreview& model, const std::string& parentDirUtf8,
-                                      const std::string& name, uint32_t modelFileId, const VrchatOptions& vrc) {
+VrchatModelReport export_vrchat_model(const ModelPreview& full, const std::string& parentDirUtf8,
+                                      const std::string& name, uint32_t modelFileId, const VrchatOptions& vrcIn) {
     VrchatModelReport r;
+    // The clip choice: a copy without the clips left out, only when some are.
+    const ClipPickResult pick = plan_clip_pick(full, vrcIn.clips);
+    if (r.error = clip_pick_error(full, pick); !r.error.empty()) return r;
+    std::optional<ModelPreview> slim;
+    if (pick.kept < pick.total) {
+        slim.emplace(full);
+        keep_clips(*slim, pick.keep);
+    }
+    const ModelPreview& model = slim ? *slim : full;
+    r.clipsTotal = pick.total;
+    r.clipNote = pick.note;
+    VrchatOptions vrc = vrcIn;
+    if (pick.kept < pick.total && !vrc.clips_hint.empty()) r.clipNote += " " + vrc.clips_hint;
+    // A very big set: no .blend unless asked for.
+    if (pick.kept > kBlendClips && vrc.save_blend && !vrc.big_blend) {
+        vrc.save_blend = false;
+        r.clipNote += " No .blend was written: with " + std::to_string(pick.kept) + " animations it would be about " +
+                      blend_size_text(pick.kept) + ".";
+    }
+    const unsigned long timeoutMs = vrchat_model_timeout_ms(pick.kept);
+    const std::string blender = vrc.blender_exe == "-" ? std::string() : vrc.blender_exe.empty() ? find_blender() : vrc.blender_exe;
+    const std::string script = vrc.script.empty() ? default_script() : vrc.script;
+    std::error_code ec;
+    if (vrc.progress) {
+        const bool converts = !blender.empty() && fs::exists(from_utf8(script), ec);
+        vrc.progress->plan(1 + (converts ? blender_steps(vrc.save_blend, pick.kept > 0) : 0));
+        vrc.progress->next("Saving the model and its textures");
+    }
     const std::string safe = exportgltf::safe_file_name(name);
     const fs::path dir = from_utf8(parentDirUtf8) / from_utf8(safe);
     const exportgltf::VrchatFolderResult f = exportgltf::write_vrchat_folder(model, to_utf8(dir), safe, modelFileId);
@@ -737,13 +826,18 @@ VrchatModelReport export_vrchat_model(const ModelPreview& model, const std::stri
         return r;
     }
     r.ok = true;
+    // The humanoid bone map, when the rig is one. Blender's script reads it.
+    auto humanoid = [&](const std::string& fbxName) {
+        const ModelHumanoidReport h = write_model_humanoid_manifest(model, r.glb, fbxName);
+        r.avatarManifest = h.manifest;
+        r.humanoidNote = h.note;
+        return h.humanoid;
+    };
+    const bool isHumanoid = humanoid({});
     if (vrc.blender_exe == "-") {
         r.blender = "Blender skipped (disabled)";
         return r;
     }
-    const std::string blender = vrc.blender_exe.empty() ? find_blender() : vrc.blender_exe;
-    const std::string script = vrc.script.empty() ? default_script() : vrc.script;
-    std::error_code ec;
     if (blender.empty()) {
         r.blender = "Blender not found -- open the .glb in Blender and run tools/blender/castlemist_vrchat.py --mode model";
     } else if (!fs::exists(from_utf8(script), ec)) {
@@ -753,11 +847,13 @@ VrchatModelReport export_vrchat_model(const ModelPreview& model, const std::stri
         // Blender's own output lands in the log; a stale one from an earlier run never survives.
         const fs::path logPath = dir / from_utf8(safe + " blender.log");
         fs::remove(logPath, ec);
+        if (vrc.progress) vrc.progress->next(kOpenInBlender);
         std::string log;
-        if (run_blender(blender, script, r.glb, fbx, log, "model", to_utf8(logPath), vrc)) {
+        if (run_blender(blender, script, r.glb, fbx, log, "model", to_utf8(logPath), vrc, timeoutMs)) {
             r.fbx = fbx;
             r.blender = blender;
             fs::remove(logPath, ec);
+            if (isHumanoid) humanoid(safe + ".fbx");  // the manifest now names the .fbx
         } else {
             r.blender = log;
             if (!fs::exists(logPath, ec))  // the log could not be opened for Blender
@@ -768,8 +864,22 @@ VrchatModelReport export_vrchat_model(const ModelPreview& model, const std::stri
     return r;
 }
 
+std::string blend_size_text(size_t clips) {
+    const size_t mb = clips * kBlendMbPerClip;
+    if (mb < 950) return std::to_string(std::max<size_t>(mb < 100 ? (mb + 5) / 10 * 10 : (mb + 50) / 100 * 100, 10)) + " MB";
+    const size_t tenths = (mb + 50) / 100;
+    return std::to_string(tenths / 10) + (tenths % 10 ? "." + std::to_string(tenths % 10) : "") + " GB";
+}
+
+unsigned long vrchat_model_timeout_ms(size_t clips) {
+    // Ten minutes as before, plus three seconds for each clip past the first kManyClips
+    // (a bake takes about half a second per clip while Blender has memory to spare).
+    const unsigned long base = 10ul * 60ul * 1000ul;
+    return clips > kManyClips ? base + static_cast<unsigned long>(clips - kManyClips) * 3000ul : base;
+}
+
 bool convert_world_to_fbx(const std::string& exportDirUtf8, std::string& log, const std::string& blenderExe,
-                          size_t* fbxSet, const std::atomic<bool>* cancel) {
+                          size_t* fbxSet, const std::atomic<bool>* cancel, core::JobProgress* progress) {
     if (fbxSet) *fbxSet = 0;
     const std::string blender = blenderExe.empty() ? find_blender() : blenderExe;
     if (blender.empty()) {
@@ -791,7 +901,7 @@ bool convert_world_to_fbx(const std::string& exportDirUtf8, std::string& log, co
     std::string why;
     // One session for the whole folder (spec D6); Spirit Vale's time is the
     // plan's measurement, so the limit is generous.
-    const bool ran = run_blender(blender, script, {"--to-fbx", exportDirUtf8}, why, logPath, 4ul * 60 * 60 * 1000, cancel);
+    const bool ran = run_blender(blender, script, {"--to-fbx", exportDirUtf8}, why, logPath, 4ul * 60 * 60 * 1000, cancel, progress);
     // Whatever was converted is recorded, also after a failure part-way.
     const size_t n = exportgltf::set_manifest_fbx(exportDirUtf8);
     if (fbxSet) *fbxSet = n;
@@ -827,7 +937,7 @@ bool convert_folder_to_fbx(const std::string& dirUtf8, std::string& log, const s
 }
 
 bool convert_files_to_fbx(const std::string& dirUtf8, const std::vector<std::string>& glbsUtf8, std::string& log,
-                          const std::string& blenderExe, const std::atomic<bool>* cancel) {
+                          const std::string& blenderExe, const std::atomic<bool>* cancel, core::JobProgress* progress) {
     if (glbsUtf8.empty()) {
         log = "no .glb to convert";
         return false;
@@ -850,7 +960,7 @@ bool convert_files_to_fbx(const std::string& dirUtf8, const std::vector<std::str
         args.push_back(g);
     }
     std::string why;
-    if (!run_blender(blender, script, args, why, logPath, 60ul * 60 * 1000, cancel)) {
+    if (!run_blender(blender, script, args, why, logPath, 60ul * 60 * 1000, cancel, progress)) {
         log = why + " (log: " + logPath + ")";
         return false;
     }
@@ -875,6 +985,14 @@ VrchatReport export_vrchat(const character::CharacterManifest& manifest, const s
     r.glb = to_utf8(dir / from_utf8(name + ".glb"));
     options.metres = true;
     options.vrchat = true;
+    const std::string blender = vrc.blender_exe.empty() ? find_blender() : vrc.blender_exe;
+    std::string script = vrc.script;
+    if (script.empty()) script = default_script();
+    if (vrc.progress) {
+        const bool converts = !blender.empty() && fs::exists(from_utf8(script), ec);
+        vrc.progress->plan(1 + (converts ? blender_steps(vrc.save_blend, false) : 0));
+        vrc.progress->next("Building the character");
+    }
     r.assembly = assemble_character(manifest, dat_path, r.glb, options);
     if (!r.assembly.ok) {
         r.error = r.assembly.error;
@@ -883,15 +1001,13 @@ VrchatReport export_vrchat(const character::CharacterManifest& manifest, const s
     r.physbone_chains = r.assembly.physbone_chains;
     r.joints = r.assembly.joints;
 
-    const std::string blender = vrc.blender_exe.empty() ? find_blender() : vrc.blender_exe;
-    std::string script = vrc.script;
-    if (script.empty()) script = default_script();
     if (blender.empty()) {
         r.blender = "Blender not found -- open the .glb in Blender and run tools/blender/castlemist_vrchat.py";
     } else if (!fs::exists(from_utf8(script), ec)) {
         r.blender = "conversion script missing: " + script;
     } else {
         const std::string fbx = to_utf8(dir / from_utf8(name + ".fbx"));
+        if (vrc.progress) vrc.progress->next(kOpenInBlender);
         std::string log;
         if (run_blender(blender, script, r.glb, fbx, log, nullptr, {}, vrc)) {
             r.fbx = fbx;
@@ -905,7 +1021,11 @@ VrchatReport export_vrchat(const character::CharacterManifest& manifest, const s
     // after writing what it could.
     std::vector<std::string> write_errors;
 
-    // The setup note: what to do in Unity, and the chains to give PhysBones.
+    // The setup note: what to do in Unity, and the chains to give PhysBones. It names the extra atlas pages
+    // (assemble.cpp) only when the model has them: without a layout collision it reads as it always did.
+    const bool extra_pages =
+        std::any_of(r.assembly.vrchat_prep.materials.begin(), r.assembly.vrchat_prep.materials.end(),
+                    [](const VrchatMaterialInfo& m) { return m.name == "CharacterAtlas2"; });
     r.notes = to_utf8(dir / from_utf8(name + " - VRChat setup.txt"));
     std::ofstream n(from_utf8(r.notes), std::ios::binary | std::ios::trunc);
     n << manifest.name << " -- VRChat avatar from castlemist\n\n"
@@ -943,7 +1063,8 @@ VrchatReport export_vrchat(const character::CharacterManifest& manifest, const s
       << "     The Undergarments mesh is the race's underwear (worn wherever no armor covers it in game);\n"
       << "     it stays when the body tiles are discarded -- toggle or discard it with the armor if it pokes through.\n"
       << "     Body (including the beard), Hair and Undergarments use the pre-armor BodyAtlas;\n"
-      << "     the armor uses CharacterAtlas.\n"
+      << "     the armor uses CharacterAtlas"
+      << (extra_pages ? " (CharacterAtlas2, ... for pieces on another atlas layout)" : "") << ".\n"
       << "  6. Face details: the Body mesh carries <slider>+ / <slider>- blend shapes (Cheeks+, Jaw Width-, ...)\n"
       << "     already set to the saved look; adjust them in the SkinnedMeshRenderer if you like.\n"
       << "\nBones and blend shapes are generated from the game's own rig; visemes and blink are\n"

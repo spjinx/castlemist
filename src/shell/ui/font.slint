@@ -1,0 +1,653 @@
+// The font viewers: an outline font (TrueType, OpenType, WOFF, EOT), the bitmap font
+// table (AFNT) and one of its glyph files.
+//
+// An outline font: its name and counts, its own copyright and licence lines, a line
+// of text the user can change at five sizes, and every character it has in a grid
+// with its code. C++ draws all of it from the file's own bytes
+// (castlemist/ui/shell_font.h): the pictures are white with the ink as alpha, tinted
+// here with the theme's colours. No font of the PC stands in for a missing character.
+//
+// The font table: its fonts in a list, and the character ranges of the font picked,
+// each with its glyph file to open.
+//
+// A glyph file: its range, the fonts that use it, and its glyphs a page at a time in
+// the shell's image viewer (a slot of App's ImageHub).
+//
+// Everything shown comes from the FontView global, which C++ fills
+// (src/shell/shell_font.cpp); every click goes back through its callbacks. The card
+// takes the whole preview body: the native pane is hidden for it.
+
+import { ListView } from "std-widgets.slint";
+import { Theme } from "theme.slint";
+import { ScrollThumb, TextButton, IconButton } from "widgets.slint";
+import { ImageViewer } from "image_view.slint";
+
+export struct FontSampleItem {
+    size: string,       // "14"
+    picture: image,
+    width: length,
+    height: length,
+}
+
+export struct FontTableItem {
+    name: string,       // "Font 7"
+    group: string,      // "Group 0, size 1"
+    cell: string,       // "40 × 37"
+    files: string,      // "5 ranges"
+}
+
+export struct FontSlotItem {
+    range: string,      // "Basic Latin"
+    codes: string,      // "U+0021-U+007E"
+    count: string,      // "94"
+    file: string,       // "file 3631853", "no file"
+    has-file: bool,
+}
+
+export global FontView {
+    in property <int> kind;             // 1 outline font, 2 font table, 3 glyph file
+    in property <bool> loading;
+    in property <string> error;
+    in property <string> title;         // the font's name, "Bitmap font table", the range's name
+    in property <string> tag;           // "TrueType", "U+4E00-U+9FA5"
+    in property <string> summary;
+    in property <string> detail;        // the font's own copyright and licence lines
+
+    // ---- an outline font ----
+    in-out property <string> sample;
+    in property <[FontSampleItem]> samples;
+    in property <string> sample-note;   // "2 characters are not in this font."
+    in property <image> grid-glyphs;
+    in property <image> grid-frame;
+    in property <length> grid-width;
+    in property <length> grid-height;
+    in property <string> grid-label;    // "231 characters" / "Characters 1 to 480 of 1,200"
+    in property <int> grid-page;
+    in property <int> grid-pages;
+
+    // ---- the font table ----
+    in property <[FontTableItem]> fonts;
+    in-out property <int> current-font: -1;
+    in property <string> font-title;    // "Font 7"
+    in property <string> font-facts;    // "Group 0, size 1 · cell 40 × 37 pixels"
+    in property <string> font-key;      // "7 ranges · style A80492DC 0101 0000 0000 0000"
+    in property <[FontSlotItem]> slots;
+
+    // ---- a glyph file ----
+    in property <int> image-slot;
+    in property <string> used-by;       // "Used by fonts 7, 8, 21.", or why that is not known
+    in property <string> page-label;    // "Page 2 of 28 · U+5100-U+53FF"
+    in property <int> page;
+    in property <int> pages;
+    in property <bool> has-table;       // the archive's font table can be opened from here
+    in property <bool> saving;
+    in property <string> save-note;     // "Saved 28 pages."
+
+    callback sample-edited(string);
+    callback view-width(length);        // the outline card's width: the grid is drawn again
+    callback grid-step(int);            // -1 the page before, 1 the next
+    callback font-clicked(int);
+    callback slot-open(int);
+    callback page-step(int);            // -1, 1; -2 the first, 2 the last
+    callback save-page();
+    callback save-all();
+    callback open-table();
+}
+
+// ------------------------------------------------------------- primitives --
+
+component Notice inherits Rectangle {
+    in property <string> title;
+    in property <string> text;
+    in property <bool> error;
+    VerticalLayout {
+        alignment: center;
+        spacing: 10px;
+        padding: 24px;
+        Text {
+            text: root.title;
+            color: Theme.text;
+            font-size: Theme.title;
+            font-weight: 600;
+            horizontal-alignment: center;
+        }
+        Text {
+            text: root.text;
+            color: root.error ? Theme.warning : Theme.muted;
+            font-size: Theme.body;
+            horizontal-alignment: center;
+            wrap: word-wrap;
+        }
+    }
+}
+
+component Head inherits Rectangle {
+    height: col.preferred-height;
+    col := VerticalLayout {
+        padding-left: 16px;
+        padding-right: 16px;
+        padding-top: 12px;
+        padding-bottom: 8px;
+        spacing: 4px;
+        HorizontalLayout {
+            spacing: 8px;
+            alignment: start;
+            Text {
+                text: FontView.title;
+                color: Theme.text;
+                font-size: Theme.title + 2px;
+                font-weight: 600;
+                vertical-alignment: center;
+            }
+            if FontView.tag != "" : Text {
+                text: FontView.tag;
+                color: Theme.muted;
+                font-size: Theme.body;
+                font-family: "Consolas";
+                vertical-alignment: center;
+            }
+        }
+        if FontView.summary != "" : Text {
+            text: FontView.summary;
+            color: Theme.muted;
+            font-size: Theme.body;
+            wrap: word-wrap;
+        }
+        if FontView.detail != "" : Text {
+            text: FontView.detail;
+            color: Theme.muted.with-alpha(0.8);
+            font-size: 11px;
+            wrap: word-wrap;
+        }
+    }
+}
+
+component Caption inherits Text {
+    color: Theme.muted;
+    font-size: 11px;
+    font-weight: 600;
+}
+
+// The line of text the samples show.
+component SampleBox inherits Rectangle {
+    height: 32px;
+    border-radius: Theme.radius;
+    background: input.has-focus ? Theme.bg : Theme.raised;
+    border-width: 1px;
+    border-color: input.has-focus ? Theme.accent : Theme.hairline;
+    TouchArea {
+        mouse-cursor: MouseCursor.text;
+        clicked => { input.focus(); }
+    }
+    input := TextInput {
+        x: 10px;
+        width: parent.width - 20px;
+        height: parent.height;
+        text <=> FontView.sample;
+        color: Theme.text;
+        font-size: Theme.body;
+        vertical-alignment: center;
+        selection-background-color: Theme.accent.with-alpha(0.35);
+        selection-foreground-color: Theme.text;
+        accessible-role: text-input;
+        accessible-label: "Sample text";
+        edited => { FontView.sample-edited(self.text); }
+    }
+}
+
+// ------------------------------------------------------------ outline font --
+
+component OutlineDoc inherits Rectangle {
+    init => { FontView.view-width(self.width); }
+    changed width => { FontView.view-width(self.width); }
+    flick := Flickable {
+        x: 0;
+        y: 0;
+        width: parent.width;
+        height: parent.height;
+        content-width: self.width;
+        content-height: col.preferred-height;
+        col := VerticalLayout {
+            x: 0;
+            y: 0;
+            width: flick.width;
+            alignment: start;
+            Head { }
+            VerticalLayout {
+                padding-left: 16px;
+                padding-right: 28px;   // clear of the scroll thumb
+                padding-bottom: 16px;
+                spacing: 8px;
+                Caption { text: "SAMPLE TEXT"; }
+                SampleBox { }
+                if FontView.sample-note != "" : Text {
+                    text: FontView.sample-note;
+                    color: Theme.warning;
+                    font-size: Theme.small;
+                    wrap: word-wrap;
+                }
+                for s in FontView.samples : HorizontalLayout {
+                    spacing: 10px;
+                    Text {
+                        width: 22px;
+                        text: s.size;
+                        color: Theme.muted;
+                        font-size: 11px;
+                        horizontal-alignment: right;
+                        vertical-alignment: center;
+                    }
+                    Rectangle {
+                        horizontal-stretch: 1;
+                        height: s.height;
+                        clip: true;
+                        Image {
+                            x: 0;
+                            y: 0;
+                            width: s.width;
+                            height: s.height;
+                            source: s.picture;
+                            colorize: Theme.text;
+                            accessible-role: none;
+                        }
+                    }
+                }
+                Rectangle { height: 6px; }
+                HorizontalLayout {
+                    spacing: 8px;
+                    height: 28px;
+                    Caption {
+                        text: "CHARACTERS";
+                        vertical-alignment: center;
+                    }
+                    Text {
+                        horizontal-stretch: 1;
+                        text: FontView.grid-label;
+                        color: Theme.muted;
+                        font-size: Theme.small;
+                        vertical-alignment: center;
+                        overflow: elide;
+                    }
+                    if FontView.grid-pages > 1 : TextButton {
+                        text: "Previous";
+                        enabled: FontView.grid-page > 0;
+                        clicked => { FontView.grid-step(-1); }
+                    }
+                    if FontView.grid-pages > 1 : TextButton {
+                        text: "Next";
+                        enabled: FontView.grid-page + 1 < FontView.grid-pages;
+                        clicked => { FontView.grid-step(1); }
+                    }
+                }
+                Rectangle {
+                    height: FontView.grid-height;
+                    Image {
+                        x: 0;
+                        y: 0;
+                        width: FontView.grid-width;
+                        height: FontView.grid-height;
+                        source: FontView.grid-frame;
+                        colorize: Theme.muted;
+                        accessible-role: none;
+                    }
+                    Image {
+                        x: 0;
+                        y: 0;
+                        width: FontView.grid-width;
+                        height: FontView.grid-height;
+                        source: FontView.grid-glyphs;
+                        colorize: Theme.text;
+                        accessible-role: image;
+                        accessible-label: "Every character of the font, each with its code";
+                    }
+                }
+            }
+        }
+    }
+    ScrollThumb {
+        x: parent.width - self.width - 2px;
+        y: 2px;
+        height: parent.height - 4px;
+        content-y <=> flick.content-y;
+        content-height: flick.content-height;
+        visible-height: flick.height;
+    }
+}
+
+// -------------------------------------------------------------- font table --
+
+// The fonts: a name and a cell size, narrow enough to leave the ranges their room.
+component FontList inherits Rectangle {
+    property <length> row-h: 26px;
+    function move-to(row: int) {
+        if FontView.fonts.length == 0 { return; }
+        FontView.current-font = clamp(row, 0, FontView.fonts.length - 1);
+        if FontView.current-font * root.row-h < -list.content-y {
+            list.content-y = -FontView.current-font * root.row-h;
+        } else if (FontView.current-font + 1) * root.row-h > -list.content-y + list.visible-height {
+            list.content-y = -((FontView.current-font + 1) * root.row-h - list.visible-height);
+        }
+        FontView.font-clicked(FontView.current-font);
+    }
+    Rectangle {
+        x: 0;
+        y: 0;
+        width: parent.width;
+        height: 26px;
+        background: Theme.panel;
+        Caption { x: 12px; width: parent.width - 12px - 70px; height: parent.height; text: "Font"; vertical-alignment: center; }
+        Caption { x: parent.width - 70px; width: 56px; height: parent.height; text: "Cell"; vertical-alignment: center; }
+        Rectangle { y: parent.height - 1px; height: 1px; background: Theme.hairline; }
+    }
+    Rectangle {
+        x: 0;
+        y: 26px;
+        width: parent.width;
+        height: parent.height - 26px;
+        keys := FocusScope {
+            key-pressed(e) => {
+                if e.text == Key.UpArrow { root.move-to(FontView.current-font - 1); return accept; }
+                if e.text == Key.DownArrow { root.move-to(FontView.current-font + 1); return accept; }
+                if e.text == Key.Home { root.move-to(0); return accept; }
+                if e.text == Key.End { root.move-to(FontView.fonts.length - 1); return accept; }
+                reject
+            }
+            list := ListView {
+                vertical-scrollbar-policy: always-off;
+                horizontal-scrollbar-policy: always-off;
+                accessible-label: "Fonts";
+                for r[i] in FontView.fonts : Rectangle {
+                    height: root.row-h;
+                    background: i == FontView.current-font ? Theme.selected : touch.has-hover ? Theme.hover : transparent;
+                    accessible-role: list-item;
+                    accessible-label: r.name + ", " + r.group + ", cell " + r.cell + ", " + r.files;
+                    accessible-item-selected: i == FontView.current-font;
+                    accessible-item-index: i;
+                    accessible-action-default => { touch.clicked(); }
+                    touch := TouchArea {
+                        clicked => {
+                            keys.focus();
+                            FontView.current-font = i;
+                            FontView.font-clicked(i);
+                        }
+                    }
+                    Rectangle {
+                        x: 0;
+                        width: 2px;
+                        background: i == FontView.current-font ? Theme.accent : transparent;
+                    }
+                    Text {
+                        x: 12px;
+                        width: root.width - 12px - 70px;
+                        text: r.name;
+                        color: Theme.text;
+                        font-size: Theme.small;
+                        vertical-alignment: center;
+                        overflow: elide;
+                    }
+                    Text {
+                        x: root.width - 70px;
+                        width: 56px;
+                        text: r.cell;
+                        color: Theme.muted;
+                        font-size: Theme.small;
+                        vertical-alignment: center;
+                        overflow: elide;
+                    }
+                }
+            }
+        }
+        ScrollThumb {
+            x: parent.width - self.width - 2px;
+            y: 2px;
+            height: parent.height - 4px;
+            content-y <=> list.content-y;
+            content-height: FontView.fonts.length * root.row-h;
+            visible-height: list.visible-height;
+        }
+    }
+}
+
+// The ranges of the font picked: two lines each, so the name keeps its room in a
+// narrow pane, and Open stays at the right edge. Placed by hand: nothing here sizes
+// the card.
+component SlotPane inherits Rectangle {
+    property <length> row-h: 42px;
+    clip: true;
+    if FontView.current-font < 0 : Notice {
+        text: "Pick a font to see its character ranges.";
+    }
+    if FontView.current-font >= 0 : Rectangle {
+        x: 0;
+        y: 0;
+        width: parent.width;
+        height: parent.height;
+        flick := Flickable {
+            property <length> head-h: 86px;
+            x: 0;
+            y: 0;
+            width: parent.width;
+            height: parent.height;
+            content-width: self.width;
+            content-height: self.head-h + FontView.slots.length * root.row-h + 8px;
+            Text {
+                x: 14px;
+                y: 12px;
+                height: 22px;
+                width: root.width - 28px;
+                text: FontView.font-title;
+                color: Theme.text;
+                font-size: Theme.title;
+                font-weight: 600;
+                overflow: elide;
+            }
+            Text {
+                x: 14px;
+                y: 38px;
+                width: root.width - 28px;
+                text: FontView.font-facts;
+                color: Theme.muted;
+                font-size: Theme.small;
+                overflow: elide;
+            }
+            Text {
+                x: 14px;
+                y: 56px;
+                width: root.width - 28px;
+                text: FontView.font-key;
+                color: Theme.muted;
+                font-size: 11px;
+                overflow: elide;
+            }
+            for s[i] in FontView.slots : Rectangle {
+                x: 0;
+                y: flick.head-h + i * root.row-h;
+                width: root.width;
+                height: root.row-h;
+                Rectangle { x: 14px; y: 0; width: parent.width - 28px; height: 1px; background: Theme.hairline; }
+                Text {
+                    x: 14px;
+                    y: 5px;
+                    width: parent.width - 14px - 78px;
+                    text: s.range;
+                    color: s.has-file ? Theme.text : Theme.muted;
+                    font-size: Theme.body;
+                    overflow: elide;
+                }
+                Text {
+                    x: 14px;
+                    y: 23px;
+                    width: parent.width - 14px - 78px;
+                    text: s.codes + "  \u{B7}  " + s.count + (s.has-file ? " glyphs" : " glyphs  \u{B7}  " + s.file);
+                    color: Theme.muted;
+                    font-size: 11px;
+                    overflow: elide;
+                }
+                if s.has-file : TextButton {
+                    x: parent.width - 72px;
+                    y: 7px;
+                    text: "Open";
+                    tip: "Open the glyphs of " + s.range + " (" + s.file + ")";
+                    clicked => { FontView.slot-open(i); }
+                }
+            }
+        }
+        ScrollThumb {
+            x: parent.width - self.width - 2px;
+            y: 2px;
+            height: parent.height - 4px;
+            content-y <=> flick.content-y;
+            content-height: flick.content-height;
+            visible-height: flick.height;
+        }
+    }
+}
+
+component TableDoc inherits Rectangle {
+    // The list takes a third; the ranges keep at least 250px of a 460px pane.
+    property <length> list-w: clamp(root.width * 0.34, 130px, 220px);
+    VerticalLayout {
+        x: 0;
+        y: 0;
+        width: parent.width;
+        height: parent.height;
+        Head { }
+        Rectangle { height: 1px; background: Theme.hairline; }
+        // Placed by hand: a row of fixed widths would cap the card's width.
+        body := Rectangle {
+            vertical-stretch: 1;
+            FontList {
+                x: 0;
+                y: 0;
+                width: root.list-w;
+                height: body.height;
+            }
+            Rectangle { x: root.list-w; y: 0; width: 1px; height: body.height; background: Theme.hairline; }
+            SlotPane {
+                x: root.list-w + 1px;
+                y: 0;
+                width: root.width - root.list-w - 1px;
+                height: body.height;
+            }
+        }
+    }
+}
+
+// --------------------------------------------------------------- glyph file --
+
+component GlyphDoc inherits Rectangle {
+    VerticalLayout {
+        x: 0;
+        y: 0;
+        width: parent.width;
+        height: parent.height;
+        Head { }
+        if FontView.used-by != "" : HorizontalLayout {
+            padding-left: 16px;
+            padding-right: 16px;
+            padding-bottom: 6px;
+            Text {
+                horizontal-stretch: 1;
+                text: FontView.used-by;
+                color: Theme.text;
+                font-size: Theme.body;
+                wrap: word-wrap;
+            }
+        }
+        // The pages: four arrows, and the label keeps the rest of the line.
+        HorizontalLayout {
+            padding-left: 10px;
+            padding-right: 12px;
+            spacing: 2px;
+            height: 30px;
+            IconButton {
+                glyph: "\u{E892}";
+                tip: "First page";
+                enabled: FontView.page > 0;
+                clicked => { FontView.page-step(-2); }
+            }
+            IconButton {
+                glyph: "\u{E76B}";
+                tip: "Previous page";
+                enabled: FontView.page > 0;
+                clicked => { FontView.page-step(-1); }
+            }
+            IconButton {
+                glyph: "\u{E76C}";
+                tip: "Next page";
+                enabled: FontView.page + 1 < FontView.pages;
+                clicked => { FontView.page-step(1); }
+            }
+            IconButton {
+                glyph: "\u{E893}";
+                tip: "Last page";
+                enabled: FontView.page + 1 < FontView.pages;
+                clicked => { FontView.page-step(2); }
+            }
+            Rectangle { width: 6px; }
+            Text {
+                horizontal-stretch: 1;
+                min-width: 0px;
+                text: FontView.page-label;
+                color: Theme.text;
+                font-size: Theme.body;
+                vertical-alignment: center;
+                overflow: elide;
+            }
+        }
+        HorizontalLayout {
+            padding-left: 6px;
+            padding-right: 12px;
+            padding-bottom: 4px;
+            spacing: 2px;
+            height: 32px;
+            TextButton {
+                text: "Save page";
+                tip: "Save this page as a PNG";
+                enabled: !FontView.saving;
+                clicked => { FontView.save-page(); }
+            }
+            if FontView.pages > 1 : TextButton {
+                text: FontView.saving ? "Saving" : "Save all";
+                tip: "Save every page as a PNG into a folder";
+                enabled: !FontView.saving;
+                clicked => { FontView.save-all(); }
+            }
+            if FontView.has-table : TextButton {
+                text: "Font table";
+                tip: "Open the bitmap font table";
+                clicked => { FontView.open-table(); }
+            }
+            Text {
+                horizontal-stretch: 1;
+                min-width: 0px;
+                text: FontView.save-note;
+                color: Theme.muted;
+                font-size: Theme.small;
+                vertical-alignment: center;
+                overflow: elide;
+            }
+        }
+        Rectangle { height: 1px; background: Theme.hairline; }
+        ImageViewer {
+            vertical-stretch: 1;
+            slot: FontView.image-slot;
+            compact: root.width < 560px;
+            channels: false;
+        }
+    }
+}
+
+// ---------------------------------------------------------------- the card --
+
+// The whole preview body for the font documents.
+export component FontDocCard inherits Rectangle {
+    background: Theme.bg;
+    if FontView.loading || FontView.error != "" : Notice {
+        title: FontView.loading ? "Reading" : "The file did not read";
+        text: FontView.loading ? "" : FontView.error;
+        error: !FontView.loading;
+    }
+    if !FontView.loading && FontView.error == "" && FontView.kind == 1 : OutlineDoc { }
+    if !FontView.loading && FontView.error == "" && FontView.kind == 2 : TableDoc { }
+    if !FontView.loading && FontView.error == "" && FontView.kind == 3 : GlyphDoc { }
+}

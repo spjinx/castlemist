@@ -13,6 +13,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <optional>
 #include <string_view>
 
@@ -91,7 +92,9 @@ void AudioViewer::wire() {
     v.set_banks(bank_model_);
     v.set_sounds(sounds_);
     v.set_script_tabs(script_tab_items_);
+    v.set_grounds(ground_items_);
     v.set_rows(row_items_);
+    v.set_shared_scripts(shared_items_);
     v.set_time_label(ss(cm::audio_time_label(0, 0)));
 
     // A save dialog runs its own message loop: it opens from the event loop, never
@@ -124,15 +127,35 @@ void AudioViewer::wire() {
         if (const cm::AudioState* s = state()) open_file_entry(s->bank_file);
     });
     v.on_hide_encrypted_toggled([this] { toggle_hide_encrypted(); });
+    v.on_sort_sounds([this](int column) {
+        if (!session_ || column < 0 || column > static_cast<int>(cm::BankColumn::Size)) return;
+        descending_ = column == static_cast<int>(sort_column_) && !descending_;
+        sort_column_ = static_cast<cm::BankColumn>(column);
+        const auto& view = app_.ui->global<AudioView>();
+        view.set_sort_column(column);
+        view.set_descending(descending_);
+        view.set_sound_scroll_y(0);
+        rebuild_sounds();
+    });
     v.on_sound_play([this](int row) { play_sound(row); });
-    v.on_sound_export([this, later](int row) { later([this, row] { export_sound(row); }); });
+    v.on_sound_export([this, later](int row) {
+        if (!session_ || row < 0 || static_cast<size_t>(row) >= sound_rows_.size()) return;
+        // Sorting or filtering may move the row before the save dialog runs.
+        const auto bank = session_->state().bank_view;
+        later([this, bank, sound = sound_rows_[static_cast<size_t>(row)]] {
+            if (session_ && bank && session_->state().bank_view == bank) export_sound(sound);
+        });
+    });
     v.on_script_tab_selected([this](int tab) { select_script_tab(tab); });
     v.on_script_filter_edited([this](slint::SharedString t) { set_script_filter(str(t)); });
+    v.on_ground_selected([this](int ground) { select_ground(ground); });
     v.on_row_clicked([this](int row) { click_row(row); });
     v.on_row_toggled([this](int row) { toggle_row(row); });
     v.on_row_play([this](int row) { play_row(row); });
     v.on_row_export([this, later](int row) { later([this, row] { export_row(row); }); });
     v.on_row_open([this, later](int row) { later([this, row] { open_row(row); }); });
+    v.on_shared_show([this](int shared) { return show_shared(shared); });
+    v.on_shared_open([this, later](int shared) { later([this, shared] { open_shared(shared); }); });
     v.on_play_toggled([this] { toggle_play(); });
     v.on_stop([this] { stop(); });
     v.on_seek([this](float position, bool final) { seek(position, final); });
@@ -152,7 +175,7 @@ void AudioViewer::ensure_session(const std::string& dat_path) {
     session_.reset();
     dat_path_ = dat_path;
     index_seen_ = presence_seen_ = script_seen_ = nullptr;
-    bank_seen_ = facts_seen_ = playback_seen_ = 0;
+    bank_seen_ = facts_seen_ = playback_seen_ = shared_seen_ = 0;
     cm::AudioSession::Env env = cm::audio_session_env(dat_path);
     const std::weak_ptr<bool> alive = alive_;
     env.post = [alive](std::function<void()> f) {
@@ -188,10 +211,12 @@ void AudioViewer::entry_applied(uint32_t) {
     bank_row_ = -1;
     row_ = -1;
     script_tab_ = 0;
+    ground_ = 0;
     playing_sound_ = -1;
     playing_owner_ = 0;
     tunes_.clear();
     const auto& v = app_.ui->global<AudioView>();
+    v.set_ground(0);
     v.set_tune_shown(false);
     v.set_bank_filter("");
     v.set_script_filter("");
@@ -204,7 +229,11 @@ void AudioViewer::entry_applied(uint32_t) {
     v.set_row_scroll_y(0);
     v.set_notice("");
     if (e.kind == 1) session_->open_index(e.base, e.bytes);
-    else session_->open_script(e.base, e.bytes);
+    else if (e.kind == 3) {
+        hide_encrypted_ = false;
+        v.set_hide_encrypted(false);
+        session_->open_bank(e.base, e.bytes);
+    } else session_->open_script(e.base, e.bytes);
 }
 
 const cm::AudioState* AudioViewer::state() const { return session_ ? &session_->state() : nullptr; }
@@ -256,6 +285,27 @@ void AudioViewer::sync() {
             v.set_summary("");
         }
         script_tab_items_->set_vector(std::move(tabs));
+        // The grounds of its step sounds, with how many sounds each has.
+        grounds_.clear();
+        ground_ = 0;
+        std::vector<AudioTabItem> grounds;
+        if (s.script && s.script->ok) {
+            grounds_ = cm::script_ground_choices(*s.script);
+            for (const cm::ScriptGroundChoice& g : grounds_) grounds.push_back(AudioTabItem{ss(g.label), ss(cm::audio_count_label(g.count))});
+        }
+        ground_items_->set_vector(std::move(grounds));
+        v.set_ground(0);
+        show_grounds();
+        rebuild_rows();
+    }
+    if (s.shared_serial != shared_seen_) {
+        shared_seen_ = s.shared_serial;
+        std::vector<slint::SharedString> lines;
+        for (size_t i = 0; i < s.shared.size(); ++i) {
+            lines.push_back(ss(cm::shared_script_label(s.shared[i])));
+            expanded_.insert(cm::script_row_key(cm::ScriptRowKind::SharedScript, static_cast<int>(i)));   // open at first
+        }
+        shared_items_->set_vector(std::move(lines));
         rebuild_rows();
     }
     if (s.facts_serial != facts_seen_) {
@@ -267,7 +317,7 @@ void AudioViewer::sync() {
         push_transport();
         run_clock(s.playback.ready || s.playback.loading);
         // The playing marks of the rows.
-        if (s.kind == 1) rebuild_sounds();
+        if (s.bank_view) rebuild_sounds();
         else if (s.kind == 2) rebuild_rows();
     }
     v.set_notice(ss(s.notice));
@@ -315,13 +365,13 @@ void AudioViewer::rebuild_sounds() {
     const auto& v = app_.ui->global<AudioView>();
     sound_rows_.clear();
     std::vector<AudioSoundItem> items;
-    v.set_bank_title(ss(s.bank >= 0 ? "Bank #" + std::to_string(s.bank) : std::string()));
+    v.set_bank_title(ss(s.kind == 3 ? "Soundbank" : s.bank >= 0 ? "Bank #" + std::to_string(s.bank) : std::string()));
     v.set_bank_file(ss(s.bank_file ? "file " + std::to_string(s.bank_file) : std::string()));
     v.set_bank_file_link(s.bank_file && cm::base_of_file_id(s.bank_file) != 0);
     v.set_bank_loading(s.bank_loading);
     v.set_bank_error(ss(s.bank_error));
     if (s.bank_view && s.bank_view->ok) {
-        sound_rows_ = cm::bank_sound_rows(*s.bank_view, s.bank_lines, hide_encrypted_);
+        sound_rows_ = cm::bank_sound_rows(*s.bank_view, s.bank_lines, hide_encrypted_, sort_column_, descending_);
         const bool live = s.playback.ready || s.playback.loading;
         for (const cm::BankSoundRow& r : sound_rows_) {
             AudioSoundItem it{};
@@ -345,8 +395,7 @@ void AudioViewer::rebuild_sounds() {
 }
 
 std::string AudioViewer::file_label(uint32_t fileId) const {
-    const uint32_t base = cm::base_of_file_id(fileId);
-    return base ? cm::row_name(base, false).text : std::string();
+    return cm::viewer_name_of_file(fileId);
 }
 
 void AudioViewer::rebuild_rows() {
@@ -358,7 +407,10 @@ void AudioViewer::rebuild_rows() {
         cm::ScriptRowOptions o;
         o.tab = script_tabs_[static_cast<size_t>(script_tab_)].tab;
         o.filter = script_filter_;
+        if (o.tab == cm::ScriptTab::Sounds && ground_ > 0 && static_cast<size_t>(ground_) < grounds_.size())
+            o.ground = grounds_[static_cast<size_t>(ground_)].word;
         o.expanded = expanded_;
+        o.shared = s.shared;
         o.facts = [&s](uint32_t id) -> const cm::ScriptFileFacts* {
             const auto it = s.facts.find(id);
             return it == s.facts.end() ? nullptr : &it->second;
@@ -413,6 +465,7 @@ void AudioViewer::push_transport() {
         if (b.sampleRate) facts += kSep + rate_label(b.sampleRate);
         facts += kSep + cm::audio_size_label(b.bytes);
         const cm::AudioTuning& t = b.tuning;
+        if (b.plays > 1) facts += kSep + std::string("loop, played ") + std::to_string(b.plays) + " times";
         if (t.volume != 1.0f || t.pitch != 1.0f)
             facts += kSep + std::string("gain ") + cm::tune_volume_label(t.volume) + ", rate " + cm::tune_pitch_label(t.pitch);
         if (muted_) facts += std::string(kSep) + "muted";
@@ -436,7 +489,7 @@ void AudioViewer::run_clock(bool on) {
         push_transport();
         // Ran to its end: the row's mark goes.
         if (was && !session_->playing() && !session_->paused()) {
-            if (session_->state().kind == 1) rebuild_sounds();
+            if (session_->state().bank_view) rebuild_sounds();
             else rebuild_rows();
         }
     });
@@ -508,21 +561,20 @@ void AudioViewer::play_sound(int row) {
         toggle_play();
         return;
     }
-    session_->play_bank_sound(r.sound, "Bank #" + std::to_string(s.bank) + kSep + "voice " + r.voice);
+    const std::string bank = s.kind == 3 ? "Soundbank " + std::to_string(s.base) : "Bank #" + std::to_string(s.bank);
+    session_->play_bank_sound(r.sound, bank + kSep + "voice " + r.voice);
 }
 
-void AudioViewer::export_sound(int row) {
-    if (!session_ || row < 0 || static_cast<size_t>(row) >= sound_rows_.size()) return;
-    const cm::BankSoundRow& r = sound_rows_[static_cast<size_t>(row)];
-    const cm::AudioState& s = session_->state();
-    if (!r.exportable || !s.bank_view || static_cast<size_t>(r.sound) >= s.bank_view->sounds.size()) return;
-    const std::string ext = cm::audio_extension(s.bank_view->sounds[static_cast<size_t>(r.sound)].codec);
+void AudioViewer::export_sound(const cm::BankSoundRow& r) {
+    const auto bank = session_->state().bank_view;
+    if (!r.exportable || !bank || static_cast<size_t>(r.sound) >= bank->sounds.size()) return;
+    const std::string ext = cm::audio_extension(bank->sounds[static_cast<size_t>(r.sound)].codec);
     const std::wstring wext = to_wide(ext);
     const std::wstring filter = L"Audio (*" + wext + L")" + std::wstring(1, L'\0') + L"*" + wext + std::wstring(1, L'\0') +
                                 L"All files" + std::wstring(1, L'\0') + L"*.*" + std::wstring(2, L'\0');
     const auto path = cm::pick_save_file(app_.top, L"Export the voice", filter.c_str(), wext.c_str() + 1,
                                          to_wide("voice_" + r.voice + ext));
-    if (path) session_->export_bank_sound(r.sound, *path);
+    if (path && session_ && session_->state().bank_view == bank) session_->export_bank_sound(r.sound, *path);
 }
 
 // ---------------------------------------------------------- sound script --
@@ -534,7 +586,29 @@ void AudioViewer::select_script_tab(int tab) {
     const auto& v = app_.ui->global<AudioView>();
     v.set_script_tab(tab);
     v.set_row_scroll_y(0);
+    show_grounds();
     rebuild_rows();
+}
+
+void AudioViewer::show_grounds() {
+    const bool sounds = script_tab_ >= 0 && static_cast<size_t>(script_tab_) < script_tabs_.size() &&
+                        script_tabs_[static_cast<size_t>(script_tab_)].tab == cm::ScriptTab::Sounds;
+    app_.ui->global<AudioView>().set_grounds_shown(sounds && !grounds_.empty());
+}
+
+void AudioViewer::select_ground(int ground) {
+    if (!session_ || ground < 0 || static_cast<size_t>(ground) >= grounds_.size()) return;
+    ground_ = ground;
+    row_ = -1;
+    const auto& v = app_.ui->global<AudioView>();
+    v.set_ground(ground);
+    v.set_row_scroll_y(0);
+    rebuild_rows();
+    // A ground was picked: play its step.
+    const cm::AudioState& s = session_->state();
+    if (ground == 0 || !s.script || !s.script->ok) return;
+    const int sound = cm::script_ground_sound(*s.script, grounds_[static_cast<size_t>(ground)].word);
+    if (sound >= 0) play_script_sound(sound);
 }
 
 void AudioViewer::set_script_filter(const std::string& text) {
@@ -563,7 +637,8 @@ void AudioViewer::toggle_row(int row) {
         // What is known of its files is looked up as it opens.
         const cm::AudioState& s = session_->state();
         std::vector<uint32_t> files;
-        if (s.script && r.kind == cm::ScriptRowKind::Sound) files = cm::script_sound_files(*s.script, r.item);
+        if (const cm::ScriptSoundAt at = sound_at(r.item); at && r.kind == cm::ScriptRowKind::Sound)
+            files = cm::script_sound_files(*at.script, at.index);
         if (s.script && r.kind == cm::ScriptRowKind::Playlist && static_cast<size_t>(r.item) < s.script->playlists.size())
             for (const ex::ScriptFile& f : s.script->playlists[static_cast<size_t>(r.item)].files) files.push_back(f.fileId);
         if (!files.empty()) session_->describe_files(files);
@@ -572,10 +647,15 @@ void AudioViewer::toggle_row(int row) {
     rebuild_rows();
 }
 
+cm::ScriptSoundAt AudioViewer::sound_at(int sound) const {
+    const cm::AudioState* s = state();
+    return s && s->script && s->script->ok ? cm::script_sound_at(s->script.get(), s->shared, sound) : cm::ScriptSoundAt{};
+}
+
 void AudioViewer::play_script_sound(int sound) {
-    const cm::AudioState& s = session_->state();
-    if (!s.script) return;
-    const std::vector<uint32_t> files = cm::script_sound_files(*s.script, sound);
+    const cm::ScriptSoundAt at = sound_at(sound);
+    if (!at) return;
+    const std::vector<uint32_t> files = cm::script_sound_files(*at.script, at.index);
     if (files.empty()) return;
     // Each Play on the sound plays its next file: the variants in the script's order.
     size_t& next = variant_[sound];
@@ -583,7 +663,7 @@ void AudioViewer::play_script_sound(int sound) {
     next = pick + 1;
     playing_sound_ = sound;
     playing_owner_ = cm::script_file_owner(false, sound);
-    std::string label = s.script->sounds[static_cast<size_t>(sound)].label + kSep + "file " + std::to_string(files[pick]);
+    std::string label = at.sound().label + kSep + "file " + std::to_string(files[pick]);
     if (files.size() > 1) label += "  (" + std::to_string(pick + 1) + " of " + std::to_string(files.size()) + ")";
     session_->play_file(files[pick], label, file_tuning(sound, files[pick]));
 }
@@ -605,7 +685,7 @@ void AudioViewer::play_row(int row) {
         playing_sound_ = playlist ? -1 : r.item;
         playing_owner_ = owner_key;
         std::string owner;
-        if (s.script && !playlist && static_cast<size_t>(r.item) < s.script->sounds.size()) owner = s.script->sounds[static_cast<size_t>(r.item)].label;
+        if (const cm::ScriptSoundAt at = sound_at(r.item); at && !playlist) owner = at.sound().label;
         if (s.script && playlist && static_cast<size_t>(r.item) < s.script->playlists.size()) owner = s.script->playlists[static_cast<size_t>(r.item)].label;
         session_->play_file(r.fileId, (owner.empty() ? std::string() : owner + kSep) + "file " + std::to_string(r.fileId),
                             playlist ? cm::AudioTuning{} : file_tuning(r.item, r.fileId));
@@ -625,9 +705,9 @@ void AudioViewer::export_row(int row) {
     const std::wstring filter = L"Audio (*" + wext + L")" + std::wstring(1, L'\0') + L"*" + wext + std::wstring(1, L'\0') +
                                 L"All files" + std::wstring(1, L'\0') + L"*.*" + std::wstring(2, L'\0');
     std::string stem = "sound_" + std::to_string(r.fileId);
-    if (s.script && script_tabs_[static_cast<size_t>(script_tab_)].tab == cm::ScriptTab::Sounds &&
-        static_cast<size_t>(r.item) < s.script->sounds.size() && !s.script->sounds[static_cast<size_t>(r.item)].label.empty())
-        stem = s.script->sounds[static_cast<size_t>(r.item)].label + "_" + std::to_string(r.fileId);
+    if (const cm::ScriptSoundAt at = sound_at(r.item);
+        at && script_tabs_[static_cast<size_t>(script_tab_)].tab == cm::ScriptTab::Sounds && !at.sound().label.empty())
+        stem = at.sound().label + "_" + std::to_string(r.fileId);
     const auto path = cm::pick_save_file(app_.top, L"Export the sound", filter.c_str(), wext.c_str() + 1,
                                          cm::file_safe_name(to_wide(stem + ext)));
     if (path) session_->export_file(r.fileId, *path);
@@ -645,6 +725,31 @@ void AudioViewer::open_row(int row) {
     if (r.link) open_file_entry(r.fileId);
 }
 
+int AudioViewer::show_shared(int shared) {
+    const cm::AudioState* s = state();
+    if (!s || shared < 0 || static_cast<size_t>(shared) >= s->shared.size()) return -1;
+    // A filter or a ground may hide the group.
+    script_filter_.clear();
+    ground_ = 0;
+    const auto& v = app_.ui->global<AudioView>();
+    v.set_script_filter("");
+    v.set_ground(0);
+    expanded_.insert(cm::script_row_key(cm::ScriptRowKind::SharedScript, shared));
+    row_ = -1;
+    rebuild_rows();
+    for (size_t i = 0; i < rows_.size(); ++i)
+        if (rows_[i].kind == cm::ScriptRowKind::SharedScript && rows_[i].item == shared) {
+            click_row(static_cast<int>(i));
+            return static_cast<int>(i);
+        }
+    return -1;
+}
+
+void AudioViewer::open_shared(int shared) {
+    const cm::AudioState* s = state();
+    if (s && shared >= 0 && static_cast<size_t>(shared) < s->shared.size()) open_file_entry(s->shared[static_cast<size_t>(shared)].fileId);
+}
+
 // ------------------------------------------------------------- transport --
 
 void AudioViewer::toggle_play() {
@@ -652,7 +757,10 @@ void AudioViewer::toggle_play() {
     // A sound's clip that ran to its end plays again with its sliders as they are now.
     const cm::AudioPlayback& b = session_->state().playback;
     std::optional<cm::AudioTuning> want;
-    if (playing_sound_ >= 0 && b.fileId) want = file_tuning(playing_sound_, b.fileId);
+    if (playing_sound_ >= 0 && b.fileId) {
+        want = file_tuning(playing_sound_, b.fileId);
+        want->start = b.tuning.start;   // the same clip again, not a new draw
+    }
     session_->toggle_pause(want ? &*want : nullptr);
     push_transport();
     run_clock(true);
@@ -665,7 +773,7 @@ void AudioViewer::stop() {
     playing_owner_ = 0;
     push_transport();
     run_clock(false);
-    if (session_->state().kind == 1) rebuild_sounds();
+    if (session_->state().bank_view) rebuild_sounds();
     else rebuild_rows();
 }
 
@@ -701,20 +809,28 @@ int AudioViewer::tune_sound() const {
             sound = r.item;
     }
     if (sound < 0) sound = playing_sound_;
-    return sound >= 0 && static_cast<size_t>(sound) < s->script->sounds.size() ? sound : -1;
+    return sound_at(sound) ? sound : -1;
 }
 
 cm::AudioTuning AudioViewer::tuning_of(int sound) const {
     const auto it = tunes_.find(sound);
     if (it != tunes_.end()) return it->second;
-    const cm::AudioState* s = state();
-    return s && s->script ? cm::sound_tuning(*s->script, sound) : cm::AudioTuning{};
+    const cm::ScriptSoundAt at = sound_at(sound);
+    return at ? cm::sound_tuning(*at.script, at.index) : cm::AudioTuning{};
 }
 
 cm::AudioTuning AudioViewer::file_tuning(int sound, uint32_t fileId) const {
     cm::AudioTuning t = tuning_of(sound);
-    const cm::AudioState* s = state();
-    if (s && s->script) t.volume = cm::tune_file_gain(*s->script, sound, fileId, t.volume);
+    if (const cm::ScriptSoundAt at = sound_at(sound)) {
+        t.volume = cm::tune_file_gain(*at.script, at.index, fileId, t.volume);
+        // The shape is the script's, whatever the sliders say; each play draws its own
+        // start offset from the script's range.
+        const cm::AudioTuning shape = cm::sound_tuning(*at.script, at.index);
+        t.fadeIn = shape.fadeIn;
+        t.fadeOut = shape.fadeOut;
+        t.plays = shape.plays;
+        t.start = cm::sound_start_offset(*at.script, at.index, static_cast<float>(std::rand()) / static_cast<float>(RAND_MAX));
+    }
     return t;
 }
 
@@ -723,7 +839,7 @@ void AudioViewer::push_tune() {
     const int sound = tune_sound();
     v.set_tune_shown(sound >= 0);
     if (sound < 0) return;
-    const ex::ScriptSound& snd = state()->script->sounds[static_cast<size_t>(sound)];
+    const ex::ScriptSound& snd = sound_at(sound).sound();
     const cm::TuneStart vol = cm::tune_start(snd.volume, false), pitch = cm::tune_start(snd.pitch, true);
     const cm::AudioTuning t = tuning_of(sound);
     v.set_tune_title(ss(snd.label.empty() ? "sound " + std::to_string(sound) : snd.label));
@@ -759,9 +875,9 @@ void AudioViewer::tune_pitch(int position, bool final) {
 
 void AudioViewer::tune_reset(bool volume) {
     const int sound = tune_sound();
-    const cm::AudioState* s = state();
-    if (sound < 0 || !s || !s->script) return;
-    const cm::AudioTuning file = cm::sound_tuning(*s->script, sound);
+    const cm::ScriptSoundAt at = sound_at(sound);
+    if (!at) return;
+    const cm::AudioTuning file = cm::sound_tuning(*at.script, at.index);
     cm::AudioTuning t = tuning_of(sound);
     if (volume) t.volume = file.volume;
     else t.pitch = file.pitch;
@@ -774,8 +890,12 @@ void AudioViewer::tune_reset(bool volume) {
 // decoding is replaced, a clip playing or paused plays again from the same place.
 void AudioViewer::retune(int sound) {
     if (!session_ || sound != playing_sound_) return;
-    const uint32_t fileId = session_->state().playback.fileId;
-    if (fileId) session_->retune(file_tuning(sound, fileId));
+    const cm::AudioPlayback& b = session_->state().playback;
+    if (!b.fileId) return;
+    // A slider moved: the clip keeps the start offset it was drawn.
+    cm::AudioTuning t = file_tuning(sound, b.fileId);
+    t.start = b.tuning.start;
+    session_->retune(t);
 }
 
 void AudioViewer::set_muted(bool muted) {

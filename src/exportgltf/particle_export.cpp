@@ -169,6 +169,9 @@ std::string write_particle_sidecar(const ModelPreview& model, const std::vector<
 
     json doc;
     doc["clouds"] = json::array();
+    // Each emitter's joint in the bind pose (fxsim::make_input walks the clouds the same way).
+    const fxsim::SimInput simIn = fxsim::make_input(model);
+    size_t simEmitter = 0;
     for (const auto& c : model.clouds) {
         json cj;
         cj["materialIndex"] = c.materialIndex;   // the model material: materials.json's entry at this index
@@ -180,8 +183,27 @@ std::string write_particle_sidecar(const ModelPreview& model, const std::vector<
         std::string bone = bone_name(model, c.boneJoint);
         if (!bone.empty()) cj["bone"] = bone;
         cj["emitters"] = json::array();
-        for (uint32_t ei : c.emitterIndices)
-            if (ei < model.emitters.size()) cj["emitters"].push_back(emitter_json(model.emitters[ei], model));
+        for (uint32_t ei : c.emitterIndices) {
+            if (ei >= model.emitters.size()) continue;
+            json ej = emitter_json(model.emitters[ei], model);
+            // Also a cloud whose material's shader reads the scene behind it (2026-12-22): its
+            // colour is the shader's parameters, as on the warclaw 3376226's AMAT 2329257.
+            if (c.materialIndex < model.materials.size() && model.materials[c.materialIndex].sceneDistortion)
+                ej["isDistortion"] = true;
+            // joint (2026-12-22): the 3x3 of the bone the emitter sits on (its own, else the
+            // cloud's) in the bind pose, row-major, model = joint * local. Spawn offsets,
+            // velocities and accelerations go through joint x transform. Left out when the
+            // emitter is on no bone.
+            if (simEmitter < simIn.emitters.size()) {
+                const fxsim::EmitterIn& in = simIn.emitters[simEmitter];
+                const int own = model.emitters[ei].boneJoint;
+                const int bone = own >= 0 && static_cast<size_t>(own) < model.joints.size() ? own : c.boneJoint;
+                if (bone >= 0 && static_cast<size_t>(bone) < model.joints.size())
+                    ej["joint"] = std::vector<float>(in.joint, in.joint + 9);
+            }
+            ++simEmitter;
+            cj["emitters"].push_back(std::move(ej));
+        }
         if (!c.obstacleIndices.empty()) cj["obstacleIndices"] = c.obstacleIndices;
         doc["clouds"].push_back(std::move(cj));
     }

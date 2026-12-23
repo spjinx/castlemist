@@ -1,0 +1,11 @@
+// The material card alone in a window, for tests/test_shell_ui_amat.cpp.
+import { AmatView, AmatDocCard } from "../../src/shell/ui/amat_view.slint";
+import { Theme } from "../../src/shell/ui/theme.slint";
+export { AmatView, AmatFactItem, AmatChipItem, AmatVsItem, AmatTreeItem, AmatShaderItem, AmatInfoItem } from "../../src/shell/ui/amat_view.slint";
+export { Theme }
+
+export component AmatCardWindow inherits Window {
+    background: Theme.bg;
+    default-font-family: "Segoe UI";
+    AmatDocCard { width: parent.width; height: parent.height; }
+}

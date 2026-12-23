@@ -32,6 +32,9 @@ bool has_model() { return false; }
 void orbit(float, float) {}
 void zoom(float) {}
 void reset_view() {}
+ViewTurn view_turn() { return {}; }
+void set_view_turn(const ViewTurn&) {}
+void set_rig_turn(float, float) {}
 void set_rotation_trim(float, float, float) {}
 void rotation_trim(float out[3]) { out[0] = out[1] = out[2] = 0.0f; }
 void set_force_two_sided(bool) {}
@@ -51,12 +54,52 @@ void set_anim_time(float) {}
 float anim_time() { return 0.0f; }
 void set_playing(bool) {}
 bool is_playing() { return false; }
+void set_playback_speed(float) {}
+float playback_speed() { return 1.0f; }
+void set_part_shown(uint32_t, bool) {}
+void reset_parts() {}
+bool set_effects(const ModelPreview&) { return false; }
+void set_show_effects(bool) {}
+size_t effect_sprites() { return 0; }
+bool effect_origin(size_t, float[3]) { return false; }
+bool moves_by_itself() { return false; }
+int part_state(uint32_t) { return -1; }
 int skinned_draw_count() { return 0; }
 void render() {}
 bool save_screenshot(const char*) { return false; }
 bool bake_model_textures(ModelPreview&) { return false; }
-bool bake_model_atlas(ModelPreview&, uint32_t, const std::set<uint32_t>*) { return false; }
+bool bake_model_atlas(ModelPreview&, uint32_t, const std::set<uint32_t>*, BakeLight) { return false; }
+bool load_character_rig(Gw2Dat&, uint32_t, std::string& error) { error = kUnavailable; return false; }
+struct CharacterRig {};
+std::shared_ptr<CharacterRig> read_character_rig(Gw2Dat&, uint32_t, std::string& error) { error = kUnavailable; return nullptr; }
+bool load_character_rig(Gw2Dat&, CharacterRig&, std::string& error) { error = kUnavailable; return false; }
+bool character_mode() { return false; }
+void set_character_shape(const std::vector<BoneShape>&) {}
+void set_character_bounds(const float[3], float) {}
+bool equip(Gw2Dat&, const EquipItem&, std::string& error) { error = kUnavailable; return false; }
+void unequip(int) {}
+bool set_part_atlas(int, const ModelTextureCPU*, const ModelTextureCPU*) { return false; }
+void set_part_atlases(const std::vector<int>&, const ModelTextureCPU*, const ModelTextureCPU*) {}
+std::vector<PartInfo> equipped_parts() { return {}; }
+std::vector<std::string> character_bone_names() { return {}; }
+std::vector<std::string> part_bone_names(int) { return {}; }
+int draw_count() { return 0; }
+std::string draw_label(int) { return {}; }
+int draw_slot(int) { return -1; }
+int draw_mesh(int) { return -1; }
+int draw_material(int) { return -1; }
+bool draw_user_hidden(int) { return false; }
+void set_draw_user_hidden(int, bool) {}
+void set_speed(float) {}
+float speed() { return 1.0f; }
 const std::string& last_status() { return kUnavailable; }
+struct View {};
+View* create_view(HWND, std::string& error) { error = kUnavailable; return nullptr; }
+void destroy_view(View* view) { delete view; }
+ViewScope::ViewScope(View*) : previous_(nullptr), switched_(false) {}
+ViewScope::~ViewScope() {}
+View* current_view() { return nullptr; }
+int view_count() { return 0; }
 } // namespace castlemist::gw2bgfxview
 
 #else
@@ -71,8 +114,13 @@ const std::string& last_status() { return kUnavailable; }
 #include <filesystem>
 #include <map>
 #include <memory>
+#include <optional>
 #include <set>
 #include <span>
+#include <string>
+#include <string_view>
+#include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include <bgfx/bgfx.h>
@@ -82,9 +130,11 @@ const std::string& last_status() { return kUnavailable; }
 #include <xatlas.h>
 
 #include "castlemist/extract/clip_material_anim.h"
+#include "castlemist/extract/clip_visibility.h"
 #include "castlemist/extract/entry_extractor.h"
 #include "castlemist/extract/material_edit.h"
 #include "castlemist/extract/model_lod_view.h"
+#include "castlemist/extract/shader_recipe.h"
 #include "castlemist/format/dds.h"
 #include "castlemist/format/struct_template.h"
 #include "castlemist/native/cmp_decompress_method0.hpp"
@@ -92,12 +142,19 @@ const std::string& last_status() { return kUnavailable; }
 #include "castlemist/native/granny_pose.hpp"
 #include "castlemist/native/gw2_atex.hpp"
 #include "castlemist/native/gw2model.hpp"
+#include "castlemist/render/model_view.h"
+#include "castlemist/render/character_rig.h"
 
 #include "amat_load.h"
 #include "detail/atlas_resample.h"
+#include "detail/backlight_hold.h"
+#include "detail/time_use.h"
+#include "detail/game_light_axes.h"
+#include "detail/game_uniforms.h"
 #include "bgfx_draw.h"
 #include "gr_fvf.h"
 #include "gr_token.h"
+#include "gw2bgfx_effects.h"
 #include "gw2bgfx_order.h"
 #include "gw2bgfx_trace.h"
 #include "gw2bgfx_uniforms.h"
@@ -131,11 +188,36 @@ struct Vec4 {
 /// adding a blocking wait on top of a cadence that existed anyway. Dropping it
 /// gives the message loop its thread back. Tearing is not a concern for a
 /// composited child window presenting at the timer's rate.
-constexpr uint32_t kResetFlags = BGFX_RESET_NONE;
+///
+/// `BGFX_RESET_MAXANISOTROPY`: without it bgfx's D3D11 backend builds every sampler with
+/// MaxAnisotropy 1, so the `BGFX_SAMPLER_*_ANISOTROPIC` flags on the asset textures did
+/// nothing and surfaces seen at a shallow angle smeared. From upstream castlemist 5028893
+/// (Ridwan Hidayatullah, MIT).
+constexpr uint32_t kResetFlags = BGFX_RESET_MAXANISOTROPY;
+
+/// @name bgfx views
+/// The model is view 0. The bakes' offscreen passes have their own, untouched by it, and so
+/// does the copy of the opaque scene that glass reads, which has to be drawn before the model:
+/// initialize() orders it first (bgfx runs views by number otherwise). The create_view()
+/// surfaces come after them; each renders in frames of its own, so they share the copy's view.
+/// @{
+constexpr bgfx::ViewId kBakeView = 1;
+constexpr bgfx::ViewId kBakeBlitView = 2;
+constexpr bgfx::ViewId kSceneCopyView = 3;
+constexpr bgfx::ViewId kFirstViewId = 4;   ///< of create_view()
+constexpr int kMaxViews = 8;
+/// @}
+
+/// AMAT texture role 36: the scene behind the surface, which refracting glass samples.
+constexpr uint32_t kRoleSceneColour = 36;
+/// The background, as setViewClear takes it. The scene copy clears to the same colour with
+/// alpha 0 (State::sceneTex).
+constexpr uint32_t kClearColour = 0x20242bff;
 
 /// The paper-doll studio rig, evaluated -- the values the engine supplies that
 /// do not come out of the archive. Measured from the client; see
 /// docs/research/gw2-engine-uniform-values.md.
+/// The light directions are in GAME axes; engineUniforms() turns them to this view's.
 const std::map<std::string, Vec4> kEngineUniforms = {
     {"shRed",   {{0.19360f, 0.08209f, 0.13942f, 0.66239f}}},
     {"shGreen", {{0.22712f, 0.09183f, 0.18630f, 0.65143f}}},
@@ -145,6 +227,15 @@ const std::map<std::string, Vec4> kEngineUniforms = {
     {"shSunData",   {{-0.46890f, -0.60577f, -0.64279f, -1.0f}}},
     {"BacklightColor",     {{1.5f, 1.5f, 1.5f, 1.5f}}},
     {"BacklightDirection", {{0.66341f, 0.38302f, -0.64279f, 0.0f}}},
+    // The engine's per-model colour. 0.5 is the neutral value the shaders are written around
+    // (AMAT 57606: (ModelColor - 0.5) * k + 0.5; foliage: albedo * ModelColor * 2, rgb or w),
+    // and map placements store 0x80 for it. What the client binds here is not read. The D3D
+    // world view uses the same value (world_view.cpp).
+    {"ModelColor", {{0.5f, 0.5f, 0.5f, 0.5f}}},
+    // What the skin and hair shaders make of the light at 0, 0.5 and 1 (render/detail/game_uniforms.h).
+    // Left at zero it takes the base colour away: grey skin.
+    {"CharLightCurve", {{castlemist::render::kCharLightCurve[0], castlemist::render::kCharLightCurve[1],
+                         castlemist::render::kCharLightCurve[2], castlemist::render::kCharLightCurve[3]}}},
     // Shadowing off: zero here plus a white gSs15 collapses the chain to
     // "fully lit", the right answer with no shadow-caster pass.
     {"WorldToShadowA", {{0, 0, 0, 0}}},
@@ -232,7 +323,17 @@ struct Draw {
     bgfx::ProgramHandle program = BGFX_INVALID_HANDLE;
     std::vector<BgfxBlobUniform> vsU, psU;
     std::vector<std::pair<uint8_t, bgfx::TextureHandle>> textures;
+    /// The register that samples role 36 (kRoleSceneColour), -1 for none. `textures` holds a
+    /// grey stand-in for it, which the bakes read and render() swaps for the scene copy.
+    int sceneSlot = -1;
+    /// Draws of a geoset that samples the scene stay out of the copy: the glass must not see itself.
+    bool inSceneCopy = true;
     std::map<std::string, Vec4> matConsts;
+    /// Its shaders, followed for `Time` (detail/time_use.h); null when neither declares it.
+    /// Shared by the draws of one shader pair.
+    std::shared_ptr<const castlemist::render::TimeUse> timeUse;
+    /// The clock alone changes what it draws (refreshTimeMoves).
+    bool movesByTime = false;
     /// @name Clip-driven material state (clip_material_anim.h)
     /// @{
     /// clipMat: this draw's entry in State::clipMats (its MODL material's plan and current
@@ -251,6 +352,8 @@ struct Draw {
     /// ModelMaterialCPU::index uses, so bake_model_textures() can group draws
     /// by material and write results back into the right exporter slot.
     uint32_t materialIndex = 0;
+    /// The geoset's vertex format; with `skinned`, it decides the vertex shader variant.
+    uint32_t fvf = 0;
     /// The AMAT pass this draw is: 0 for most, 1+ for a material that also
     /// paints in a later pass (see the load loop). The bakes read pass 0 only.
     uint32_t passIndex = 0;
@@ -261,6 +364,9 @@ struct Draw {
     /// small enough (single-digit MB) that this is not worth avoiding.
     std::vector<uint8_t> vertexBytes;
     bgfx::VertexLayout layout;
+    /// The vertex shader unpacks a byte tangent frame, 2 * v.zyx - 1 (variants 1 and 2 on
+    /// a GR_FVF_TANGENT_FRAME geoset): vertices built for it must be packed that way.
+    bool packedFrame = false;
     /// The geoset's ModelMeshDataV66.flags (GeosetRaw::flags): 0x4 / 0x1 mark a LOD
     /// stand-in (extract/model_lod_view.h).
     uint32_t meshFlags = 0;
@@ -268,6 +374,12 @@ struct Draw {
     /// (extract::lod_view_default_shown) -- a stand-in beside full-detail draws, which
     /// it would sit on top of. Still in the draw list, in order, so the bakes see it.
     bool hidden = false;
+    /// The Character Creation editor's hide list (set_draw_user_hidden): not drawn,
+    /// whatever its level. Cleared with the model.
+    bool userHidden = false;
+    /// Which State::parts entry this draw belongs to: 0 for set_model()'s model or the
+    /// character rig, then one per equipped slot (equip()).
+    int part = 0;
     /// The state the client would compose for a single-sided surface -- the
     /// effect's cull bits included.
     uint64_t state = 0;
@@ -313,7 +425,7 @@ struct Draw {
     /// It is the majority case on armour: on model 291977, four of nine geosets
     /// are rigid and only five carry a vertex skin feed.
     ///
-    /// The client draws these with vertex-shader variant 0, which declares no
+    /// The client draws these with a rigid vertex-shader variant (0 or 2), which declares no
     /// `grbones` at all (BgfxDraw_MeshDrawLoop @ 0x140AB2CA0 picks variant 1
     /// only when the mesh flags carry BOTH 0x2 and 0x4). It still animates them,
     /// because every surface carries its OWN transform -- the draw context takes
@@ -342,12 +454,38 @@ struct BgfxUniforms {
         }
     }
     uint32_t inUse() { return bgfx::getStats()->numUniforms; }
-    void flush() {
-        bgfx::touch(0);
-        bgfx::frame();
-    }
+    void flush();
     Handle create(const std::string& name, Type type, uint16_t num) { return bgfx::createUniform(name.c_str(), type, num); }
     void destroy(Handle h) { bgfx::destroy(h); }
+};
+
+/// One model in the draw list: set_model()'s model (or, in character mode, the race
+/// rig) as part 0, then one per equipped slot. Its draws carry its index (Draw::part).
+struct Part {
+    int slot = -1;           ///< render::character::Slot, -1 for part 0
+    uint32_t fileId = 0;     ///< the model's fileId (0 when unknown)
+    /// @name Attachment, for an item hung from one character bone (a socket slot)
+    /// @{
+    int socket = -1;         ///< bone in State::skel, -1 = skinned to the character's rig
+    int grip = -1;           ///< bone in `rig`, -1 = the item's origin
+    /// A cape's own bones, by token -> the bone of State::skel each moves with (bonesOnBody).
+    std::unordered_map<uint64_t, int> onBody;
+    std::string how;         ///< pair_bones' answer: "auto", "socket only", "manual"
+    /// The item's own rig, when it has one (weapons often do): its draws skin and
+    /// attach to this, and it is posed by `clip` (its Drawn / Stowed pose) or bind.
+    mdl::Skeleton rig;
+    std::vector<castlemist::granny::PoseBone> poseBones;
+    std::vector<castlemist::granny::PoseXform> pose;
+    castlemist::granny::Anim clip;
+    bool hasClip = false;
+    std::unordered_map<std::string, int> trackByName;
+    /// @}
+    /// The part's atlas stand-ins (equip()); part 0 uses State::atlasDiffuse / atlasNormal.
+    std::optional<ModelTextureCPU> atlasDiffuse, atlasNormal;
+    bool atlasLater = false;   // EquipItem::atlasLater
+    /// Counts for the status line.
+    int geosets = 0, skipped = 0, brokenPasses = 0, missingTextures = 0, hiddenDraws = 0;
+    int skinned = 0, rigid = 0;
 };
 
 struct State {
@@ -355,6 +493,20 @@ struct State {
     HWND hwnd = nullptr;
     int width = 16, height = 16;
     bool sizeDirty = false;
+    /// The bgfx view this surface draws in, and the swap chain it presents: view 0 and the
+    /// device's own (an invalid handle) for the main surface, one of each for a create_view()
+    /// one, whose swap chain render() makes on its first frame and again after a resize.
+    bgfx::ViewId viewId = 0;
+    bgfx::FrameBufferHandle window = BGFX_INVALID_HANDLE;
+
+    /// Part 0 always exists while a model is loaded; equip() appends.
+    std::vector<Part> parts;
+    /// Character mode (load_character_rig): part 0 is a race's rig, which may draw
+    /// nothing of its own; the rig is posed (bind) even with no clip, so a socketed
+    /// item sits in the hand.
+    bool characterMode = false;
+    /// The character's body type and face (set_character_shape), by rig bone; empty = none.
+    std::vector<std::array<float, 16>> shapeLocal, shapeSkin;
 
     std::vector<Draw> draws;
     /// The order `draws` are drawn in (indices; gw2bgfx_order.h): bgfx's default sort with
@@ -369,6 +521,10 @@ struct State {
     /// Handles in texByFileId that are cubemaps (DDS cube files), so a draw can
     /// match each texture to the dimension its sampler declares.
     std::set<uint16_t> cubeTextures;
+    /// Handles in texByFileId whose file is a tiny solid white image: a mask that masks nothing.
+    std::set<uint16_t> whiteTextures;
+    /// The channels of a file's texture that have one value all over (a black glow map).
+    std::map<uint16_t, std::array<std::optional<float>, 4>> flatChannels;
     /// set_atlas_textures(): the armor atlas stand-ins, uploaded on demand into
     /// texByFileId (see atlasTexture in set_model).
     std::optional<ModelTextureCPU> atlasDiffuse, atlasNormal;
@@ -382,6 +538,14 @@ struct State {
     /// stipple dither. One R32F texel holding a far depth -- see
     /// game_shader.cpp kRoleSceneDepth for why that is right for both readers.
     bgfx::TextureHandle texFarDepth = BGFX_INVALID_HANDLE;
+    /// What role 36 samples: the model's opaque draws, drawn by kSceneCopyView into a target
+    /// of the surface's size (ensureSceneTarget) in each frame that shows glass, and in no
+    /// other. Its alpha is 0 all over: the client keeps a stencil id there, 0 is "none", and
+    /// what our opaque passes would write is not one. The map's water makes the same choice
+    /// (world_view.cpp). Idea from upstream 07266b5 by Ridwan Hidayatullah.
+    bgfx::TextureHandle sceneTex = BGFX_INVALID_HANDLE;
+    bgfx::FrameBufferHandle sceneFb = BGFX_INVALID_HANDLE;   ///< owns sceneTex and its depth
+    int sceneW = 0, sceneH = 0;
     /// bgfx dedupes uniforms by name internally, but the host still needs a
     /// handle per name to call setUniform. One per name the loaded model's shaders
     /// declare, made by set_model() before it creates any shader (reserveUniform) and
@@ -401,6 +565,7 @@ struct State {
     float base[16];
     float world[16];
     float rotTrim[3] = {0, 0, 0};
+    castlemist::render::RigTurn rigTurn;   ///< set_rig_turn
 
     /// Trackball orientation, accumulated as a matrix.
     ///
@@ -411,6 +576,7 @@ struct State {
     /// composed increment and leave the camera still -- so the two views
     /// respond to the mouse identically, which is the point of having both.
     float rot[16];
+    float startRot[16];   ///< the view the model opens with (chooseStartView)
     /// Camera distance as a multiple of the bounding radius, like
     /// castlemist::render's g_dist, so zoom feels the same in both views.
     float distMul = 3.0f;
@@ -454,6 +620,16 @@ struct State {
     /// their tracks; extract::clip_material_tracks), as ModelPreview::animClipUvs / animClipConsts.
     std::vector<std::vector<ModelUvAnimCPU>> clipUvs;
     std::vector<std::vector<ModelMatConstAnimCPU>> clipConsts;
+    /// One per geoset, by its index (Draw::meshIndex): what the clip and the user show of it.
+    /// Of part 0, the model itself, only: an equipped item has no such list.
+    castlemist::extract::PartVisibility vis;
+    /// How fast the clip and the effects play; 1 = as authored (set_playback_speed, and set_speed
+    /// of character mode).
+    float speed = 1.0f;
+    castlemist::gw2bgfxview::Effects effects;
+    bool showEffects = true;
+    size_t effectSprites = 0;       ///< of the last frame
+    uint64_t effectsTickMs = 0;     ///< their own clock: they run without a clip too
     /// The clip the materials' rest state reads first (extract::rest_clip_index), -1 = none.
     int restClip = -1;
     /// One per MODL material (by ModelMaterialData index) the clips animate: its plan,
@@ -467,6 +643,14 @@ struct State {
         float frameTime = 0.0f;
     };
     std::vector<ClipMat> clipMats;
+    /// What bindClipMaterials needs of each MODL material, by its index.
+    struct ClipSource {
+        decltype(mdl::Material::materialId) materialId{};
+        std::vector<ModelUvAnimBinding> bindings;
+    };
+    std::unordered_map<uint32_t, ClipSource> clipSources;
+    /// A frame got new values since refreshTimeMoves last read them.
+    bool clipFramesMoved = false;
     /// Parallel to `clips`: 0 = the model's own ANIM chunk, else the fileId of
     /// the imported animation bank the clip came from.
     std::vector<uint32_t> clipBank;
@@ -504,7 +688,12 @@ struct State {
 
     std::string status;
 };
-State g;
+State g;   // the current surface's (create_view, ViewScope)
+
+void BgfxUniforms::flush() {
+    if (g.viewId == 0) bgfx::touch(0);   // another view's load must not clear the main surface
+    bgfx::frame();
+}
 
 // The draw trace, after upstream castlemist 3f7674e (Ridwan Hidayatullah, MIT):
 // shader pair, state, texture sources, sampler flags and uniform values of one
@@ -582,14 +771,87 @@ void releaseUniforms() {
     g.uniforms.release(dev);
 }
 
+/// The engine table with its lights in this view's axes (detail/game_light_axes.h), as World
+/// turns the normals, and in character mode (the Character Creation editor) the same with `CharLightCurve`, which only a whole character's shaders read: the output
+/// levels at input 0, 0.5 and 1. Left unresolved it is zeros and bare skin draws
+/// unlit grey; the offline identity curve keeps it lit (upstream's measurement,
+/// docs/research/bgfx-character.md). Outside character mode nothing changes.
+const std::map<std::string, Vec4>& engineUniforms() {
+    static std::map<std::string, Vec4> plain, character;
+    static castlemist::render::RigTurn made;   // the turn the two were made for; each surface has its own
+    if (plain.empty() || !(made == g.rigTurn)) {
+        made = g.rigTurn;
+        plain = kEngineUniforms;
+        for (auto& [name, value] : plain) {
+            if (!castlemist::render::is_light_vector(name)) continue;
+            const Vec4 game = value;
+            castlemist::render::game_light_to_view(game.v, value.v);
+            castlemist::render::turn_light(made, value.v);
+        }
+        character = plain;
+        character["CharLightCurve"] = Vec4{{0.0f, 0.5f, 1.0f, 0.0f}};
+    }
+    return g.characterMode ? character : plain;
+}
+
 /// Sets @p u from a live override, the draw's material constant @p matConsts or the engine
 /// table -- or zeros when none has it (gw2bgfx_uniform_value): a bgfx uniform not set for a
 /// draw keeps whatever was set last, by any draw, of this model or of the one before.
 void setUniformValue(bgfx::UniformHandle h, const BgfxBlobUniform& u, const std::map<std::string, Vec4>& matConsts) {
     if (!bgfx::isValid(h)) return;
     const castlemist::render::Gw2bgfxUniformValue v =
-        castlemist::render::gw2bgfx_uniform_value(u.name, u.num, g.overrides, matConsts, kEngineUniforms);
+        castlemist::render::gw2bgfx_uniform_value(u.name, u.num, g.overrides, matConsts, engineUniforms());
     bgfx::setUniform(h, v.data, v.num);
+}
+
+/// Works out Draw::movesByTime from what render() will feed the draw: its constants, live
+/// overrides, textures and what the clip gives it where it stands now (render() raises
+/// State::clipFramesMoved when that changes). What the camera changes is taken as not known.
+void refreshTimeMoves(Draw& d) {
+    d.movesByTime = false;
+    if (!d.timeUse) return;
+    castlemist::render::TimeInputs in;
+    const State::ClipMat* cm = d.clipMat >= 0 ? &g.clipMats[size_t(d.clipMat)] : nullptr;
+    const castlemist::extract::ClipMaterialFrame* clipFrame =
+        cm == nullptr ? nullptr : cm->frameClip == -2 ? &cm->plan.rest : &cm->frame;
+    in.uniform = [&](const std::string& name, int c) -> std::optional<float> {
+        static const std::set<std::string> kPerFrame = {"ViewProjection", "World",          "WorldView", "View",
+                                                        "grbones",        "CameraPosition", "ScreenDims"};
+        if (kPerFrame.count(name)) return std::nullopt;
+        for (const auto& [us, clip] : {std::pair{&d.vsU, &d.vsClip}, std::pair{&d.psU, &d.psClip}})
+            for (size_t i = 0; i < clip->size() && i < us->size(); ++i)
+                if (const int code = (*clip)[i]; code >= 0 && (*us)[i].name == name) {
+                    if (clipFrame == nullptr || c > 3) return std::nullopt;
+                    if (code < 16)
+                        return c == code / 8 ? 1.0f : c == 2 ? clipFrame->uvOffset[code & 7][code / 8] : 0.0f;
+                    if (size_t(code - 16) >= clipFrame->consts.size()) return std::nullopt;
+                    return clipFrame->consts[size_t(code - 16)].value[c];
+                }
+        const castlemist::render::Gw2bgfxUniformValue v =
+            castlemist::render::gw2bgfx_uniform_value(name, 255, g.overrides, d.matConsts, engineUniforms());
+        return c < v.num * 4 ? v.data[c] : 0.0f;
+    };
+    in.texel = [&](int slot, int c) -> std::optional<float> {
+        if (slot == d.sceneSlot) return std::nullopt;
+        for (const auto& [s, h] : d.textures) {
+            if (s != slot) continue;
+            if (h.idx == g.texWhite.idx) return 1.0f;
+            if (h.idx == g.texFarDepth.idx) return c == 0 ? 1.0e6f : c == 3 ? 1.0f : 0.0f;
+            if (h.idx == g.texCube.idx || h.idx == g.texLightBuf.idx) return c == 3 ? 1.0f : 64.0f / 255.0f;
+            if (const auto it = g.flatChannels.find(h.idx); it != g.flatChannels.end()) return it->second[size_t(c)];
+            return std::nullopt;
+        }
+        return 0.0f;   // nothing bound there, as for a plant's wind map: it reads 0
+    };
+    in.colour = (d.state & BGFX_STATE_WRITE_RGB) != 0;
+    const uint64_t blend = (d.state & BGFX_STATE_BLEND_MASK) >> BGFX_STATE_BLEND_SHIFT;
+    // Another draw can blend by the alpha this one leaves behind.
+    const bool readLater = std::any_of(g.draws.begin(), g.draws.end(), [&](const Draw& o) {
+        return &o != &d && castlemist::render::blend_reads_target_alpha(uint32_t((o.state & BGFX_STATE_BLEND_MASK) >> BGFX_STATE_BLEND_SHIFT));
+    });
+    in.alpha = castlemist::render::blend_reads_source_alpha(uint32_t(blend)) ||
+               (d.state & BGFX_STATE_BLEND_ALPHA_TO_COVERAGE) || (readLater && (d.state & BGFX_STATE_WRITE_A));
+    d.movesByTime = d.timeUse->moves(in);
 }
 
 void destroyDraws() {
@@ -602,6 +864,10 @@ void destroyDraws() {
     }
     g.draws.clear();
     g.drawOrder.clear();
+    g.parts.clear();
+    g.characterMode = false;
+    g.shapeLocal.clear();
+    g.shapeSkin.clear();
     // After the programs: their shaders hold references of their own to the same names.
     releaseUniforms();
     // Textures are shared between draws via the fileId cache, so they are freed
@@ -610,6 +876,8 @@ void destroyDraws() {
         if (bgfx::isValid(kv.second) && kv.second.idx != g.texWhite.idx) bgfx::destroy(kv.second);
     g.texByFileId.clear();
     g.cubeTextures.clear();
+    g.whiteTextures.clear();
+    g.flatChannels.clear();
 
     // The rig belongs to the model, not the device: drop it with the draws so a
     // model swap cannot leave the next one posed by the previous one's clips, or
@@ -619,8 +887,12 @@ void destroyDraws() {
     g.clips.clear();
     g.clipUvs.clear();
     g.clipConsts.clear();
+    g.vis = castlemist::extract::PartVisibility{};
+    g.effects.clear();
+    g.effectSprites = 0;
     g.restClip = -1;
     g.clipMats.clear();
+    g.clipSources.clear();
     g.clipBank.clear();
     g.clipFaults.clear();
     g.trackByName.clear();
@@ -655,15 +927,15 @@ std::vector<uint8_t> boxHalve(const std::vector<uint8_t>& src, int w, int h) {
     return dst;
 }
 
-/// Model -> render space. GW2 authors Z-up; the view is Y-up. Doing the change
+/// Model -> render space. GW2's models stand along -Z; the view is Y-up. Doing the change
 /// of basis once, in the world matrix, hands the shader geometry already in the
-/// renderer's space.
+/// renderer's space, turned as castlemist::render::home_view turns it. The game's lights are
+/// turned the same way (engineUniforms), so the same light falls on the same side in both views.
 void buildBase() {
     float axisFix[16];
     bx::mtxIdentity(axisFix);
-    axisFix[0] = 1.0f; axisFix[1] = 0.0f; axisFix[2]  = 0.0f;  // e_x -> ( 1, 0, 0)
-    axisFix[4] = 0.0f; axisFix[5] = 0.0f; axisFix[6]  = -1.0f; // e_y -> ( 0, 0,-1)
-    axisFix[8] = 0.0f; axisFix[9] = 1.0f; axisFix[10] = 0.0f;  // e_z -> ( 0, 1, 0)
+    for (int row = 0; row < 3; ++row)
+        for (int col = 0; col < 3; ++col) axisFix[row * 4 + col] = castlemist::render::kGameToView[row][col];
 
     float trim[16];
     bx::mtxRotateXYZ(trim, bx::toRad(g.rotTrim[0]), bx::toRad(g.rotTrim[1]), bx::toRad(g.rotTrim[2]));
@@ -681,10 +953,79 @@ void buildBase() {
     g.centre[2] = c.z;
 }
 
+/// Which of each draw's uniforms the clips in State::clips drive: one plan per MODL material,
+/// shared by its draws (passes), and which uniforms of a draw take what of its frame. Run when
+/// the draws are built and again when the clips are replaced (set_model_clips).
+void bindClipMaterials() {
+    g.clipMats.clear();
+    for (Draw& d : g.draws) {
+        d.clipMat = -1;
+        d.vsClip.clear();
+        d.psClip.clear();
+        if (d.part != 0) continue;   // an equipped item: the clips and the plans are the model's
+        const auto src = g.clipSources.find(d.materialIndex);
+        if (src == g.clipSources.end()) continue;
+        const State::ClipSource& mat = src->second;
+        if (castlemist::extract::material_has_clip_anims(g.clipUvs, g.clipConsts, mat.materialId, mat.bindings)) {
+            for (size_t ci = 0; ci < g.clipMats.size(); ++ci)
+                if (g.clipMats[ci].materialIndex == d.materialIndex) { d.clipMat = (int)ci; break; }
+            if (d.clipMat < 0) {
+                State::ClipMat cm;
+                cm.materialIndex = d.materialIndex;
+                cm.plan = castlemist::extract::build_clip_material_plan(g.clipUvs, g.clipConsts, g.restClip,
+                                                                       mat.materialId, mat.bindings);
+                if (cm.plan.animated()) {
+                    d.clipMat = (int)g.clipMats.size();
+                    g.clipMats.push_back(std::move(cm));
+                }
+            }
+        }
+        if (d.clipMat >= 0) {
+            const castlemist::extract::ClipMaterialPlan& plan = g.clipMats[(size_t)d.clipMat].plan;
+            std::vector<std::string> constNames;   // decoded once per draw, by frame index
+            for (const auto& c : plan.rest.consts) constNames.push_back(tokenDecode32(c.token));
+            auto codes = [&](const std::vector<BgfxBlobUniform>& us, std::vector<int16_t>& out) {
+                out.assign(us.size(), -1);
+                for (size_t i = 0; i < us.size(); ++i) {
+                    const BgfxBlobUniform& u = us[i];
+                    if (u.isSampler()) continue;
+                    // TexTransform<n>A / B of a UV set the clips drive.
+                    if (u.name.size() == 14 && u.name.compare(0, 12, "TexTransform") == 0 && u.name[12] >= '0' &&
+                        u.name[12] < '0' + castlemist::extract::kClipUvSets && (u.name[13] == 'A' || u.name[13] == 'B')) {
+                        const int n = u.name[12] - '0';
+                        if (plan.rest.uvDriven >> n & 1u) out[i] = (int16_t)((u.name[13] == 'B' ? 8 : 0) + n);
+                        continue;
+                    }
+                    // An animated constant, matched as the MODL constants above.
+                    if (castlemist::extract::is_engine_uniform(u.name)) continue;
+                    const std::string canon = mdl::canonicalTokenName23(u.name);
+                    for (size_t k = 0; k < constNames.size(); ++k)
+                        if (!constNames[k].empty() && constNames[k] == canon) { out[i] = (int16_t)(16 + k); break; }
+                }
+            };
+            codes(d.vsU, d.vsClip);
+            codes(d.psU, d.psClip);
+        }
+    }
+}
+
 /// Folds the trackball into the world matrix, rotating about the model's own
 /// centre rather than the origin -- a model whose bounds sit far off origin
 /// (GW2 armour sits ~38 units below it) would otherwise swing around the scene
 /// instead of turning in place.
+void buildWorld();
+
+/// The view a model of this size (model axes) opens with: the other views' home view
+/// (render/model_view.h), orbit(-kHomeTurn, home_look_down()) here: this view's orbit() turns the
+/// other way than castlemist::render's.
+void chooseStartView(float x, float y, float z) {
+    namespace r = castlemist::render;
+    float turn[16], down[16];
+    bx::mtxRotateY(turn, -r::kHomeTurn - (r::opens_on_its_side(x, y, z) ? bx::kPiHalf : 0.0f));
+    bx::mtxRotateX(down, r::home_look_down(x, y, z));
+    bx::mtxMul(g.startRot, turn, down);
+}
+
 void buildWorld() {
     float toOrigin[16], back[16], tmp[16], spin[16];
     bx::mtxTranslate(toOrigin, -g.centre[0], -g.centre[1], -g.centre[2]);
@@ -694,12 +1035,66 @@ void buildWorld() {
     bx::mtxMul(g.world, g.base, spin);
 }
 
+void destroySceneTarget() {
+    if (bgfx::isValid(g.sceneFb)) bgfx::destroy(g.sceneFb);
+    g.sceneFb = BGFX_INVALID_HANDLE;
+    g.sceneTex = BGFX_INVALID_HANDLE;
+    g.sceneW = g.sceneH = 0;
+}
+
+/// The scene copy's target at the surface's size. False when it cannot be made: the glass then
+/// keeps its grey stand-in. A size that failed is not tried again on every frame.
+bool ensureSceneTarget() {
+    if (g.sceneW == g.width && g.sceneH == g.height) return bgfx::isValid(g.sceneFb);
+    destroySceneTarget();
+    g.sceneW = g.width;
+    g.sceneH = g.height;
+    const uint16_t w = uint16_t(g.width), h = uint16_t(g.height);
+    bgfx::TextureHandle tex[2] = {
+        bgfx::createTexture2D(w, h, false, 1, bgfx::TextureFormat::RGBA8,
+                              BGFX_TEXTURE_RT | BGFX_SAMPLER_U_CLAMP | BGFX_SAMPLER_V_CLAMP),
+        bgfx::createTexture2D(w, h, false, 1, bgfx::TextureFormat::D24S8, BGFX_TEXTURE_RT_WRITE_ONLY)};
+    if (bgfx::isValid(tex[0]) && bgfx::isValid(tex[1])) g.sceneFb = bgfx::createFrameBuffer(2, tex, true);
+    if (!bgfx::isValid(g.sceneFb)) {
+        for (bgfx::TextureHandle t : tex)
+            if (bgfx::isValid(t)) bgfx::destroy(t);
+        std::fprintf(stderr, "[gw2bgfx] no %dx%d scene copy: glass draws flat grey\n", g.width, g.height);
+        return false;
+    }
+    g.sceneTex = tex[0];
+    return true;
+}
+
+/// The background and draw order of @p view, over the whole of a @p width x @p height target.
+void setUpView(bgfx::ViewId view, int width, int height) {
+    bgfx::setViewClear(view, BGFX_CLEAR_COLOR | BGFX_CLEAR_DEPTH, kClearColour, 1.0f, 0);
+    bgfx::setViewRect(view, 0, 0, uint16_t(width), uint16_t(height));
+    // Draw in the order render() submits (State::drawOrder). The default mode sorts by
+    // program handle, whose numbers depend on what loaded before (gw2bgfx_order.h).
+    bgfx::setViewMode(view, bgfx::ViewMode::Sequential);
+}
+
+/// Gives back the swap chain of a create_view() surface. Two frames: bgfx destroys what
+/// was let go of only once the frame it was let go in is through, and Windows allows one
+/// swap chain per window.
+void dropWindow() {
+    if (!bgfx::isValid(g.window)) return;
+    bgfx::setViewFrameBuffer(g.viewId, BGFX_INVALID_HANDLE);
+    bgfx::destroy(g.window);
+    g.window = BGFX_INVALID_HANDLE;
+    bgfx::frame();
+    bgfx::frame();
+}
+
+void drop_views();
+
 } // namespace
 
 bool available() { return true; }
 
 bool initialize(HWND target_window) {
     if (g.inited) return true;
+    if (g.viewId != 0) { g.status = "the device is gone"; return false; }   // a view outlived shutdown()
     if (!target_window) { g.status = "no surface window"; return false; }
 
     RECT rc{};
@@ -721,11 +1116,13 @@ bool initialize(HWND target_window) {
         g.status = "bgfx::init failed (see stderr)";
         return false;
     }
-    bgfx::setViewClear(0, BGFX_CLEAR_COLOR | BGFX_CLEAR_DEPTH, 0x20242bff, 1.0f, 0);
-    bgfx::setViewRect(0, 0, 0, uint16_t(g.width), uint16_t(g.height));
-    // Draw in the order render() submits (State::drawOrder). The default mode sorts by
-    // program handle, whose numbers depend on what loaded before (gw2bgfx_order.h).
-    bgfx::setViewMode(0, bgfx::ViewMode::Sequential);
+    setUpView(0, g.width, g.height);
+    bgfx::setViewClear(kSceneCopyView, BGFX_CLEAR_COLOR | BGFX_CLEAR_DEPTH, kClearColour & 0xffffff00u, 1.0f, 0);
+    bgfx::setViewMode(kSceneCopyView, bgfx::ViewMode::Sequential);
+    {
+        const bgfx::ViewId order[] = {kSceneCopyView, 0, kBakeView, kBakeBlitView};
+        bgfx::setViewOrder(0, uint16_t(std::size(order)), order);
+    }
     g.pinnedTime = -1.0f;   // a pin from an earlier initialize does not outlive its shutdown
     if (const char* pt = std::getenv("GW2_GAME11_TIME"); pt && *pt) {
         char* end = nullptr;
@@ -772,6 +1169,7 @@ bool initialize(HWND target_window) {
     }
 
     bx::mtxIdentity(g.rot);
+    bx::mtxIdentity(g.startRot);
     buildBase();
     buildWorld();
     g.inited = true;
@@ -780,8 +1178,11 @@ bool initialize(HWND target_window) {
 }
 
 void shutdown() {
+    drop_views();
     if (!g.inited) return;
     destroyDraws();
+    g.effects.shutdown();
+    destroySceneTarget();
     if (bgfx::isValid(g.texWhite)) bgfx::destroy(g.texWhite);
     if (bgfx::isValid(g.texCube)) bgfx::destroy(g.texCube);
     if (bgfx::isValid(g.texLightBuf)) bgfx::destroy(g.texLightBuf);
@@ -797,9 +1198,10 @@ void shutdown() {
 
 bool save_screenshot(const char* path) {
     if (!g.inited || !path) return false;
+    if (g.viewId != 0) render();   // makes the view's swap chain when it has none yet
     g_callback.shotDone = false;
     g_callback.shotOk = false;
-    bgfx::requestScreenShot(BGFX_INVALID_HANDLE, path);
+    bgfx::requestScreenShot(g.window, path);   // invalid: the device's own swap chain
     // The backbuffer is read back a frame or two after the request.
     for (int i = 0; i < 6 && !g_callback.shotDone; ++i) render();
     return g_callback.shotDone && g_callback.shotOk;
@@ -820,7 +1222,7 @@ void clear_model() {
     g.status = "no model";
 }
 
-bool has_model() { return !g.draws.empty(); }
+bool has_model() { return !g.draws.empty() || g.characterMode; }
 
 void orbit(float d_yaw, float d_pitch) {
     // Compose the drag as a rotation applied AFTER the current orientation --
@@ -839,9 +1241,26 @@ void orbit(float d_yaw, float d_pitch) {
 void zoom(float factor) { g.distMul = std::clamp(g.distMul * factor, 0.2f, 20.0f); }
 
 void reset_view() {
-    bx::mtxIdentity(g.rot);
+    std::memcpy(g.rot, g.startRot, sizeof g.rot);
     g.distMul = 3.0f;
     buildWorld();
+}
+
+ViewTurn view_turn() {
+    ViewTurn turn;
+    std::memcpy(turn.rot, g.rot, sizeof turn.rot);
+    turn.distance = g.distMul;
+    return turn;
+}
+
+void set_view_turn(const ViewTurn& turn) {
+    std::memcpy(g.rot, turn.rot, sizeof g.rot);
+    g.distMul = turn.distance;
+    buildWorld();
+}
+
+void set_rig_turn(float turn, float height) {
+    g.rigTurn = castlemist::render::clamped({turn, height});
 }
 
 void set_rotation_trim(float x_deg, float y_deg, float z_deg) {
@@ -894,6 +1313,26 @@ void set_animation(int clip_index) {
     if (clip_index >= 0) g.trackByName = castlemist::granny::trackIndexByName(g.clips[clip_index]);
 }
 
+void set_model_clips(const ModelPreview& model) {
+    if (g.draws.empty()) return;
+    g.clips = model.animClips;
+    const size_t n = g.clips.size();
+    g.clipUvs = model.animClipUvs;
+    g.clipConsts = model.animClipConsts;
+    g.clipBank = model.animClipBank;
+    g.clipUvs.resize(n);
+    g.clipConsts.resize(n);
+    g.clipBank.resize(n);
+    g.clipFaults.clear();
+    g.restClip = castlemist::extract::rest_clip_index(g.clips);
+    g.vis.set_clips(model.animClipVis, castlemist::extract::rest_visibility_clip(
+                                             g.clips.size(), [](size_t i) { return g.clips[i].name; }));
+    g.playing = false;
+    set_animation(-1);
+    bindClipMaterials();
+    for (Draw& d : g.draws) refreshTimeMoves(d);
+}
+
 void set_anim_time(float seconds) { g.animTime = seconds; }
 float anim_time() { return g.animTime; }
 
@@ -905,6 +1344,17 @@ void set_playing(bool playing) {
 }
 bool is_playing() { return g.playing; }
 
+void set_playback_speed(float factor) { g.speed = std::clamp(factor, 0.05f, 8.0f); }
+float playback_speed() { return g.speed; }
+
+void set_part_shown(uint32_t slot, bool on) { g.vis.pick_slot(slot, on); }
+void reset_parts() { g.vis.clear_picks(); }
+int part_state(uint32_t slot) {
+    for (const Draw& d : g.draws)
+        if (!d.hidden && d.part == 0 && d.meshIndex < g.vis.size() && g.vis.slot(d.meshIndex) == slot) return g.vis.shown(d.meshIndex) ? 1 : 0;
+    return -1;
+}
+
 // True when the selected clip moves something here: the rig, or material state (a clip of a
 // model with no rig, like 564426's SandL, still slides UVs and fades constants).
 bool clip_moves_materials(int clip) {
@@ -914,7 +1364,34 @@ bool clip_moves_materials(int clip) {
 
 bool is_animating() {
     return g.playing && g.clipIndex >= 0 && g.clipIndex < (int)g.clips.size() &&
-           (!g.poseBones.empty() || clip_moves_materials(g.clipIndex));
+           (!g.poseBones.empty() || clip_moves_materials(g.clipIndex) ||
+            g.vis.clip_toggles(g.clipIndex, g.clips[g.clipIndex].duration, g.effects.any()));
+}
+
+bool set_effects(const ModelPreview& model) {
+    if (!g.inited || g.draws.empty()) return false;
+    g.effectsTickMs = 0;
+    return g.effects.set(model, g.poseBones.size(), [](size_t i) { return g.poseBones[i].name; });
+}
+void set_show_effects(bool on) {
+    g.showEffects = on;
+    g.effectsTickMs = 0;
+}
+size_t effect_sprites() { return g.effectSprites; }
+bool effect_origin(size_t emitter, float out[3]) { return g.effects.origin(emitter, out); }
+/// Not drawn: a LOD stand-in over the full-detail geosets, a draw hidden by hand
+/// (set_draw_user_hidden), and, of the model itself (part 0), a mesh the clip hides at
+/// the playhead or the user hid. An equipped item's meshes are no meshes of that list.
+static bool drawShown(const Draw& d) {
+    return !d.hidden && !d.userHidden && (d.part != 0 || g.vis.shown(d.meshIndex));
+}
+bool moves_by_itself() {
+    if (is_animating() || (g.showEffects && g.effects.moving(g.vis))) return true;
+    if (g.pinnedTime >= 0.0f) return false;   // the clock stands still
+    if (std::exchange(g.clipFramesMoved, false))
+        for (Draw& d : g.draws)
+            if (d.clipMat >= 0) refreshTimeMoves(d);
+    return std::any_of(g.draws.begin(), g.draws.end(), [](const Draw& d) { return d.movesByTime && drawShown(d); });
 }
 
 const std::string& last_status() { return g.status; }
@@ -922,23 +1399,32 @@ const std::string& last_status() { return g.status; }
 // texByFileId keys of the set_atlas_textures() stand-ins; no real fileId uses them.
 constexpr uint32_t kAtlasDiffuseKey = 0xFFFFFFF0u, kAtlasNormalKey = 0xFFFFFFF1u;
 
-// Fills every level of a mipped RGBA8 texture from level-0 pixels.
-static void uploadWithMips(bgfx::TextureHandle h, const ModelTextureCPU& src) {
-    std::vector<uint8_t> prev = src.rgba;
-    int pw = src.width, ph = src.height;
-    bgfx::updateTexture2D(h, 0, 0, 0, 0, (uint16_t)pw, (uint16_t)ph, bgfx::copy(prev.data(), (uint32_t)prev.size()));
-    for (uint8_t lvl = 1; pw > 1 || ph > 1; ++lvl) {
-        const int nw = pw > 1 ? pw >> 1 : 1, nh = ph > 1 ? ph >> 1 : 1;
-        std::vector<uint8_t> cur = boxHalve(prev, pw, ph);
-        bgfx::updateTexture2D(h, 0, lvl, 0, 0, (uint16_t)nw, (uint16_t)nh, bgfx::copy(cur.data(), (uint32_t)cur.size()));
-        prev = std::move(cur);
-        pw = nw; ph = nh;
+/// An RGBA8 image and every smaller level of it.
+static std::vector<std::vector<uint8_t>> mipLevels(const ModelTextureCPU& src) {
+    std::vector<std::vector<uint8_t>> out = {src.rgba};
+    for (int w = src.width, h = src.height; w > 1 || h > 1;) {
+        out.push_back(boxHalve(out.back(), w, h));
+        w = w > 1 ? w >> 1 : 1;
+        h = h > 1 ? h >> 1 : 1;
     }
+    return out;
+}
+
+static void uploadLevels(bgfx::TextureHandle h, int width, int height, const std::vector<std::vector<uint8_t>>& levels) {
+    for (size_t l = 0; l < levels.size(); ++l)
+        bgfx::updateTexture2D(h, 0, (uint8_t)l, 0, 0, (uint16_t)std::max(1, width >> l), (uint16_t)std::max(1, height >> l),
+                              bgfx::copy(levels[l].data(), (uint32_t)levels[l].size()));
+}
+
+// Fills every level of a mipped RGBA8 texture from level-0 pixels.
+void uploadWithMips(bgfx::TextureHandle h, const ModelTextureCPU& src) {
+    uploadLevels(h, src.width, src.height, mipLevels(src));
 }
 
 void set_uniform_overrides(const std::map<std::string, std::array<float, 4>>& values) {
     g.overrides.clear();
     for (const auto& [name, v] : values) g.overrides[name] = Vec4{{v[0], v[1], v[2], v[3]}};
+    for (Draw& d : g.draws) refreshTimeMoves(d);
 }
 
 void set_atlas_textures(const ModelTextureCPU* diffuse, const ModelTextureCPU* normal) {
@@ -955,95 +1441,45 @@ void set_atlas_textures(const ModelTextureCPU* diffuse, const ModelTextureCPU* n
     g.atlasNormal = normal ? std::optional<ModelTextureCPU>(*normal) : std::nullopt;
 }
 
-bool set_model(Gw2Dat& dat, uint32_t mft_index, std::string& error) {
-    if (!g.inited) { error = "bgfx surface not initialised"; return false; }
-    destroyDraws();
-    openTrace();
-    // A load that fails (any return false, or a throw) closes the trace again; only a
-    // load that succeeds leaves it open for render() to finish and close.
-    struct CloseTraceUnlessLoaded {
-        bool loaded = false;
-        ~CloseTraceUnlessLoaded() {
-            if (!loaded) g.trace.reset();
-        }
-    } traceGuard;
-    GW2BGFX_TRACE("model MFT row %u\n", mft_index);
-
-    auto tplPtr = castlemist::tpl::get_or_auto_load();
-    if (!tplPtr) {
-        error = "no struct template loaded (File -> Load Struct JSON...)";
-        g.status = error;
-        return false;
+namespace {
+/// The submission order over every part's draws, fixed after each load (gw2bgfx_order.h). Both
+/// cull variants of a draw share its blend and alpha-reference bits, so the two-sided toggle does
+/// not change it. A program handle stands for its shader pair here only: bgfx gives a draw whose
+/// pair is already made the same program, and every handle stays alive as long as the model.
+void rebuildDrawOrder() {
+    std::vector<uint8_t> rank;
+    std::vector<uint32_t> program;
+    std::set<std::pair<int, uint32_t>> glassMeshes;   // part and mesh: each part counts its own from 0
+    for (const Draw& d : g.draws)
+        if (d.sceneSlot >= 0) glassMeshes.insert({d.part, d.meshIndex});
+    for (Draw& d : g.draws) {
+        const uint8_t blend = castlemist::render::gw2bgfx_blend_rank(
+            (uint8_t)((d.state & BGFX_STATE_BLEND_MASK) >> BGFX_STATE_BLEND_SHIFT),
+            (uint8_t)((d.state & BGFX_STATE_ALPHA_REF_MASK) >> BGFX_STATE_ALPHA_REF_SHIFT));
+        rank.push_back(castlemist::render::gw2bgfx_order_rank(blend, d.sceneSlot >= 0));
+        program.push_back(d.program.idx);
+        d.inSceneCopy = castlemist::render::gw2bgfx_opaque_rank(blend) && !glassMeshes.count({d.part, d.meshIndex});
     }
-    const nlohmann::json& tpl = *tplPtr;
+    g.drawOrder = castlemist::render::gw2bgfx_draw_order(rank, program);
+}
 
-    if (mft_index >= dat.mft_data_list.size()) { error = "MFT index out of range"; g.status = error; return false; }
+/// A model's clips, decoded (State::clips and what is parallel to it).
+struct Clips {
+    std::vector<castlemist::granny::Anim> clips;
+    std::vector<std::vector<ModelUvAnimCPU>> uvs;
+    std::vector<std::vector<ModelMatConstAnimCPU>> consts;
+    std::vector<uint32_t> bank;
+    std::vector<std::string> faults;
+    std::vector<castlemist::extract::ClipVisTracks> vis;
+    int rest = -1;
+    int restVis = -1;   ///< the clip whose first frame says what is shown at rest
+};
 
-    std::vector<mdl::GeosetRaw> geosets;
-    mdl::Model model;
-    try {
-        std::vector<uint8_t> modlBytes = decomp(dat, mft_index);
-        mdl::Extractor ex(modlBytes, tpl);
-        model = ex.extract();
-        geosets = ex.extractGeosetsRaw();
-    } catch (const std::exception& e) {
-        error = std::string("model load failed: ") + e.what();
-        g.status = error;
-        return false;
-    }
-    if (geosets.empty()) { error = "model has no geosets"; g.status = error; return false; }
-
-    // ------------------------------------------------------------------
-    // The rig. Inline when the MODL carries skeleton data; otherwise the SKEL
-    // chunk's `fileReference` names another model's rig and we follow it, the
-    // same resolution build_model_preview does. Many rigged assets have
-    // NEITHER: an armour piece binds to the skeleton the character assembly
-    // supplies at runtime, and the piece does not reference it. Those keep their
-    // bone bindings but cannot be posed here, and draw unskinned.
-    // ------------------------------------------------------------------
-    mdl::Model extRig;
-    const mdl::Skeleton* srcSkel = &model.skeleton;
-    if (model.skeleton.bones.empty() && model.skeleton.externalRef != 0) {
-        try {
-            uint32_t rigBase = get_by_base_id(dat, model.skeleton.externalRef);
-            if (rigBase && rigBase - 1 < dat.mft_data_list.size()) {
-                std::vector<uint8_t> rigBytes = decomp(dat, rigBase - 1);
-                extRig = mdl::Extractor(rigBytes, tpl).extract();
-                if (!extRig.skeleton.bones.empty()) srcSkel = &extRig.skeleton;
-            }
-        } catch (const std::exception&) { /* no rig: draw unskinned */ }
-    }
-    g.skel = *srcSkel;
-    g.poseBones.resize(g.skel.bones.size());
-    for (size_t i = 0; i < g.skel.bones.size(); ++i) {
-        const mdl::Bone& b = g.skel.bones[i];
-        g.poseBones[i] = {b.name.c_str(), b.parent, b.localPos, b.localQuat, b.scaleShear, b.invWorld};
-    }
-
-    // Decode the embedded clips. `ptrSize` is per clip and must be passed
-    // through: a 64-bit packfile's blob reads Duration out of the Name
-    // pointer's high dword otherwise (see granny_anim.hpp). Keeping only the
-    // valid ones matches ModelPreview's filter, which is what keeps clip
-    // indices identical between this view and castlemist::render.
-    //
-    // Skipped without a rig unless a clip animates material state (uvAnimData /
-    // matConstAnim: 564426's tentacles and cloud). Decoding is not cheap -- a boss's
-    // ANIM chunk is 1.78 MB over 10 clips, and set_model runs on the UI thread inside
-    // WM_PAINT -- and a rig-less model whose clips touch no material has nothing any of
-    // it could move. Plenty of rigged-looking assets land here: an armour piece keeps its
-    // bone bindings but references no skeleton, because the character assembly supplies
-    // one at runtime. When it decodes, it decodes every clip, so the indices still match
-    // ModelPreview's.
-    //
-    // Before deciding, follow the model's external animation banks. A rigged
-    // MODL typically carries one static zeropose and names the files holding
-    // its actual locomotion in ModelFileAnimationBank.imports; skipping them is
-    // why a character used to load with a rig and nothing to play. A rig-less
-    // model's material tracks can live only in a bank too, so a model that names
-    // any is followed whatever its rig, as ModelPreview does (model_preview.cpp
-    // resolves every model's imports): only then is it known whether a clip moves
-    // a material. That read is one bank file per import, without the decode.
-    const bool rigged = !g.skel.bones.empty();
+/// Follows @p model's animation banks and decodes its clips (with their material tracks,
+/// banks and faults), as set_model() describes: only when it is @p rigged, or when a clip
+/// moves a material. Touches no view.
+Clips readClips(Gw2Dat& dat, const nlohmann::json& tpl, mdl::Model& model, bool rigged) {
+    Clips out;
     if (rigged || !model.anim.imports.empty())
         mdl::resolveAnimImports(model, tpl, [&](uint32_t fileId) {
             std::vector<uint8_t> bytes;
@@ -1062,46 +1498,301 @@ bool set_model(Gw2Dat& dat, uint32_t mft_index, std::string& error) {
             std::vector<ModelUvAnimCPU> uvs;
             std::vector<ModelMatConstAnimCPU> consts;
             castlemist::extract::clip_material_tracks(src, decoded.playable[i], uvs, consts);
-            g.clipUvs.push_back(std::move(uvs));
-            g.clipConsts.push_back(std::move(consts));
-            g.clips.push_back(std::move(decoded.playable[i]));
-            g.clipBank.push_back(src.bankFileId);
+            out.uvs.push_back(std::move(uvs));
+            out.consts.push_back(std::move(consts));
+            out.clips.push_back(std::move(decoded.playable[i]));
+            out.bank.push_back(src.bankFileId);
+            castlemist::extract::ClipVisTracks vis;
+            for (const auto& track : src.visTracks) vis.emplace_back(track.bone, track.keys);
+            out.vis.push_back(std::move(vis));
         }
         for (const castlemist::granny::ClipFault& f : decoded.faults)
-            g.clipFaults.push_back(castlemist::granny::describe(f));
-        g.restClip = castlemist::extract::rest_clip_index(g.clips);
+            out.faults.push_back(castlemist::granny::describe(f));
+        out.rest = castlemist::extract::rest_clip_index(out.clips);
+        out.restVis = castlemist::extract::rest_visibility_clip(out.clips.size(), [&](size_t i) { return out.clips[i].name; });
     }
+    return out;
+}
 
+/// @p from as the loaded model's clips. Its @p geosets become the part list the clips show and
+/// hide (State::vis).
+void takeClips(Clips&& from, const std::vector<mdl::GeosetRaw>& geosets) {
+    g.clips = std::move(from.clips);
+    g.clipUvs = std::move(from.uvs);
+    g.clipConsts = std::move(from.consts);
+    g.clipBank = std::move(from.bank);
+    g.clipFaults = std::move(from.faults);
+    g.restClip = from.rest;
+    g.vis.set_clips(std::move(from.vis), from.restVis);
+    for (size_t gi = 0; gi < geosets.size(); ++gi)
+        g.vis.add(geosets[gi].sourceIndex >= 0 ? (uint32_t)geosets[gi].sourceIndex : (uint32_t)gi, geosets[gi].visBone,
+                    castlemist::extract::mesh_flags_lod_proxy(geosets[gi].flags));
+}
+
+/// The atlas stand-in's texByFileId key for part @p partIndex: part 0's are the
+/// set_atlas_textures() pair, the others count down below them. No real fileId uses them.
+uint32_t atlasKey(int partIndex, bool diffuse) {
+    return (diffuse ? kAtlasDiffuseKey : kAtlasNormalKey) - 2u * (uint32_t)partIndex;
+}
+
+/// A posed bone's model-space matrix, row-vector (bx: v * M), as granny::skinMatrix
+/// builds AnimatedWorld.
+void poseRow(const castlemist::granny::PoseXform& w, float out[16]) {
+    const float m[16] = {w.lin[0], w.lin[3], w.lin[6], 0, w.lin[1], w.lin[4], w.lin[7], 0,
+                         w.lin[2], w.lin[5], w.lin[8], 0, w.pos[0],  w.pos[1],  w.pos[2],  1};
+    std::memcpy(out, m, sizeof m);
+}
+
+/// Moves a posed rig onto the character's shape (set_character_shape): each bone's own
+/// change goes before its place on its parent, so the bones under it follow.
+void shapePose(const std::vector<castlemist::granny::PoseBone>& bones, const std::vector<std::array<float, 16>>& local,
+               std::vector<castlemist::granny::PoseXform>& pose) {
+    if (local.size() != pose.size()) return;
+    std::vector<std::array<float, 16>> was(pose.size()), now(pose.size());
+    for (size_t i = 0; i < pose.size(); ++i) {
+        poseRow(pose[i], was[i].data());
+        const int p = bones[i].parent;
+        float own[16];
+        if (p >= 0 && (size_t)p < i) {
+            float inv[16], place[16];
+            bx::mtxInverse(inv, was[(size_t)p].data());
+            bx::mtxMul(place, was[i].data(), inv);
+            bx::mtxMul(own, local[i].data(), place);
+            bx::mtxMul(now[i].data(), own, now[(size_t)p].data());
+        } else {
+            bx::mtxMul(now[i].data(), local[i].data(), was[i].data());
+        }
+        const float* m = now[i].data();
+        castlemist::granny::PoseXform& w = pose[i];
+        for (int r = 0; r < 3; ++r)
+            for (int c = 0; c < 3; ++c) w.lin[c * 3 + r] = m[r * 4 + c];
+        for (int c = 0; c < 3; ++c) w.pos[c] = m[12 + c];
+    }
+}
+
+/// One of the item's extra meshes (its cloth) as the archive stores a geoset, so it goes the
+/// way of the others: the game's shaders, its own material, the character's bones.
+mdl::GeosetRaw geosetOf(const ModelMeshCPU& mesh, const std::vector<std::string>& bones) {
+    mdl::GeosetRaw gs;
+    gs.fvf = GR_FVF_POSITION | GR_FVF_WEIGHTS | GR_FVF_GROUP | GR_FVF_NORMAL | GR_FVF_COLOR | GR_FVF_TANGENT |
+             GR_FVF_BITANGENT | GR_FVF_TEXCOORD_BITS;
+    if (mesh.vertices.size() > 0xFFFF)
+        std::fprintf(stderr, "[gw2bgfx] a cloth mesh of %zu vertices is not drawn: over 65535\n", mesh.vertices.size());
+    if (mesh.vertices.empty() || mesh.vertices.size() > 0xFFFF) return gs;
+    gs.vertexCount = (uint32_t)mesh.vertices.size();
+    gs.materialIndex = mesh.materialIndex;
+    std::map<uint32_t, uint8_t> slots;
+    const uint32_t stride = grFvfDdiStride(gs.fvf);
+    gs.vertexBytes.resize((size_t)stride * gs.vertexCount);
+    for (int k = 0; k < 3; ++k) gs.minB[k] = 1e30f, gs.maxB[k] = -1e30f;
+    uint8_t* at = gs.vertexBytes.data();
+    auto put = [&](const void* from, size_t n) { std::memcpy(at, from, n); at += n; };
+    for (const GVertex& v : mesh.vertices) {
+        uint8_t weight[4] = {0, 0, 0, 0}, slot[4] = {0, 0, 0, 0};
+        for (int k = 0; k < 4; ++k) {
+            if (v.bwt[k] <= 0 || v.bidx[k] >= bones.size()) continue;
+            auto it = slots.find(v.bidx[k]);
+            if (it == slots.end()) {
+                if (slots.size() >= 255) continue;
+                it = slots.emplace(v.bidx[k], (uint8_t)slots.size()).first;
+                gs.boneBindings.push_back(mdl::tokenizeBoneName(bones[v.bidx[k]]));
+            }
+            slot[k] = it->second;
+            weight[k] = (uint8_t)std::lround(std::clamp(v.bwt[k], 0.0f, 1.0f) * 255.0f);
+        }
+        put(&v.px, 12);
+        put(weight, 4);
+        put(slot, 4);
+        put(&v.nx, 12);
+        const uint8_t bgra[4] = {v.col[2], v.col[1], v.col[0], v.col[3]};
+        put(bgra, 4);
+        put(&v.tx, 12);
+        put(&v.bx, 12);
+        put(&v.u, 8);
+        put(v.uv1, sizeof v.uv1);
+        for (int k = 0; k < 3; ++k) {
+            gs.minB[k] = std::min(gs.minB[k], (&v.px)[k]);
+            gs.maxB[k] = std::max(gs.maxB[k], (&v.px)[k]);
+        }
+    }
+    for (uint32_t i : mesh.indices) gs.indices.push_back((uint16_t)i);
+    return gs;
+}
+
+/// Whether a back item is worn on the body (a cape) rather than hung from the back holster, by
+/// the Ripper's rule (ripper/assemble.cpp back_is_self_rigged): it has no stow point of its own,
+/// or is weighted to the body's bones. One with a rig of its own (Mawdrey, wings) shares the root at most.
+bool wornOnBody(const std::vector<mdl::GeosetRaw>& geosets, const mdl::Skeleton& item, const mdl::Skeleton& body) {
+    const bool stows = std::any_of(item.bones.begin(), item.bones.end(),
+                                   [](const mdl::Bone& b) { return b.name == "actionpoint:CStowBack"; });
+    if (!stows) return !item.bones.empty();
+    // The item's root does not count, whatever bone of the body has its name.
+    std::set<std::string> bodyBones;
+    for (const mdl::Bone& b : body.bones) bodyBones.insert(b.name);
+    std::set<uint64_t> own;
+    for (const mdl::Bone& b : item.bones)
+        if (b.parent >= 0 && bodyBones.count(b.name)) own.insert(mdl::tokenizeBoneName(b.name));
+    for (const mdl::GeosetRaw& gs : geosets)
+        for (uint64_t b : gs.boneBindings)
+            if (own.count(b)) return true;
+    return false;
+}
+
+/// The bones only the item has (a cape's), by token: each moves with its nearest ancestor that
+/// the body has too. Empty when the two share no bone.
+std::unordered_map<uint64_t, int> bonesOnBody(const mdl::Skeleton& item, const mdl::Skeleton& body) {
+    std::unordered_map<std::string, int> index;
+    for (size_t i = 0; i < body.bones.size(); ++i) index.emplace(body.bones[i].name, (int)i);
+    std::unordered_map<uint64_t, int> out;
+    for (size_t i = 0; i < item.bones.size(); ++i) {
+        int at = (int)i;
+        for (size_t hop = 0; at >= 0 && (size_t)at < item.bones.size() && hop < item.bones.size(); ++hop) {
+            if (const auto it = index.find(item.bones[(size_t)at].name); it != index.end()) {
+                out[mdl::tokenizeBoneName(item.bones[i].name)] = it->second;
+                break;
+            }
+            at = item.bones[(size_t)at].parent;
+        }
+    }
+    return out;
+}
+
+/// The rig @p model poses with: its own skeleton, or the one its SKEL chunk names in
+/// another file (the same resolution set_model() makes). Empty when it has neither.
+mdl::Skeleton resolveRig(Gw2Dat& dat, const nlohmann::json& tpl, const mdl::Model& model) {
+    if (!model.skeleton.bones.empty() || model.skeleton.externalRef == 0) return model.skeleton;
+    try {
+        const uint32_t rigBase = get_by_base_id(dat, model.skeleton.externalRef);
+        if (rigBase && rigBase - 1 < dat.mft_data_list.size()) {
+            std::vector<uint8_t> rigBytes = decomp(dat, rigBase - 1);
+            mdl::Model ext = mdl::Extractor(rigBytes, tpl).extract();
+            if (!ext.skeleton.bones.empty()) return ext.skeleton;
+        }
+    } catch (const std::exception&) { /* no rig */ }
+    return model.skeleton;
+}
+
+/// Pose views over @p skel's bones (they point into it: rebuild after it moves).
+std::vector<castlemist::granny::PoseBone> poseBonesOf(const mdl::Skeleton& skel) {
+    std::vector<castlemist::granny::PoseBone> out(skel.bones.size());
+    for (size_t i = 0; i < skel.bones.size(); ++i) {
+        const mdl::Bone& b = skel.bones[i];
+        out[i] = {b.name.c_str(), b.parent, b.localPos, b.localQuat, b.scaleShear, b.invWorld};
+    }
+    return out;
+}
+
+/// Reads the MODL with fileId @p fileId. False + @p error when it is not one.
+bool readModl(Gw2Dat& dat, const nlohmann::json& tpl, uint32_t fileId, mdl::Model& model,
+              std::vector<mdl::GeosetRaw>& geosets, std::string& error) {
+    const uint32_t base = fileId ? get_by_base_id(dat, fileId) : 0;
+    if (!base || base - 1 >= dat.mft_data_list.size()) {
+        error = "file " + std::to_string(fileId) + " is not in this archive";
+        return false;
+    }
+    try {
+        std::vector<uint8_t> bytes = decomp(dat, base - 1);
+        if (bytes.size() < 12 || std::memcmp(bytes.data() + 8, "MODL", 4) != 0) {
+            error = "file " + std::to_string(fileId) + " is not a model";
+            return false;
+        }
+        mdl::Extractor ex(bytes, tpl);
+        model = ex.extract();
+        geosets = ex.extractGeosetsRaw();
+    } catch (const std::exception& e) {
+        error = "model " + std::to_string(fileId) + " failed to load: " + e.what();
+        return false;
+    }
+    return true;
+}
+
+/// Gives back the uniform names and the file textures no draw uses any more. Without it a session of
+/// trying on some 420 items filled bgfx's 512 uniforms, and every further item was refused.
+void releaseUnused() {
+    std::set<std::string> names;
+    std::set<uint16_t> textures;
+    for (const Draw& d : g.draws) {
+        for (const auto* us : {&d.vsU, &d.psU})
+            for (const BgfxBlobUniform& u : *us) names.insert(u.name);
+        for (const auto& [slot, h] : d.textures) textures.insert(h.idx);
+    }
+    BgfxUniforms dev;
+    g.uniforms.release_unused(dev, names);
+    const uint32_t atlases = atlasKey((int)g.parts.size(), false);   // the stand-ins go with their part
+    std::erase_if(g.texByFileId, [&](const auto& kv) {
+        if (kv.first >= atlases || textures.count(kv.second.idx) || kv.second.idx == g.texWhite.idx) return false;
+        if (bgfx::isValid(kv.second)) bgfx::destroy(kv.second);
+        g.cubeTextures.erase(kv.second.idx);   // its number goes to the next texture made
+        g.whiteTextures.erase(kv.second.idx);
+        g.flatChannels.erase(kv.second.idx);
+        return true;
+    });
+}
+
+/// Frees part @p index's draws and atlas stand-ins and takes it out of the list; the
+/// parts after it move down one (their draws and atlas keys with them).
+void removePart(size_t index) {
+    if (index == 0 || index >= g.parts.size()) return;
+    std::vector<Draw> kept;
+    kept.reserve(g.draws.size());
+    for (Draw& d : g.draws) {
+        if (d.part == (int)index) {
+            if (bgfx::isValid(d.vb)) bgfx::destroy(d.vb);
+            if (bgfx::isValid(d.ib)) bgfx::destroy(d.ib);
+            if (bgfx::isValid(d.ibSplit)) bgfx::destroy(d.ibSplit);
+            if (bgfx::isValid(d.program)) bgfx::destroy(d.program);
+            continue;
+        }
+        if (d.part > (int)index) --d.part;
+        kept.push_back(std::move(d));
+    }
+    g.draws = std::move(kept);
+    for (bool diffuse : {true, false}) {
+        auto it = g.texByFileId.find(atlasKey((int)index, diffuse));
+        if (it != g.texByFileId.end()) {
+            if (bgfx::isValid(it->second) && it->second.idx != g.texWhite.idx) bgfx::destroy(it->second);
+            g.texByFileId.erase(it);
+        }
+        for (size_t later = index + 1; later < g.parts.size(); ++later) {
+            auto lt = g.texByFileId.find(atlasKey((int)later, diffuse));
+            if (lt == g.texByFileId.end()) continue;
+            const bgfx::TextureHandle h = lt->second;
+            g.texByFileId.erase(lt);
+            g.texByFileId[atlasKey((int)later - 1, diffuse)] = h;
+        }
+    }
+    g.skinnedDraws -= g.parts[index].skinned;
+    g.rigidDraws -= g.parts[index].rigid;
+    g.parts.erase(g.parts.begin() + (std::ptrdiff_t)index);
+    releaseUnused();
+    rebuildDrawOrder();
+}
+
+int partIndexOf(int slot) {
+    for (size_t i = 1; i < g.parts.size(); ++i)
+        if (g.parts[i].slot == slot) return (int)i;
+    return -1;
+}
+
+/// Builds the draws of one loaded MODL and appends them to g.draws as part
+/// @p partIndex (g.parts[partIndex] must exist): its textures, its materials' AMAT
+/// passes, and its geosets' bindings resolved against @p rig. The LOD default is
+/// chosen among this part's draws, and the draw order is rebuilt over all of them.
+/// On failure (no drawable geoset, or out of uniform handles) @p error says why,
+/// and whatever it appended is still in g.draws: the caller drops it.
+bool appendModelDraws(Gw2Dat& dat, const nlohmann::json& tpl, const mdl::Model& model,
+                      const std::vector<mdl::GeosetRaw>& geosets, int partIndex, const mdl::Skeleton& rig,
+                      std::string& error) {
+    Part& part = g.parts[(size_t)partIndex];
+    part.geosets = (int)geosets.size();
+    const size_t firstDraw = g.draws.size();
     // boneBindings token64 -> skeleton index, via the engine's own bone-name
     // tokenizer. Built once for the model and shared by every geoset.
     std::unordered_map<uint64_t, int> tokMap;
-    tokMap.reserve(g.skel.bones.size() * 2);
-    for (size_t i = 0; i < g.skel.bones.size(); ++i)
-        tokMap[mdl::tokenizeBoneName(g.skel.bones[i].name)] = (int)i;
-
-    // Bounding sphere, for framing.
-    float lo[3] = {1e30f, 1e30f, 1e30f}, hi[3] = {-1e30f, -1e30f, -1e30f};
-    for (const auto& gs : geosets)
-        for (int i = 0; i < 3; ++i) {
-            lo[i] = std::min(lo[i], gs.minB[i]);
-            hi[i] = std::max(hi[i], gs.maxB[i]);
-        }
-    g.centreModel[0] = (lo[0] + hi[0]) * 0.5f;
-    g.centreModel[1] = (lo[1] + hi[1]) * 0.5f;
-    g.centreModel[2] = (lo[2] + hi[2]) * 0.5f;
-    g.radius = 0.0f;
-    for (int i = 0; i < 3; ++i) g.radius = std::max(g.radius, (hi[i] - lo[i]) * 0.5f);
-    if (!(g.radius > 0.0f)) g.radius = 1.0f;
-
-    // buildBase maps centreModel through the new basis. The pivot is measured
-    // through `base` only -- never through the trackball -- or it would chase
-    // its own result.
-    buildBase();
-    // A new model gets a fresh orientation; leaving the old trackball on would
-    // show the next model at whatever angle the last one was left at.
-    bx::mtxIdentity(g.rot);
-    g.distMul = 3.0f;
-    buildWorld();
+    tokMap.reserve(rig.bones.size() * 2);
+    for (size_t i = 0; i < rig.bones.size(); ++i)
+        tokMap[mdl::tokenizeBoneName(rig.bones[i].name)] = (int)i;
+    tokMap.insert(part.onBody.begin(), part.onBody.end());
 
     // Textures. Which archive row to load is the same decision the D3D views
     // make (texture_entry, texture_source.cpp): GW2 ships most textures as a
@@ -1198,6 +1889,9 @@ bool set_model(Gw2Dat& dat, uint32_t mft_index, std::string& error) {
                                               bgfx::TextureFormat::RGBA8,
                                               BGFX_SAMPLER_MIN_ANISOTROPIC | BGFX_SAMPLER_MAG_ANISOTROPIC);
                     if (bgfx::isValid(h)) {
+                        if (castlemist::render::solid_white_mask(im.rgba, im.width, im.height))
+                            g.whiteTextures.insert(h.idx);
+                        g.flatChannels[h.idx] = castlemist::render::flat_channels(im.rgba);
                         std::vector<uint8_t> prev = im.rgba;
                         int pw = im.width, ph = im.height;
                         bgfx::updateTexture2D(h, 0, 0, 0, 0, (uint16_t)pw, (uint16_t)ph,
@@ -1244,15 +1938,16 @@ bool set_model(Gw2Dat& dat, uint32_t mft_index, std::string& error) {
         const std::string role = castlemist::model::detokenizeName64(token);
         const bool diffuse = role == "diffuse";
         if (!diffuse && role != "normal") return BGFX_INVALID_HANDLE;
-        const std::optional<ModelTextureCPU>& src = diffuse ? g.atlasDiffuse : g.atlasNormal;
+        const std::optional<ModelTextureCPU>& src =
+            partIndex == 0 ? (diffuse ? g.atlasDiffuse : g.atlasNormal) : (diffuse ? part.atlasDiffuse : part.atlasNormal);
         if (!src || src->width <= 0 || src->height <= 0) return BGFX_INVALID_HANDLE;
-        const uint32_t key = diffuse ? kAtlasDiffuseKey : kAtlasNormalKey;
+        const uint32_t key = atlasKey(partIndex, diffuse);
         auto it = g.texByFileId.find(key);
         if (it != g.texByFileId.end()) return it->second;
         bgfx::TextureHandle h = bgfx::createTexture2D((uint16_t)src->width, (uint16_t)src->height, true, 1,
                                                       bgfx::TextureFormat::RGBA8,
                                                       BGFX_SAMPLER_MIN_ANISOTROPIC | BGFX_SAMPLER_MAG_ANISOTROPIC);
-        if (bgfx::isValid(h)) uploadWithMips(h, *src);
+        if (bgfx::isValid(h) && !(partIndex != 0 && part.atlasLater)) uploadWithMips(h, *src);
         GW2BGFX_TRACE("  texture %s = composite atlas stand-in %dx%d (fileId %u)%s\n", role.c_str(), src->width,
                       src->height, src->fileId, bgfx::isValid(h) ? "" : " -- upload failed");
         g.texByFileId[key] = h;
@@ -1265,10 +1960,11 @@ bool set_model(Gw2Dat& dat, uint32_t mft_index, std::string& error) {
     const int maxQuality = 4;
 
     std::map<uint32_t, AmatPackage> amatByMaterial;
-    int skipped = 0;
-    // Passes selected but not built: a shader or program bgfx would not make, or no
-    // vertex/index buffer handle left. The load still draws the rest, and says so.
-    int brokenPasses = 0;
+    // part.skipped / part.brokenPasses: geosets not drawn, and passes selected but not
+    // built (a shader or program bgfx would not make, or no vertex/index buffer handle
+    // left). The load still draws the rest, and says so.
+    using castlemist::render::TimeUse;
+    std::map<std::pair<const AmatShaderBinary*, const AmatShaderBinary*>, std::shared_ptr<const TimeUse>> timeUses;
     // Uniform handles this load may use, and whether it has flushed a frame to get back
     // the ones the previous model freed (reserveUniform).
     const uint32_t uniformLimit = uniformBudget();
@@ -1277,7 +1973,7 @@ bool set_model(Gw2Dat& dat, uint32_t mft_index, std::string& error) {
     for (size_t gi = 0; gi < geosets.size(); ++gi) {
         const mdl::GeosetRaw& gs = geosets[gi];
         auto skip = [&](const char* why) {
-            ++skipped;
+            ++part.skipped;
             GW2BGFX_TRACE(" mesh %zu material %u skipped: %s\n", gi, gs.materialIndex, why);
         };
         if (gs.vertexBytes.empty() || gs.indices.empty()) { skip("empty geometry"); continue; }
@@ -1332,15 +2028,15 @@ bool set_model(Gw2Dat& dat, uint32_t mft_index, std::string& error) {
         // GROUP -- that cap belongs to the vertex-indexed path only, so it is
         // applied below rather than here.
         std::vector<int> boneSlots;
-        if (!g.skel.bones.empty() && !gs.boneBindings.empty()) {
+        if (!rig.bones.empty() && !gs.boneBindings.empty()) {
             boneSlots.assign(gs.boneBindings.size(), -1);
             for (size_t k = 0; k < gs.boneBindings.size(); ++k) {
-                auto it = tokMap.find(gs.boneBindings[k]);
+                auto it = tokMap.find(mdl::bindingToken(gs, k, geosets));
                 if (it != tokMap.end()) boneSlots[k] = it->second;
             }
         }
         // An unresolvable rig means the palette would be all identity, so ask
-        // for the plain variant instead and let the geometry draw in bind pose
+        // for a rigid variant instead (2 for a packed frame, else 0) and let the geometry draw in bind pose
         // rather than binding a skinned shader to a palette that says nothing.
         const bool skinned = hasSkinFeed && !boneSlots.empty() && boneSlots.size() <= 255;
 
@@ -1356,11 +2052,11 @@ bool set_model(Gw2Dat& dat, uint32_t mft_index, std::string& error) {
                 if (bi >= 0) { rigidBone = bi; break; }
         // The skinned feed is the one the draw loop reaches via bits 0x2|0x4
         // (weights + indices) -- variant 1, the ONLY variant whose vertex shader
-        // declares `grbones`. Passing 0x80 here asked for variant 2, which does
-        // not read the palette at all: the mesh would have drawn in bind pose no
-        // matter how correct the uploaded matrices were. See GrVsVariant.
-        const uint32_t variant =
-            vsVariantFromMeshFlags(skinned ? (GR_FVF_WEIGHTS | GR_FVF_GROUP) : 0u, 0u, false);
+        // declares `grbones`. A rigid mesh opts out of it (surface flag 2) and gets
+        // variant 2 when its tangent frame is packed (0x80), whose shader unpacks the
+        // bytes; variant 0 reads them as they are and lights the mesh wrongly.
+        // See GrVsVariant.
+        const uint32_t variant = vsVariantFromMeshFlags(gs.fvf, skinned ? 0u : 2u, false);
 
         // One draw per pass the client draws, in pass order -- not pass 0 alone.
         // A material may paint nothing in pass 0: AMAT 543769 (Holographic Dawn's
@@ -1381,16 +2077,15 @@ bool set_model(Gw2Dat& dat, uint32_t mft_index, std::string& error) {
             // Every uniform the pair declares gets its host handle first (reserveUniform):
             // a load that runs out stops here, before bgfx parses a shader into an invalid one.
             Draw d;
+            d.packedFrame = (gs.fvf & GR_FVF_TANGENT_FRAME) && sel.variant != kVsPlain;
             d.vsU = parseBgfxBlobUniforms(vsBin.data);
             d.psU = parseBgfxBlobUniforms(psBin.data);
             for (const auto* us : {&d.vsU, &d.psU})
                 for (const auto& u : *us) {
                     std::string why;
                     if (reserveUniform(u, uniformLimit, uniformsDrained, why)) continue;
-                    destroyDraws();
                     error = "Game 1:1 cannot load this model: " + why + ", at geoset " + std::to_string(gi) +
                             " pass " + std::to_string(passIdx);
-                    g.status = error;
                     std::fprintf(stderr, "[gw2bgfx] %s\n", error.c_str());
                     return false;
                 }
@@ -1405,13 +2100,15 @@ bool set_model(Gw2Dat& dat, uint32_t mft_index, std::string& error) {
             if (bgfx::isValid(fsh)) bgfx::destroy(fsh);
             if (!bgfx::isValid(d.program)) {
                 GW2BGFX_TRACE("  pass %u not built: shader or program creation failed\n", passIdx);
-                ++brokenPasses;
+                ++part.brokenPasses;
                 continue;
             }
 
             // Which registers the pixel shader declares as cubes -- read from its
             // DXBC, since GW2's blobs leave the uniform texInfo at 0.
             const auto psDims = dxbcResourceDimensions(psBin.data);
+            // Nothing masks this material's back light (detail/backlight_hold.h).
+            bool unmaskedBacklight = false;
             for (const auto& s : psBin.samplers) {
                 bgfx::TextureHandle h = BGFX_INVALID_HANDLE;
                 // What feeds the slot, for the trace: the material's file, or which engine stand-in.
@@ -1425,9 +2122,13 @@ bool set_model(Gw2Dat& dat, uint32_t mft_index, std::string& error) {
                         h = atlasTexture(mt.token);
                         if (bgfx::isValid(h)) source = "composite atlas";
                     }
-                    if (!bgfx::isValid(h)) h = loadTexture(mt.fileId);
+                    if (!bgfx::isValid(h)) {
+                        h = loadTexture(mt.fileId);
+                        if (mt.fileId != 0 && h.idx == g.texWhite.idx) ++part.missingTextures;
+                    }
                 }
                 else if (s.textureIndex == 35)             h = g.texFarDepth, source = "far depth R32F";   // scene depth / stipple
+                else if (s.textureIndex == kRoleSceneColour) h = g.texLightBuf, source = "scene copy (role 36)";
                 else if (s.textureSlot == 13)              h = g.texCube, source = "grey cube stand-in";
                 else if (s.textureSlot == 14)              h = g.texLightBuf, source = "light buffer stand-in"; // gSs14: see texLightBuf's own doc comment
                 else                                       h = g.texWhite;
@@ -1442,6 +2143,7 @@ bool set_model(Gw2Dat& dat, uint32_t mft_index, std::string& error) {
                 const bool texIsCube = h.idx == g.texCube.idx || g.cubeTextures.count(h.idx) != 0;
                 if (slotIsCube && !texIsCube) h = g.texCube, source = "grey cube stand-in (cube slot)";
                 else if (slotIsFlat && texIsCube) h = g.texWhite, source = "white 2D stand-in (2D slot)";
+                if (s.textureIndex == kRoleSceneColour && h.idx == g.texLightBuf.idx) d.sceneSlot = s.textureSlot;
                 if (g.trace) {
                     const bool stand = h.idx == g.texWhite.idx || h.idx == g.texCube.idx ||
                                        h.idx == g.texLightBuf.idx || h.idx == g.texFarDepth.idx;
@@ -1456,6 +2158,10 @@ bool set_model(Gw2Dat& dat, uint32_t mft_index, std::string& error) {
                                stand ? 0u : (unsigned)(BGFX_SAMPLER_MIN_ANISOTROPIC | BGFX_SAMPLER_MAG_ANISOTROPIC),
                                (unsigned)s.stateIndex, amatFlags);
                 }
+                if (castlemist::render::backlight_mask_slot(s.textureSlot) && s.textureIndex + 1 == mat->textures.size() &&
+                    (h.idx == g.texWhite.idx || g.whiteTextures.count(h.idx)))
+                    unmaskedBacklight = std::any_of(d.psU.begin(), d.psU.end(),
+                                                    [](const BgfxBlobUniform& u) { return u.name == "BacklightColor"; });
                 d.textures.emplace_back((uint8_t)s.textureSlot, h);
             }
 
@@ -1472,52 +2178,19 @@ bool set_model(Gw2Dat& dat, uint32_t mft_index, std::string& error) {
                     for (const auto& u : *us)
                         if (mdl::canonicalTokenName23(u.name) == name) d.matConsts[u.name] = v;
             }
+            if (unmaskedBacklight)
+                if (const auto it = d.matConsts.find("blint"); it != d.matConsts.end())
+                    it->second.v[0] = std::min(it->second.v[0], castlemist::render::kHeldBlint);
 
-            // What the clips animate on this material: one plan per MODL material, shared by
-            // its draws (passes), and which of this draw's uniforms take what of its frame.
-            d.clipMat = -1;
-            d.vsClip.clear();
-            d.psClip.clear();
-            if (const std::vector<ModelUvAnimBinding> bindings = castlemist::extract::uv_anim_bindings(*mat);
-                castlemist::extract::material_has_clip_anims(g.clipUvs, g.clipConsts, mat->materialId, bindings)) {
-                for (size_t ci = 0; ci < g.clipMats.size(); ++ci)
-                    if (g.clipMats[ci].materialIndex == gs.materialIndex) { d.clipMat = (int)ci; break; }
-                if (d.clipMat < 0) {
-                    State::ClipMat cm;
-                    cm.materialIndex = gs.materialIndex;
-                    cm.plan = castlemist::extract::build_clip_material_plan(g.clipUvs, g.clipConsts, g.restClip,
-                                                                           mat->materialId, bindings);
-                    if (cm.plan.animated()) {
-                        d.clipMat = (int)g.clipMats.size();
-                        g.clipMats.push_back(std::move(cm));
-                    }
-                }
-            }
-            if (d.clipMat >= 0) {
-                const castlemist::extract::ClipMaterialPlan& plan = g.clipMats[(size_t)d.clipMat].plan;
-                std::vector<std::string> constNames;   // decoded once per draw, by frame index
-                for (const auto& c : plan.rest.consts) constNames.push_back(tokenDecode32(c.token));
-                auto codes = [&](const std::vector<BgfxBlobUniform>& us, std::vector<int16_t>& out) {
-                    out.assign(us.size(), -1);
-                    for (size_t i = 0; i < us.size(); ++i) {
-                        const BgfxBlobUniform& u = us[i];
-                        if (u.isSampler()) continue;
-                        // TexTransform<n>A / B of a UV set the clips drive.
-                        if (u.name.size() == 14 && u.name.compare(0, 12, "TexTransform") == 0 && u.name[12] >= '0' &&
-                            u.name[12] < '0' + castlemist::extract::kClipUvSets && (u.name[13] == 'A' || u.name[13] == 'B')) {
-                            const int n = u.name[12] - '0';
-                            if (plan.rest.uvDriven >> n & 1u) out[i] = (int16_t)((u.name[13] == 'B' ? 8 : 0) + n);
-                            continue;
-                        }
-                        // An animated constant, matched as the MODL constants above.
-                        if (castlemist::extract::is_engine_uniform(u.name)) continue;
-                        const std::string canon = mdl::canonicalTokenName23(u.name);
-                        for (size_t k = 0; k < constNames.size(); ++k)
-                            if (!constNames[k].empty() && constNames[k] == canon) { out[i] = (int16_t)(16 + k); break; }
-                    }
-                };
-                codes(d.vsU, d.vsClip);
-                codes(d.psU, d.psClip);
+            // What the clips animate on this material, once every draw is built (bindClipMaterials).
+            // Only part 0's: the clips are its model's, and the plans are keyed by its material indices.
+            if (partIndex == 0)
+                g.clipSources.try_emplace(gs.materialIndex, State::ClipSource{mat->materialId, castlemist::extract::uv_anim_bindings(*mat)});
+
+            if (TimeUse::declares_time(vsBin.data) || TimeUse::declares_time(psBin.data)) {
+                std::shared_ptr<const TimeUse>& use = timeUses[{&vsBin, &psBin}];
+                if (!use) use = std::make_shared<const TimeUse>(vsBin.data, psBin.data);
+                d.timeUse = use;
             }
 
             GrSurfaceState surf;
@@ -1552,7 +2225,7 @@ bool set_model(Gw2Dat& dat, uint32_t mft_index, std::string& error) {
                 if (bgfx::isValid(d.vb)) bgfx::destroy(d.vb);
                 if (bgfx::isValid(d.ib)) bgfx::destroy(d.ib);
                 bgfx::destroy(d.program);
-                ++brokenPasses;
+                ++part.brokenPasses;
                 continue;
             }
 
@@ -1560,11 +2233,20 @@ bool set_model(Gw2Dat& dat, uint32_t mft_index, std::string& error) {
             d.rigidBone = rigidBone;
             // Only the vertex-indexed path reads the slot table; a rigid draw has
             // its bone in rigidBone and must not also upload a palette.
-            if (skinned) { d.boneSlots = boneSlots; ++g.skinnedDraws; }
-            else if (rigidBone >= 0) ++g.rigidDraws;
+            if (skinned) {
+                d.boneSlots = boneSlots;
+                // Weighted only to bones this rig lacks (a weapon's cloth in an armour slot): not counted.
+                if (std::any_of(boneSlots.begin(), boneSlots.end(), [](int bone) { return bone >= 0; })) {
+                    ++g.skinnedDraws;
+                    ++part.skinned;
+                }
+            }
+            else if (rigidBone >= 0) { ++g.rigidDraws; ++part.rigid; }
+            d.part = partIndex;
 
             d.meshIndex = (uint32_t)gi;
             d.materialIndex = gs.materialIndex;
+            d.fvf = gs.fvf;
             d.passIndex = passIdx;
             d.vertexBytes = gs.vertexBytes;
             d.layout = layout;
@@ -1623,47 +2305,170 @@ bool set_model(Gw2Dat& dat, uint32_t mft_index, std::string& error) {
         if (!drew) skip("no pass built");
     }
 
-    if (g.draws.empty()) {
+    if (g.draws.size() == firstDraw) {
         error = "no drawable geosets (all " + std::to_string(geosets.size()) + " skipped)";
-        g.status = error;
         return false;
     }
+
+    if (partIndex == 0) bindClipMaterials();
+    for (Draw& d : g.draws) refreshTimeMoves(d);   // all parts': each looks at the others' blending
 
     // Which draws the model view's default level shows (extract/model_lod_view.h): the
     // full-detail ones, not the LOD stand-ins on top of them; a model of stand-ins only
     // shows its far stand-in. Chosen from the draws that built, not from the geosets:
     // a level whose geosets all failed (layout, AMAT, shader) would leave nothing on
     // screen. Every draw stays in g.draws, in order, for the bakes.
-    int hiddenDraws = 0;
+    // Per part: one model's LOD levels say nothing about another's.
     {
         std::vector<uint32_t> flags;
-        flags.reserve(g.draws.size());
-        for (const Draw& d : g.draws) flags.push_back(d.meshFlags);
+        flags.reserve(g.draws.size() - firstDraw);
+        for (size_t i = firstDraw; i < g.draws.size(); ++i) flags.push_back(g.draws[i].meshFlags);
         const std::vector<bool> shown = castlemist::extract::lod_view_default_shown(flags);
-        for (size_t i = 0; i < g.draws.size(); ++i) {
-            g.draws[i].hidden = !shown[i];
+        for (size_t i = firstDraw; i < g.draws.size(); ++i) {
+            g.draws[i].hidden = !shown[i - firstDraw];
             if (g.draws[i].hidden) {
-                ++hiddenDraws;
+                ++part.hiddenDraws;
                 GW2BGFX_TRACE(" mesh %u pass %u hidden: LOD stand-in (mesh flags 0x%X)\n", g.draws[i].meshIndex,
                               g.draws[i].passIndex, g.draws[i].meshFlags);
             }
         }
     }
-    // The submission order, fixed now (gw2bgfx_order.h). Both cull variants of a draw share
-    // its blend and alpha-reference bits, so the two-sided toggle does not change it. A
-    // program handle stands for its shader pair here only: bgfx gives a draw whose pair is
-    // already made the same program, and every handle stays alive as long as the model.
-    {
-        std::vector<uint8_t> rank;
-        std::vector<uint32_t> program;
-        for (const Draw& d : g.draws) {
-            rank.push_back(castlemist::render::gw2bgfx_blend_rank(
-                (uint8_t)((d.state & BGFX_STATE_BLEND_MASK) >> BGFX_STATE_BLEND_SHIFT),
-                (uint8_t)((d.state & BGFX_STATE_ALPHA_REF_MASK) >> BGFX_STATE_ALPHA_REF_SHIFT)));
-            program.push_back(d.program.idx);
+    rebuildDrawOrder();
+    return true;
+}
+} // namespace
+
+bool set_model(Gw2Dat& dat, uint32_t mft_index, std::string& error) {
+    if (!g.inited) { error = "bgfx surface not initialised"; return false; }
+    destroyDraws();
+    openTrace();
+    // A load that fails (any return false, or a throw) closes the trace again; only a
+    // load that succeeds leaves it open for render() to finish and close.
+    struct CloseTraceUnlessLoaded {
+        bool loaded = false;
+        ~CloseTraceUnlessLoaded() {
+            if (!loaded) g.trace.reset();
         }
-        g.drawOrder = castlemist::render::gw2bgfx_draw_order(rank, program);
+    } traceGuard;
+    GW2BGFX_TRACE("model MFT row %u\n", mft_index);
+
+    auto tplPtr = castlemist::tpl::get_or_auto_load();
+    if (!tplPtr) {
+        error = "no struct template loaded (File -> Load Struct JSON...)";
+        g.status = error;
+        return false;
     }
+    const nlohmann::json& tpl = *tplPtr;
+
+    if (mft_index >= dat.mft_data_list.size()) { error = "MFT index out of range"; g.status = error; return false; }
+
+    std::vector<mdl::GeosetRaw> geosets;
+    mdl::Model model;
+    try {
+        std::vector<uint8_t> modlBytes = decomp(dat, mft_index);
+        mdl::Extractor ex(modlBytes, tpl);
+        model = ex.extract();
+        geosets = ex.extractGeosetsRaw();
+    } catch (const std::exception& e) {
+        error = std::string("model load failed: ") + e.what();
+        g.status = error;
+        return false;
+    }
+    if (geosets.empty()) { error = "model has no geosets"; g.status = error; return false; }
+
+    // ------------------------------------------------------------------
+    // The rig. Inline when the MODL carries skeleton data; otherwise the SKEL
+    // chunk's `fileReference` names another model's rig and we follow it, the
+    // same resolution build_model_preview does. Many rigged assets have
+    // NEITHER: an armour piece binds to the skeleton the character assembly
+    // supplies at runtime, and the piece does not reference it. Those keep their
+    // bone bindings but cannot be posed here, and draw unskinned.
+    // ------------------------------------------------------------------
+    mdl::Model extRig;
+    const mdl::Skeleton* srcSkel = &model.skeleton;
+    if (model.skeleton.bones.empty() && model.skeleton.externalRef != 0) {
+        try {
+            uint32_t rigBase = get_by_base_id(dat, model.skeleton.externalRef);
+            if (rigBase && rigBase - 1 < dat.mft_data_list.size()) {
+                std::vector<uint8_t> rigBytes = decomp(dat, rigBase - 1);
+                extRig = mdl::Extractor(rigBytes, tpl).extract();
+                if (!extRig.skeleton.bones.empty()) srcSkel = &extRig.skeleton;
+            }
+        } catch (const std::exception&) { /* no rig: draw unskinned */ }
+    }
+    g.skel = *srcSkel;
+    g.poseBones.resize(g.skel.bones.size());
+    for (size_t i = 0; i < g.skel.bones.size(); ++i) {
+        const mdl::Bone& b = g.skel.bones[i];
+        g.poseBones[i] = {b.name.c_str(), b.parent, b.localPos, b.localQuat, b.scaleShear, b.invWorld};
+    }
+
+    // Decode the embedded clips. `ptrSize` is per clip and must be passed
+    // through: a 64-bit packfile's blob reads Duration out of the Name
+    // pointer's high dword otherwise (see granny_anim.hpp). Keeping only the
+    // valid ones matches ModelPreview's filter, which is what keeps clip
+    // indices identical between this view and castlemist::render.
+    //
+    // Skipped without a rig unless a clip animates material state (uvAnimData /
+    // matConstAnim: 564426's tentacles and cloud). Decoding is not cheap -- a boss's
+    // ANIM chunk is 1.78 MB over 10 clips, and set_model runs on the UI thread inside
+    // WM_PAINT -- and a rig-less model whose clips touch no material has nothing any of
+    // it could move. Plenty of rigged-looking assets land here: an armour piece keeps its
+    // bone bindings but references no skeleton, because the character assembly supplies
+    // one at runtime. When it decodes, it decodes every clip, so the indices still match
+    // ModelPreview's.
+    //
+    // Before deciding, follow the model's external animation banks. A rigged
+    // MODL typically carries one static zeropose and names the files holding
+    // its actual locomotion in ModelFileAnimationBank.imports; skipping them is
+    // why a character used to load with a rig and nothing to play. A rig-less
+    // model's material tracks can live only in a bank too, so a model that names
+    // any is followed whatever its rig, as ModelPreview does (model_preview.cpp
+    // resolves every model's imports): only then is it known whether a clip moves
+    // a material. That read is one bank file per import, without the decode.
+    takeClips(readClips(dat, tpl, model, !g.skel.bones.empty()), geosets);
+
+    g.parts.emplace_back();
+    if (!appendModelDraws(dat, tpl, model, geosets, 0, g.skel, error)) {
+        destroyDraws();
+        g.status = error;
+        return false;
+    }
+
+    // Bounding sphere, for framing: every geoset but the stand-ins hidden above. A stand-in
+    // can reach well past the meshes it replaces (2598334's: 1.28 times the radius), which
+    // framed the model small and off centre.
+    std::vector<bool> shownMesh(geosets.size(), false);
+    for (const Draw& d : g.draws)
+        if (!d.hidden) shownMesh[d.meshIndex] = true;
+    float lo[3] = {1e30f, 1e30f, 1e30f}, hi[3] = {-1e30f, -1e30f, -1e30f};
+    for (size_t gi = 0; gi < geosets.size(); ++gi) {
+        const mdl::GeosetRaw& gs = geosets[gi];
+        if (castlemist::extract::mesh_flags_lod_proxy(gs.flags) && !shownMesh[gi]) continue;
+        for (int i = 0; i < 3; ++i) {
+            lo[i] = std::min(lo[i], gs.minB[i]);
+            hi[i] = std::max(hi[i], gs.maxB[i]);
+        }
+    }
+    g.centreModel[0] = (lo[0] + hi[0]) * 0.5f;
+    g.centreModel[1] = (lo[1] + hi[1]) * 0.5f;
+    g.centreModel[2] = (lo[2] + hi[2]) * 0.5f;
+    g.radius = 0.0f;
+    for (int i = 0; i < 3; ++i) g.radius = std::max(g.radius, (hi[i] - lo[i]) * 0.5f);
+    if (!(g.radius > 0.0f)) g.radius = 1.0f;
+
+    // buildBase maps centreModel through the new basis. The pivot is measured
+    // through `base` only -- never through the trackball -- or it would chase
+    // its own result.
+    buildBase();
+    // A new model gets a fresh orientation; leaving the old trackball on would
+    // show the next model at whatever angle the last one was left at.
+    chooseStartView(hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]);
+    std::memcpy(g.rot, g.startRot, sizeof g.rot);
+    g.distMul = 3.0f;
+    buildWorld();
+
+    const int skipped = g.parts[0].skipped, brokenPasses = g.parts[0].brokenPasses, hiddenDraws = g.parts[0].hiddenDraws;
 
     char buf[256];
     std::snprintf(buf, sizeof(buf), "%zu draws from %zu geosets%s%s%s%s", g.draws.size(), geosets.size(),
@@ -1684,16 +2489,383 @@ bool set_model(Gw2Dat& dat, uint32_t mft_index, std::string& error) {
     return true;
 }
 
+// ============================================================================
+// Character mode -- the Character Creation editor (castlemist/ui/char_editor.h).
+// ============================================================================
+
+struct CharacterRig {
+    uint32_t fileId = 0;
+    mdl::Model model;
+    std::vector<mdl::GeosetRaw> geosets;
+    mdl::Skeleton skel;
+    Clips clips;
+};
+
+std::shared_ptr<CharacterRig> read_character_rig(Gw2Dat& dat, uint32_t rig_file_id, std::string& error) {
+    const auto tpl = castlemist::tpl::get_or_auto_load();
+    if (!tpl) {
+        error = "no struct template loaded (File -> Load Struct JSON...)";
+        return nullptr;
+    }
+    auto rig = std::make_shared<CharacterRig>();
+    rig->fileId = rig_file_id;
+    if (!readModl(dat, *tpl, rig_file_id, rig->model, rig->geosets, error)) return nullptr;
+    rig->skel = resolveRig(dat, *tpl, rig->model);
+    if (rig->skel.bones.empty()) {
+        error = "file " + std::to_string(rig_file_id) + " has no skeleton";
+        return nullptr;
+    }
+    rig->clips = readClips(dat, *tpl, rig->model, true);
+    return rig;
+}
+
+bool load_character_rig(Gw2Dat& dat, uint32_t rig_file_id, std::string& error) {
+    if (!g.inited) { error = "bgfx surface not initialised"; return false; }
+    const std::shared_ptr<CharacterRig> rig = read_character_rig(dat, rig_file_id, error);
+    if (rig) return load_character_rig(dat, *rig, error);
+    destroyDraws();
+    g.status = error;
+    return false;
+}
+
+bool load_character_rig(Gw2Dat& dat, CharacterRig& rig, std::string& error) {
+    if (!g.inited) { error = "bgfx surface not initialised"; return false; }
+    const auto tplPtr = castlemist::tpl::get_or_auto_load();
+    if (!tplPtr || rig.skel.bones.empty()) { error = "the rig was not read"; return false; }
+    const nlohmann::json& tpl = *tplPtr;
+    const uint32_t rig_file_id = rig.fileId;
+    const mdl::Model model = std::move(rig.model);
+    const std::vector<mdl::GeosetRaw> geosets = std::move(rig.geosets);
+    destroyDraws();
+    openTrace();
+    GW2BGFX_TRACE("character rig file %u\n", rig_file_id);
+    g.skel = std::move(rig.skel);
+    rig.skel = {};
+    g.poseBones = poseBonesOf(g.skel);
+    takeClips(std::move(rig.clips), geosets);
+
+    // Framing from the bind pose's body bones (a rig file may draw nothing), and the
+    // trim that stands up a rig whose head is on +Z: this view stands models along -Z up
+    // (buildBase), as nearly all are stored.
+    castlemist::granny::composePose(g.poseBones, nullptr, 0.0f, g.pose);
+    float lo[3] = {1e30f, 1e30f, 1e30f}, hi[3] = {-1e30f, -1e30f, -1e30f};
+    for (size_t i = 0; i < g.pose.size(); ++i) {
+        if (g.skel.bones[i].name.rfind("bone:", 0) != 0) continue;
+        for (int k = 0; k < 3; ++k) {
+            lo[k] = std::min(lo[k], g.pose[i].pos[k]);
+            hi[k] = std::max(hi[k], g.pose[i].pos[k]);
+        }
+    }
+    if (lo[0] > hi[0]) for (int k = 0; k < 3; ++k) lo[k] = -1.0f, hi[k] = 1.0f;
+    for (int k = 0; k < 3; ++k) g.centreModel[k] = (lo[k] + hi[k]) * 0.5f;
+    g.radius = 0.0f;
+    for (int k = 0; k < 3; ++k) g.radius = std::max(g.radius, (hi[k] - lo[k]) * 0.5f);
+    if (!(g.radius > 0.0f)) g.radius = 1.0f;
+    {
+        std::vector<std::string> names;
+        for (const mdl::Bone& b : g.skel.bones) names.push_back(b.name);
+        const int head = castlemist::render::character::find_bone(names, "bone:Head");
+        const int root = castlemist::render::character::find_bone(names, "bone:root");
+        g.rotTrim[0] = head >= 0 && root >= 0 && g.pose[(size_t)head].pos[2] > g.pose[(size_t)root].pos[2] ? 180.0f : 0.0f;
+        g.rotTrim[1] = g.rotTrim[2] = 0.0f;
+    }
+    buildBase();
+    // The home view of every model, always from the front: a character is never "on its side".
+    chooseStartView(1.0f, 1.0f, 1.0f);
+    std::memcpy(g.rot, g.startRot, sizeof g.rot);
+    g.distMul = 3.0f;
+    buildWorld();
+
+    g.parts.emplace_back();
+    g.parts[0].fileId = rig_file_id;
+    if (!geosets.empty()) {
+        std::string why;
+        if (!appendModelDraws(dat, tpl, model, geosets, 0, g.skel, why)) {
+            // The rig file's own geometry is a bonus; what is drawn of it is dropped.
+            std::vector<Draw> none;
+            for (Draw& d : g.draws) {
+                if (bgfx::isValid(d.vb)) bgfx::destroy(d.vb);
+                if (bgfx::isValid(d.ib)) bgfx::destroy(d.ib);
+                if (bgfx::isValid(d.ibSplit)) bgfx::destroy(d.ibSplit);
+                if (bgfx::isValid(d.program)) bgfx::destroy(d.program);
+            }
+            g.draws.swap(none);
+            g.drawOrder.clear();
+            g.skinnedDraws = g.rigidDraws = 0;
+            const int geosetCount = g.parts[0].geosets;
+            g.parts[0] = Part{};
+            g.parts[0].fileId = rig_file_id;
+            g.parts[0].geosets = geosetCount;
+            g.parts[0].skipped = geosetCount;
+            GW2BGFX_TRACE(" rig geometry not drawn: %s\n", why.c_str());
+        }
+    }
+    g.characterMode = true;
+    for (Draw& d : g.draws) refreshTimeMoves(d);   // engineUniforms() follows the mode
+    g.status = "rig " + std::to_string(g.skel.bones.size()) + " bones, " + std::to_string(g.clips.size()) + " clips, " +
+               std::to_string(g.draws.size()) + " draws of its own";
+    GW2BGFX_TRACE(" loaded: %s\n", g.status.c_str());
+    return true;
+}
+
+bool character_mode() { return g.characterMode; }
+
+void set_character_bounds(const float centre[3], float radius) {
+    if (!g.characterMode || !(radius > 0.0f)) return;
+    std::copy(centre, centre + 3, g.centreModel);
+    g.radius = radius;
+    buildBase();
+    buildWorld();
+}
+
+void set_character_shape(const std::vector<BoneShape>& shape) {
+    g.shapeLocal.clear();
+    g.shapeSkin.clear();
+    if (!g.characterMode || shape.empty()) return;
+    std::array<float, 16> none;
+    bx::mtxIdentity(none.data());
+    g.shapeLocal.assign(g.skel.bones.size(), none);
+    g.shapeSkin.assign(g.skel.bones.size(), none);
+    for (size_t i = 0; i < g.skel.bones.size(); ++i)
+        for (const BoneShape& s : shape)
+            if (s.bone == g.skel.bones[i].name) {
+                g.shapeLocal[i] = s.local;
+                g.shapeSkin[i] = s.skin;
+                break;
+            }
+}
+
+bool equip(Gw2Dat& dat, const EquipItem& item, std::string& error) {
+    namespace ch = castlemist::render::character;
+    error.clear();
+    if (!g.inited || !g.characterMode) { error = "load a character rig first"; return false; }
+    // 0 .. kSlotCount-1: the editor's slots; kBaseSlot and up: the bare body's parts.
+    if (item.slot < 0 || (item.slot >= ch::kSlotCount && item.slot < kBaseSlot)) { error = "no such slot"; return false; }
+    auto tplPtr = castlemist::tpl::get_or_auto_load();
+    if (!tplPtr) { error = "no struct template loaded"; return false; }
+    const nlohmann::json& tpl = *tplPtr;
+    mdl::Model model;
+    std::vector<mdl::GeosetRaw> geosets;
+    if (!readModl(dat, tpl, item.fileId, model, geosets, error)) return false;
+    for (const ModelMeshCPU& mesh : item.extraMeshes)
+        if (mdl::GeosetRaw gs = geosetOf(mesh, item.extraBones); gs.vertexCount) {
+            // The mesh names its material by position, a geoset by the file's own number.
+            gs.materialIndex = mesh.materialIndex < model.materials.size() ? model.materials[mesh.materialIndex].index : UINT32_MAX;
+            geosets.push_back(std::move(gs));
+        }
+    if (geosets.empty()) { error = "model " + std::to_string(item.fileId) + " has no geometry"; return false; }
+    openTrace();
+    GW2BGFX_TRACE("equip slot %d file %u\n", item.slot, item.fileId);
+
+    // The candidate goes in as a new part; the slot's old one is dropped only once
+    // the candidate has drawn.
+    Part cand;
+    cand.slot = item.slot;
+    cand.fileId = item.fileId;
+    if (item.atlasDiffuse) cand.atlasDiffuse = *item.atlasDiffuse;
+    if (item.atlasNormal) cand.atlasNormal = *item.atlasNormal;
+    cand.atlasLater = item.atlasLater;
+    const ch::Slot slot = (ch::Slot)item.slot;
+    const ch::Wield wield = (ch::Wield)item.wield;
+    // A cape is weighted to the body, as armour is: no bone to hang it from.
+    bool worn = false;
+    if (slot == ch::Slot::Back && item.socket.empty() && item.grip.empty()) {
+        const mdl::Skeleton own = resolveRig(dat, tpl, model);
+        if (wornOnBody(geosets, own, g.skel)) cand.onBody = bonesOnBody(own, g.skel);
+        worn = !cand.onBody.empty();
+    }
+    if (!worn && (ch::is_socket_slot(slot) || !item.socket.empty())) {
+        cand.rig = resolveRig(dat, tpl, model);
+        std::vector<std::string> charNames, itemNames;
+        for (const mdl::Bone& b : g.skel.bones) charNames.push_back(b.name);
+        for (const mdl::Bone& b : cand.rig.bones) itemNames.push_back(b.name);
+        const ch::Pairing pr = ch::pair_bones(slot, wield, charNames, itemNames, item.socket, item.grip);
+        if (pr.how.empty() || pr.socket < 0) {
+            error = !item.grip.empty() && pr.socket >= 0 ? "the item has no bone \"" + item.grip + "\""
+                    : !item.socket.empty()               ? "the character has no bone \"" + item.socket + "\""
+                                                         : "the character has no socket for this slot: choose one";
+            g.trace.reset();
+            return false;
+        }
+        cand.socket = pr.socket;
+        cand.grip = pr.grip;
+        cand.how = pr.how;
+        // The item's own Drawn / Stowed pose, when it has a rig and one.
+        if (!cand.rig.bones.empty() && item.itemPose) {
+            castlemist::granny::DecodedClips decoded = castlemist::granny::decodeClips(model.anim.clips);
+            const std::string_view want = wield == ch::Wield::Stowed || slot == ch::Slot::Back ? "Stowed" : "Drawn";
+            for (castlemist::granny::Anim& a : decoded.playable)
+                if (std::string_view(a.name).substr(0, want.size()) == want) {
+                    cand.clip = std::move(a);
+                    cand.hasClip = true;
+                    break;
+                }
+            if (cand.hasClip) cand.trackByName = castlemist::granny::trackIndexByName(cand.clip);
+        }
+    }
+    const size_t index = g.parts.size();
+    g.parts.push_back(std::move(cand));
+    Part& part = g.parts.back();
+    part.poseBones = poseBonesOf(part.rig);   // after the move: the views point into part.rig
+    const mdl::Skeleton& bindTo = part.socket >= 0 ? part.rig : g.skel;
+    if (!appendModelDraws(dat, tpl, model, geosets, (int)index, bindTo, error)) {
+        removePart(index);
+        g.trace.reset();
+        return false;
+    }
+    for (Draw& d : g.draws)
+        if (d.part == (int)index) {
+            for (const auto& [name, v] : item.uniforms) d.matConsts[name] = Vec4{{v[0], v[1], v[2], v[3]}};
+            refreshTimeMoves(d);
+        }
+    // A piece worn on the body (not held at a socket) must follow the character's
+    // bones: one that names none of them (a weapon skin in an armour slot) would
+    // stand still at the origin while the body moves.
+    if (part.socket < 0 && part.skinned + part.rigid == 0) {
+        error = "model " + std::to_string(item.fileId) + " binds to none of this character's bones (a weapon or a prop?)";
+        removePart(index);
+        g.trace.reset();
+        return false;
+    }
+    const int old = [&] {
+        for (size_t i = 1; i < index; ++i)
+            if (g.parts[i].slot == item.slot) return (int)i;
+        return -1;
+    }();
+    if (old > 0) removePart((size_t)old);
+    const Part& p = g.parts[(size_t)partIndexOf(item.slot)];
+    int drawn = 0;
+    for (const Draw& d : g.draws) drawn += d.part == partIndexOf(item.slot);
+    g.status = std::to_string(drawn) + " draws, " + std::to_string(p.skipped) + " skipped, " +
+               std::to_string(p.missingTextures) + " missing textures";
+    if (p.socket >= 0) {
+        g.status += ", " + (p.grip >= 0 ? p.rig.bones[(size_t)p.grip].name : std::string("item origin")) + " -> " +
+                    g.skel.bones[(size_t)p.socket].name + " (" + p.how + ")";
+        if (p.hasClip) g.status += ", pose " + p.clip.name;
+    } else {
+        g.status += ", " + std::to_string(p.skinned) + " skinned / " + std::to_string(p.rigid) + " rigid on the character";
+    }
+    GW2BGFX_TRACE(" equipped: %s\n", g.status.c_str());
+    return true;
+}
+
+void unequip(int slot) {
+    const int i = partIndexOf(slot);
+    if (i > 0) removePart((size_t)i);
+}
+
+bool set_part_atlas(int slot, const ModelTextureCPU* diffuse, const ModelTextureCPU* normal) {
+    if (partIndexOf(slot) <= 0) return false;
+    set_part_atlases({slot}, diffuse, normal);
+    return true;
+}
+
+void set_part_atlases(const std::vector<int>& slots, const ModelTextureCPU* diffuse, const ModelTextureCPU* normal) {
+    for (const bool isDiffuse : {true, false}) {
+        const ModelTextureCPU* now = isDiffuse ? diffuse : normal;
+        if (!now) continue;
+        std::vector<std::vector<uint8_t>> levels;
+        for (const int slot : slots) {
+            const int i = partIndexOf(slot);
+            if (i <= 0) continue;
+            std::optional<ModelTextureCPU>& held = isDiffuse ? g.parts[(size_t)i].atlasDiffuse : g.parts[(size_t)i].atlasNormal;
+            const auto it = g.texByFileId.find(atlasKey(i, isDiffuse));
+            if (it != g.texByFileId.end() && bgfx::isValid(it->second) && held && held->width == now->width &&
+                held->height == now->height) {
+                if (levels.empty()) levels = mipLevels(*now);
+                uploadLevels(it->second, now->width, now->height, levels);
+            }
+            held = *now;
+        }
+    }
+}
+
+std::vector<PartInfo> equipped_parts() {
+    std::vector<PartInfo> out;
+    for (size_t i = 1; i < g.parts.size(); ++i) {
+        const Part& p = g.parts[i];
+        PartInfo info;
+        info.slot = p.slot;
+        info.fileId = p.fileId;
+        for (const Draw& d : g.draws) info.draws += d.part == (int)i;
+        info.geosets = p.geosets;
+        info.skipped = p.skipped;
+        info.brokenPasses = p.brokenPasses;
+        info.missingTextures = p.missingTextures;
+        info.skinned = p.skinned;
+        info.rigid = p.rigid;
+        if (p.socket >= 0 && p.socket < (int)g.skel.bones.size()) info.socket = g.skel.bones[(size_t)p.socket].name;
+        if (p.grip >= 0 && p.grip < (int)p.rig.bones.size()) info.grip = p.rig.bones[(size_t)p.grip].name;
+        info.how = p.how;
+        if (p.hasClip) info.pose = p.clip.name;
+        out.push_back(std::move(info));
+    }
+    return out;
+}
+
+std::vector<std::string> character_bone_names() {
+    std::vector<std::string> out;
+    for (const mdl::Bone& b : g.skel.bones) out.push_back(b.name);
+    return out;
+}
+
+std::vector<std::string> part_bone_names(int slot) {
+    std::vector<std::string> out;
+    const int i = partIndexOf(slot);
+    if (i > 0)
+        for (const mdl::Bone& b : g.parts[(size_t)i].rig.bones) out.push_back(b.name);
+    return out;
+}
+
+int draw_count() { return (int)g.draws.size(); }
+
+std::string draw_label(int i) {
+    if (i < 0 || i >= (int)g.draws.size()) return {};
+    const Draw& d = g.draws[(size_t)i];
+    const int slot = d.part >= 0 && d.part < (int)g.parts.size() ? g.parts[(size_t)d.part].slot : -1;
+    const char* owner = slot < 0 || slot >= kBaseSlot
+                            ? "Base"
+                            : castlemist::render::character::slot_label((castlemist::render::character::Slot)slot);
+    return std::string(owner) + " mesh " + std::to_string(d.meshIndex) + (d.passIndex ? " pass " + std::to_string(d.passIndex) : "") +
+           (d.hidden ? " (LOD stand-in)" : "");
+}
+
+int draw_slot(int i) {
+    if (i < 0 || i >= (int)g.draws.size()) return -1;
+    const int part = g.draws[(size_t)i].part;
+    return part >= 0 && part < (int)g.parts.size() ? g.parts[(size_t)part].slot : -1;
+}
+
+int draw_mesh(int i) { return i >= 0 && i < (int)g.draws.size() ? (int)g.draws[(size_t)i].meshIndex : -1; }
+int draw_material(int i) { return i >= 0 && i < (int)g.draws.size() ? (int)g.draws[(size_t)i].materialIndex : -1; }
+
+bool draw_user_hidden(int i) { return i >= 0 && i < (int)g.draws.size() && g.draws[(size_t)i].userHidden; }
+void set_draw_user_hidden(int i, bool hidden) {
+    if (i >= 0 && i < (int)g.draws.size()) g.draws[(size_t)i].userHidden = hidden;
+}
+
+void set_speed(float speed) { g.speed = std::isfinite(speed) ? std::clamp(speed, 0.0f, 8.0f) : 1.0f; }
+float speed() { return g.speed; }
+
 void render() {
     if (!g.inited) return;
 
     if (g.sizeDirty) {
         openTrace();   // a resize dumps its first frame too
-        bgfx::reset((uint32_t)g.width, (uint32_t)g.height, kResetFlags);
+        if (g.viewId == 0) bgfx::reset((uint32_t)g.width, (uint32_t)g.height, kResetFlags);
+        else dropWindow();
         g.sizeDirty = false;
     }
-    bgfx::setViewRect(0, 0, 0, uint16_t(g.width), uint16_t(g.height));
-    bgfx::touch(0);
+    if (g.viewId != 0) {
+        if (!bgfx::isValid(g.window))
+            g.window = bgfx::createFrameBuffer(g.hwnd, uint16_t(g.width), uint16_t(g.height));
+        if (!bgfx::isValid(g.window)) return;   // out of handles: without it the main surface would be drawn over
+        // Every frame: the main surface's bgfx::reset() unhooks every view's target.
+        bgfx::setViewFrameBuffer(g.viewId, g.window);
+        setUpView(g.viewId, g.width, g.height);
+    }
+    bgfx::setViewRect(g.viewId, 0, 0, uint16_t(g.width), uint16_t(g.height));
+    bgfx::touch(g.viewId);
 
     if (g.draws.empty()) {
         g.trace.reset();
@@ -1775,14 +2947,16 @@ void render() {
     // slot must upload `world`, NOT identity.
     // ------------------------------------------------------------------
     const bool clipOn = g.clipIndex >= 0 && g.clipIndex < (int)g.clips.size();
-    const bool posed = clipOn && !g.poseBones.empty();
+    // Character mode poses the rig even with no clip (bind): a socketed item takes its
+    // place from the socket's posed matrix.
+    const bool posed = (clipOn || g.characterMode) && !g.poseBones.empty();
     float clipT = g.animTime;   // the playhead: poses the rig and drives the clip's material state
     if (clipOn) {
         const castlemist::granny::Anim& clip = g.clips[g.clipIndex];
         if (g.playing) {
             const uint64_t now = GetTickCount64();
             if (g.lastTickMs != 0 && now > g.lastTickMs)
-                g.animTime += float(now - g.lastTickMs) * 0.001f;
+                g.animTime += float(now - g.lastTickMs) * 0.001f * g.speed;
             g.lastTickMs = now;
             // Playing wraps, so a clip loops instead of freezing on its last key.
             // granny_anim.hpp's sampler replicates boundary knots and does not loop
@@ -1793,7 +2967,44 @@ void render() {
         // A scrubbed time is held in range: its end (the last key) stays reachable.
         clipT = std::clamp(g.animTime, 0.0f, std::max(clip.duration, 0.0f));
     }
-    if (posed) castlemist::granny::composePose(g.poseBones, &g.clips[g.clipIndex], clipT, g.pose, &g.trackByName);
+    if (posed)
+        castlemist::granny::composePose(g.poseBones, clipOn ? &g.clips[g.clipIndex] : nullptr, clipT, g.pose,
+                                        clipOn ? &g.trackByName : nullptr);
+    if (posed) shapePose(g.poseBones, g.shapeLocal, g.pose);
+    const bool shaped = posed && g.shapeSkin.size() == g.pose.size();
+    // A bone's skinning matrix, with the character's shape when the bone is the character's.
+    auto boneMatrix = [&](const std::vector<castlemist::granny::PoseBone>& bones,
+                          const std::vector<castlemist::granny::PoseXform>& pose, int bone, float out[16]) {
+        if (!shaped || &pose != &g.pose || !bones[(size_t)bone].invWorld)
+            return castlemist::granny::skinMatrix(bones[(size_t)bone], pose[(size_t)bone], out);
+        float inBone[16], row[16];
+        bx::mtxMul(inBone, bones[(size_t)bone].invWorld, g.shapeSkin[(size_t)bone].data());
+        poseRow(pose[(size_t)bone], row);
+        bx::mtxMul(out, inBone, row);
+    };
+    // Each socketed part's world (row-vector, parked like `world`): its model carried
+    // onto the socket's posed matrix through its grip (render/character_rig.h), and its
+    // own rig posed by its Drawn / Stowed clip, or bind.
+    std::vector<std::array<float, 16>> partWorld(g.parts.size());
+    std::vector<char> attached(g.parts.size(), 0);
+    for (size_t pi = 1; pi < g.parts.size(); ++pi) {
+        Part& part = g.parts[pi];
+        if (!part.poseBones.empty()) {
+            const float pt = part.hasClip && part.clip.duration > 1e-6f ? std::fmod(std::max(clipT, 0.0f), part.clip.duration)
+                                                                         : 0.0f;
+            castlemist::granny::composePose(part.poseBones, part.hasClip ? &part.clip : nullptr, pt, part.pose,
+                                            part.hasClip ? &part.trackByName : nullptr);
+        }
+        if (part.socket < 0 || !posed || part.socket >= (int)g.pose.size()) continue;
+        float socketRow[16], onSocket[16];
+        poseRow(g.pose[(size_t)part.socket], socketRow);
+        const float* inverseGrip = part.grip >= 0 && part.grip < (int)part.poseBones.size()
+                                       ? part.poseBones[(size_t)part.grip].invWorld
+                                       : nullptr;
+        castlemist::render::character::socket_matrix(inverseGrip, socketRow, onSocket);
+        bx::mtxMul(partWorld[pi].data(), onSocket, world);
+        attached[pi] = 1;
+    }
     // Each clip-animated material's state at the playhead, evaluated once here for all of its
     // draws, and only when the clip or the playhead moved since the last frame (orbiting and
     // effect repaints keep the cached frame).
@@ -1802,7 +3013,9 @@ void render() {
         const float clipTNow = clipOn ? clipT : 0.0f;
         for (State::ClipMat& cm : g.clipMats) {
             if (cm.frameClip == clipNow && cm.frameTime == clipTNow) continue;
+            const auto before = cm.frameClip == -2 ? cm.plan.rest : cm.frame;
             castlemist::extract::eval_clip_material(cm.plan, g.clipUvs, g.clipConsts, clipNow, clipTNow, cm.frame);
+            if (!(cm.frame == before)) g.clipFramesMoved = true;
             cm.frameClip = clipNow;
             cm.frameTime = clipTNow;
         }
@@ -1811,11 +3024,22 @@ void render() {
     // Scratch for one draw's palette, reused across draws and frames.
     std::vector<float> palette;
 
-    // In State::drawOrder, which is the draw order (view 0 is Sequential): as bgfx's default
-    // sort puts the draws on a fresh device.
-    for (const uint32_t di : g.drawOrder) {
-        const Draw& d = g.draws[di];
-        if (d.hidden) continue;   // a LOD stand-in over the full-detail geosets
+    g.vis.update(clipOn ? g.clipIndex : -1, clipOn ? clipT : 0.0f);
+    // Glass samples the opaque scene behind it: drawn first, into the copy's own target, and
+    // only when some glass is on screen.
+    const bool sceneCopy = std::any_of(g.draws.begin(), g.draws.end(),
+                                       [](const Draw& d) { return d.sceneSlot >= 0 && drawShown(d); }) &&
+                           ensureSceneTarget();
+
+    // Submits one draw to @p viewId, with the state bits of @p keepState only.
+    auto submitDraw = [&](const Draw& d, bgfx::ViewId viewId, uint64_t keepState) {
+        // The world, rig and pose this draw follows: a socketed part's own, or the model's.
+        const bool onSocket = d.part > 0 && (size_t)d.part < attached.size() && attached[(size_t)d.part];
+        const Part* own = onSocket ? &g.parts[(size_t)d.part] : nullptr;
+        const float* dWorld = onSocket ? partWorld[(size_t)d.part].data() : world;
+        const std::vector<castlemist::granny::PoseBone>& dBones = own ? own->poseBones : g.poseBones;
+        const std::vector<castlemist::granny::PoseXform>& dPose = own ? own->pose : g.pose;
+        const bool dPosed = own ? !own->pose.empty() : posed;
         // --------------------------------------------------------------
         // This draw's own world matrix.
         //
@@ -1833,12 +3057,17 @@ void render() {
             d.clipMat >= 0 && d.clipMat < (int)g.clipMats.size() ? &g.clipMats[(size_t)d.clipMat].frame : nullptr;
 
         float drawWorldT[16], drawWorldViewT[16];
-        if (posed && d.rigidBone >= 0 && d.rigidBone < (int)g.pose.size()) {
+        if (dPosed && d.rigidBone >= 0 && d.rigidBone < (int)dPose.size()) {
             float sk[16], dw[16], dwv[16];
-            castlemist::granny::skinMatrix(g.poseBones[d.rigidBone], g.pose[d.rigidBone], sk);
-            bx::mtxMul(dw, sk, world);
+            boneMatrix(dBones, dPose, d.rigidBone, sk);
+            bx::mtxMul(dw, sk, dWorld);
             bx::mtxMul(dwv, dw, view);
             bx::mtxTranspose(drawWorldT, dw);
+            bx::mtxTranspose(drawWorldViewT, dwv);
+        } else if (onSocket) {
+            float dwv[16];
+            bx::mtxMul(dwv, dWorld, view);
+            bx::mtxTranspose(drawWorldT, dWorld);
             bx::mtxTranspose(drawWorldViewT, dwv);
         } else {
             std::memcpy(drawWorldT, worldT, sizeof drawWorldT);
@@ -1925,12 +3154,12 @@ void render() {
                         // -- which is exactly what keeps a bind-pose skinned mesh
                         // under the trackball instead of pinned in place.
                         float combined[16];
-                        if (!posed || bone < 0 || bone >= (int)g.pose.size()) {
-                            std::memcpy(combined, world, sizeof combined);
+                        if (!dPosed || bone < 0 || bone >= (int)dPose.size()) {
+                            std::memcpy(combined, dWorld, sizeof combined);
                         } else {
                             float sk[16];
-                            castlemist::granny::skinMatrix(g.poseBones[bone], g.pose[bone], sk);
-                            bx::mtxMul(combined, sk, world);
+                            boneMatrix(dBones, dPose, bone, sk);
+                            bx::mtxMul(combined, sk, dWorld);
                         }
                         // Transposed last, because GW2's HLSL multiplies
                         // mul(M, v) -- the same reason World/ViewProjection go up
@@ -1958,8 +3187,14 @@ void render() {
                     continue;
                 }
                 if (u.name == "Time") {
-                    const float t = g.pinnedTime >= 0.0f ? g.pinnedTime : float(GetTickCount64() % 100000) * 0.001f;
-                    const float v[4] = {t, t, t, t};
+                    const double s = g.pinnedTime >= 0.0f ? double(g.pinnedTime) : double(GetTickCount64()) * 0.001;
+                    const float t = float(std::fmod(s, 100.0));
+                    // z and w swing between -1 and 1: the glow shaders dim by (z + 1) (w + 1) / 2, kept
+                    // within 0..1, which the bare seconds held at black. Sine and cosine, as the
+                    // Unity ports read them; the client's own rate is not proven. y is a wave too:
+                    // the shaders only take (y + 1) / 2 of it or multiply by it, and none scrolls
+                    // by it (60671 pulses by (y + 1) (z + 1) / 4). Half z's rate is a guess.
+                    const float v[4] = {t, float(std::sin(s * 0.5)), float(std::sin(s)), float(std::cos(s))};
                     bgfx::setUniform(h, v);
                     traceVec(g.pinnedTime >= 0.0f ? "pinned time" : "frame time", v);
                     continue;
@@ -1988,10 +3223,10 @@ void render() {
                 if (g.trace) {
                     // The source gw2bgfx_uniform_value took it from, in its own order.
                     const castlemist::render::Gw2bgfxUniformValue v = castlemist::render::gw2bgfx_uniform_value(
-                        u.name, u.num, g.overrides, d.matConsts, kEngineUniforms);
+                        u.name, u.num, g.overrides, d.matConsts, engineUniforms());
                     const char* source = g.overrides.count(u.name)      ? "override"
                                          : d.matConsts.count(u.name)    ? "material"
-                                         : kEngineUniforms.count(u.name) ? "engine default"
+                                         : engineUniforms().count(u.name) ? "engine default"
                                                                          : "UNRESOLVED (zeros)";
                     if (v.num > 1) traceWrite("  %s %s byte %u %s, %u elements\n", stage, u.name.c_str(),
                                               (unsigned)u.regIndex, source, (unsigned)v.num);
@@ -2007,7 +3242,7 @@ void render() {
             for (const auto& u : d.psU) {
                 if (!u.isSampler() || u.regIndex != slot) continue;
                 if (const bgfx::UniformHandle sh = uniformFor(u); bgfx::isValid(sh))
-                    bgfx::setTexture(slot, sh, d.textures[i].second);
+                    bgfx::setTexture(slot, sh, sceneCopy && slot == d.sceneSlot ? g.sceneTex : d.textures[i].second);
                 break;
             }
         }
@@ -2018,9 +3253,9 @@ void render() {
             // paired (the material's own cull for all of them).
             const bool allPaired = g.forceTwoSided && d.pairedIndexCount > 0;
             bgfx::setIndexBuffer(d.ib, 0, d.indexCount);
-            bgfx::setState(g.forceTwoSided && !allPaired ? d.stateTwoSided : d.state);
-            bgfx::submit(0, d.program, 0, BGFX_DISCARD_ALL);
-            continue;
+            bgfx::setState((g.forceTwoSided && !allPaired ? d.stateTwoSided : d.state) & keepState);
+            bgfx::submit(viewId, d.program, 0, BGFX_DISCARD_ALL);
+            return;
         }
         // Forced two-sided, but GW2 already made these triangles double-sided with
         // a reversed copy: cull them as the client does, or both copies tie on
@@ -2028,11 +3263,47 @@ void render() {
         // vertex buffer, textures, uniforms and transform for the lone-triangle
         // half; only the index range and the state change.
         bgfx::setIndexBuffer(d.ibSplit, 0, d.pairedIndexCount);
-        bgfx::setState(d.state);
-        bgfx::submit(0, d.program, 0, BGFX_DISCARD_INDEX_BUFFER);
+        bgfx::setState(d.state & keepState);
+        bgfx::submit(viewId, d.program, 0, BGFX_DISCARD_INDEX_BUFFER);
         bgfx::setIndexBuffer(d.ibSplit, d.pairedIndexCount, d.indexCount - d.pairedIndexCount);
-        bgfx::setState(d.stateTwoSided);
-        bgfx::submit(0, d.program, 0, BGFX_DISCARD_ALL);
+        bgfx::setState(d.stateTwoSided & keepState);
+        bgfx::submit(viewId, d.program, 0, BGFX_DISCARD_ALL);
+    };
+
+    if (sceneCopy) {
+        // bgfx::reset forgets a view's target, so it is named on every frame.
+        bgfx::setViewFrameBuffer(kSceneCopyView, g.sceneFb);
+        bgfx::setViewRect(kSceneCopyView, 0, 0, uint16_t(g.width), uint16_t(g.height));
+        bgfx::touch(kSceneCopyView);   // cleared even when nothing opaque is behind the glass
+        auto trace = std::move(g.trace);   // the same draws are traced again below
+        g.trace.reset();
+        int copied = 0;
+        for (const uint32_t di : g.drawOrder)
+            if (const Draw& d = g.draws[di]; d.inSceneCopy && drawShown(d)) {
+                submitDraw(d, kSceneCopyView, ~uint64_t(BGFX_STATE_WRITE_A));
+                ++copied;
+            }
+        g.trace = std::move(trace);
+        GW2BGFX_TRACE(" scene copy (role 36) in view %u: %d opaque draws, alpha 0\n", (unsigned)kSceneCopyView, copied);
+    }
+    // In State::drawOrder, which is the draw order (the view is Sequential): as bgfx's default
+    // sort puts the draws on a fresh device.
+    for (const uint32_t di : g.drawOrder)
+        if (drawShown(g.draws[di])) submitDraw(g.draws[di], g.viewId, ~uint64_t(0));
+
+    g.effectSprites = 0;
+    if (g.showEffects) {
+        const uint64_t now = GetTickCount64();
+        // A gap between frames (a drag, a hidden window) is not played through in one jump.
+        // With the clock pinned every frame is one 60th, so a test's frames repeat.
+        const float dt = g.pinnedTime >= 0.0f ? 1.0f / 60.0f
+                         : g.effectsTickMs    ? std::min(float(now - g.effectsTickMs) * 0.001f, 0.05f) : 0.0f;
+        g.effectsTickMs = now;
+        g.effects.step(dt * g.speed, g.vis, posed && g.pose.size() == g.poseBones.size() ? &g.pose : nullptr);
+        // The model's box is not parked for them: `worldView` is the product either way.
+        float mvp[16];
+        bx::mtxMul(mvp, worldView, proj);
+        g.effectSprites = g.effects.draw(g.viewId, worldView, mvp);
     }
 
     bgfx::frame();
@@ -2052,10 +3323,71 @@ void render() {
 // ============================================================================
 namespace {
 
-// Reserved view ids for the bake's own offscreen passes -- render()'s live
-// on-screen view (id 0) is untouched by these.
-constexpr bgfx::ViewId kBakeView = 1;
-constexpr bgfx::ViewId kBakeBlitView = 2;
+/// One render of a material into its atlas. BakeLight::None takes its colour from several,
+/// each with lights of its own.
+enum class BakeShot {
+    Game,   ///< the live view's light
+    Flat,   ///< the same white light from everywhere: no sun, no shine, no rim, no reflection
+    Dark,   ///< no light at all: what is left glows by itself
+    Mirror, ///< no light, a white reflection: how much of the colour the reflection takes away
+};
+
+bool declares(const Draw& d, std::string_view name) {
+    auto has = [&](const std::vector<BgfxBlobUniform>& list) {
+        return std::any_of(list.begin(), list.end(), [&](const auto& u) { return u.name == name; });
+    };
+    return has(d.psU) || has(d.vsU);
+}
+
+/// Whether light alone makes the colour of @p d. One that reads none (fire, a hologram) or shows
+/// the scene behind it (bent glass: the scene is bound where LightBuffer's shaders have that
+/// buffer) is not less its glow: all of it is its own colour. @p drawsScene false: the shader
+/// reads the scene for a discard or an opacity alone, which is no colour of it.
+bool litByLight(const Draw& d, bool drawsScene) {
+    if (declares(d, "LightBuffer")) return true;
+    const bool scene = std::any_of(d.textures.begin(), d.textures.end(), [&](const auto& t) {
+        return t.second.idx == g.texLightBuf.idx && (drawsScene || t.first != d.sceneSlot);
+    });
+    return !scene && (declares(d, "shSunColor") || declares(d, "shRed"));
+}
+
+/// Whether @p d mixes the reflection in by a fixed amount, not by a constant of the material
+/// (envcp, envcr, envptrb ...) that bakeShotValue can set to zero.
+bool fixedReflection(const Draw& d) {
+    const bool cube = std::any_of(d.textures.begin(), d.textures.end(),
+                                  [](const auto& t) { return t.second.idx == g.texCube.idx; });
+    return cube && std::none_of(d.psU.begin(), d.psU.end(), [](const auto& u) { return u.name.starts_with("env"); });
+}
+
+/// What @p shot binds to @p name instead of the draw's own value, or nothing.
+std::optional<Vec4> bakeShotValue(BakeShot shot, const Draw& d, const std::string& name) {
+    if (shot == BakeShot::Game) return std::nullopt;
+    const float level = shot == BakeShot::Flat ? 1.0f : 0.0f;
+    if (name == "shRed" || name == "shGreen" || name == "shBlue") return Vec4{{0, 0, 0, level}};
+    if (name == "shSunColor") {
+        const float sun = declares(d, "shRed") ? 0.0f : level; // some know no light but the sun
+        return Vec4{{sun, sun, sun, sun}};
+    }
+    if (name == "LightBuffer" && shot != BakeShot::Flat) return Vec4{{0, 0, 1.0f / 128.0f, 128.0f}};
+    // (dark, middle, bright): the curve that leaves the light as it is. A shader with a sun as
+    // well (AMAT 33116) adds (n.sun / 2 + 1/2)^2 / 4 to it: 1/16 all over without a sun, a
+    // false glow, so the curve is that much lower.
+    const bool curveAndSun = declares(d, "CharLightCurve") && declares(d, "shSun");
+    if (name == "shSun" && curveAndSun) return Vec4{{0, 0, 0, 0}};
+    if (name == "CharLightCurve") {
+        const float less = curveAndSun ? 1.0f / 16.0f : 0.0f;
+        return Vec4{{-less, 0.5f - less, 1.0f - less, 0}};
+    }
+    // What is left of the lights' directions stays the plain table's: a colour without light must
+    // not follow how the view is lit.
+    if (name == "shSun" || name == "shSunData" || name == "BacklightDirection") return kEngineUniforms.at(name);
+    if (name == "BacklightColor" || name == "specstr" || name.starts_with("env")) return Vec4{{0, 0, 0, 0}};
+    if (name == "speccp" || name == "rimcp") {
+        const auto it = d.matConsts.find(name); // the fourth is the exponent
+        return Vec4{{0, 0, 0, it == d.matConsts.end() ? 1.0f : it->second.v[3]}};
+    }
+    return std::nullopt;
+}
 
 // Builds a copy of `src` with every vertex's POSITION replaced by its own
 // TexCoord0 remapped to clip space, using bgfx's own pack/unpack so this works
@@ -2113,6 +3445,10 @@ bool bake_model_textures(ModelPreview& model) {
 
     float identity[16];
     bx::mtxIdentity(identity);
+    // World turns the normals to the lights' axes; ViewProjection takes the turn back out of the
+    // positions, which are the texture's (as in bake_model_atlas).
+    float worldT[16];
+    bx::mtxTranspose(worldT, g.base);
     // A fixed, reasonable "camera" for whatever a shader reads CameraPosition
     // for (rim/fresnel terms) -- there is no real camera in a UV-space bake,
     // so this is inherently a best-effort choice, same limitation any static
@@ -2191,23 +3527,20 @@ bool bake_model_textures(ModelPreview& model) {
             if (!bgfx::isValid(uvVb)) continue;
             scratchVb.push_back(uvVb);
 
-            // Identity palette: bake at bind pose (texturing is pose-
-            // independent), same convention as this view's own unposed path.
+            // The bind pose (texturing is pose-independent), as this view's own unposed path.
             auto setAll = [&](const std::vector<BgfxBlobUniform>& list) {
                 for (const auto& u : list) {
                     if (u.isSampler()) continue;
                     bgfx::UniformHandle uh = uniformFor(u);
                     if (!bgfx::isValid(uh)) continue;
-                    if (u.name == "ViewProjection" || u.name == "World" || u.name == "WorldView" ||
-                        u.name == "View") {
-                        bgfx::setUniform(uh, identity);
-                        continue;
-                    }
+                    if (u.name == "ViewProjection") { bgfx::setUniform(uh, g.base); continue; }
+                    if (u.name == "World" || u.name == "WorldView") { bgfx::setUniform(uh, worldT); continue; }
+                    if (u.name == "View") { bgfx::setUniform(uh, identity); continue; }
                     if (u.name == "grbones") {
                         const uint16_t cap = std::max<uint8_t>(1, u.num);
                         static std::vector<float> palette;
                         palette.assign(static_cast<size_t>(cap) * 16, 0.0f);
-                        for (uint16_t s = 0; s < cap; ++s) std::memcpy(palette.data() + s * 16, identity, 64);
+                        for (uint16_t s = 0; s < cap; ++s) std::memcpy(palette.data() + s * 16, worldT, 64);
                         bgfx::setUniform(uh, palette.data(), cap);
                         continue;
                     }
@@ -2295,20 +3628,32 @@ void packAttr(void* data, uint32_t index, bgfx::Attrib::Enum attr, const bgfx::V
 
 } // namespace
 
-bool bake_model_atlas(ModelPreview& model, uint32_t resolution, const std::set<uint32_t>* onlyMaterials) {
+bool bake_model_atlas(ModelPreview& model, uint32_t resolution, const std::set<uint32_t>* onlyMaterials, BakeLight light) {
     if (!g.inited || g.draws.empty()) return false;
 
-    // One representative draw per material -- its program, uniforms, textures
-    // and render state are the same for every geoset sharing that material
-    // (see bake_model_textures's own grouping), so it stands in for all of
-    // them here too. Materials gw2bgfxview never got a working shader for
-    // (missing AMAT, DXBC failed to compile, ...) have no entry and are left
-    // completely untouched below -- same fallback as bake_model_textures.
+    // One representative draw per material, for a mesh with no draw of its own (meshDraw
+    // below). Materials gw2bgfxview never got a working shader for (missing AMAT, DXBC
+    // failed to compile, ...) have no entry and are left completely untouched below --
+    // same fallback as bake_model_textures.
     std::map<uint32_t, const Draw*> repDraw;
     for (const Draw& d : g.draws)
         if (d.passIndex == 0) repDraw.try_emplace(d.materialIndex, &d);
 
-    // model.meshes indices grouped by material, source of truth for both the
+    // The draw a mesh is baked with: the one Game 1:1 made for that geoset. A material's
+    // uniforms and textures are the same for all its meshes, its vertex shader is not: a
+    // skinned mesh and a rigid one take different variants (GrVsVariant), and the vertex
+    // layout follows the mesh's own format. Else one of the same format, else @p rep.
+    auto meshDraw = [&](size_t mesh, uint32_t slot, const Draw* rep) {
+        const Draw* same = nullptr;
+        for (const Draw& d : g.draws) {
+            if (d.passIndex != 0 || d.materialIndex != slot || d.fvf != model.meshes[mesh].fvf) continue;
+            if (d.meshIndex == mesh) return &d;
+            if (!same) same = &d;
+        }
+        return same ? same : rep;
+    };
+
+    // model.meshes indices grouped by material position, source of truth for both the
     // new UV unwrap and the exported geometry (g.draws can be missing entries
     // this model.meshes/model.materials pairing never drops -- see
     // bake_model_textures's own note on the two being independent extractions).
@@ -2321,25 +3666,64 @@ bool bake_model_atlas(ModelPreview& model, uint32_t resolution, const std::set<u
 
     float identity[16];
     bx::mtxIdentity(identity);
-    const float camPos[4] = {g.centre[0], g.centre[1], g.centre[2] - g.radius * g.distMul, 1.0f};
+    // The fixed light shines in the live view's Y-up space, so the normals have to go there:
+    // World (and the bone palette, which holds it) is the live view's rotation, the user's turn
+    // too, and ViewProjection takes the atlas position back out of it. Both transposed, as the
+    // shaders want them; a rotation's transpose is also its inverse.
+    float viewProjT[16], worldT[16];
+    bx::mtxMul(viewProjT, g.base, g.rot);
+    bx::mtxTranspose(worldT, viewProjT);
+    // Each triangle is seen from the axis it faces most, as far off as the live view opens:
+    // seen from one side only, all that faces away took the full rim glow and went white
+    // (3376226). The atlas positions sit at the origin.
+    auto camFrom = [&](size_t axis, float out[4]) {
+        const float d = (axis & 1 ? -1.0f : 1.0f) * g.radius * g.distMul;
+        for (size_t i = 0; i < 3; ++i) out[i] = worldT[i * 4 + axis / 2] * d;
+        out[3] = 1.0f;
+    };
     const float timeVal[4] = {0, 0, 0, 0};
+    const float drawnId[4] = {1, 1, 1, 1};
     static const bgfx::Attrib::Enum kTexCoordAttribs[8] = {
         bgfx::Attrib::TexCoord0, bgfx::Attrib::TexCoord1, bgfx::Attrib::TexCoord2, bgfx::Attrib::TexCoord3,
         bgfx::Attrib::TexCoord4, bgfx::Attrib::TexCoord5, bgfx::Attrib::TexCoord6, bgfx::Attrib::TexCoord7,
     };
 
+    // The reflections BakeLight::None binds for the grey one: none, and white. The shaders divide
+    // the reflection's rgb by its alpha, but read the light it also gives off without: so white
+    // is 1 / 1, next to no light.
+    bgfx::TextureHandle cubeBlack = BGFX_INVALID_HANDLE, cubeWhite = BGFX_INVALID_HANDLE;
+    if (light == BakeLight::None) {
+        auto cube = [](uint8_t rgb, uint8_t a) {
+            const bgfx::Memory* mem = bgfx::alloc(6 * 4);
+            for (uint32_t i = 0; i < mem->size; ++i) mem->data[i] = i % 4 == 3 ? a : rgb;
+            return bgfx::createTextureCube(1, false, 1, bgfx::TextureFormat::RGBA8, 0, mem);
+        };
+        cubeBlack = cube(0, 255);
+        cubeWhite = cube(1, 1);
+    }
+
     bool bakedAny = false;
 
-    for (auto& [matIdx, meshIdxs] : meshesByMat) {
+    auto texturesInUse = [&] {
+        std::set<int> used;
+        for (const ModelMaterialCPU& m : model.materials) {
+            used.insert({m.diffuseTex, m.normalTex, m.emissiveTex, m.metalRoughTex});
+            for (const auto& ex : m.extraTextures) used.insert(ex.texIndex);
+        }
+        return used;
+    };
+    const std::set<int> usedBefore = texturesInUse();
+
+    for (auto& [matPos, meshIdxs] : meshesByMat) {
+        // A mesh names its material by position in model.materials (past the end: none), a
+        // draw and @p onlyMaterials by the file's own number; a model can skip numbers
+        // (506639 holds only number 1).
+        if (matPos >= model.materials.size()) continue;
+        ModelMaterialCPU* const mat = &model.materials[matPos];
+        const uint32_t matIdx = mat->index;
         if (onlyMaterials && onlyMaterials->find(matIdx) == onlyMaterials->end()) continue;
         auto dit = repDraw.find(matIdx);
         if (dit == repDraw.end() || !bgfx::isValid(dit->second->program)) continue;
-        const Draw& rd = *dit->second;
-
-        ModelMaterialCPU* mat = nullptr;
-        for (auto& m : model.materials)
-            if (m.index == matIdx) { mat = &m; break; }
-        if (!mat) continue;
 
         // --- Chart generation: one xatlas mesh per ModelMeshCPU, all packed
         //     into one shared atlas for this material. ---
@@ -2370,23 +3754,45 @@ bool bake_model_atlas(ModelPreview& model, uint32_t resolution, const std::set<u
         packOpts.resolution = resolution;
         packOpts.padding = 2;
         packOpts.bilinear = true;
+        packOpts.maxChartSize = 2 * resolution; // else one long thin chart can be 387271 wide (1676758)
         xatlas::Generate(atlas, xatlas::ChartOptions(), packOpts);
 
         // atlasCount > 1 means this material's unwrap didn't fit `resolution`
         // and xatlas split it into more than one image; only the first is
         // used here (see bake_model_atlas's header doc). meshCount must match
         // meshIdxs 1:1 -- AddMesh was called exactly once per entry, in order.
-        if (atlas->meshCount != meshIdxs.size() || atlas->width == 0 || atlas->height == 0) {
+        const uint32_t maxSize = std::min<uint32_t>(bgfx::getCaps()->limits.maxTextureSize, UINT16_MAX);
+        if (atlas->meshCount != meshIdxs.size() || atlas->width == 0 || atlas->height == 0 ||
+            atlas->width > maxSize || atlas->height > maxSize) {
             xatlas::Destroy(atlas);
             continue;
         }
         const uint16_t w = static_cast<uint16_t>(atlas->width), h = static_cast<uint16_t>(atlas->height);
 
-        bgfx::TextureHandle rt = bgfx::createTexture2D(w, h, false, 1, bgfx::TextureFormat::RGBA8, 0
+        // Without light: the flat render less what glows is the material's own colour. A blended
+        // material (its glow is its colour) and one that reads no light need the one render.
+        std::vector<BakeShot> shots{light == BakeLight::Game ? BakeShot::Game : BakeShot::Flat};
+        if (light == BakeLight::None && !mat->isEffect) {
+            bool lit = false, reflects = false;
+            // extract::samples_scene, where the shader was read
+            const bool drawsScene = mat->sceneDistortion || !mat->recipe || !mat->recipe->decoded;
+            for (const Draw& d : g.draws) {
+                if (d.materialIndex != matIdx) continue;
+                lit |= litByLight(d, drawsScene);
+                reflects |= fixedReflection(d);
+            }
+            if (lit) shots.push_back(BakeShot::Dark);
+            if (lit && reflects) shots.push_back(BakeShot::Mirror);
+        }
+        // Several renders are added up: in half floats, or a glow over a bright colour is cut off.
+        const bool halves = shots.size() > 1;
+        const bgfx::TextureFormat::Enum rtFormat = halves ? bgfx::TextureFormat::RGBA16F : bgfx::TextureFormat::RGBA8;
+
+        bgfx::TextureHandle rt = bgfx::createTexture2D(w, h, false, 1, rtFormat, 0
             | BGFX_TEXTURE_RT
             | BGFX_SAMPLER_MIN_POINT | BGFX_SAMPLER_MAG_POINT | BGFX_SAMPLER_MIP_POINT
             | BGFX_SAMPLER_U_CLAMP | BGFX_SAMPLER_V_CLAMP);
-        bgfx::TextureHandle blitTex = bgfx::createTexture2D(w, h, false, 1, bgfx::TextureFormat::RGBA8, 0
+        bgfx::TextureHandle blitTex = bgfx::createTexture2D(w, h, false, 1, rtFormat, 0
             | BGFX_TEXTURE_BLIT_DST | BGFX_TEXTURE_READ_BACK
             | BGFX_SAMPLER_MIN_POINT | BGFX_SAMPLER_MAG_POINT | BGFX_SAMPLER_MIP_POINT
             | BGFX_SAMPLER_U_CLAMP | BGFX_SAMPLER_V_CLAMP);
@@ -2397,15 +3803,29 @@ bool bake_model_atlas(ModelPreview& model, uint32_t resolution, const std::set<u
             continue;
         }
         bgfx::FrameBufferHandle fb = bgfx::createFrameBuffer(1, &rt, false);
+        if (!bgfx::isValid(fb)) { // the material keeps its own textures
+            bgfx::destroy(rt);
+            bgfx::destroy(blitTex);
+            xatlas::Destroy(atlas);
+            continue;
+        }
         bgfx::setViewFrameBuffer(kBakeView, fb);
         bgfx::setViewRect(kBakeView, 0, 0, w, h);
-        bgfx::setViewClear(kBakeView, BGFX_CLEAR_COLOR, 0x000000ff);
+        // Clear, not black: what a blended material discards stays as cleared.
+        bgfx::setViewClear(kBakeView, BGFX_CLEAR_COLOR, 0x00000000);
         // No depth test here, so the order decides which triangle lands: submit order, not
         // bgfx's default program-handle sort (gw2bgfx_order.h).
         bgfx::setViewMode(kBakeView, bgfx::ViewMode::Sequential);
 
         std::vector<bgfx::VertexBufferHandle> scratchVb;
         std::vector<bgfx::IndexBufferHandle> scratchIb;
+        struct Piece {
+            const Draw* draw;
+            bgfx::VertexBufferHandle vb;
+            bgfx::IndexBufferHandle ib;
+            std::array<uint32_t, 6> count; // indices by the axis they face
+        };
+        std::vector<Piece> pieces;
         std::vector<ModelMeshCPU> newMeshes(meshIdxs.size());
         // Per new-mesh-vertex ORIGINAL uv0, parallel to newMeshes[k].vertices --
         // needed below to remap the normal map into the same new UV layout
@@ -2418,14 +3838,24 @@ bool bake_model_atlas(ModelPreview& model, uint32_t resolution, const std::set<u
             const xatlas::Mesh& am = atlas->meshes[k];
             const ModelMeshCPU& srcMesh = model.meshes[static_cast<size_t>(meshIdxs[k])];
             if (am.vertexCount == 0 || am.indexCount == 0) continue;
+            const Draw& rd = *meshDraw(static_cast<size_t>(meshIdxs[k]), matIdx, dit->second);
 
-            ModelMeshCPU out;
-            out.materialIndex = matIdx;
-            out.hasTangents = srcMesh.hasTangents;
-            out.hasSkin = srcMesh.hasSkin;
+            // The source mesh with its own name, flags, visibility bone and blend shapes; only
+            // the geometry is new, so its LODs go (they index the old vertices). Its vertex
+            // colour is in the bake, and an export would multiply it in once more.
+            ModelMeshCPU out = srcMesh;
+            out.lodIndices.clear();
+            out.hasColor = false;
             out.vertexCount = am.vertexCount;
             out.vertices.resize(am.vertexCount);
             out.indices.assign(am.indexArray, am.indexArray + am.indexCount);
+            for (MorphTargetCPU& m : out.morphs) {
+                if (m.delta.size() != srcMesh.vertices.size() * 3) continue;
+                const std::vector<float> from = std::move(m.delta);
+                m.delta.resize(static_cast<size_t>(am.vertexCount) * 3);
+                for (size_t vi = 0; vi < am.vertexCount; ++vi)
+                    std::copy_n(&from[static_cast<size_t>(am.vertexArray[vi].xref) * 3], 3, &m.delta[vi * 3]);
+            }
             origUvByMesh[k].resize(am.vertexCount);
 
             std::vector<uint8_t> gpuVerts(static_cast<size_t>(am.vertexCount) * rd.layout.getStride());
@@ -2444,32 +3874,39 @@ bool bake_model_atlas(ModelPreview& model, uint32_t resolution, const std::set<u
                 gv.u = au; gv.v = av2;
                 out.vertices[vi] = gv;
 
-                // GPU raster vertex, same layout as the representative draw:
+                // GPU raster vertex, in the mesh's own layout:
                 // POSITION <- new atlas UV in clip space (so this texel is
                 // exactly where the rasterizer lands it); every other
                 // attribute <- the ORIGINAL vertex, so the real shader still
                 // samples the source trim sheet/normal map correctly.
                 const float posClip[4] = {au * 2.0f - 1.0f, -(av2 * 2.0f - 1.0f), 0.5f, 1.0f};
                 packAttr(gpuVerts.data(), vi, bgfx::Attrib::Position, rd.layout, posClip);
-                const float nrm[4] = {gv.nx, gv.ny, gv.nz, 0};
-                packAttr(gpuVerts.data(), vi, bgfx::Attrib::Normal, rd.layout, nrm);
-                const float tan[4] = {gv.tx, gv.ty, gv.tz, 0};
-                packAttr(gpuVerts.data(), vi, bgfx::Attrib::Tangent, rd.layout, tan);
-                const float bit[4] = {gv.bx, gv.by, gv.bz, 0};
-                packAttr(gpuVerts.data(), vi, bgfx::Attrib::Bitangent, rd.layout, bit);
+                auto packDir = [&](bgfx::Attrib::Enum attr, float x, float y, float z) {
+                    auto byte = [](float c) { return std::clamp(c * 0.5f + 0.5f, 0.0f, 1.0f); };
+                    const float raw[4] = {x, y, z, 0}, packed[4] = {byte(z), byte(y), byte(x), 0};
+                    packAttr(gpuVerts.data(), vi, attr, rd.layout, rd.packedFrame ? packed : raw);
+                };
+                packDir(bgfx::Attrib::Normal, gv.nx, gv.ny, gv.nz);
+                packDir(bgfx::Attrib::Tangent, gv.tx, gv.ty, gv.tz);
+                packDir(bgfx::Attrib::Bitangent, gv.bx, gv.by, gv.bz);
                 const float uv0[4] = {origU, origV, 0, 0};
                 packAttr(gpuVerts.data(), vi, kTexCoordAttribs[0], rd.layout, uv0);
                 for (int c = 1; c < 8; ++c) {
                     const float uvc[4] = {gv.uv1[c - 1][0], gv.uv1[c - 1][1], 0, 0};
                     packAttr(gpuVerts.data(), vi, kTexCoordAttribs[c], rd.layout, uvc);
                 }
-                const float wgt[4] = {gv.bwt[0], gv.bwt[1], gv.bwt[2], gv.bwt[3]};
+                // The vertex colour, B, G, R, A as the file stores it: the bytes the live view uploads.
+                const float bgra[4] = {gv.col[2] / 255.0f, gv.col[1] / 255.0f, gv.col[0] / 255.0f, gv.col[3] / 255.0f};
+                packAttr(gpuVerts.data(), vi, bgfx::Attrib::Color0, rd.layout, bgra);
+                // All on one bone: every bone holds the same matrix here, and the file's weights do
+                // not always add up to 1, which would move this point in the atlas (347384).
+                const float wgt[4] = {1, 0, 0, 0};
                 packAttr(gpuVerts.data(), vi, bgfx::Attrib::Weight, rd.layout, wgt);
                 // NOT gv.bidx: those are skeleton-wide bone indices (model_types.h),
                 // already remapped away from the small per-geoset boneBindings slot
                 // index the live shader's grbones palette is actually sized for --
                 // that slot mapping doesn't survive into ModelPreview. Since grbones
-                // is forced to an all-identity palette above regardless (bake at bind
+                // holds the same matrix in every slot (bake at bind
                 // pose), which slot each component reads doesn't affect the result as
                 // long as it's in bounds -- slot 0 always is (cap = max(1, u.num)),
                 // where gv.bidx could exceed a large skeleton's real palette size and
@@ -2483,64 +3920,153 @@ bool bake_model_atlas(ModelPreview& model, uint32_t resolution, const std::set<u
             bgfx::VertexBufferHandle vb = bgfx::createVertexBuffer(vmem, rd.layout);
             if (!bgfx::isValid(vb)) continue;
             scratchVb.push_back(vb);
+            std::array<std::vector<uint32_t>, 6> facing; // triangles by the axis they face: +x, -x, +y, ...
+            for (uint32_t t = 0; t + 2 < am.indexCount; t += 3) {
+                float n[3] = {0, 0, 0};
+                for (uint32_t c = 0; c < 3; ++c) {
+                    const GVertex& v = newMeshes[k].vertices[am.indexArray[t + c]];
+                    n[0] += v.nx; n[1] += v.ny; n[2] += v.nz;
+                }
+                size_t axis = 0;
+                for (size_t i = 1; i < 3; ++i) if (std::fabs(n[i]) > std::fabs(n[axis])) axis = i;
+                auto& side = facing[axis * 2 + (n[axis] < 0.0f)];
+                side.insert(side.end(), am.indexArray + t, am.indexArray + t + 3);
+            }
+            std::vector<uint32_t> bySide;
+            for (const auto& side : facing) bySide.insert(bySide.end(), side.begin(), side.end());
             const bgfx::Memory* imem =
-                bgfx::copy(am.indexArray, static_cast<uint32_t>(am.indexCount * sizeof(uint32_t)));
+                bgfx::copy(bySide.data(), static_cast<uint32_t>(bySide.size() * sizeof(uint32_t)));
             bgfx::IndexBufferHandle ib = bgfx::createIndexBuffer(imem, BGFX_BUFFER_INDEX32);
             if (!bgfx::isValid(ib)) continue;
             scratchIb.push_back(ib);
-
-            // Identity palette + material uniforms/textures: same convention
-            // as bake_model_textures (bake at bind pose; texturing is
-            // pose-independent).
-            auto setAll = [&](const std::vector<BgfxBlobUniform>& list) {
-                for (const auto& u : list) {
-                    if (u.isSampler()) continue;
-                    bgfx::UniformHandle uh = uniformFor(u);
-                    if (!bgfx::isValid(uh)) continue;
-                    if (u.name == "ViewProjection" || u.name == "World" || u.name == "WorldView" ||
-                        u.name == "View") {
-                        bgfx::setUniform(uh, identity);
-                        continue;
-                    }
-                    if (u.name == "grbones") {
-                        const uint16_t cap = std::max<uint8_t>(1, u.num);
-                        static std::vector<float> palette;
-                        palette.assign(static_cast<size_t>(cap) * 16, 0.0f);
-                        for (uint16_t s = 0; s < cap; ++s) std::memcpy(palette.data() + s * 16, identity, 64);
-                        bgfx::setUniform(uh, palette.data(), cap);
-                        continue;
-                    }
-                    if (u.name == "CameraPosition") { bgfx::setUniform(uh, camPos); continue; }
-                    if (u.name == "Time") { bgfx::setUniform(uh, timeVal); continue; }
-                    setUniformValue(uh, u, rd.matConsts);
-                }
-            };
-            setAll(rd.vsU);
-            setAll(rd.psU);
-            for (size_t i = 0; i < rd.textures.size(); ++i) {
-                const uint8_t slot = rd.textures[i].first;
-                for (const auto& u : rd.psU) {
-                    if (!u.isSampler() || u.regIndex != slot) continue;
-                    if (const bgfx::UniformHandle sh = uniformFor(u); bgfx::isValid(sh))
-                        bgfx::setTexture(slot, sh, rd.textures[i].second);
-                    break;
-                }
-            }
-
-            bgfx::setVertexBuffer(0, vb);
-            bgfx::setIndexBuffer(ib, 0, am.indexCount);
-            const uint64_t bakeState =
-                (g.forceTwoSided ? rd.stateTwoSided : rd.state) &
-                ~(BGFX_STATE_WRITE_Z | BGFX_STATE_DEPTH_TEST_MASK | BGFX_STATE_CULL_MASK);
-            bgfx::setState(bakeState);
-            bgfx::submit(kBakeView, rd.program, 0, BGFX_DISCARD_ALL);
+            Piece& piece = pieces.emplace_back(Piece{&rd, vb, ib, {}});
+            for (size_t axis = 0; axis < facing.size(); ++axis)
+                piece.count[axis] = static_cast<uint32_t>(facing[axis].size());
         }
 
-        bgfx::blit(kBakeBlitView, blitTex, 0, 0, rt);
+        auto drawPiece = [&](const Piece& piece, BakeShot shot) {
+            const Draw& rd = *piece.draw;
+            // Rest-pose palette + material uniforms/textures: same convention
+            // as bake_model_textures (bake at bind pose; texturing is
+            // pose-independent).
+            const float screenDims[4] = {1.0f / float(w), 1.0f / float(h), float(w), float(h)};
+            std::vector<const Draw*> passes{&rd};
+            for (const Draw& d : g.draws)
+                if (d.passIndex > 0 && d.meshIndex == rd.meshIndex && d.materialIndex == matIdx) passes.push_back(&d);
+            for (const Draw* pass : passes) {
+                uint32_t first = 0;
+                for (size_t axis = 0; axis < piece.count.size(); ++axis) {
+                    const uint32_t count = piece.count[axis];
+                    if (!count) continue;
+                    float camPos[4];
+                    camFrom(axis, camPos);
+                    auto setAll = [&](const std::vector<BgfxBlobUniform>& list) {
+                        for (const auto& u : list) {
+                            if (u.isSampler()) continue;
+                            bgfx::UniformHandle uh = uniformFor(u);
+                            if (!bgfx::isValid(uh)) continue;
+                            // As the live view: zero blacked out every shader that fades near the
+                            // scene behind it.
+                            if (u.name == "ScreenDims") { bgfx::setUniform(uh, screenDims); continue; }
+                            if (u.name == "ViewProjection") { bgfx::setUniform(uh, viewProjT); continue; }
+                            if (u.name == "World" || u.name == "WorldView") { bgfx::setUniform(uh, worldT); continue; }
+                            if (u.name == "View") { bgfx::setUniform(uh, identity); continue; }
+                            if (u.name == "grbones") {
+                                const uint16_t cap = std::max<uint8_t>(1, u.num);
+                                static std::vector<float> palette;
+                                palette.assign(static_cast<size_t>(cap) * 16, 0.0f);
+                                for (uint16_t s = 0; s < cap; ++s) std::memcpy(palette.data() + s * 16, worldT, 64);
+                                bgfx::setUniform(uh, palette.data(), cap);
+                                continue;
+                            }
+                            if (u.name == "CameraPosition") { bgfx::setUniform(uh, camPos); continue; }
+                            if (u.name == "Time") { bgfx::setUniform(uh, timeVal); continue; }
+                            // An opaque shader writes it as alpha: not 0, so that what it drew
+                            // black is told from what it discarded.
+                            if (u.name == "StencilId" && !mat->isEffect) { bgfx::setUniform(uh, drawnId); continue; }
+                            if (const auto v = bakeShotValue(shot, *pass, u.name)) { bgfx::setUniform(uh, v->v); continue; }
+                            setUniformValue(uh, u, pass->matConsts);
+                        }
+                    };
+                    setAll(pass->vsU);
+                    setAll(pass->psU);
+                    for (size_t i = 0; i < pass->textures.size(); ++i) {
+                        const uint8_t slot = pass->textures[i].first;
+                        for (const auto& u : pass->psU) {
+                            if (!u.isSampler() || u.regIndex != slot) continue;
+                            bgfx::TextureHandle tex = pass->textures[i].second;
+                            if (shot != BakeShot::Game && tex.idx == g.texCube.idx)
+                                tex = shot == BakeShot::Mirror ? cubeWhite : cubeBlack;
+                            if (const bgfx::UniformHandle sh = uniformFor(u); bgfx::isValid(sh))
+                                bgfx::setTexture(slot, sh, tex);
+                            break;
+                        }
+                    }
+
+                    bgfx::setVertexBuffer(0, piece.vb);
+                    bgfx::setIndexBuffer(piece.ib, first, count);
+                    first += count;
+                    // Blending off: the texture takes the shader's own colour and alpha, and whoever
+                    // draws the export blends them. Blended here, over the black clear and with the
+                    // alpha the material does not write to the screen, glass and glow came out dark
+                    // and opaque. A later pass does blend, over the first one.
+                    uint64_t bakeState =
+                        (g.forceTwoSided ? pass->stateTwoSided : pass->state) &
+                        ~(BGFX_STATE_WRITE_Z | BGFX_STATE_DEPTH_TEST_MASK | BGFX_STATE_CULL_MASK);
+                    if (pass == &rd)
+                        bakeState = (bakeState & ~(BGFX_STATE_BLEND_MASK | BGFX_STATE_BLEND_EQUATION_MASK)) | BGFX_STATE_WRITE_A;
+                    bgfx::setState(bakeState);
+                    bgfx::submit(kBakeView, pass->program, 0, BGFX_DISCARD_ALL);
+                }
+            }
+        };
+
+        bool arrived = true; // every render came back
+        auto render = [&](BakeShot shot, void* out) {
+            for (const Piece& piece : pieces) drawPiece(piece, shot);
+            bgfx::blit(kBakeBlitView, blitTex, 0, 0, rt);
+            const uint32_t readyFrame = bgfx::readTexture(blitTex, out);
+            uint32_t frameNum = bgfx::frame();
+            for (int guard = 0; frameNum < readyFrame && guard < 8; ++guard) frameNum = bgfx::frame();
+            arrived &= frameNum >= readyFrame;
+        };
         std::vector<uint8_t> cpuBuf(static_cast<size_t>(w) * h * 4);
-        uint32_t readyFrame = bgfx::readTexture(blitTex, cpuBuf.data());
-        uint32_t frameNum = bgfx::frame();
-        for (int guard = 0; frameNum < readyFrame && guard < 8; ++guard) frameNum = bgfx::frame();
+        std::vector<std::vector<uint16_t>> px; // the renders, when there are several
+        std::vector<uint8_t> glowBuf; // BakeLight::None: what glows, or empty
+        if (!halves) {
+            render(shots[0], cpuBuf.data());
+        } else {
+            px.assign(shots.size(), std::vector<uint16_t>(cpuBuf.size()));
+            for (size_t s = 0; s < shots.size(); ++s) render(shots[s], px[s].data());
+            auto byte = [](float v) { return static_cast<uint8_t>(v > 0.0f ? std::min(v, 1.0f) * 255.0f + 0.5f : 0.0f); };
+            // A metal colours its reflection, a coat's stays white.
+            auto mirrorAt = [&](size_t p) { return px.size() > 2 ? bx::halfToFloat(px[2][p]) - bx::halfToFloat(px[1][p]) : 0.0f; };
+            float mirrored = 0.0f, coloured = 0.0f;
+            for (size_t p = 0; px.size() > 2 && p < cpuBuf.size(); p += 4) {
+                const float c[3] = {mirrorAt(p), mirrorAt(p + 1), mirrorAt(p + 2)};
+                mirrored += std::max({c[0], c[1], c[2]});
+                coloured += std::max({c[0], c[1], c[2]}) - std::min({c[0], c[1], c[2]});
+            }
+            const bool metal = coloured > 0.02f * mirrored;
+            glowBuf.resize(cpuBuf.size());
+            bool glows = false;
+            for (size_t p = 0; p < cpuBuf.size(); ++p) {
+                const float flat = bx::halfToFloat(px[0][p]), dark = bx::halfToFloat(px[1][p]);
+                if (p % 4 == 3) {
+                    cpuBuf[p] = byte(flat);
+                    glowBuf[p] = 255;
+                    glows |= std::max({glowBuf[p - 1], glowBuf[p - 2], glowBuf[p - 3]}) >= 16;
+                    continue;
+                }
+                // The shader's colour * (1 - k) + reflection * k. A white coat gives k: undone,
+                // up to a near-full mirror. A metal gives 2 * its metal colour * k (AMAT 3423592), and
+                // that colour is its own: it stays.
+                const float mirror = std::max(mirrorAt(p), 0.0f);
+                cpuBuf[p] = byte(metal ? flat - dark + mirror * 0.5f : (flat - dark) / (1.0f - std::min(mirror, 0.8f)));
+                glowBuf[p] = byte(dark);
+            }
+            if (!glows) glowBuf.clear(); // however few: two eyes are 400 texels
+        }
 
         for (bgfx::VertexBufferHandle vb : scratchVb) bgfx::destroy(vb);
         for (bgfx::IndexBufferHandle ib : scratchIb) bgfx::destroy(ib);
@@ -2548,6 +4074,50 @@ bool bake_model_atlas(ModelPreview& model, uint32_t resolution, const std::set<u
         bgfx::destroy(rt);
         bgfx::destroy(blitTex);
         xatlas::Destroy(atlas);
+        if (!arrived) { // the material keeps its own textures
+            // bgfx may still write to these.
+            static std::vector<std::vector<uint8_t>> late;
+            static std::vector<std::vector<uint16_t>> lateHalves;
+            late.push_back(std::move(cpuBuf));
+            for (auto& shot : px) lateHalves.push_back(std::move(shot));
+            continue;
+        }
+
+        // The render covers a texel only when a triangle holds its centre, and the preview or
+        // an importer blends in the texels next to a chart: spread the charts' colour over
+        // the padding, else every chart edge shows dark specks. So too over what a cutout
+        // discards (left as cleared): its alpha comes from the diffuse below, and a soft edge
+        // would show the black. What a blended material discards stays clear.
+        std::vector<uint8_t> hole(static_cast<size_t>(w) * h, 0); // a cutout's shader discards it
+        size_t insideCount = 0, discardedCount = 0;
+        {
+            ModelTextureCPU blank;
+            blank.width = blank.height = 1;
+            blank.rgba.assign(4, 0);
+            std::vector<uint8_t> unused(cpuBuf.size()), covered(static_cast<size_t>(w) * h, 0);
+            for (size_t k = 0; k < meshIdxs.size(); ++k) {
+                std::vector<std::array<float, 2>> dstUv(newMeshes[k].vertices.size());
+                for (size_t i = 0; i < dstUv.size(); ++i)
+                    dstUv[i] = {newMeshes[k].vertices[i].u, newMeshes[k].vertices[i].v};
+                atlas_bake::raster_uv_transfer(blank, dstUv, dstUv, newMeshes[k].indices.data(),
+                                               static_cast<uint32_t>(newMeshes[k].indices.size()), unused, covered, w, h);
+            }
+            for (size_t t = 0; t < covered.size(); ++t) {
+                const uint8_t* px = &cpuBuf[t * 4];
+                // 255: the texel's centre is inside a triangle, as the render counts it.
+                const bool inside = covered[t] == 255, drawn = px[0] || px[1] || px[2] || px[3];
+                covered[t] = inside && (mat->isEffect || drawn);
+                hole[t] = inside && !drawn && !mat->isEffect && mat->shaderDiscards;
+                insideCount += inside;
+                discardedCount += hole[t];
+            }
+            if (!glowBuf.empty()) {
+                std::vector<uint8_t> glowCovered = covered;
+                atlas_bake::dilate(glowBuf, glowCovered, w, h, 4);
+            }
+            atlas_bake::dilate(cpuBuf, covered, w, h, 4);
+            for (size_t t = 0; t < hole.size(); ++t) hole[t] |= !covered[t]; // the padding beside a hole
+        }
 
         // Alpha channel. Three different cases, because a flat 255 here silently
         // killed every particle/glass/foliage effect material's transparency
@@ -2566,7 +4136,16 @@ bool bake_model_atlas(ModelPreview& model, uint32_t resolution, const std::set<u
         //  - no original diffuse to fall back to: leave it opaque.
         bool bakedHasCutout = false;
         if (mat->isEffect) {
-            // keep the GPU-rendered alpha as-is
+            // Keep the GPU-rendered alpha, except where the blend never reads it (added
+            // light: ONE, ONE or INV_SRC_COLOR). There the brightest channel stands for it:
+            // black adds nothing, so it is clear.
+            const uint64_t dst = (dit->second->state >> (BGFX_STATE_BLEND_SHIFT + 4)) & 0xf;
+            const uint64_t src = (dit->second->state >> BGFX_STATE_BLEND_SHIFT) & 0xf;
+            constexpr uint64_t kOne = BGFX_STATE_BLEND_ONE >> BGFX_STATE_BLEND_SHIFT;
+            constexpr uint64_t kInvSrcColor = BGFX_STATE_BLEND_INV_SRC_COLOR >> BGFX_STATE_BLEND_SHIFT;
+            if (src == kOne && (dst == kOne || dst == kInvSrcColor))
+                for (size_t p = 0; p + 3 < cpuBuf.size(); p += 4)
+                    cpuBuf[p + 3] = std::max({cpuBuf[p], cpuBuf[p + 1], cpuBuf[p + 2]});
         } else if (mat->diffuseTex >= 0 && mat->diffuseTex < static_cast<int>(model.textures.size())) {
             const ModelTextureCPU& srcDiffuse = model.textures[static_cast<size_t>(mat->diffuseTex)];
             std::vector<uint8_t> alphaDst(static_cast<size_t>(w) * h * 4, 0);
@@ -2607,6 +4186,13 @@ bool bake_model_atlas(ModelPreview& model, uint32_t resolution, const std::set<u
                 double frac = static_cast<double>(below) / static_cast<double>(total);
                 bakedHasCutout = frac > 0.005 && frac < 0.95;
             }
+            // The shader can cut more than the diffuse's alpha says: by a mask, or a leaf card
+            // seen edge-on (2599148 baked black sheets between its leaves).
+            if (discardedCount * 200 > insideCount) {
+                for (size_t t = 0; t < hole.size(); ++t)
+                    if (hole[t]) cpuBuf[t * 4 + 3] = 0;
+                bakedHasCutout = true;
+            }
         } else {
             for (size_t p = 3; p < cpuBuf.size(); p += 4) cpuBuf[p] = 255;
         }
@@ -2628,6 +4214,21 @@ bool bake_model_atlas(ModelPreview& model, uint32_t resolution, const std::set<u
         int newTexIdx = static_cast<int>(model.textures.size());
         model.textures.push_back(std::move(newTex));
         mat->diffuseTex = newTexIdx;
+        // The shader has worked its colour constant or fade into the picture: not once more. Heat
+        // haze keeps its alpha 0: its picture is only the stand-in for the scene behind it.
+        const bool haze = mat->sceneDistortion && mat->tint[3] == 0.0f;
+        std::fill_n(mat->tint, 4, 1.0f);
+        if (haze) mat->tint[3] = 0.0f;
+        if (!glowBuf.empty()) {
+            ModelTextureCPU glow;
+            glow.fileId = 0x20000000u | matIdx; // a bit of its own, as the diffuse and the normal map have
+            glow.width = w;
+            glow.height = h;
+            glow.channels = "RGBA";
+            glow.rgba = std::move(glowBuf);
+            mat->emissiveTex = static_cast<int>(model.textures.size());
+            model.textures.push_back(std::move(glow));
+        }
         // Both new textures below are indexed by the new atlas UV, which
         // exports as the mesh's ordinary u/v -> TEXCOORD_0 (mesh_export.cpp) --
         // never whatever non-zero channel the ORIGINAL diffuse/normal used
@@ -2701,8 +4302,119 @@ bool bake_model_atlas(ModelPreview& model, uint32_t resolution, const std::set<u
         bakedAny = true;
     }
 
+    if (bgfx::isValid(cubeBlack)) bgfx::destroy(cubeBlack);
+    if (bgfx::isValid(cubeWhite)) bgfx::destroy(cubeWhite);
+
+    // The textures only baked materials used: without pixels the exporter leaves them out.
+    const std::set<int> usedNow = texturesInUse();
+    for (const int t : usedBefore) {
+        if (t < 0 || t >= static_cast<int>(model.textures.size()) || usedNow.count(t)) continue;
+        model.textures[static_cast<size_t>(t)].rgba = {};
+    }
     return bakedAny;
 }
+
+// ============================================================================
+// Views (create_view): `g` always holds the current surface's state. The others'
+// rest in their View, the main one's in g_main, and a ViewScope swaps them. A swap
+// moves the containers, so what points into them (Part, poseBones) stays valid.
+// ============================================================================
+struct View {
+    State state;
+};
+
+namespace {
+
+State g_main;               // the main surface's state while another is current
+View* g_current = nullptr;  // null: the main surface
+std::vector<View*> g_views;
+
+void make_current(View* view) {
+    if (view == g_current) return;
+    std::swap(g, g_current ? g_current->state : g_main);   // the outgoing one's to its store
+    std::swap(g, view ? view->state : g_main);             // the incoming one's out of its own
+    g_current = view;
+}
+
+/// Frees what the current create_view() surface holds on the device.
+void release_view() {
+    if (!g.inited) return;
+    destroyDraws();
+    g.effects.shutdown();
+    destroySceneTarget();
+    dropWindow();
+    // The device's, shared with the main surface.
+    g.texWhite = g.texCube = g.texLightBuf = g.texFarDepth = BGFX_INVALID_HANDLE;
+    g.inited = false;
+}
+
+/// Before the device goes: every surface still open lets go of it, and draws nothing after.
+void drop_views() {
+    for (View* v : g_views) {
+        ViewScope scope(v);
+        release_view();
+    }
+}
+
+} // namespace
+
+View* create_view(HWND window, std::string& error) {
+    ViewScope main_scope(nullptr);
+    if (!g.inited || !window) {
+        error = g.inited ? "no window" : "bgfx is not initialised";
+        return nullptr;
+    }
+    bgfx::ViewId id = kFirstViewId;
+    while (std::any_of(g_views.begin(), g_views.end(), [&](const View* v) { return v->state.viewId == id; })) ++id;
+    if (id >= kFirstViewId + kMaxViews) {
+        error = "too many Game 1:1 views";
+        return nullptr;
+    }
+    auto* v = new View;
+    State& s = v->state;
+    RECT rc{};
+    GetClientRect(window, &rc);
+    s.hwnd = window;
+    s.width = std::max<int>(16, rc.right - rc.left);
+    s.height = std::max<int>(16, rc.bottom - rc.top);
+    s.viewId = id;
+    s.texWhite = g.texWhite;
+    s.texCube = g.texCube;
+    s.texLightBuf = g.texLightBuf;
+    s.texFarDepth = g.texFarDepth;
+    s.pinnedTime = g.pinnedTime;
+    s.inited = true;
+    s.status = "bgfx ready";
+    g_views.push_back(v);
+    ViewScope scope(v);
+    bx::mtxIdentity(g.rot);
+    bx::mtxIdentity(g.startRot);
+    buildBase();
+    buildWorld();
+    return v;
+}
+
+void destroy_view(View* view) {
+    if (!view) return;
+    if (g_current == view) make_current(nullptr);
+    {
+        ViewScope scope(view);
+        release_view();
+    }
+    std::erase(g_views, view);
+    delete view;
+}
+
+ViewScope::ViewScope(View* view) : previous_(g_current), switched_(view != g_current) {
+    if (switched_) make_current(view);
+}
+
+ViewScope::~ViewScope() {
+    if (switched_) make_current(previous_);
+}
+
+View* current_view() { return g_current; }
+int view_count() { return (int)g_views.size(); }
 
 } // namespace castlemist::gw2bgfxview
 

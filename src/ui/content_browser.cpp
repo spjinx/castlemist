@@ -4,6 +4,8 @@
 #include "detail/app_state.h"
 
 #include "castlemist/core/text.h"
+#include "castlemist/format/content_objects.h"
+#include "castlemist/render/gw2bgfx_view.h"
 
 #include <algorithm>
 #include <cwchar>
@@ -21,6 +23,7 @@ void render_content_sub() {
                             e.preview_pitch, e.preview_pixels.data(), e.preview_pixels.size());
     } else if (e.kind == PreviewKind::Model && e.model) {
         castlemist::render::set_model(*e.model);
+        home_main_view();
         castlemist::render::set_mode(castlemist::render::RenderMode::Full);
         castlemist::render::set_show_skeleton(false);
         castlemist::texpanel::set_model(g_app->hwnd_tex_info, e.model.get());
@@ -89,6 +92,13 @@ void refresh_content_names() {
     }
 }
 
+// "Game 1:1" lets go of the last asset: its model would otherwise stay loaded, and count as
+// playing, until that view paints again. The next paint loads what is on screen by then.
+void drop_content_game_model() {
+    g_app->bgfx_model_loaded = false;
+    castlemist::gw2bgfxview::clear_model();
+}
+
 // DETAIL: load one asset fileId and show it in the right-hand preview surface.
 void load_content_asset_fid(uint32_t fid) {
     castlemist::snd::unload();  // its sub-entry is replaced
@@ -98,6 +108,11 @@ void load_content_asset_fid(uint32_t fid) {
     g_app->content_sub = ExtractedEntry{};
     g_app->content_sub_loaded = false;
     g_app->content_sub_fid = fid;
+    // Another asset is on screen: "Game 1:1" reloads on its next paint, without the last
+    // entry's armor atlas and dyes (as apply_extracted_entry does for a model entry).
+    drop_content_game_model();
+    castlemist::gw2bgfxview::set_atlas_textures(nullptr, nullptr);
+    castlemist::gw2bgfxview::set_uniform_overrides({});
     uint32_t base = get_by_base_id(g_app->data_gw2, fid);
     if (base == 0 || base - 1 >= g_app->data_gw2.mft_data_list.size()) {
         SetWindowTextW(g_app->hwnd_text_preview, L"(referenced asset is not present in this dat build)");
@@ -110,9 +125,12 @@ void load_content_asset_fid(uint32_t fid) {
             SetWindowTextW(g_app->hwnd_text_preview, L"(failed to load this asset)");
         }
     }
+    g_app->game_view_error.clear();
+    update_game_view_state();
     relayout();
     InvalidateRect(g_app->hwnd_preview, nullptr, FALSE);
     InvalidateRect(g_app->hwnd_model, nullptr, FALSE);
+    if (g_app->hwnd_model_bgfx) InvalidateRect(g_app->hwnd_model_bgfx, nullptr, FALSE);
 }
 
 // MASTER: fill the type list -- one row per distinct content type in the cntc,
@@ -171,7 +189,10 @@ void on_content_master_select(int idx) {
         swprintf(naw, 24, L"%zu", objs[i].assets.size());
         // Id slug + the readable labels, so the row says what the object IS instead
         // of being a bare number. (The slug is the identity; labels are the context.)
+        // An object with no name of its own is a part of another one: show whose.
         std::wstring cn(objs[i].name.begin(), objs[i].name.end());
+        if (cn.empty() && !objs[i].owner_name.empty())
+            cn = L"part of " + std::wstring(objs[i].owner_name.begin(), objs[i].owner_name.end());
         std::string joined;
         for (const auto& l : objs[i].labels) {
             if (!joined.empty()) joined += ", ";
@@ -192,6 +213,7 @@ void on_content_master_select(int idx) {
     castlemist::snd::unload();  // its sub-entry is replaced
     castlemist::gfx::clear_texture();
     castlemist::render::clear_model();
+    drop_content_game_model();
     g_app->content_sub = ExtractedEntry{};
     g_app->content_sub_loaded = false;
     g_app->content_obj_sel = -1;
@@ -245,6 +267,7 @@ void on_content_child_select(int oi) {
         castlemist::snd::unload();  // its sub-entry is replaced
         castlemist::gfx::clear_texture();
         castlemist::render::clear_model();
+        drop_content_game_model();
         g_app->content_sub = ExtractedEntry{};
         g_app->content_sub_loaded = false;
         // No previewable asset, but the object is still identifiable -- show what it is.
@@ -259,6 +282,8 @@ void on_content_child_select(int oi) {
                  tn ? tn : "Type", objs[oi].type, objs[oi].id,
                  cn.empty() ? L"(none)" : cn.c_str());
         std::wstring info(buf);
+        if (cn.empty() && !objs[oi].owner_name.empty())
+            info += L"Part of   " + std::wstring(objs[oi].owner_name.begin(), objs[oi].owner_name.end()) + L"\r\n";
         if (!objs[oi].labels.empty()) {
             info += L"\r\nString fields (shared parameter / condition names):\r\n";
             for (const auto& l : objs[oi].labels) {
@@ -295,10 +320,8 @@ void on_content_asset_select() {
 struct ContentSortCtx { int list; int col; bool asc; };
 
 std::wstring content_type_label(uint32_t type) {
-    const char* tn = content_type_name(type);
-    wchar_t b[72];
-    if (tn) swprintf(b, 72, L"%hs", tn); else swprintf(b, 72, L"Type %u", type);
-    return b;
+    const std::string label = castlemist::cschema::content_type_label(type);
+    return std::wstring(label.begin(), label.end());   // ASCII
 }
 
 int CALLBACK content_lv_compare(LPARAM l1, LPARAM l2, LPARAM lpctx) {

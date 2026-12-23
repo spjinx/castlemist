@@ -2,6 +2,7 @@
 /// @brief Terrain geometry (docs/research/gw2-world-frame.md §3) and
 ///        materials (§4).
 
+#include "castlemist/world/terrain_blend.h"
 #include "castlemist/world/terrain.h"
 
 #include "castlemist/world/dat_read.h"
@@ -90,59 +91,6 @@ TerrainLayout terrain_layout(uint32_t dimX, uint32_t dimY, uint32_t vertsPerChun
     return l;
 }
 
-namespace {
-
-/// A tileFlagArray word whose bits read as a float of magnitude 2^-15 .. 2^9 (exponent byte 0x70-0x88).
-/// The uniform code words 0, 0x55555555, 0xAAAAAAAA and 0xFFFFFFFF are outside that range. Diagnostics only
-/// (TerrainHoleStats::floatTilesFlagged): a word can read as both (0xBFAAAAAA is sixteen hole codes).
-bool tile_word_is_float(uint32_t w) {
-    const uint32_t e = (w >> 23) & 0xFFu;
-    return e >= 0x70u && e <= 0x88u;
-}
-
-/// Pieces (4-connected) and single-tile pieces of a seg x seg hole mask.
-void hole_pieces(const std::vector<uint8_t>& h, int seg, uint32_t& pieces, uint32_t& singles) {
-    pieces = singles = 0;
-    std::vector<uint8_t> seen(h.size(), 0);
-    std::vector<size_t> stack;
-    for (size_t s = 0; s < h.size(); ++s) {
-        if (!h[s] || seen[s]) continue;
-        seen[s] = 1;
-        stack.assign(1, s);
-        size_t size = 0;
-        while (!stack.empty()) {
-            const size_t q = stack.back();
-            stack.pop_back();
-            ++size;
-            const int qi = int(q % size_t(seg)), qj = int(q / size_t(seg));
-            const int di[4] = {1, -1, 0, 0}, dj[4] = {0, 0, 1, -1};
-            for (int d = 0; d < 4; ++d) {
-                const int a = qi + di[d], b = qj + dj[d];
-                if (a < 0 || b < 0 || a >= seg || b >= seg) continue;
-                const size_t r = size_t(b) * size_t(seg) + size_t(a);
-                if (h[r] && !seen[r]) { seen[r] = 1; stack.push_back(r); }
-            }
-        }
-        ++pieces;
-        if (size == 1) ++singles;
-    }
-}
-
-/// A flagged chunk's rule mask is read as noise, not holes, when it falls into at least this many pieces with
-/// at least this many single tiles (rg1 R13, 2026-12-04, measured per flagged chunk with tests/test_world_dat.cpp
-/// world_dat.terrain_holes_per_map's numbers): genuine masks -- Comosus 3718508 (6 chunks), Lion's Arch 191000
-/// (11 with holes), Janthir 3415804 (2) -- have at most 10 pieces and 3 single tiles; every one of Spirit Vale
-/// 1151420's 122 flagged chunks has at least 37 pieces and 12 single tiles, float words (59-94 %) or not (the
-/// eight chunks at rows 21-24 have none), surfaces assigned or not. An INFERENCE from those four maps, not a
-/// rule the client is known to apply.
-constexpr uint32_t kHoleNoisePieces = 16, kHoleNoiseSingles = 8;
-
-bool hole_mask_is_noise(uint32_t pieces, uint32_t singles) {
-    return pieces >= kHoleNoisePieces && singles >= kHoleNoiseSingles;
-}
-
-} // namespace
-
 Terrain build_terrain(const castlemist::model::Extractor::MapTerrain& t, std::vector<std::string>& warnings) {
     Terrain out;
     // §2: the terrain is placed by parm.rect, which is also the map's bounds;
@@ -172,46 +120,40 @@ Terrain build_terrain(const castlemist::model::Extractor::MapTerrain& t, std::ve
     out.chunksY = l.chunksY;
     out.chunks.reserve((size_t)l.chunksX * l.chunksY);
     const int S = l.stored, n = l.segments + 1;
-    // WP07: the hole inputs' diagnostics. The rule (below) is UNPROVEN (gw2-terrain-to-unity.md §1.6); when it
-    // cannot run, say why instead of staying silent.
+    // Holes (2026-12-21; docs/research/gw2-terrain-to-unity.md §1.6). Read from the client: a chunk whose
+    // chunkFlags has bit 2 is never queued for drawing (TrnUpdate.cpp), and one with bit 4 gets no terrain
+    // collider (CoScene.cpp builds one heightfield per chunk, skipping `flags & 4`). Both are whole chunks:
+    // the 2-bit tile codes only pick the tile's surface (footsteps), nothing reads them as holes. So a chunk
+    // with either bit is all holes. Without one chunkFlags per chunk nothing is cut, and the map says why.
     TerrainHoleStats& hs = out.holeStats;
     const size_t chunkCount = (size_t)l.chunksX * l.chunksY;
-    const bool holeGridOk = (size_t)t.dimX * t.dimY / 16 == t.tileFlags.size() && (int)t.dimX == l.chunksX * l.segments;
-    hs.gridOk = holeGridOk;
+    const bool tileGridOk = (size_t)t.dimX * t.dimY / 16 == t.tileFlags.size() && (int)t.dimX == l.chunksX * l.segments;
+    hs.gridOk = tileGridOk;
     if (t.chunkFlags.size() == chunkCount) out.chunkFlags = t.chunkFlags;
     {
         std::map<uint32_t, uint32_t> hist;
         for (uint32_t f : t.chunkFlags) ++hist[f];
         hs.chunkFlags.assign(hist.begin(), hist.end());
     }
-    if (t.tileFlags.empty()) hs.why = "trn has no tileFlagArray";
-    else if (t.chunkFlags.empty()) hs.why = "trn chunkArray has no chunkFlags";
-    else if (!holeGridOk)
-        hs.why = "tileFlagArray holds " + std::to_string(t.tileFlags.size()) + " dwords, dims " + std::to_string(t.dimX) +
-                 "x" + std::to_string(t.dimY) + " need " + std::to_string((size_t)t.dimX * t.dimY / 16) +
-                 " and chunks x segments " + std::to_string(l.chunksX * l.segments);
+    if (t.chunkFlags.empty()) hs.why = "trn chunkArray has no chunkFlags";
     else if (t.chunkFlags.size() != chunkCount)
         hs.why = std::to_string(t.chunkFlags.size()) + " chunkFlags for " + std::to_string(chunkCount) + " chunks";
-    // A map with neither array has no hole data to read (recorded in `why`, not warned); one that has them
-    // but whose sizes do not fit the grid is named.
-    if (!hs.why.empty() && (!t.tileFlags.empty() || !t.chunkFlags.empty()))
-        warnings.push_back("terrain: hole tiles not read (" + hs.why + "); no terrain holes are cut");
-    if (holeGridOk) {
+    // A map with no chunkFlags has no hole data to read (recorded in `why`, not warned); a count that does
+    // not fit the grid is named.
+    if (!hs.why.empty() && !t.chunkFlags.empty())
+        warnings.push_back("terrain: hole chunks not read (" + hs.why + "); no terrain holes are cut");
+    hs.read = hs.why.empty();
+    if (tileGridOk) {   // the surface codes, counted for the manifest (diagnostics; they cut nothing)
         const size_t tiles = (size_t)t.dimX * t.dimY;
         const uint32_t seg = (uint32_t)l.segments;
         for (size_t k = 0; k < tiles && (k >> 4) < t.tileFlags.size(); ++k) {
-            const uint32_t word = t.tileFlags[k >> 4];
-            const uint32_t code = (word >> ((k & 15) * 2)) & 3u;
+            const uint32_t code = (t.tileFlags[k >> 4] >> ((k & 15) * 2)) & 3u;
             ++hs.tileCodes[code];
             const size_t x = k % t.dimX, y = k / t.dimX;
             const size_t ci = (y / seg) * (size_t)l.chunksX + x / seg;
-            if (ci < t.chunkFlags.size() && (t.chunkFlags[ci] & 6u) != 0) {
-                ++hs.tileCodesFlagged[code];
-                if (tile_word_is_float(word)) ++hs.floatTilesFlagged;
-            }
+            if (ci < t.chunkFlags.size() && (t.chunkFlags[ci] & kTerrainChunkCut) != 0) ++hs.tileCodesFlagged[code];
         }
     }
-    hs.read = hs.why.empty();
     for (int cy = 0; cy < l.chunksY; ++cy) {
         for (int cx = 0; cx < l.chunksX; ++cx) {
             TerrainChunk ch;
@@ -232,36 +174,24 @@ Terrain build_terrain(const castlemist::model::Extractor::MapTerrain& t, std::ve
             const float* blk = &t.heights[((size_t)cy * l.chunksX + cx) * (size_t)S * S];
             for (int j = 0; j < n; ++j)
                 for (int i = 0; i < n; ++i) ch.heights[(size_t)j * n + i] = blk[(size_t)(j + 1) * S + (i + 1)];
-            // Holes (2026-11-10; TerrainChunk::holes): tile code 2 or 3 (bit 2 of the code) in a chunk flagged 2 or 4.
+            // Holes: the whole chunk, when the client neither draws nor collides it (see above).
             const size_t ci = (size_t)cy * l.chunksX + cx;
-            const int seg = n - 1;
-            const bool flagged = ci < t.chunkFlags.size() && (t.chunkFlags[ci] & 6u) != 0;
-            const bool gridOk = holeGridOk && seg == l.segments;
-            if (flagged && gridOk && hs.read) {
-                std::vector<uint8_t> holes((size_t)seg * seg, 0);
-                uint64_t count = 0;
-                for (int j = 0; j < seg; ++j)
-                    for (int i = 0; i < seg; ++i) {
-                        const size_t k = (size_t)(cy * seg + j) * t.dimX + (size_t)(cx * seg + i);
-                        if (((t.tileFlags[k >> 4] >> ((k & 15) * 2)) & 2u) != 0) { holes[(size_t)j * seg + i] = 1; ++count; }
-                    }
-                // Per chunk (R13-1): a mask scattered into many pieces and single tiles is noise, not openings
-                // (hole_mask_is_noise); it is left solid and counted. A coherent one is cut whatever its words
-                // read as (0xBFAAAAAA reads as a float and as sixteen hole codes).
-                uint32_t pieces = 0, singles = 0;
-                if (count) hole_pieces(holes, seg, pieces, singles);
-                if (count && hole_mask_is_noise(pieces, singles)) {
-                    ++hs.noiseChunks;
-                    hs.noiseTiles += count;
-                } else if (count) {
-                    ++hs.holeChunks;
-                    hs.holeTiles += count;
-                    ch.holes = std::move(holes);
-                }
+            const uint32_t cut = hs.read ? (t.chunkFlags[ci] & kTerrainChunkCut) : 0u;
+            if (cut && n > 1) {
+                const size_t tiles = (size_t)(n - 1) * (size_t)(n - 1);
+                ch.holes.assign(tiles, 1);
+                ++hs.holeChunks;
+                hs.holeTiles += tiles;
+                // Only one of the two bits: the client would draw the chunk without a collider, or collide it
+                // without drawing it. No map in the dat has one (gw2dat_cli terrain-census, 289 maps).
+                if (cut != kTerrainChunkCut) ++hs.oneBitChunks;
             }
             out.chunks.push_back(std::move(ch));
         }
     }
+    if (hs.oneBitChunks)
+        warnings.push_back("terrain: " + std::to_string(hs.oneBitChunks) + " chunk(s) have only one of the no-draw (2) and "
+                           "no-collision (4) flags; they are cut from both");
     return out;
 }
 
@@ -527,13 +457,20 @@ void resolve_terrain_materials(Terrain& t, const castlemist::model::Extractor::M
     std::set<std::string> dropped;   // tokens bound but not kept (§4.1)
     size_t droppedCount = 0;
     size_t solidPages = 0, withUvData = 0;   // for the UNPROVEN lines below (§4.2, §4.4)
+    size_t noTiling = 0;                     // chunks of a file version without one tiling byte per UV set
+    std::set<uint32_t> unknownShaders;       // terrain shaders whose UV sets were not read (terrain_shader_known)
     for (size_t i = 0; i < t.chunks.size(); ++i) {
         TerrainChunk& ch = t.chunks[i];
         const auto& c = m.chunks[i];
         TerrainMaterial mat;
         mat.materialFileId = c.materialFileId;
+        // §1.6 of the materials note: one tiling byte per UV set; set 1 (and 2) repeat that often per chunk.
         for (int k = 0; k < 3; ++k) mat.tiling[k] = c.tiling[k];
-        mat.uvScale = 0;   // §4.4: UNPROVEN
+        mat.tilingCount = c.tilingCount;
+        mat.uvScale = c.tilingCount >= 3 ? static_cast<float>(c.tiling[1]) : 0.0f;
+        mat.groundUvSet[0] = static_cast<uint8_t>(terrain_slot0_uv_set(c.materialFileId));
+        if (c.materialFileId && !terrain_shader_known(c.materialFileId)) unknownShaders.insert(c.materialFileId);
+        noTiling += c.tilingCount < 3;
         mat.hiResMaterialFileId = c.hiMaterialFileId;
         mat.hasUvData = c.hasUvData;
         if (c.hasUvData) {
@@ -612,10 +549,16 @@ void resolve_terrain_materials(Terrain& t, const castlemist::model::Extractor::M
 
     // What is kept but UNPROVEN, one aggregated line each (§4.1, §4.2, §4.4).
     const std::string n = std::to_string(t.chunks.size());
-    warnings.push_back("terrain materials: uvScale UNPROVEN on all " + n +
-                       " chunks; stored 0 (unknown), not T3D's hard-coded 8 (note §4.4)");
-    warnings.push_back("terrain materials: tiling bytes kept as stored on " + n +
-                       " chunks; their meaning is UNPROVEN (note §4.4)");
+    if (!unknownShaders.empty()) {
+        std::string ids;
+        for (uint32_t id : unknownShaders) ids += (ids.empty() ? "" : ", ") + std::to_string(id);
+        warnings.push_back("terrain materials: terrain shader " + ids + " is not one of the 27 whose UV sets were read; "
+                           "its first ground texture is taken to repeat like the others");
+    }
+    if (noTiling)
+        warnings.push_back("terrain materials: " + std::to_string(noTiling) +
+                           " chunks store no ground repeat per UV set (an old file version); drawn with " +
+                           std::to_string(static_cast<int>(kGroundRepeatsPerChunk)) + " repeats per chunk");
     warnings.push_back("terrain materials: materialFileId is loResMaterial on " + n +
                        " chunks; which of loResMaterial / hiResMaterial the game draws when is UNPROVEN (note §4.1)");
     if (solidPages)

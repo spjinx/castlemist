@@ -487,9 +487,10 @@ CM_TEST(shell_web, text_resources_get_their_kinds_language) {
     CHECK(shell::pak_text_lang(web::PakKind::JavaScript) == shell::TextLang::JavaScript);
     CHECK(shell::pak_text_lang(web::PakKind::Css) == shell::TextLang::Css);
     CHECK(shell::pak_text_lang(web::PakKind::Json) == shell::TextLang::Json);
-    CHECK(shell::pak_text_lang(web::PakKind::Html) == shell::TextLang::Markup);
-    CHECK(shell::pak_text_lang(web::PakKind::Xml) == shell::TextLang::Markup);
-    CHECK(shell::pak_text_lang(web::PakKind::Plain) == shell::TextLang::Plain);
+    CHECK(shell::pak_text_lang(web::PakKind::Html) == shell::TextLang::Html);
+    CHECK(shell::pak_text_lang(web::PakKind::Xml) == shell::TextLang::Xml);
+    CHECK(shell::pak_text_lang(web::PakKind::Plain) == shell::TextLang::Text);
+    CHECK(shell::pak_text_lang(web::PakKind::Font) == shell::TextLang::Plain);
 }
 
 CM_TEST(shell_web, a_windows_font_names_itself_and_draws_a_sheet) {

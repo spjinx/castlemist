@@ -7,6 +7,8 @@
 /// Writes a PNG of each into <dir> with tour.txt (what was opened and what the viewer
 /// listed), and closes the application. Driven from timers, as the other tours.
 ///
+/// The overview is photographed on each preview shape as well.
+///
 ///   CASTLEMIST_SHELL_TOUR_AMAT_FILE   file id of the AMAT entry (default 3816609, the
 ///                                     material of the owner's rustbrowser shots 12/13)
 
@@ -200,6 +202,23 @@ private:
                 log << "\n";
             }
             wide_shot("01-material-overview.png", done);
+        });
+        // ---- 1b. the preview's other shapes, and the narrowest pane ----
+        for (const auto& [shape, name] : {std::pair{cm::MaterialShape::Sphere, "01b-material-sphere.png"},
+                                          std::pair{cm::MaterialShape::Box, "01c-material-box.png"},
+                                          std::pair{cm::MaterialShape::Flat, "01d-material-flat.png"}})
+            steps.push_back([this, shape, name](auto done) {
+                app.material->set_shape(shape);
+                const cm::MaterialPicture& p = app.material->state()->picture;
+                log << "  " << name << ": " << (p.pixels.valid() ? p.label : p.note) << "\n";
+                wide_shot(name, done);
+            });
+        steps.push_back([this](auto done) {
+            app.material->set_shape(cm::MaterialShape::Sphere);
+            narrow_shot("01e-material-sphere-narrow.png", [this, done] {
+                app.material->set_shape(cm::MaterialShape::Model);
+                done();
+            });
         });
         // ---- 2. a vertex shader: the one the first effect draws variant 0 with ----
         steps.push_back([this](auto done) {

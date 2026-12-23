@@ -82,14 +82,19 @@ inline constexpr const char* kMetaBuildKind = "build_kind";  ///< "full" | "incr
 inline constexpr const char* kIndexSchemaVersion = "2";
 /// What process_entry() records for a payload. Bump when classification, chunk parsing
 /// or the row columns change meaning: rows from another parser version are re-read --
-/// all of them, except across the one transition row_reuse() names.
+/// all of them, except across the transitions row_reuse() names.
 /// 3 (2026-12-16): sniff.h's newer types; a raw asnd's container is its codec.
 /// 4 (2026-12-19): vertical tabs are also allowed in UTF-8 text.
-inline constexpr const char* kParserVersion = "4";
+/// 5 (2026-12-21): a whole MP3 in an ASND behind an ID3 tag is mp3 (it was binary).
+inline constexpr const char* kParserVersion = "5";
+/// Only entries parser 4 called binary can change from 4 to 5 (and from 3 to 5: both
+/// steps move binary rows only).
+inline constexpr const char* kTaggedAsndFrom = "4";
+inline constexpr const char* kTaggedAsndTo = "5";
 /// Only entries parser 3 called binary can change from 3 to 4.
 inline constexpr const char* kVerticalTabParserFrom = "3";
 inline constexpr const char* kVerticalTabParserTo = "4";
-/// The one upgrade that keeps rows across a parser version: kSniffOnlyParserVersion's
+/// The first sniff-only upgrade: kSniffOnlyParserVersion's
 /// rows differ from kSniffOnlyTargetVersion's only in what the sniffer (sniff.h) said
 /// about a payload it then called binary, riff, exe or asnd. Upgrading 2 to 3 re-reads
 /// just those rows (3,362 of 823,655 in the 2026-12-16 archive) and keeps the rest.

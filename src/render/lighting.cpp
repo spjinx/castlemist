@@ -20,7 +20,8 @@ namespace castlemist::render {
 // (detail/preview_rig.h) if a name is somehow missing, rather than to invented
 // numbers. Shared by the single-model and map-scene prepasses so the two cannot
 // drift apart.
-static void upload_sh_light_cb() {
+// @p toViewer: unit vector from the model to the camera, for the shine; null for the broad lobe.
+static void upload_sh_light_cb(const float* toViewer = nullptr) {
     if (!g_lightCB) return;
     const PreviewRigUniforms d = eval_preview_rig();
     float sh[24] = {0};
@@ -37,6 +38,7 @@ static void upload_sh_light_cb() {
     put(3, "shSun", d.shSun);
     put(4, "shSunColor", d.shSunColor);
     sh[20] = kLightBufferEncode;  // encParams.x -- pairs with the LightBuffer decode
+    if (toViewer) std::copy_n(toViewer, 3, sh + 21);
     D3D11_MAPPED_SUBRESOURCE lms;
     if (SUCCEEDED(g_ctx->Map(g_lightCB.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &lms))) {
         std::memcpy(lms.pData, sh, sizeof sh);
@@ -61,6 +63,25 @@ void set_light_angle(float v) {
     if (g_game_uniforms_ready) apply_env_uniforms();
 }
 float light_angle() { return g_light_angle; }
+void set_light_turn(float degrees) {
+    g_light_turn = degrees < -180.0f ? -180.0f : (degrees > 180.0f ? 180.0f : degrees);
+    if (g_game_uniforms_ready) apply_env_uniforms();
+}
+float light_turn() { return g_light_turn; }
+void set_rig_turn(float turn, float height) {
+    g_rig_turn = clamped({turn, height});
+    if (g_game_uniforms_ready) apply_env_uniforms();
+}
+void set_ambient(float v) {
+    g_ambient = v < 0.0f ? 0.0f : (v > 3.0f ? 3.0f : v);
+    if (g_game_uniforms_ready) apply_env_uniforms();
+}
+float ambient() { return g_ambient; }
+void set_sun_scale(float v) {
+    g_sun_scale = v < 0.0f ? 0.0f : (v > 4.0f ? 4.0f : v);
+    if (g_game_uniforms_ready) apply_env_uniforms();
+}
+float sun_scale() { return g_sun_scale; }
 
 void set_preview_rig(bool on) {
     g_preview_rig = on;
@@ -103,6 +124,40 @@ void post_process_relight() {
     g_ctx->PSSetShaderResources(0, 1, nil); // avoid RTV/SRV bind hazard next frame
 }
 
+// The picture so far into g_behindSRV, for the materials that show the scene behind them
+// (GameMatGPU::sceneSlots). Leaves the scene target bound again; the caller binds its own
+// vertex buffer. False with no scene target to read (no post pass), or when none can be made.
+bool copy_scene_behind() {
+    ID3D11RenderTargetView* now = nullptr;
+    g_ctx->OMGetRenderTargets(1, &now, nullptr);
+    if (now) now->Release();
+    if (!now || now != g_sceneRTV.Get() || !g_sceneSRV || !g_postVS || !g_behindPS) return false;
+    if (!g_behindSRV) {
+        D3D11_TEXTURE2D_DESC d{};
+        g_sceneTex->GetDesc(&d);
+        if (FAILED(g_dev->CreateTexture2D(&d, nullptr, &g_behindTex)) ||
+            FAILED(g_dev->CreateRenderTargetView(g_behindTex.Get(), nullptr, &g_behindRTV)) ||
+            FAILED(g_dev->CreateShaderResourceView(g_behindTex.Get(), nullptr, &g_behindSRV)))
+            return false;
+    }
+    ID3D11ShaderResourceView* none[16] = {};
+    g_ctx->PSSetShaderResources(0, 16, none);
+    ID3D11RenderTargetView* to[] = {g_behindRTV.Get()};
+    g_ctx->OMSetRenderTargets(1, to, nullptr);
+    const float bf[4] = {0, 0, 0, 0};
+    g_ctx->OMSetBlendState(g_blendOpaque.Get(), bf, 0xffffffff);
+    g_ctx->RSSetState(g_rsSolid.Get());
+    g_ctx->IASetInputLayout(nullptr);
+    g_ctx->VSSetShader(g_postVS.Get(), nullptr, 0);
+    g_ctx->PSSetShader(g_behindPS.Get(), nullptr, 0);
+    g_ctx->PSSetShaderResources(0, 1, g_sceneSRV.GetAddressOf());
+    g_ctx->Draw(3, 0);
+    g_ctx->PSSetShaderResources(0, 1, none);
+    ID3D11RenderTargetView* back[] = {g_sceneRTV.Get()};
+    g_ctx->OMSetRenderTargets(1, back, g_dsv.Get());
+    return true;
+}
+
 // Light pre-pass (Option 2): rebuilds the screen-space light-accumulation buffer
 // the deferred game materials sample as gSs14. Pass 1 renders world normals into
 // g_nrmTex (same camera as render_game, so screen positions align pixel-for-pixel);
@@ -134,7 +189,9 @@ void render_light_prepass(ID3D11Buffer* vbUse) {
         g_ctx->Unmap(g_cb.Get(), 0);
     }
 
-    upload_sh_light_cb();
+    // The view's own forward, turned round: one direction for the whole picture.
+    const float toViewer[3] = {-view.m[2], -view.m[6], -view.m[10]};
+    upload_sh_light_cb(toViewer);
 
     D3D11_VIEWPORT vp{0, 0, static_cast<float>(g_w), static_cast<float>(g_h), 0, 1};
     const float bf[4] = {0, 0, 0, 0};
@@ -152,7 +209,7 @@ void render_light_prepass(ID3D11Buffer* vbUse) {
     g_ctx->OMSetBlendState(g_blendOpaque.Get(), bf, 0xffffffff);
     UINT stride = sizeof(GVertex), off = 0;
     ID3D11Buffer* vbs[] = {vbUse};
-    g_ctx->IASetInputLayout(g_il.Get()); // GVertex layout; VSNrm reads a subset (POSITION+NORMAL)
+    g_ctx->IASetInputLayout(g_il.Get()); // GVertex layout; VSNrm declares the same inputs in the same order
     g_ctx->IASetVertexBuffers(0, 1, vbs, &stride, &off);
     g_ctx->IASetIndexBuffer(g_ib.Get(), DXGI_FORMAT_R32_UINT, 0);
     g_ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
@@ -171,8 +228,12 @@ void render_light_prepass(ID3D11Buffer* vbUse) {
         cb.model = model_matrix();
         cb.mvp = mul(cb.model, mul(view, proj));
         for (const auto& s : g_subs) {
-            if (!s.visible) continue;
+            if (!s.drawn()) continue;
             if (s.matIndex < g_game_mats.size() && g_game_mats[s.matIndex].ok && g_game_mats[s.matIndex].blend)
+                continue;
+            // Glass that reads no light buffer itself only spoils the light of what shows through it.
+            if (s.matIndex < g_game_mats.size() && g_game_mats[s.matIndex].ok && g_game_mats[s.matIndex].sceneSlots &&
+                !g_game_mats[s.matIndex].lightSlots)
                 continue;
             // Bind this submesh's albedo so PSNrm can run the game's alpha cutout, which
             // the real prepass also does. srv[0] is the AMAT's ss0 = albedo, the same
@@ -183,6 +244,14 @@ void render_light_prepass(ID3D11Buffer* vbUse) {
                 dif = g_game_mats[s.matIndex].srv[0].Get();
                 cut = g_game_mats[s.matIndex].cutout;
             }
+            // A cutoff moved in the Shader view moves here too, or the light of a cut-away
+            // texel would stay behind.
+            cb.cbpad2 = 0.0f;
+            if (dif && s.matIndex < g_game_mats.size() && cutoff_moved(g_game_mats[s.matIndex]) &&
+                g_game_mats[s.matIndex].cut.slot == 0 && g_game_mats[s.matIndex].cut.channel == 3) {
+                cut = g_alpha_cutoff > 0.0f;
+                cb.cbpad2 = g_alpha_cutoff;
+            }
             cb.hasTex = (dif && cut) ? 1.0f : 0.0f;
             cb.cutout = cut ? 1.0f : 0.0f;
             if (SUCCEEDED(g_ctx->Map(g_cb.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &ms))) {
@@ -191,7 +260,9 @@ void render_light_prepass(ID3D11Buffer* vbUse) {
             }
             ID3D11ShaderResourceView* dsrv[] = {dif};
             g_ctx->PSSetShaderResources(0, 1, dsrv);
-            g_ctx->DrawIndexed(s.indexCount, s.indexStart, 0);
+            // The same copy of a double-sided surface as the material pass keeps, or it reads the other's light.
+            const bool game = s.matIndex < g_game_mats.size() && g_game_mats[s.matIndex].ok;
+            draw_game_geometry(s, game ? g_game_mats[s.matIndex].passFlags : 0);
         }
     });
     ID3D11ShaderResourceView* nodif[] = {nullptr};

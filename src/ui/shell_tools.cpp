@@ -27,6 +27,7 @@ constexpr ControlMap kNpc[] = {
     {"ID_NPC_OPEN_MODEL", "Open model", "open-model", ""},
     {"ID_NPC_EXPORT", "Export...", "export-npc", "runs on the worker, not the UI thread"},
     {"ID_NPC_UNITY", "Export to Unity...", "export-unity", ""},
+    {"ID_NPC_BODY", "Hide body under armor", "whole-body-toggled", "for both exports; off at the start"},
     {"ID_NPC_CLOSE", "Close", "close-window", ""},
     {"ID_NPC_FETCH_NAMES", "Fetch names (GW2 API)", "fetch-names", ""},
 };
@@ -47,6 +48,7 @@ constexpr ControlMap kCharacter[] = {
     {"ID_CH_EXPORT", "Export pieces...", "export-pieces", ""},
     {"ID_CH_ASSEMBLE", "Export character...", "export-character", ""},
     {"ID_CH_COMBINE", "Combine into one file", "combine-toggled", ""},
+    {"ID_CH_HIDE_COVERED", "Hide body under armor", "hide-covered-toggled", ""},
     {"ID_CH_EDIT_LOOK", "Edit look...", "look-toggled", "the look editor is a panel of the same window"},
     {"ID_CH_VRCHAT", "Export for VRChat...", "export-vrchat", ""},
     {"ID_CH_UNITY", "Export to Unity...", "export-unity", ""},

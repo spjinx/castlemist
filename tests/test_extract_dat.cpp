@@ -25,6 +25,7 @@
 #include "castlemist/core/bytes.h"
 #include "castlemist/db/archive_identity.h"
 #include "castlemist/db/index_db.h"
+#include "castlemist/db/sniff.h"
 #include "castlemist/exportgltf/gltf_export.h"
 #include "castlemist/exportgltf/sky_export.h"
 #include "castlemist/extract/cinematic.h"
@@ -36,6 +37,7 @@
 #include "castlemist/extract/content_types.h"
 #include "castlemist/format/chat_link.h"
 #include "castlemist/format/content_map.h"
+#include "castlemist/format/dds.h"
 #include "castlemist/format/struct_template.h"
 #include "castlemist/native/cmp_compress_method0.hpp"
 #include "castlemist/native/cmp_decompress_method0.hpp"
@@ -385,6 +387,55 @@ CM_TEST(dat, float_tangents_survive_model_load_and_glb_export) {
     }
 }
 
+// The game's own blend shapes: a mouth that opens (24471, a siege creature) and a face with its
+// shape choices (31374). Loaded only on request, and at rest the picture is the same.
+CM_TEST(dat, blend_shapes_of_the_files_own) {
+    if (!ensure_template()) SKIP_NO_DATA("no gw2_packfile.json struct template");
+    Gw2Dat& dat = shared_dat();
+    ModelLoadOptions with{false, false};
+    with.blendShapes = true;
+    struct Want { uint32_t file; const char* name; size_t shapes; };
+    for (const Want& w : {Want{24471, "mouthopen", 19}, Want{31374, "eyesclose", 28}}) {
+        (void)FIXTURE_ROW(dat, w.file, "MODL");
+        const auto plain = load_model_by_fileid(dat, w.file, ModelLoadOptions{false, false});
+        const auto model = load_model_by_fileid(dat, w.file, with);
+        CHECK(plain && model && plain->meshes.size() == model->meshes.size());
+        CHECK_EQ(model->meshes[0].morphs.size(), w.shapes);
+        for (size_t i = 0; i < model->meshes.size(); ++i) {
+            const ModelMeshCPU& m = model->meshes[i];
+            CHECK(plain->meshes[i].morphs.empty());
+            for (const MorphTargetCPU& t : m.morphs) {
+                CHECK_EQ(t.weight, 0.0f);
+                CHECK(t.moved > 0 && t.moved <= m.vertices.size());
+                CHECK_EQ(t.delta.size(), m.vertices.size() * 3);
+            }
+            const std::vector<GVertex> rest = shaped_vertices(m);
+            for (size_t v = 0; v < rest.size(); ++v)
+                CHECK(rest[v].px == m.vertices[v].px && rest[v].py == m.vertices[v].py && rest[v].pz == m.vertices[v].pz);
+        }
+        const auto& shapes = model->meshes[0].morphs;
+        const auto it = std::find_if(shapes.begin(), shapes.end(), [&](const MorphTargetCPU& t) { return t.name == w.name; });
+        CHECK(it != shapes.end());
+        // A split vertex (one place, two normals or UVs) must move as one, or the skin tears:
+        // records that named the wrong vertices would fail this.
+        std::map<std::array<float, 3>, size_t> first;
+        size_t twins = 0, torn = 0;
+        for (size_t v = 0; v < model->meshes[0].vertices.size(); ++v) {
+            const GVertex& p = model->meshes[0].vertices[v];
+            const auto [at, fresh] = first.try_emplace({p.px, p.py, p.pz}, v);
+            if (fresh) continue;
+            const float* a = &it->delta[at->second * 3];
+            const float* b = &it->delta[v * 3];
+            if (a[0] == 0 && a[1] == 0 && a[2] == 0 && b[0] == 0 && b[1] == 0 && b[2] == 0) continue;
+            ++twins;
+            torn += std::fabs(a[0] - b[0]) + std::fabs(a[1] - b[1]) + std::fabs(a[2] - b[2]) > 0.05f;
+        }
+        std::printf("    %u %s: %zu split vertices moved, %zu torn\n", w.file, w.name, twins, torn);
+        CHECK(twins > 0);
+        CHECK(torn * 20 <= twins);
+    }
+}
+
 CM_TEST(dat, float_tangents_keep_normal_map_continuous_at_worm_mirror) {
     if (!ensure_template()) SKIP_NO_DATA("no gw2_packfile.json struct template");
     Gw2Dat& dat = shared_dat();
@@ -547,6 +598,194 @@ CM_TEST(dat, full_res_texture_entry_is_the_paired_file_not_the_next_row) {
     CHECK_EQ(texture_entry(dat, 0xFFFFFFF0u, true), SIZE_MAX);  // unknown fileId
 }
 
+// Four more pairs, each asked from both members. The ids are the test set of upstream's
+// f2aa4fe (R-Hidayatullah/castlemist, Ridwan Hidayatullah, MIT); the checks run through our
+// own resolver. On the 2026-12 archive 74178 sits three rows after 74177 and 2192178 161 rows
+// after 2192177, and the row before 2192178 is an unrelated DXT5 of half its size: the pair is
+// the next file id, not the next row. 2192179 / 2192180 are a 3DCX normal map.
+CM_TEST(dat, texture_pairs_resolve_from_either_member) {
+    Gw2Dat& dat = shared_dat();
+    for (uint32_t id : {74177u, 74179u, 2192177u, 2192179u}) {
+        const size_t reduced = FIXTURE_ROW(dat, id, "ATEX");
+        const size_t full = FIXTURE_ROW(dat, id + 1, "ATEX");
+        CHECK_NE(reduced, full);
+        CHECK_EQ(texture_entry(dat, id, /*full=*/true), full);
+        CHECK_EQ(texture_entry(dat, id, /*full=*/false), reduced);
+        CHECK_EQ(texture_entry(dat, id + 1, /*full=*/true), full);
+        CHECK_EQ(texture_entry(dat, id + 1, /*full=*/false), reduced);
+        ModelTextureCPU lo, hi;
+        CHECK(decode_texture_rgba(dat, id, lo));
+        CHECK(decode_texture_rgba(dat, id + 1, hi));
+        CHECK_EQ(hi.width, lo.width * 2);
+        CHECK_EQ(hi.height, lo.height * 2);
+        CHECK_EQ(hi.fmt, lo.fmt);
+    }
+}
+
+// A plain "DDS " texture has a full copy too. File F stores a mip chain, file F+1 the
+// same picture at double size with its top level only. Checked on every candidate of the
+// 2026-12 archive: 1,380 of the 1,497 double-size DDS neighbours are such a pair, and all
+// 1,380 hold the same picture (grid difference 0..12.3 against 37 and up for the rest).
+// 23493 is the ramp of 4,712 models, 2478887 the jade lamp's map (X8, no alpha), 188678 has
+// stored alpha, 3004940 is the pair that differs most (12.2).
+CM_TEST(dat, dds_pairs_resolve_to_the_full_copy) {
+    Gw2Dat& dat = shared_dat();
+    for (uint32_t id : {23493u, 2478887u, 188678u, 3004940u}) {
+        const size_t reduced = FIXTURE_ROW(dat, id, "DDS");
+        const size_t full = FIXTURE_ROW(dat, id + 1, "DDS");
+        CHECK_NE(reduced, full);
+        CHECK_EQ(texture_entry(dat, id, /*full=*/true), full);
+        CHECK_EQ(texture_entry(dat, id, /*full=*/false), reduced);
+        CHECK_EQ(texture_entry(dat, id + 1, /*full=*/true), full);
+        CHECK_EQ(texture_entry(dat, id + 1, /*full=*/false), reduced);
+        // The map and export decoder: double size, and a mip chain although the file has none.
+        CappedTexture lo, hi;
+        CHECK(decode_texture_capped(dat, id, 4096, lo, /*full=*/false));
+        CHECK(decode_texture_capped(dat, id, 4096, hi, /*full=*/true));
+        CHECK_EQ(hi.width, lo.width * 2);
+        CHECK_EQ(hi.height, lo.height * 2);
+        CHECK_EQ(hi.baseId, uint32_t(full + 1));
+        CHECK_EQ(hi.mips.size(), lo.mips.size() + 1);
+        const std::vector<uint8_t> raw = castlemist::test::gw2::row_bytes(dat, full);
+        const auto stored = castlemist::dds::parse_texture_2d(raw.data(), raw.size());
+        CHECK(stored.has_value());
+        if (stored) CHECK_EQ(stored->mips.size(), size_t{1});
+        // The look baker's decoder: the full copy, and the size the material named.
+        ModelTextureCPU baked;
+        int exact = 0;
+        CHECK(decode_texture_full(dat, id, baked, &exact));
+        CHECK_EQ(baked.width, hi.width);
+        CHECK_EQ(exact, lo.width);
+    }
+}
+
+// Neighbours that are not a pair, each with a double-size DDS at the next file id:
+// 3240902 / 3240903 are two single-level interface pictures (114 such neighbours);
+// 196650 / 196651 and 3004230 / 3004231 have the chain on the larger file (another picture,
+// and a redrawn one); 293602 / 293603 are cubes; 1601536 / 1601537 is a real V8U8 pair that
+// stays apart, since only 32-bit files get mips made for them in Game 1:1.
+CM_TEST(dat, dds_neighbours_that_are_not_a_pair_stay_apart) {
+    Gw2Dat& dat = shared_dat();
+    for (uint32_t id : {3240902u, 196650u, 3004230u, 293602u, 1601536u}) {
+        const size_t lower = FIXTURE_ROW(dat, id, "DDS");
+        const size_t upper = FIXTURE_ROW(dat, id + 1, "DDS");
+        auto size_of = [&](size_t row) {   // DDS_HEADER height and width
+            const std::vector<uint8_t> raw = castlemist::test::gw2::row_bytes(dat, row);
+            uint32_t h = 0, w = 0;
+            if (raw.size() >= 20) { std::memcpy(&h, raw.data() + 12, 4); std::memcpy(&w, raw.data() + 16, 4); }
+            return std::pair<uint32_t, uint32_t>(w, h);
+        };
+        const auto a = size_of(lower), b = size_of(upper);
+        CHECK_EQ(b.first, a.first * 2);     // the premise: it looks like a pair by id and size
+        CHECK_EQ(b.second, a.second * 2);
+        // Neither stands in for the other. (196650 is itself the full copy of 196649, so only
+        // these two questions are asked.)
+        CHECK_EQ(texture_entry(dat, id, /*full=*/true), lower);
+        CHECK_EQ(texture_entry(dat, id + 1, /*full=*/false), upper);
+    }
+}
+
+// A material with no "diffuse" slot takes its biggest texture. A DDS counts there at the size of
+// the file it names: 277859 is a detail normal map whose full copy would outgrow the colour.
+CM_TEST(dat, a_doubled_dds_does_not_become_the_base_colour) {
+    if (!ensure_template()) SKIP_NO_DATA("no gw2_packfile.json struct template");
+    Gw2Dat& dat = shared_dat();
+    FIXTURE_ROW(dat, 277859, "DDS");
+    const auto pv = fixture_model(3314780, false);
+    CHECK(pv != nullptr);
+    if (!pv) return;
+    int colour = 0;
+    for (const auto& m : pv->materials) {
+        if (m.diffuseTex < 0) continue;
+        const uint32_t file = pv->textures[static_cast<size_t>(m.diffuseTex)].fileId;
+        CHECK_NE(file, 277859u);
+        colour += file == 722849u;
+    }
+    CHECK(colour > 0);
+}
+
+// The jade lamp 3005990 binds three plain "DDS " files beside its ATEX ones: the 4 x 4 ramp
+// 218011 and the 256 x 256 maps 2478887 and 2472144, all X8R8G8B8 (no alpha). Each must reach
+// the model's texture table with pixels, opaque. Fixture ids from upstream's f2aa4fe (Ridwan
+// Hidayatullah, MIT). The two maps have a 512 x 512 full copy (2478888, 2472145): the model
+// viewer's Full-res switch picks it, Reduced the file the material names.
+CM_TEST(dat, model_3005990_loads_its_plain_dds_textures) {
+    if (!ensure_template()) SKIP_NO_DATA("no gw2_packfile.json struct template");
+    Gw2Dat& dat = shared_dat();
+    for (uint32_t file : {218011u, 2478887u, 2472144u}) FIXTURE_ROW(dat, file, "DDS");
+    struct Restore { ~Restore() { set_texture_full_res(true); } } restore;
+    for (bool fullRes : {false, true}) {
+    set_texture_full_res(fullRes);
+    auto pv = fixture_model(3005990, false);
+    if (!pv) SKIP("model 3005990 did not build on this dat");
+    for (uint32_t file : {218011u, 2478887u, 2472144u}) {
+        const auto it = std::find_if(pv->textures.begin(), pv->textures.end(),
+                                     [&](const ModelTextureCPU& t) { return t.fileId == file; });
+        CHECK(it != pv->textures.end());
+        if (it == pv->textures.end()) continue;
+        const int side = file == 218011 ? 4 : fullRes ? 512 : 256;
+        CHECK_EQ(it->width, side);
+        CHECK_EQ(it->height, side);
+        CHECK_EQ(it->rgba.size(), size_t(side) * side * 4);
+        bool opaque = !it->rgba.empty();
+        for (size_t i = 3; i < it->rgba.size(); i += 4) opaque = opaque && it->rgba[i] == 255;
+        CHECK(opaque);
+        CHECK_FALSE(it->hasCutout);
+    }
+    }
+}
+
+// Two controls for the X8 rule on real files. 2478888 is X8R8G8B8 (DDPF_RGB alone) and its
+// fourth bytes run from 7 to 201: padding, so every decoded alpha is 255. 52138 is A8R8G8B8
+// (DDPF_ALPHAPIXELS) with alpha 5 to 250: it comes out as stored. Measured 2026-12-22: 99 of
+// the archive's 931 X8 files hold a fourth byte below 255.
+CM_TEST(dat, dds_x8_padding_is_not_alpha_and_real_alpha_is_kept) {
+    Gw2Dat& dat = shared_dat();
+    struct Stored { int lo = 255, hi = 0; std::vector<uint8_t> alpha; bool opaqueByHeader = false; };
+    auto stored = [&](uint32_t file) {
+        Stored s;
+        const std::vector<uint8_t> raw = packfile_by_file_id(file, "DDS");
+        const auto t = castlemist::dds::parse_texture_2d(raw.data(), raw.size());
+        CHECK(t.has_value());
+        if (!t || t->block_compressed || t->mips.empty()) return s;
+        s.opaqueByHeader = t->force_opaque;
+        const castlemist::dds::DdsMip& m = t->mips.front();
+        for (uint32_t y = 0; y < m.height; ++y)
+            for (uint32_t x = 0; x < m.width; ++x) {
+                const uint8_t a = raw[m.offset + size_t(y) * m.row_pitch + size_t(x) * 4 + 3];
+                s.alpha.push_back(a);
+                s.lo = std::min<int>(s.lo, a);
+                s.hi = std::max<int>(s.hi, a);
+            }
+        return s;
+    };
+
+    const Stored x8 = stored(2478888);
+    CHECK(x8.opaqueByHeader);
+    CHECK(x8.lo < 64);    // the padding is not 255 in the file
+    // decode_texture_capped: the loader a "DDS " model texture goes through (ruling P9).
+    CappedTexture t;
+    CHECK(decode_texture_capped(dat, 2478888, 4096, t, /*full=*/true));   // itself: the full copy of 2478887
+    if (t.mips.empty()) { CHECK(!t.mips.empty()); return; }
+    CHECK_EQ(t.mips[0].size(), x8.alpha.size() * 4);
+    bool opaque = true;
+    for (size_t i = 3; i < t.mips[0].size(); i += 4) opaque = opaque && t.mips[0][i] == 255;
+    CHECK(opaque);
+    CHECK_FALSE(t.hasCutout);
+
+    const Stored a8 = stored(52138);
+    CHECK_FALSE(a8.opaqueByHeader);
+    CHECK(a8.lo < 64);
+    CHECK(a8.hi > 192);
+    CappedTexture u;
+    CHECK(decode_texture_capped(dat, 52138, 4096, u));
+    if (u.mips.empty()) { CHECK(!u.mips.empty()); return; }
+    CHECK_EQ(u.mips[0].size(), a8.alpha.size() * 4);
+    size_t same = 0;
+    for (size_t i = 0; i < a8.alpha.size() && i * 4 + 3 < u.mips[0].size(); ++i) same += u.mips[0][i * 4 + 3] == a8.alpha[i];
+    CHECK_EQ(same, a8.alpha.size());
+}
+
 CM_TEST(dat, decodes_atex_textures_to_rgba) {
     for (uint32_t id : {kAtex, kAtex2}) {
         ExtractedEntry e = extract_fixture(id, "ATEX");
@@ -609,6 +848,26 @@ CM_TEST(dat, decodes_asnd_audio_into_a_playable_clip) {
     CHECK_FALSE(e.audio_clips.empty());
     CHECK_FALSE(e.audio_clips[0].data.empty());
     CHECK_FALSE(e.audio_clips[0].codec.empty());
+}
+
+CM_TEST(dat, file_347495_is_a_tagged_asnd_with_a_playable_mp3) {
+    Gw2Dat& dat = shared_dat();
+    uint32_t base = 0, row = 0;
+    CHECK(mft_row_of_file_id(dat, 347495, base, row));
+    if (!base) return;
+    const ExtractedEntry e = extract_entry(dat, row);
+    CHECK_EQ(castlemist::db::sniff_payload(e.decompressed).type, std::string("mp3"));
+    CHECK(e.kind == PreviewKind::Audio);
+    CHECK_EQ(e.audio_clips.size(), size_t(1));
+    if (e.audio_clips.empty()) return;
+    const auto& clip = e.audio_clips.front();
+    CHECK(clip.playable());
+    CHECK_EQ(clip.codec, std::string("MP3"));
+    castlemist::snd::Pcm pcm;
+    CHECK(castlemist::snd::decode(clip.data.data(), clip.data.size(), pcm));
+    CHECK(pcm.seconds() > 0);
+    std::printf("    fileId 347495 -> baseId %u, MP3 %zu bytes, %.3f seconds\n",
+                base, clip.data.size(), pcm.seconds());
 }
 
 // An ABNK bank holds several sounds behind one entry.
@@ -1008,6 +1267,41 @@ CM_TEST(dat, hash_verifies_devtool_namespace_names) {
         }
     }
     CHECK_EQ(count, 155u);
+}
+
+// The names that ship with the program (format/content_names.h), with no candidate words
+// and no budget: nearly all must hash to a row of this archive under a verified parent. A
+// game patch may drop a few folders, so a small loss is allowed; a wrong table loses most.
+CM_TEST(dat, the_shipped_namespace_names_hash_to_rows_of_the_archive) {
+    namespace cs = castlemist::cschema;
+    const auto bytes = packfile_by_file_id(cs::CONTENT_ROOT_FILE_ID, "cntc");
+    const auto metadata = cs::parse_content_metadata(bytes);
+    CHECK(metadata && metadata->namespaces);
+    const auto table = cs::parse_namespace_table(cs::known_namespace_table());
+    CHECK(table.has_value());
+    if (!metadata || !metadata->namespaces || !table) return;
+
+    const auto verified = cs::verify_namespace_names(*metadata->namespaces, u"Gw2", {}, 0);
+    CHECK_FALSE(verified.known_table_refused);
+    CHECK_EQ(verified.ambiguous_rows, 0u);
+    CHECK_EQ(verified.attempts, 0u);
+    const size_t offered = table->size() - 1;  // all but the root line
+    CHECK(verified.known_names <= offered);
+    CHECK(verified.known_names * 100 >= offered * 97);
+    // Each named row repeats its parent's name, and its own code is the hash of its name.
+    size_t named = 0;
+    for (size_t i = 0; i < verified.names.size(); ++i) {
+        const auto& name = verified.names[i];
+        if (name.empty()) continue;
+        ++named;
+        const auto& row = (*metadata->namespaces)[i];
+        CHECK(row.name_code == cs::mangle_name(name));
+        if (row.parent_index)
+            CHECK(name.starts_with(verified.names[*row.parent_index] + u'.'));
+    }
+    CHECK_EQ(named, verified.known_names + 1);
+    CHECK(named < metadata->namespaces->size() / 2);  // most rows stay scrambled: no over-claim
+    CHECK_EQ(cs::known_namespace_names_by_code(*metadata->namespaces).size(), named);
 }
 
 // The matching index enumerates archive entries once even when multiple fileIds
@@ -1783,6 +2077,86 @@ CM_TEST(mapstars, star_field_cli_187544) {
     CHECK(bad.is_object() && !bad.value("ok", true));
     CHECK_EQ(bad.value("error", std::string()), std::string("not a packfile"));
 }
+
+// gw2dat_cli texture names a texture's other size by file id, from either member. 74178 (full)
+// sits three rows after 74177, and the row before 2192178 is an unrelated DXT5 of half its
+// size: the old "row - 1" guess found no sibling for the first and the wrong one for the
+// second.
+CM_TEST(dat, texture_cli_reports_the_sibling_by_file_id) {
+    Gw2Dat& dat = shared_dat();
+    const std::string quoted = "\"" + dat.file_info.file_path + "\"";
+    const std::filesystem::path png = std::filesystem::temp_directory_path() /
+        ("cm_test_texture_cli_" + std::to_string(_getpid()) + ".png");
+    struct Remove {
+        std::filesystem::path p;
+        ~Remove() { std::error_code ec; std::filesystem::remove(p, ec); }
+    } remove{png};
+    auto run = [&](uint32_t file) {
+        int rc = -1;
+        const std::string out = run_cli("texture --dat " + quoted + " --file-id " + std::to_string(file) +
+                                        " --out \"" + png.string() + "\"", rc);
+        CHECK_EQ(rc, 0);
+        nlohmann::json j = nlohmann::json::parse(out, nullptr, false);
+        CHECK(j.is_object() && j.value("ok", false));
+        return j;
+    };
+    for (uint32_t id : {74177u, 2192177u}) {
+        const size_t reduced = FIXTURE_ROW(dat, id, "ATEX");
+        const size_t full = FIXTURE_ROW(dat, id + 1, "ATEX");
+        const nlohmann::json f = run(id + 1);
+        if (!f.is_object() || !f.contains("reducedSibling")) { CHECK(f.contains("reducedSibling")); continue; }
+        CHECK(f.value("isFullResolution", false));
+        CHECK_EQ(f["reducedSibling"].value("fileId", 0u), id);
+        CHECK_EQ(f["reducedSibling"].value("index", size_t{0}), reduced);
+        CHECK_EQ(f["reducedSibling"].value("width", 0) * 2, f.value("width", 0));
+        CHECK_FALSE(f.contains("fullSibling"));
+        const nlohmann::json r = run(id);
+        if (!r.is_object() || !r.contains("fullSibling")) { CHECK(r.contains("fullSibling")); continue; }
+        CHECK_FALSE(r.value("isFullResolution", true));
+        CHECK_EQ(r["fullSibling"].value("fileId", 0u), id + 1);
+        CHECK_EQ(r["fullSibling"].value("index", size_t{0}), full);
+        CHECK_FALSE(r.contains("reducedSibling"));
+    }
+    // One row, several file ids: the named id must open the sibling, not a neighbour of another id.
+    {
+        const nlohmann::json r = run(1692685);
+        CHECK(r.contains("fullSibling"));
+        if (r.contains("fullSibling")) {
+            const uint32_t id = r["fullSibling"].value("fileId", 0u);
+            CHECK_NE(id, 1692686u);
+            CHECK_EQ(size_t(get_by_base_id(dat, id)), r["fullSibling"].value("index", size_t{0}) + 1);
+        }
+    }
+    // A plain DDS pair is reported the same way: the jade lamp's 256 px map and its 512 px copy.
+    {
+        const size_t reduced = FIXTURE_ROW(dat, 2478887, "DDS");
+        const size_t full = FIXTURE_ROW(dat, 2478888, "DDS");
+        const nlohmann::json r = run(2478887);
+        CHECK_EQ(r.value("format", std::string()), std::string("DDS"));
+        CHECK_EQ(r.value("width", 0), 256);
+        CHECK_EQ(r.value("mipCount", 0), 9);
+        CHECK(r.contains("fullSibling"));
+        if (r.contains("fullSibling")) {
+            CHECK_EQ(r["fullSibling"].value("fileId", 0u), 2478888u);
+            CHECK_EQ(r["fullSibling"].value("index", size_t{0}), full);
+            CHECK_EQ(r["fullSibling"].value("width", 0), 512);
+        }
+        const nlohmann::json f = run(2478888);
+        CHECK_EQ(f.value("width", 0), 512);
+        CHECK_EQ(f.value("mipCount", 0), 1);
+        CHECK(f.value("isFullResolution", false));
+        CHECK(f.contains("reducedSibling"));
+        if (f.contains("reducedSibling")) CHECK_EQ(f["reducedSibling"].value("index", size_t{0}), reduced);
+        // Neighbours that only look like a pair say nothing.
+        const nlohmann::json no = run(3240902);
+        CHECK(no.is_object() && !no.contains("fullSibling") && !no.contains("reducedSibling"));
+    }
+    // A texture with no pair says nothing.
+    FIXTURE_ROW(dat, kAteu, "ATEU");
+    const nlohmann::json lone = run(kAteu);
+    CHECK(lone.is_object() && !lone.contains("reducedSibling") && !lone.contains("fullSibling") &&
+          !lone.contains("isFullResolution"));
+}
 #endif
 
 // A map packfile has no STAR chunk.
@@ -2162,6 +2536,247 @@ CM_TEST(dat, fx_sim_1450958_is_deterministic) {
     CHECK(a.frame().particles.front().pos.x == b.frame().particles.front().pos.x);
 }
 
+// 2026-12-21: emitters follow their joint's rotation and scale. The Royal Flame Sword
+// 2212721 hangs its blade fire on two joints stretched x3.9 along the blade (model Y): emitter 0
+// spawns in a ball of radius 4 that the joint makes 31 long and 4 wide. At the joint's position
+// alone the fire was a ball in the middle of the blade.
+CM_TEST(dat, fx_sim_2212721_fire_runs_along_the_blade) {
+    if (!ensure_template()) SKIP_NO_DATA("no gw2_packfile.json struct template");
+    auto pv = fixture_model(2212721, false);
+    if (!pv) SKIP("model 2212721 did not build on this dat");
+    const castlemist::fxsim::SimInput in = castlemist::fxsim::make_input(*pv);
+    CHECK_EQ(in.emitters.size(), size_t{2});
+    if (in.emitters.size() != 2) return;
+    const float* j = in.emitters[0].joint;
+    std::printf("    emitter 0 joint axes: x %.3f, y %.3f, z %.3f\n", j[0], j[4], j[8]);
+    CHECK_NEAR(j[0], 0.51f, 0.02f);
+    CHECK_NEAR(j[4], 3.93f, 0.02f);
+    CHECK_NEAR(j[8], 1.0f, 0.02f);
+    castlemist::fxsim::Sim sim(in, 1);
+    float alongBlade = 0, across = 0;
+    size_t seen = 0;
+    for (int i = 0; i < 240; ++i) {
+        sim.step(1.0f / 60.0f);
+        for (const castlemist::fxsim::Particle& p : sim.frame().particles) {
+            if (p.emitter != 0 || p.age > 0) continue;   // emitter 0, where it spawned
+            ++seen;
+            alongBlade = std::max(alongBlade, std::fabs(p.pos.y - in.emitters[0].origin.y));
+            across = std::max(across, std::fabs(p.pos.x - in.emitters[0].origin.x));
+        }
+    }
+    std::printf("    %zu spawns: up to %.2f along the blade, %.2f across\n", seen, alongBlade, across);
+    CHECK(seen > 20);
+    CHECK(alongBlade > 6.0f);            // past the unscaled ball's radius of 4
+    CHECK(alongBlade <= 4.0f * 3.94f);
+    CHECK(across <= 4.0f * 0.52f);       // and thin: the blade's width
+}
+
+// File flags 0x4 emitters keep their particles in the joint's space. The aquarium shield
+// 1601555 (Shooshadoo) spawns its bubbles in a ball of radius 23 and drifts them at 40 units/s,
+// on joints scaled x0.103: 2.4 units and 4 units/s inside the bowl. Unscaled, they left the
+// model within a second (95 % of them within 57 units of the emitter, measured before).
+CM_TEST(dat, fx_sim_1601555_bubbles_stay_in_the_bowl) {
+    if (!ensure_template()) SKIP_NO_DATA("no gw2_packfile.json struct template");
+    auto pv = fixture_model(1601555, false);
+    if (!pv) SKIP("model 1601555 did not build on this dat");
+    const castlemist::fxsim::SimInput in = castlemist::fxsim::make_input(*pv);
+    CHECK_EQ(in.emitters.size(), size_t{4});
+    if (in.emitters.size() != 4) return;
+    for (size_t e : {size_t{2}, size_t{3}}) {
+        CHECK(in.emitters[e].e.flags & 0x4);
+        CHECK_EQ(in.emitters[e].e.spawnShape, uint8_t{4});
+        CHECK_NEAR(in.emitters[e].jointScale, 0.103f, 0.005f);
+    }
+    castlemist::fxsim::Sim sim(in, 1);
+    for (int i = 0; i < 240; ++i) sim.step(1.0f / 60.0f);
+    const castlemist::fxsim::Stats& st = sim.stats();
+    std::printf("    bubble spread %.2f / %.2f / %.2f, mean speed %.2f, spawned %zu\n", st.emitters[2].spread[0],
+                st.emitters[2].spread[1], st.emitters[2].spread[2], st.emitters[2].meanSpeed, st.emitters[2].spawned);
+    CHECK(st.emitters[2].spawned > 5);
+    CHECK(st.emitters[2].spread[2] < 15.0f);    // 2.4 at spawn + up to 12.4 of drift in 3 s
+    CHECK(st.emitters[2].meanSpeed < 4.5f);     // 40 x 0.103
+    CHECK(st.emitters[2].meanSpeed > 3.5f);
+}
+
+// 34651 has no bones of its own, it names another model's rig. Its two emitters sit
+// on that rig's joints 82 and 81, left and right of the middle (the lookup used the model's own,
+// empty bone list, so both sat at the model origin with no bone name).
+CM_TEST(dat, fx_sim_34651_emitters_find_their_bones_on_an_external_rig) {
+    if (!ensure_template()) SKIP_NO_DATA("no gw2_packfile.json struct template");
+    auto pv = fixture_model(34651, false);
+    if (!pv) SKIP("model 34651 did not build on this dat");
+    if (pv->emitters.size() != 2) { CHECK_EQ(pv->emitters.size(), size_t{2}); return; }
+    for (const auto& e : pv->emitters) {
+        CHECK(e.boneJoint >= 0 && e.boneJoint < static_cast<int>(pv->joints.size()));
+    }
+    const castlemist::fxsim::SimInput in = castlemist::fxsim::make_input(*pv);
+    if (in.emitters.size() != 2) { CHECK_EQ(in.emitters.size(), size_t{2}); return; }
+    CHECK_NEAR(in.emitters[0].origin.x, 13.99f, 0.05f);
+    CHECK_NEAR(in.emitters[1].origin.x, -13.99f, 0.05f);
+    CHECK_NEAR(in.emitters[0].origin.z, -44.13f, 0.05f);
+    CHECK(std::fabs(in.emitters[0].joint[0]) < 0.9f);   // a turned joint, not the identity fallback
+}
+
+// 779344 has two pairs of emitters on one bone with one transform (an offset of
+// (0, 1.14, -2.89) and a scale of about 2). One pair sets file flags 0x4, the other does not.
+// Both pairs go through the transform, so both start in the same place; the 0x4 pair used to
+// skip it. Sizes of the pair without 0x4 take the scale of joint x transform.
+CM_TEST(dat, fx_sim_779344_flag_4_emitters_keep_their_transform) {
+    if (!ensure_template()) SKIP_NO_DATA("no gw2_packfile.json struct template");
+    auto pv = fixture_model(779344, false);
+    if (!pv) SKIP("model 779344 did not build on this dat");
+    const castlemist::fxsim::SimInput in = castlemist::fxsim::make_input(*pv);
+    if (in.emitters.size() < 4) { CHECK(in.emitters.size() >= 4); return; }
+    CHECK(in.emitters[0].e.flags & 0x4);
+    CHECK(!(in.emitters[2].e.flags & 0x4));
+    CHECK(in.emitters[0].e.hasTransform);
+    CHECK(in.emitters[2].jointScale > 1.8f && in.emitters[2].jointScale < 2.3f);
+    double sum[4][3] = {};
+    size_t count[4] = {};
+    for (uint32_t seed = 1; seed <= 20; ++seed) {   // a wide spawn ball: average it out
+        castlemist::fxsim::Sim sim(in, seed);
+        for (int i = 0; i < 240; ++i) {
+            sim.step(1.0f / 60.0f);
+            for (const castlemist::fxsim::Particle& p : sim.frame().particles) {
+                if (p.emitter >= 4 || p.age > 0) continue;   // spawn positions only
+                sum[p.emitter][0] += p.pos.x; sum[p.emitter][1] += p.pos.y; sum[p.emitter][2] += p.pos.z;
+                ++count[p.emitter];
+            }
+        }
+    }
+    if (!count[0] || !count[2]) { CHECK(count[0] > 0); CHECK(count[2] > 0); return; }
+    const auto& o = in.emitters[0].origin;
+    const double bone[3] = {o.x, o.y, o.z};
+    double gap = 0, fromBone = 0;
+    for (int k = 0; k < 3; ++k) {
+        const double c0 = sum[0][k] / static_cast<double>(count[0]), c2 = sum[2][k] / static_cast<double>(count[2]);
+        gap += (c0 - c2) * (c0 - c2);
+        fromBone += (c0 - bone[k]) * (c0 - bone[k]);
+    }
+    std::printf("    0x4 pair: spawn centre %.2f from the plain pair, %.2f from the bone (%zu, %zu spawns)\n", std::sqrt(gap),
+                std::sqrt(fromBone), count[0], count[2]);
+    CHECK(std::sqrt(gap) < std::sqrt(fromBone));   // at the transform's offset, not on the bone
+    CHECK(std::sqrt(fromBone) > 2.0);
+}
+
+// 84108 (a wall that can be knocked down) has nine dust emitters. Its zeropose clip
+// hides all nine bones, so at rest none of them spawns; with every bone visible they all do.
+// Its dust material (AMAT 19255) blends by SrcAlpha and its pixel shader writes
+// 2 x texture x colour: the sprite colour must not be multiplied by alpha a second time.
+CM_TEST(dat, fx_sim_84108_dust_is_hidden_at_rest_and_its_shader_doubles) {
+    if (!ensure_template()) SKIP_NO_DATA("no gw2_packfile.json struct template");
+    auto pv = fixture_model(84108, true);
+    if (!pv) SKIP("model 84108 did not build on this dat");
+    const castlemist::fxsim::SimInput shown = castlemist::fxsim::make_input(*pv);
+    const castlemist::fxsim::SimInput rest = castlemist::fxsim::make_input(*pv, castlemist::fxsim::Bones::AtRest);
+    CHECK_EQ(shown.emitters.size(), size_t{9});
+    CHECK(rest.restClip);
+    size_t hidden = 0;
+    for (const auto& e : rest.emitters) hidden += e.hidden ? 1 : 0;
+    CHECK_EQ(hidden, rest.emitters.size());
+    castlemist::fxsim::Sim a(shown, 1), b(rest, 1);
+    for (int i = 0; i < 120; ++i) { a.step(1.0f / 60.0f); b.step(1.0f / 60.0f); }
+    CHECK(!a.frame().particles.empty());
+    CHECK(b.frame().particles.empty());
+    size_t alphaBlended = 0, doubled = 0;
+    for (const auto& c : pv->clouds) {
+        if (c.materialIndex >= pv->materials.size()) continue;
+        const ModelMaterialCPU& m = pv->materials[c.materialIndex];
+        if (!m.hasRenderState) continue;
+        if (((m.renderState >> 12) & 0xf) == 5) ++alphaBlended;   // bgfx source factor SrcAlpha
+        if (m.colourTimesTwo) ++doubled;
+    }
+    std::printf("    %zu clouds: %zu blend by SrcAlpha, %zu on a shader that doubles the colour\n", pv->clouds.size(), alphaBlended, doubled);
+    CHECK(alphaBlended > 0);
+    CHECK(doubled > 0);
+}
+
+// The warclaw 3376226 has three clouds. Two (25 emitters, sprites 23 to 86 units across the
+// half-size that grow 6 to 50 a second) are on AMAT 2329257, whose pixel shader reads the scene
+// behind it (texture role 36) and takes the vertex colour as parameters: x a brightness, y how
+// much of the scene shows through, z the offset strength (alpha x sat(1 - z)), w the opacity.
+// Their "colours" (0.5, 1, 1, 1) to (0.4, 0, 0.71, 0) are those. The third cloud's sparks are on
+// AMAT 1861600: 2 x texture x colour (add r2.xyz, r1, r1), written x alpha for a One blend.
+// Every emitter sets file flags 0x10, so the second size pair (0.10 to 0.51) is never used.
+CM_TEST(dat, fx_3376226_warclaw_haze_is_a_scene_distortion) {
+    if (!ensure_template()) SKIP_NO_DATA("no gw2_packfile.json struct template");
+    auto pv = fixture_model(3376226, true);
+    if (!pv) SKIP("model 3376226 did not build on this dat");
+    CHECK_EQ(pv->clouds.size(), size_t{3});
+    size_t distort = 0, plain = 0, distortEmitters = 0;
+    for (const auto& c : pv->clouds) {
+        if (c.materialIndex >= pv->materials.size()) { CHECK(c.materialIndex < pv->materials.size()); continue; }
+        const ModelMaterialCPU& m = pv->materials[c.materialIndex];
+        CHECK(m.hasRenderState);
+        CHECK(m.recipe != nullptr);
+        if (m.sceneDistortion) {
+            ++distort;
+            distortEmitters += c.emitterIndices.size();
+            CHECK_EQ(int((m.renderState >> 12) & 0xf), 5);   // SrcAlpha
+            if (m.recipe) {
+                CHECK(m.recipe->inputs.vertexColor);
+                CHECK(std::find(m.recipe->inputs.vertexColorFeeds.begin(), m.recipe->inputs.vertexColorFeeds.end(), "coord") !=
+                      m.recipe->inputs.vertexColorFeeds.end());
+            }
+            for (uint32_t ei : c.emitterIndices)
+                if (ei < pv->emitters.size()) CHECK(pv->emitters[ei].scaleInitial[0][0] > 20.0f);   // the big ones
+        } else {
+            ++plain;
+            CHECK(m.colourTimesTwo);
+            CHECK_EQ(int((m.renderState >> 12) & 0xf), 2);   // One
+            if (m.recipe) CHECK(m.recipe->alpha.output == "premultiplied");
+            for (uint32_t ei : c.emitterIndices)
+                if (ei < pv->emitters.size()) CHECK(pv->emitters[ei].scaleInitial[0][1] < 6.0f);
+        }
+    }
+    for (const auto& e : pv->emitters) CHECK(e.flags & 0x10);
+    std::printf("    3 clouds: %zu scene distortions (%zu emitters), %zu plain\n", distort, distortEmitters, plain);
+    CHECK_EQ(distort, size_t{2});
+    CHECK_EQ(plain, size_t{1});
+    // The flames are a mesh on AMAT 2329258: unlit, opacity from the diffuse alpha, colour x alpha.
+    size_t flames = 0;
+    for (const ModelMaterialCPU& m : pv->materials)
+        if (m.recipe && !m.sceneDistortion && m.isEffect && !m.recipe->lighting.lit &&
+            m.recipe->alpha.output == "premultiplied" && m.recipe->alpha.diffuseAlpha == "opacityAndGlow" &&
+            !m.recipe->inputs.vertexColor)
+            ++flames;
+    CHECK_EQ(flames, size_t{1});
+}
+
+// The splash of 1601555 is a strip 20..30 wide and 7 high that narrows by 15 a
+// second and grows 5 a second taller: two extents, each with its own rate (file flags 0x10
+// clear). Its spray (emitter 1) stores the same Y pair but sets 0x10: square, X alone.
+CM_TEST(dat, fx_sim_1601555_splash_changes_both_extents) {
+    if (!ensure_template()) SKIP_NO_DATA("no gw2_packfile.json struct template");
+    auto pv = fixture_model(1601555, false);
+    if (!pv) SKIP("model 1601555 did not build on this dat");
+    const castlemist::fxsim::SimInput in = castlemist::fxsim::make_input(*pv);
+    if (in.emitters.size() != 4) { CHECK_EQ(in.emitters.size(), size_t{4}); return; }
+    CHECK(!(in.emitters[0].e.flags & 0x10));
+    CHECK(in.emitters[1].e.flags & 0x10);
+    castlemist::fxsim::Sim sim(in, 1);
+    size_t splash = 0, spray = 0;
+    for (int i = 0; i < 240; ++i) {
+        sim.step(1.0f / 60.0f);
+        for (const castlemist::fxsim::Particle& p : sim.frame().particles) {
+            if (p.emitter == 0) {
+                ++splash;
+                CHECK(p.size0[0] >= 20.0f && p.size0[0] <= 30.0f);
+                CHECK_NEAR(p.size0[1], 7.0f, 1e-4f);
+                CHECK_NEAR(p.growth[0], -15.0f, 1e-4f);
+                CHECK_NEAR(p.growth[1], 5.0f, 1e-4f);
+            } else if (p.emitter == 1) {
+                ++spray;
+                CHECK(p.size0[0] >= 0.3f && p.size0[0] <= 0.75f);
+                CHECK_NEAR(p.size0[1], p.size0[0], 1e-6f);
+                CHECK_NEAR(p.growth[1], 0.0f, 1e-6f);
+            }
+        }
+    }
+    CHECK(splash > 0);
+    CHECK(spray > 0);
+}
+
 // The model viewer's LOD view (model_lod_view.h) on real stand-ins. 3132869 (a Mists vault
 // prop, world_lods.h) has ordinary meshes, a flag-4 "lod" and a flag-1 "lod01": LOD 0, the
 // default, draws the ordinary meshes and neither stand-in; "Far stand-in" draws only the
@@ -2281,5 +2896,33 @@ CM_TEST(dat, lod_view_skiff_levels_3223849_3256237) {
         CHECK((lod_view_offset(1, 3, pv->radius) - lod_view_offset(0, 3, pv->radius) - width) / width > 2.0f);
         CHECK_NEAR((lod_view_offset(1, 3, half[0]) - lod_view_offset(0, 3, half[0]) - width) / width, kLodViewMargin,
                    1e-4f);
+    }
+}
+
+// A material's one constant as its flat colour (material_tint.h), through build_model_preview. A
+// glTF writes it as baseColorFactor, so a lost fade is a black or a solid shape in Blender.
+CM_TEST(dat, a_lone_constant_gives_the_material_its_tint) {
+    if (!ensure_template()) SKIP_NO_DATA("no gw2_packfile.json struct template");
+    struct Case { uint32_t file; const char* name; float rgba[4]; };
+    const Case cases[] = {
+        {2871790, "opacity", {1, 1, 1, 0}},            // AMAT 1465535, an invisible hull: no shader read
+        {2854891, "ghotint", {0, 0, 0, 0}},            // four zeros: no colour until a clip gives one
+        {2916645, "fadedif", {1, 1, 1, 0.501f}},       // AMAT 185120: alpha x fadedif.x
+        {3769589, "fadedif", {0, 0, 0, 0}},            // AMAT 54544: colour x fadedif.x, 0 at rest
+        {3790384, "dcolor", {0, 0.6314f, 1, 1}},
+        {499261, "distort", {1, 1, 1, 0}},             // AMAT 47396, heat haze: no picture of its own
+    };
+    for (const Case& c : cases) {
+        const auto model = fixture_model(c.file);
+        CHECK(model != nullptr);
+        if (!model) continue;
+        size_t found = 0;
+        for (const ModelMaterialCPU& m : model->materials) {
+            if (m.namedConstantVectors.size() != 1 || m.namedConstantVectors[0].first != c.name) continue;
+            ++found;
+            for (int k = 0; k < 4; ++k) CHECK_NEAR(m.tint[k], c.rgba[k], 1e-3f);
+        }
+        if (!found) std::printf("  %u: no material with %s alone\n", c.file, c.name);
+        CHECK(found > 0);
     }
 }

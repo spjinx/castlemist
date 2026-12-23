@@ -18,7 +18,8 @@ samples: []
 What the world export reads from a map file for audio, decals and the interactables work, and what each
 field is known to mean. Everything is read by template field name (dumps/packfile/gw2_packfile.json, the
 11-10 patch's Gw2-64.exe); anything beyond the names is **UNPROVEN** unless a line here says how it was
-checked.
+checked. Several points were settled on 2026-12-22 by counts over all 289 map files, all 1,560 map objects
+and all 21,201 sound scripts; each has a dated line below, and [gw2-proofs.md](gw2-proofs.md) has the counts.
 
 ## Chunks
 
@@ -32,7 +33,8 @@ checked.
 | `env` (spawns, audio) | `PackMapEnvData{Global,Local,Override}*` | `parseMapEnvSpawns` | `environment.spawns`, `audio.envTokens` |
 
 All five chunks are in load_world's read set, so the manifest `chunks` block marks them `read` and the
-"chunk ... not read" lines for them are gone. Still unread: trni, shex, octm, exp (no owner).
+"chunk ... not read" lines for them are gone. Still unread: trni, octm, exp (no owner). shex is the map's
+baked sun shadow; it is decoded in [gw2-map-shadows.md](gw2-map-shadows.md).
 
 ### audi (MapAudio_48740)
 
@@ -43,7 +45,9 @@ All five chunks are in load_world's read set, so the manifest `chunks` block mar
 
 Measured: the chunk is present but **empty** (no ambient slot, no region, no dep) on Lowland Shore 3414888,
 Janthir Syntri 3415804, the Labyrinth 2499169, the Mad realm maps 506592 / 506739, Hearth's Glow 3399578 and
-Comosus Isle 3718508; 191000 has one dep. So the map ambience comes from elsewhere (below). Region semantics
+Comosus Isle 3718508; 191000 has one dep. **All maps (2026-12-22, PROVEN): none of the 289 map files sets any
+of the four ambient slots or has a region; the only audi data in the archive is 81 `audioDepArray` rows.**
+So the map ambience comes from elsewhere (below). Region semantics
 (prism of points + height vs sphere of radius, overrideMode, priority blending) are UNPROVEN.
 
 ### Map content objects (cntc type 45) -- "MapDef"
@@ -62,7 +66,20 @@ The public open-world maps (Lowland Shore and Janthir Syntri themselves) do not 
 API ids are not derivable from the dat this way; `--api-map-id` adds ids by hand. The map file sits in field
 104 (container `mapc`) on all of these. Fields 56 / 64 are AMSP fileIds; Ambience.cs found them as the
 surface / underwater ambience for the Mad realm and homestead maps. 2666519 holds two underwater drones
-(drnundwtrhi / lo). That the client plays field 56 by day and by night, and 64 below water, is UNPROVEN.
+(drnundwtrhi / lo). That the client plays field 56 by day and by night, and 64 below water, is not read in
+the client, but the data says so on every map object (2026-12-22, LIKELY):
+
+- The map object has **four** sound script slots, 56, 64, 72 and 80 (1,145 / 1,293 / 336 / 305 of the 1,560
+  objects fill them), then textures and one `prlt` file. 305 objects are placeholders: every slot holds the
+  same script 2585298, whose only sound is `stopall`.
+- Slot 56, without the placeholders: 104 different scripts. 72 of them hold sounds with `day` in the name
+  and sounds with `ngt` in the name, in the same script (522 of the 840 uses). So one script covers day and
+  night; there is no separate night slot.
+- Slot 64, without the placeholders: 988 uses of 12 scripts. 823 uses are one of three underwater drone
+  scripts (729665, 2666519, 771358: `drnundwtrhi` / `lo`), 119 are a `loop` script (1007337 / 1007338) and
+  41 a water loop (`drnwtrlpalla`).
+- Slot 72 (31 uses of 5 scripts without the placeholders) holds more ambient beds (bees, birds, wind);
+  slot 80 is never used except by the placeholder. What 72 is for stays OPEN.
 
 The CLI reads these once per export (`read_map_def`, about 30 s for every content pack through the index DB;
 the content map fallback has no field offsets, so no 56 / 64).
@@ -85,12 +102,20 @@ Music resolution (`resolve_map_music`), first rule that finds anything wins:
    (`namePair`, UNPROVEN; it reproduces Music.cs's Hearth's Glow `homesteadday` from "HomesteadBoreal");
 4. else the warning `music: no playlist found`.
 
-Measured (WP13 exports, settings AMSP 184774: 1819 playlists, distanceScale 39.37 -- inches per metre,
-meaning UNPROVEN): Lowland Shore gets `wilddeltaday` (12 files) by namePair from "WildDelta" (no
+Measured (WP13 exports, settings AMSP 184774: 1819 playlists, distanceScale 39.3701, inches
+per metre): Lowland Shore gets `wilddeltaday` (12 files) by namePair from "WildDelta" (no
 `wilddeltangt` exists); Janthir Syntri ("WildIsland") finds nothing; Hearth's Glow gets `homesteadday` (the
 same four files as Music.cs) and `homesteadngt`. No map script on these maps has a musicCue or a playlist token
 in its handlers (2666519's handlers are drnundwtrhi / lo). The env blocks' two audio tokens on both Janthir
-maps do not decode to letters (hashes, UNPROVEN).
+maps do not decode to letters: they are zero (2026-12-22). **Over all maps the env audio tokens are weather
+names, and each names a sound object (PROVEN):** the 289 maps hold 1,102 `audio[].token` values, 889 of them
+0. The other 213 are ten words: `rainheavy` (75), `rainlight` (75), `raindrop` (17), `rainfire` (14),
+`rnrklt` (10), `sandstormhv` (8), `snowheavy` (7), `dustlight` (4), `dustheavy` (2), `rnrkhd` (1). Content
+type 266 has exactly 8 objects, in the folder `Gw2.Common.Audio`; each is 88 bytes with a sound script at
+offset 40 and a token at offset 48, and the 8 tokens are 8 of those ten words, one each (rainheavy 42803,
+rainlight 42799, raindrop 42815, rainfire 42814, sandstormhv 819343, snowheavy 710696, dustlight 710698,
+dustheavy 710695). A random 64-bit token would match none. The scripts hold rain, wind, sand and snow
+loops. `rnrklt` and `rnrkhd` (11 uses on 5 maps) have no object and no script names them: OPEN.
 
 The Labyrinth's hand tables (Ambience.cs 888745, Music.cs madkingmaze) were found by name searches over
 every AMSP, not from map data: Ambience.cs itself says the Labyrinth's map object 866 names 499710. So the
@@ -121,6 +146,11 @@ propIds join to `cells[].instances[].guid`.
 - surf: `attributeData[] {Id, Sound (token64), flags}`, `toolData[] {name, category, color}`,
   `terrainArray[] {chunkCoord, overrideArray[] {surfaceId, bitArray[]}}`, `propArray[] {propId,
   overrideArray[]}`. Exported report-only (attributes and override counts; the bit arrays are not decoded).
+  **`Sound` is a three-letter ground code (2026-12-22, LIKELY):** the 289 maps use 27 codes (`rck`, `stn`,
+  `wds`, `drt`, `mts`, `wdh`, `mth`, `grs`, `clo`, `gla`, `snd`, `crm`, `mtg`, `lvs`, `wtr`, `wdt`, `brd`,
+  `mud`, `wed`, `ice`, `snw`, `wad`, `lav`, `pud`, `con`, `jad`, `cla`). Footstep sounds are named
+  `footsm<code>` and `footlg<code>`, and their handlers `runtoe<code>`, `walkheel<code>` and so on: 13 of
+  the codes end the footstep sound names of about 210 scripts each. So the code picks the footstep sound.
 
 ### env spawn lists and audio tokens
 
@@ -129,3 +159,40 @@ Every env block (dataGlobal, dataLocalArray[i], dataOverrideArray[i]) has `spawn
 modelFile, maxConcurrent}}` + `targets[]`, and `audio[]` (ptr array) -> `token`. Both Janthir maps have no
 spawn groups and two dataGlobal audio tokens; the Clock Tower 506739 and Comosus 3718508 have 3 spawn groups.
 What the client spawns from them is UNPROVEN; the export is report-only.
+
+## Prop sounds and weather sounds in the export (2026-12-22)
+
+Content type 108 (88 bytes) ties a placed prop to a sound script: script file at offset 40, the prop's prp2
+guid at 48. Type 266 ties an env audio word to one the same way. `read_map_content` reads both,
+`map_sound_export.cpp` writes `audio/map_sounds.json` and each sound file once under `audio/map_sounds/`.
+`gw2dat_cli map-sounds` prints what a map has.
+
+Counted over the 402 scripts that type 108 names (44,029 objects): 359 scripts have a loop (40,201 uses), 26
+sounds have a repeat time and none of those loops, 26 scripts hold one-shots only (2,463 uses), 11 are empty.
+87 scripts have a loop but neither a handler nor a trigger, so nothing in the script can start that loop later.
+
+Which sounds keep playing is a **rule of ours (LIKELY, not read in the client)**: only loops and sounds with
+a repeat time. With no trigger, all of them. With triggers, those cued by the trigger named after the prop's
+clip, else `zeropose`, else `on` (a guess). One-shots are left out and named in the export log.
+
+Trigger names carry a number in their top 4 bits, as clip names do (4 leads in, 8 loops). The rule compares them
+without it: 1226352 has `on` 4 (`turnon`) and `on` 8 (`onloop`), 3378353 has two `on` keys. Cue and sound names
+are compared exactly. Some cues name a handler. Its bytecode is `04 02 <token> 12 01 00 00 00` (play that sound),
+often after `04 02 <token> 12 0d ... 0f 24 00` (skip it when it plays already: the 0x24 is the jump to the end).
+Only these two shapes are followed (`hfire` in 1195463, `hloopa` in 1948096); `12 09` with one token and `12 08`
+alone are in the handlers named *stop and stopall. LIKELY, read from the data.
+
+A prop can have two scripts with one file (flags: 978637 and 1820102 both loop 44077). The export keeps the first.
+A model's own script can hold the same loop too (torch 72618: own 72615 and bound 3728929 both loop 72614); the
+Unity importer then drops the model's own. Model 71947's own script 71946 has a `zeropose` key that only stops all
+sounds, while the bound 1188117 loops another file (44313, own 70396): nothing doubles, both are kept.
+
+A sound's range comes from its volume envelope over distance; a sound without one takes its category's
+(`propsmall`, `propmed`, `ambient`, ...) from the audio settings script.
+
+Not known: where a local environment block's area lies (its weather sound starts switched off in Unity), and
+the words `rnrklt` and `rnrkhd` (no object).
+
+The Labyrinth's two scripts by content: 499710, which its map object names, holds wind loops, wolves, crows,
+thunder and bats. 888745 holds a hollow wind loop and one-shots of the Mad King, ghosts and a waterphone behind
+the handler `hmadkingmaze`; no map data names it. The importer takes 499710.

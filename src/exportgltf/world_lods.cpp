@@ -62,8 +62,7 @@ int append_cloth_meshes(ModelPreview& m) {
         }
         if (agree < 0)
             for (GVertex& v : mesh.vertices) {
-                v.nx = -v.nx; v.ny = -v.ny; v.nz = -v.nz;
-                v.bx = -v.bx; v.by = -v.by; v.bz = -v.bz;
+                v.nx = -v.nx; v.ny = -v.ny; v.nz = -v.nz;  // the tangents follow the UVs, not the side
             }
         cloth_wave_weights(mesh, cp.lockCount);
         m.meshes.push_back(std::move(mesh));

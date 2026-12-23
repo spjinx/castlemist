@@ -40,11 +40,43 @@ struct Layout {
     int width = 0, height = 0;
     float cx = 0, cy = 0, radius = 0;          ///< dome: centre (zenith) and horizon radius
     float left = 0, top = 0, w = 0, h = 0;     ///< panorama: the 360 x 90 degree rectangle
+    bool operator==(const Layout&) const = default;
 };
 
 /// The dome: the largest circle that fits with kMargin around it. The panorama:
 /// a 4:1 rectangle (equal degrees across and up), as wide as fits, centred.
 Layout make_layout(Projection proj, int width, int height);
+
+/// @brief How far the view is zoomed in and which part of the map it shows.
+///
+/// (u, v) is the map point at the view's centre, from the map's own centre: in
+/// radii for the dome, in map widths and heights for the panorama. So it holds
+/// when the window changes size. Zoom 1 is the whole map, always centred.
+struct ZoomPan {
+    float zoom = 1, u = 0, v = 0;
+    bool operator==(const ZoomPan&) const = default;
+};
+constexpr float kZoomMin = 1.0f, kZoomMax = 64.0f;
+
+/// The map of @p fit (make_layout) as @p zp shows it, in the same view.
+Layout zoom_layout(const Layout& fit, const ZoomPan& zp);
+/// @p zp at @p zoom (kept in the limits), the map point under (mx, my) staying
+/// where it is. The view's centre never leaves the map, so a point outside the
+/// map may move; at kZoomMin the map is centred again.
+ZoomPan zoom_at(const Layout& fit, const ZoomPan& zp, float zoom, float mx, float my);
+/// @p zp after the map was dragged by (dx, dy) pixels, kept on the map.
+ZoomPan pan_by(const Layout& fit, const ZoomPan& zp, float dx, float dy);
+/// The next step of the image view's zoom ladder, in the limits.
+float zoom_step(float zoom, int direction);
+/// "150 %", as the image view writes it.
+std::wstring zoom_text(float zoom);
+
+/// @brief Where a picture drawn for layout @p from goes in a view that shows
+///        @p to: the stand-in until the sharp one is drawn. Same projection only.
+struct PictureRect {
+    float x = 0, y = 0, w = 0, h = 0;
+};
+PictureRect picture_rect(const Layout& from, const Layout& to);
 
 /// @brief Screen position of direction (e0, e1). False for a non-finite angle or
 ///        one below the horizon (e1 < 0), which the map does not show; the
@@ -70,15 +102,33 @@ struct Axes {
 };
 Axes sprite_axes(const Layout& layout, float e0);
 
+struct Point {
+    float x = 0, y = 0;
+};
+using Line = std::vector<Point>;
+
+/// Degrees between grid lines: 30 for the whole map, down to 1 when zoomed in.
+int grid_step(const Layout& layout, float zoom);
+/// The horizon, and the grid's lines every @p step degrees. Only what crosses
+/// the view, so a deep zoom costs no more than the whole map.
+std::vector<Line> horizon_lines(const Layout& layout);
+std::vector<Line> grid_lines(const Layout& layout, int step);
+
 /// @brief What the view draws stars at.
 struct View {
     Layout layout;
     float size = 2.0f;          ///< the size slider: sprite width = size x S x the rectangle's atlas pixels
     int atlas_w = 0, atlas_h = 0;  ///< 0: no atlas (dots, sized as if it were 256 square)
+    bool operator==(const View&) const = default;
 };
 
 /// Default and range of View::size.
 constexpr float kSizeDefault = 2.0f, kSizeMin = 0.5f, kSizeMax = 8.0f;
+
+/// View::size at @p zoom for the slider's @p size: the stars grow slower than the
+/// map (its square root), so they spread apart, and only up to their picture's own
+/// size (one atlas pixel on one screen pixel), so they never blur.
+float zoomed_star_size(float size, float scale, float zoom);
 
 /// @brief A star's sprite half-extents in pixels along its u and v axes:
 ///        0.5 x size x S x (rectangle in atlas pixels), at least 0.5.

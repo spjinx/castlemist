@@ -111,6 +111,10 @@ struct CliForm {
 CliForm make_form(const castlemist::cli::Command& c, const CliContext& ctx);
 /// The path make_form gives output flag @p f.
 std::string default_output_path(const castlemist::cli::Command& c, const castlemist::cli::Flag& f, const CliContext& ctx);
+/// Gives @p field of @p form a value of the user's own. The paths and ids make_form
+/// filled in for the field's alternatives (a one-of group) are taken out: the program
+/// refuses two of them.
+void set_field(CliForm& form, CliField& field, std::string value);
 /// Puts typed arguments into @p form (each replaces the prefilled value). "" when
 /// every one is a flag of the command with the value it needs; otherwise why not
 /// (an unknown flag, a missing value, a key flag, a stray word).

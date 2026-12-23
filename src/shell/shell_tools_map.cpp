@@ -19,10 +19,12 @@
 #include "shell_tools.h"
 
 #include "shell_app.h"
+#include "shell_map_props.h"
 #include "shell_win32.h"
 
 #include "map_window_ui.h"  // generated from ui/map_window_ui.slint
 
+#include "castlemist/ui/shell_map_names.h"
 #include "castlemist/ui/shell_map_window.h"
 
 #include <algorithm>
@@ -45,6 +47,7 @@ slint::SharedString ss(const std::wstring& s) { return ss(to_utf8(s)); }
 struct MapTool {
     App& app;
     slint::ComponentHandle<mui::MapWindow> win = mui::MapWindow::create();
+    MapPropsList props{win};     ///< the prop list beside the view
     slint::ComponentHandle<mui::MapPrompt> prompt = mui::MapPrompt::create();
     std::shared_ptr<slint::VectorModel<mui::MapItem>> controls = std::make_shared<slint::VectorModel<mui::MapItem>>();
     std::shared_ptr<slint::VectorModel<slint::SharedString>> warnings = std::make_shared<slint::VectorModel<slint::SharedString>>();
@@ -59,6 +62,10 @@ struct MapTool {
     cm::Palette palette{};
     bool palette_set = false;
     std::wstring line_seen, warnings_seen;
+    uint32_t shown_id = 0;       ///< the map file in the window's heading
+    uint64_t names_seen = 0;     ///< map_names_serial() of the heading and of the prompt's list
+    std::vector<cm::MapChoice> choices;
+    std::shared_ptr<slint::VectorModel<mui::MapChoiceItem>> choice_items = std::make_shared<slint::VectorModel<mui::MapChoiceItem>>();
     slint::Timer open_timer, poll_timer, place_timer, prompt_timer;
 
     explicit MapTool(App& a) : app(a) {}
@@ -98,6 +105,7 @@ struct MapTool {
             // The keys (WASD, Tab, F) belong to the view again, not to the button.
             cm::map_focus_view();
         });
+        props.wire([this] { return hwnd; });
         win->window().on_close_requested([this] {
             close_view();
             return slint::CloseRequestResponse::HideWindow;
@@ -108,9 +116,21 @@ struct MapTool {
             if (state == slint::RenderingState::BeforeRendering) place();
         });
 
+        prompt->set_choices(choice_items);
         prompt->on_edited([this](slint::SharedString text) {
-            prompt->set_valid(cm::parse_map_file_id(to_wide(std::string(text.data(), text.size()))).has_value());
+            list_choices(std::string(text.data(), text.size()), true);
             prompt->set_error("");
+        });
+        prompt->on_moved([this](int by) {
+            if (choices.empty()) return;
+            const int last = static_cast<int>(choices.size()) - 1;
+            const int row = std::clamp(prompt->get_current() + by, 0, last);
+            prompt->set_current(row);
+            prompt->set_valid(true);
+            prompt->invoke_show_row(row);
+        });
+        prompt->on_picked([this](int row) {
+            if (row >= 0 && static_cast<size_t>(row) < choices.size()) open_picked(choices[static_cast<size_t>(row)].file_id);
         });
         prompt->on_accepted([this](slint::SharedString text) { accept_prompt(std::string(text.data(), text.size())); });
         prompt->on_cancelled([this] { end_prompt(); });
@@ -141,8 +161,7 @@ struct MapTool {
             host_pending();
             return;
         }
-        win->set_heading(ss("Map " + std::to_string(file_id)));
-        win->set_caption(ss("Map Window - " + std::to_string(file_id)));
+        head(file_id);
         win->set_map_open(false);
         win->set_stage("Opening the map…");
         win->show();
@@ -162,6 +181,26 @@ struct MapTool {
         });
     }
 
+    /// The heading and the caption: the map's name and its file id.
+    void head(uint32_t file_id) {
+        cm::want_map_names();
+        shown_id = file_id;
+        const std::string title = cm::map_file_title(cm::map_names(), file_id);
+        win->set_heading(ss("Map " + title));
+        win->set_caption(ss("Map Window - " + title));
+    }
+
+    /// Map names came: the heading and the prompt's list show them.
+    void names_changed() {
+        if (names_seen == cm::map_names_serial()) return;
+        names_seen = cm::map_names_serial();
+        if (hwnd && shown_id) head(shown_id);
+        if (prompt_open) {
+            const slint::SharedString t = prompt->get_value();
+            list_choices(std::string(t.data(), t.size()), prompt_typed);
+        }
+    }
+
     void host_pending() {
         const uint32_t file_id = pending;
         pending = 0;
@@ -176,8 +215,7 @@ struct MapTool {
         }
         line_seen.clear();
         warnings_seen.clear();
-        win->set_heading(ss("Map " + std::to_string(file_id)));
-        win->set_caption(ss("Map Window - " + std::to_string(file_id)));
+        head(file_id);
         raise_tool_window(hwnd);
         refresh();
         place();
@@ -229,8 +267,14 @@ struct MapTool {
         if (win->get_failed() != st.failed) win->set_failed(st.failed);
         if (win->get_progress() != st.progress) win->set_progress(st.progress);
         if (win->get_warning_count() != st.warning_count) win->set_warning_count(st.warning_count);
-        const slint::SharedString keys = ss(cm::map_control_state(MC::Help).text);
+        std::wstring help = cm::map_control_state(MC::Help).text;
+        // With the prop list open a click chooses instead (MapPropsList::picked).
+        const std::wstring opens = L"click a prop to open it";
+        if (const size_t at = help.find(opens); props.is_open() && at != std::wstring::npos)
+            help.replace(at, opens.size(), L"click a prop to choose it, N next one, P previous one, Esc take it off");
+        const slint::SharedString keys = ss(help);
         if (win->get_keys() != keys) win->set_keys(keys);
+        props.tick();
     }
 
     /// The native view over its Slint placeholder.
@@ -258,6 +302,7 @@ struct MapTool {
         closing = true;
         cm::map_close();
         closing = false;
+        props.forget();
         hwnd = nullptr;   // asked for again at the next show
     }
 
@@ -278,7 +323,45 @@ struct MapTool {
 
     // ---- the prompt ----
 
-    /// Tools > Map Window...: asks for a map fileId, modal to the browser, as the classic prompt.
+    bool prompt_typed = false;   ///< the box was edited since the prompt opened
+
+    /// The prompt's list for @p text. A name picks the first match; a number is a file id
+    /// (the list then only shows the maps it fits). Until the box is edited, every map.
+    void list_choices(const std::string& text, bool typed) {
+        prompt_typed = typed;
+        choices = cm::map_choices(cm::map_names(), typed ? text : std::string());
+        std::vector<mui::MapChoiceItem> items;
+        items.reserve(choices.size());
+        const std::optional<uint32_t> id = cm::parse_map_file_id(to_wide(text));
+        int current = -1;
+        if (id) {
+            // A number is a file id, or a map id when no map file has it.
+            const uint32_t base = cm::base_of_file_id(*id);
+            bool is_file = base != 0;
+            if (base && app.cat && app.cat->indexed) {
+                const auto row = app.cat->row_of_base.find(base);
+                is_file = row != app.cat->row_of_base.end() && app.cat->kind_of_row(row->second) == cm::Kind::Map;
+            }
+            current = cm::map_choice_of(cm::map_names(), choices, *id, is_file);
+        }
+        for (const cm::MapChoice& c : choices) {
+            mui::MapChoiceItem it{};
+            it.name = ss(c.name);
+            it.detail = ss(c.detail);
+            it.file = ss(std::to_string(c.file_id));
+            it.asset = c.codename;
+            items.push_back(it);
+        }
+        if (current < 0 && !id && typed && !text.empty() && !items.empty()) current = 0;
+        choice_items->set_vector(std::move(items));
+        const std::string status = cm::map_names_status();
+        prompt->set_list_note(ss(status.empty() ? "No map matches." : status));
+        prompt->set_current(current);
+        prompt->set_valid(id.has_value() || current >= 0);
+        prompt->invoke_show_row(std::max(current, 0));
+    }
+
+    /// Tools > Map Window...: asks for a map (its name or its fileId), modal to the browser, as the classic prompt.
     void ask(uint32_t initial) {
         if (app.quitting || prompt_open) {
             if (prompt_hwnd) raise_tool_window(prompt_hwnd);
@@ -288,7 +371,8 @@ struct MapTool {
         prompt_open = true;
         const std::string text = initial ? std::to_string(initial) : std::string();
         prompt->set_value(ss(text));
-        prompt->set_valid(cm::parse_map_file_id(to_wide(text)).has_value());
+        cm::want_map_names();
+        list_choices(text, false);
         prompt->set_error("");
         prompt->show();
         prompt_timer.start(slint::TimerMode::Repeated, milliseconds(10), [this] {
@@ -309,15 +393,22 @@ struct MapTool {
     }
 
     void accept_prompt(const std::string& text) {
+        // The picked row (the arrow keys may have left the typed text behind), else the number typed.
+        const int row = prompt->get_current();
+        if (row >= 0 && static_cast<size_t>(row) < choices.size()) return open_picked(choices[static_cast<size_t>(row)].file_id);
         const std::optional<uint32_t> id = cm::parse_map_file_id(to_wide(text));
         if (!id) {
-            prompt->set_error("Enter a map fileId: a whole number from 1 to 4294967295.");
+            prompt->set_error("No map matches. Type a map's name, or its file id.");
             prompt->invoke_focus_input();
             return;
         }
+        open_picked(*id);
+    }
+
+    void open_picked(uint32_t file_id) {
         end_prompt();
         // On the next turn: the open may show a message box of its own.
-        slint::invoke_from_event_loop([this, file_id = *id] {
+        slint::invoke_from_event_loop([this, file_id] {
             if (!app.quitting) cm::map_open(file_id);
         });
     }
@@ -355,7 +446,15 @@ void install_map_tool(App& app) {
     host.closed = [] {
         if (g_map) g_map->on_closed();
     };
+    host.prop_picked = [](uint32_t prop) { return g_map && g_map->props.picked(prop); };
+    host.prop_step = [](int by) {
+        if (g_map) g_map->props.step(by);
+    };
     cm::set_map_host(std::move(host));
+}
+
+void map_tool_names_changed() {
+    if (g_map) g_map->names_changed();
 }
 
 void close_map_tool() {
@@ -491,6 +590,22 @@ struct MapTour : std::enable_shared_from_this<MapTour> {
             });
         });
     }
+    /// The prop list: opened, its first model chosen, the next placement, then closed.
+    void prop_list() {
+        auto self = shared_from_this();
+        g_map->props.show(true);
+        const bool chosen = g_map->props.choose_first("setdressing");   // an effect has no body to turn green
+        g_map->props.step(1);
+        log << "prop list: " << g_map->props.row_count() << " rows, first model " << (chosen ? "chosen" : "NOT chosen") << ", \""
+            << std::string(std::string_view(g_map->win->get_prop_position())) << "\"\n";
+        until([] { return g_map && g_map->props.picture_count() >= 8; }, 20000, [self](bool) {
+            self->log << "  pictures made: " << (g_map ? g_map->props.picture_count() : 0) << "\n";
+            self->shot("04-map-props.png", [self] {
+                if (g_map) g_map->props.show(false);
+                self->finish();
+            });
+        });
+    }
     void open_map() {
         auto self = shared_from_this();
         log << "go.open-in-map-window: " << (app.run_command("go.open-in-map-window") ? "routed" : "NOT routed") << "\n";
@@ -533,7 +648,7 @@ struct MapTour : std::enable_shared_from_this<MapTour> {
                 self->after(12000, [self] {
                     const cm::MapStatus now = cm::map_status();
                     self->log << "  status: " << to_utf8(now.line) << "\n";
-                    self->shot("04-map-window.png", [self] { self->finish(); });
+                    self->shot("04-map-window.png", [self] { self->prop_list(); });
                 });
             });
         });

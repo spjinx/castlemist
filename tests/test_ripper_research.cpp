@@ -578,15 +578,25 @@ CM_TEST(research, unnamed_mesh_node_withholds_the_file_stem) {
 CM_TEST(research, combined_policy_keeps_what_research_needs) {
     AssemblyOptions plain;
     const CombinedPolicy p = combined_policy(plain);
-    CHECK(p.hide_body_under_armor);
-    CHECK(p.hair_under_helm_scalp_only);
+    CHECK_FALSE(p.hide_body_under_armor);  // the whole body, in named meshes on its own atlas
+    CHECK_FALSE(p.hair_under_helm_scalp_only);
+    CHECK(p.pre_armor_body_atlas);
+    CHECK(p.named_body_parts);
     CHECK(p.drop_shared_holster);
-    CHECK_FALSE(p.pre_armor_body_atlas);
     CHECK_FALSE(p.dat_clip_names);
     CHECK_FALSE(p.vrchat_prepare);
+    plain.hide_covered_body = true;  // the in-game look
+    const CombinedPolicy h = combined_policy(plain);
+    CHECK(h.hide_body_under_armor);
+    CHECK(h.hair_under_helm_scalp_only);
+    CHECK(h.drop_shared_holster);
+    CHECK_FALSE(h.pre_armor_body_atlas);
+    CHECK_FALSE(h.named_body_parts);
     AssemblyOptions research;
     research.research = true;
+    research.hide_covered_body = true;  // no say here, nor for VRChat
     const CombinedPolicy r = combined_policy(research);
+    CHECK_FALSE(r.named_body_parts);
     CHECK_FALSE(r.hide_body_under_armor);       // the hidden body kept
     CHECK_FALSE(r.hair_under_helm_scalp_only);  // the full hair kept
     CHECK_FALSE(r.drop_shared_holster);         // weapons sharing a holster kept
@@ -595,7 +605,9 @@ CM_TEST(research, combined_policy_keeps_what_research_needs) {
     CHECK_FALSE(r.vrchat_prepare);
     AssemblyOptions vr;
     vr.vrchat = true;
+    vr.hide_covered_body = true;
     const CombinedPolicy v = combined_policy(vr);
+    CHECK_FALSE(v.named_body_parts);
     CHECK_FALSE(v.hide_body_under_armor);
     CHECK(v.drop_shared_holster);  // VRChat still drops a second weapon on one holster
     CHECK(v.vrchat_prepare);

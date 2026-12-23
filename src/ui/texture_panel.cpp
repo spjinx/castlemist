@@ -213,10 +213,11 @@ void build_rows(State& st, const ModelPreview& model) {
     // Which pixel-shader sampler slot the material's real game shader binds each
     // texture to, when the AMAT resolved. Only these are provably bound by the
     // game itself; everything else is a MODL reference whose use we infer.
-    std::unordered_map<uint32_t, std::unordered_map<int, int>> slotOf;   // matIndex -> (texIdx -> slot)
-    for (const auto& gm : model.gameMaterials) {
+    std::unordered_map<uint32_t, std::unordered_map<int, int>> slotOf;   // material position -> (texIdx -> slot)
+    for (size_t pos = 0; pos < model.gameMaterials.size(); ++pos) {
+        const auto& gm = model.gameMaterials[pos];
         if (!gm.ok) continue;
-        auto& m = slotOf[gm.index];
+        auto& m = slotOf[static_cast<uint32_t>(pos)];
         for (const auto& s : gm.samplers)
             if (s.global == 0 && s.gameTex >= 0) m.emplace(s.gameTex, s.slot);
     }
@@ -242,9 +243,8 @@ void build_rows(State& st, const ModelPreview& model) {
     // gets its own group even when the answer repeats.
     for (size_t mi = 0; mi < model.meshes.size(); ++mi) {
         const ModelMeshCPU& mesh = model.meshes[mi];
-        const ModelMaterialCPU* mat = nullptr;
-        for (const auto& m : model.materials)
-            if (m.index == mesh.materialIndex) { mat = &m; break; }
+        const ModelMaterialCPU* mat =
+            mesh.materialIndex < model.materials.size() ? &model.materials[mesh.materialIndex] : nullptr;
 
         Row h;
         h.header = true;

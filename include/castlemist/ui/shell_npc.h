@@ -102,6 +102,9 @@ public:
     /// Plays clip @p row in the preview; the clip playing stops (back to rest).
     void play_clip(int row);
     void open_model();
+    /// Export and Export to Unity keep the body parts an NPC's armor covers (on unless turned off).
+    bool whole_body() const { return whole_body_; }
+    void set_whole_body(bool on);
     /// Why Export cannot start now ("" when it can): asked before the folder chooser opens.
     std::string export_blocker() const;
     void export_to(const std::wstring& folder);
@@ -111,6 +114,7 @@ public:
     void fetch_names();
 
 private:
+    bool whole_body_ = true;
     struct Impl;
     void emit(unsigned changes);
     void set_status(std::string s);

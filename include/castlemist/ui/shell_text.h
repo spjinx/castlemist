@@ -38,18 +38,23 @@ namespace castlemist::ui::shell {
 // ---------------------------------------------------------------- language --
 
 enum class TextLang : int {
-    Plain,
+    Plain,         ///< Castlemist's own words, a listing: never coloured
     Css,
-    Markup,        ///< HTML and XML
+    Html,
+    Xml,
     JavaScript,
     Json,
     ActionScript,
     Php,
+    Documentation, ///< Markdown and the like: headings, lists, code, links
+    License,       ///< a software licence: titles and links
+    Text,          ///< a file of plain text: links
     Count
 };
-/// "CSS", "HTML / XML", "JavaScript", "JSON", "ActionScript", "PHP"; "" for Plain.
+/// What the viewer calls it: "CSS", "HTML", "Documentation", "Plain text", ...; "" for
+/// Plain, whose text is no file's.
 const char* text_lang_label(TextLang lang);
-/// Same highlighting for a loose text entry and one inside a resource pack.
+/// The language of a file of that kind, never Plain: the same colours for a loose text entry and one inside a resource pack.
 TextLang text_language(core::TextKind kind);
 
 // ----------------------------------------------------------------- colours --
@@ -66,6 +71,8 @@ enum class TextTone : uint8_t {
     Punct,
     Meta,       ///< a doctype, a processing instruction, an entity, `<?php`
     Variable,   ///< a PHP variable
+    Heading,    ///< a title in a document or a licence
+    Link,       ///< a web address
     Count
 };
 
@@ -75,16 +82,19 @@ struct TextToken {
     TextTone tone = TextTone::Plain;
 };
 /// The spans of @p text that are not plain, ascending and never overlapping. HTML
-/// colours the script and style it embeds, PHP the markup around its blocks.
+/// colours the script and style it embeds, PHP the markup around its blocks. Takes time
+/// linear in the text, whatever is in it: a cut-off or malformed text included.
 std::vector<TextToken> text_highlight(std::string_view text, TextLang lang);
 
 // ---------------------------------------------------------------- document --
 
 /// Characters shown of a larger text, and characters coloured. Past the first the
 /// viewer says "Showing the first ..."; past the second it shows plain text and says
-/// so. Both keep a very large file (a 10 MiB export) from stalling the viewer.
+/// so. The first keeps a very large file (a 10 MiB export) from stalling the viewer.
+/// All that is shown is coloured: the largest text of the archive (base 700, 3.1 million
+/// characters of JSON) must be, and 5 million take a fraction of a second on the worker.
 inline constexpr size_t kTextShowLimit = 5'000'000;
-inline constexpr size_t kTextHighlightLimit = 2'000'000;
+inline constexpr size_t kTextHighlightLimit = kTextShowLimit;
 /// The longest row, in columns, when lines are not wrapped: a longer line continues on
 /// the next row (a minified script is one line of a megabyte).
 inline constexpr int kTextMaxRowCols = 2000;
@@ -124,8 +134,9 @@ public:
     uint32_t line_start(size_t i) const { return lines_[i]; }
     uint32_t line_end(size_t i) const;
     TextLang lang() const { return lang_; }
-    /// False for plain text and for a text past the highlight limit.
-    bool highlighted() const { return lang_ != TextLang::Plain && !too_large_; }
+    /// The text has colours to show: false for plain text, for a text past the highlight
+    /// limit, and for one with nothing in it to colour.
+    bool highlighted() const { return !tokens_.empty(); }
     bool too_large_to_highlight() const { return too_large_; }
     bool line_numbers() const { return line_numbers_; }
     const std::vector<TextToken>& tokens() const { return tokens_; }
@@ -237,8 +248,9 @@ struct TextEntry {
     bool raw = false;
     std::vector<uint8_t> bytes;
     std::wstring summary;
-    /// A TextPack (txtv or txtV): `bytes` holds the packfile, and text_entry_listing()
-    /// turns it into every record under its heading (slow: resolves each textId).
+    /// A TextPack (txtm, txtv or txtV): `bytes` holds the packfile, for the text pack
+    /// view (castlemist/ui/shell_textpack.h). text_entry_listing() turns a txtv or
+    /// txtV into every record under its heading (slow: resolves each textId).
     bool textpack = false;
     std::string dat_path;
 };

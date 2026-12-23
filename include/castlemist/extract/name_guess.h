@@ -98,7 +98,7 @@ struct GuessSibling {
 
 /// The sibling tier's N: a texture counts only when at most this many models use it
 /// (the model included). Chosen on the retail index by leave-one-out over the models a
-/// skin already names (docs: the cm/index-clues reports).
+/// skin already names.
 inline constexpr uint32_t kSiblingMaxModels = 10;
 
 /// When a sibling may name a model that has no artist label (review R25 M3).
@@ -391,13 +391,14 @@ GuessRead read_model_parts(std::span<const uint8_t> modl, const nlohmann::json& 
                            const GuessReadLimits& limits = {});
 
 /// The fileIds a bitmap font table (a decompressed AFNT packfile) references, distinct
-/// and ascending: every 16-bit-aligned filename reference in its chunk ({low word, high
-/// word, 0}, both words at least 0x100, as a packfile "filename" field points to).
+/// and ascending: the glyph files its fonts' slots name, read by the table's own layout
+/// (castlemist/format/font_files.h read_afnt(); docs/research/gw2-fonts.md). In the
+/// 2026-12 archive they are 346 headerless glyph files the sniffer calls binary.
 ///
-/// UNPROVEN as a struct: the template has no AFNT layout, so the references are found
-/// by their encoding, not by walking fields. In the 2026-12-17 archive they are the
-/// 346 headerless glyph files the sniffer calls binary (tests/test_catalog_facts_dat.cpp);
-/// a value that only looks like one resolves to no such file and is ignored by readers.
+/// A table that reader does not take (another version or layout) is scanned instead:
+/// every 16-bit-aligned filename reference in its chunks ({low word, high word, 0}, both
+/// words at least 0x100, as a packfile "filename" field points to). The scan also finds
+/// values that only look like a reference; the limits below are the scan's.
 ///
 /// Only each chunk's own data is scanned (a chunk that runs past the payload, up to its
 /// end). Chunk data of more than kMaxFontScanWords whole 16-bit words (counted before the
@@ -411,6 +412,18 @@ inline constexpr size_t kMaxFontScanWords = size_t(1) << 22;
 /// The chunks read_font_links() walks at most (core::chunks()' own cap).
 inline constexpr size_t kMaxFontChunks = 4096;
 
+/// Slot-preserving form for global text id lookup. A missing file leaves a zero
+/// in its own language and block, so later blocks never shift down.
+struct TextManifest {
+    uint32_t per_file = 0;
+    std::vector<std::vector<uint32_t>> files;
+    uint32_t file(uint32_t language, uint32_t id) const {
+        if (!per_file || language >= files.size()) return 0;
+        const auto& lang = files[language];
+        return id / per_file < lang.size() ? lang[id / per_file] : 0;
+    }
+};
+
 /// The string tables a text-pack manifest (a decompressed "txtm" packfile) lists, as
 /// (fileId, language) pairs: TextPackManifest.languages[i].filenames, where i is the
 /// GameLanguage (core/packfile.h language_name()), as `gw2dat_cli text-base` reads it.
@@ -421,7 +434,8 @@ inline constexpr size_t kMaxFontChunks = 4096;
 /// filename slots walked, counted across every language (two may share one array),
 /// exceed @p max_files.
 std::vector<std::pair<uint32_t, uint32_t>> read_text_manifest_files(const std::vector<uint8_t>& txtm,
-                                                                     size_t max_files, bool* failed = nullptr);
+                                                                     size_t max_files, bool* failed = nullptr,
+                                                                     TextManifest* manifest = nullptr);
 /// The languages read_text_manifest_files() accepts: GameLanguage has six.
 inline constexpr uint32_t kMaxTextPackLanguages = 16;
 

@@ -637,11 +637,17 @@ DataBadge data_badge(const std::vector<DataRow>& rows) {
     return b;
 }
 
-std::wstring data_status_summary() {
-    DataBadge b = data_badge(g_rows);
+std::wstring data_status_summary() { return data_status_summary(g_rows); }
+
+std::wstring data_status_summary(const std::vector<DataRow>& rows) {
+    const DataBadge b = data_badge(rows);
+    // The badge leaves the name-guess clues out, but the list shows them: count what it shows.
+    int clues = 0;
+    for (const DataRow& r : rows) clues += r.item == DataItem::NameGuessClues && r.state == Freshness::Stale;
     if (b.stale + b.missing == 0)
-        return L"Everything an export reads is current for the open Gw2.dat. Select a row for its fix.";
-    return std::to_wstring(b.stale) + L" stale, " + std::to_wstring(b.missing) +
+        return std::wstring(L"Everything an export reads is current for the open Gw2.dat. ") +
+               (clues ? L"Only the name-guess clues are stale. " : L"") + L"Select a row for its fix.";
+    return std::to_wstring(b.stale + clues) + L" stale, " + std::to_wstring(b.missing) +
            L" missing. Select a row and click the fix button (or double-click it).";
 }
 

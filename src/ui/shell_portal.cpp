@@ -13,6 +13,7 @@
 #include <cwchar>
 #include <optional>
 
+#include "castlemist/format/content_objects.h"
 #include "castlemist/format/content_schema.h"
 
 namespace castlemist::ui::shell {
@@ -288,10 +289,9 @@ std::wstring opt(const wchar_t* name, const std::optional<uint32_t>& v) { return
 std::wstring index_attr(const wchar_t* name, uint32_t v) {
     return v == 0xFFFFFFFFu ? std::wstring(L" ") + name + L"=\"none\"" : attr(name, v);
 }
-/// content_type_name, or "Type N" where Castlemist has no name for the type.
 std::wstring type_name(uint32_t type) {
-    const char* s = content_type_name(type);
-    return s ? std::wstring(s, s + std::strlen(s)) : L"Type " + std::to_wstring(type);
+    const std::string label = castlemist::cschema::content_type_label(type);
+    return std::wstring(label.begin(), label.end());   // ASCII
 }
 
 } // namespace
@@ -362,6 +362,7 @@ bool write_content_xml(Xml& x, const std::vector<uint8_t>& bytes, const std::vec
         std::wstring head = L"<object" + attr(L"type", o.type) + attr(L"typeName", type_name(o.type)) +
                             attr(L"uid", o.id) + attr(L"dataId", o.data_id);
         if (!o.name.empty()) head += L" name=\"" + Xml::esc(o.name) + L"\"";
+        else if (!o.owner_name.empty()) head += L" partOf=\"" + Xml::esc(o.owner_name) + L"\"";
         if (o.labels.empty() && o.assets.empty()) {
             x.line(2, head + L"/>");
             continue;

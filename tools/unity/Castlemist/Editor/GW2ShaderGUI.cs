@@ -387,7 +387,7 @@ namespace Castlemist
                     {
                         Shader s = Shader.Find(want ? CastlemistMaterials.TessellatedShaderName : "Castlemist/GW2");
                         if (s != null)
-                            foreach (UnityEngine.Object o in editor.targets) { Undo.RecordObject(o, "Tessellate"); ((Material)o).shader = s; }
+                            foreach (UnityEngine.Object o in editor.targets) { Undo.RecordObject(o, "Tessellate"); CastlemistMaterials.SwapShader((Material)o, s); }
                     }
                     if (tess)
                     {

@@ -2,6 +2,12 @@
 /// @brief The single-model render entry point and the orbit camera.
 
 #include "detail/state.h"
+#include "detail/effect_alpha.h"
+
+#include "castlemist/extract/clip_material_anim.h"
+#include "castlemist/native/gw2model.hpp"
+
+#include "castlemist/render/model_view.h"
 
 #include <algorithm>
 #include <cmath>
@@ -20,6 +26,32 @@ namespace {
 // The swap chain is windowed, so DWM composes it (no tearing) and the timer paces
 // the frames.
 constexpr UINT kPresentSync = 0;
+
+// Full: a material whose constants a clip animates (its fades, its colours, `opacity`) takes the
+// selected clip's values at the playhead, or the rest values with no clip
+// (clip_material_anim.h); re-read only when the clip or the playhead changed. The haunted door
+// 499261's energy planes are black at rest, and 3769589's shadow fades in.
+void update_clip_materials() {
+    const int clipNow = (g_clip_index >= 0 && g_clip_index < static_cast<int>(g_clips.size())) ? g_clip_index : -1;
+    const float clipT = clipNow >= 0 ? g_anim_time : 0.0f;
+    static castlemist::extract::ClipMaterialFrame frame;   // reused scratch
+    static LiveConstants now;
+    for (MaterialGPU& g : g_mats) {
+        if (!g.watched || (g.watchClip == clipNow && g.watchTime == clipT)) continue;
+        g.watchClip = clipNow;
+        g.watchTime = clipT;
+        frame.clear();
+        castlemist::extract::eval_clip_material(g.watched->plan, g_clip_uvs, g_clip_consts, clipNow, clipT, frame);
+        now.clear();
+        for (const auto& c : frame.consts)
+            now.push_back({castlemist::model::decodeToken23(c.token), {c.value[0], c.value[1], c.value[2], c.value[3]}});
+        const EffectLook look = effect_look(g.watched->material, &now);
+        std::copy_n(look.tint, 4, g.tint);
+        g.hidden = look.hidden;
+        g.gateBlack = look.gateBlack;
+        set_gate_colours(g.glass.cb, g.watched->material, &now);
+    }
+}
 } // namespace
 
 void orbit(float dyaw, float dpitch) {
@@ -34,14 +66,50 @@ void zoom(float factor) { g_dist = std::clamp(g_dist * factor, 0.2f, 20.0f); }
 
 void reset_view() {
     g_rot = identity();
-    g_dist = kDefaultViewDist;
+    g_dist = g_home_dist = kDefaultViewDist;
+}
+
+void home_view(float aspect) {
+    reset_view();
+    orbit(0.0f, 1.5707963f);   // -Z up becomes the screen's up
+    const float x = g_half_extent[0], y = g_half_extent[1], up = g_half_extent[2];
+    const bool side_on = g_has_model && opens_on_its_side(2.0f * x, 2.0f * y, 2.0f * up);
+    const float down = g_has_model ? home_look_down(2.0f * x, 2.0f * y, 2.0f * up) : 0.0f;
+    orbit(kHomeTurn + (side_on ? 1.5707963f : 0.0f), 0.0f);
+    orbit(0.0f, -down);
+    const float side = std::sqrt(x * x + y * y);   // to any side once turned
+    if (!g_has_model || up + side <= 1e-3f) return;
+    // Far enough that the nearest part of it still fits the frame's height and width.
+    const float t = std::tan(0.5f * kMainFovY);
+    float need = side + std::max((up * std::cos(down) + side * std::sin(down)) / t, side / (t * std::max(aspect, 0.1f)));
+    // A rig alone has no box, only the sphere about its bones: that sphere, whole in a narrow view
+    // too (a dragon's wings are wider than it is tall).
+    if (g_subs.empty()) need = g_radius / std::sin(std::atan(t * std::clamp(aspect, 0.1f, 1.0f)));
+    g_dist = g_home_dist = std::clamp(1.06f * need / g_radius, 0.2f, 20.0f);   // zoom()'s own range
 }
 
 // Draws every scene instance at its world transform. Orbit camera around the
 // scene center (reusing g_rot/g_dist so the existing drag/zoom controls work).
 
+void draw_game_geometry(const SubMesh& s, uint32_t passFlags) {
+    const size_t lod = static_cast<size_t>(std::max(0, s.lod));
+    const UINT paired = g_ibTwins && lod < s.lodPaired.size() ? s.lodPaired[lod] : 0;
+    // The client's cull (BgfxShader_BuildPassCull): bit 1 = CULL_CCW, bit 2 = CULL_CW.
+    if (paired == 0 || !(passFlags & 3u)) {
+        g_ctx->DrawIndexed(s.indexCount, s.indexStart, 0);
+        return;
+    }
+    g_ctx->IASetIndexBuffer(g_ibTwins.Get(), DXGI_FORMAT_R32_UINT, 0);
+    g_ctx->RSSetState((passFlags & 1u) ? g_rsCullBack.Get() : g_rsCullFront.Get());
+    g_ctx->DrawIndexed(paired, s.indexStart, 0);
+    g_ctx->RSSetState(g_rsSolid.Get());
+    if (s.indexCount > paired) g_ctx->DrawIndexed(s.indexCount - paired, s.indexStart + paired, 0);
+    g_ctx->IASetIndexBuffer(g_ib.Get(), DXGI_FORMAT_R32_UINT, 0);
+}
+
 // One copy of the model (render_game draws one per for_each_lod_copy).
-static void render_game_copy(ID3D11Buffer* vbUse) {
+// @p normals: the material's normal map in place of its shading (normal_view.cpp).
+static void render_game_copy(ID3D11Buffer* vbUse, bool normals = false) {
     g_ctx->RSSetState(g_rsSolid.Get());
 
     Vec3 eye; Mat4 view, proj;
@@ -124,6 +192,11 @@ static void render_game_copy(ID3D11Buffer* vbUse) {
         game_update_mat_cbs(g, g_game_vals, tsec, g.clipAnimated ? &g.clipFrame : nullptr);   // scrolls its UV sets by Time
     }
 
+    if (normals) {
+        draw_normal_maps(vbUse, model, mvp);
+        return;
+    }
+
     const float bf[4] = {0, 0, 0, 0};
 
     // Not every material yields a game shader. Its AMAT may be missing, its BGFX
@@ -132,13 +205,16 @@ static void render_game_copy(ID3D11Buffer* vbUse) {
     // simply WAS NOT THERE -- a model rendered with holes, or (when every material
     // failed) not at all. Draw them with the reconstruction material instead: a
     // textured approximation is the right answer for "this material has no game
-    // shader", an invisible mesh never is.
+    // shader", an invisible mesh never is. A mesh with no material at all is an editor
+    // helper the game never draws (mesh_export.cpp leaves it out too): 17797's covered its
+    // hair, 506639's the whole model.
     {
         // Reused scratch (cleared per copy), so a side-by-side frame allocates nothing here.
         static std::vector<const SubMesh*> fallback;
         fallback.clear();
         for (const auto& s : g_subs)
-            if (s.visible && (s.matIndex >= g_game_mats.size() || !g_game_mats[s.matIndex].ok))
+            if (s.drawn() && (s.matIndex < g_mats.size() || g_mats.empty()) &&
+                (s.matIndex >= g_game_mats.size() || !g_game_mats[s.matIndex].ok))
                 fallback.push_back(&s);
         if (!fallback.empty() && g_vs && g_ps && g_il) {
             UINT rstride = sizeof(GVertex), roff = 0;
@@ -162,13 +238,13 @@ static void render_game_copy(ID3D11Buffer* vbUse) {
                 // VS must NOT skin it a second time.
                 CB cb{};
                 cb.exposure = g_light_intensity;
-                cb.lightMode = g_light_follow ? 1.0f : 0.0f;
+                cb.lightMode = g_light_follow ? 1.0f : 0.0f; cb.cbpad2 = ambient_cb();
                 cb.model = model; cb.mvp = mvp;
                 cb.lx = L.x; cb.ly = L.y; cb.lz = L.z;
                 cb.hasSkin = 0.0f;
                 cb.hasTex = (mat && mat->srv) ? 1.0f : 0.0f;
                 cb.hasNormal = (mat && mat->srvNormal) ? 1.0f : 0.0f;
-                cb.isEffect = (mat && mat->isEffect) ? 1.0f : 0.0f;
+                cb.isEffect = (mat && mat->isEffect) ? mat->effectMode : 0.0f;
                 cb.cutout = (mat && mat->cutout) ? 1.0f : 0.0f;
                 cb.tintR = mat ? mat->tint[0] : 1.0f; cb.tintG = mat ? mat->tint[1] : 1.0f;
                 cb.tintB = mat ? mat->tint[2] : 1.0f; cb.tintA = mat ? mat->tint[3] : 1.0f;
@@ -199,14 +275,16 @@ static void render_game_copy(ID3D11Buffer* vbUse) {
     ID3D11SamplerState* samps[16];
     for (int i = 0; i < 16; i++) samps[i] = g_samp.Get();
     g_ctx->PSSetSamplers(0, 16, samps);
+    bind_cutoff();
 
+    bool behind = false, tried = false;   // g_behindSRV holds the solid parts
     auto drawSub = [&](const SubMesh& s) {
         if (s.matIndex >= g_game_mats.size()) return;
         GameMatGPU& g = g_game_mats[s.matIndex];
         if (!g.ok) return;
         g_ctx->IASetInputLayout(g.layout.Get());
         g_ctx->VSSetShader(g.vs.Get(), nullptr, 0);
-        g_ctx->PSSetShader(g.ps.Get(), nullptr, 0);
+        g_ctx->PSSetShader(game_ps(g), nullptr, 0);
         ID3D11Buffer* vcb[] = {g.vcb.Get()};
         ID3D11Buffer* pcb[] = {g.pcb.Get()};
         g_ctx->VSSetConstantBuffers(0, 1, vcb);
@@ -219,26 +297,51 @@ static void render_game_copy(ID3D11Buffer* vbUse) {
             for (int i = 0; i < 16; i++)
                 if (g.lightSlots & (1u << i)) srvs[i] = g_lightSRV.Get();
         }
+        if (behind)
+            for (int i = 0; i < 16; i++)
+                if (g.sceneSlots & (1u << i)) srvs[i] = g_behindSRV.Get();
         g_ctx->PSSetShaderResources(0, 16, srvs);
-        g_ctx->DrawIndexed(s.indexCount, s.indexStart, 0);
+        draw_game_geometry(s, g.passFlags);
     };
 
     // Opaque first, each with its own effect's write mask (see make_opaque_blend_state).
     g_ctx->OMSetDepthStencilState(g_dss.Get(), 0);
     for (const auto& s : g_subs) {
-        if (!s.visible || s.matIndex >= g_game_mats.size()) continue;
+        if (!s.drawn() || s.matIndex >= g_game_mats.size()) continue;
         const GameMatGPU& gm = g_game_mats[s.matIndex];
-        if (!gm.ok || gm.blend) continue;
+        if (!gm.ok || gm.blend || gm.sceneSlots) continue;
         g_ctx->OMSetBlendState(gm.opaqueBlend ? gm.opaqueBlend.Get() : g_blendOpaque.Get(), bf, 0xffffffff);
         drawSub(s);
+    }
+
+    // Then what shows the scene behind it, blended or not: after the solids that scene is made
+    // of and before the see-through parts, which can be in front (gw2bgfx_order_rank).
+    for (const auto& s : g_subs) {
+        if (!s.drawn() || s.matIndex >= g_game_mats.size()) continue;
+        const GameMatGPU& gm = g_game_mats[s.matIndex];
+        if (!gm.ok || !gm.sceneSlots) continue;
+        if (!tried) {   // no copy: they keep their grey stand-in
+            tried = true;
+            behind = copy_scene_behind();
+            g_ctx->IASetVertexBuffers(0, 1, vbs, &stride, &off);
+            bind_cutoff();
+        }
+        g_ctx->OMSetDepthStencilState(gm.depthWrite ? g_dss.Get() : g_dssNoWrite.Get(), 0);
+        g_ctx->OMSetBlendState(gm.blend ? gm.blend.Get() : gm.opaqueBlend ? gm.opaqueBlend.Get() : g_blendOpaque.Get(), bf,
+                               0xffffffff);
+        drawSub(s);
+    }
+    if (behind) {
+        ID3D11ShaderResourceView* none[16] = {};
+        g_ctx->PSSetShaderResources(0, 16, none);   // the copy is a target again next time
     }
 
     // Translucent back-to-front (blend from the AMAT bgfx state), depth read-only.
     static std::vector<const SubMesh*> tsubs;   // reused scratch, like `fallback`
     tsubs.clear();
     for (const auto& s : g_subs)
-        if (s.visible && s.matIndex < g_game_mats.size() && g_game_mats[s.matIndex].ok &&
-            g_game_mats[s.matIndex].blend)
+        if (s.drawn() && s.matIndex < g_game_mats.size() && g_game_mats[s.matIndex].ok &&
+            g_game_mats[s.matIndex].blend && !g_game_mats[s.matIndex].sceneSlots)
             tsubs.push_back(&s);
     if (!tsubs.empty()) {
         auto worldZ = [&](const SubMesh* s) {
@@ -269,6 +372,10 @@ void render_game(ID3D11Buffer* vbUse) {
     for_each_lod_copy([&](int) { render_game_copy(vbUse); });
 }
 
+void render_game_normals(ID3D11Buffer* vbUse) {
+    for_each_lod_copy([&](int) { render_game_copy(vbUse, true); });
+}
+
 // Scene-wide world-normal light pre-pass for the map GameShader mode. Same idea
 // as render_light_prepass but iterating every visible opaque instance so the
 // screen-space light buffer (gSs14) covers the whole map. Fills g_lightTex.
@@ -287,11 +394,12 @@ void render() {
         // Real clips wrap at their duration.
         float dur = g_clips[g_clip_index].duration;
         if (dur > 1e-4f) {
-            g_anim_time += static_cast<float>(dt);
+            g_anim_time += static_cast<float>(dt) * g_playback_speed;
             if (g_anim_time > dur) g_anim_time = std::fmod(g_anim_time, dur);
         }
         rebuild_skel_lines();
     }
+    update_parts();
 
     // Advance the particle simulation every frame (independent of anim playback)
     // so baked fire/glow effects animate even on an idle model. dt from a
@@ -373,7 +481,8 @@ void render() {
     // not compile, or UV islands that cannot be built, leave the ordinary draw, and the
     // legend says the colouring is unavailable.
     if (hasMesh && g_color_by != ColorBy::Off && color_by_drawable()) {
-        render_color_by(view, proj, L, wire);
+        if (normal_mode(g_color_by)) render_normal_view(view, proj);
+        else render_color_by(view, proj, L, wire);
     } else if (hasMesh) {
     if (useGame) {
         // CPU-skin once (the game VS take pre-skinned verts); the same buffer feeds
@@ -446,7 +555,9 @@ void render() {
         const MaterialGPU* mat;
         float viewDepthSq;
     };
+    using Flat = ModelMaterialCPU::Flat;
     int passes = textured ? 2 : 1;
+    if (textured) update_clip_materials();
     // Side by side: the passes below once per level, each at its offset (one copy otherwise).
     const int clothCopy = lod_primary_copy();
     for_each_lod_copy([&](int copy) {
@@ -457,25 +568,39 @@ void render() {
             g_ctx->OMSetDepthStencilState(effectPass ? g_dssNoWrite.Get() : g_dss.Get(), 0);
             if (!effectPass) g_ctx->OMSetBlendState(g_blendOpaque.Get(), bf, 0xffffffff);
 
-            static std::vector<EffectDraw> effectDraws;   // reused scratch: one per copy and pass
+            // Reused scratch, one per copy and pass. glassDraws: see-through materials the game
+            // draws among its solid ones, with depth; here after them, far ones first.
+            static std::vector<EffectDraw> effectDraws, glassDraws;
             effectDraws.clear();
+            glassDraws.clear();
             for (const auto& s : g_subs) {
-                if (!s.visible) continue;   // not at the LOD view's level
+                if (!s.drawn()) continue;   // not at the LOD view's level, or a hidden part
                 // File-driven cloth: hide the static submesh a cloth piece replaces
                 // (its animated proxy is drawn by render_cloth_proxy instead) -- on the copy the
                 // proxy is drawn on; side by side, the other copies keep their static piece.
                 if (g_cloth_file_active && copy == clothCopy && s.matIndex < g_cloth_hide_mat.size() && g_cloth_hide_mat[s.matIndex]) continue;
                 const MaterialGPU* mat = (s.matIndex < g_mats.size()) ? &g_mats[s.matIndex] : nullptr;
-                bool isEffect = mat && mat->isEffect;
-                if (textured && isEffect != effectPass) continue;
-                if (effectPass) {
+                // What draws, and when. Solid submeshes in file order; then glass the game draws among
+                // its solids, far ones first (depth on); then, sorted far to near with no depth write,
+                // the effects, blended glass and see-through flat colours; OnTop colours last of all,
+                // with no depth test. A flat colour is never an effect, glass or hidden: build_materials
+                // leaves those off, so a tool's colour shows whatever material is behind it.
+                if (textured && !mat && !g_mats.empty()) continue;   // an editor helper, as in the Shader view
+                const bool glass = textured && mat && mat->glass.on;
+                // Draws nothing in the game now (state.h). Glass is drawn all the same: a pane with no
+                // diffuse of its own counts as drawing nothing only where there is no glass pass.
+                if (textured && mat && (mat->gateBlack || (mat->hidden && !glass))) continue;
+                const bool isEffect = mat && (glass ? mat->glass.blended : mat->isEffect);
+                const bool later = isEffect || (mat && mat->flat >= Flat::SeeThrough);
+                if (textured && later != effectPass) continue;
+                if (effectPass || glass) {
                     Vec3 wp = transformPoint({s.center[0], s.center[1], s.center[2]}, model);
                     Vec3 d = sub(wp, eye);
-                    effectDraws.push_back({&s, mat, dot(d, d)});
+                    (effectPass ? effectDraws : glassDraws).push_back({&s, mat, dot(d, d)});
                     continue;
                 }
 
-                CB cb{}; cb.exposure = g_light_intensity; cb.lightMode = lightMode;
+                CB cb{}; cb.exposure = g_light_intensity; cb.lightMode = lightMode; cb.cbpad2 = ambient_cb();
                 cb.model = model;
                 cb.mvp = mvp;
                 cb.lx = L.x; cb.ly = L.y; cb.lz = L.z;
@@ -483,7 +608,7 @@ void render() {
                 if (textured) {
                     cb.hasTex = (mat && mat->srv) ? 1.0f : 0.0f;
                     cb.hasNormal = (mat && mat->srvNormal) ? 1.0f : 0.0f;
-                    cb.isEffect = isEffect ? 1.0f : 0.0f;
+                    cb.isEffect = isEffect ? mat->effectMode : 0.0f;
                     cb.cutout = (mat && mat->cutout) ? 1.0f : 0.0f;
                     cb.tintR = mat ? mat->tint[0] : 1.0f;
                     cb.tintG = mat ? mat->tint[1] : 1.0f;
@@ -491,7 +616,11 @@ void render() {
                     cb.tintA = mat ? mat->tint[3] : 1.0f;
                 } else {
                     cb.hasTex = 0.0f; cb.hasNormal = 0.0f; cb.isEffect = 0.0f; cb.cutout = 0.0f;
-                    cb.tintR = cb.tintG = cb.tintB = cb.tintA = 1.0f;
+                    const bool keep = mat && mat->flat != Flat::None;   // its colour says what it is
+                    cb.tintR = keep ? mat->tint[0] : 1.0f;
+                    cb.tintG = keep ? mat->tint[1] : 1.0f;
+                    cb.tintB = keep ? mat->tint[2] : 1.0f;
+                    cb.tintA = 1.0f;
                 }
                 D3D11_MAPPED_SUBRESOURCE ms;
                 if (SUCCEEDED(g_ctx->Map(g_cb.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &ms))) {
@@ -505,27 +634,56 @@ void render() {
                 g_ctx->DrawIndexed(s.indexCount, s.indexStart, 0);
             }
 
-            if (!effectPass) continue;
+            const auto farFirst = [](const EffectDraw& a, const EffectDraw& b) { return a.viewDepthSq > b.viewDepthSq; };
+            const auto drawGlass = [&](const EffectDraw& d) {
+                CB cb{}; cb.exposure = g_light_intensity; cb.lightMode = lightMode; cb.cbpad2 = ambient_cb();
+                cb.model = model;
+                cb.mvp = mvp;
+                cb.lx = L.x; cb.ly = L.y; cb.lz = L.z;
+                cb.hasSkin = (d.sub->hasSkin && g_skin_ok) ? 1.0f : 0.0f;
+                D3D11_MAPPED_SUBRESOURCE ms;
+                if (SUCCEEDED(g_ctx->Map(g_cb.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &ms))) {
+                    std::memcpy(ms.pData, &cb, sizeof cb);
+                    g_ctx->Unmap(g_cb.Get(), 0);
+                }
+                draw_glass(*d.sub, *d.mat, eye);
+            };
+            if (!effectPass) {
+                std::sort(glassDraws.begin(), glassDraws.end(), farFirst);
+                for (const auto& d : glassDraws) drawGlass(d);
+                continue;
+            }
 
-            std::sort(effectDraws.begin(), effectDraws.end(),
-                      [](const EffectDraw& a, const EffectDraw& b) { return a.viewDepthSq > b.viewDepthSq; });
+            std::sort(effectDraws.begin(), effectDraws.end(), [&](const EffectDraw& a, const EffectDraw& b) {
+                const bool ta = a.mat && a.mat->flat == Flat::OnTop, tb = b.mat && b.mat->flat == Flat::OnTop;
+                return ta != tb ? tb : farFirst(a, b);
+            });
 
             for (const auto& d : effectDraws) {
                 const MaterialGPU* mat = d.mat;
+                if (mat && mat->glass.on) {
+                    drawGlass(d);
+                    continue;
+                }
                 g_ctx->OMSetBlendState(mat && mat->blend ? mat->blend.Get() : g_blendAlpha.Get(), bf, 0xffffffff);
-                CB cb{}; cb.exposure = g_light_intensity; cb.lightMode = lightMode;
+                g_ctx->OMSetDepthStencilState(mat && mat->flat == Flat::OnTop ? g_dssNoDepth.Get() : g_dssNoWrite.Get(), 0);
+                CB cb{}; cb.exposure = g_light_intensity; cb.lightMode = lightMode; cb.cbpad2 = ambient_cb();
                 cb.model = model;
                 cb.mvp = mvp;
                 cb.lx = L.x; cb.ly = L.y; cb.lz = L.z;
                 cb.hasSkin = (d.sub->hasSkin && g_skin_ok) ? 1.0f : 0.0f;
                 cb.hasTex = (mat && mat->srv) ? 1.0f : 0.0f;
                 cb.hasNormal = (mat && mat->srvNormal) ? 1.0f : 0.0f;
-                cb.isEffect = (mat && mat->isEffect) ? 1.0f : 0.0f;
+                cb.isEffect = (mat && mat->isEffect) ? mat->effectMode : 0.0f;
                 cb.cutout = (mat && mat->cutout) ? 1.0f : 0.0f;
                 cb.tintR = mat ? mat->tint[0] : 1.0f;
                 cb.tintG = mat ? mat->tint[1] : 1.0f;
                 cb.tintB = mat ? mat->tint[2] : 1.0f;
                 cb.tintA = mat ? mat->tint[3] : 1.0f;
+                if (mat && mat->flat == Flat::SeeThrough) {
+                    cb.matKind = -1.0f;
+                    cb.tintA = 0.4f;
+                }
                 D3D11_MAPPED_SUBRESOURCE ms;
                 if (SUCCEEDED(g_ctx->Map(g_cb.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &ms))) {
                     std::memcpy(ms.pData, &cb, sizeof cb);
@@ -571,7 +729,7 @@ void render() {
     if (g_highlight_submesh >= 0 && g_highlight_submesh < static_cast<int>(g_subs.size()) && g_hiVs && g_hiPs)
         for_each_lod_copy([&](int) {
             const SubMesh& hs = g_subs[static_cast<size_t>(g_highlight_submesh)];
-            if (!hs.visible) return;
+            if (!hs.drawn()) return;
             UINT hstride = sizeof(GVertex), hoff = 0;
             ID3D11Buffer* hvbs[] = {g_vb.Get()};
             g_ctx->IASetInputLayout(g_il.Get());

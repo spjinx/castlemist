@@ -115,7 +115,6 @@ namespace Castlemist
             ApplyClipOverrides(m);
             if (!(unityScale > 0f) || float.IsInfinity(unityScale))
                 throw new ArgumentException("unityScale must be a positive number, not " + unityScale);
-            sum.warnings.Add("unityScale = " + unityScale.ToString("R") + " (UNPROVEN: 'GW2 inches', spec D7)");
             CastlemistPostprocessor.ClearCache();
             // The mode in force: Terrain mode needs the export's unityTerrain block.
             ImportOptions eff = opts.Clone();
@@ -1223,7 +1222,7 @@ namespace Castlemist
                 }
             }
             unityScale = EditorGUILayout.FloatField(new GUIContent("Unity scale",
-                "Unity units per map unit, on the GW2_<fileId> root. Default from the manifest: 0.0254, the 'GW2 inches' reading; UNPROVEN (spec D7)."), unityScale);
+                "Unity units per map unit, on the GW2_<fileId> root. Default from the manifest: 0.0254, which is real size: one map unit is one inch."), unityScale);
             opts.terrain = (TerrainMode)EditorGUILayout.Popup(new GUIContent("Terrain",
                 "Mesh: the cells' terrain meshes and MeshColliders. Unity Terrain: one Terrain per 4 x 4-chunk tile with the baked " +
                 "albedo as its one layer, Unity details and Terrain trees (world-foliage D8). Quest stays on Mesh."),
@@ -1250,6 +1249,8 @@ namespace Castlemist
             EditorGUILayout.LabelField("Scene look (manifest.environment; UNPROVEN readings)", EditorStyles.boldLabel);
             opts.tessellateCloth = EditorGUILayout.Toggle(new GUIContent("Tessellate cloth (PC)",
                 "GW2 cloth (banners) on Castlemist/GW2 Tessellated: the wave subdivided on the GPU, smoother. Not on Quest."), opts.tessellateCloth);
+            opts.propSounds = EditorGUILayout.Toggle(new GUIContent("Prop and weather sounds",
+                "Torches, waterfalls, machines and rain play their sound where they stand. Turn off for a quiet map."), opts.propSounds);
             opts.haze = EditorGUILayout.Toggle(new GUIContent("Haze volume (GW2 height fog)",
                 "The Castlemist/GW2 Haze cube: GW2's distance + height haze per pixel (needs the camera depth texture; Unity fog off). Not on Quest."), opts.haze);
             opts.fog = EditorGUILayout.Toggle(new GUIContent("Fog (fallback)", "Unity Linear fog from environment.haze (distRange x Unity scale, one colour; no height fog), " +

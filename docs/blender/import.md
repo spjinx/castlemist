@@ -13,6 +13,11 @@ The textures are inside the `.glb`.
 A VRChat export also has a `.blend` beside the `.fbx`. Open it to edit the
 model as Castlemist built it.
 
+A model with a human body has a `<name>.avatar.json` file beside it. Its
+`humanoid` list says which bone is the hips, the left hand and so on. In the
+`.blend`, the same list is on the armature, in the custom property
+`castlemist_humanoid`.
+
 ## Characters
 
 Export from the [Character Ripper](../using/tools/character-ripper.md):
@@ -53,6 +58,9 @@ Options after `--import <folder>`:
 | `--foliage-density 0..1` | thin out the foliage |
 | `--scale <number>` | scale the scene (default `1.0`) |
 | `--no-dark-decal` | draw dark decals as normal materials |
+
+Props use the textures the map gives them. The same rock can look different in
+each place.
 
 The scene has a **Models** collection (hidden), and one collection per cell
 with its terrain, water, props and foliage. The sky becomes the world

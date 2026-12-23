@@ -7,7 +7,9 @@
 
 #pragma once
 
+#include <atomic>
 #include <cstdint>
+#include <filesystem>
 #include <functional>
 #include <string>
 #include <vector>
@@ -44,5 +46,11 @@ void face_texel_dir(Face f, int x, int y, int size, float out[3]);
 
 /// Write @p img as an 8-bit RGBA PNG, creating parent directories.
 bool write_png(const Image& img, const std::string& path, std::string& error);
+/// The same for a path that may hold characters outside the PC's code page.
+/// @p cancel (may be null) is looked at before the picture is encoded and again
+/// before it is written: when set, nothing is written and the result is false with
+/// @p error "stopped".
+bool write_png(const Image& img, const std::filesystem::path& path, std::string& error,
+               const std::atomic<bool>* cancel = nullptr, std::atomic<bool>* writing = nullptr);
 
 } // namespace castlemist::exportgltf::sky

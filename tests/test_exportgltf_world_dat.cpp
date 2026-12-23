@@ -575,8 +575,8 @@ CM_TEST(world_export_dat, spirit_vale) {
     CHECK(sets[2].hits > 0);
     CHECK_EQ(sets[0].agree, 32);
     // The terrain exporter and CollisionIndex::build both skip hole tiles (R9 review; both ask
-    // terrain_tile_is_hole, R13-2); Spirit Vale cuts none, its 122 flagged chunks' masks being scattered
-    // noise (R13-1, world_dat terrain_holes_per_map).
+    // terrain_tile_is_hole, R13-2); Spirit Vale's 122 flagged chunks are cut whole (world_dat
+    // terrain_holes_per_map).
     CHECK_EQ(sets[1].agree, 32);
     CHECK_EQ(sets[2].agree, 32);
 

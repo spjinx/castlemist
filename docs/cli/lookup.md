@@ -9,7 +9,7 @@ The examples use `$dat` and `$tpl` from [the basics](index.md#the-basics).
 | `info` | the archive's header and how many files it has |
 | `lookup` | a file ID's base ID, or a base ID's file IDs |
 | `resolve` | reads one number as both kinds of ID, to tell which it is |
-| `sniff` | what one file is: type, container, size |
+| `sniff` | what one file is: type, category, file extension, size |
 | `parse` | one file's fields, named, with the struct template |
 | `list` | the archive's rows as stored |
 
@@ -22,6 +22,15 @@ The examples use `$dat` and `$tpl` from [the basics](index.md#the-basics).
 
 `lookup` also searches IDs by their first digits: `--search-file-id` or
 `--search-base-id`.
+
+`sniff` gives the same answer as the app. `category` is the file's place in
+the app's tree, such as `Bink Videos` or `Texts / Text / JavaScript`.
+`extension` is what to save it as, such as `.bk2`, `.mp3`, `.js` or `.png`.
+Add `--template $tpl` to sort models further.
+
+`sniff` reads one file only. The app also looks at other files, so it can say
+more about some: if a model has animation, the language of a string table,
+and which images are font glyphs. `notChecked` in the answer tells you.
 
 !!! tip "Base ID or file ID?"
     Base IDs move with every patch. File IDs don't. If an old ID opens the
@@ -45,7 +54,8 @@ The second line goes the other way: a skin's files.
 | Command | Tells you |
 | --- | --- |
 | `palette --id 21` | one colour palette's colours |
-| `content --dat $dat --namespaces` | the content database's namespaces |
+| `content --dat $dat --namespaces` | the content database's folders |
+| `content --dat $dat --objects --type Item --name sword` | content objects: type, folder and name |
 | `cgraph` | everything one content object links to |
 
 **See also:** [Game content](../using/viewers/content.md),

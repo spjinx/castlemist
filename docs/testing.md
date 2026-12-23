@@ -106,6 +106,9 @@ absent, so the suite stays green on a machine without a game install.
 | `GW2_TEST_EXE` | none: `template_generator.client_exe` skips without it. The installed `Gw2-64.exe`; any build works |
 | `GW2_TEST_ORACLE_EXE`, `GW2_TEST_ORACLE_TEMPLATE` | none, and optional in the Real Data gate: `template_generator.ghidra_oracle` is an opt-in skip without them. A frozen `Gw2-64.exe` and the Ghidra template made from that same exe, kept apart from the live ones so a game patch does not break the comparison; set both or neither |
 
+`CM_EMOTE_CENSUS=1` is an opt-in, not a path: `shell_emote_play_dat.census_of_every_variant`
+then loads every emote variant and prints why some do not play (about 7 minutes in debug).
+
 The `dumps/` defaults are found by climbing from `build/<preset>/bin/` to the
 repository root, so a normal `ctest --preset debug` picks them up with no setup.
 In the Data-free gate none of the defaults is looked at.
@@ -229,6 +232,11 @@ Three more hooks steer the capture:
   of eight headings whose sight line to it hits no collision (as `zonetree`
   chooses). The steep whole-map direction `animated` steps back along often
   puts a roof or a hill in front of the prop.
+- `GW2_MAPWIN_FOCUS=prop:<model fileId>[:<n>]` stands where the prop list flies
+  to for that model's placement number n (0 = the first in the map's order).
+  Good for before/after pictures of one prop. The stats line has
+  `swappedProps` (loaded placements drawn with their own textures) and
+  `swapSets` (the distinct model + texture sets they make).
 - `GW2_MAPWIN_FOG=on|off` sets the map window's Fog toggle (default on). It
   turns off every look's fog: In-game's game-shader fog (`GameFog` zeroed,
   so `VSCalculateFog` weighs nothing) and the Materials and Geometry distance

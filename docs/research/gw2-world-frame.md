@@ -70,8 +70,8 @@ UNPROVEN carries the literal token `UNPROVEN`.
 ## 1. Axes, handedness, Z sign, units
 
 **Map space is the same frame as the sky space of `gw2-sky.md` §1:
-left-handed, +X = east, +Y = north, +Z = down (up = −Z). Units per metre are
-UNPROVEN.**
+left-handed, +X = east, +Y = north, +Z = down (up = −Z). One unit is
+one inch (§1.3).**
 
 ### 1.1 Up is −Z
 
@@ -158,7 +158,37 @@ world layer and is left alone. A later export task should use §1.4 instead.
   left-handed. This rests, like the sky note's, on the game showing the world
   unmirrored.
 
-### 1.3 Units: UNPROVEN
+### 1.3 Units: one map unit is one inch (0.0254 m), PROVEN 2026-12-22
+
+**Proof (2026-12-22):** ArenaNet's own model viewer, in a published picture of the tool,
+prints "Camera distance: 115.25 meters (4537.54 game units)". 4537.54 / 115.25 = 39.371,
+and an inch is 39.370 to the metre; the difference (0.14 units, 0.004 m) is the readout's
+rounding. The picture shows a model. A map places its props with their stored scale and no
+other factor, so map units are the same unit.
+
+The program and its settings use the same number:
+
+1. The program's audio engine turns vectors it is given into metres with the factor
+   `0.025400052` (what `1.0f / 39.37f` gives, the value this section found
+   in the file but could not place). It sits in a data word that only one small
+   getter reads, and that getter has ten callers, all in the engine's two audio
+   source files (`AuEmitter.cpp`, `AuContext.cpp`, named by their own assert
+   strings). One caller, read in full, multiplies the four floats of a vector
+   handed to an emitter by it and stores the result in the emitter. No other
+   code refers to the word. The audio library the program links takes its
+   distances in metres unless told otherwise. (Program build of 2026-12-17:
+   the word is at `0x1425a6098`, the getter at `0x140a1c220`, the caller read
+   at `0x140a3e7f0`.)
+2. The global audio settings file stores `distanceScale` = 39.3701: inches per
+   metre, the same number the other way round.
+3. The same factor is also in the program's model debug view
+   (`ModelDebugVis.cpp`, read at `0x140d12b58`). The collision hulls use
+   another unit, 32 map units (§7.2). That is a storage scale and does not say
+   how long a map unit is.
+
+`kMapUnitsPerMetre` (`world/frame.h`) is 39.37.
+
+Before that proof this section was marked UNPROVEN. What had been tried then:
 
 Several places in castlemist say "GW2 inches" (`assemble.h:33`,
 `gltf_export.h:57`, `gw2-model-lods.md`). None of them cites evidence, and
@@ -179,12 +209,8 @@ nothing in the dat template names a unit. What was tried:
   `0x1426801d0` and is returned by the getter `0x140a13fe0`. Its writer was
   not found by direct call xrefs (only a tail `jmp` from `0x1409fbb18`).
 
-**What would prove it:** the code that writes `fAvatarPosition` into the
-MumbleLink view, with the factor between the world position and the written
-value; or a measured in-game distance in a known metric unit. Until then,
-**`kMapUnitsPerMetre` is not defined**. The conversions in §1.4 change axes
-only and keep map units. An export that needs metres must flag the scale as
-UNPROVEN.
+The conversions in §1.4 change axes only and keep map units; an export that needs metres
+multiplies by 0.0254.
 
 ### 1.4 Conversions (`src/world/frame.cpp`)
 
@@ -488,7 +514,7 @@ indexed entry's `tokenName` says what it is: four colour textures
 `normald`), and two page references, `blend` and `modx`, into layers 0 and 1
 of the paged image `trn.materials.pagedImage`. A page covers 4 × 4 chunks;
 page-image row 0 is the page's north edge and column 0 its west edge. The
-ground-texture UV scale is UNPROVEN.** Implemented in
+ground repeat is `tiling[1]` (§4.4).** Implemented in
 `Extractor::parseTerrainMaterials` / `Extractor::parsePagedImage`
 (`include/castlemist/native/gw2model.hpp`) and `resolve_terrain_materials`
 (`src/world/terrain.cpp`).
@@ -663,10 +689,17 @@ UV with `u` from the first column (west) and `v` from the first stored row
 sample `(i, j)` (§3) at `pickerOffset + (i, j)/segments · pickerScale`. A
 renderer that puts the first stored row at GL `v = 0` uses this as is; one
 that flips (T3D) uses `1 − v`, which gives T3D's `0.75 − (cy % 4)/4` for the
-sub-rect's lower bound. How texels are inset at page edges (T3D's shader
-`edge` term) is not settled here.
+sub-rect's lower bound. Pages are drawn in by 1/1024 on each side
+([gw2-proofs.md](gw2-proofs.md) §3.1).
 
-### 4.4 Ground-texture UV scale: UNPROVEN
+### 4.4 Ground-texture UV scale: PROVEN 2026-12-22 (`tiling[1]` repeats per chunk)
+
+**Settled by reading the program ([gw2-proofs.md](gw2-proofs.md) §3.1).** The three `tiling`
+bytes are one per UV set. Set 0 (the blend page) is never tiled; sets 1 and 2 (the ground
+textures) get `u = xi * tiling[set] / N - tiling[set] / 2` for a vertex at cell `xi` of `N`.
+So a ground texture repeats `tiling[1]` times across a chunk, centred on it. The 8 of the
+other viewer is the commonest value, not a constant. The older text follows.
+
 
 T3D hard-codes `uvScale = 8` with "TODO: READ FROM VO"
 (`TerrainRenderer.ts:405-406`). Candidates in the data:
@@ -700,10 +733,9 @@ PIMG; a page grid no `n` fits; a missing page; a page reference whose layer
 or coord is not the chunk's own; an index past `texFileArray` (names the
 chunk); a chunk with no colour texture; tokens not kept (`ramp`). And, once
 the chunks are resolved, one aggregated line per item this section leaves
-**UNPROVEN** (each with the literal token `UNPROVEN`):
+**UNPROVEN** (each with the literal token `UNPROVEN`). (The
+ground repeat and the `tiling` bytes are settled, §4.4, and have no line any more.)
 
-- `uvScale` unknown, stored 0 (§4.4), on every chunk;
-- the `tiling` bytes kept as stored, meaning unknown (§4.4), on every chunk;
 - `materialFileId` is the lo-res material; which of lo-res / hi-res the game
   draws when is unknown (§4.1), on every chunk;
 - the channel order of `pickerSolid` / `picker2Solid` (§4.2), with the number
@@ -1182,8 +1214,8 @@ asserts each median is within 1 of 32, which excludes 39.37 (inches per
 metre), 16 and 64. The models reach a little past their hulls, since
 collision shapes are simplified.
 
-This fixes the ratio of hull units to map units only. How long a map unit is
-stays UNPROVEN (§1.3). Scale is `32 · scale` for prop and zone placements and
+This fixes the ratio of hull units to map units only. How long a map unit
+is: §1.3. Scale is `32 · scale` for prop and zone placements and
 `32` for obs models, which have no `scale` field. T3D's fallback to scale 1
 when `32 · scale` is 0 is not carried over: no placement on the test maps has
 scale 0, and a zero scale is kept as the data says and counted in a warning.

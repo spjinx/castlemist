@@ -255,6 +255,16 @@ CM_TEST(material_view, the_stage_code_falls_back_when_the_blob_has_no_magic) {
     CHECK(castlemist::model::amatShaderStage({}, 0x10) == AmatShaderStage::Pixel);
 }
 
+// The four blend words of the mount and effect materials (docs/research/gw2-mount-shader-families.md,
+// "Render state words"): bgfx factor codes in bits 12..27, the alpha reference value in bits 40..47.
+// Over every material file of the archive only nine words occur (2026-12-22), these four among them.
+CM_TEST(material_view, mount_render_states) {
+    CHECK_EQ(ex::render_state_label(103161856ull), std::string("blend one, inv-src-alpha"));
+    CHECK_EQ(ex::render_state_label(69476352ull), std::string("blend one, inv-src-colour"));
+    CHECK_EQ(ex::render_state_label(1099617947648ull), std::string("blend src-alpha, inv-src-alpha, alpha ref 1"));
+    CHECK_EQ(ex::render_state_label(1099550576640ull), std::string("blend src-alpha, one, alpha ref 1"));
+}
+
 CM_TEST(material_view, render_states_and_pass_flags_are_spelled_out) {
     CHECK_EQ(ex::render_state_label(0), std::string("default"));
     CHECK_EQ(ex::render_state_label(mf::kBlendState), std::string("blend src-alpha, inv-src-alpha, alpha ref 128"));

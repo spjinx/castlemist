@@ -46,6 +46,7 @@ void fill_clip_combo() {
 
 void repaint_model() {
     if (g_app->hwnd_model) InvalidateRect(g_app->hwnd_model, nullptr, FALSE);
+    if (g_app->bgfx_view_active && g_app->hwnd_model_bgfx) InvalidateRect(g_app->hwnd_model_bgfx, nullptr, FALSE);
 }
 
 } // namespace
@@ -75,7 +76,22 @@ AnimEntry anim_entry() {
     return e;
 }
 
-void anim_show_host(const std::shared_ptr<ModelPreview>& host) {
+const void* anim_model_on_show(size_t* clips) {
+    if (clips) *clips = 0;
+    if (!g_app || !g_app->has_loaded_entry) return nullptr;
+    const ExtractedEntry& e = g_app->current_entry();
+    if (e.kind != PreviewKind::Model || !e.model || e.model->meshes.empty()) return nullptr;
+    if (clips) *clips = e.model->animClips.size();
+    return e.model.get();
+}
+
+std::shared_ptr<const castlemist::extract::AnimFileView> anim_model_clips() {
+    // An animation file's meshes are its host's.
+    if (!anim_model_on_show(nullptr) || anim_entry_kind()) return nullptr;
+    return anim_model_clips(*g_app->current_entry().model);
+}
+
+void anim_show_host(const std::shared_ptr<ModelPreview>& host, uint32_t host_file) {
     if (!g_app || !g_app->has_loaded_entry || !host) return;
     // The entry stays what it is (its bytes feed Structure, Hex, Raw and the raw
     // exports); only what the 3D view shows of it changes.
@@ -83,9 +99,6 @@ void anim_show_host(const std::shared_ptr<ModelPreview>& host) {
                            ? std::move(g_app->current_entry()) : g_app->current_entry();
     e.kind = PreviewKind::Model;
     e.model = std::make_shared<ModelPreview>(*host);
-    // The "Game 1:1" view loads an entry by its own archive row, which the host is
-    // not: the D3D11 view is the one that can show it.
-    if (g_app->bgfx_view_active) set_model_mode(g_app->model_mode);
     // A loose file stays loose: apply_extracted_entry forgets the path (it is made
     // for archive rows), and without it the next host would fail the session's
     // current-entry check and a name refresh would bring back the archive row's
@@ -95,6 +108,12 @@ void anim_show_host(const std::shared_ptr<ModelPreview>& host) {
         castlemist::info::show_loose_info(g_app->hwnd_info, g_app->current_entry(), g_app->loose_path,
                                           g_app->loose_bytes);
     }
+    // "Game 1:1" loads the host by its own archive row and takes the clips on show here
+    // (sync_bgfx_view).
+    g_app->anim_host_base = host_file ? get_by_base_id(g_app->data_gw2, host_file) : 0;
+    g_app->bgfx_model_loaded = false;
+    update_game_view_state();
+    if (g_app->hwnd_model_bgfx) InvalidateRect(g_app->hwnd_model_bgfx, nullptr, FALSE);
     // A rig without a mesh is only visible as its bones.
     if (host->meshes.empty() && castlemist::render::has_skeleton()) {
         g_app->show_skeleton = true;
@@ -126,15 +145,22 @@ bool anim_set_clips(const ModelPreview* carrier) {
     // The classic transport lets go first: its Play button and timer follow the
     // renderer, which the shell's own clock drives from here.
     SendMessageW(g_app->hwnd_anim_play, BM_SETCHECK, BST_UNCHECKED, 0);
-    castlemist::gw2bgfxview::set_playing(false);
-    castlemist::gw2bgfxview::set_animation(-1);
-    g_app->bgfx_model_loaded = false;  // that view decodes its own clips, on its next paint
     r::set_model_clips(model);
     fill_clip_combo();
     g_app->anim_seek_dragging = false;
     if (r::animation_count() > 0) {
         r::set_animation(0);
         SendMessageW(g_app->hwnd_anim_combo, CB_SETCURSEL, 1, 0);
+    }
+    // Game 1:1 plays the same clip on the same model when it has it loaded; otherwise its
+    // next load takes the clips (sync_bgfx_view).
+    if (g_app->anim_host_base && g_app->bgfx_model_loaded && castlemist::gw2bgfxview::has_model()) {
+        castlemist::gw2bgfxview::set_model_clips(model);
+        carry_anim_to_bgfx();
+    } else {
+        castlemist::gw2bgfxview::set_playing(false);
+        castlemist::gw2bgfxview::set_animation(-1);
+        g_app->bgfx_model_loaded = false;
     }
     update_anim_seek_ui(true);
     sync_anim_timer();
@@ -146,7 +172,9 @@ void anim_seek(float seconds) {
     namespace r = castlemist::render;
     if (!g_app || r::current_animation() < 0) return;
     const float dur = r::animation_duration(r::current_animation());
-    r::set_anim_time(std::clamp(seconds, 0.0f, std::max(0.0f, dur)));
+    const float t = std::clamp(seconds, 0.0f, std::max(0.0f, dur));
+    r::set_anim_time(t);
+    castlemist::gw2bgfxview::set_anim_time(t);
     update_anim_seek_ui(false);
     repaint_model();
 }

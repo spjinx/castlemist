@@ -1,0 +1,207 @@
+// The text pack view: the manifest (txtm), the voice table (txtv) and the variant
+// table (txtV), one page of lines at a time. shell_textpack.cpp fills TextPackView;
+// reading the files, the search and the sound checks run on its worker.
+import { ListView } from "std-widgets.slint";
+import { Theme } from "theme.slint";
+import { TextButton, SearchBox, ScrollThumb } from "widgets.slint";
+
+export struct PackLine {
+    id: string,
+    detail: string,        // the voice id, or the manifest's text file
+    speaker: string,
+    speaker-dim: bool,     // the speaker is not known
+    line: string,
+    dim: bool,             // `line` is not real text ("Text is encrypted", "(empty)")
+    action: string,        // the button's word; "" for no button
+    enabled: bool,
+}
+
+export global TextPackView {
+    in property <bool> active;
+    in property <bool> manifest;
+    in property <[string]> languages;
+    in property <int> language;
+    in property <[PackLine]> rows;
+    in property <string> summary;
+    in property <string> status;
+    in property <bool> busy;
+    in property <bool> previous;
+    in property <bool> next;
+    in property <bool> playing;
+    in property <bool> known-only;      // only lines whose row shows who speaks
+    in property <string> known-label;   // "Known speakers only (83,375)"
+    in property <int> marked: -1;       // the row Go landed on, or the one playing
+    in-out property <length> scroll-y;
+    in-out property <string> query;
+    in-out property <string> target;
+    callback search(string);
+    callback jump(string);
+    callback change-language(int);
+    callback move-page(int);
+    callback activate(int);
+    callback pick(int);
+    callback stop();
+    callback toggle-known();
+}
+
+component Cell inherits Text {
+    color: Theme.text;
+    font-size: Theme.body;
+    vertical-alignment: center;
+    overflow: elide;
+}
+
+export component TextPackViewer inherits Rectangle {
+    background: Theme.panel;
+    // Narrow (the inspector is open): a line's text goes under its ids and speaker.
+    property <bool> two-line: root.width < 640px && !TextPackView.manifest;
+    VerticalLayout {
+        padding: 8px;
+        spacing: 5px;
+        HorizontalLayout {
+            height: 28px;
+            spacing: 3px;
+            Cell { text: "Language"; color: Theme.muted; }
+            Rectangle { width: 4px; }
+            for lang[i] in TextPackView.languages : TextButton {
+                text: lang;
+                active: TextPackView.language == i;
+                clicked => { TextPackView.change-language(i); }
+            }
+            Rectangle { horizontal-stretch: 1; }
+        }
+        HorizontalLayout {
+            height: 32px;
+            spacing: 4px;
+            SearchBox {
+                horizontal-stretch: 1;
+                text <=> TextPackView.query;
+                placeholder: TextPackView.manifest ? "Search text" : "Search text or speaker";
+                key(e) => {
+                    if e.text == "\n" { TextPackView.search(self.text); return accept; }
+                    return reject;
+                }
+                edited(t) => { if t == "" { TextPackView.search(""); } }
+            }
+            TextButton { text: "Search"; clicked => { TextPackView.search(TextPackView.query); } }
+            SearchBox {
+                width: 130px;
+                text <=> TextPackView.target;
+                placeholder: "Text ID";
+                key(e) => {
+                    if e.text == "\n" { TextPackView.jump(self.text); return accept; }
+                    return reject;
+                }
+            }
+            TextButton { text: "Go"; clicked => { TextPackView.jump(TextPackView.target); } }
+        }
+        HorizontalLayout {
+            height: 28px;
+            spacing: 4px;
+            Cell {
+                horizontal-stretch: 1;
+                text: TextPackView.busy ? "Loading..." : TextPackView.summary;
+                color: Theme.muted;
+            }
+            if !TextPackView.manifest : TextButton {
+                text: TextPackView.known-label;
+                active: TextPackView.known-only;
+                clicked => { TextPackView.toggle-known(); }
+            }
+            TextButton { text: "Previous"; enabled: TextPackView.previous; clicked => { TextPackView.move-page(-1); } }
+            TextButton { text: "Next"; enabled: TextPackView.next; clicked => { TextPackView.move-page(1); } }
+        }
+        Rectangle {
+            height: 26px;
+            background: Theme.raised;
+            // Placed by hand: its cells must not size the view that two-line is read from.
+            HorizontalLayout {
+                x: 0;
+                y: 0;
+                width: parent.width;
+                height: parent.height;
+                padding-left: 6px;
+                padding-right: 14px;
+                spacing: 6px;
+                Cell { width: 70px; text: "Text ID"; color: Theme.muted; }
+                Cell { width: 78px; text: TextPackView.manifest ? "Text file" : "Voice ID"; color: Theme.muted; }
+                if !TextPackView.manifest && !root.two-line : Cell { width: 34%; text: "Who says it"; color: Theme.muted; }
+                Cell { horizontal-stretch: 1; text: root.two-line ? "Who says it, and the text" : "Text"; color: Theme.muted; }
+                Rectangle { width: 84px; }
+            }
+        }
+        Rectangle {
+            vertical-stretch: 1;
+            list := ListView {
+                vertical-scrollbar-policy: always-off;
+                horizontal-scrollbar-policy: always-off;
+                content-y <=> TextPackView.scroll-y;
+                for row[i] in TextPackView.rows : Rectangle {
+                    height: root.two-line ? 50px : 34px;
+                    background: i == TextPackView.marked ? Theme.selected : hover.has-hover ? Theme.hover : transparent;
+                    hover := TouchArea {
+                        clicked => { TextPackView.pick(i); }
+                    }
+                    if root.two-line : Cell {
+                        x: 6px + 70px + 6px;
+                        y: 25px;
+                        width: parent.width - self.x - 14px - 84px - 6px;
+                        height: 20px;
+                        text: row.line;
+                        color: row.dim ? Theme.muted : Theme.text;
+                        font-italic: row.dim;
+                    }
+                    HorizontalLayout {
+                        y: 0;
+                        height: root.two-line ? 28px : parent.height;
+                        padding-left: 6px;
+                        padding-right: 14px;
+                        spacing: 6px;
+                        Cell { width: 70px; text: row.id; color: Theme.accent; }
+                        Cell { width: 78px; text: row.detail; }
+                        if !TextPackView.manifest && !root.two-line : Cell {
+                            width: 34%;
+                            text: row.speaker;
+                            color: row.speaker-dim ? Theme.muted : Theme.text;
+                            font-italic: row.speaker-dim;
+                        }
+                        Cell {
+                            horizontal-stretch: 1;
+                            text: root.two-line ? row.speaker : row.line;
+                            color: (root.two-line && row.speaker-dim) || (!root.two-line && row.dim) ? Theme.muted : Theme.text;
+                            font-italic: (root.two-line && row.speaker-dim) || (!root.two-line && row.dim);
+                        }
+                        Rectangle {
+                            width: 84px;
+                            if row.action != "" : TextButton {
+                                y: (parent.height - self.height) / 2;
+                                width: parent.width;
+                                text: row.action;
+                                enabled: row.enabled;
+                                clicked => { TextPackView.activate(i); }
+                            }
+                        }
+                    }
+                }
+            }
+            ScrollThumb {
+                x: parent.width - self.width;
+                height: parent.height;
+                content-y <=> list.content-y;
+                content-height: list.content-height;
+                visible-height: list.visible-height;
+            }
+        }
+        HorizontalLayout {
+            height: 48px;
+            spacing: 4px;
+            Cell {
+                horizontal-stretch: 1;
+                text: TextPackView.status;
+                color: Theme.muted;
+                wrap: word-wrap;
+            }
+            if TextPackView.playing : TextButton { text: "Stop"; clicked => { TextPackView.stop(); } }
+        }
+    }
+}

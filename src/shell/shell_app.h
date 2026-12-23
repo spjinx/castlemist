@@ -29,6 +29,7 @@
 #include <vector>
 
 #include "shell.h"  // generated from ui/shell.slint
+#include "export_strip.h"
 #include "shell_tree.h"
 
 #include "castlemist/ui/shell_bridge.h"
@@ -151,14 +152,23 @@ private:
 class Tour;
 class Dialogs;
 class AnimViewer;
+class ModelFactsPanel;
+class ModelPartsPanel;
+class ModelShapesPanel;
+class ModelPlayPanel;
 class PaneViewers;
 class AudioViewer;
 class AnimDocsViewer;
 class PortalViewer;
+class ContentViewer;
+class ContentTreeViewer;
 class CinematicViewer;
 class CompositeViewer;
+class ModelCollisionViewer;
 class WebViewer;
+class FontViewer;
 class MaterialViewer;
+class TablesViewer;
 class Popups;
 class CliController;
 class CliTour;
@@ -208,6 +218,7 @@ public:
     uint64_t catalog_gen = 0;
     bool catalog_loading = false;
     std::vector<bool> expanded;
+    ExportStripFeed<ExportJobRow> exports;   ///< the line of every running export
     TreeRows tree_rows{tree};  ///< the rows of the open part of the tree (shell_tree.h)
     ListWorker lister;
     CatalogWorker cataloguer;
@@ -215,6 +226,9 @@ public:
     bool sort_asc = true;
     int node = 0;
     std::string query;
+    std::string asked_query;     ///< the search of the newest list job
+    std::string shown_query;     ///< the search the rows on show answer
+    bool other_node = false;     ///< a category was picked since the rows on show were listed
     uint64_t list_gen = 0;
     bool list_busy = false;
     uint64_t sort_version = 0;
@@ -266,6 +280,14 @@ public:
     /// The animation viewers (ui/anim.slint, shell_anim.h) and their own tour.
     std::shared_ptr<AnimViewer> anim;
     std::shared_ptr<void> anim_tour;
+    /// The Inspect panel's counts, skeleton and shared-skeleton list (shell_model_facts.h).
+    std::shared_ptr<ModelFactsPanel> model_facts;
+    /// The Inspect panel's Parts list (shell_model_parts.h).
+    std::shared_ptr<ModelPartsPanel> model_parts;
+    /// The Inspect panel's Blend shapes list (shell_model_shapes.h).
+    std::shared_ptr<ModelShapesPanel> model_shapes;
+    /// The animation strip's speed and sounds (shell_model_play.h).
+    std::shared_ptr<ModelPlayPanel> model_play;
     /// The pane's own image and text viewers (shell_pane_viewers.h) and their tour.
     std::shared_ptr<PaneViewers> pane_viewers;
     std::shared_ptr<void> views_tour;
@@ -277,16 +299,27 @@ public:
     std::shared_ptr<void> anim_docs_tour;
     /// The Game Content Portal viewer and content XML (ui/portal.slint, shell_portal.h) and its tour.
     std::shared_ptr<PortalViewer> portal;
+    /// The Game Content viewer (ui/content.slint, shell_content.h).
+    std::shared_ptr<ContentViewer> content;
     std::shared_ptr<void> portal_tour;
+    /// The object tree (ui/content_tree.slint, shell_content_tree.h); portal_tour shows it too.
+    std::shared_ptr<ContentTreeViewer> content_tree;
     /// The cinematic timeline (ui/cinematic.slint, shell_cinematic.h) and its own tour.
     std::shared_ptr<CinematicViewer> cinematic;
     std::shared_ptr<void> cinematic_tour;
     /// The composite data viewer (ui/composite.slint, shell_composite.h) and its tour.
     std::shared_ptr<CompositeViewer> composite;
     std::shared_ptr<void> composite_tour;
+    /// The bar over a model's collision file (ui/model_collision.slint, shell_model_collision.h).
+    std::shared_ptr<ModelCollisionViewer> model_collision;
     /// The web browser viewers (ui/web.slint, shell_web.h) and their own tour.
     std::shared_ptr<WebViewer> web;
     std::shared_ptr<void> web_tour;
+    /// The map list and collision manifest tables (ui/tables.slint, shell_tables.h).
+    std::shared_ptr<TablesViewer> tables;
+    /// The font viewers (ui/font.slint, shell_font.h).
+    std::shared_ptr<FontViewer> fonts;
+    uint64_t map_names_seen = 0;   ///< map_names_serial() when the views last took the map names
     /// The material viewer (ui/amat_view.slint, shell_material.h) and its own tour.
     std::shared_ptr<MaterialViewer> material;
     std::shared_ptr<void> material_tour;

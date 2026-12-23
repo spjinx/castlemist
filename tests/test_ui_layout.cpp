@@ -28,6 +28,8 @@ struct Id {
 
 /// Every control and command id the window uses.
 const Id kIds[] = {
+    {"ID_TOOLS_ARMOR_SETS", ID_TOOLS_ARMOR_SETS},
+    {"ID_TOOLS_CHARACTER_EDITOR", ID_TOOLS_CHARACTER_EDITOR},
     {"ID_FILE_OPEN", ID_FILE_OPEN},
     {"ID_FILE_EXPORT_COMPRESSED", ID_FILE_EXPORT_COMPRESSED},
     {"ID_FILE_EXPORT_DECOMPRESSED", ID_FILE_EXPORT_DECOMPRESSED},
@@ -342,6 +344,28 @@ CM_TEST(ui, lod_controls_only_where_they_act) {
     CHECK(lod_control_state(false, false, false).combo);
     CHECK(lod_control_state(false, true, false).sideBySide);
     CHECK_FALSE(lod_control_state(true, true, false).sideBySide);
+}
+
+// Game 1:1 says why it is greyed out, and says nothing where it works.
+CM_TEST(ui, game_view_says_why_it_is_off) {
+    CHECK(game_view_reason(true, true, "").empty());
+    CHECK(game_view_reason(false, true, "").find(L"no mesh") != std::wstring::npos);
+    CHECK(game_view_reason(true, false, "").find(L"not one file") != std::wstring::npos);
+    // set_model's own words are turned into plain ones.
+    CHECK(game_view_reason(true, true, "no drawable geosets (all 1 skipped)").find(L"game shaders") != std::wstring::npos);
+    CHECK(game_view_reason(true, true, "out of uniform handles at geoset 2").find(L"too big") != std::wstring::npos);
+    CHECK(game_view_reason(true, true, "something new").find(L"did not load") != std::wstring::npos);
+}
+
+// The cutoff slider's note: the value, whose it is, or a short reason for being greyed out.
+CM_TEST(ui, cutoff_slider_says_its_value_or_why_it_is_off) {
+    using S = castlemist::render::CutoffState;
+    CHECK(cutoff_note(true, S::Ok, 0.25f, true) == L"0.25 (own)");
+    CHECK(cutoff_note(true, S::Ok, 0.6f, false) == L"0.60");
+    CHECK(cutoff_note(false, S::Ok, 0.25f, true) == L"Shader view only");
+    CHECK(cutoff_note(true, S::NoCutout, 0.25f, true) == L"Nothing here uses cutout");
+    CHECK(cutoff_note(true, S::Fixed, 0.25f, true) == L"This cutout can't be moved");
+    CHECK(cutoff_note(true, S::NoShaders, 0.25f, true) == L"No game shader to change");
 }
 
 // The status line that names the side-by-side copies: left to right with their triangles, a

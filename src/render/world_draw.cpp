@@ -97,6 +97,22 @@ bool upload_mesh(ID3D11Device* dev, const PreparedModel& p, MeshGPU& out) {
     return true;
 }
 
+void swap_diffuses(MeshGPU& mesh, const ModelPreview& preview, const castlemist::world::PropBlit& blit) {
+    for (size_t i = 0; i < mesh.materials.size() && i < preview.materials.size(); ++i) {
+        PropMatGPU& pm = mesh.materials[i];
+        const uint32_t own = pm.m.diffuseFileId;
+        const uint32_t to = castlemist::world::swapped_texture(preview.materials[i].blitSlots, own, blit);
+        if (to == own) continue;
+        pm.m.diffuseFileId = to;
+        pm.ownFileId = own;
+    }
+}
+
+uint32_t prop_diffuse(const PropMatGPU& pm, const TextureCache& textures) {
+    return pm.ownFileId && textures.state(pm.m.diffuseFileId) == TextureCache::State::Failed ? pm.ownFileId
+                                                                                            : pm.m.diffuseFileId;
+}
+
 void upload_collision(ID3D11Device* dev, const castlemist::world::Collision& C, std::vector<MeshGPU>& meshes,
                       std::vector<InstCPU>& insts) {
     meshes.clear();
@@ -291,9 +307,10 @@ int InstancedBatch::draw_materials(ID3D11DeviceContext* ctx, const PropMatPipeli
         if (r.count == 0 || r.material >= m.materials.size()) return nullptr;
         const PropMatGPU& pm = m.materials[r.material];
         if (!pm.m.textured) return nullptr;
-        ID3D11ShaderResourceView* srv = pl.textures->srv(pm.m.diffuseFileId, pl.srgb);
+        const uint32_t file = prop_diffuse(pm, *pl.textures);
+        ID3D11ShaderResourceView* srv = pl.textures->srv(file, pl.srgb);
         if (!srv) return nullptr;
-        a = pm.alphaBy[prop_alpha_index(pl.textures->info(pm.m.diffuseFileId))];
+        a = pm.alphaBy[prop_alpha_index(pl.textures->info(file))];
         return a == WorldAlpha::Unmapped ? nullptr : srv;
     };
     auto lod_ok = [](const Bucket& bk) {

@@ -119,6 +119,60 @@ CM_TEST(bake, texel_equals_blend) {
     CHECK(maxErr <= 1);
 }
 
+// The bake repeats each chunk's ground textures as often as the chunk stores (tiling[1]).
+CM_TEST(bake, uses_the_chunk_stored_repeats) {
+    Store st = ground_store();
+    BakeSettings s; s.texelsPerChunk = 8; s.srgbColour = true;   // s.groundRepeats stays 8: the fallback
+    auto bake = [&](const TerrainChunk& c) {
+        std::vector<uint8_t> out;
+        CHECK(bake_chunk_albedo(c, st.lookup(), s, out));
+        return out;
+    };
+    TerrainChunk plain = chunk();
+    plain.material.pickerFileId = 20; plain.material.picker2FileId = 21;
+    const std::vector<uint8_t> none = bake(plain);            // nothing stored
+    TerrainChunk c8 = plain;
+    c8.material.tilingCount = 3; c8.material.tiling[1] = 8; c8.material.tiling[2] = 8;
+    CHECK(bake(c8) == none);                                  // a stored 8 is the old output, byte for byte
+    c8.material.tiling[0] = 0;                                // tiling[0] is never used
+    CHECK(bake(c8) == none);
+    c8.material.tiling[2] = 1;                                // nor tiling[2], on a shader without a third UV set
+    CHECK(bake(c8) == none);
+
+    // A stored 1: equal to a bake told "1 repeat" through the fallback, and not the 8-repeat one.
+    TerrainChunk c1 = plain;
+    c1.material.tilingCount = 3; c1.material.tiling[1] = 1; c1.material.tiling[2] = 1;
+    BakeSettings s1 = s; s1.groundRepeats = 1.0f;
+    std::vector<uint8_t> want1;
+    CHECK(bake_chunk_albedo(plain, st.lookup(), s1, want1));
+    CHECK(bake(c1) == want1);
+    CHECK(bake(c1) != none);
+
+    // The first texture on the third UV set (groundUvSet[0] = 2) repeats tiling[2] times, the rest tiling[1].
+    TerrainChunk c2 = plain;
+    c2.material.tilingCount = 3; c2.material.tiling[1] = 8; c2.material.tiling[2] = 1;
+    c2.material.groundUvSet[0] = 2;
+    const std::vector<uint8_t> mixed = bake(c2);
+    CHECK(mixed != none);
+    CHECK(mixed != want1);
+
+    // A stored 0: one texel of each texture over the whole chunk. With flat pages the chunk is one colour.
+    Store flat = ground_store();
+    flat.add(flat8(20, 60, 120, 180, 200)); flat.add(flat8(21, 128, 128, 0, 0));
+    TerrainChunk c0 = plain;
+    c0.material.tilingCount = 3; c0.material.tiling[1] = 0; c0.material.tiling[2] = 0;
+    std::vector<uint8_t> zero;
+    CHECK(bake_chunk_albedo(c0, flat.lookup(), s, zero));
+    bool oneColour = zero.size() == size_t(8 * 8 * 3);
+    for (size_t i = 3; i < zero.size(); ++i) oneColour = oneColour && zero[i] == zero[i % 3];
+    CHECK(oneColour);
+    std::vector<uint8_t> one;
+    CHECK(bake_chunk_albedo(c1, flat.lookup(), s, one));
+    bool varies = false;
+    for (size_t i = 3; i < one.size(); ++i) varies = varies || one[i] != one[i % 3];
+    CHECK(varies);   // the same chunk with 1 repeat shows the texture's pattern
+}
+
 CM_TEST(bake, solid_page_constant) {
     Store st;
     st.add(flat8(10, 200, 100, 50, 255)); st.add(flat8(11, 0, 0, 0, 255));

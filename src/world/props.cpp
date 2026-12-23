@@ -3,7 +3,9 @@
 
 #include "castlemist/world/props.h"
 
+#include <algorithm>
 #include <cmath>
+#include <iterator>
 #include <unordered_map>
 
 namespace castlemist::world {
@@ -57,6 +59,14 @@ void build_props(const std::vector<castlemist::model::Extractor::MapProp>& in, W
         inst.guid = p.guid;
         inst.blitCount = p.blitCount;
         for (int k = 0; k < 8; ++k) inst.blit[k] = p.blit[k];
+        for (const auto& c : p.constants) {
+            // Not a number would break the order of the sets (prop_swaps.cpp).
+            if (!std::all_of(std::begin(c.value), std::end(c.value), [](float v) { return std::isfinite(v); })) continue;
+            PropConstant& to = inst.constants.emplace_back();
+            to.name = castlemist::model::decodeToken23(c.token);
+            for (int k = 0; k < 4; ++k) to.value[k] = c.value[k];
+            to.mesh = c.submodel;
+        }
         client_world_matrix(p.pos, p.rot, p.scale, inst.world);
         if (p.group == "propAnimArray") out.motion.animatedProps.push_back((uint32_t)out.props.size());
         out.props.push_back(std::move(inst));

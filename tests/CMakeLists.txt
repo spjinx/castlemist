@@ -178,9 +178,9 @@ set_tests_properties(gate_opt_in_vars_cleared PROPERTIES TIMEOUT 60
 
 castlemist_add_test(native
     SOURCES test_native_method0.cpp test_native_atex.cpp test_native_amat.cpp test_native_pose.cpp
-            test_native_dat_lookup.cpp test_native_materials.cpp test_native_dxbc_ir.cpp
+            test_native_dat_lookup.cpp test_native_materials.cpp test_native_morphs.cpp test_native_dxbc_ir.cpp
             test_native_granny_anim.cpp test_native_granny_animhash.cpp test_native_token64.cpp
-            test_native_audio_bank.cpp
+            test_native_audio_bank.cpp test_native_binary_parser.cpp reference_binary_parser.cpp
     DEPS    castlemist::native)
 # test_native_dxbc_ir reads the shader fixtures under tests/data/amat (no Gw2.dat).
 target_compile_definitions(cm_test_native PRIVATE
@@ -191,6 +191,7 @@ castlemist_add_test(core
             test_core_packfile.cpp
             test_core_text.cpp
             test_core_env.cpp
+            test_core_job_progress.cpp
             test_cli_reference.cpp
     DEPS    castlemist::core)
 # test_cli_reference reads the programs' sources (tools/gw2dat_cli/main.cpp...) to keep the
@@ -203,13 +204,20 @@ castlemist_add_test(format
             test_format_strs.cpp
             test_format_strs_keys.cpp
             test_format_content_schema.cpp
+            test_format_content_names.cpp
+            test_format_content_objects.cpp
+            test_format_content_object_store.cpp
             test_format_collision_manifest.cpp
+            test_format_model_collision.cpp
             test_format_composite.cpp
             test_format_struct_template.cpp
             test_format_template_generator.cpp
             test_format_star_field.cpp
             test_format_portal_manifest.cpp
+            test_format_map_metadata.cpp
+            test_format_map_shadow.cpp
             test_format_web.cpp
+            test_format_font_files.cpp
     DEPS    castlemist::format)
 castlemist_brotli_runtime(cm_test_format)
 
@@ -229,7 +237,7 @@ target_compile_definitions(cm_test_character PRIVATE
 
 castlemist_add_test(db
     SOURCES test_db_index.cpp test_db_type_names.cpp test_db_data_status.cpp test_db_index_builder.cpp test_db_sniff.cpp
-            test_db_asset_age.cpp test_db_catalog_facts.cpp
+            test_db_asset_age.cpp test_db_catalog_facts.cpp test_db_entry_kind.cpp
     DEPS    castlemist::db ext::sqlite)
 # The abrupt-exit tests start this and kill it (review R20 #14).
 add_executable(cm_index_child index_child_main.cpp)
@@ -251,7 +259,7 @@ target_compile_definitions(cm_test_media PRIVATE
     CM_TEST_DATA_DIR="${CMAKE_CURRENT_SOURCE_DIR}/data")
 
 castlemist_add_test(extract
-    SOURCES test_extract_classify.cpp
+    SOURCES test_extract_clip_visibility.cpp test_extract_classify.cpp
             test_extract_summary.cpp
             test_extract_textpack_listing.cpp
             test_extract_material_slots.cpp
@@ -259,14 +267,20 @@ castlemist_add_test(extract
             test_extract_clip_material_anim.cpp
             test_extract_model_load.cpp
             test_extract_lod_view.cpp
+            test_extract_collision_preview.cpp
+            test_extract_skeleton_nodes.cpp
             test_extract_name_guess.cpp
             test_extract_name_guess_reader.cpp
             test_extract_audio_bank.cpp
             test_extract_anim_view.cpp
             test_extract_audio_view.cpp
+            test_extract_sound_fields.cpp test_extract_footsteps.cpp
             test_extract_anim_docs.cpp
             test_extract_cinematic_view.cpp
-            test_extract_material_view.cpp
+            test_extract_movie_subtitles.cpp
+            test_extract_map_shadow.cpp
+            test_extract_material_view.cpp test_extract_pimg_paged.cpp test_extract_preview_shape.cpp
+            test_extract_entry_identity.cpp
     DEPS    castlemist::extract
     PRIVATE_HEADERS "${PROJECT_SOURCE_DIR}/src/extract")
 
@@ -285,16 +299,24 @@ castlemist_add_test(dat NO_CTEST
             test_extract_name_guess_dat.cpp test_collision_manifest_dat.cpp test_small_formats_dat.cpp
             test_catalog_facts_dat.cpp test_extract_audio_view_dat.cpp test_ui_anim_rig_dat.cpp
             test_extract_anim_docs_dat.cpp test_format_portal_manifest_dat.cpp
-            test_extract_cinematic_view_dat.cpp test_web_formats_dat.cpp test_material_view_dat.cpp
+            test_tables_dat.cpp test_map_sounds_dat.cpp test_map_names_dat.cpp
+            test_format_map_shadow_dat.cpp test_struct_tree_dat.cpp reference_binary_parser.cpp
+            test_extract_cinematic_view_dat.cpp test_movie_subtitles_dat.cpp test_web_formats_dat.cpp test_material_view_dat.cpp
+            test_pimg_paged_dat.cpp test_entry_identity_dat.cpp test_model_collision_dat.cpp
+            test_content_objects_dat.cpp
     DEPS    castlemist::extract castlemist::exportgltf castlemist::world castlemist::fxsim castlemist::ui ext::json
             ext::stb)
 castlemist_brotli_runtime(cm_test_dat)
 castlemist_add_harness_ctest(dat_extract cm_test_dat TIMEOUT 1200
-    ARGS --exclude-group=world_export_dat --exclude-group=bink_dat --exclude-group=index_clues_dat)
+    ARGS --exclude-group=world_export_dat --exclude-group=bink_dat --exclude-group=index_clues_dat
+         --exclude-group=movie_subtitles_dat)
 castlemist_add_harness_ctest(dat_world_export cm_test_dat TIMEOUT 1500
     ARGS --require-match --group=world_export_dat)
 castlemist_add_harness_ctest(dat_bink cm_test_dat TIMEOUT 300
     ARGS --require-match --group=bink_dat)
+# Loads a textbase and no keys, which the other groups must not see.
+castlemist_add_harness_ctest(dat_movie_subtitles cm_test_dat TIMEOUT 300
+    ARGS --require-match --group=movie_subtitles_dat)
 castlemist_add_harness_ctest(dat_index_clues cm_test_dat TIMEOUT 900
     ARGS --require-match --group=index_clues_dat)
 # world_export_dat.spirit_vale runs tools/world/validate_manifest.py from the source tree.
@@ -344,6 +366,13 @@ castlemist_add_test(npc
     DEPS    castlemist::npc
     PRIVATE_HEADERS "${PROJECT_SOURCE_DIR}/src/npc")
 
+# Armor sets: the grouping on synthetic facts, and (with GW2_TEST_DAT + GW2_TEST_INDEX_DB) the
+# live game's sets and a set dressed on a race body.
+castlemist_add_test(armor
+    SOURCES test_armor_sets.cpp test_armor_set_assembly.cpp
+    DEPS    castlemist::armor castlemist::db ext::json)
+set_tests_properties(armor PROPERTIES TIMEOUT 900)
+
 castlemist_add_test(fx
     SOURCES test_fx.cpp
     DEPS    castlemist::fx)
@@ -363,6 +392,17 @@ target_compile_definitions(cm_test_skillfx PRIVATE CM_SKILLFX_CLI_TABLE="${_cm_s
                                                    CM_SKILLFX_CLI_DIR="${_cm_sfx_dir}")
 set_tests_properties(skillfx PROPERTIES FIXTURES_SETUP skillfx_table)
 if (CASTLEMIST_BUILD_TOOLS)
+    # --outfit says what it needs, before any archive is read.
+    file(WRITE "${CMAKE_BINARY_DIR}/outfit_cli/m.json"
+        "{\"version\":1,\"name\":\"t\",\"race\":\"Human\",\"gender\":\"Female\",\"profession\":\"\",\"level\":80,\"tab\":{\"id\":1,\"name\":\"\"},\"pieces\":[]}
+")
+    set(_cm_outfit "$<TARGET_FILE:gw2dat_cli>" character-export --manifest "${CMAKE_BINARY_DIR}/outfit_cli/m.json"
+        --dat "${CMAKE_BINARY_DIR}/outfit_cli/none.dat" --cmap "${CMAKE_BINARY_DIR}/outfit_cli/none.bin" --out "${CMAKE_BINARY_DIR}/outfit_cli/out")
+    castlemist_add_checked_test(outfit_cli_needs_the_content_map EXIT 1 COMMAND ${_cm_outfit} --outfit 17)
+    set_tests_properties(outfit_cli_needs_the_content_map PROPERTIES
+        PASS_REGULAR_EXPRESSION "--outfit needs the content map: pass --index or --cmap")
+    castlemist_add_checked_test(outfit_cli_helm_needs_an_outfit EXIT 1 COMMAND ${_cm_outfit} --no-outfit-helm)
+    set_tests_properties(outfit_cli_helm_needs_an_outfit PROPERTIES PASS_REGULAR_EXPRESSION "--no-outfit-helm needs --outfit")
     file(WRITE "${_cm_sfx_dir}/pairs_only.json"
         "{\"ok\":true,\"pairs\":[{\"skill\":41258,\"name\":\"x\",\"count\":2,\"guid\":\"202122232425262728292a2b2c2d2e2f\",\"on_other\":0}]}
 ")
@@ -438,7 +478,7 @@ endif()
 castlemist_add_test(exportgltf
     SOURCES test_exportgltf_writer.cpp test_exportgltf_vrchat.cpp test_exportgltf_sky.cpp
             test_exportgltf_world.cpp test_exportgltf_write_atomic.cpp test_world_audio.cpp
-            test_exportgltf_unity.cpp
+            test_exportgltf_unity.cpp test_exportgltf_sound_bone.cpp test_exportgltf_humanoid.cpp
     DEPS    castlemist::exportgltf ext::json
     PRIVATE_HEADERS "${PROJECT_SOURCE_DIR}/src/exportgltf")
 target_compile_definitions(cm_test_exportgltf PRIVATE CM_SOURCE_DIR="${PROJECT_SOURCE_DIR}"
@@ -820,6 +860,9 @@ if (CASTLEMIST_PYTHON)
                          "${CMAKE_CURRENT_BINARY_DIR}/fs_sandbox"   # filesystem tests run under the build tree
                          ${_gw2dat_ids_measure})
         set_tests_properties(gw2dat_ids PROPERTIES PASS_REGULAR_EXPRESSION "OK gw2dat ids" TIMEOUT 120)
+        castlemist_add_checked_test(cli_cinematic_tracks EXIT 0
+                 COMMAND "${CASTLEMIST_PYTHON}" -I -B "${CMAKE_CURRENT_SOURCE_DIR}/cli/cinematic_tracks.py"
+                         "$<TARGET_FILE:gw2dat_cli>" "${CMAKE_CURRENT_BINARY_DIR}/fs_sandbox")
         castlemist_add_checked_test(cli_model_template EXIT 0
                  COMMAND "${CASTLEMIST_PYTHON}" -I -B "${CMAKE_CURRENT_SOURCE_DIR}/cli/model_template.py"
                          "$<TARGET_FILE:gw2dat_cli>")
@@ -846,8 +889,8 @@ if (CASTLEMIST_PYTHON)
 endif()
 
 castlemist_add_test(ripper
-    SOURCES test_ripper_dye.cpp test_ripper_shader_dye.cpp test_ripper_atlas.cpp test_ripper_weld.cpp test_ripper_export.cpp test_ripper_skeleton.cpp test_ripper_assemble.cpp test_ripper_look.cpp test_ripper_animator.cpp test_ripper_unity.cpp
-            test_ripper_research.cpp test_ripper_clip_rebase.cpp test_ripper_clip_rebase_report.cpp
+    SOURCES test_ripper_dye.cpp test_ripper_shader_dye.cpp test_ripper_atlas.cpp test_ripper_atlas_dat.cpp test_ripper_weld.cpp test_ripper_export.cpp test_ripper_skeleton.cpp test_ripper_assemble.cpp test_ripper_face_sliders.cpp test_ripper_look.cpp test_ripper_animator.cpp test_ripper_unity.cpp
+            test_ripper_research.cpp test_ripper_clip_rebase.cpp test_ripper_clip_rebase_report.cpp test_ripper_blend_tree.cpp test_ripper_physique.cpp
     DEPS    castlemist::ripper ext::json ext::stb
     PRIVATE_HEADERS "${PROJECT_SOURCE_DIR}/src/ripper")
 add_executable(cm_fake_blender fake_blender.cpp)
@@ -871,22 +914,25 @@ castlemist_add_harness_ctest(ripper_real_data_filtered cm_test_ripper TIMEOUT 60
 
 # test_render_gw2bgfx_order and test_render_gw2bgfx_uniforms are pure (the draw order
 # rule; the uniform table and fallback on a fake device) and always built.
-# test_render_gw2bgfx_reload drives the Game 1:1 surface, which a build without
-# external/bgfx does not have: it is left out there, and the top-level CMakeLists
+# test_render_gw2bgfx_reload and _bake drive the Game 1:1 surface, which a build without
+# external/bgfx does not have: they are left out there, and the top-level CMakeLists
 # records the omission (castlemist_gate_omit), rather than built to skip -- the Real
 # Data gate fails a plain skip.
 set(_cm_render_bgfx_tests "")
 if (CASTLEMIST_HAVE_BGFX)
-    set(_cm_render_bgfx_tests test_render_gw2bgfx_reload.cpp)
+    set(_cm_render_bgfx_tests test_render_gw2bgfx_bake.cpp test_render_gw2bgfx_reload.cpp)
 endif()
 castlemist_add_test(render
     SOURCES test_render_math.cpp test_render_preview_rig.cpp test_render_world_view.cpp
             test_render_world_materials.cpp test_render_world_game.cpp test_render_world_ingame.cpp
-            test_render_world_sky.cpp test_render_effects.cpp test_render_dxbc_recipe.cpp
+            test_render_world_sky.cpp test_render_effects.cpp test_render_effect_meshes.cpp test_render_dxbc_recipe.cpp
+            test_render_dxbc_patch.cpp
             test_render_lod_view.cpp test_render_reversed_twins.cpp test_render_surface_resize.cpp
             test_render_gw2bgfx_order.cpp test_render_gw2bgfx_uniforms.cpp test_render_gw2bgfx_trace.cpp
-            test_render_atlas_normal.cpp
-            test_render_model_view.cpp test_render_texture_span.cpp test_render_debug_colors.cpp
+            test_render_atlas_normal.cpp test_render_character_rig.cpp
+            test_render_material_preview.cpp
+            test_render_model_view.cpp test_render_device_release.cpp test_render_texture_span.cpp test_render_debug_colors.cpp
+            test_render_collision_view.cpp
             ${_cm_render_bgfx_tests}
     DEPS    castlemist::render
     PRIVATE_HEADERS "${PROJECT_SOURCE_DIR}/src/render")
@@ -895,20 +941,39 @@ castlemist_add_test(render
 target_compile_definitions(cm_test_render PRIVATE
     CM_TEST_DATA_DIR="${CMAKE_CURRENT_SOURCE_DIR}/data")
 
+# test_ui_char_editor_dat drives the Character Creation editor on the Game 1:1 surface:
+# like test_render_gw2bgfx_reload, only built with external/bgfx.
+set(_cm_ui_bgfx_tests "")
+if (CASTLEMIST_HAVE_BGFX)
+    set(_cm_ui_bgfx_tests test_ui_char_editor_dat.cpp)
+endif()
 castlemist_add_test(ui
-    SOURCES test_ui_layout.cpp test_ui_content_map_service.cpp test_ui_character_state.cpp
+    SOURCES test_ui_layout.cpp test_ui_content_map_service.cpp test_ui_character_state.cpp test_ui_char_editor.cpp
+            test_ui_char_wardrobe.cpp
+            test_ui_preview_controls.cpp
             test_ui_content_links.cpp test_ui_data_status.cpp
             test_ui_map_window.cpp test_ui_texture_gallery.cpp test_ui_particle_browser.cpp
             test_ui_name_guesses.cpp test_ui_mft_listview.cpp test_ui_setup_wizard.cpp test_ui_index_build.cpp
             test_ui_asset_age.cpp test_ui_submesh_names.cpp test_ui_star_view.cpp test_ui_list_sort.cpp test_ui_select_debounce.cpp
             test_ui_shell.cpp test_ui_shell_dialogs.cpp test_ui_thin_scroll.cpp
-            test_ui_shell_tools.cpp test_ui_shell_map_particles.cpp test_ui_shell_anim.cpp test_ui_shell_audio.cpp
-            test_ui_shell_anim_docs.cpp
-            test_ui_shell_portal.cpp
+            test_ui_shell_tools.cpp test_ui_export_jobs.cpp test_ui_shell_armor.cpp test_ui_shell_map_particles.cpp test_ui_shell_anim.cpp test_ui_shell_audio.cpp
+            test_ui_shell_anim_docs.cpp test_ui_shell_sound_fields.cpp test_ui_shell_emote_play.cpp test_ui_shell_emote_play_dat.cpp
+            test_ui_shell_bone_play.cpp test_ui_shell_bone_play_dat.cpp test_ui_shell_blend_dat.cpp test_ui_model_info_dat.cpp
+            test_ui_shell_tables.cpp
+            test_ui_shell_map_names.cpp
+            test_ui_shell_portal.cpp test_ui_shell_content_tree.cpp
+            test_ui_shell_content.cpp test_ui_shell_content_dat.cpp
+            test_ui_shell_model_parts.cpp test_ui_model_sounds.cpp
             test_ui_shell_cinematic.cpp test_ui_shell_composite.cpp test_ui_shell_material.cpp
+            test_ui_shell_model_collision.cpp
             test_ui_shell_popups.cpp test_ui_shell_cli.cpp
-            test_ui_shell_image.cpp test_ui_shell_text.cpp test_ui_shell_text_dat.cpp test_ui_shell_composite_dat.cpp
-            test_ui_shell_web.cpp
+            test_ui_shell_image.cpp test_ui_shell_text.cpp test_ui_shell_text_search.cpp test_ui_shell_text_dat.cpp test_ui_shell_composite_dat.cpp
+            test_ui_shell_textpack.cpp test_ui_shell_textpack_dat.cpp
+            test_ui_shell_map_props.cpp
+            test_ui_struct_tree.cpp
+            test_ui_shell_web.cpp test_ui_shell_paged.cpp test_ui_shell_font.cpp test_ui_shell_font_dat.cpp
+            test_ui_video_subtitles.cpp
+            ${_cm_ui_bgfx_tests}
     DEPS    castlemist::ui ext::sqlite
     PRIVATE_HEADERS "${PROJECT_SOURCE_DIR}/src/ui")
 # test_ui_shell_dialogs.cpp reads the names of the shell's dialog elements off their source.
@@ -922,6 +987,23 @@ target_compile_definitions(cm_test_ui PRIVATE
 if (CASTLEMIST_BUILD_TOOLS)
     add_dependencies(cm_test_ui gw2dat_cli)
     target_compile_definitions(cm_test_ui PRIVATE CM_HAVE_CLI_TOOLS=1)
+endif()
+
+# The shell's material card drawn headless by Slint's software renderer: one small window
+# (tests/shell_ui/amat_card.slint) around src/shell/ui/amat_view.slint, so it builds
+# without the shell itself.
+if (CASTLEMIST_SHELL_BUILT)
+    castlemist_add_test(shell_ui SOURCES test_shell_ui_amat.cpp DEPS Slint::Slint)
+    slint_target_sources(cm_test_shell_ui shell_ui/amat_card.slint EDITION 1.19)
+    castlemist_slint_runtime(cm_test_shell_ui)
+    if (MINGW AND NOT CASTLEMIST_SLINT_DEBUG_INFO)   # as for the shell's own generated file
+        get_target_property(_cm_slint_sources cm_test_shell_ui SOURCES)
+        list(FILTER _cm_slint_sources INCLUDE REGEX "(^|/)slint_generated_[^/]+[.]cpp$")
+        set_property(SOURCE ${_cm_slint_sources} APPEND PROPERTY COMPILE_OPTIONS
+            "$<$<CONFIG:Debug>:-O1;-g0>")
+    endif()
+else()
+    castlemist_gate_omit("cm_test_shell_ui (the material card drawn headless)" "the browser shell is not built")
 endif()
 
 if (NOT CASTLEMIST_BUILD_TOOLS)

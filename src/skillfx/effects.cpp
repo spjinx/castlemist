@@ -9,19 +9,6 @@ namespace castlemist::skillfx {
 
 namespace {
 
-bool slug_char(char c) {
-    return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '+' || c == '/';
-}
-
-// Two groups of five slug characters joined by a dot, e.g. "Bp5rI.EWIp2" (the same
-// shape content_map.cpp's looks_like_content_slug accepts).
-bool is_slug(const std::string& s) {
-    if (s.size() != 11 || s[5] != '.') return false;
-    for (size_t i = 0; i < s.size(); ++i)
-        if (i != 5 && !slug_char(s[i])) return false;
-    return true;
-}
-
 void add_unique(std::vector<uint32_t>& v, uint32_t id) {
     if (std::find(v.begin(), v.end(), id) == v.end()) v.push_back(id);
 }
@@ -102,11 +89,7 @@ const char* effect_class_name(EffectClass c) {
 
 bool is_compound_kind(uint32_t kind) { return effect_class_of_kind(kind) == EffectClass::Compound; }
 
-std::string codename(const cntc::Object& o) {
-    for (const auto& [field, s] : o.strings)
-        if (is_slug(s)) return s;
-    return {};
-}
+std::string codename(const cntc::Object& o) { return o.code_name; }
 
 /// The letters of a token64 name (gw2model.hpp's detokenizeName64: 5 bits a letter, LSB first).
 static std::string token_letters(uint64_t tok) {

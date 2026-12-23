@@ -22,6 +22,21 @@ unformatted text.
 
 Fonts are under **Fonts**: TrueType, WOFF, EOT and the game's bitmap fonts.
 
+| File | Viewer shows |
+| --- | --- |
+| TrueType, WOFF, EOT | the font's name and its own copyright note, a line of text at five sizes, and every character with its code |
+| Font table (AFNT) | the game's bitmap fonts and the character ranges of each. **Open** shows a range's glyphs. |
+| Glyph pages | the glyphs of one range, a page at a time, and which fonts use them |
+
+Type your own text in the **Sample text** box. A character the font does not
+have shows as an empty box. Text is drawn letter by letter from left to right, so
+Arabic and Hebrew do not look as they should. The font is never installed on your
+PC.
+
+On a glyph page, the arrows change the page. **Save page** saves what you see
+as a PNG. **Save all** saves every page into a folder. Export still gives you
+the original file.
+
 ## Everything else
 
 - **Binaries** (DLL, EXE) and **Other** files show as hex.

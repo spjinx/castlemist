@@ -35,8 +35,8 @@ the manifest changes.
    importer re-imports any `.fbx` it finds with the wrong axis setting, and
    warns when it does.
 3. **Castlemist ▸ Import World…**: pick the export folder. Keep or change
-   **Unity scale**, which defaults to the manifest's 0.0254. That default is
-   UNPROVEN (the "GW2 inches" reading, spec D7). Click **Import**. The Console
+   **Unity scale**, which defaults to the manifest's 0.0254. That is real
+   size: one map unit is one inch. Click **Import**. The Console
    then shows the warnings, the `PROBE` line and the `PLAN` line.
 4. Batchmode, the same import:
 
@@ -62,6 +62,9 @@ the manifest changes.
      `cm_world_export_fixture <dir> --skinned-probe`, followed by `--to-fbx`.
 5. Unity-free reader tests, which run locally and not in CI:
    `dotnet run --project tools/unity/Tests~ -- <export dir>`.
+6. EditMode tests (`-runTests -testPlatform EditMode`): in a new project with
+   the VRChat SDK, run them twice. The first run makes the UdonSharp programs,
+   so some tests can fail or come out as inconclusive. The second run counts.
 
 ## Items
 

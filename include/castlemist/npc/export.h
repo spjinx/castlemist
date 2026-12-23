@@ -70,6 +70,8 @@ struct ExportResult {
 /// Options for export_npc.
 struct ExportOptions {
     size_t look = 0;  ///< Which of the record's looks dresses a race-body NPC.
+    /// A race-body NPC: leave out the body parts its armor covers in game (AssemblyOptions::hide_covered_body).
+    bool hide_covered_body = false;
 };
 
 /// Writes body.glb, weapon_<slot>.glb and manifest.json for one NPC into out_dir/export_folder_name(r). Never throws.
@@ -79,11 +81,12 @@ ExportResult export_npc(Gw2Dat& dat, const NpcRecord&, const std::filesystem::pa
 ExportResult export_npc(Gw2Dat& dat, const NpcRecord&, const std::filesystem::path& out_dir);
 
 /// The NPC's body for the viewer: its body model, or, for a race-body NPC, the dressed body export_npc writes as
-/// body.glb (look `look`). `model` is null when there is nothing to show; `notes` say why. Never throws.
+/// body.glb (look `look`), without the parts its armor covers, or with them when
+/// `whole_body` is set. The Unity NPC folder is written from it too. `model` is null when there is nothing to show; `notes` say why. Never throws.
 struct NpcModel {
     std::shared_ptr<ModelPreview> model;
     std::vector<std::string> notes;
 };
-NpcModel npc_model(Gw2Dat& dat, const NpcRecord&, size_t look = 0);
+NpcModel npc_model(Gw2Dat& dat, const NpcRecord&, size_t look = 0, bool whole_body = false);
 
 }  // namespace castlemist::npc

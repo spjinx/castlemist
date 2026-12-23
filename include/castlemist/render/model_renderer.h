@@ -4,6 +4,7 @@
 #include <windows.h>
 
 #include "castlemist/extract/entry_extractor.h" // ModelPreview
+#include "castlemist/extract/skeleton_nodes.h"
 
 /// Direct3D 11 orbit-camera viewer for GW2 .modl models. Its own device +
 /// swapchain + depth buffer, bound to a dedicated child window (a sibling of the
@@ -28,7 +29,16 @@ void shutdown();
 bool on_resize(int width, int height);
 
 /// Uploads a model (vertex/index buffers + per-material textures) and frames it.
+///
+/// A mesh with blend shapes (ModelMeshCPU::morphs) is drawn with them on, at their default
+/// weights, as the glTF writer gives them to a viewer.
 void set_model(const ModelPreview& model);
+/// Replaces @p count of the shown model's vertices from vertex @p first on (counted over its
+/// meshes in order), in every display mode, posed or not: another blend of its blend shapes.
+/// The camera, the clip and the materials stay. False when the model has no such vertices.
+bool update_vertices(size_t first, const GVertex* vertices, size_t count);
+/// Goes up with every set_model(): update_vertices() changes made before it are gone.
+uint64_t model_generation();
 void clear_model();
 
 /// Re-uploads the current model's material textures (reconstruction and game
@@ -120,6 +130,18 @@ int submesh_lod(int i);
 void set_submesh_tex_reduced(int sub, bool reduced);
 bool submesh_tex_reduced(int i);
 
+/// --- parts (src/render/part_view.cpp) ---------------------------------------
+/// A part is a submesh. The selected clip shows and hides parts at the playhead (with none, as
+/// the "zeropose" clip starts); a part the user picked stays as picked until reset_parts() or
+/// another model. A hidden part is left out of every mode's draw. The view only: exports take
+/// nothing from here. The LOD view decides on its own, and a part is drawn when both agree.
+/// part_slot is the mesh's place in the file's list: the same number names it in Game 1:1.
+uint32_t part_slot(int sub);
+bool part_shown(int sub);
+bool part_picked(int sub);
+void set_part_shown(int sub, bool on);
+void reset_parts();
+
 /// Highlights one submesh in the 3D preview with a bright wireframe overlay,
 /// so a submesh picked in the UI (e.g. the submesh combo) is visually
 /// identifiable in the render, not just by name. -1 = no highlight. An
@@ -145,7 +167,14 @@ int highlight_submesh();
 /// deformation, no simulated cloth proxy, and the static pieces file-driven cloth hides
 /// are drawn. Around cloth, seams can sit apart from where the shaded view has them. If its shaders do not compile, or the UV islands cannot be built, the model
 /// keeps its ordinary shading and the legend says the colouring is unavailable.
-enum class ColorBy { Off = 0, Submesh = 1, Material = 2, UvIsland = 3 };
+///
+/// NormalMap and WorldNormal show normals instead. NormalMap: each material's normal map as its
+/// own game shader reads it (same UVs, scrolling and cutout), or at the first UV set when it has
+/// no game shader; a surface without a normal map is grey. WorldNormal: the direction each pixel
+/// faces with that map applied, in the model's own axes, so the colours stay put while the view
+/// turns: red +X, green +Y, blue up.
+enum class ColorBy { Off = 0, Submesh = 1, Material = 2, UvIsland = 3, NormalMap = 4, WorldNormal = 5 };
+inline constexpr int kColorByCount = 6;
 void set_color_by(ColorBy by);
 ColorBy color_by();
 /// One legend row: the colour, the index it stands for and what it is. A row without a
@@ -169,6 +198,22 @@ std::vector<ColorByRow> color_by_legend(size_t max_rows = kColorByLegendRows);
 /// Changes whenever the legend may have (a mode, model, LOD level or LOD row change);
 /// one constant value while the mode is off, so a caller polling it does nothing then.
 uint64_t color_by_generation();
+/// --- alpha cutoff (Shader mode, single model; src/render/normal_view.cpp) ----
+/// A cutout material leaves out every pixel whose texture alpha is below its cutoff (0.25 in
+/// nearly all of them). set_alpha_cutoff(0..1) moves that number for every material whose own
+/// shader has such a test, in this view only: the model, its textures and every export keep
+/// theirs. A negative value gives each material its own back, which is also what a newly loaded
+/// model starts with.
+enum class CutoffState {
+    Ok,          ///< at least one material's cutoff can be moved
+    NoShaders,   ///< no material of the model has a game shader
+    NoCutout,    ///< no material of the model uses cutout
+    Fixed,       ///< cutouts there are, but none is a plain alpha test
+};
+CutoffState alpha_cutoff_state();
+void set_alpha_cutoff(float value);
+float alpha_cutoff();       ///< what was set, or -1
+float alpha_cutoff_own();   ///< the first cutout material's own cutoff; 0.25 without one
 /// Pins the game shaders' Time uniform (animated materials) to @p seconds and stops clip
 /// playback and the particle effects advancing; a negative value goes back to the wall
 /// clock (the default). For shots that must match exactly.
@@ -206,6 +251,17 @@ bool lod_levels_identical();
 void set_lod_side_by_side(bool on);
 bool lod_side_by_side();
 
+/// What the view draws of the model now: the shown LOD level with each submesh's own pick,
+/// or with the LOD row on every copy in it.
+struct ShownNumbers {
+    long long vertices = 0;   ///< the vertices the drawn triangles use, each once per mesh
+    long long triangles = 0;
+    int uvSets = 0;           ///< the most UV sets a drawn mesh stores
+};
+ShownNumbers shown_numbers();
+/// From the camera to the point it looks at (the model's centre), in game units; 0 before a model.
+float camera_distance();
+
 /// Toggles the reconstructed deferred light pre-pass used by GameShader mode (real
 /// directional shading through the game's DXBC materials). Off = flat light-buffer
 /// stand-in (the old look). Takes effect on the next render; no model reload needed.
@@ -227,6 +283,21 @@ void set_light_follow(bool on);
 bool light_follow();
 void set_light_angle(float v);   // 0..1
 float light_angle();
+/// Swings the followed light left or right about the model's up axis, degrees
+/// (-180..180, 0 = from the camera). Only while light_follow() is on.
+void set_light_turn(float degrees);
+float light_turn();
+/// Shader mode: turns the whole studio rig (set_preview_rig) about the vertical (-180..180
+/// degrees) and raises or lowers it (-90..90). 0 and 0 is the game's own light. Not while
+/// light_follow() is on. gw2bgfxview::set_rig_turn is the same for Game 1:1.
+void set_rig_turn(float turn, float height);
+/// Ambient scale (0..3, 1 = as built): the Full/Plain ambient and the Shader mode SH
+/// ambient. The tool previews' light controls; the main view keeps 1.
+void set_ambient(float v);
+float ambient();
+/// The sun's strength in Shader mode (0..4, 1 = as the rig builds it).
+void set_sun_scale(float v);
+float sun_scale();
 
 /// Light a lone model/skin with GW2's OWN preview rig -- the fixed 8-light studio
 /// setup its Equipment Preview and paper-doll windows use (the game does not light
@@ -317,10 +388,16 @@ void set_cloth_wind(float x, float y, float z);
 /// max/mean per-vertex displacement from rest (0 until the sim has stepped).
 void cloth_stats(int& verts, int& locked, float& maxDisp, float& meanDisp);
 
-/// Toggles the bind-pose skeleton overlay (bones drawn as lines + joint crosses,
-/// on top of the mesh). No effect on models without an inline rig.
+/// Toggles the bind-pose skeleton overlay (bones drawn as green lines + joint crosses,
+/// attach points as orange crosses, on top of the mesh). No effect on models without an inline rig.
 void set_show_skeleton(bool show);
 bool has_skeleton();
+/// Also draws the nodes that are neither a bone nor an attach point (extract/skeleton_nodes.h),
+/// in grey. Off at first; kept from model to model.
+void set_show_skeleton_helpers(bool show);
+bool show_skeleton_helpers();
+/// How many of the current model's joints are of each kind; zeros without a rig.
+castlemist::extract::RigNodeCounts skeleton_nodes();
 
 /// --- animation / posing ---------------------------------------------------
 /// The skeleton overlay can be posed from a decoded Granny clip. Clip index -1 =
@@ -337,6 +414,15 @@ int  current_animation();             // active clip index (-1 = bind)
 void set_anim_time(float seconds);    // scrub to an absolute time
 float anim_time();                    // current playback time
 void set_playing(bool playing);
+/// How fast this view plays: its clip and its effects alike, on top of set_effect_speed's own
+/// factor for the effects. 1 = as authored; clamped 0.05..8. set_model() leaves it alone.
+void set_playback_speed(float factor);
+float playback_speed();
+/// The selected clip plays and has something to move or to show and hide.
+bool is_animating();
+/// The next frame can differ from this one with nobody touching anything: a clip that moves,
+/// cloth, effects that spawn or still live, a scrolling material. False: no repaint is needed.
+bool moves_by_itself();
 bool is_playing();
 /// @brief Replaces the clips of the model on show by @p model's (animClips, animClipUvs,
 ///        animClipConsts), back to the bind pose and paused. The rig, the meshes and the

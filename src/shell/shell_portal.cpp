@@ -11,6 +11,7 @@
 #include "castlemist/core/write_atomic.h"
 #include "castlemist/ui/shell_bridge.h"
 #include "castlemist/ui/shell_catalog.h"
+#include "castlemist/ui/shell_map_names.h"
 #include "castlemist/ui/shell_map_window.h"
 #include "castlemist/ui/shell_tools.h"
 
@@ -29,11 +30,6 @@ namespace fmt = castlemist::format;
 slint::SharedString ss(const std::string& s) { return slint::SharedString(std::string_view(s)); }
 std::string str(const slint::SharedString& s) { return std::string(s.data(), s.size()); }
 
-std::string file_name(uint32_t file_id) {
-    const uint32_t base = cm::base_of_file_id(file_id);
-    return base ? cm::row_name(base, false).text : std::string();
-}
-
 const char kKindNote[] =
     "Kind is what Castlemist finds in each model file (as in the tree's Meshes and Skeletons). The portal file "
     "stores no kind: its type is 0 for every model. Its flag is 0 or 1; what the flag means is UNPROVEN.";
@@ -51,7 +47,7 @@ public:
         PortalModelItem it{};
         it.id = ss(r.id);
         it.kind = ss(r.kind);
-        it.name = ss(!r.name.empty() || !r.file_id ? r.name : file_name(r.file_id));
+        it.name = ss(!r.name.empty() || !r.file_id ? r.name : cm::viewer_name_of_file(r.file_id));
         it.flags = ss(r.flags);
         it.permutation = ss(r.permutation);
         it.link = r.link;
@@ -175,7 +171,7 @@ void PortalViewer::entry_applied(uint32_t, int kind) {
             xml_file_ = e.file_id;
             cm::TextOptions o;
             o.detect = false;
-            o.lang = cm::TextLang::Markup;
+            o.lang = cm::TextLang::Xml;
             auto bytes = e.bytes;
             auto objects = e.objects;
             const uint32_t fid = e.file_id;
@@ -290,6 +286,12 @@ void PortalViewer::sync() {
     push_map_file();
 }
 
+void PortalViewer::names_changed() {
+    if (!open_) return;
+    rebuild_maps();
+    push_map_file();
+}
+
 void PortalViewer::rebuild_maps() {
     const auto& v = app_.ui->global<PortalView>();
     maps_.clear();
@@ -301,7 +303,10 @@ void PortalViewer::rebuild_maps() {
         maps_ = cm::portal_map_rows(*manifest, filter_, [&](int i) {
             if (!dir) return std::string();
             const fmt::ContentMapRef* r = dir->find(manifest->maps[static_cast<size_t>(i)].guid);
-            return r ? r->codename : std::string();
+            if (!r) return std::string();
+            cm::want_map_names();
+            const fmt::MapName* n = cm::map_names().by_id(r->data_id);
+            return n && !n->name.empty() ? n->name + "  ·  " + r->codename : r->codename;
         });
         for (const cm::PortalMapRow& r : maps_) {
             PortalMapItem it{};
@@ -409,6 +414,8 @@ void PortalViewer::push_map_file() {
             v.set_map_file_link(false);
         } else {
             std::string t = "Map file " + std::to_string(r->map_file_id);
+            const fmt::MapName* n = cm::map_names().by_id(r->data_id);
+            if (n && !n->name.empty()) t += "  ·  " + n->name;
             if (!r->codename.empty()) t += "  ·  " + r->codename;
             if (r->data_id) t += "  ·  map id " + std::to_string(r->data_id);
             v.set_map_file(ss(t));
@@ -459,7 +466,7 @@ void PortalViewer::rebuild_models() {
         o.kind = kind_values_[static_cast<size_t>(kind_)];
         o.kind_of = kind_of_file;
         // Names cost a lookup each: made for every row only when the filter needs them.
-        if (!model_filter_.empty()) o.name = file_name;
+        if (!model_filter_.empty()) o.name = cm::viewer_name_of_file;
         o.present = [](uint32_t id) { return cm::base_of_file_id(id) != 0; };
         models_ = cm::portal_model_rows(*s, o);
         v.set_models_title(ss(cm::portal_number(static_cast<int64_t>(s->models.size())) + " models loaded at start point " +

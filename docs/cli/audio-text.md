@@ -29,7 +29,14 @@ Reading encrypted text needs string keys. See
 .\gw2dat_cli.exe cinematic-tracks --dat $dat --file-id 184788
 ```
 
-A cutscene's timeline: tracks, keys and the files it uses.
+The default JSON lists each sequence, group and track with its curve and flag keys.
+Add `--details` to include group flags and `prop` (type, decimal-string value and
+fileId), plus each track's inferred channel, confidence and `triggerKey` array.
+Each event gives the time, four flags, two decimal-string tokens and four values.
+`valueBits` preserves the four float bit patterns even if a value becomes JSON null.
+
+Both modes validate the whole timeline, including properties, triggers and sequence
+fields. Malformed records that the old brief reader skipped can now fail the read.
 
 **See also:** [Sounds](../using/viewers/audio.md),
 [Text and strings](../using/viewers/text.md),

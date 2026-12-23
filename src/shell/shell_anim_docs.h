@@ -6,7 +6,9 @@
 /// (castlemist/ui/shell_anim_docs.h, AnimDocsSession: one worker thread), turns its
 /// state into what the AnimDocsView global shows, and answers the cards' clicks: a
 /// variant's "Play in 3D" turns the anic entry to the animation viewer's graph
-/// (shell_anim.h) and plays the variant there; an emote's model id opens the model.
+/// (shell_anim.h) and plays the variant there; an emote's model id opens the model; a
+/// click on an emote variant's bar plays it on the card (shell_emote_play.h); a bone scale
+/// file shows on its model, with sliders (shell_bone_play.h).
 ///
 /// UI thread throughout; the session's results arrive on it through
 /// slint::invoke_from_event_loop.
@@ -20,6 +22,9 @@
 #include "shell.h"  // generated from ui/shell.slint (AnimDocsView and its structs)
 
 #include "castlemist/ui/shell_anim_docs.h"
+
+#include "shell_bone_play.h"
+#include "shell_emote_play.h"
 
 namespace castlemist::shell {
 
@@ -49,6 +54,12 @@ public:
     void click_item(int row);
     void play_card(int card);
     void open_emote_row(int row);
+    void play_emote_row(int row);
+
+    /// Keeps the emote card's 3D view in its place (App::sync_host).
+    void place_view();
+    /// The anic file's proposed blend tree in the animation viewer, for the sequence on show.
+    void open_tree();
 
     // ---- state, for the tour ----
     const cm::AnimDocsState* state() const;
@@ -58,6 +69,7 @@ public:
     const std::vector<cm::SeqCard>& cards() const { return cards_; }
     const std::vector<cm::EmoteVariantRow>& emote_variants() const { return emote_variants_; }
     const std::vector<cm::BoneScaleRow>& bone_rows() const { return bone_rows_; }
+    EmotePlayer& emote_player() { return *emote_player_; }
 
 private:
     void wire();
@@ -70,6 +82,10 @@ private:
 
     App& app_;
     std::unique_ptr<cm::AnimDocsSession> session_;
+    std::unique_ptr<EmotePlayer> emote_player_;
+    std::unique_ptr<BonePlayer> bone_player_;
+    std::shared_ptr<const nlohmann::json> tpl_;  ///< the struct template loaded with it
+    std::string dat_path_;   ///< the archive the open document came with
     std::shared_ptr<bool> alive_ = std::make_shared<bool>(true);
     uint64_t seen_ = 0;
     uint64_t doc_ = 0;       ///< grows with every applied file

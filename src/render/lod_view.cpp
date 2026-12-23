@@ -54,7 +54,7 @@ void apply_lod_level(int level) {
     const LodCell* row = g_lod_cells.data() + static_cast<size_t>(g_lod_level) * g_subs.size();
     for (size_t i = 0; i < g_subs.size(); ++i) {
         SubMesh& s = g_subs[i];
-        s.visible = row[i].set >= 0;
+        s.visible = row[i].set >= 0 && !s.discarded;
         // A hidden submesh keeps its own pick (UV map and texture inspection read it).
         if (!s.visible) continue;
         s.lod = row[i].set;
@@ -114,7 +114,7 @@ bool lod_row_camera(float aspect, float halfFovY, float& camDist, float& zn, flo
     lod_copy_half_extents(half);
     const lv::LodViewCamera cam =
         lv::lod_view_row_camera(static_cast<int>(g_lod_levels.size()), half, lod_copy_radius(), cx, cy, cz,
-                                halfFovY, aspect, g_dist / kDefaultViewDist, g_radius);
+                                halfFovY, aspect, g_dist / g_home_dist, g_radius);
     camDist = cam.distance;
     zn = cam.zNear;
     zf = cam.zFar;
@@ -147,6 +147,33 @@ bool lod_level_same_as_previous(int i) {
 }
 
 bool lod_levels_identical() { return lv::lod_view_levels_identical(g_lod_stats); }
+
+ShownNumbers shown_numbers() {
+    ShownNumbers n;
+    if (!g_has_model) return n;
+    const auto add = [&n](const SubMesh& s, int set) {
+        if (set < 0 || set >= static_cast<int>(s.lodRanges.size())) return;
+        n.triangles += s.lodRanges[static_cast<size_t>(set)].second / 3;
+        if (static_cast<size_t>(set) < s.lodVerts.size()) n.vertices += s.lodVerts[static_cast<size_t>(set)];
+        n.uvSets = std::max(n.uvSets, s.uvSets);
+    };
+    if (row_shown() && g_lod_cells.size() == g_lod_levels.size() * g_subs.size()) {
+        for (size_t c = 0; c < g_lod_cells.size(); ++c)
+            if (g_subs[c % g_subs.size()].partShown) add(g_subs[c % g_subs.size()], g_lod_cells[c].set);
+        return n;
+    }
+    for (const SubMesh& s : g_subs)
+        if (s.drawn()) add(s, s.lod);
+    return n;
+}
+
+float camera_distance() {
+    if (!g_has_model) return 0.0f;
+    Vec3 eye;
+    Mat4 view, proj;
+    main_camera(eye, view, proj);
+    return g_center.z - eye.z;   // the camera looks along +z at g_center
+}
 
 void set_lod_side_by_side(bool on) { g_lod_side_by_side = on; }
 

@@ -236,8 +236,25 @@ namespace Castlemist.Tests
         [Test]
         public void ScaleIsInchesUnlessTheFolderIsAnAvatar()
         {
-            Assert.AreEqual(0.0254f, ModelSetup.ScaleFor(new[] { "model_1.fbx", "materials.json" }));
-            Assert.AreEqual(1f, ModelSetup.ScaleFor(new[] { "me.fbx", "me.avatar.json", "materials.json" }));
+            Assert.AreEqual(0.0254f, ModelSetup.ScaleFor(new[] { "model_1.fbx", "materials.json" }, n => true));
+            Assert.AreEqual(1f, ModelSetup.ScaleFor(new[] { "me.fbx", "me.avatar.json", "materials.json" }, n => true));
+            // a plain model with a human body has an .avatar.json too, and is in inches
+            Assert.AreEqual(0.0254f, ModelSetup.ScaleFor(new[] { "npc.fbx", "npc.avatar.json", "materials.json" }, n => false));
+        }
+
+        [Test]
+        public void AModelManifestIsNoAvatar()
+        {
+            string p = Path.GetTempFileName();
+            try
+            {
+                File.WriteAllText(p, "{\"format\":\"castlemist-avatar\",\"manifestVersion\":1}");
+                Assert.IsTrue(ModelSetup.IsAvatarManifest(p));
+                File.WriteAllText(p, "{\"format\":\"castlemist-avatar\",\"manifestVersion\":1,\"kind\":\"model\"}");
+                Assert.IsFalse(ModelSetup.IsAvatarManifest(p));
+            }
+            finally { File.Delete(p); }
+            Assert.IsFalse(ModelSetup.IsAvatarManifest(p), "no file");
         }
 
         [Test]

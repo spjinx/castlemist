@@ -92,6 +92,8 @@ const char* const* view_state_names(size_t& count) {
     return kNames;
 }
 
+ID3D11Device* view_device() { return g_dev.Get(); }
+
 View* create_view() {
     View* v = new View;
     copy_defaults(*v, g_defaults);
@@ -104,7 +106,7 @@ void destroy_view(View* view) {
         ViewScope scope(view);
         shutdown();  // its model, pipeline, swap chain and device
     }
-    delete view;  // whatever shutdown() leaves (the effect and gizmo pipelines) goes with it
+    delete view;
 }
 
 ViewScope::ViewScope(View* view) : previous_(g_current), switched_(view != g_current) {

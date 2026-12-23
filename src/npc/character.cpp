@@ -1,6 +1,5 @@
 #include "character.h"
 
-#include "castlemist/extract/content_types.h"
 #include "castlemist/npc/tokens.h"
 
 #include <algorithm>
@@ -52,14 +51,7 @@ CharacterFields read_character(const PackSet& set, size_t pack_index, const Obje
     std::string m = decode_token(pack.u64(obj, 88));
     if (m == "undead" || m == "ghost") f.modifier = std::move(m);
 
-    std::vector<std::pair<uint32_t, std::string>> strs = obj.strings;
-    std::stable_sort(strs.begin(), strs.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
-    for (const auto& s : strs) {
-        if (::is_content_slug(s.second)) {
-            f.codename = s.second;
-            break;
-        }
-    }
+    f.codename = obj.code_name;
     return f;
 }
 

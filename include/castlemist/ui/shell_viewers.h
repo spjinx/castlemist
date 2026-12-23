@@ -39,7 +39,7 @@ struct EntryFacts {
     /// A text the shell's own text viewer shows (shell_text.h): kind Text.
     bool text_view = false;
     /// The audio viewers' documents (shell_audio.h audio_doc_kind): 1 a voice bank
-    /// index (ABIX), 2 a sound script (AMSP); 0 neither.
+    /// index (ABIX), 2 a sound script (AMSP), 3 a soundbank (ABNK); 0 none.
     int audio_doc = 0;
     /// The animation document cards (shell_anim_docs.h anim_doc_kind): 1 the anic file's
     /// sequences, 2 the emote file (emoc), 3 a bone scale file; 0 none.
@@ -49,16 +49,27 @@ struct EntryFacts {
     /// A content pack shown as XML instead of in the content browser (shell_portal.h
     /// content_xml_view).
     bool content_xml = false;
+    /// A content pack shown as the object tree (shell_content_tree.h content_tree_view);
+    /// above content_xml.
+    bool content_tree = false;
     /// The cinematic timeline (shell_cinematic.h cinematic_doc): 1 a CINP it shows,
     /// 2 one that also has a movie the classic player plays; 0 neither.
     int cinematic_doc = 0;
     /// The character Composite (cmpc), for the composite data viewer (shell_composite.h).
     bool composite_doc = false;
+    /// A model's collision file (hvkC) that read (shell_model_collision.h): 1, else 0.
+    int model_collision_doc = 0;
     /// The web browser viewers' documents (shell_web.h WebDoc): 1 ICU data, 2 a Chromium
     /// resource pack, 3 a V8 startup snapshot, 4 a Flash movie; 0 none.
     int web_doc = 0;
+    /// The font viewers' documents (shell_font.h FontDoc): 1 an outline font, 2 the
+    /// bitmap font table, 3 one of its glyph files; 0 none.
+    int font_doc = 0;
     /// The material viewer's document (shell_material.h material_doc_kind): 1 an AMAT.
     int material_doc = 0;
+    /// The table viewers' documents (shell_tables.h table_doc_kind): 1 the map list
+    /// (mMet), 2 the model collision manifest (cmaC); 0 neither.
+    int table_doc = 0;
 };
 
 /// Where a viewer is drawn.
@@ -87,7 +98,8 @@ const ViewerSpec* find_viewer(const std::string& id);
 
 /// Which chrome the shell gives viewer @p id (ui/viewer.slint, App::view_kind): 1
 /// model, 2/20 image, 3 audio and 4 video (the media bar), 5 map, 6/7 an animation's
-/// host, 21 text, 40+ the Slint cards; 0 the classic pane with no chrome of the
+/// host, 21 text, 67 a model's collision (the 3D pane under the shell's bar), 40+ the
+/// Slint cards; 0 the classic pane with no chrome of the
 /// shell's. @p anim_ok: the classic animation controls were found. The classic
 /// "cinematic" viewer playing its movie (@p f video_open) gets the video bar.
 int view_kind_of(const std::string& id, const EntryFacts& f, bool anim_ok);

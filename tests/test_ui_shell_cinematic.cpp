@@ -12,6 +12,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <memory>
 #include <mutex>
 #include <stdexcept>
 
@@ -128,7 +129,7 @@ CM_TEST(shell_cinematic, a_track_plot_joins_its_curve_keys) {
         columns += any ? 1 : 0;
     }
     CHECK(columns > 80);
-    const auto rows = shell::cine_track_rows(v.sequence[0].trackGroup[0]);
+    const auto rows = shell::cine_track_rows(v.sequence[0].trackGroup[0], v.version, false);
     CHECK_EQ(rows.size(), size_t{1});
     if (!rows.empty()) {
         CHECK_EQ(rows[0].type, std::string("type 7"));
@@ -137,6 +138,17 @@ CM_TEST(shell_cinematic, a_track_plot_joins_its_curve_keys) {
         if (!rows[0].triggers.empty()) CHECK_EQ(rows[0].triggers[0], std::string("1.50 s  hello \xC2\xB7 normal"));
     }
     CHECK(shell::cine_group_detail(v.sequence[0].trackGroup[0]).find("flags 0x1") != std::string::npos);
+}
+
+CM_TEST(shell_cinematic, track_plot_scales_tangents_per_second) {
+    ex::CinematicTrackView t;
+    t.curveKey = {{0, 0, 0, 0.5f}, {4, 1, 0, 0}};
+    shell::CinePalette pal;
+    const auto plot = shell::cine_paint_track(t, 0, 4, 101, 54, pal);
+    // Column 50 samples 2 s. With plot rows 44..4, the midpoint value 0.75
+    // lands at row 14. Normalized tangents would put 0.5625 near row 22.
+    CHECK_EQ(plot.at(50, 14) & 0x00FFFFFFu, pal.curve & 0x00FFFFFFu);
+    CHECK_EQ(plot.at(50, 22), 0u);
 }
 
 CM_TEST(shell_cinematic, dialogue_rows_take_the_inline_text_else_the_voice_line) {
@@ -163,6 +175,107 @@ CM_TEST(shell_cinematic, dialogue_rows_take_the_inline_text_else_the_voice_line)
     // Another sequence has none.
     CHECK(shell::cine_line_rows(v, lines, 1, nullptr).empty());
     CHECK_EQ(shell::cine_dialogue_summary(v, 1, 1), std::string("1 line \xC2\xB7 2 text resources \xC2\xB7 1 no trigger loads"));
+}
+
+CM_TEST(shell_cinematic, dialogue_rows_name_the_speaker_the_text_gives) {
+    const auto v = the_scene();
+    auto lines = ex::cinematic_dialogue(v);
+    CHECK_EQ(lines.size(), size_t{1});
+    if (lines.empty()) return;
+    // The fixture's line names nobody.
+    auto rows = shell::cine_line_rows(v, lines, 0, nullptr);
+    CHECK_EQ(rows.at(0).speaker, std::string());
+    CHECK_EQ(rows.at(0).text, std::string("Hello there"));
+    // The scene's own text names the speaker: the name leaves the line.
+    lines[0].inlineText = L"Zojja: Stop right there!";
+    rows = shell::cine_line_rows(v, lines, 0, nullptr);
+    CHECK_EQ(rows.at(0).speaker, std::string("Zojja"));
+    CHECK_EQ(rows.at(0).text, std::string("Stop right there!"));
+    CHECK(rows.at(0).text_known);
+    // A sentence with a colon stays whole.
+    lines[0].inlineText = L"But let's be honest: you knew.";
+    rows = shell::cine_line_rows(v, lines, 0, nullptr);
+    CHECK_EQ(rows.at(0).speaker, std::string());
+    CHECK_EQ(rows.at(0).text, std::string("But let's be honest: you knew."));
+    // The scene's text names nobody, the voice record's text does: its name, the scene's line.
+    lines[0].inlineText = L"Stop right there!";
+    const auto record = [](uint32_t voice) { return voice == 4567 ? std::string("Zojja: Stop right there!") : std::string(); };
+    rows = shell::cine_line_rows(v, lines, 0, record);
+    CHECK_EQ(rows.at(0).speaker, std::string("Zojja"));
+    CHECK_EQ(rows.at(0).text, std::string("Stop right there!"));
+    // No text in the scene: the voice record gives both.
+    lines[0].inlineText.clear();
+    rows = shell::cine_line_rows(v, lines, 0, record);
+    CHECK_EQ(rows.at(0).speaker, std::string("Zojja"));
+    CHECK_EQ(rows.at(0).text, std::string("Stop right there!"));
+    CHECK(rows.at(0).text_known);
+    // A note in place of the voice's text is never read as a name.
+    rows = shell::cine_line_rows(v, lines, 0, [](uint32_t) { return std::string("(Looking: up)"); });
+    CHECK_EQ(rows.at(0).speaker, std::string());
+    CHECK_FALSE(rows.at(0).text_known);
+    // A line with no voice asks nothing of the voice records.
+    lines[0].voiceId = 0;
+    lines[0].inlineText = L"Stop right there!";
+    rows = shell::cine_line_rows(v, lines, 0, [](uint32_t) { return std::string("Zojja: Stop"); });
+    CHECK_EQ(rows.at(0).speaker, std::string());
+    CHECK_EQ(shell::cine_dialogue_summary(v, 3, 0, 2),
+             std::string("3 lines \xC2\xB7 2 name their speaker \xC2\xB7 2 text resources"));
+    CHECK_EQ(shell::cine_dialogue_summary(v, 1, 0, 1), std::string("1 line \xC2\xB7 1 names its speaker \xC2\xB7 2 text resources"));
+}
+
+// The Movie choice outlives the run through its store; no test touches the real one.
+CM_TEST(shell_cinematic, the_movie_choice_is_saved_and_read_back) {
+    struct Saved {
+        bool value = false;
+        int reads = 0, writes = 0;
+    };
+    auto saved = std::make_shared<Saved>();
+    shell::CineMovieStore store;
+    store.read = [saved] {
+        ++saved->reads;
+        return saved->value;
+    };
+    store.write = [saved](bool movie) {
+        ++saved->writes;
+        saved->value = movie;
+    };
+    const shell::CineMovieStore before = shell::set_cinematic_movie_store(store);
+
+    // Nothing saved: the timeline. The store is read once, not on every question.
+    CHECK_FALSE(shell::cinematic_movie());
+    CHECK_FALSE(shell::cinematic_movie());
+    CHECK_EQ(saved->reads, 1);
+    // The user picks the movie: saved once; asking again for the same writes nothing.
+    shell::set_cinematic_movie(true);
+    shell::set_cinematic_movie(true);
+    CHECK(shell::cinematic_movie());
+    CHECK(saved->value);
+    CHECK_EQ(saved->writes, 1);
+    // The next run: the choice comes back from the store.
+    shell::set_cinematic_movie_store(store);
+    CHECK(shell::cinematic_movie());
+    CHECK_EQ(saved->reads, 2);
+    // Back to the timeline: saved too.
+    shell::set_cinematic_movie(false);
+    CHECK_FALSE(saved->value);
+    CHECK_EQ(saved->writes, 2);
+    shell::set_cinematic_movie_store(store);
+    CHECK_FALSE(shell::cinematic_movie());
+
+    // An empty store (the tours): kept in memory, the saved value untouched.
+    saved->value = true;
+    shell::set_cinematic_movie_store({});
+    CHECK_FALSE(shell::cinematic_movie());
+    shell::set_cinematic_movie(true);
+    CHECK(shell::cinematic_movie());
+    shell::set_cinematic_movie(false);
+    CHECK(saved->value);
+    CHECK_EQ(saved->writes, 2);
+
+    // The application's own store reads nothing while no application runs (as here).
+    CHECK_FALSE(shell::cinematic_movie_registry_store().read());
+
+    shell::set_cinematic_movie_store(before);
 }
 
 CM_TEST(shell_cinematic, resource_rows_say_what_names_each_file) {
@@ -402,4 +515,67 @@ CM_TEST(shell_cinematic, the_registry_gives_cinematics_the_timeline) {
     CHECK(std::find(movie.actions.begin(), movie.actions.end(), "view.cinematic-timeline") != movie.actions.end());
     CHECK(shell::find_command("view.cinematic-movie") != nullptr);
     CHECK(shell::find_command("view.cinematic-timeline") != nullptr);
+}
+
+CM_TEST(shell_cinematic, hiding_empty_tracks_keeps_original_index_and_all_event_fields) {
+    auto g = the_scene().sequence[0].trackGroup[0];
+    g.track.insert(g.track.begin(), ex::CinematicTrackView{});
+    auto& t = g.track[1];
+    t.type = 40;
+    t.triggerKey.resize(8, t.triggerKey.front());
+    t.triggerKey.back().token1 = UINT64_MAX;
+    t.triggerKey.back().time = -0.125f;
+    const auto rows = shell::cine_track_rows(g, 36, true);
+    CHECK_EQ(rows.size(), 1u);
+    CHECK_EQ(rows.at(0).track, 1);
+    CHECK_EQ(rows.at(0).channel, std::string("load text (strong)"));
+    CHECK_EQ(shell::cine_track_rows(g, 36, false).size(), 2u);
+    g.prop.at(0).fileId = 123456;
+    const auto data = shell::cine_record_rows(g);
+    CHECK_EQ(data.size(), 15u);
+    CHECK_EQ(data.at(0).fields, std::string("Value 5"));
+    CHECK_EQ(data.at(1).fields, std::string("File 123456"));
+    CHECK(data.at(2).title.find("Curve") != std::string::npos);
+    CHECK(data.at(4).title.find("Flag") != std::string::npos);
+    CHECK(data.back().title.find("-0.125 s") != std::string::npos);
+    CHECK(data.back().title.find("Flags 1 2 3 4") != std::string::npos);
+    CHECK(data.back().fields.find("18446744073709551615") != std::string::npos);
+    CHECK(data.back().fields.find(std::to_string(tok("normal"))) != std::string::npos);
+    CHECK_EQ(data.back().values, std::string("Values 1 2 3 4"));
+}
+
+CM_TEST(shell_cinematic, light_swatches_require_unambiguous_synchronized_keys) {
+    ex::CinematicGroupView g;
+    g.type = 6;
+    g.kind = ex::CinematicGroupKind::DirectionalLight;
+    for (int type : {9, 8, 7}) {
+        auto& t = g.track.emplace_back();
+        t.type = static_cast<uint8_t>(type);
+        t.curveKey = {{-1, float(type), 0, 0}, {2, 255, 0, 0}};
+    }
+    auto check_channels = [&](const std::string& confidence) {
+        const auto tracks = shell::cine_track_rows(g, 36, false);
+        CHECK_EQ(tracks.size(), g.track.size());
+        for (const auto& row : tracks)
+            CHECK_EQ(row.channel, "light colour (" + confidence + ")");
+    };
+    check_channels("strong");
+    const auto rows = shell::cine_light_swatches(g);
+    CHECK_EQ(rows.size(), 2u);
+    CHECK_EQ(rows.at(0).swatch, 0xff070809u);
+    CHECK_EQ(rows.at(1).swatch, 0xffffffffu);
+    CHECK(rows.at(0).values.find("uncertain") != std::string::npos);
+    g.kind = ex::CinematicGroupKind::Model;
+    CHECK(shell::cine_light_swatches(g).empty());
+    g.type = 0;
+    g.kind = ex::CinematicGroupKind::AmbientLight;
+    g.track[2].curveKey.back().time = 3;
+    check_channels("tentative");
+    CHECK(shell::cine_light_swatches(g).empty());
+    g.track[2].curveKey.back().time = 2;
+    g.track.push_back(g.track.front());
+    check_channels("tentative");
+    CHECK(shell::cine_light_swatches(g).empty());
+    g.track.resize(2);
+    CHECK(shell::cine_light_swatches(g).empty());
 }

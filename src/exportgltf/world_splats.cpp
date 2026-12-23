@@ -197,6 +197,20 @@ TerrainSplatReport export_terrain_splats(const cw::WorldScene& scene, ModelSourc
             if (!splat_write(dir / modxName, encode_png_pixels(A, A, 3, flip))) { rep.error = "cannot write " + modxName; return rep; }
         }
         jtiles.push_back({{"id", id}, {"chunks", {cx0, cy0, cx0 + bc - 1, cy0 + bc - 1}}, {"size", {A, A}}, {"weights", jl}, {"modx", modxName}});
+        // The chunks of this tile that do not repeat their ground textures the common number of times.
+        {
+            json odd = json::array();
+            for (const cw::TerrainChunk* c : list) {
+                if (!c->material.resolved) continue;
+                const float r1 = cw::ground_repeats_of_set(c->material, 1, opts.groundRepeats);
+                const float r0 = cw::ground_repeats(c->material, 0, opts.groundRepeats);
+                if (r1 == opts.groundRepeats && r0 == opts.groundRepeats) continue;
+                json e = {{"chunk", {c->cx, c->cy}}, {"repeats", r1}};
+                if (r0 != r1) e["firstLayerRepeats"] = r0;
+                odd.push_back(std::move(e));
+            }
+            if (!odd.empty()) jtiles.back()["groundRepeats"] = std::move(odd);
+        }
         ++rep.tiles;
     }
     if (unresolved) rep.warnings.push_back("chunks without a resolved material or ground texture: " + std::to_string(unresolved));
@@ -263,9 +277,12 @@ TerrainSplatReport export_terrain_splats(const cw::WorldScene& scene, ModelSourc
                           "_normal.png = the normal map as stored, RGBA (alpha = specular)"},
         {"tileId", "t<cx0>_<cy0>: the tile's north-west chunk; cx counts east, cy counts SOUTH from the map's north edge"}};
     j["terrain"] = {{"chunksX", t.chunksX}, {"chunksY", t.chunksY}, {"chunkSize", {chunkW, chunkH}},
-                    {"tileChunks", bc}, {"texelsPerChunk", T}, {"units", "GW2 map units (x 0.0254 = metres, UNPROVEN)"},
+                    {"tileChunks", bc}, {"texelsPerChunk", T}, {"units", "GW2 map units (x 0.0254 = metres: one unit is one inch)"},
                     {"groundRepeatsPerChunk", opts.groundRepeats},
-                    {"groundRepeatsNote", "UNPROVEN: T3D's guess (docs/research/gw2-world-materials.md 1.6)"}};
+                    {"groundRepeatsNote", "how often a layer texture repeats across one chunk. A chunk listed in its tile's "
+                                          "groundRepeats repeats its layers `repeats` times instead (0 = one texel over the whole "
+                                          "chunk; `firstLayerRepeats` for the chunk's first layer when that differs); with an odd "
+                                          "number the pattern starts half a texture in (docs/research/gw2-world-materials.md 1.6)"}};
     j["layers"] = jlayers;
     j["tiles"] = jtiles;
     j["warnings"] = rep.warnings;

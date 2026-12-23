@@ -254,6 +254,26 @@ export component BakeSelectPopup inherits Window {
                         }
                     }
                 }
+                HorizontalLayout {
+                    spacing: 20px;
+                    alignment: start;
+                    bs-light-label := PLabel {
+                        text: root.ctl[6].text;
+                        color: Theme.text;
+                        font-size: Theme.body;
+                        vertical-alignment: center;
+                    }
+                    bs-light-none := PRadio {
+                        text: root.ctl[7].text;
+                        checked: root.ctl[7].checked;
+                        picked => { root.clicked(root.ctl[7].key); }
+                    }
+                    bs-light-game := PRadio {
+                        text: root.ctl[8].text;
+                        checked: root.ctl[8].checked;
+                        picked => { root.clicked(root.ctl[8].key); }
+                    }
+                }
             }
             Rectangle {
                 height: 50px;

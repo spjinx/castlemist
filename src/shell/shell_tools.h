@@ -36,6 +36,8 @@ void close_map_particle_windows();
 /// Installed by install_map_particle_windows; each closes its window and its timers.
 void install_map_tool(App& app);
 void close_map_tool();
+/// Map names came (castlemist/ui/shell_map_names.h): the Map window's heading and its picker show them.
+void map_tool_names_changed();
 void install_particle_tool(App& app);
 void close_particle_tool();
 

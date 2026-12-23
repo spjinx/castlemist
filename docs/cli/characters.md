@@ -41,6 +41,8 @@ Useful options:
 | `--animator --stance u,w,g` | `character-vrchat` | adds GW2's moves. See [Avatars](../unity/avatars.md). |
 | `--unity-project <project>` | `character-vrchat` | writes into your Unity project |
 | `--weapons stowed`, `hands` or `none` | `character-assemble` | where the weapons go |
+| `--hide-under-armor` | `character-assemble --combined`, `npc-export`, `npc-folder` | leaves out the [body under the armor](../using/tools/character-ripper.md#the-body-under-the-armor) |
+| `--outfit 17` | `character-assemble`, `character-export`, `character-vrchat` | puts an outfit on over the armor. Add `--no-outfit-helm` to leave its headgear off. |
 | `--metres` | `character-assemble` | metres instead of game units |
 | `--research` | `character-assemble` | a [research file](../blender/research.md) |
 
@@ -52,6 +54,85 @@ Useful options:
 | `look-set --character "Your Name" --face 3 --hair 12` | saves a look |
 | `look-thumbs` | picture thumbnails of a look part |
 | `composite-types`, `composite-find` | the game's body and armor parts |
+
+## Armor sets
+
+The game has no list of armor sets, so Castlemist works them out. It groups
+armor skins by name, by the game's hidden piece names, and by armor boxes,
+unlock lists and achievement rewards.
+
+```powershell
+.\gw2dat_cli.exe armor-sets --dat $dat --index gw2_index.db                       # every set
+.\gw2dat_cli.exe armor-sets --dat $dat --index gw2_index.db --weight heavy --complete
+.\gw2dat_cli.exe armor-sets --dat $dat --index gw2_index.db --set Draconic --weight heavy
+```
+
+The list has full sets, partial sets (3 to 5 pieces) and town clothes. Each
+set has a `key`, such as `dragon.h`. Use it with `--set`. The last letter is
+the weight, so `--weight` with a key of another weight is an error.
+
+| Option | Does |
+| --- | --- |
+| `--weight light`, `medium`, `heavy` or `clothing` | one weight only |
+| `--complete` | only sets with all six pieces |
+| `--filter TEXT` | only sets with this text in a name |
+| `--found box` | only sets found this way: `name`, `internal`, `box`, `list` or `achievement` |
+| `--min-pieces 1` | also list single pieces |
+| `--pieces` | list every set's pieces |
+| `--races` | say which races have every piece |
+
+`found_by` says how a set was found. `Achievement` means an achievement
+rewards it.
+
+`also_in` is the same set in another weight. `same_box` is a different set
+that comes in the same armor box.
+
+Some sets have several names. The cultural sets share their shapes between
+races: `cultlab.l` is Adept for asura, Invoker's for charr, Sheepskin for norn
+and Snapdragon for sylvari. `variants` lists each name with its skins and
+its race.
+
+Outfit pieces are not armor, so they are left out.
+
+Names come from **Download all game names** in the app. Without them, sets
+show their hidden code.
+
+### Export a set
+
+`armor-set-export` puts one set on a race body and writes it out. You need no
+API key and no character.
+
+```powershell
+$set = "--set", "dragon.h", "--race", "human", "--gender", "male", "--dat", $dat, "--index", "gw2_index.db"
+.\gw2dat_cli.exe armor-set-export @set --glb draconic.glb      # the whole character, one file
+.\gw2dat_cli.exe armor-set-export @set --pieces draconic       # body.glb and one file per piece
+.\gw2dat_cli.exe armor-set-export @set --vrchat avatar         # a VRChat avatar
+```
+
+| Option | Does |
+| --- | --- |
+| `--set Draconic --weight heavy` | pick the set by name instead of key |
+| `--variant Sheepskin` | for a set with several names: wear this one. `--set Sheepskin` does the same. Without it, you get the name made for the race. |
+| `--physique 3` | body type |
+| `--dye 673,1,1,1` | one dye id per channel, for every piece. Without it, each piece has its own default dyes. |
+| `--dye-material metal` | force one material for the dyes: `cloth`, `leather`, `metal` or `fur`. Without it, each piece uses what it is made of. |
+| `--piece Coat=10707` | wear another piece for a slot (see `alternates` in `armor-sets --set`) |
+| `--look-of "Your Name"` | use that character's saved look. Without it, the body has the race's first face and hair. |
+| `--aquatic` | with `--pieces`: also the aquatic helm |
+
+Some sets are made for one race only. Pieces a race has no model for are left
+off and listed under `missing`.
+
+The body under the armor stays in the file. Nothing is cut away. Each hidden
+part is its own mesh: `Body_Chest`, `Body_Legs`, `Body_Hands`, `Body_Feet`,
+`Undergarment_Top` and `Undergarment_Bottom`. So is the hair under a helm
+(`Hair`). They have the plain skin texture, without armor paint. Each says which piece covers it
+(`castlemist_covered_by`) and sits on its own UV tile (`castlemist_uv_tile`),
+so a shader with UV discard can hide it.
+
+A plain viewer has no UV discard. It draws those meshes, and skin can show
+through the armor. Hide or delete them there. The command prints a note that
+lists them.
 
 ## NPCs
 
@@ -65,4 +146,5 @@ Useful options:
 
 **See also:** [Character Ripper](../using/tools/character-ripper.md),
 [NPC catalogue](../using/tools/npc-catalogue.md),
+[Armor sets window](../using/tools/armor-sets.md),
 [Fit GW2 gear to your avatar](../blender/avatar-fit.md).

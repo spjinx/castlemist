@@ -222,12 +222,12 @@ namespace Castlemist
         public const string Format = "castlemist-world";
         /// The major version this importer knows (spec "Versioning").
         public const int KnownVersion = 1;
-        /// spec D7: "GW2 inches" (gltf_export.h:57), UNPROVEN.
+        /// One map unit is one inch (gw2-world-frame.md 1.3).
         public const double DefaultUnityScale = 0.0254;
 
         public int Version;
         public long MapFileId;
-        /// frame.units.unityScale.value (UNPROVEN, spec D7).
+        /// frame.units.unityScale.value: metres per map unit (one map unit is one inch; spec D7).
         public double UnityScale = DefaultUnityScale;
         /// frame.toUnity, row-major: unity = ToUnity * map.
         public double[,] ToUnity = { { 1, 0, 0 }, { 0, 0, -1 }, { 0, 1, 0 } };
@@ -235,7 +235,7 @@ namespace Castlemist
         /// WP09: manifest.terrain.holes (WP07's diagnostics): the rule, map-hole tiles / chunks and each chunk's status
         /// (HoleTiles -1: the export has no diagnostics).
         public int HoleTiles = -1, HoleChunks;
-        public string HoleRule;
+        public string HoleRule, HoleRuleStatus;
         public readonly List<string> HoleChunkLines = new List<string>();
         public bool DarkDecalRule = true;
         /// settings.uv1InUv4: the models' meshes carry GW2's UV1 in UV4 too (false in an older export).
@@ -811,6 +811,7 @@ namespace Castlemist
                 m.HoleTiles = (int)th.OptNum("holeTiles", 0);
                 m.HoleChunks = (int)th.OptNum("holeChunks", 0);
                 m.HoleRule = th.OptStr("rule");
+                m.HoleRuleStatus = th.OptStr("ruleStatus");
                 foreach (JObj hc in th.Objs("chunks"))
                 {
                     List<object> at = hc.Arr("chunk");
@@ -868,7 +869,7 @@ namespace Castlemist
                     Glb = c.OptStr("glb"),
                     Fbx = c.OptStr("fbx"),
                     Albedo = c.OptStr("albedo"),
-                    HasTerrain = m.TerrainPresent && !c.IsNull("chunks"),
+                    HasTerrain = m.TerrainPresent && !c.IsNull("chunks") && c.Bool("terrain", true),
                     ColliderParts = (int)c.OptNum("colliderParts", 0),
                     Rect = c.OptVec("rect", 4),
                     Chunks = Ints(c.OptVec("chunks", 4)),

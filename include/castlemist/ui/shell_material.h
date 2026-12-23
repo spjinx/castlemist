@@ -17,6 +17,7 @@
 
 #pragma once
 
+#include <array>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -27,9 +28,9 @@
 
 #include "castlemist/db/index_db.h"
 #include "castlemist/extract/material_view.h"
+#include "castlemist/extract/model_types.h"
+#include "castlemist/extract/preview_shape.h"
 #include "castlemist/ui/shell_image.h"
-
-struct ModelPreview;
 
 namespace castlemist::ui::shell {
 
@@ -116,6 +117,29 @@ std::vector<MaterialInfoRow> material_shader_right(const castlemist::extract::Am
 
 using MaterialModels = std::vector<db::MaterialModel>;
 
+/// What the material is previewed on: the parts of the picked model that use it, or a
+/// plain shape.
+enum class MaterialShape { Model = 0, Sphere = 1, Box = 2, Flat = 3 };
+
+/// A material ready for the game's own shaders: its shaders, constants and bindings, and
+/// the textures they index. Made on the worker, drawn on the UI thread.
+struct MaterialShader {
+    GameMaterial material;
+    ModelPreview textures;
+};
+/// @p shader can be drawn and means something: it has a colour shader, and every texture
+/// the picture cannot do without. @p from_model: a model supplied the textures, and only
+/// its diffuse one must be there; without a model the shader must take none at all.
+bool material_shader_usable(const MaterialShader& shader, bool from_model);
+
+/// The one picture on show.
+struct MaterialPicture {
+    ImagePixels pixels;
+    bool game_shader = false;  ///< drawn by the material's own shader
+    std::string label;         ///< how it was drawn, in a few words; "" with no picture
+    std::string note;          ///< why there is no picture; "" with one
+};
+
 struct MaterialState {
     uint32_t base = 0;           ///< the entry on show (0: none or a loose file)
     bool loading = false;
@@ -127,8 +151,18 @@ struct MaterialState {
     int preview_row = -1;
     bool previewing = false;
     ImagePixels preview;
-    ImagePixels cube;  ///< selected model's diffuse texture on a sample cube
+    /// The selected model's diffuse texture alone on each shape: what is shown when the
+    /// game shader cannot draw.
+    ImagePixels sphere, cube, flat;
     std::string preview_note;
+    std::shared_ptr<const MaterialShader> shader;  ///< null: none, or still being read
+    bool shading = false;                          ///< the worker is still reading `shader`
+
+    MaterialShape shape = MaterialShape::Model;    ///< the last choice; outlives the entry
+    MaterialShape shown = MaterialShape::Model;    ///< what `picture` is of: a material with no model shows a shape
+    MaterialPicture picture;
+    bool has_models = false;
+    bool can_preview = false;                      ///< false: there is only picture.note to show
 };
 
 class MaterialSession {
@@ -141,6 +175,14 @@ public:
         // and its own archive source. Each loaded model belongs to the session.
         std::function<std::optional<MaterialModels>(uint32_t)> models;
         std::function<std::shared_ptr<ModelPreview>(uint32_t)> load;
+        /// Worker: the game shaders of material @p index of model file @p model, or with
+        /// model 0 of the bare material @p base.
+        std::function<std::shared_ptr<MaterialShader>(uint32_t model, uint32_t index, uint32_t base)> shader;
+        /// UI thread (it uses the model view's device): draws @p shader on @p shape.
+        std::function<bool(const MaterialShader& shader, castlemist::extract::PreviewShape shape, int size,
+                           std::vector<uint8_t>& rgba)> draw;
+        /// UI thread: the colour (RGB, 0..1) of the box the picture sits in. Empty: dark grey.
+        std::function<std::array<float, 3>()> backdrop;
     };
     explicit MaterialSession(Env env);
     ~MaterialSession();
@@ -151,6 +193,10 @@ public:
     void open(uint32_t base, std::shared_ptr<const std::vector<uint8_t>> bytes, std::string dat_path = {});
     /// A row of state().models. A newer pick or entry supersedes any pending result.
     void preview(int row);
+    /// Picks the shape, for this material and the ones opened after it.
+    void set_shape(MaterialShape shape);
+    /// The box has another colour (the theme changed): draws the shader pictures again.
+    void backdrop_changed();
     /// Requery model references without replacing the open shader document.
     void refresh_models();
     /// Cancel pending work while waiting to learn whether the next entry is another AMAT.

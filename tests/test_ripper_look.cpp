@@ -67,6 +67,117 @@ CM_TEST(look, thumbnail_draws_a_textured_front_facing_triangle) {
     CHECK_EQ(int(corner[0]), 118);                           // background
 }
 
+namespace {
+
+// A curved sheet of n x n squares, about one unit wide around (cx, 0, cz).
+ModelMeshCPU sheet(float cx = 0, float cz = 0, int n = 20) {
+    ModelMeshCPU m;
+    for (int j = 0; j <= n; ++j)
+        for (int i = 0; i <= n; ++i) {
+            GVertex v{};
+            v.px = cx + static_cast<float>(i) / n - 0.5f;
+            v.pz = cz + static_cast<float>(j) / n - 0.5f;
+            v.ny = -1;
+            v.u = static_cast<float>(i) / n;
+            v.v = static_cast<float>(j) / n;
+            m.vertices.push_back(v);
+        }
+    for (int j = 0; j < n; ++j)
+        for (int i = 0; i < n; ++i) {
+            const auto a = static_cast<uint32_t>(j * (n + 1) + i), b = a + n + 1;
+            m.indices.insert(m.indices.end(), {a, b, a + 1, a + 1, b, b + 1});
+        }
+    return m;
+}
+
+struct DrawnBox { int x0 = 1000, x1 = -1, y0 = 1000, y1 = -1; };
+// The pixels the model covers, on a clear background.
+DrawnBox drawn_box(const ModelPreview& m, bool frame_drawn, int size = 100) {
+    ThumbnailView v = front_view();
+    v.background = {0, 0, 0, 0};
+    v.frame_drawn = frame_drawn;
+    const ImageRgba img = render_thumbnail(m, size, v);
+    DrawnBox b;
+    for (int y = 0; y < size; ++y)
+        for (int x = 0; x < size; ++x)
+            if (img.px[(static_cast<size_t>(y) * size + x) * 4 + 3]) {
+                b.x0 = std::min(b.x0, x); b.x1 = std::max(b.x1, x);
+                b.y0 = std::min(b.y0, y); b.y1 = std::max(b.y1, y);
+            }
+    return b;
+}
+bool fills(const DrawnBox& b) { return b.x0 >= 4 && b.x0 <= 8 && b.x1 >= 91 && b.x1 <= 95 && b.y0 >= 4 && b.y0 <= 8 && b.y1 >= 91 && b.y1 <= 95; }
+
+GVertex at(float x, float z) {
+    GVertex v{};
+    v.px = x;
+    v.pz = z;
+    v.ny = -1;
+    return v;
+}
+
+} // namespace
+
+CM_TEST(look, frame_drawn_ignores_vertices_nothing_uses) {
+    ModelPreview m;
+    m.meshes = {sheet()};
+    CHECK(fills(drawn_box(m, false)));
+    CHECK(fills(drawn_box(m, true)));
+    m.meshes[0].vertices.push_back(at(9, 4));             // in no triangle
+    m.meshes.push_back({});
+    m.meshes[1].vertices = {at(-30, 0), at(0, 50)};       // a mesh with no triangle at all
+    CHECK(fills(drawn_box(m, true)));
+    // The character tiles' framing keeps counting them: hidden parts hold their place.
+    const DrawnBox tile = drawn_box(m, false);
+    CHECK(tile.x1 - tile.x0 < 10);
+}
+
+CM_TEST(look, frame_drawn_leaves_out_far_strays_but_no_long_parts) {
+    // Two scraps and a spike far away, in different directions.
+    ModelPreview m;
+    m.meshes = {sheet()};
+    ModelMeshCPU& mesh = m.meshes[0];
+    auto add = [&](std::array<GVertex, 3> t) {
+        for (const GVertex& v : t) {
+            mesh.indices.push_back(static_cast<uint32_t>(mesh.vertices.size()));
+            mesh.vertices.push_back(v);
+        }
+    };
+    add({at(40, 0), at(40.1f, 0), at(40, 0.1f)});
+    add({at(0, -25), at(0.1f, -25), at(0, -25.1f)});
+    mesh.vertices.push_back(at(-60, 10));
+    mesh.indices.insert(mesh.indices.end(), {0, 1, static_cast<uint32_t>(mesh.vertices.size() - 1)});
+    const DrawnBox strays = drawn_box(m, true);
+    CHECK(strays.x1 - strays.x0 >= 85 && strays.y1 - strays.y0 >= 85);
+    // A staff: a detailed head on a long plain shaft of two triangles. All of it shows.
+    m.meshes = {sheet()};
+    ModelMeshCPU& staff = m.meshes[0];
+    const auto n = static_cast<uint32_t>(staff.vertices.size());
+    staff.vertices.insert(staff.vertices.end(), {at(0, 8), at(0.05f, 8)});
+    staff.indices.insert(staff.indices.end(), {430, 431, n, 431, n, n + 1});
+    const DrawnBox all = drawn_box(m, true);
+    CHECK(all.y0 >= 4 && all.y0 <= 8 && all.y1 >= 91 && all.y1 <= 95);
+    CHECK(all.x1 - all.x0 < 20);
+    // Many small pieces side by side are the model, not strays.
+    m.meshes.clear();
+    for (int i = 0; i < 150; ++i) m.meshes.push_back(sheet(static_cast<float>(i % 15) * 1.5f, static_cast<float>(i / 15) * 1.5f, 1));
+    const DrawnBox pieces = drawn_box(m, true);
+    CHECK(pieces.x0 >= 4 && pieces.x0 <= 8 && pieces.x1 >= 91 && pieces.x1 <= 95);
+}
+
+CM_TEST(look, frame_drawn_closes_in_on_what_the_alpha_leaves) {
+    ModelPreview m;
+    m.meshes = {sheet()};
+    m.materials.resize(1);
+    m.materials[0].diffuseTex = 0;
+    ModelTextureCPU& t = m.textures.emplace_back();
+    t.width = t.height = 4;
+    for (int i = 0; i < 16; ++i) t.rgba.insert(t.rgba.end(), {200, 200, 200, static_cast<uint8_t>(i == 0 ? 255 : 0)});
+    const DrawnBox tile = drawn_box(m, false), close = drawn_box(m, true);
+    CHECK(tile.x1 - tile.x0 < 30);   // one texel of sixteen
+    CHECK(fills(close));
+}
+
 CM_TEST(look, views_stay_upright_and_unmirrored) {
     const ThumbnailView f = front_view();
     CHECK_NEAR(f.right[0], 1.0, 1e-6);   // the default basis
@@ -83,6 +194,9 @@ CM_TEST(look, views_stay_upright_and_unmirrored) {
 
 CM_TEST(look, missing_thumbnail_is_a_crossed_out_tile) {
     const ImageRgba img = missing_thumbnail(40);
+    CHECK(is_missing_thumbnail(img));
+    CHECK(!is_missing_thumbnail(render_thumbnail(ModelPreview{}, 40)));  // an empty picture is not crossed out
+    CHECK(!is_missing_thumbnail(ImageRgba{}));
     CHECK_EQ(img.w, 40);
     CHECK_EQ(img.h, 40);
     CHECK_EQ(int(img.px[0]), 118);                              // the corner: background
@@ -1057,6 +1171,30 @@ CM_TEST(vrchat, a_manifest_from_before_the_additive_fields_still_validates) {
     CHECK_EQ(mb.errors.size(), size_t{1});
 }
 
+// An extra atlas page (CharacterAtlas2: armor on another layout, assemble.cpp) gets its maps; a glow
+// material shares its page's and gets none.
+CM_TEST(vrchat, extra_atlas_pages_get_their_maps) {
+    const std::string dir = test_dir("cm_test_avatar_atlas_pages");
+    ModelPreview m;
+    ModelTextureCPU t;
+    t.width = t.height = 2;
+    t.rgba.assign(16, 7);
+    m.textures.push_back(t);
+    for (const char* name : {"CharacterAtlas", "CharacterAtlasGlow", "CharacterAtlas2", "CharacterAtlasGlow2"}) {
+        ModelMaterialCPU mat;
+        mat.materialName = name;
+        mat.diffuseTex = 0;
+        m.materials.push_back(mat);
+    }
+    std::vector<std::pair<std::string, std::string>> maps;
+    std::string error;
+    write_vrchat_maps(m, dir + "/Avatar.glb", &maps, &error);
+    CHECK(error.empty());
+    CHECK(maps == (std::vector<std::pair<std::string, std::string>>{
+                      {"CharacterAtlas", "CharacterAtlas - BaseColor.png"},
+                      {"CharacterAtlas2", "CharacterAtlas2 - BaseColor.png"}}));
+}
+
 CM_TEST(vrchat, export_write_failures_are_reported_and_not_listed) {
     namespace fs = std::filesystem;
     auto u8 = [](const std::string& s) { return fs::path(std::u8string(s.begin(), s.end())); };
@@ -1188,4 +1326,321 @@ CM_TEST(vrchat, mini_schema_applies_ref_siblings_and_audits_every_keyword) {
     MiniSchema u{unknown, {}};
     u.check(nlohmann::json{{"v", {1}}}, unknown, "$");
     CHECK_EQ(u.errors.size(), size_t{2});
+}
+
+// ---- The humanoid bone map of a plain model export ----
+
+#include "ripper_real_data.h"
+#include "castlemist/exportgltf/humanoid_map.h"
+#include "castlemist/extract/entry_extractor.h"
+
+#include <cstdio>
+
+namespace {
+
+// avatar_rig() with arms and legs: a whole standing body under its GW2 names.
+ModelPreview body_rig() {
+    ModelPreview m = avatar_rig();
+    auto add = [&](const std::string& name, const std::string& parent, float x, float y, float z) {
+        ModelJoint j;
+        j.name = name;
+        for (size_t i = 0; i < m.joints.size(); ++i)
+            if (m.joints[i].name == parent) j.parent = static_cast<int>(i);
+        j.pos[0] = x;
+        j.pos[1] = y;
+        j.pos[2] = z;
+        j.invWorld[12] = -x;
+        j.invWorld[13] = -y;
+        j.invWorld[14] = -z;
+        m.joints.push_back(j);
+    };
+    for (const char* side : {"L", "R"}) {
+        const std::string s = side;
+        const float d = s == "L" ? 1.0f : -1.0f;
+        add("bone:Hip" + s, "bone:Pelvis", d * 4, 0, -38);
+        add("bone:Knee" + s, "bone:Hip" + s, d * 4, 0, -20);
+        add("bone:Ankle" + s, "bone:Knee" + s, d * 4, 0, -3);
+        add("bone:Clavicle" + s, "bone:Spine03", d * 2, 0, -54);
+        add("bone:Shoulder" + s, "bone:Clavicle" + s, d * 7, 0, -54);
+        add("bone:Elbow" + s, "bone:Shoulder" + s, d * 17, 0, -54);
+        add("bone:Wrist" + s, "bone:Elbow" + s, d * 27, 0, -54);
+        add("bone:Index" + s + "01", "bone:Wrist" + s, d * 29, 0, -54);
+    }
+    return m;
+}
+
+std::string read_text(const std::string& path) {
+    std::ifstream f(std::filesystem::path(std::u8string(path.begin(), path.end())), std::ios::binary);
+    return std::string(std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>());
+}
+
+std::vector<std::string> files_in(const std::filesystem::path& dir) {
+    std::vector<std::string> out;
+    std::error_code ec;
+    for (const auto& e : std::filesystem::recursive_directory_iterator(dir, ec)) out.push_back(e.path().filename().string());
+    std::sort(out.begin(), out.end());
+    return out;
+}
+
+} // namespace
+
+CM_TEST(humanoid_export, the_ripper_table_is_the_shared_one) {
+    // humanoid_name is a view of exportgltf's table: "bone:" joints only, Jaw as "JawBone".
+    // Every human bone the table can name is one Unity knows.
+    const auto& known = castlemist::exportgltf::humanoid_known_bones();
+    CHECK_EQ(std::set<std::string>(known.begin(), known.end()).size(), known.size());
+    for (const std::string& h : castlemist::exportgltf::humanoid_required_bones())
+        CHECK(std::find(known.begin(), known.end(), h) != known.end());
+    for (const char* bare : {"COG", "Spine01", "Spine03", "Neck01", "Head", "ClavicleL", "ShoulderR", "ElbowL", "WristR",
+                             "HipL", "KneeR", "AnkleL", "BallR", "EyeL", "ThumbR01", "PinkyL03"}) {
+        const std::string human = castlemist::exportgltf::humanoid_bone_name(bare);
+        CHECK_EQ(humanoid_name(std::string("bone:") + bare), human);
+        CHECK(std::find(known.begin(), known.end(), human) != known.end());
+    }
+    CHECK_EQ(castlemist::exportgltf::humanoid_bone_name("Jaw"), std::string("Jaw"));
+    CHECK_EQ(humanoid_name("bone:Jaw"), std::string("JawBone"));
+    CHECK(humanoid_name("COG").empty());
+    CHECK(humanoid_name("actionpoint:Head").empty());
+}
+
+CM_TEST(humanoid_export, a_humanoid_model_gets_a_manifest_the_schema_accepts) {
+    const ModelPreview m = body_rig();
+    const std::string dir = test_dir("cm_test_t62_humanoid_manifest");
+    const std::string glb = dir + "/Bandit.glb";
+    CHECK(castlemist::exportgltf::export_model_gltf(m, glb).ok);
+    const ModelHumanoidReport r = write_model_humanoid_manifest(m, glb, "Bandit.fbx");
+    CHECK(r.humanoid);
+    CHECK(r.error.empty());
+    CHECK(std::filesystem::path(r.manifest) == std::filesystem::path(dir) / "Bandit.avatar.json");
+    CHECK_EQ(r.note, std::string("Humanoid rig: wrote the bone map Bandit.avatar.json (24 bones). "
+                                 "To use it as a Humanoid in Unity: Castlemist > Make Humanoid."));
+    const nlohmann::json j = nlohmann::json::parse(read_text(r.manifest), nullptr, false);
+    CHECK(j.is_object());
+    if (!j.is_object()) return;
+    CHECK_EQ(j["format"].get<std::string>(), std::string("castlemist-avatar"));
+    CHECK_EQ(j["kind"].get<std::string>(), std::string("model"));
+    CHECK_EQ(j["files"]["glb"].get<std::string>(), std::string("Bandit.glb"));
+    CHECK_EQ(j["files"]["fbx"].get<std::string>(), std::string("Bandit.fbx"));
+    CHECK_EQ(j["frame"]["units"].get<std::string>(), std::string("gw2"));
+    // The map names GW2 joints, and every joint is exported under its own name.
+    CHECK_EQ(j["humanoid"]["Hips"].get<std::string>(), std::string("bone:COG"));
+    CHECK_EQ(j["humanoid"]["LeftUpperArm"].get<std::string>(), std::string("bone:ShoulderL"));
+    CHECK_EQ(j["humanoid"]["Jaw"].get<std::string>(), std::string("bone:Jaw"));
+    CHECK_EQ(j["humanoid"].size(), size_t{24});
+    CHECK_EQ(j["joints"].size(), m.joints.size());
+    for (const auto& e : j["joints"]) CHECK(e["original"] == e["to"]);
+    // ... which is the name the .glb gives that node.
+    const nlohmann::json doc = glb_json(glb);
+    std::set<std::string> nodes;
+    for (const auto& n : doc["nodes"]) nodes.insert(n.value("name", ""));
+    for (const auto& [human, gw2] : j["humanoid"].items()) CHECK(nodes.count(gw2.get<std::string>()) == 1);
+    CHECK_EQ(j["eyes"]["left"]["bone"].get<std::string>(), std::string("bone:EyeL"));
+    CHECK_EQ(j["actionpoints"].size(), size_t{2});
+    CHECK(j["meshes"].empty());
+    CHECK(j["clips"].empty());
+
+    const nlohmann::json schema = load_schema();
+    CHECK(schema.is_object());
+    if (schema.is_object()) {
+        MiniSchema ms{schema, {}};
+        ms.check(j, schema, "$");
+        for (const std::string& e : ms.errors) CHECK_EQ(e, std::string());
+    }
+    // The prep alone, for callers that build their own manifest.
+    const VrchatPrep prep = model_humanoid_prep(m);
+    CHECK(prep.valid);
+    CHECK_EQ(prep.humanoid.size(), size_t{24});
+}
+
+CM_TEST(humanoid_export, a_model_that_is_no_humanoid_gets_no_manifest) {
+    const ModelPreview head = avatar_rig();  // a head and a spine: no limbs
+    const std::string dir = test_dir("cm_test_t62_not_humanoid");
+    const std::string glb = dir + "/Thing.glb";
+    const std::filesystem::path manifest = std::filesystem::path(dir) / "Thing.avatar.json";
+    ModelHumanoidReport r = write_model_humanoid_manifest(head, glb);
+    CHECK_FALSE(r.humanoid);
+    CHECK(r.manifest.empty());
+    CHECK_FALSE(std::filesystem::exists(manifest));
+    CHECK_EQ(r.note, std::string("Not a humanoid: it has only 3 of the 15 bones a human rig needs. No humanoid bone map was written."));
+    CHECK_FALSE(model_humanoid_prep(head).valid);
+
+    // A model map an earlier export left under this name is removed ...
+    CHECK(write_model_humanoid_manifest(body_rig(), glb).humanoid);
+    CHECK(std::filesystem::exists(manifest));
+    r = write_model_humanoid_manifest(head, glb);
+    CHECK_FALSE(std::filesystem::exists(manifest));
+    // ... an avatar's manifest (no "kind") is not ours to remove.
+    { std::ofstream(manifest) << R"({"format": "castlemist-avatar", "manifestVersion": 1})"; }
+    r = write_model_humanoid_manifest(head, glb);
+    CHECK(std::filesystem::exists(manifest));
+
+    // A file there with other types in it, or no JSON at all, is left alone and ends nothing.
+    for (const char* text : {R"({"format": "castlemist-avatar", "kind": null})", R"({"format": 5, "kind": "model"})",
+                             R"(["castlemist-avatar"])", "not json"}) {
+        { std::ofstream(manifest) << text; }
+        CHECK_FALSE(write_model_humanoid_manifest(head, glb).humanoid);
+        CHECK_EQ(read_text(manifest.string()), std::string(text));
+    }
+    // A joint name that is not UTF-8 does not stop the map of a body.
+    ModelPreview odd = body_rig();
+    ModelJoint extra;
+    extra.name = "bone:Tail\xFF\xFE";
+    extra.parent = 0;
+    odd.joints.push_back(extra);
+    CHECK(write_model_humanoid_manifest(odd, glb).humanoid);
+    CHECK(nlohmann::json::parse(read_text(manifest.string()), nullptr, false).is_object());
+
+    ModelPreview none;
+    CHECK_EQ(write_model_humanoid_manifest(none, dir + "/Rock.glb").note,
+             std::string("Not a humanoid: the model has no skeleton. No humanoid bone map was written."));
+}
+
+CM_TEST(humanoid_export, the_model_folder_export_writes_it_only_for_a_humanoid) {
+    namespace fs = std::filesystem;
+    const fs::path parent = fs::path(test_dir("cm_test_t62_folder"));
+    VrchatOptions vrc;
+    vrc.blender_exe = "-";
+    auto with_material = [](ModelPreview m) {
+        m.materials.clear();
+        ModelMaterialCPU mat;
+        mat.materialName = "Skin";
+        m.materials.push_back(mat);
+        for (ModelMeshCPU& me : m.meshes) me.materialIndex = 0;
+        return m;
+    };
+    const VrchatModelReport h = export_vrchat_model(with_material(body_rig()), parent.string(), "Human", 1, vrc);
+    CHECK(h.ok);
+    CHECK_EQ(fs::path(h.avatarManifest).filename().string(), std::string("Human.avatar.json"));
+    CHECK(fs::exists(fs::path(h.avatarManifest)));
+    CHECK(h.humanoidNote.rfind("Humanoid rig: wrote the bone map Human.avatar.json", 0) == 0);
+
+    const VrchatModelReport n = export_vrchat_model(with_material(avatar_rig()), parent.string(), "Head", 2, vrc);
+    CHECK(n.ok);
+    CHECK(n.avatarManifest.empty());
+    CHECK(n.humanoidNote.rfind("Not a humanoid: ", 0) == 0);
+    // The folders hold the same files, but for the map.
+    std::vector<std::string> a = files_in(parent / "Human"), b = files_in(parent / "Head");
+    for (std::string& s : a) if (s.rfind("Human", 0) == 0) s = "X" + s.substr(5);
+    for (std::string& s : b) if (s.rfind("Head", 0) == 0) s = "X" + s.substr(4);
+    std::sort(a.begin(), a.end());
+    std::sort(b.begin(), b.end());
+    std::vector<std::string> extra;
+    std::set_difference(a.begin(), a.end(), b.begin(), b.end(), std::back_inserter(extra));
+    CHECK(extra == std::vector<std::string>{"X.avatar.json"});
+    std::vector<std::string> lost;
+    std::set_difference(b.begin(), b.end(), a.begin(), a.end(), std::back_inserter(lost));
+    CHECK(lost.empty());
+}
+
+// Real models: one of each playable build that differs most, and two that are no humanoid.
+CM_TEST(humanoid_export, real_rigs_get_the_right_verdict) {
+    const char* dat_path = castlemist::test_ripper::real_dat();
+    Gw2Dat dat;
+    load_dat_file(dat, dat_path);
+    ModelLoadOptions lo;
+    lo.wantGame = false;
+    lo.decodeTextures = false;
+    lo.resolveAnimImports = false;
+    // bones: a human has three bones a finger on five fingers (54 in all); asura have four
+    // fingers and charr two bones a finger (44 each).
+    struct Case { uint32_t file; const char* what; bool humanoid; size_t bones; };
+    for (const Case& c : {Case{16010, "human (Bipedhumanfemale Bandit)", true, 54}, Case{3592186, "asura (Npcsnaff)", true, 44},
+                          Case{3592196, "charr (Prrytlock)", true, 44}, Case{24671, "dolyak", false, 0},
+                          Case{1891578, "teen Aurene (griffon rig, shared skeleton)", false, 0}}) {
+        std::shared_ptr<ModelPreview> m = load_model_by_fileid(dat, c.file, lo);
+        CHECK(m != nullptr);
+        if (!m) continue;
+        const castlemist::exportgltf::HumanoidMap map = castlemist::exportgltf::humanoid_map(m->joints);
+        std::printf("    [t62] %u %s: joints %zu humanoid %d bones %zu upright %.2f hands %.2f %s\n", c.file, c.what,
+                    m->joints.size(), map.humanoid ? 1 : 0, map.bones.size(), map.upright, map.handHeight, map.reason.c_str());
+        CHECK_EQ(map.humanoid, c.humanoid);
+        if (!c.humanoid) {
+            CHECK(map.reason.rfind("Not a humanoid: ", 0) == 0);
+            continue;
+        }
+        // Fingers, toes, eyes and jaw where the rig has them: these three do.
+        for (const char* b : {"Hips", "Chest", "Neck", "LeftShoulder", "RightToes", "LeftEye", "RightEye", "Jaw",
+                              "LeftThumbProximal", "RightIndexIntermediate"})
+            CHECK(map.find(b) != nullptr);
+        // Humans have five fingers a hand (54 bones); asura and charr have fewer.
+        CHECK_EQ(map.bones.size(), c.bones);
+        CHECK_EQ(map.find("LeftLittleDistal") != nullptr, c.bones == 54);
+        const VrchatPrep prep = model_humanoid_prep(*m);
+        CHECK(prep.valid);
+        CHECK_EQ(prep.joints.size(), m->joints.size());
+    }
+}
+
+// ---- The model folder export keeps the basic clips of a big set ----
+
+CM_TEST(clip_export, a_big_clip_set_exports_the_basic_ones_and_says_so) {
+    namespace fs = std::filesystem;
+    const fs::path parent = fs::path(test_dir("cm_test_t67_clips"));
+    ModelPreview m = body_rig();
+    m.materials.clear();
+    ModelMaterialCPU mat;
+    mat.materialName = "Skin";
+    m.materials.push_back(mat);
+    for (ModelMeshCPU& me : m.meshes) me.materialIndex = 0;
+    m.hasAnimation = true;
+    for (size_t i = 0; i < 100; ++i) {
+        castlemist::granny::Anim a;
+        a.name = i < 7 ? "ugmwalk   f0" + std::to_string(i) : "wgaslash" + std::to_string(i);
+        a.duration = 1.0f;
+        m.animClips.push_back(a);
+        m.animClipTokens.push_back(5000 + i);
+    }
+    VrchatOptions vrc;
+    vrc.blender_exe = "-";
+    const VrchatModelReport basic = export_vrchat_model(m, parent.string(), "Basic", 1, vrc);
+    CHECK(basic.ok);
+    CHECK_EQ(basic.clips, size_t{7});
+    CHECK_EQ(basic.clipsTotal, size_t{100});
+    CHECK_EQ(basic.clipNote,
+             std::string("Exported 7 of 100 animations (walk and the like). To get them all, export again and answer Yes."));
+    CHECK_EQ(m.animClips.size(), size_t{100});   // the caller's model is untouched
+
+    vrc.clips.choice = ClipChoice::All;
+    const VrchatModelReport all = export_vrchat_model(m, parent.string(), "All", 1, vrc);
+    CHECK(all.ok);
+    CHECK_EQ(all.clips, size_t{100});
+    CHECK_EQ(all.clipNote, std::string("Exported all 100 animations."));   // 100 still get a .blend
+    vrc.clips_hint = "Use --clips all to get them all.";
+    vrc.clips.choice = ClipChoice::Basic;
+    CHECK_EQ(export_vrchat_model(m, parent.string(), "Basic2", 1, vrc).clipNote,
+             std::string("Exported 7 of 100 animations (walk and the like). Use --clips all to get them all."));
+
+    // Past kBlendClips: no .blend, with the size it would have.
+    ModelPreview huge = m;
+    while (huge.animClips.size() < 648) {
+        huge.animClips.push_back(m.animClips.back());
+        huge.animClipTokens.push_back(9000 + huge.animClips.size());
+    }
+    vrc.clips.choice = ClipChoice::All;
+    CHECK_EQ(export_vrchat_model(huge, parent.string(), "Huge", 1, vrc).clipNote,
+             std::string("Exported all 648 animations. No .blend was written: with 648 animations it would be about 3.9 GB."));
+    vrc.big_blend = true;
+    CHECK_EQ(export_vrchat_model(huge, parent.string(), "HugeBlend", 1, vrc).clipNote,
+             std::string("Exported all 648 animations."));
+    CHECK_EQ(blend_size_text(151), std::string("900 MB"));
+    CHECK_EQ(blend_size_text(1), std::string("10 MB"));
+    CHECK_EQ(blend_size_text(500), std::string("3 GB"));
+
+    // Names that match nothing: an error, and no folder.
+    CHECK(parse_clip_pick("nosuch", vrc.clips));
+    const VrchatModelReport bad = export_vrchat_model(m, parent.string(), "Bad", 1, vrc);
+    CHECK_FALSE(bad.ok);
+    CHECK(bad.error.rfind("No animation starts with nosuch. This model has 100: ugmwalk_f00, ", 0) == 0);
+    CHECK_FALSE(fs::exists(parent / "Bad"));
+
+    m.animClips.resize(kManyClips);   // few clips: all of them, and no line
+    m.animClipTokens.resize(kManyClips);
+    const VrchatModelReport few = export_vrchat_model(m, parent.string(), "Few", 1, VrchatOptions{"-"});
+    CHECK_EQ(few.clips, kManyClips);
+    CHECK(few.clipNote.empty());
+
+    CHECK_EQ(vrchat_model_timeout_ms(kManyClips), 600000ul);
+    CHECK(vrchat_model_timeout_ms(1202) > 3000000ul);
+    std::error_code ec;
+    fs::remove_all(parent, ec);
 }

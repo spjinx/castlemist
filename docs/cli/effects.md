@@ -11,6 +11,9 @@ The examples use `$dat` and `$tpl` from [the basics](index.md#the-basics).
 Runs Castlemist's particle sim on one model and prints its numbers. The
 [Particle Browser](../using/tools/particle-browser.md) shows the same thing.
 
+Add `--rest-pose` to leave out emitters on bones the model hides at rest,
+as the previews do. Without it every bone counts as shown.
+
 ## Find effects
 
 ```powershell
@@ -20,6 +23,8 @@ Runs Castlemist's particle sim on one model and prints its numbers. The
 
 - The first scans every model for particle features. It takes about 70
   minutes. `--offset N --count N` does a slice.
+- Add `--emitters` to count per emitter too: joints that turn or scale an
+  emitter, spawn shapes, size rates, flipbooks. It is slower.
 - The second lists every effect object by kind. About a minute.
 
 `effscan` scans a range of files for particle clouds and effect lights.

@@ -159,7 +159,14 @@ std::vector<uint8_t> pack_bytes(const std::vector<TObj>& objs) {
             u32s.push_back({at + field, static_cast<uint32_t>(file_ids.size())});
             file_ids.push_back(fid);
         }
+        bool named = false;
         for (auto& [field, text] : objs[i].strings) {
+            // An object's first code name is its own: its name field (+24) points at the slot.
+            if (!named && text.size() == 11 && text[5] == '.') {
+                named = true;
+                lo.push_back(at + 24);
+                u32s.push_back({at + 24, at + field});
+            }
             si.push_back(at + field);
             u32s.push_back({at + field, static_cast<uint32_t>(strs.size())});
             strs.push_back(text);
@@ -2221,11 +2228,14 @@ CM_TEST(skillfx, cli_multi_pack_fixture) {
         CHECK_EQ(set.packs[xi].file_id, 100u);
         const cntc::Object& s1 = *set.packs[xi].object_at(0);
         const cntc::Object& s2 = *set.packs[xi].object_at(kObjSize);
-        CHECK_EQ(s1.refs.size(), size_t{1});
-        CHECK_EQ(s2.refs.size(), size_t{1});
-        CHECK(s1.refs[0].external && s2.refs[0].external);
-        CHECK_EQ(set.resolve(xi, s1.refs[0]).first->base_id, 4u);
-        CHECK_EQ(set.resolve(xi, s2.refs[0]).first->base_id, 2u);
+        // Two pointers each: the name field (+24, in-pack) and the effect (+112, external).
+        CHECK_EQ(s1.refs.size(), size_t{2});
+        CHECK_EQ(s2.refs.size(), size_t{2});
+        if (s1.refs.size() != 2 || s2.refs.size() != 2) return;
+        CHECK(!s1.refs[0].external && s1.refs[0].field == 24);
+        CHECK(s1.refs[1].external && s2.refs[1].external);
+        CHECK_EQ(set.resolve(xi, s1.refs[1]).first->base_id, 4u);
+        CHECK_EQ(set.resolve(xi, s2.refs[1]).first->base_id, 2u);
     }
     nlohmann::json packs = nlohmann::json::array();
     for (const auto& [base, fid, bytes] : {std::make_tuple(1u, 100u, &x), std::make_tuple(3u, 101u, &empty),

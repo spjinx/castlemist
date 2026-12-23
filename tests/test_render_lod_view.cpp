@@ -406,6 +406,54 @@ CM_TEST(lod_view, side_by_side_game_shader_path) {
     r::set_lightprepass(prepassWas);
 }
 
+// The light pre-pass's alpha is the sun's shine: a small highlight, as the game's forward shaders
+// have it. It was a broad lobe round the light, and burnt the warclaw 734324's head white.
+CM_TEST(lod_view, the_light_buffers_shine_is_a_small_highlight) {
+    const char* const ps =
+        "Texture2D gLight : register(t14);\n"
+        "float4 PSMain(float4 pos : SV_Position) : SV_Target {\n"
+        "    return gLight.Load(int3(int2(pos.xy), 0)).a > 0.5 ? float4(0, 1, 0, 1) : float4(1, 0, 0, 1);\n"
+        "}\n";
+    ModelMeshCPU ball;
+    const int rings = 32, sides = 64;
+    for (int i = 0; i <= rings; ++i)
+        for (int j = 0; j <= sides; ++j) {
+            const float a = 3.14159265f * float(i) / rings, b = 6.2831853f * float(j) / sides;
+            const float x = std::sin(a) * std::cos(b), y = std::sin(a) * std::sin(b), z = std::cos(a);
+            ball.vertices.push_back(vertex(x, y, z, x, y, z));
+        }
+    for (int i = 0; i < rings; ++i)
+        for (int j = 0; j < sides; ++j) {
+            const uint32_t p = uint32_t(i * (sides + 1) + j), q = p + uint32_t(sides) + 1;
+            ball.indices.insert(ball.indices.end(), {p, q, p + 1, p + 1, q, q + 1});
+        }
+    ball.vertexCount = static_cast<uint32_t>(ball.vertices.size());
+    ModelPreview m = game_model_with_stand_ins();
+    m.meshes = {ball};
+    m.radius = 1.0f;
+    m.gameMaterials[0].psDXBC = compile(ps, "PSMain", "ps_5_0");
+
+    Renderer rr(320, 240);
+    rr.start();
+    r::set_gizmo_mode(r::GizmoMode::None);
+    r::set_show_grid(false);
+    r::set_model(m);
+    r::set_mode(r::RenderMode::GameShader);
+    const Frame f = grab();
+    size_t drawn = 0, shine = 0;
+    for (int y = 0; y < f.h; ++y)
+        for (int x = 0; x < f.w; ++x) {
+            const uint8_t* p = f.at(x, y);
+            if (p[2] > 16 || (p[0] < 128 && p[1] < 128)) continue;
+            ++drawn;
+            shine += p[1] > 128;
+        }
+    std::printf("  shine on %zu of %zu pixels\n", shine, drawn);
+    CHECK(drawn > 2000);
+    CHECK(shine * 200 > drawn);   // there is one
+    CHECK(shine * 20 < drawn);    // and it is small
+}
+
 // Side by side in a square and a portrait pane: the four copies are still separate and the
 // row stays inside the frame.
 CM_TEST(lod_view, side_by_side_fits_narrow_panes) {

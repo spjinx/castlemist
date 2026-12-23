@@ -62,6 +62,12 @@ struct CharacterManifest {
     std::vector<ManifestPiece> pieces;
 };
 
+/// An outfit on a character: its id (0: none), and whether its headgear is on.
+struct WornOutfit {
+    uint32_t id = 0;
+    bool helm = true;
+};
+
 } // namespace castlemist::character
 
 #endif // CASTLEMIST_CHARACTER_MANIFEST_H

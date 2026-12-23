@@ -274,6 +274,7 @@ bool initialize(HWND target_window) {
 }
 
 void shutdown() {
+    if (g_context) g_context->ClearState();   // the context holds what is bound
     g_view_cbuffer.Reset();
     g_video_texture.Reset();
     g_texture_view.Reset();
@@ -282,6 +283,7 @@ void shutdown() {
     g_vertex_shader.Reset();
     g_rtv.Reset();
     g_swapchain.Reset();
+    if (g_context) g_context->Flush();   // D3D11 frees what was released on the next flush
     g_context.Reset();
     g_device.Reset();
     g_hwnd = nullptr;

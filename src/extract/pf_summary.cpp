@@ -156,7 +156,7 @@ std::wstring textid_inline(const castlemist::skeys::Snapshot& tables, Gw2Dat& da
 
 // txt* text-pack family: the localization layer that cntc content textIds resolve
 // through. txtm = manifest (textId -> strs file+slot), txtv = voices (textId ->
-// voice audio id), txtV/vari = variants (textId -> gendered/variant textIds).
+// voice audio id), txtV/vari = variants (textId -> gendered/variant voiceIds).
 // `dat_path` (when non-empty and string keys/textbase are loaded) lets txtv/txtV
 // resolve each shown textId to its actual localized string.
 std::wstring parse_textpack_summary(const std::vector<uint8_t>& d, const std::string& dat_path) {
@@ -222,8 +222,8 @@ std::wstring parse_textpack_summary(const std::vector<uint8_t>& d, const std::st
             return s + L"The variant map does not read: its vari chunk, its record array or a variant list "
                        L"runs outside the file.\r\n";
         const uint32_t cnt = static_cast<uint32_t>(rows.size());
-        s += std::to_wstring(cnt) + L" textId -> variant textId list(s).\r\n\r\n"
-             L"Resolves a base textId to gender/race/profession variant lines that cntc\r\n"
+        s += std::to_wstring(cnt) + L" textId -> variant voiceId list(s).\r\n\r\n"
+             L"Resolves a base textId to variant voices that cntc\r\n"
              L"content references (chosen per character at display time).\r\n\r\n";
         uint32_t nn = cnt < 40 ? cnt : 40;
         for (uint32_t i = 0; i < nn; ++i) {
@@ -234,13 +234,11 @@ std::wstring parse_textpack_summary(const std::vector<uint8_t>& d, const std::st
             s += line;
             s += resolver(tid);   // the base line the variants are cast from
             s += L"\r\n";
-            // The variant textIds themselves (each an alternate line), resolved too.
+            // Variant ids name voices in ABNK, not strings in strs.
             for (uint32_t v = 0; v < vc && v < 4; ++v) {
                 const uint32_t vtid = castlemist::txtvari::variant_id(d, rows[i], v);
-                std::wstring vs = resolver(vtid);
-                if (vs.empty()) continue;
                 swprintf(line, 64, L"      variant %u: %u", v, vtid);
-                s += line; s += vs; s += L"\r\n";
+                s += line; s += L"\r\n";
             }
         }
         if (cnt > nn) s += L"  ...\r\n";

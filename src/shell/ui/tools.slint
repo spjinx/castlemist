@@ -1,5 +1,5 @@
-// The tool windows the shell draws itself: the NPC catalogue, the Character
-// Ripper (with its look editor) and the API key manager.
+// The tool windows the shell draws itself: the NPC catalogue, the armor sets,
+// the Character Ripper (with its look editor) and the API key manager.
 //
 // Each is the classic dialog's function over the same code
 // (castlemist/ui/shell_npc.h, castlemist/ui/shell_character.h), in the shell's
@@ -15,10 +15,12 @@
 
 import { ListView } from "std-widgets.slint";
 import { Theme, Glyph } from "theme.slint";
-import { ScrollThumb, SearchBox, Splitter, ProgressBar } from "widgets.slint";
+import { ScrollThumb, SearchBox, Splitter, ProgressBar, ExportStrip, ExportJobRow } from "widgets.slint";
 import { VGlyph, ToolButton, ToolSep, ChoiceButton, Slider } from "viewer.slint";
+import { PScroll } from "popup_widgets.slint";
 
 export { Theme }
+export { ExportJobRow }
 
 // ------------------------------------------------------------- primitives --
 
@@ -59,6 +61,7 @@ export struct PaletteCell {
 export struct FaceSlider {
     name: string,
     value: int,
+    note: string,   // why it does nothing on this character; "" when it works
 }
 
 // A bordered button for a window's actions; `primary` marks the one that goes on.
@@ -363,6 +366,31 @@ component Table inherits Rectangle {
     }
 }
 
+// The preview's view buttons: grid, skeleton, the Ripper's weapons, and reset.
+component PreviewViewButtons inherits HorizontalLayout {
+    in property <bool> grid;
+    in property <bool> skeleton;
+    in property <bool> has-skeleton;
+    in property <bool> weapons-shown;
+    in property <bool> weapons;
+    in property <bool> grid-ok: true;
+    callback grid-toggled();
+    callback skeleton-toggled();
+    callback weapons-toggled();
+    callback reset();
+    spacing: 2px;
+    ToolButton { glyph: VGlyph.grid; checked: root.grid; enabled: root.grid-ok; tip: "Grid"; clicked => { root.grid-toggled(); } }
+    ToolButton { glyph: VGlyph.skeleton; checked: root.skeleton; enabled: root.has-skeleton; tip: "Skeleton"; clicked => { root.skeleton-toggled(); } }
+    if root.weapons-shown : ToolButton {
+        text: "Weapons";
+        checked: root.weapons;
+        tip: "On: weapons as Export character places them. Off: none, as the VRChat avatar";
+        clicked => { root.weapons-toggled(); }
+    }
+    Rectangle { horizontal-stretch: 1; }
+    ToolButton { glyph: VGlyph.reset; text: "Reset view"; tip: "Reset the view (or double-click it)"; clicked => { root.reset(); } }
+}
+
 // The 3D preview: the main viewer's display modes over a place for the native
 // view, and under it a line saying what is on show (or being composed).
 component PreviewPane inherits Rectangle {
@@ -377,11 +405,15 @@ component PreviewPane inherits Rectangle {
     in property <string> note;
     in property <bool> weapons-shown;   // the Ripper's own toggle
     in property <bool> weapons;
+    in property <bool> game11-shown;    // Character Creation: "Game 1:1" as mode 4
+    in property <bool> grid-ok: true;   // no grid in Game 1:1
     callback mode-picked(int);
     callback grid-toggled();
     callback skeleton-toggled();
     callback reset();
     callback weapons-toggled();
+    // The Ripper gives the pane 340 px in its smallest window; one row of buttons needs 560.
+    property <bool> two-rows: root.width < 560px;
     out property <length> host-x: host.absolute-position.x;
     out property <length> host-y: host.absolute-position.y;
     out property <length> host-w: host.width;
@@ -390,43 +422,55 @@ component PreviewPane inherits Rectangle {
     background: Theme.bg;
     VerticalLayout {
         Rectangle {
-            height: 36px;
+            height: root.two-rows ? 68px : 36px;
             background: Theme.panel;
             HLine { y: parent.height - 1px; }
-            HorizontalLayout {
+            // Its own x, so the buttons do not set the pane's width: two-rows follows from that width.
+            VerticalLayout {
+                x: 0px;
+                width: parent.width;
+                height: parent.height;
                 padding-left: 10px;
                 padding-right: 8px;
-                spacing: 2px;
-                Caption { text: root.caption; }
-                Rectangle { width: 8px; }
-                VerticalLayout {
-                    alignment: center;
-                    HorizontalLayout {
-                        spacing: 2px;
-                        ToolButton { text: "Full"; checked: root.mode == 0; tip: "Full shading"; clicked => { root.mode-picked(0); } }
-                        ToolButton { text: "Plain"; checked: root.mode == 1; tip: "Plain shading"; clicked => { root.mode-picked(1); } }
-                        ToolButton { text: "Wire"; checked: root.mode == 2; tip: "Wireframe"; clicked => { root.mode-picked(2); } }
-                        ToolButton { text: "Shader"; checked: root.mode == 3; enabled: root.shader-ok; tip: "The game's own materials"; clicked => { root.mode-picked(3); } }
-                        ToolSep { height: 28px; }
-                        ToolButton { glyph: VGlyph.grid; checked: root.grid; tip: "Grid"; clicked => { root.grid-toggled(); } }
-                        ToolButton { glyph: VGlyph.skeleton; checked: root.skeleton; enabled: root.has-skeleton; tip: "Skeleton"; clicked => { root.skeleton-toggled(); } }
-                        if root.weapons-shown : ToolButton {
-                            text: "Weapons";
-                            checked: root.weapons;
-                            tip: "On: weapons as Export character places them. Off: none, as the VRChat avatar";
-                            clicked => { root.weapons-toggled(); }
-                        }
+                alignment: center;
+                spacing: 4px;
+                HorizontalLayout {
+                    spacing: 2px;
+                    if !root.two-rows : Caption { text: root.caption; }
+                    if !root.two-rows : Rectangle { width: 8px; }
+                    ToolButton { text: "Full"; checked: root.mode == 0; tip: "Full shading"; clicked => { root.mode-picked(0); } }
+                    ToolButton { text: "Plain"; checked: root.mode == 1; tip: "Plain shading"; clicked => { root.mode-picked(1); } }
+                    ToolButton { text: "Wire"; checked: root.mode == 2; tip: "Wireframe"; clicked => { root.mode-picked(2); } }
+                    ToolButton { text: "Shader"; checked: root.mode == 3; enabled: root.shader-ok; tip: "The game's own materials"; clicked => { root.mode-picked(3); } }
+                    if root.game11-shown : ToolButton { text: "Game 1:1"; checked: root.mode == 4; tip: "The game's own shaders"; clicked => { root.mode-picked(4); } }
+                    if root.two-rows : Rectangle { horizontal-stretch: 1; }
+                    if !root.two-rows : ToolSep { height: 28px; }
+                    if !root.two-rows : PreviewViewButtons {
+                        horizontal-stretch: 1;
+                        grid: root.grid;
+                        grid-ok: root.grid-ok;
+                        skeleton: root.skeleton;
+                        has-skeleton: root.has-skeleton;
+                        weapons-shown: root.weapons-shown;
+                        weapons: root.weapons;
+                        grid-toggled => { root.grid-toggled(); }
+                        skeleton-toggled => { root.skeleton-toggled(); }
+                        weapons-toggled => { root.weapons-toggled(); }
+                        reset => { root.reset(); }
                     }
                 }
-                Rectangle { horizontal-stretch: 1; }
-                VerticalLayout {
-                    alignment: center;
-                    ToolButton {
-                        glyph: VGlyph.reset;
-                        text: root.width >= 560px || !root.weapons-shown ? "Reset view" : "";   // the icon alone when narrow
-                        tip: "Reset the view (or double-click it)";
-                        clicked => { root.reset(); }
-                    }
+                if root.two-rows : PreviewViewButtons {
+                    horizontal-stretch: 1;
+                    grid: root.grid;
+                    grid-ok: root.grid-ok;
+                    skeleton: root.skeleton;
+                    has-skeleton: root.has-skeleton;
+                    weapons-shown: root.weapons-shown;
+                    weapons: root.weapons;
+                    grid-toggled => { root.grid-toggled(); }
+                    skeleton-toggled => { root.skeleton-toggled(); }
+                    weapons-toggled => { root.weapons-toggled(); }
+                    reset => { root.reset(); }
                 }
             }
         }
@@ -528,8 +572,11 @@ export component NpcWindow inherits Window {
     in property <[TableRow]> clips;
     in-out property <int> current-clip: -1;
     in-out property <bool> clips-open: true;
+    in property <bool> whole-body: true;
     in property <string> status;
     in property <bool> busy;
+    in property <[ExportJobRow]> export-jobs;   // this window's exports that run now
+    callback export-cancel(int);
     in property <bool> has-npc;
 
     // Preview
@@ -554,6 +601,7 @@ export component NpcWindow inherits Window {
     callback clip-picked(int);
     callback clips-toggled(bool);
     callback open-model();
+    callback whole-body-toggled(bool);
     callback export-npc();
     callback export-unity();
     callback fetch-names();
@@ -660,6 +708,8 @@ export component NpcWindow inherits Window {
             }
         }
 
+        ExportStrip { jobs: root.export-jobs; cancel(id) => { root.export-cancel(id); } }
+
         Rectangle {
             height: 44px;
             background: Theme.panel;
@@ -680,11 +730,482 @@ export component NpcWindow inherits Window {
                         }
                         ActionButton { text: "Open model"; enabled: root.has-npc; clicked => { root.open-model(); } }
                         ActionButton { text: "Export\u{2026}"; primary: true; enabled: root.has-npc && !root.busy; clicked => { root.export-npc(); } }
+                        Check { text: "Hide body under armor"; checked: !root.whole-body; toggled(on) => { root.whole-body-toggled(!on); } }
                         ActionButton { text: "Export to Unity\u{2026}"; enabled: root.has-npc && !root.busy; clicked => { root.export-unity(); } }
                     }
                 }
                 Rectangle { width: 4px; }
-                StatusLine { horizontal-stretch: 1; text: root.status; busy: root.busy; }
+                StatusLine { horizontal-stretch: 1; text: root.status; busy: root.busy && root.export-jobs.length == 0; }
+                VerticalLayout {
+                    alignment: center;
+                    ActionButton { text: "Close"; clicked => { root.close-window(); } }
+                }
+            }
+        }
+    }
+}
+
+// --------------------------------------------------------------- Armor sets --
+
+export struct ArmorPieceRow {
+    slot: string,
+    name: string,
+    note: string,      // why it is not on, or ""
+    in-set: bool,
+    fits: bool,        // there is a model for the body
+    on: bool,
+    more: bool,        // other pieces fit the slot too
+}
+
+export struct ArmorDye {
+    name: string,
+    swatch: color,
+    set: bool,         // false: the pieces keep their own dyes
+    used: bool,        // a piece that is on has the channel
+    picked: bool,      // the palette below dyes it
+}
+
+export component ArmorSetsWindow inherits Window {
+    title: "Armor sets";
+    preferred-width: 1360px;
+    preferred-height: 820px;
+    min-width: 1080px;
+    min-height: 640px;
+    background: Theme.bg;
+    default-font-family: Theme.font;
+    default-font-size: Theme.body;
+
+    // The list
+    in-out property <string> filter-text;
+    in property <int> weight: -1;        // -1 all, 1 light, 2 medium, 3 heavy
+    in property <bool> full-only;
+    in property <string> count-text;
+    in property <string> empty-text;
+    in property <[TableRow]> sets;
+    in-out property <int> set: -1;
+    in-out property <length> sets-scroll-y <=> set-list.scroll-y;
+    out property <length> sets-visible-height: set-list.visible-height;
+    in property <bool> can-retry;
+    in property <bool> names-missing;
+
+    // The set on show
+    in property <bool> has-set;
+    in property <string> set-title;
+    in property <[ArmorPieceRow]> pieces;
+    in property <string> race-name;
+    in property <bool> female;
+    in property <string> body-type-name;
+    in property <bool> has-body-types;
+
+    // The dyes
+    in property <[ArmorDye]> dyes;
+    in property <int> dye-channel: -1;
+    in property <bool> dyed;
+    in property <[PaletteCell]> palette;
+    in property <int> palette-current: -1;
+    in-out property <string> dye-filter-text;
+
+    in property <string> status;
+    in property <bool> busy;
+    in property <[ExportJobRow]> export-jobs;   // this window's exports that run now
+    callback export-cancel(int);
+
+    // Preview
+    in property <int> view-mode;
+    in property <bool> shader-ok;
+    in property <bool> view-grid;
+    in property <bool> view-skeleton;
+    in property <bool> has-skeleton;
+    in property <bool> has-model;
+    in property <bool> preview-busy;
+    in property <string> preview-note;
+    out property <length> host-x: preview.host-x;
+    out property <length> host-y: preview.host-y;
+    out property <length> host-w: preview.host-w;
+    out property <length> host-h: preview.host-h;
+
+    callback filter-edited(string);
+    callback weight-picked(int);
+    callback full-only-toggled(bool);
+    callback set-picked(int, bool);
+    callback retry();
+    callback get-names();
+    callback race-open(length, length);
+    callback female-picked(bool);
+    callback body-type-open(length, length);
+    callback piece-toggled(int, bool);
+    callback piece-more(int, length, length);
+    callback piece-opened(int);
+    callback dye-picked(int);
+    callback dyes-cleared();
+    callback dye-own();
+    callback dye-filter-edited(string);
+    callback palette-picked(int);
+    callback export-character();
+    callback export-pieces();
+    callback export-vrchat();
+    callback close-window();
+    callback view-mode-picked(int);
+    callback view-grid-toggled();
+    callback view-skeleton-toggled();
+    callback view-reset();
+
+    public function focus-filter() { search.focus-input(); }
+
+    VerticalLayout {
+        x: 0;       // placed by hand, so the window's size does not come from its panes
+        HorizontalLayout {
+            vertical-stretch: 1;
+
+            // ---- the list
+            VerticalLayout {
+                width: 340px;
+                Rectangle {
+                    height: 114px;
+                    background: Theme.panel;
+                    HLine { y: parent.height - 1px; }
+                    VerticalLayout {
+                        padding: 10px;
+                        padding-bottom: 6px;
+                        spacing: 4px;
+                        search := SearchBox {
+                            text <=> root.filter-text;
+                            placeholder: "Find a set or a piece";
+                            edited(t) => { root.filter-edited(t); }
+                        }
+                        HorizontalLayout {
+                            spacing: 2px;
+                            alignment: start;
+                            for w[i] in [{ t: "All", v: -1 }, { t: "Light", v: 1 }, { t: "Medium", v: 2 }, { t: "Heavy", v: 3 }] : ToolButton {
+                                text: w.t;
+                                checked: root.weight == w.v;
+                                clicked => { root.weight-picked(w.v); }
+                            }
+                        }
+                        HorizontalLayout {
+                            Check { text: "Full sets only"; checked: root.full-only; toggled(on) => { root.full-only-toggled(on); } }
+                            Text {
+                                horizontal-stretch: 1;
+                                text: root.count-text;
+                                color: Theme.muted;
+                                font-size: Theme.small;
+                                horizontal-alignment: right;
+                                vertical-alignment: center;
+                            }
+                        }
+                    }
+                }
+                set-list := Table {
+                    vertical-stretch: 1;
+                    label: "Armor sets";
+                    cols: [{ title: "Set", flex: 1 }, { title: "Weight", width: 72px }, { title: "Pieces", width: 58px, right: true }];
+                    fixed-sum: 130px;
+                    rows: root.sets;
+                    current <=> root.set;
+                    empty-text: root.empty-text;
+                    activated(i, now) => { root.set-picked(i, now); }
+                }
+                if root.can-retry || root.names-missing : Rectangle {
+                    height: 44px;
+                    background: Theme.panel;
+                    HLine { y: 0; }
+                    HorizontalLayout {
+                        padding: 8px;
+                        alignment: center;
+                        ActionButton {
+                            text: root.can-retry ? "Try again" : "Get names";
+                            primary: true;
+                            enabled: !root.busy;
+                            clicked => { if root.can-retry { root.retry(); } else { root.get-names(); } }
+                        }
+                    }
+                }
+            }
+            VLine { }
+
+            // ---- the set, its body and its dyes
+            Rectangle {
+                width: 372px;
+                background: Theme.panel;
+                VerticalLayout {
+                    padding: 12px;
+                    spacing: 8px;
+                    Text {
+                        height: 24px;
+                        text: root.has-set ? root.set-title : "No set picked";
+                        color: root.has-set ? Theme.text : Theme.muted;
+                        font-size: 16px;
+                        font-weight: 600;
+                        vertical-alignment: center;
+                        overflow: elide;
+                    }
+                    HorizontalLayout {
+                        height: 28px;
+                        spacing: 4px;
+                        ChoiceButton { width: 92px; text: root.race-name; tip: "Race"; open(x, y) => { root.race-open(x, y); } }
+                        ToolButton { text: "Male"; checked: !root.female; clicked => { root.female-picked(false); } }
+                        ToolButton { text: "Female"; checked: root.female; clicked => { root.female-picked(true); } }
+                        ChoiceButton {
+                            horizontal-stretch: 1;
+                            text: root.body-type-name;
+                            tip: "Body type";
+                            enabled: root.has-body-types;
+                            open(x, y) => { root.body-type-open(x, y); }
+                        }
+                    }
+                    Caption { height: 16px; text: "PIECES"; }
+                    VerticalLayout {
+                        for p[i] in root.pieces : Rectangle {
+                            height: 34px;
+                            border-radius: Theme.radius;
+                            background: row-touch.has-hover && p.fits ? Theme.hover : transparent;
+                            accessible-role: checkbox;
+                            accessible-label: p.slot + ": " + p.name + (p.note != "" ? ", " + p.note : "");
+                            accessible-checked: p.on;
+                            accessible-enabled: p.fits;
+                            accessible-action-default => { if p.fits { root.piece-toggled(i, !p.on); } }
+                            row-touch := TouchArea {
+                                enabled: p.fits;
+                                clicked => { root.piece-toggled(i, !p.on); }
+                            }
+                            Check {
+                                x: 0;
+                                y: 3px;
+                                checked: p.on;
+                                enabled: p.fits;
+                                toggled(on) => { root.piece-toggled(i, on); }
+                            }
+                            Text {
+                                x: 30px;
+                                width: 82px;
+                                height: parent.height;
+                                text: p.slot;
+                                color: Theme.muted;
+                                font-size: Theme.small;
+                                vertical-alignment: center;
+                            }
+                            Text {
+                                x: 114px;
+                                y: p.note != "" && p.name != "" ? 1px : 0px;
+                                width: parent.width - 114px - 62px;
+                                height: p.note != "" && p.name != "" ? 18px : parent.height;
+                                text: p.name != "" ? p.name : p.note;
+                                color: p.on ? Theme.text : Theme.muted;
+                                font-size: Theme.body;
+                                vertical-alignment: center;
+                                overflow: elide;
+                            }
+                            if p.note != "" && p.name != "" : Text {
+                                x: 114px;
+                                y: 18px;
+                                width: parent.width - 114px - 62px;
+                                height: 14px;
+                                text: p.note;
+                                color: Theme.muted;
+                                font-size: 11px;
+                                vertical-alignment: center;
+                                overflow: elide;
+                            }
+                            if p.more : ToolButton {
+                                x: parent.width - 60px;
+                                y: 3px;
+                                glyph: Glyph.chevron-down;
+                                tip: "Pick another " + p.slot;
+                                clicked => { root.piece-more(i, self.absolute-position.x, self.absolute-position.y + self.height); }
+                            }
+                            if p.fits : ToolButton {
+                                x: parent.width - 30px;
+                                y: 3px;
+                                glyph: "\u{E8A7}";
+                                tip: "Open the model in the main window";
+                                clicked => { root.piece-opened(i); }
+                            }
+                        }
+                    }
+                    HorizontalLayout {
+                        height: 28px;
+                        Caption { text: "DYES FOR THE WHOLE SET"; horizontal-stretch: 1; }
+                        ToolButton { text: "Clear all"; enabled: root.dyed; clicked => { root.dyes-cleared(); } }
+                    }
+                    HorizontalLayout {
+                        height: 50px;
+                        spacing: 6px;
+                        for d[i] in root.dyes : Rectangle {
+                            horizontal-stretch: 1;
+                            opacity: d.used || d.picked ? 1 : 0.5;
+                            accessible-role: button;
+                            accessible-label: "Dye " + (i + 1) + ": " + d.name;
+                            accessible-action-default => { root.dye-picked(i); }
+                            Rectangle {
+                                height: 30px;
+                                y: 0;
+                                border-radius: 5px;
+                                border-width: d.picked ? 2px : 1px;
+                                border-color: d.picked ? Theme.accent : dye-touch.has-hover ? Theme.muted : Theme.hairline.brighter(30%);
+                                background: d.set ? d.swatch : Theme.raised;
+                                Text {
+                                    visible: !d.set;
+                                    text: i + 1;
+                                    color: Theme.muted;
+                                    font-size: Theme.small;
+                                    horizontal-alignment: center;
+                                    vertical-alignment: center;
+                                }
+                            }
+                            Text {
+                                y: 33px;
+                                width: parent.width;
+                                height: 16px;
+                                text: d.name;
+                                color: Theme.muted;
+                                font-size: 11px;
+                                horizontal-alignment: center;
+                                vertical-alignment: center;
+                                overflow: elide;
+                            }
+                            dye-touch := TouchArea { clicked => { root.dye-picked(i); } }
+                        }
+                    }
+                    if root.dye-channel < 0 : Text {
+                        vertical-stretch: 1;
+                        text: "Click a box to pick its color.";
+                        color: Theme.muted;
+                        font-size: Theme.small;
+                        vertical-alignment: top;
+                        wrap: word-wrap;
+                    }
+                    if root.dye-channel >= 0 : HorizontalLayout {
+                        height: 30px;
+                        spacing: 6px;
+                        TextField {
+                            horizontal-stretch: 1;
+                            text <=> root.dye-filter-text;
+                            placeholder: "Find a dye by name";
+                            edited(t) => { root.dye-filter-edited(t); }
+                        }
+                        VerticalLayout { alignment: center; ActionButton { text: "Own color"; clicked => { root.dye-own(); } } }
+                    }
+                    if root.dye-channel >= 0 : dye-grid := Rectangle {
+                        vertical-stretch: 1;
+                        min-height: 40px;
+                        border-radius: Theme.radius;
+                        border-width: 1px;
+                        border-color: Theme.hairline;
+                        background: Theme.bg;
+                        clip: true;
+                        property <int> columns: 18;
+                        property <length> cell: max(8px, floor((self.width - 16px) / self.columns / 1px) * 1px);
+                        property <int> hover: cells-touch.has-hover && cells-touch.mouse-x >= 0 && cells-touch.mouse-x < self.cell * self.columns
+                            ? floor(cells-touch.mouse-y / self.cell) * self.columns + floor(cells-touch.mouse-x / self.cell) : -1;
+                        PScroll {
+                            x: 1px;
+                            y: 1px;
+                            width: parent.width - 2px;
+                            height: parent.height - 2px;
+                            content-height: ceil(root.palette.length / dye-grid.columns) * dye-grid.cell + 8px;
+                            Rectangle {
+                                x: 4px;
+                                y: 4px;
+                                width: dye-grid.cell * dye-grid.columns;
+                                height: ceil(root.palette.length / dye-grid.columns) * dye-grid.cell;
+                                for c[i] in root.palette : Rectangle {
+                                    property <bool> current: i == root.palette-current;
+                                    x: Math.mod(i, dye-grid.columns) * dye-grid.cell + (self.current ? 0px : 1px);
+                                    y: floor(i / dye-grid.columns) * dye-grid.cell + (self.current ? 0px : 1px);
+                                    width: dye-grid.cell - (self.current ? 0px : 2px);
+                                    height: dye-grid.cell - (self.current ? 0px : 2px);
+                                    background: c.swatch;
+                                    border-radius: 2px;
+                                    border-width: self.current ? 2px : i == dye-grid.hover ? 1px : 0px;
+                                    border-color: Theme.text;
+                                }
+                                cells-touch := TouchArea {
+                                    clicked => {
+                                        if dye-grid.hover >= 0 && dye-grid.hover < root.palette.length {
+                                            root.palette-picked(dye-grid.hover);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        // The dye under the pointer, by name.
+                        if dye-grid.hover >= 0 && dye-grid.hover < root.palette.length : Rectangle {
+                            x: 1px;
+                            y: parent.height - self.height - 1px;
+                            width: parent.width - 12px;
+                            height: 20px;
+                            background: Theme.panel;
+                            Text {
+                                x: 6px;
+                                width: parent.width - 12px;
+                                text: root.palette[dye-grid.hover].name;
+                                color: Theme.text;
+                                font-size: Theme.small;
+                                vertical-alignment: center;
+                                overflow: elide;
+                            }
+                        }
+                        if root.palette.length == 0 : Text {
+                            text: "No dye has this name.";
+                            color: Theme.muted;
+                            font-size: Theme.small;
+                        }
+                    }
+                }
+            }
+            VLine { }
+
+            // ---- the preview
+            preview := PreviewPane {
+                width: root.width - 340px - 372px - 2px;   // what the two columns and their lines leave
+                mode: root.view-mode;
+                shader-ok: root.shader-ok;
+                grid: root.view-grid;
+                skeleton: root.view-skeleton;
+                has-skeleton: root.has-skeleton;
+                has-model: root.has-model;
+                busy: root.preview-busy;
+                note: root.preview-note;
+                mode-picked(m) => { root.view-mode-picked(m); }
+                grid-toggled => { root.view-grid-toggled(); }
+                skeleton-toggled => { root.view-skeleton-toggled(); }
+                reset => { root.view-reset(); }
+            }
+        }
+
+        ExportStrip { jobs: root.export-jobs; cancel(id) => { root.export-cancel(id); } }
+
+        Rectangle {
+            height: 48px;
+            background: Theme.panel;
+            HLine { y: 0; }
+            HorizontalLayout {
+                padding-left: 12px;
+                padding-right: 12px;
+                spacing: 12px;
+                VerticalLayout {
+                    alignment: center;
+                    HorizontalLayout {
+                        spacing: 8px;
+                        ActionButton { text: "Export character\u{2026}"; primary: true; enabled: root.has-set && !root.busy; clicked => { root.export-character(); } }
+                        ActionButton { text: "Export pieces\u{2026}"; enabled: root.has-set && !root.busy; clicked => { root.export-pieces(); } }
+                        ActionButton { text: "Export for VRChat\u{2026}"; enabled: root.has-set && !root.busy; clicked => { root.export-vrchat(); } }
+                    }
+                }
+                Text {      // two lines: where the files went, and what to know about them
+                    horizontal-stretch: 1;
+                    text: root.status;
+                    color: root.busy ? Theme.text : Theme.muted;
+                    font-size: Theme.small;
+                    vertical-alignment: center;
+                    wrap: word-wrap;
+                    overflow: elide;
+                }
+                VerticalLayout {
+                    alignment: center;
+                    width: root.busy && root.export-jobs.length == 0 ? 120px : 0px;
+                    ProgressBar { visible: root.busy && root.export-jobs.length == 0; progress: -1; }
+                }
                 VerticalLayout {
                     alignment: center;
                     ActionButton { text: "Close"; clicked => { root.close-window(); } }
@@ -740,12 +1261,15 @@ export component RipperWindow inherits Window {
     in property <[TableRow]> pieces;
     in-out property <int> piece: -1;
     in property <[TableRow]> parts;
-    in-out property <int> page: 0;      // 0 pieces, 1 composition, 2 look
+    in-out property <int> page: 0;      // 0 pieces, 1 composition, 2 look, 3 view
     in property <string> status;
     in property <bool> busy;
+    in property <[ExportJobRow]> export-jobs;   // this window's exports that run now
+    callback export-cancel(int);
     in property <bool> has-character;
     in property <string> character-title;
     in property <bool> combine;
+    in property <bool> hide-covered;
 
     // Look
     in property <int> look-tab;
@@ -758,6 +1282,7 @@ export component RipperWindow inherits Window {
     in property <[PaletteCell]> palette-cells;
     in property <[FaceSlider]> face-sliders;
     in property <int> glow;
+    in property <string> glow-note;
     in property <string> physique-name;
     in property <bool> look-dirty;
     property <string> palette-hover;
@@ -774,6 +1299,21 @@ export component RipperWindow inherits Window {
     in property <bool> preview-busy;
     in property <string> preview-note;
     in property <bool> preview-weapons: true;
+    // View page (never exported): armor on show, light, moves and pose
+    in property <[bool]> armor-on: [true, true, true, true, true, true, true];
+    in property <string> outfit-name;   // "" for none; the exports wear it
+    in property <bool> outfit-helm: true;
+    in property <int> light-turn;        // degrees + 180, 0..360
+    in property <int> light-height: 22;  // 0..100
+    in property <int> light-bright: 100; // 0..400
+    in property <int> light-ambient: 100; // 0..300
+    in property <bool> light-default: true;
+    in property <bool> preview-moves;
+    in property <[TableRow]> clips;
+    in-out property <int> clip-row: -1;
+    in property <bool> clip-playing;
+    in property <int> frame;
+    in property <int> frame-count: 1;
     out property <length> host-x: preview.host-x;
     out property <length> host-y: preview.host-y;
     out property <length> host-w: preview.host-w;
@@ -794,6 +1334,7 @@ export component RipperWindow inherits Window {
     callback export-pieces();
     callback export-character();
     callback combine-toggled(bool);
+    callback hide-covered-toggled(bool);
     callback look-toggled(bool);
     callback export-vrchat();
     callback export-unity();
@@ -811,6 +1352,19 @@ export component RipperWindow inherits Window {
     callback view-skeleton-toggled();
     callback view-reset();
     callback preview-weapons-toggled();
+    callback armor-toggled(int, bool);
+    callback armor-all(bool);
+    callback outfit-open(length, length);
+    callback outfit-helm-toggled(bool);
+    callback light-moved(int, int, bool);   // 0 turn, 1 height, 2 brightness, 3 ambient
+    callback light-reset();
+    callback moves-toggled(bool);
+    callback clip-picked(int);
+    callback bind-pose();
+    callback idle-pose();
+    callback play-toggled();
+    callback frame-moved(int, bool);
+    callback open-game11();
 
     function show-page(p: int) {
         if (root.page == 2) != (p == 2) { root.look-toggled(p == 2); }
@@ -893,6 +1447,7 @@ export component RipperWindow inherits Window {
                         PageTab { text: "Pieces"; active: root.page == 0; clicked => { root.show-page(0); } }
                         PageTab { text: "Composition"; active: root.page == 1; clicked => { root.show-page(1); } }
                         PageTab { text: root.look-dirty ? "Edit look \u{2022}" : "Edit look"; active: root.page == 2; clicked => { root.show-page(2); } }
+                        PageTab { text: "View"; active: root.page == 3; clicked => { root.show-page(3); } }
                         Rectangle { horizontal-stretch: 1; }
                         Text {
                             text: root.character-title;
@@ -928,7 +1483,131 @@ export component RipperWindow inherits Window {
                     cols: [{ title: "Part", width: 168px }, { title: "In the export", width: 104px }, { title: "Why", flex: 1 }];
                     fixed-sum: 272px;
                     rows: root.parts;
-                    empty-text: root.preview-busy ? "Composing\u{2026}" : "What the combined export uses, hides or drops shows here once the preview is composed";
+                    empty-text: root.preview-busy ? "Composing\u{2026}" : "What the one-file export keeps or leaves out shows here once the preview is composed";
+                }
+                if root.page == 3 : HorizontalLayout {
+                    vertical-stretch: 1;
+                    // Left: armor, light, Game 1:1.
+                    VerticalLayout {
+                        width: 280px;
+                        padding: 12px;
+                        spacing: 6px;
+                        Caption { height: 18px; text: "ARMOR"; }
+                        HorizontalLayout {
+                            alignment: start;
+                            for column[c] in [["Head", "Shoulders", "Chest", "Hands"], ["Legs", "Feet", "Back"]] : VerticalLayout {
+                                width: 124px;
+                                alignment: start;
+                                for name[i] in column : Check {
+                                    text: name;
+                                    checked: root.armor-on[c * 4 + i];
+                                    enabled: root.has-character;
+                                    toggled(on) => { root.armor-toggled(c * 4 + i, on); }
+                                }
+                            }
+                        }
+                        HorizontalLayout {
+                            spacing: 8px;
+                            alignment: start;
+                            ActionButton { text: "Show all"; enabled: root.has-character; clicked => { root.armor-all(true); } }
+                            ActionButton { text: "Hide all"; enabled: root.has-character; clicked => { root.armor-all(false); } }
+                        }
+                        Rectangle { height: 6px; }
+                        Caption { height: 18px; text: "OUTFIT (EXPORTED TOO)"; }
+                        ChoiceButton {
+                            text: root.outfit-name;
+                            placeholder: "None: the armor shows";
+                            enabled: root.has-character;
+                            tip: "Outfit worn over the armor";
+                            open(x, y) => { root.outfit-open(x, y); }
+                        }
+                        Check {
+                            text: "With its headgear";
+                            checked: root.outfit-helm;
+                            enabled: root.has-character && root.outfit-name != "";
+                            toggled(on) => { root.outfit-helm-toggled(on); }
+                        }
+                        Rectangle { height: 6px; }
+                        Caption { height: 18px; text: "LIGHT"; }
+                        // The values stay out of the row model: a model that changes makes its rows anew, mid-drag.
+                        for label[i] in ["Turn", "Height", "Brightness", "Ambient"] : HorizontalLayout {
+                            spacing: 8px;
+                            Text { width: 72px; text: label; color: Theme.muted; font-size: Theme.small; vertical-alignment: center; }
+                            Slider {
+                                horizontal-stretch: 1;
+                                value: i == 0 ? root.light-turn : i == 1 ? root.light-height : i == 2 ? root.light-bright : root.light-ambient;
+                                max: i == 0 ? 360 : i == 1 ? 100 : i == 2 ? 400 : 300;
+                                tip: label;
+                                moved(v, final) => { root.light-moved(i, v, final); }
+                            }
+                        }
+                        HorizontalLayout {
+                            alignment: start;
+                            ActionButton { text: "Reset light"; enabled: !root.light-default; clicked => { root.light-reset(); } }
+                        }
+                        Rectangle { vertical-stretch: 1; }
+                        ActionButton { text: "Show in Game 1:1"; enabled: root.has-character; clicked => { root.open-game11(); } }
+                        Text {
+                            text: "Builds this character in the Character Creation window, with the game's own shaders.";
+                            color: Theme.muted;
+                            font-size: Theme.small;
+                            wrap: word-wrap;
+                        }
+                    }
+                    VLine { }
+                    // Right: moves and pose.
+                    VerticalLayout {
+                        horizontal-stretch: 1;
+                        padding: 12px;
+                        spacing: 6px;
+                        Caption { height: 18px; text: "MOVES"; }
+                        // In a layout of its own: a Check is as wide as its text, and would hold the page to that.
+                        HorizontalLayout {
+                            alignment: start;
+                            Check {
+                                text: "Load the race's moves (slower)";
+                                checked: root.preview-moves;
+                                enabled: root.has-character;
+                                toggled(on) => { root.moves-toggled(on); }
+                            }
+                        }
+                        Table {
+                            vertical-stretch: 1;
+                            label: "Clips";
+                            cols: [{ title: "Clip", flex: 1 }, { title: "Length", width: 80px, right: true }];
+                            fixed-sum: 80px;
+                            rows: root.clips;
+                            current <=> root.clip-row;
+                            empty-text: root.preview-busy ? "Loading\u{2026}" : root.preview-moves ? "No clips" : "Turn on the moves to list the clips";
+                            activated(i, now) => { root.clip-picked(i); }
+                        }
+                        HorizontalLayout {
+                            spacing: 8px;
+                            alignment: start;
+                            ActionButton { text: "Bind pose"; enabled: root.has-model; clicked => { root.bind-pose(); } }
+                            ActionButton { text: "Idle"; enabled: root.has-model && !root.preview-busy; clicked => { root.idle-pose(); } }
+                            ActionButton { text: root.clip-playing ? "Pause" : "Play"; enabled: root.clip-row >= 0; clicked => { root.play-toggled(); } }
+                        }
+                        HorizontalLayout {
+                            spacing: 8px;
+                            Slider {
+                                horizontal-stretch: 1;
+                                value: root.frame;
+                                max: max(1, root.frame-count - 1);
+                                enabled: root.clip-row >= 0;
+                                tip: "Frame";
+                                moved(v, final) => { root.frame-moved(v, final); }
+                            }
+                            Text {
+                                width: 72px;
+                                text: root.clip-row >= 0 ? (root.frame + 1) + " / " + root.frame-count : "";
+                                color: Theme.muted;
+                                font-size: Theme.small;
+                                horizontal-alignment: right;
+                                vertical-alignment: center;
+                            }
+                        }
+                    }
                 }
                 if root.page == 2 : HorizontalLayout {
                     vertical-stretch: 1;
@@ -1029,8 +1708,19 @@ export component RipperWindow inherits Window {
                                     y: 8px + i * 30px;
                                     width: parent.width - 40px;
                                     height: 30px;
-                                    Text { width: 200px; text: s.name; color: Theme.text; font-size: Theme.body; vertical-alignment: center; overflow: elide; }
+                                    Text { x: 0px; width: 200px; text: s.name; color: Theme.text; font-size: Theme.body; vertical-alignment: center; overflow: elide; }
+                                    if s.note != "" : Text {
+                                        x: 208px;
+                                        width: parent.width - 208px;
+                                        text: s.note;
+                                        color: Theme.muted;
+                                        font-size: Theme.small;
+                                        vertical-alignment: center;
+                                        overflow: elide;
+                                    }
                                     Slider {
+                                        visible: s.note == "";
+                                        enabled: s.note == "";
                                         x: 208px;
                                         y: 4px;
                                         width: parent.width - 208px - 48px;
@@ -1039,6 +1729,7 @@ export component RipperWindow inherits Window {
                                         moved(v, final) => { root.face-slider-moved(i, v, final); }
                                     }
                                     Text {
+                                        visible: s.note == "";
                                         x: parent.width - 40px;
                                         width: 40px;
                                         text: s.value + "%";
@@ -1149,12 +1840,13 @@ export component RipperWindow inherits Window {
                                     Slider {
                                         horizontal-stretch: 1;
                                         value: root.glow;
-                                        enabled: root.has-character;
+                                        enabled: root.has-character && root.glow-note == "";
                                         tip: "Glow intensity";
                                         moved(v, final) => { root.glow-moved(v, final); }
                                     }
                                     Text { width: 36px; text: root.glow + "%"; color: Theme.muted; font-size: Theme.small; horizontal-alignment: right; vertical-alignment: center; }
                                 }
+                                if root.glow-note != "" : Text { text: root.glow-note; color: Theme.muted; font-size: Theme.small; wrap: word-wrap; }
                                 Rectangle { height: 8px; }
                                 Caption { height: 20px; text: "PHYSIQUE"; }
                                 ChoiceButton {
@@ -1189,10 +1881,10 @@ export component RipperWindow inherits Window {
             }
             Splitter {
                 drag-started => { root.preview-w-start = root.preview-w; }
-                dragged(d) => { root.preview-w = clamp(root.preview-w-start - d, 340px, max(340px, root.width - 720px)); }
+                dragged(d) => { root.preview-w = clamp(root.preview-w-start - d, 340px, max(340px, root.width - 740px)); }
             }
             preview := PreviewPane {
-                width: min(root.preview-w, max(340px, root.width - 720px));
+                width: min(root.preview-w, max(340px, root.width - 740px));
                 caption: "EXPORT PREVIEW";
                 mode: root.view-mode;
                 shader-ok: root.shader-ok;
@@ -1212,6 +1904,8 @@ export component RipperWindow inherits Window {
             }
         }
 
+        ExportStrip { jobs: root.export-jobs; cancel(id) => { root.export-cancel(id); } }
+
         // Actions and results.
         Rectangle {
             height: 44px;
@@ -1229,13 +1923,17 @@ export component RipperWindow inherits Window {
                         ActionButton { text: "Save manifest\u{2026}"; enabled: root.has-character; clicked => { root.save-manifest(); } }
                         ActionButton { text: "Export pieces\u{2026}"; enabled: root.has-character && !root.busy; clicked => { root.export-pieces(); } }
                         ActionButton { text: "Export character\u{2026}"; primary: true; enabled: root.has-character && !root.busy; clicked => { root.export-character(); } }
-                        Check { text: "Combine into one file"; checked: root.combine; toggled(on) => { root.combine-toggled(on); } }
+                        VerticalLayout {
+                            alignment: center;
+                            Check { height: 20px; text: "Combine into one file"; checked: root.combine; toggled(on) => { root.combine-toggled(on); } }
+                            Check { height: 20px; text: "Hide body under armor"; enabled: root.combine; checked: root.hide-covered; toggled(on) => { root.hide-covered-toggled(on); } }
+                        }
                         ActionButton { text: "Export for VRChat\u{2026}"; enabled: root.has-character && !root.busy; clicked => { root.export-vrchat(); } }
                         ActionButton { text: "Export to Unity\u{2026}"; enabled: root.has-character && !root.busy; clicked => { root.export-unity(); } }
                     }
                 }
                 Rectangle { width: 4px; }
-                StatusLine { horizontal-stretch: 1; text: root.status; busy: root.busy; }
+                StatusLine { horizontal-stretch: 1; text: root.status; busy: root.busy && root.export-jobs.length == 0; }
                 VerticalLayout {
                     alignment: center;
                     ActionButton { text: "Close"; clicked => { root.close-window(); } }
@@ -1346,6 +2044,454 @@ export component KeysWindow inherits Window {
                 VerticalLayout {
                     alignment: center;
                     ActionButton { text: "Close"; clicked => { root.close-window(); } }
+                }
+            }
+        }
+    }
+}
+
+// ------------------------------------------------------- Character Creation --
+
+// The Character Creation editor (castlemist/ui/char_creator.h): a playable race and its
+// 13 equipment slots on the left, the character in a 3D pane of its own with its clips
+// under it, and on the right the slot on show or the meshes.
+export struct SkinRow {
+    picture: image,
+    name: string,
+    detail: string,
+    dim: bool,         // the race cannot wear it
+    worn: bool,
+    head: bool,        // no skin: the line over a group
+}
+
+// The wardrobe's list: an icon, a name and a line under it. A click wears it.
+component SkinList inherits Rectangle {
+    in property <[SkinRow]> rows;
+    in property <string> empty-text;
+    callback picked(int);
+    property <length> row-h: 44px;
+
+    public function to-top() { list.content-y = 0; }
+
+    background: Theme.bg;
+    border-width: 1px;
+    border-color: Theme.hairline;
+    clip: true;
+    list := ListView {
+        x: 1px;
+        y: 1px;
+        width: parent.width - 2px;
+        height: parent.height - 2px;
+        vertical-scrollbar-policy: always-off;
+        horizontal-scrollbar-policy: always-off;
+        accessible-label: "Skins";
+        for row[i] in root.rows : Rectangle {
+            height: root.row-h;
+            background: row.head ? Theme.raised : row.worn ? Theme.selected : touch.has-hover ? Theme.hover : transparent;
+            accessible-role: list-item;
+            accessible-label: row.name + ", " + row.detail;
+            accessible-item-selected: row.worn;
+            accessible-item-index: i;
+            accessible-action-default => { touch.clicked(); }
+            touch := TouchArea { enabled: !row.head; clicked => { root.picked(i); } }
+            Rectangle {
+                visible: !row.head;
+                x: 6px;
+                y: 4px;
+                width: 36px;
+                height: 36px;
+                border-radius: Theme.radius;
+                background: Theme.raised;
+                clip: true;
+                Image {
+                    width: 100%;
+                    height: 100%;
+                    source: row.picture;
+                    image-fit: contain;
+                    opacity: row.dim ? 45% : 100%;
+                }
+            }
+            Text {
+                x: row.head ? 12px : 50px;
+                y: 4px;
+                width: parent.width - 62px;
+                height: 19px;
+                text: row.name;
+                color: row.dim ? Theme.muted : Theme.text;
+                font-size: Theme.body;
+                vertical-alignment: center;
+                overflow: elide;
+            }
+            Text {
+                x: row.head ? 12px : 50px;
+                y: 22px;
+                width: parent.width - 62px;
+                height: 17px;
+                text: row.detail;
+                color: Theme.muted;
+                font-size: Theme.small;
+                vertical-alignment: center;
+                overflow: elide;
+            }
+        }
+    }
+    Text {
+        visible: root.rows.length == 0;
+        x: 16px;
+        width: parent.width - 32px;
+        text: root.empty-text;
+        color: Theme.muted;
+        font-size: Theme.body;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+        wrap: word-wrap;
+    }
+    ScrollThumb {
+        x: parent.width - self.width - 1px;
+        height: parent.height;
+        content-y <=> list.content-y;
+        content-height: list.content-height;
+        visible-height: list.visible-height;
+    }
+}
+
+export component CharEditorWindow inherits Window {
+    title: "Character Creation";
+    preferred-width: 1360px;
+    preferred-height: 820px;
+    min-width: 1080px;
+    min-height: 620px;
+    background: Theme.bg;
+    default-font-family: Theme.font;
+    default-font-size: Theme.body;
+
+    // Character and clips
+    in property <string> race-name;
+    in property <bool> live;               // a character is built
+    in property <string> clip-name;
+    in property <bool> has-clip;
+    in property <bool> playing;
+    in property <int> frame;
+    in property <int> frame-count: 1;
+    in property <string> frame-text;
+    in property <int> speed: 100;          // percent, 0..400
+    // The 3D pane
+    in property <int> view-mode: 4;
+    in property <bool> view-grid;
+    in property <bool> view-skeleton;
+    in property <bool> grid-ok;
+    in property <bool> preview-busy;
+    in property <string> preview-note;
+    out property <length> host-x: preview.host-x;
+    out property <length> host-y: preview.host-y;
+    out property <length> host-w: preview.host-w;
+    out property <length> host-h: preview.host-h;
+    // Slots
+    in-out property <int> page: 2;         // 0 the slot, 1 the meshes, 2 the wardrobe
+    in property <[TableRow]> slots;
+    in-out property <int> slot: -1;
+    in property <string> slot-name;
+    in property <bool> socket-slot;        // main hand, off hand, shield, back
+    in property <string> kind-name;
+    in-out property <string> source;
+    in property <string> note;
+    in property <string> wield-name;
+    in property <string> socket-name;
+    in property <string> grip-name;
+    in property <bool> item-pose: true;
+    // Wardrobe
+    in property <[SkinRow]> skins;
+    in-out property <string> skin-filter;
+    in property <string> skins-note;       // a line over the list, "" for none
+    in property <bool> skins-need-names;   // with the button that gets them
+    in property <string> skins-empty;
+    in property <string> skins-count;
+    in property <bool> outfit-headgear;    // the Outfit slot, and the outfit worn has a hat or helm
+    in property <bool> outfit-headgear-on: true;
+    // Colours
+    in property <color> piece-swatch;
+    in property <bool> piece-set;
+    in property <color> skin-swatch;
+    in property <bool> skin-set;
+    // Base meshes
+    in property <[TableRow]> draws;
+    in-out property <int> draw: -1;
+    in property <string> status;
+
+    callback race-open(length, length);
+    callback build();
+    callback clip-open(length, length);
+    callback play-toggled();
+    callback frame-moved(int, bool);
+    callback speed-moved(int, bool);
+    callback view-mode-picked(int);
+    callback view-grid-toggled();
+    callback view-skeleton-toggled();
+    callback view-reset();
+    callback slot-picked(int);
+    callback kind-open(length, length);
+    callback source-edited(string);
+    callback apply();
+    callback step(int);
+    callback remove-piece();
+    callback skin-filter-edited(string);
+    callback skin-picked(int);
+    callback skins-get-names();
+    callback outfit-headgear-toggled(bool);
+    callback wield-open(length, length);
+    callback socket-open(length, length);
+    callback grip-open(length, length);
+    callback item-pose-toggled(bool);
+    callback piece-colour();
+    callback piece-reset();
+    callback skin-colour();
+    callback skin-reset();
+    callback draw-toggled(int);
+    callback show-all();
+    callback flip();
+    callback close-window();
+
+    VerticalLayout {
+        HorizontalLayout {
+            vertical-stretch: 1;
+            // Left: the character and its slots.
+            VerticalLayout {
+                width: 264px;
+                padding: 12px;
+                spacing: 6px;
+                Caption { height: 18px; text: "RACE"; }
+                HorizontalLayout {
+                    spacing: 8px;
+                    ChoiceButton {
+                        horizontal-stretch: 1;
+                        text: root.race-name;
+                        placeholder: "Choose a race";
+                        tip: "Race and gender";
+                        open(x, y) => { root.race-open(x, y); }
+                    }
+                    ActionButton { text: root.live ? "Rebuild" : "Build"; primary: !root.live; clicked => { root.build(); } }
+                }
+                Rectangle { height: 4px; }
+                Table {
+                    vertical-stretch: 1;
+                    label: "Slots";
+                    cols: [{ title: "Slot", width: 84px }, { title: "Model", flex: 1 }];
+                    fixed-sum: 84px;
+                    rows: root.slots;
+                    current <=> root.slot;
+                    empty-text: "Build a race first";
+                    activated(i, now) => { root.slot-picked(i); }
+                }
+                HorizontalLayout {
+                    spacing: 8px;
+                    alignment: start;
+                    Rectangle { width: 28px; height: 28px; border-radius: Theme.radius; border-width: 1px; border-color: Theme.hairline; background: root.skin-set ? root.skin-swatch : transparent; }
+                    ActionButton { text: "Skin tone..."; enabled: root.live; clicked => { root.skin-colour(); } }
+                    ActionButton { text: "Reset"; enabled: root.skin-set; clicked => { root.skin-reset(); } }
+                }
+            }
+            VLine { }
+            // Middle: the character, and its clip.
+            VerticalLayout {
+                horizontal-stretch: 1;
+                min-width: 400px;
+                preview := PreviewPane {
+                    vertical-stretch: 1;
+                    caption: "CHARACTER";
+                    mode: root.view-mode;
+                    shader-ok: true;
+                    game11-shown: true;
+                    grid: root.view-grid;
+                    grid-ok: root.grid-ok;
+                    skeleton: root.view-skeleton;
+                    has-skeleton: root.grid-ok;
+                    busy: root.preview-busy;
+                    note: root.preview-note;
+                    mode-picked(m) => { root.view-mode-picked(m); }
+                    grid-toggled => { root.view-grid-toggled(); }
+                    skeleton-toggled => { root.view-skeleton-toggled(); }
+                    reset => { root.view-reset(); }
+                }
+                HLine { }
+                VerticalLayout {
+                    padding: 10px;
+                    spacing: 6px;
+                    HorizontalLayout {
+                        spacing: 8px;
+                        ActionButton { text: root.playing ? "Pause" : "Play"; enabled: root.has-clip; clicked => { root.play-toggled(); } }
+                        ChoiceButton {
+                            horizontal-stretch: 1;
+                            text: root.clip-name;
+                            placeholder: "Pick a clip";
+                            enabled: root.live;
+                            tip: "Clip";
+                            open(x, y) => { root.clip-open(x, y); }
+                        }
+                        Text { text: "Speed"; color: Theme.muted; font-size: Theme.small; vertical-alignment: center; }
+                        VerticalLayout {
+                            alignment: center;
+                            width: 80px;
+                            Slider {
+                                value: root.speed;
+                                max: 400;
+                                enabled: root.live;
+                                tip: "Playback speed";
+                                moved(v, final) => { root.speed-moved(v, final); }
+                            }
+                        }
+                        Text { width: 34px; text: (root.speed / 100) + "x"; color: Theme.muted; font-size: Theme.small; vertical-alignment: center; }
+                    }
+                    HorizontalLayout {
+                        spacing: 8px;
+                        Slider {
+                            horizontal-stretch: 1;
+                            value: root.frame;
+                            max: max(1, root.frame-count - 1);
+                            enabled: root.has-clip;
+                            tip: "Frame";
+                            moved(v, final) => { root.frame-moved(v, final); }
+                        }
+                        Text {
+                            width: 150px;
+                            text: root.has-clip ? root.frame-text : "No clip";
+                            color: Theme.muted;
+                            font-size: Theme.small;
+                            horizontal-alignment: right;
+                            vertical-alignment: center;
+                        }
+                    }
+                }
+            }
+            VLine { }
+            // Right: the slot on show, or the meshes.
+            VerticalLayout {
+                width: 340px;
+                HorizontalLayout {
+                    alignment: start;
+                    padding-left: 8px;
+                    PageTab { text: "Wardrobe"; active: root.page == 2; clicked => { root.page = 2; } }
+                    PageTab { text: "Slot"; active: root.page == 0; clicked => { root.page = 0; } }
+                    PageTab { text: "Meshes"; active: root.page == 1; clicked => { root.page = 1; } }
+                }
+                HLine { }
+                if root.page == 0 : VerticalLayout {
+                    vertical-stretch: 1;
+                    padding: 12px;
+                    spacing: 6px;
+                    alignment: start;
+                    Caption { height: 18px; text: root.slot-name == "" ? "PICK A SLOT ON THE LEFT" : root.slot-name; }
+                    HorizontalLayout {
+                        spacing: 8px;
+                        ChoiceButton {
+                            width: 112px;
+                            text: root.kind-name;
+                            enabled: root.slot >= 0;
+                            tip: "What the source is";
+                            open(x, y) => { root.kind-open(x, y); }
+                        }
+                        TextField {
+                            horizontal-stretch: 1;
+                            text <=> root.source;
+                            placeholder: "An id or a chat link";
+                            edited(t) => { root.source-edited(t); }
+                        }
+                    }
+                    HorizontalLayout {
+                        spacing: 8px;
+                        alignment: start;
+                        ActionButton { text: "Apply"; primary: true; enabled: root.live && root.slot >= 0; clicked => { root.apply(); } }
+                        ActionButton { text: "<"; enabled: root.live && root.slot >= 0; clicked => { root.step(-1); } }
+                        ActionButton { text: ">"; enabled: root.live && root.slot >= 0; clicked => { root.step(1); } }
+                        ActionButton { text: "Remove"; enabled: root.live && root.slot >= 0; clicked => { root.remove-piece(); } }
+                    }
+                    Text { text: root.note; color: Theme.muted; font-size: Theme.small; wrap: word-wrap; }
+                    Rectangle { height: 4px; }
+                    Caption { height: 18px; text: "COLOUR (NOT EXPORTED)"; }
+                    HorizontalLayout {
+                        spacing: 8px;
+                        alignment: start;
+                        Rectangle { width: 28px; height: 28px; border-radius: Theme.radius; border-width: 1px; border-color: Theme.hairline; background: root.piece-set ? root.piece-swatch : transparent; }
+                        ActionButton { text: "Piece..."; enabled: root.live && root.slot >= 0; clicked => { root.piece-colour(); } }
+                        ActionButton { text: "Reset"; enabled: root.piece-set; clicked => { root.piece-reset(); } }
+                    }
+                    if root.socket-slot : VerticalLayout {
+                        spacing: 6px;
+                        padding-top: 4px;
+                        Caption { height: 18px; text: "HOW IT IS WORN"; }
+                        ChoiceButton { text: root.wield-name; tip: "Held or stowed"; open(x, y) => { root.wield-open(x, y); } }
+                        ChoiceButton { text: root.socket-name; placeholder: "Character bone: automatic"; tip: "Character bone"; open(x, y) => { root.socket-open(x, y); } }
+                        ChoiceButton { text: root.grip-name; placeholder: "Item bone: automatic"; tip: "Item bone"; open(x, y) => { root.grip-open(x, y); } }
+                        Check { text: "Use the item's own pose"; checked: root.item-pose; toggled(on) => { root.item-pose-toggled(on); } }
+                    }
+                }
+                if root.page == 2 : VerticalLayout {
+                    vertical-stretch: 1;
+                    padding: 12px;
+                    spacing: 8px;
+                    HorizontalLayout {
+                        spacing: 8px;
+                        Caption { horizontal-stretch: 1; height: 18px; text: root.slot-name == "" ? "PICK A SLOT ON THE LEFT" : root.slot-name; }
+                        Text { text: root.skins-count; color: Theme.muted; font-size: Theme.small; vertical-alignment: center; }
+                    }
+                    SearchBox {
+                        text <=> root.skin-filter;
+                        placeholder: "Search by name or number";
+                        edited(t) => { root.skin-filter-edited(t); }
+                    }
+                    if root.skins-note != "" : Text { text: root.skins-note; color: Theme.muted; font-size: Theme.small; wrap: word-wrap; }
+                    if root.skins-need-names : HorizontalLayout {
+                        alignment: start;
+                        ActionButton { text: "Download names"; clicked => { root.skins-get-names(); } }
+                    }
+                    if root.outfit-headgear : Check {
+                        text: "Show the outfit's headgear";
+                        checked: root.outfit-headgear-on;
+                        toggled(on) => { root.outfit-headgear-toggled(on); }
+                    }
+                    SkinList {
+                        vertical-stretch: 1;
+                        rows: root.skins;
+                        empty-text: root.skins-empty;
+                        picked(i) => { root.skin-picked(i); }
+                    }
+                }
+                if root.page == 1 : VerticalLayout {
+                    vertical-stretch: 1;
+                    padding: 12px;
+                    spacing: 6px;
+                    HorizontalLayout {
+                        spacing: 8px;
+                        alignment: start;
+                        ActionButton { text: "Show all"; enabled: root.live; clicked => { root.show-all(); } }
+                        ActionButton { text: "Flip upright"; enabled: root.live; clicked => { root.flip(); } }
+                    }
+                    Text { text: "Click a mesh to hide or show it in Game 1:1."; color: Theme.muted; font-size: Theme.small; wrap: word-wrap; }
+                    Table {
+                        vertical-stretch: 1;
+                        label: "Meshes";
+                        cols: [{ title: "Mesh", flex: 1 }, { title: "", width: 64px }];
+                        fixed-sum: 64px;
+                        rows: root.draws;
+                        current <=> root.draw;
+                        empty-text: "Nothing drawn";
+                        activated(i, now) => { if now { root.draw-toggled(i); } }
+                        opened(i) => { root.draw-toggled(i); }
+                    }
+                }
+            }
+        }
+        Rectangle {
+            height: 44px;
+            background: Theme.panel;
+            HLine { y: 0; }
+            HorizontalLayout {
+                padding-left: 12px;
+                padding-right: 12px;
+                spacing: 8px;
+                StatusLine { horizontal-stretch: 1; text: root.status; }
+                VerticalLayout {
+                    alignment: center;
+                    ActionButton { text: "Done"; clicked => { root.close-window(); } }
                 }
             }
         }

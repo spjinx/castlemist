@@ -60,6 +60,12 @@ std::string color_name(uint32_t color_id);
 void apply_look(AssemblyOptions& options, const character::CharacterLook& look, const std::string& race,
                 const std::string& gender);
 
+/// The colours a character starts with before any is chosen: the first of its race's skin, hair and
+/// eye palettes, but a medium skin for humans and norn (their first is almost white). Without them a view shades the raw paint, whose hair is a mid orange. Also right
+/// while the content map isn't loaded (the values are kept in look.cpp). @p read_map false while
+/// another thread is building it.
+void apply_first_colours(AssemblyOptions& options, const std::string& race, const std::string& gender, bool read_map = true);
+
 } // namespace castlemist::ripper
 
 #endif // CASTLEMIST_RIPPER_LOOK_H

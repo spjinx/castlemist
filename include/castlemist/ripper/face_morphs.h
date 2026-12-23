@@ -29,10 +29,22 @@ const std::vector<std::string>& face_slider_names();
 /// name); returns the number of meshes that received targets.
 size_t add_face_morphs(ModelPreview& model, const std::map<std::string, float>& values = {});
 
+/// The weight of each of `mesh`'s morphs, in order, under `values`: what add_face_morphs
+/// gives the slider keys as their default weights, so a preview posed with these (extract's
+/// shaped_vertices) shows what an export with the same values writes. Other keys keep theirs.
+std::vector<float> face_morph_weights(const ModelMeshCPU& mesh, const std::map<std::string, float>& values);
+
+/// How far each slider (face_slider_names order) moves a vertex the view draws, at the end
+/// that moves it most, in GW2 inches: 0 = nothing on this model (its face has no part on the
+/// bones the slider moves).
+std::vector<float> face_slider_reach(const ModelPreview& model);
+
 /// VRChat's face keys -- "Blink", "Blink_L", "Blink_R" and the visemes
 /// "vrc.v_aa" .. "vrc.v_th" -- from the same face rig (jaw opening, mouth
-/// corners, lips, eyelids), appended to the meshes they move. Approximate:
-/// the game has no visemes. Returns the number of meshes that received keys.
+/// corners, lips, eyelids), appended to the meshes they move. Approximate: the
+/// game has no visemes to take them from. Its files do hold blend shapes, but no
+/// name among them is a speech sound (docs/research/gw2-blend-shapes.md: 406
+/// models; face-shape choices, breaking props, gliders). Returns the number of meshes that received keys.
 size_t add_vrchat_face_keys(ModelPreview& model);
 const std::vector<std::string>& vrchat_face_key_names();
 

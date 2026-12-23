@@ -90,6 +90,10 @@ eg::UnityExportSummary export_unity_model(const ModelPreview& model, const eg::U
     eg::unity_add_texture_issues(s, r.missingTextures);
     if (s.ok) eg::unity_apply_commit(s, eg::commit_unity_export(t, claim));
     else eg::abandon_unity_export(t, claim);
+    // Humanoid or not, in one line; a note the commit set (a path too long) comes first.
+    if (s.ok && !r.humanoidNote.empty()) s.note = s.note.empty() ? r.humanoidNote : s.note + "\n" + r.humanoidNote;
+    // Which animations went in, when not all of a big set did.
+    if (s.ok && !r.clipNote.empty()) s.note = s.note.empty() ? r.clipNote : s.note + "\n" + r.clipNote;
     if (detail) *detail = std::move(r);
     return s;
 }

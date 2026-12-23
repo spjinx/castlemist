@@ -31,6 +31,8 @@ struct ContentMapRef {
     uint32_t data_id = 0;       ///< +40: the API map id
     uint32_t map_file_id = 0;   ///< 0 when the reference did not resolve
     std::string codename;       ///< UTF-8; "" when none
+    uint32_t type = 0xff;       ///< +44: the map type, as the mMet list has it; 0xff when absent
+    uint32_t name_text = 0;     ///< +360: the text id of the map's name (map_names.h); 0 when none
 };
 
 /// The map file of 2026-12 that stands in for maps without one of their own: a

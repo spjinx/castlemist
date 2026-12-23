@@ -36,10 +36,12 @@
 #include "castlemist/extract/entry_extractor.h"
 #include "castlemist/format/chat_link.h"
 #include "castlemist/format/content_map.h"
+#include "castlemist/format/map_names.h"
 #include "castlemist/media/audio_player.h"
 #include "castlemist/media/video_player.h"
 #include "castlemist/render/d3d_renderer.h"
 #include "castlemist/render/model_renderer.h"
+#include "castlemist/ripper/animator.h"
 #include "castlemist/ripper/armor_preview.h"
 #include "castlemist/format/struct_template.h"
 #include "castlemist/native/BinaryParser.h"
@@ -50,6 +52,7 @@
 #include "castlemist/ui/splitter.h"
 #include "castlemist/ui/struct_tree.h"
 #include "castlemist/ui/texture_panel.h"
+#include "video_subtitles.h"
 
 namespace castlemist::exportgltf::sky {
 struct SkyInputs;
@@ -58,7 +61,11 @@ struct GroundOptions;
 
 namespace castlemist::ui {
 
-namespace shell { enum class WebDoc : int; }
+namespace shell {
+enum class WebDoc : int;
+/// Hands the user's part choices to "Game 1:1", which forgets them when it loads the model.
+void carry_parts_to_game_view();
+}
 
 constexpr wchar_t kMainClassName[] = L"Gw2BrowserMain";
 constexpr wchar_t kPreviewClassName[] = L"Gw2PreviewSurface";
@@ -157,6 +164,8 @@ constexpr UINT_PTR ID_TOOLS_NPC_CATALOGUE = 1023;  // NPC catalogue window
 constexpr UINT_PTR ID_TOOLS_DATA_STATUS = 1021;    // Data status window: is every export input current?
 constexpr UINT_PTR ID_TOOLS_MAP_WINDOW = 1022;     // Map Window: fly/walk one map (ui/map_window.cpp)
 constexpr UINT_PTR ID_TOOLS_SETUP = 1024;          // Set up castlemist: the guided first-run setup (ui/setup_wizard.cpp)
+constexpr UINT_PTR ID_TOOLS_ARMOR_SETS = 1026;       // Armor sets window (castlemist/ui/shell_armor.h)
+constexpr UINT_PTR ID_TOOLS_CHARACTER_EDITOR = 1025; // Character Creation: dress and pose a race on Game 1:1 (ui/char_editor.cpp)
 constexpr UINT_PTR ID_VIEW_TEXTURE_GALLERY = 2240; // Texture Gallery: thumbnails of every image entry (ui/texture_gallery.cpp)
 constexpr UINT_PTR ID_VIEW_PARTICLE_BROWSER = 2241; // Particle Browser: every effect model / object, run by fxsim (ui/particle_browser.cpp)
 constexpr UINT_PTR ID_FILE_EXPORT_GLTF_MODEL = 1016; // Export glTF... (single model, plain decoded textures)
@@ -166,6 +175,7 @@ constexpr UINT_PTR ID_FILE_EXPORT_VRCHAT_MODEL = 2185;     // Export for VRChat 
 constexpr UINT_PTR ID_FILE_EXPORT_SKYBOX_MAP = 2186;       // Export Skybox (Map)... (folder: sky.json, <mode>/baked, <mode>/skybox)
 constexpr UINT_PTR ID_FILE_EXPORT_UNITY = 2187;            // Export to Unity project... (model or map, unity_export.h)
 constexpr UINT_PTR ID_FILE_UNITY_PROJECT = 2188;           // Choose Unity project...
+constexpr UINT_PTR ID_FILE_EXPORT_MAP_SOUNDS = 2189;       // checked item: map exports include prop and weather sounds
 // Chat-link decoder popup controls.
 constexpr int ID_CL_INPUT = 2070;
 constexpr UINT_PTR ID_CL_DECODE = 2071;
@@ -212,6 +222,7 @@ constexpr UINT_PTR ID_CH_SAVE_LOOK = 2176;
 constexpr UINT_PTR ID_CH_EDIT_LOOK = 2177;  // opens the Look dialog
 constexpr UINT_PTR ID_CH_VRCHAT = 2178;     // Export for VRChat...
 constexpr UINT_PTR ID_CH_UNITY = 2179;      // Export to Unity...
+constexpr UINT_PTR ID_CH_HIDE_COVERED = 2198;  // "Hide body under armor" checkbox (one-file export)
 constexpr int ID_LISTVIEW = 2001;
 constexpr int ID_HEX_BEFORE = 2002;
 constexpr int ID_HEX_AFTER = 2003;
@@ -325,6 +336,8 @@ constexpr UINT_PTR ID_BAKESEL_ALL = 2140;     // "Select All" button
 constexpr UINT_PTR ID_BAKESEL_NONE = 2141;    // "Select None" button
 constexpr UINT_PTR ID_BAKESEL_OK = 2142;      // "Bake Selected" button
 constexpr UINT_PTR ID_BAKESEL_CANCEL = 2143;  // cancels the export entirely
+constexpr UINT_PTR ID_BAKESEL_LIGHT_NONE = 2144;  // "None (for game engines)"
+constexpr UINT_PTR ID_BAKESEL_LIGHT_GAME = 2145;  // "As in Game 1:1"
 constexpr UINT_PTR ID_TEX_FULLRES = 2055;
 constexpr UINT_PTR ID_ARMOR_DYES = 2195;    // "Dyes": the armor dye channels window
 constexpr UINT_PTR ID_MATERIALS = 2196;     // "Materials": the game-shader material editor
@@ -344,6 +357,11 @@ constexpr UINT_PTR ID_TEX_REDUCED = 2064;
 constexpr UINT_PTR ID_LOD_SIDE_BY_SIDE = 2242;  // single model: every LOD level in a row
 constexpr UINT_PTR ID_ANIM_SEEK = 2243;         // model view: animation scrub trackbar (permille of the clip)
 constexpr UINT_PTR ID_COLOR_BY = 2245;          // model view: the "Colour by" debug view list
+constexpr UINT_PTR ID_ALPHA_CUTOFF = 2246;      // model view: the Shader view's alpha cutoff trackbar
+constexpr UINT_PTR ID_ALPHA_CUTOFF_RESET = 2247;   // model view: every material's own cutoff again
+constexpr UINT_PTR ID_RIG_TURN = 2290;         // model view: the game light's turn trackbar, degrees + 180
+constexpr UINT_PTR ID_RIG_HEIGHT = 2291;       // model view: its height trackbar, degrees + 90
+constexpr UINT_PTR ID_RIG_RESET = 2292;        // model view: the game's own light again
 constexpr UINT_PTR ID_PIMG_FULL_ATLAS = 2244;   // image view: "Full atlas" for a PIMG atlas preview
 constexpr UINT_PTR ID_EFFECTS_TOGGLE = 2065;
 constexpr UINT_PTR ID_LIGHT_SLIDER = 2081;   // model light intensity trackbar
@@ -507,6 +525,14 @@ constexpr UINT WM_APP_SETUP_TPL_DONE = WM_APP + 29;
 /// asset_ages_ui.cpp's worker -> main window: release dating for the open index is built
 /// (or failed). lparam = heap AssetAgesResult*, owned by the handler (drained on close).
 constexpr UINT WM_APP_ASSET_AGES_DONE = WM_APP + 32;
+/// The Structure tab's reader -> main window: an entry is read (or could not be).
+/// lparam = heap StructRead*, owned by the handler (detail/struct_reader.h).
+constexpr UINT WM_APP_STRUCT_READ = WM_APP + 33;
+/// video_ui.cpp's worker -> main window: the search for a movie's subtitles ended.
+/// lparam = heap VideoSubtitlesResult*, owned by the handler.
+constexpr UINT WM_APP_VIDEO_SUBS_DONE = WM_APP + 34;
+/// shell_map_names.cpp: the worker read the maps' names (on_map_names_done takes them).
+constexpr UINT WM_APP_MAP_NAMES_DONE = WM_APP + 35;
 
 enum class MiddleTab { Compressed = 0, Decompressed = 1, Structure = 2, Preview = 3 };
 
@@ -685,6 +711,7 @@ struct AppState {
     HWND hwnd_list = nullptr;
     HWND hwnd_tab = nullptr;
     HWND hwnd_preview = nullptr;      // image D3D surface (gw2gfx)
+    bool anim_timer_on = false;       // TIMER_ANIM runs (sync_anim_timer)
     HWND hwnd_model = nullptr;        // model D3D surface (gw2m3d)
     HWND hwnd_text_preview = nullptr; // text read-only edit
     HWND hwnd_strs_list = nullptr;    // strs string table as a sortable report table
@@ -777,11 +804,16 @@ struct AppState {
     HWND hwnd_light_angle = nullptr;   // headlight angle trackbar (behind-cam .. grazing)
     HWND hwnd_light_follow = nullptr;  // "Follow cam" headlight toggle
     HWND hwnd_light_gw2rig = nullptr;  // "GW2 rig" -- game's own preview lighting
+    HWND hwnd_rig_turn = nullptr;      // Game 1:1 and Shader: the game light's turn, 0..360 for -180..180
+    HWND hwnd_rig_height = nullptr;    // and its height, 0..180 for -90..90
+    HWND hwnd_rig_reset = nullptr;     // the game's own light again
     HWND hwnd_submesh_combo = nullptr; // LOD/texture target: "All submeshes" + each submesh
     HWND hwnd_lod_combo = nullptr;     // LOD level selector
     HWND hwnd_tex_reduced = nullptr;   // reduced (half-res) texture toggle
     HWND hwnd_lod_side = nullptr;      // "Side by side": every LOD level in a row
-    HWND hwnd_color_by = nullptr;      // "Colour by" debug view: off / submesh / material / UV island
+    HWND hwnd_color_by = nullptr;      // "Colour by" debug view (render::ColorBy, in its order)
+    HWND hwnd_alpha_cutoff = nullptr;        // Shader view: alpha cutoff trackbar, 0..100 for 0..1
+    HWND hwnd_alpha_cutoff_reset = nullptr;  // each material's own cutoff again
     HWND hwnd_tooltip = nullptr;       // hover help for the main window's buttons (add_tooltip)
     HWND hwnd_uv_map_btn = nullptr;    // opens the UV map viewer popup
     HWND hwnd_audio_play = nullptr;
@@ -806,15 +838,8 @@ struct AppState {
     HWND hwnd_video_track = nullptr;  // audio-track combo (only for multi-track Binks)
     HWND hwnd_video_subs = nullptr;   // "Subs" toggle
     HWND hwnd_video_subtitle = nullptr; // overlay label across the bottom of the video
-    // Dialogue pulled from the CINP cinematic that drives the current movie.
-    std::vector<SubtitleLine> video_subs;
-    bool     video_subs_searched = false; // the CINP scan already ran for this entry
-    uint32_t video_subs_cinp = 0;         // CINP baseId the lines came from (0 = none)
-    // Off until asked for: turning it on triggers the CINP scan, which costs a
-    // couple of seconds, so it must be an explicit choice rather than a tax on
-    // every video preview.
-    bool     video_subs_on = false;
-    int      video_sub_shown = -1;        // index of the line currently on screen
+    VideoSubtitles video_subs;          // the movie's lines, the switch and the search behind them
+    std::wstring video_sub_shown;       // the line on screen now
     HWND     hwnd_video_clip = nullptr;   // CINP: which referenced movie is playing
     // A CINP entry's own bytes are the script; the movie it plays is a separate
     // dat entry, loaded here and kept alive for as long as gw2vid reads it.
@@ -876,6 +901,13 @@ struct AppState {
     /// Set when the current entry has been handed to the bgfx view, so the
     /// surface is not reloaded on every repaint.
     bool bgfx_model_loaded = false;
+    /// The baseId of the model an animation file or graph plays on, while the entry on show is
+    /// one: what "Game 1:1" loads then, with the clips on show. 0: the entry itself.
+    uint32_t anim_host_base = 0;
+    /// Why "Game 1:1" could not load the model on show (set_model's error); empty: it did, or
+    /// has not tried.
+    std::string game_view_error;
+    std::wstring game_view_note;   ///< what the greyed-out button says (game_view_reason)
 
     // Model orbit-drag state (mirrors the image drag state above).
     bool model_dragging = false;
@@ -939,6 +971,33 @@ struct LodControlState {
     bool combo = true;
     bool sideBySide = true;
 };
+/// What the cutoff slider says beside it: its value, or why it is greyed out. @p shader_view:
+/// the Shader mode is on screen; @p value: the cutoff shown; @p own: it is the material's.
+inline std::wstring cutoff_note(bool shader_view, castlemist::render::CutoffState state, float value, bool own) {
+    using S = castlemist::render::CutoffState;
+    if (!shader_view) return L"Shader view only";
+    if (state == S::NoShaders) return L"No game shader to change";
+    if (state == S::NoCutout) return L"Nothing here uses cutout";
+    if (state == S::Fixed) return L"This cutout can't be moved";
+    wchar_t b[32];
+    swprintf(b, 32, own ? L"%.2f (own)" : L"%.2f", value);
+    return b;
+}
+
+/// Why "Game 1:1" cannot show the model on show, in plain words; empty when it can.
+/// @p has_mesh the model draws something, @p in_archive it is one file of the open archive
+/// (that view reads the game's own bytes), @p load_error set_model's error once it tried.
+inline std::wstring game_view_reason(bool has_mesh, bool in_archive, const std::string& load_error) {
+    const auto has = [&](const char* s) { return load_error.find(s) != std::string::npos; };
+    if (!has_mesh || has("no geosets")) return L"No Game 1:1: this file has no mesh to draw.";
+    if (!in_archive) return L"No Game 1:1: this model is not one file of the open archive.";
+    if (load_error.empty()) return {};
+    if (has("no drawable geosets")) return L"No Game 1:1: none of this model's game shaders could be used.";
+    if (has("uniform")) return L"No Game 1:1: this model is too big for this view.";
+    if (has("bgfx")) return L"No Game 1:1: this view could not start on this PC.";
+    return L"No Game 1:1: this model did not load there.";
+}
+
 inline LodControlState lod_control_state(bool gameView, bool sideBySide, bool rowUseful = true) {
     LodControlState st;
     st.sideBySide = !gameView && (rowUseful || sideBySide);
@@ -1048,9 +1107,20 @@ void rotate_90();
 void fit_view();
 void set_model_mode(castlemist::render::RenderMode mode);
 void reset_model_view();
+/// The main model view's home view (render::home_view) at its window's shape: after each model it loads.
+void home_main_view();
 /// Runs the model pane's ~60 fps repaint timer exactly while something on it moves:
 /// playback, cloth, enabled effects, or a Shader-mode material scrolling its UVs.
 /// Call after any of those changes (model load, mode switch, the toggles).
+bool view_moves_by_itself();
+/// @name The sounds of the clip on show (src/ui/model_sounds.cpp)
+/// @{
+void follow_model_sounds();           ///< plays what the playhead passed; does nothing while off
+bool model_sounds_need_the_clock();   ///< a clip that only makes sounds: it must keep running
+void stop_model_sounds();
+/// @}
+/// Starts or stops the 16 ms repaint timer as view_moves_by_itself() says. Every paint of a 3D
+/// surface asks again, so whatever changes the picture only has to repaint it once.
 void sync_anim_timer();
 /// Puts the animation scrub bar and its readout on the visible surface's playhead (at 0 when
 /// @p reset), enabled only while a clip is selected. Leaves the thumb alone while it is dragged.
@@ -1069,6 +1139,15 @@ void refresh_lod_controls();
 /// Enables the LOD combo and "Side by side" per lod_control_state for the surface and
 /// toggle as they are now (layout_children, the toggle, refresh_lod_controls).
 void update_lod_control_state();
+/// Greys out "Game 1:1" with its reason (game_view_reason) for a model it cannot show, and goes
+/// back to the display mode under it when that view is up. Run for each entry put on show.
+void update_game_view_state();
+/// Sets the cutoff slider to the value in use and greys it out where it does nothing.
+void update_cutoff_state();
+/// The light controls: each is on only in a view where it does something.
+void update_light_state();
+/// Gives both model views the light turn and height of their trackbars.
+void apply_rig_turn();
 /// Fills the Submesh combo for a freshly loaded model: each submesh by its label
 /// (detail/submesh_names.h, decoded here once per load) and the renderer's label.
 void populate_lod_controls();
@@ -1101,7 +1180,15 @@ void stop_video_stream();
 void stop_video();
 void populate_video_tracks();
 void populate_video_clips();
-void search_video_subtitles(uint32_t mft_index);
+/// Looks for the open movie's subtitles in the background (again, when the index or the
+/// string keys have changed); does nothing with no movie open.
+void request_video_subtitles();
+/// WM_APP_VIDEO_SUBS_DONE: takes the result, or drops it when another movie is open since.
+void on_video_subtitles_done(LPARAM lparam);
+struct VideoSubtitlesResult {
+    uint64_t generation = 0;
+    castlemist::extract::MovieSubtitles found;
+};
 std::wstring start_video(const ExtractedEntry& e);
 std::wstring cinematic_info_text(const ExtractedEntry& e, const std::wstring& error);
 std::wstring start_cinp_video(int index);
@@ -1123,6 +1210,16 @@ void content_sort_click(int list, HWND lv, int col);
 // ---- preview.cpp -- turning an ExtractedEntry into the visible preview surface
 void update_preview_texture();
 void populate_struct_tree();
+/// Empties the Structure tab and drops a read that is still running: the entry it
+/// was for is no longer open.
+void clear_struct_tree();
+/// The main window is going: no more reads for the Structure tab, and a result still queued is freed.
+void stop_struct_reads();
+/// Before static teardown: true when neither an entry nor its structure is still being read.
+bool finish_entry_reads(int ms);
+struct StructRead;
+/// Shows a finished read in the Structure tab, unless it is no longer the one asked for.
+void apply_struct_read(std::unique_ptr<StructRead> read);
 // Runs populate_struct_tree() only if the Structure tab is the one currently
 // showing and its content is stale (g_app->struct_tree_dirty); a no-op
 // otherwise, cheap enough to call from relayout()/TCN_SELCHANGE on every tab
@@ -1170,6 +1267,9 @@ void do_export(HWND hwnd, bool export_compressed);
 void do_export_gltf_model(HWND hwnd);
 void do_export_gltf_model_atlas(HWND hwnd);
 void do_export_world_map(HWND hwnd);
+/// @brief The File menu's "Prop and weather sounds" choice for map exports (on unless turned off; kept per user).
+bool map_export_sounds();
+void set_map_export_sounds(bool on);
 /// Export to Unity project... on a map (unity_export.h): the world export into the project.
 void do_export_unity_world(HWND hwnd);
 void on_gltf_export_done(HWND hwnd);
@@ -1180,7 +1280,11 @@ void cancel_world_export();
 /// Waits up to @p ms, or through the marker update for a Unity world. True when none runs.
 bool wait_world_export(int ms);
 void do_export_vrchat_model(HWND hwnd);
-void on_vrchat_model_done(HWND hwnd, LPARAM lparam);
+/// For a model with more than ripper::kManyClips animation clips, asks "all of them?"
+/// (no = only the basic ones) and calls @p go with the answer, or not at all when the question
+/// is closed; with fewer, calls @p go at once with the default (all). In the shell @p go runs later, from the message loop.
+void ask_model_clips(HWND owner, const ModelPreview& model, std::function<void(castlemist::ripper::ClipPick)> go);
+void on_vrchat_model_done(HWND hwnd, bool cancelled, LPARAM lparam);
 void do_export_skybox_map(HWND hwnd);
 void on_skybox_export_done(HWND hwnd, LPARAM lparam);
 bool skybox_export_running();
@@ -1246,6 +1350,11 @@ void open_chat_link_decoder(HWND owner);
 
 // ---- npc_dialog.cpp -- the NPC catalogue window (Tools menu)
 void open_npc_catalogue(HWND owner);
+/// Tools > Armor sets (window_proc.cpp): the shell's window. It has no classic dialog.
+void open_armor_sets(HWND owner);
+/// Tools > Character Creation (window_proc.cpp): the shell's editor window, with a 3D
+/// pane of its own.
+bool open_character_editor(HWND owner);   // false: it said why it did not open
 /// Debug (GW2_NPCTEST): shows NPC @p npcId's body (its model file, or its race
 /// body dressed from its first look) in the viewer, from the cached catalogue.
 /// False when it has none or the cache is missing.
@@ -1333,7 +1442,7 @@ void on_main_cmap_done(HWND hwnd);
 void on_names_progress(size_t done, size_t total);
 void on_names_bulk_done(bool ok, size_t total);
 /// Base ids of every entry used by a content object whose cached name contains
-/// `key` (name_query_key form). `named_total`: how many names are cached.
+/// `key` (name_query_key form), or whose Name cell shows a content folder that does. `named_total`: how many names are cached.
 std::vector<uint32_t> base_ids_matching_name(const std::wstring& key, size_t* named_total);
 /// Re-show the current entry's info panel (e.g. once names or the map arrive).
 void refresh_entry_info();
@@ -1343,6 +1452,30 @@ void request_entry_info_refresh();
 /// Loads the content map's disk cache and content_names.tsv for the archive just bound,
 /// so the list's first paint does not (name_for_files would, inside LVN_GETDISPINFO).
 void warm_name_caches();
+/// The archive's own map names take the place of the API's in the name cache (in memory):
+/// the names search, the info panel and the guesses then use them, and none is fetched.
+void adopt_map_names(const castlemist::format::MapNames& names);
+
+// ---- shell_map_names.cpp -- the maps' names, read from the archive (castlemist/ui/shell_map_names.h)
+/// Another archive is bound: its names from map_names.tsv, or none.
+void load_map_names_cache();
+/// Reads them from the archive on a worker, once per archive, when they are not here.
+void read_map_names();
+/// WM_APP_MAP_NAMES_DONE.
+void on_map_names_done();
+/// App exit: asks the worker to stop after the current file.
+void stop_map_names();
+/// Whether names are on their way.
+bool map_names_reading();
+/// Starts a read if one is needed. The function it gives is for a worker thread: it waits
+/// for that read and returns the names (never null; empty when they did not read).
+std::function<std::shared_ptr<const castlemist::format::MapNames>()> map_names_waiter();
+/// The worker's thread runs (any thread).
+bool map_names_worker_running();
+/// The developers' name of the map file at @p base_id when the game has none for it, or null.
+const std::wstring* map_codename_for_row(uint32_t base_id);
+/// The info panel's section on the maps that use this map file, or "".
+std::wstring map_names_text_for(uint32_t mft_index);
 
 // ---- name_guesses.cpp -- guessed names for models the API cannot name (session only)
 /// The main list's mft::GuessProvider: the guess for a row the index says is a model.
@@ -1459,6 +1592,7 @@ void on_data_status_done(LPARAM lparam);
 void update_data_badge();
 COLORREF data_badge_colour();
 std::wstring data_status_summary();
+std::wstring data_status_summary(const std::vector<DataRow>& rows);
 /// One line naming every stale input, for dialogs that export; empty when none.
 std::wstring data_status_export_warning(const std::vector<DataRow>& rows);
 /// Record that `key` ("content_map", "content_names") was just built from the
@@ -1538,6 +1672,7 @@ void uv_map_notify_changed(); // no-op unless the popup is open
 struct BakeSelectResult {
     bool proceed = false;           ///< false = Cancel / closed -- abort the export entirely.
     std::set<uint32_t> selected;    ///< ModelMaterialCPU::index values to bake; the rest export plain.
+    bool gameLight = false;         ///< Bake the light of the Game 1:1 view in, not the plain colour.
 };
 BakeSelectResult show_bake_select_dialog(HWND owner, const ModelPreview& model);
 /// The same question in the browser shell's own popup: returns at once, and

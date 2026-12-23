@@ -1,7 +1,7 @@
 {
   "name": "com.castlemist.unity",
   "displayName": "Castlemist",
-  "version": "0.6.1",
+  "version": "0.6.2",
   "unity": "2022.3",
   "description": "Brings Castlemist exports (Guild Wars 2 models, maps and NPCs) into Unity: importers, GW2 shaders and the Castlemist > Start Here window.",
   "dependencies": {
@@ -15,5 +15,5 @@
   "license": "MIT",
   "documentationUrl": "https://spjinx.github.io/castlemist/unity/setup/",
   "changelogUrl": "https://spjinx.github.io/castlemist/release-notes/",
-  "url": "https://github.com/spjinx/castlemist/releases/download/v0.6.1/com.castlemist.unity-0.6.1.zip"
+  "url": "https://github.com/spjinx/castlemist/releases/download/v0.6.2/com.castlemist.unity-0.6.2.zip"
 }

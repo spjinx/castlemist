@@ -165,6 +165,18 @@ std::shared_ptr<const ShaderRecipe> build_shader_recipe(const castlemist::model:
                                                         const std::vector<std::string>& boundConstants,
                                                         uint64_t renderState, uint32_t passFlags, bool blendedEffect);
 
+/// True when a pixel shader (a bgfx blob, as AmatShader::dxbc holds it) multiplies a texture
+/// sample by an input (the vertex colour) and then adds the result to itself (into the same
+/// register or another): it writes 2 x texture x colour, as the particle shaders of AMAT 19255
+/// and 1861600 do. Only this pattern counts;
+/// anything else, or a blob that does not decode, is false. Never throws.
+bool shader_doubles_texture_times_colour(const std::vector<uint8_t>& psBlob);
+
+/// True when the pixel shader draws the colour of the scene behind the surface (AMAT texture
+/// role 36, the copy refracting glass and heat haze read): one of its r, g, b reaches the
+/// output colour. Reading that texture only for a discard or the alpha does not count.
+bool samples_scene(const ShaderRecipe& r);
+
 /// The materials.json `shaderFacts` v1 object for a recipe (docs/research/gw2-shader-facts.md).
 /// Not written by the exporter in this package.
 nlohmann::json shader_facts_json(const ShaderRecipe& r);

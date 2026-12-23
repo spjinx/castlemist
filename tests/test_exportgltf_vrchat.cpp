@@ -10,6 +10,7 @@
 #include "castlemist/exportgltf/vrchat_export.h"
 #include "castlemist/exportgltf/vrchat_maps.h"
 #include "castlemist/native/granny_anim.hpp"
+#include "castlemist/extract/material_tint.h"
 #include "castlemist/extract/model_types.h"
 #include "castlemist/extract/shader_recipe.h"
 
@@ -1667,6 +1668,98 @@ CM_TEST(vrchat, gltf_effects_only_model) {
 
     model.clouds.clear();  // nothing at all to export: still refused
     CHECK_FALSE(export_model_gltf(model, (dir / "none.glb").string()).ok);
+}
+
+// A material's one constant reaches the glTF's baseColorFactor as the colour or the fade its name
+// and its shader make it (extract/material_tint.h).
+CM_TEST(vrchat, gltf_base_colour_from_a_lone_constant) {
+    using castlemist::extract::lone_constant_tint;
+    using castlemist::extract::ShaderRecipe;
+    auto read = [](const char* name, std::vector<std::string> feeds) {
+        auto r = std::make_shared<ShaderRecipe>();
+        r->decoded = true;
+        castlemist::extract::RecipeUniform u;
+        u.name = name;
+        u.stage = 1;
+        u.kind = "fade";   // as the recipe lists fadedif, and not bound
+        u.feeds = std::move(feeds);
+        r->uniforms.push_back(u);
+        return r;
+    };
+    const std::shared_ptr<ShaderRecipe> none;
+    struct Case { const char* name; std::array<float, 4> v; std::shared_ptr<ShaderRecipe> recipe; bool effect; std::array<double, 4> want; };
+    const Case cases[] = {
+        {"difcol", {0.2f, 0.4f, 0.6f, 0.0f}, none, false, {0.2, 0.4, 0.6, 1}},
+        {"dcolor", {0.0f, 0.63f, 1.0f, 1.0f}, none, false, {0, 0.63, 1, 1}},
+        {"modxcol", {0.5f, 0.5f, 0.5f, 0.0f}, none, true, {0.5, 0.5, 0.5, 1}},
+        {"watcol", {0.3f, 0.7f, 0.4f, 0.1f}, none, true, {0.3, 0.7, 0.4, 0.1}},
+        {"ghotint", {0, 0, 0, 0}, none, true, {0, 0, 0, 0}},
+        {"ghotint", {0.5f, 1, 1, 0}, none, true, {0.5, 1, 1, 1}},   // its w is no opacity (AMAT 16068)
+        {"speccp", {0.5f, 0.5f, 0.5f, 32}, none, false, {1, 1, 1, 1}},
+        {"opacity", {0, 0, 0, 0}, none, false, {1, 1, 1, 0}},   // AMAT 1465535, no shader read
+        {"diffade", {9, 0, 0, 0}, none, true, {1, 1, 1, 1}},
+        {"fadedif", {0.5f, 0.5f, 0.5f, 0.5f}, read("fadedif", {"discard", "opacity"}), true, {1, 1, 1, 0.5}},
+        {"fadedif", {0.5f, 0, 0, 0}, read("fadedif", {"emission"}), true, {0.5, 0.5, 0.5, 1}},
+        {"fadedif", {0, 0, 0, 0}, read("fadedif", {"emission"}), true, {0, 0, 0, 0}},
+        {"diffade", {0.2f, 0, 0, 0}, read("diffade", {"emission", "opacity"}), true, {1, 1, 1, 0.2}},
+        {"diffade", {0.2f, 0, 0, 0}, read("other", {"opacity"}), true, {1, 1, 1, 1}},      // not used
+        {"diffade", {0.2f, 0, 0, 0}, read("diffade", {"emission"}), false, {1, 1, 1, 1}},  // a solid
+    };
+    ModelPreview model = glow_quad();
+    const ModelMaterialCPU base = model.materials[0];
+    model.materials.clear();
+    for (const Case& c : cases) {
+        ModelMaterialCPU m = base;
+        m.index = static_cast<uint32_t>(model.materials.size());
+        const auto t = lone_constant_tint(c.name, c.v.data(), c.recipe.get(), c.effect);
+        std::copy_n(t.begin(), 4, m.tint);
+        model.materials.push_back(std::move(m));
+    }
+    fs::path dir = fresh_dir("lone_constant");
+    fs::create_directories(dir);
+    CHECK(export_model_gltf(model, (dir / "a.glb").string()).ok);
+    const json g = glb_json(dir / "a.glb");
+    CHECK_EQ(g["materials"].size(), std::size(cases));
+    for (size_t i = 0; i < std::size(cases); ++i)
+        for (size_t k = 0; k < 4; ++k)
+            CHECK_NEAR(g["materials"][i]["pbrMetallicRoughness"]["baseColorFactor"][k].get<double>(), cases[i].want[k], 1e-5);
+}
+
+// A fade below 1 needs BLEND: MASK cuts a faint decal away and OPAQUE ignores the alpha. Another
+// lone constant with an alpha (`watcol`) leaves the mode alone.
+CM_TEST(vrchat, gltf_faded_material_is_blended) {
+    ModelPreview model = glow_quad();
+    ModelMaterialCPU decal = model.materials[0];
+    model.textures[static_cast<size_t>(decal.diffuseTex)].hasCutout = true;
+    decal.hasRenderState = true;
+    decal.renderState = 0x6565000;  // SrcAlpha / InvSrcAlpha
+    decal.shaderDiscards = true;
+    decal.isEffect = true;
+    decal.namedConstantVectors = {{"fadedif", {0.4f, 0, 0, 0}}};
+    decal.tint[3] = 0.4f;
+    ModelMaterialCPU hidden = model.materials[0];
+    hidden.hasRenderState = false;
+    hidden.isEffect = false;
+    hidden.namedConstantVectors = {{"opacity", {0, 0, 0, 0}}};
+    hidden.tint[3] = 0.0f;
+    ModelMaterialCPU full = hidden;
+    full.namedConstantVectors[0].second[0] = 1.0f;
+    full.tint[3] = 1.0f;
+    ModelMaterialCPU water = hidden;
+    water.namedConstantVectors = {{"watcol", {1, 1, 1, 0.1f}}};
+    water.tint[3] = 0.1f;
+    model.materials = {decal, hidden, full, water};
+    for (size_t i = 0; i < model.materials.size(); ++i) model.materials[i].index = static_cast<uint32_t>(i);
+    fs::path dir = fresh_dir("faded");
+    fs::create_directories(dir);
+    CHECK(export_model_gltf(model, (dir / "a.glb").string()).ok);
+    const json g = glb_json(dir / "a.glb");
+    const char* want[] = {"BLEND", "BLEND", "MASK", "MASK"};
+    const double alpha[] = {0.4, 0.0, 1.0, 0.1};
+    for (size_t i = 0; i < 4; ++i) {
+        CHECK(g["materials"][i]["alphaMode"] == want[i]);
+        CHECK_NEAR(g["materials"][i]["pbrMetallicRoughness"]["baseColorFactor"][3].get<double>(), alpha[i], 1e-5);
+    }
 }
 
 CM_TEST(vrchat, gltf_alpha_mode_from_profile) {

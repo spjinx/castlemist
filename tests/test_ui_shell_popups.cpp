@@ -73,11 +73,15 @@ bool slint_declares(const std::string& name) {
 struct Host {
     std::vector<Popup> presented, dismissed;
     std::vector<std::wstring> notices;
+    std::function<void(bool)> answer;   // the last question's
+    std::function<void()> closed;
     Host() {
         shell::PopupHost h;
         h.present = [this](Popup p) { presented.push_back(p); };
         h.dismissed = [this](Popup p) { dismissed.push_back(p); };
         h.notice = [this](const std::wstring& text, const std::wstring&, unsigned) { notices.push_back(text); };
+        h.ask = [this](const std::wstring&, const std::wstring&, const std::wstring&, const std::wstring&,
+                       std::function<void(bool)> a, std::function<void()> c) { answer = std::move(a), closed = std::move(c); };
         shell::set_popup_host(std::move(h));
     }
     ~Host() { shell::set_popup_host({}); }
@@ -133,6 +137,20 @@ size_t count_of(const std::string& text, const std::string& needle) {
 }
 
 } // namespace
+
+CM_TEST(shell_popups, a_question_can_tell_a_close_from_a_no) {
+    Host host;
+    std::string said;
+    castlemist::ui::popup_ask(nullptr, L"All?", L"Animations", L"Yes", L"No", [&](bool yes) { said = yes ? "yes" : "no"; }, [&] { said = "closed"; });
+    CHECK(static_cast<bool>(host.answer) && static_cast<bool>(host.closed));
+    host.answer(false);
+    CHECK_EQ(said, std::string("no"));
+    host.closed();
+    CHECK_EQ(said, std::string("closed"));
+    // A question that does not care: the shell answers its close with no.
+    castlemist::ui::popup_ask(nullptr, L"Replace?", L"Unity", L"Replace", L"Cancel", [&](bool) {});
+    CHECK_FALSE(static_cast<bool>(host.closed));
+}
 
 CM_TEST(shell_popups, every_mapped_control_names_an_element_of_the_slint_files) {
     CHECK(!slint_sources().empty());
@@ -251,12 +269,19 @@ CM_TEST(shell_popups, bake_select_controls_match_the_map_and_its_answer_continue
     rows = shell::bake_rows();
     CHECK(rows.size() == 2 && !rows[0].checked && rows[1].checked);
 
+    // No light unless asked for.
+    auto light_on = [](int key) { return shell::popup_control(Popup::BakeSelect, key).checked; };
+    CHECK(light_on(shell::bs_ctl::kLightNone) && !light_on(shell::bs_ctl::kLightGame));
+    shell::popup_click(Popup::BakeSelect, shell::bs_ctl::kLightGame);
+    CHECK(!light_on(shell::bs_ctl::kLightNone) && light_on(shell::bs_ctl::kLightGame));
+
     CHECK_EQ(answers, 0);
     shell::popup_click(Popup::BakeSelect, shell::bs_ctl::kOk);
     pump();
     CHECK_EQ(answers, 1);
     CHECK(got.proceed);
     CHECK(got.selected == std::set<uint32_t>{1});
+    CHECK(got.gameLight);
     CHECK(!shell::popup_open(Popup::BakeSelect));
     CHECK_EQ(host.dismissed.size(), size_t{1});
 

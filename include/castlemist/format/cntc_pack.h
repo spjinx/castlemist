@@ -14,6 +14,7 @@
 #include <optional>
 #include <span>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -33,7 +34,18 @@ struct Object {
     std::vector<Ref> refs;                                   ///< localOffsets + externalOffsets inside the object.
     std::vector<std::pair<uint32_t, uint32_t>> files;        ///< {field, fileRefs index}.
     std::vector<std::pair<uint32_t, std::string>> strings;   ///< {field, string}.
+    /// The object's code name ("vl8Av.4gynM"), from its own name field: the string can lie
+    /// outside [begin,end), so `strings` must not be searched for it. An object without a
+    /// name is a part of another object and carries that one's (name_from_owner).
+    std::string code_name;
+    bool name_from_owner = false;
     uint32_t data_id = 0;                                    ///< u32 @+40, read at parse.
+    uint32_t namespace_index = 0;                            ///< Row of the root pack's namespace table (index entry +8).
+
+    /// @brief Whether @p text is this object's own code name or one of its strings (with
+    ///        @p prefix: whether one of them starts with it). A code name lying in the
+    ///        object's bytes that belongs to another object does not count.
+    bool carries(std::string_view text, bool prefix = false) const;
 };
 
 /// @brief One parsed cntc pack.

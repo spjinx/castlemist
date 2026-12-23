@@ -6,9 +6,17 @@ The examples use `$dat` and `$tpl` from [the basics](index.md#the-basics).
 
 ```powershell
 .\gw2dat_cli.exe extract --dat $dat --base-id 477426 --out model.bin
+.\gw2dat_cli.exe extract --dat $dat --base-id 41893 --out-dir files
 ```
 
-`extract` writes one file's bytes, unpacked.
+`extract` writes one file's bytes, unpacked. It never changes them.
+
+- `--out` uses the name you give.
+- `--out-dir` picks the name: the base ID plus the right extension
+  (`files\41893.bk2` here). Text becomes `.js`, `.css`, `.html` or `.txt`.
+- A file with the same name is replaced. The answer then says `"replaced": true`.
+- `--convert` is for packed sounds. It saves the sound inside as `.mp3` or
+  `.ogg`.
 
 ## Textures
 
@@ -33,9 +41,16 @@ The examples use `$dat` and `$tpl` from [the basics](index.md#the-basics).
 | `--vrchat <folder>` | a VRChat folder `<folder>\model_<fileId>`, with `.fbx` (needs [Blender](../blender/install.md)) |
 | `--obj <file>` | an `.obj` |
 | `--blender <blender.exe>` | the Blender to use |
+| `--clips <choice>` | with `--vrchat`: which animations to keep: `none`, `basic`, `all`, or clip names like `ugmidle,ugmrun` |
+| `--blend` | with `--vrchat`: save the `.blend` even with more than 150 animations (about 6 MB each) |
+
+A model with more than 60 animations keeps only the basic ones (idle, walk,
+run and the like) unless you pass `--clips all`. `model-export --unity-project`
+takes `--clips` too.
 
 Without an output option, `model` prints a summary: meshes, materials,
-textures, skeleton.
+textures, skeleton. `blendShapes` under each mesh lists its
+[blend shapes](../using/viewers/models.md#blend-shapes): the name and how many points it moves.
 
 ### A model for a world or Unity
 

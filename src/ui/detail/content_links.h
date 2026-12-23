@@ -32,7 +32,11 @@ inline uint64_t content_name_key(uint32_t type, uint32_t id) { return (static_ca
 std::wstring format_content_ref(const castlemist::cmap::ContentRef& r, const NameLookup& name);
 
 /// The whole section for `users` (the first of `total` objects that use the file).
-std::wstring format_content_links(const std::vector<LinkedObject>& users, size_t total, const NameLookup& name);
+/// `folder`: the content folder of what uses it, whole, or "". `used`: something does,
+/// even when `total` is 0 -- the map keeps one object per (type, id), and types without an
+/// API id repeat them, so an object can be missing while its code name is known.
+std::wstring format_content_links(const std::vector<LinkedObject>& users, size_t total, const NameLookup& name,
+                                  bool used = false, const std::wstring& folder = {});
 
 /// Search box text that means "search by name": anything but digits and spaces
 /// (digits alone stay a base id / file id search).

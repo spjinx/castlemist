@@ -635,7 +635,8 @@ namespace Castlemist
                             c.GetType().GetField("settings")?.FieldType == pt)
                 .ToArray();
             foreach (Component r in readers)
-                if (r.GetType().GetField("sources")?.GetValue(r) is AudioSource[] rs) foreach (AudioSource a in rs) if (a != null) driven.Add(a);
+                foreach (string field in new[] { "sources", "loops", "repeaters" })   // the last two: GW2MapSounds
+                    if (r.GetType().GetField(field)?.GetValue(r) is AudioSource[] rs) foreach (AudioSource a in rs) if (a != null) driven.Add(a);
             AudioSource[] sfx = root.scene.GetRootGameObjects().SelectMany(g => g.GetComponentsInChildren<AudioSource>(true))
                                     .Where(a => !driven.Contains(a)).ToArray();
             if (musics.Length > 0)

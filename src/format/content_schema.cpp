@@ -179,6 +179,30 @@ std::optional<std::vector<ContentTypeInfo>> parse_content_type_infos(std::span<c
     return main.empty() ? std::nullopt : read_type_infos(main);
 }
 
+namespace {
+
+std::vector<uint32_t> read_file_refs(const Bytes& main, const Array& refs) {
+    const std::span<const uint8_t> bytes(main.data(), main.size());
+    std::vector<uint32_t> out;
+    out.reserve(refs.count);
+    for (uint32_t i = 0; i < refs.count; ++i) {
+        const size_t p = refs.offset + static_cast<size_t>(i) * 8;
+        const auto target = relative_target(main, p, main.i64(p));
+        out.push_back(target ? decode_fileref_pair(bytes, *target) : 0u);
+    }
+    return out;
+}
+
+} // namespace
+
+std::optional<std::vector<uint32_t>> parse_content_file_refs(std::span<const uint8_t> d) {
+    const Bytes main = content_main(d);
+    if (main.empty()) return std::nullopt;
+    const auto refs = array(main, 2, 8);
+    if (!refs) return std::nullopt;
+    return read_file_refs(main, *refs);
+}
+
 std::optional<std::vector<std::wstring>> parse_content_strings(std::span<const uint8_t> d,
                                                                size_t max_count, size_t max_length) {
     const Bytes main = content_main(d);
@@ -247,12 +271,7 @@ std::optional<ContentPack> parse_content_pack(std::span<const uint8_t> d) {
     ContentPack pack;
     const std::span<const uint8_t> bytes(main.data(), main.size());
 
-    pack.file_refs.reserve(refs->count);
-    for (uint32_t i = 0; i < refs->count; ++i) {
-        const size_t p = refs->offset + static_cast<size_t>(i) * 8;
-        const auto target = relative_target(main, p, main.i64(p));
-        pack.file_refs.push_back(target ? decode_fileref_pair(bytes, *target) : 0u);
-    }
+    pack.file_refs = read_file_refs(main, *refs);
 
     pack.index_entries.reserve(entries->count);
     for (uint32_t i = 0; i < entries->count; ++i) {
@@ -378,6 +397,7 @@ const char* to_string(ItemRarity value) {
     case ItemRarity::Rare: return "Rare";
     case ItemRarity::Exotic: return "Exotic";
     case ItemRarity::Ascended: return "Ascended";
+    case ItemRarity::Legendary: return "Legendary";
     default: return nullptr;
     }
 }

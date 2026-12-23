@@ -88,12 +88,17 @@ inline constexpr float kSeamPx = 8.0f;
 /// 128 px rect).
 void fit_anchor(uint32_t& x, uint32_t& y, float w, float h);
 
+/// The alpha from which armor is solid: its shaders cut `saturate(2a) < 0.5` away and read the shine from the
+/// upper half, so solid cloth is 128 and no half-clear layer (2026-12-22: 2,512 pieces with skin under them).
+inline constexpr uint8_t kSolidAlpha = 64;
+
 /// How a part's texture meets what is already in the atlas.
 enum class BlitMode {
     Replace,  // copy RGBA (armor and body: their alpha is a cut-out)
     Over,     // blend RGB by the texture's alpha, alpha = the larger of the two
               // (hair and scalp layers painted over the face, as the game
               // composites them; strands outside the face keep their coverage)
+    Cutout,   // copy RGBA where the texture is solid, leave the rest (armor over the skin)
     Add,      // add RGB, alpha = the larger of the two (glow layers summing)
 };
 
@@ -103,11 +108,30 @@ enum class BlitMode {
 void blit(ImageRgba& atlas, const ImageRgba& tex, const AtlasRegion& region, float scale = 2.0f,
           BlitMode mode = BlitMode::Replace);
 
-/// The blit set's slot that holds the face (rectIndex order: coat, leggings, ?, boots, gloves, ?, helm, aquatic
-/// helm, shoulders, face, hair, ears/beard, then chest / feet / hands / legs skin; see the measured rects in
-/// docs/research/gw2-armor-skins-and-dyes.md). Human ear geometry samples the face slot.
+/// The blit set's slots, in rectIndex order (measured on every playable race and all five blit sets, 2026-12-20:
+/// docs/research/gw2-armor-atlas.md). The two overlap slots hold the second mesh (mesh_overlap) of boots and
+/// gloves: the boot top and the glove's forearm ("Glovearms" on ArenaNet's UV sheet). Helm and hair share one rect;
+/// Human and Norn ear geometry samples the face slot, other races' ears the ears/beard slot.
+constexpr size_t kCoatSlot = 0;
+constexpr size_t kLeggingsSlot = 1;
+constexpr size_t kBootsOverlapSlot = 2;
+constexpr size_t kBootsSlot = 3;
+constexpr size_t kGlovesSlot = 4;
+constexpr size_t kGlovesOverlapSlot = 5;
+constexpr size_t kHelmSlot = 6;
+constexpr size_t kAquaticHelmSlot = 7;
+constexpr size_t kShouldersSlot = 8;
 constexpr size_t kFaceSlot = 9;
-constexpr size_t kBeardSlot = 11;
+constexpr size_t kHairSlot = 10;
+constexpr size_t kBeardSlot = 11;  // ears / beard (and some female hair)
+constexpr size_t kChestSkinSlot = 12;
+constexpr size_t kFeetSkinSlot = 13;
+constexpr size_t kHandsSkinSlot = 14;
+constexpr size_t kLegsSkinSlot = 15;
+constexpr size_t kSlotCount = 16;
+
+/// A display name for slot `slot` ("coat", "glove overlap", ...); nullptr past the last slot.
+const char* atlas_slot_name(size_t slot);
 /// fileData skinFlags / hideFlags bits (same layout: 9 face, 10 hair, 11 chest, 12 feet, 13 hands, 14 legs).
 constexpr uint32_t kSkinFlagFace = 0x200;
 constexpr uint32_t kHideFlagHair = 0x400;
@@ -117,32 +141,51 @@ std::vector<composite::BlitRect> slot_rects(const composite::BlitRectSet& set, s
 
 constexpr size_t kNoSlot = static_cast<size_t>(-1);
 
-/// The slots a composite piece type owns (2026-11-02, from the Mad Prince's textures): 9 coat -> 0, 12 leggings
-/// -> 1, 8 boots -> 2, 3, 10 gloves -> 4, 5, 11 helm -> 6, 13 aquatic helm -> 7, 14 shoulders -> 8. Empty for
-/// any other type.
-std::vector<size_t> armor_slots(uint8_t type);
+/// The slots a composite piece type owns (2026-11-02, from the Mad Prince's textures; 2026-12-20 measured on the
+/// mesh UVs of every race): 9 coat -> 0, 12 leggings -> 1, 8 boots -> 2 (overlap mesh), 3, 10 gloves -> 4,
+/// 5 (overlap mesh), 11 helm -> 6, 13 aquatic helm -> 7, 14 shoulders -> 8. Empty for any other type.
+/// Boots and gloves without an overlap mesh (`has_overlap` false) do not have its slot (2, 5).
+std::vector<size_t> armor_slots(uint8_t type, bool has_overlap = true);
 
 /// The slot a hideFlags / skinFlags bit names: bits 0..10 are slots 0..10, 11..14 the chest / feet / hands /
 /// legs skin (slots 12..15), 16 the ears/beard slot (11).
-/// Bit 17 hides beard geometry without naming an atlas slot. kNoSlot for any other bit.
+/// Bit 17 hides beard geometry without naming an atlas slot. Bit 15 (set on 36-77% of helms in every race, e.g.
+/// 154 of 424 CharrFemale and 412 of 535 SylvariFemale) names no slot either; its meaning is not decoded.
+/// kNoSlot for any other bit.
 size_t flag_slot(int bit);
 
 /// Face, ears/beard and the bare body: slots a piece can paint as skin.
 bool is_skin_slot(size_t slot);
 
+/// `rects` of `set`, those outside the skin slots first, then those in one.
+std::pair<std::vector<composite::BlitRect>, std::vector<composite::BlitRect>> split_skin(
+    const std::vector<composite::BlitRect>& rects, const composite::BlitRectSet& set);
+
 struct PieceRegions {
     AtlasRegion paint;  // drawn as the piece draws (its own slots and the ones its hideFlags take)
     AtlasRegion skin;   // drawn through its cut mask
-    AtlasRegion over;   // skin its hideFlags name: drawn over it by its alpha
+    AtlasRegion over;   // skin only its hideFlags name: drawn over it where it is solid (BlitMode::Cutout)
+    bool placed = false;  // laid out by its slots (its regions can still be empty: every slot it names lost)
 };
 
 /// Where a piece's texture goes by the blit set: laid out from the top-left of every slot it names -- its own,
 /// the ones its hideFlags take and the skin its hide / skinFlags name -- it paints its own slots and the slots
-/// its hideFlags take, less `lost` (taken by another piece); the skin its hideFlags name over the skin by its
-/// alpha (`over`), and skin named by skinFlags alone through its cut mask (`skin`). All empty when the
-/// set has no rectIndex, the type is not armour, or a `tw` x `th` texture at `scale` does not reach every rect.
+/// its hideFlags take, less `lost` (taken by another piece); the skin its skinFlags name, which shows the
+/// character's own, through its cut mask (`skin`), and skin its hideFlags alone name where it is solid (`over`). Not
+/// `placed`, and all three empty, when the set has no rectIndex, the type is not armour, or a `tw` x `th` texture
+/// at `scale` does not reach every rect: such a piece goes by its UVs (region_for), less the lost slots
+/// (drop_lost_slots).
+/// Boots and gloves without an overlap mesh (`has_overlap` false) do not have its slot (2, 5): their textures
+/// start at the others' corner. Measured 2026-12-22 on 169 such pieces of the ten races, all of them.
 PieceRegions piece_regions(const composite::BlitRectSet& set, uint8_t type, uint32_t hide_flags, uint32_t skin_flags,
-                           const std::vector<size_t>& lost, int tw, int th, float scale);
+                           const std::vector<size_t>& lost, int tw, int th, float scale, bool has_overlap = true);
+
+/// Takes the slots other pieces have (`lost`) out of a UV-placed piece's region, keeping its anchor. A rect
+/// that is also one of the piece's own slots, not lost, stays (helm and hair share one). Everything goes when
+/// every own slot of the armor `type` is lost: the piece is hidden and paints nothing. `has_overlap` as in
+/// piece_regions(): without it the overlap slot is not the piece's own.
+void drop_lost_slots(AtlasRegion& region, const composite::BlitRectSet& set, uint8_t type,
+                     const std::vector<size_t>& lost, bool has_overlap = true);
 
 /// `region` split into its rects that are the face slot's and the rest; both keep its anchor.
 std::pair<AtlasRegion, AtlasRegion> split_face(const AtlasRegion& region, const composite::BlitRectSet& set);

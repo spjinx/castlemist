@@ -591,6 +591,29 @@ std::optional<uint32_t> model_collision_file_id(uint32_t model_file_id) {
     return out;
 }
 
+std::optional<CollisionModelLink> collision_model_link(uint32_t collision_file_id) {
+    const auto c = answering();
+    if (!c || !c->gen.clue_tables || collision_file_id == 0) return std::nullopt;
+    const std::string sql = "SELECT model_file_id, asset_path FROM manifest_models WHERE collision_file_id IN ("
+                            "SELECT ?1 UNION SELECT alias.file_id FROM file_ids f "
+                            "JOIN file_ids alias ON alias.base_id = f.base_id WHERE f.file_id = ?1) "
+                            "AND model_file_id BETWEEN 1 AND 4294967295 AND " + c.guard() +
+                            " ORDER BY collision_file_id <> ?1, base_id, ordinal LIMIT 1";
+    sqlite3_stmt* st = nullptr;
+    std::optional<CollisionModelLink> out;
+    if (sqlite3_prepare_v2(c->db, sql.c_str(), -1, &st, nullptr) == SQLITE_OK) {
+        sqlite3_bind_int64(st, 1, collision_file_id);
+        if (sqlite3_step(st) == SQLITE_ROW) {
+            CollisionModelLink link;
+            link.model_file_id = static_cast<uint32_t>(sqlite3_column_int64(st, 0));
+            if (const unsigned char* text = sqlite3_column_text(st, 1)) link.asset_path = reinterpret_cast<const char*>(text);
+            out = std::move(link);
+        }
+    }
+    sqlite3_finalize(st);
+    return out;
+}
+
 namespace {
 /// @p complete (optional): the statement ran to SQLITE_DONE and every base_id was an integer
 /// that fits a uint32_t (review R46c M4). Rows read before an error are still returned; a

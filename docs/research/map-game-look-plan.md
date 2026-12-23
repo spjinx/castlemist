@@ -10,7 +10,7 @@ status: active
 
 # Map window: the "In-game" shading mode (plan)
 
-Design note for branch `cm/map-game-look`, written 2026-12-17 before the code.
+Design note, written 2026-12-17 before the code.
 The owner's choice: **"Whole scene, game look"**: terrain, water, foliage and
 animated props drawn on the game's own shaders, with the map's lighting, fog
 and sky, and no distance or count cap.
@@ -37,7 +37,7 @@ game-drawn props are never fogged while the Materials look around them is.
 | part | the game draws it with | what we know | what is unknown |
 |---|---|---|---|
 | **Props, static** | their MODL material's AMAT, opaque then blended effect | PROVEN, already drawn (`world_game.cpp`, `scene.cpp render_scene_game`) | per-placement `color`/`constants` (`gw2-world-materials.md` §3) |
-| **Terrain** | the chunk's `loResMaterial` / `hiResMaterial` AMAT (187795 / 187794 on Queensdale and Lion's Arch), slots by `texIndexArray` position | PS 48 transcribed (`gw2-world-materials.md` §1.2); UV routing PROVEN per AMAT (§1.5): TEXCOORD0 = page UV, TEXCOORD1 = ground UV; page sub-rect PROVEN (`gw2-world-frame.md` §4.3); lo-res PS needs only the light buffer (slot 14) | binding by position (consistent, UNPROVEN in client code, §1.1); ground repeats per chunk and the TexTransform values (UNPROVEN, §1.6); hi- vs lo-res switch (`swapDistance` is the candidate, UNPROVEN); `pickerSolid` channel order |
+| **Terrain** | the chunk's `loResMaterial` / `hiResMaterial` AMAT (187795 / 187794 on Queensdale and Lion's Arch), slots by `texIndexArray` position | PS 48 transcribed (`gw2-world-materials.md` §1.2); UV routing PROVEN per AMAT (§1.5): TEXCOORD0 = page UV, TEXCOORD1 = ground UV; page sub-rect PROVEN (`gw2-world-frame.md` §4.3); lo-res PS needs only the light buffer (slot 14) | binding by position (consistent, UNPROVEN in client code, §1.1); the TexTransform values (UNPROVEN, §1.6; the ground repeats are `tiling[1]`, PROVEN); hi- vs lo-res switch (`swapDistance` is the candidate, UNPROVEN); `pickerSolid` channel order |
 | **Water** | env water preset's AMAT (187551 on Queensdale), PS 3 | its slots (`gw2-world-materials.md` §6): pattern, churn, bump, a runtime **reflection** target, **scene depth** (role 35), env cube, **scene colour copy** (role 36), shadow map | `wtrprm*` (the VS's bump UVs) are stored zero and filled by the client from the preset (UNPROVEN mapping); the water's outline (`gw2-world-frame.md` §6.2); AMAT 188555's role |
 | **Foliage** | the zone model's own MODL material AMAT (zone models are ordinary MODL files in `WorldScene::models`) | the same path as props; the shader pool already traces every scene model | the client's distance fade for game-drawn foliage (castlemist dithers its own; the game's stipple uniform is not traced); wind uniforms |
 | **Animated props** | the MODL material AMAT, skinned VS (a bone palette in the vertex cbuffer) | clips and poses are decoded (`WorldView`'s skinned Materials pass) | the game VS's palette uniform layout for props (the main window's single-model path is the reference); not wired into `WorldGamePass` |
@@ -91,8 +91,9 @@ status line ("to Materials: …") and in `warnings()`:
 - terrain chunk whose AMAT trace failed or whose textures are pending → its
   Materials terrain;
 - hi-res terrain material: not drawn (lo-res everywhere; the switch is UNPROVEN);
-- ground repeats per chunk: `groundRepeatsPerChunk` (castlemist's value, as
-  Materials), TexTransform0/1 identity: **UNPROVEN**;
+- ground repeats per chunk: `tiling[1]`, as the game (`groundRepeatsPerChunk` only for a
+  chunk that stores none), as Materials. TexTransform0/1 identity:
+  **UNPROVEN**;
 - water: the Materials preset water (the game's water shader needs a
   reflection target, a scene colour copy and `wtrprm*`; follow-up);
 - animated props whose model cannot skin on its game shaders (the skinned VS
@@ -126,7 +127,7 @@ draw budget is removed (§3) and the map window has a Fog toggle.
 |---|---|---|---|
 | static props | their AMAT's DXBC, LOD by screen size, no range, cap or draw budget | PROVEN (as Shader) | ModelColor 0.5 |
 | animated props | their AMAT's DXBC: smooth-skinned meshes on the skinned VS (variant 1) with the pose as `grbones`, rigid attaches on the plain VS with the bone folded into `World` (§8) | `grbones` layout and BLENDINDICES / BLENDWEIGHT maths PROVEN from the DXBC; variant choice and rigid rule from the client (§8) | the pose is castlemist's clip playback (every placement at phase 0, looping: UNPROVEN); a model that cannot skin falls back to the Materials skinned pass, counted |
-| terrain | each chunk's lo-res AMAT (187795 on both test maps), positional textures, TEXCOORD0 page UV / TEXCOORD1-2 ground UV | UV routing and page rect PROVEN | lo-res everywhere (hi-res switch UNPROVEN); binding by position UNPROVEN in client code; TexTransform identity; ground repeats = `groundRepeatsPerChunk`; normals read back at 8 bits per axis |
+| terrain | each chunk's lo-res AMAT (187795 on both test maps), positional textures, TEXCOORD0 page UV / TEXCOORD1-2 ground UV | UV routing and page rect PROVEN | lo-res everywhere (hi-res switch UNPROVEN); binding by position UNPROVEN in client code; TexTransform identity; ground repeats = `tiling[1]`; normals read back at 8 bits per axis |
 | foliage | the zone model's AMAT, same pass as props | as props | only instances fully faded in; the fade band keeps castlemist's dither (the game's stipple fade is not traced); no wind |
 | fog | `FogParam0`, `FogColor*`, `FogDepthCue` per frame from the env haze (slot 0 day, 1 night) | derived (gw2-sky.md §A.2) | the block covering most of the map (§A.7, UNPROVEN per camera); the Materials fallbacks fog to the same `FogColorFar` on a linear ramp through the game's half-way distance; the Fog toggle (castlemist's, for inspection; the game always fogs) zeroes the uniforms and the ramp |
 | lighting | light pre-pass over every game-drawn surface (terrain, props, foliage), then `kLightAccum` | frame order PROVEN | no SSAO, no local lights, no shadows (white shadow map) |

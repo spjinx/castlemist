@@ -154,12 +154,31 @@ int set_shader_dyes(ModelPreview& model, const ModelPreview& pristine, const Sha
             if (d.rgba.size() < static_cast<size_t>(d.width) * d.height * 4 ||
                 k.rgba.size() < static_cast<size_t>(k.width) * k.height * 4 || k.width <= 0 || k.height <= 0)
                 continue;
-            model.textures.push_back(bake(d, k, uniforms));
+            ModelTextureCPU dyed = bake(d, k, uniforms);
+            dyed.fileId = 0;   // no longer the file: exporters share textures by fileId
+            model.textures.push_back(std::move(dyed));
             it = baked.emplace(key, static_cast<int>(model.textures.size()) - 1).first;
         }
         m.diffuseTex = it->second;
+        m.namedConstants.emplace_back("dyebaked", 1.0f);
     }
     return changed;
+}
+
+ShaderUniforms manifest_dye_uniforms(const std::vector<character::ManifestDye>& dyes) {
+    std::array<std::optional<ColorMatrix>, 4> channels;
+    for (const character::ManifestDye& d : dyes)
+        if (d.slot >= 0 && d.slot < 4 && d.shift) channels[static_cast<size_t>(d.slot)] = dye_matrix(*d.shift);
+    return shader_dye_uniforms(channels);
+}
+
+void apply_manifest_dyes(ModelPreview& model, const std::vector<character::ManifestDye>& dyes) {
+    if (dyes.empty() || !has_shader_dyes(model)) return;
+    ModelPreview pristine;   // what set_shader_dyes starts from; not the meshes and clips
+    pristine.textures = model.textures;
+    pristine.materials = model.materials;
+    pristine.gameMaterials = model.gameMaterials;
+    set_shader_dyes(model, pristine, manifest_dye_uniforms(dyes));
 }
 
 } // namespace castlemist::ripper

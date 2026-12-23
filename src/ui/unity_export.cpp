@@ -8,6 +8,7 @@
 #include "detail/setup_locations.h"
 #include "detail/tool_worker.h"
 
+#include "castlemist/ui/export_jobs.h"
 #include "castlemist/npc/export.h"
 #include "castlemist/npc/unity_folder.h"
 #include "castlemist/ripper/vrchat.h"
@@ -111,7 +112,11 @@ void begin_unity_export(HWND owner, eg::UnityKind kind, const std::string& name,
         // The folder is claimed on the worker (exportgltf::claim_unity_target): a new one is made
         // exclusively there, so one that appears in the meantime is never used.
         auto start = [owner, t, go] {
-            if (g_running) return;   // another one started while the question was open
+            if (g_running) {   // another one started while the question was open
+                set_main_status(L"An export to Unity is already running.");
+                popup_notice(owner, L"An export to Unity is already running. Wait for it to finish.", kCaption, MB_ICONINFORMATION);
+                return;
+            }
             g_cancel = false;
             g_running = true;
             set_main_status(L"Exporting to Unity: " + utf8_to_wide(t.assetsPath) + L"...");
@@ -143,6 +148,13 @@ void finish_unity_export(HWND owner, const eg::UnityExportSummary& s) {
     show_unity_export_message(owner, s);
 }
 
+constexpr char kCancelled[] = "Export to Unity cancelled. It left no files in the project.";
+
+void cancelled_unity_export() {
+    g_running = false;
+    set_main_status(utf8_to_wide(kCancelled));
+}
+
 void do_export_unity(HWND hwnd) {
     if (!g_app || !g_app->has_loaded_entry) {
         popup_notice(hwnd, L"Select a model or a map first.", kCaption, MB_ICONINFORMATION);
@@ -160,32 +172,55 @@ void do_export_unity(HWND hwnd) {
     auto model = std::make_shared<ModelPreview>(*g_app->current_entry().model);
     const std::string name = fileId ? "model_" + std::to_string(fileId) : std::string("model");
     const std::string source = "model " + std::to_string(fileId);
-    begin_unity_export(hwnd, eg::UnityKind::Model, name, source, [hwnd, model, fileId](const eg::UnityTarget& t) {
-        set_main_status(L"Exporting to Unity (Blender runs after the textures)...");
-        unity_worker().run([hwnd, model, fileId, t]() -> ToolWorker::Done {
-            rp::VrchatOptions vrc;
-            vrc.cancel = &g_cancel;
-            eg::UnityExportSummary s = rp::export_unity_model(*model, t, fileId, vrc);
-            return [hwnd, s = std::move(s)] { finish_unity_export(hwnd, s); };
+    // A model with many clips: all of them, or only the basic ones? Few: all, no question.
+    ask_model_clips(hwnd, *model, [hwnd, model, fileId, name, source](rp::ClipPick clips) {
+        begin_unity_export(hwnd, eg::UnityKind::Model, name, source, [hwnd, model, fileId, clips](const eg::UnityTarget& t) {
+            const size_t kept = rp::plan_clip_pick(*model, clips).kept;
+            set_main_status(kept > rp::kManyClips
+                                ? L"Exporting to Unity: Blender bakes " + std::to_wstring(kept) +
+                                      L" animations. This can take a long time..."
+                                : std::wstring(L"Exporting to Unity (Blender runs after the textures)..."));
+            const ExportJob job = begin_export_job(ExportOwner::Main, "Unity export: " + t.name, true, &g_cancel);
+            unity_worker().run([hwnd, model, fileId, t, clips, job]() -> ToolWorker::Done {
+                rp::VrchatOptions vrc;
+                vrc.cancel = &g_cancel;
+                vrc.clips = clips;
+                vrc.progress = job.get();
+                eg::UnityExportSummary s = rp::export_unity_model(*model, t, fileId, vrc);
+                const bool cancelled = !s.ok && job->cancelled();
+                job->finish();
+                return [hwnd, cancelled, s = std::move(s)] {
+                    if (cancelled) return cancelled_unity_export();
+                    finish_unity_export(hwnd, s);
+                };
+            });
         });
     });
 }
 
 void export_unity_npc(HWND owner, const castlemist::npc::NpcRecord& record, const std::string& dat_path,
-                      UnityProgress progress) {
+                      bool whole_body, UnityProgress progress) {
     const std::string label = record.codename.empty() ? std::to_string(record.id) : record.codename;
     begin_unity_export(owner, eg::UnityKind::Npc, castlemist::npc::export_folder_name(record),
                        castlemist::npc::unity_npc_source(record, 0),
-                       [owner, record, dat_path, progress, label](const eg::UnityTarget& t) {
+                       [owner, record, dat_path, whole_body, progress, label](const eg::UnityTarget& t) {
         if (progress) progress(true, "Exporting " + label + " to Unity (Blender makes the .fbx)...");
         const bool map = content_map_current() && !content_map_building();
         std::shared_ptr<MapReader> reader = map ? std::make_shared<MapReader>() : nullptr;
-        unity_worker().post(0, dat_path, [owner, record, t, progress, reader](Gw2Dat* dat) mutable -> ToolWorker::Done {
+        const ExportJob job = begin_export_job(ExportOwner::Npc, "Unity export: " + label, true, &g_cancel);
+        job->next("Opening the game file");
+        unity_worker().post(0, dat_path, [owner, record, t, whole_body, progress, reader, job](Gw2Dat* dat) mutable -> ToolWorker::Done {
             eg::UnityExportSummary s = rp::unity_summary_of(t);
-            if (dat) s = castlemist::npc::export_npc_unity(*dat, record, 0, t, true, {}, &g_cancel);
+            if (dat) s = castlemist::npc::export_npc_unity(*dat, record, 0, t, true, {}, &g_cancel, nullptr, whole_body, job.get());
             else s.error = "Castlemist couldn't open Gw2.dat.";
             reader.reset();
-            return [owner, t, progress, s = std::move(s)] {
+            const bool cancelled = !s.ok && job->cancelled();
+            job->finish();
+            return [owner, t, progress, cancelled, s = std::move(s)] {
+                if (cancelled) {
+                    if (progress) progress(false, kCancelled);
+                    return cancelled_unity_export();
+                }
                 if (progress) progress(false, s.ok ? "Exported to " + t.assetsPath : "Export to Unity failed: " + s.error);
                 finish_unity_export(owner, s);
             };
@@ -198,11 +233,19 @@ void export_unity_avatar(HWND owner, const castlemist::character::CharacterManif
     begin_unity_export(owner, eg::UnityKind::Avatar, manifest.name, "avatar " + manifest.name,
                        [owner, manifest, options, dat_path, progress](const eg::UnityTarget& t) {
         if (progress) progress(true, "Exporting " + manifest.name + " to Unity (Blender runs in the background)...");
-        unity_worker().run([owner, manifest, options, dat_path, progress, t]() -> ToolWorker::Done {
+        const ExportJob job = begin_export_job(ExportOwner::Character, "Unity export: " + manifest.name, true, &g_cancel);
+        unity_worker().run([owner, manifest, options, dat_path, progress, t, job]() -> ToolWorker::Done {
             rp::VrchatOptions vrc;
+            vrc.progress = job.get();
             vrc.cancel = &g_cancel;
             eg::UnityExportSummary s = rp::export_unity_avatar(manifest, dat_path, t, options, vrc);
-            return [owner, t, progress, s = std::move(s)] {
+            const bool cancelled = !s.ok && job->cancelled();
+            job->finish();
+            return [owner, t, progress, cancelled, s = std::move(s)] {
+                if (cancelled) {
+                    if (progress) progress(false, kCancelled);
+                    return cancelled_unity_export();
+                }
                 if (progress) progress(false, s.ok ? "Exported to " + t.assetsPath : "Export to Unity failed: " + s.error);
                 finish_unity_export(owner, s);
             };

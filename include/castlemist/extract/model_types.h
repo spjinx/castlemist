@@ -5,6 +5,7 @@
 #pragma once
 
 #include <array>
+#include <optional>
 #include <cstdint>
 #include <map>
 #include <memory>
@@ -87,7 +88,7 @@ struct ModelTextureCPU {
     /// @brief baseId of the MFT entry the pixels actually came from.
     ///
     /// Not simply `fileId`'s baseId: GW2 ships most textures as a full/reduced
-    /// pair at consecutive indices and `decode_texture_by_fileid` picks whichever
+    /// pair at consecutive file ids and `decode_texture_by_fileid` picks whichever
     /// member the resolution preference asks for, so this names the entry that was
     /// really decoded -- which is what the texture panel must show (and navigate to).
     uint32_t baseId = 0;
@@ -175,8 +176,25 @@ struct ModelUvAnimBinding {
     uint8_t uvAnimId = 0;
 };
 
+namespace castlemist::extract {
+/// @brief Whether a material constant of this name is a colour its surface is multiplied by
+///        (ModelMaterialCPU::tint): `modxcol`, `ghotint`, `tinter`, `coltint`, `difcol`, `dcolor`,
+///        `watcol`.
+///        By name only; not `diffade`, `fadedif`, `opacity` (fades), `speccp` (specular colour and
+///        power), `perturb`, `distort`, `step` (amounts), which the old rule also took.
+inline bool is_tint_constant(const std::string& name) {
+    for (const char* n : {"modxcol", "ghotint", "tinter", "coltint", "difcol", "dcolor", "watcol"})
+        if (name == n) return true;
+    return false;
+}
+}  // namespace castlemist::extract
+
 /// @brief A model material as the reconstruction renderer needs it.
 struct ModelMaterialCPU {
+    /// How a plain coloured surface with no textures is drawn (the model collision view).
+    /// Any value but None keeps `tint` in Plain and Wireframe too.
+    enum class Flat : uint8_t { None, Solid, SeeThrough, OnTop };   ///< OnTop: nothing hides it.
+    Flat flat = Flat::None;
     std::vector<ModelTexTransformCPU> texTransforms; ///< Copied as stored.
     uint32_t index = 0;                   ///< The model's material slot (ModelMeshCPU::materialIndex is the position in materials).
     float tint[4] = {1, 1, 1, 1};         ///< Flat colour multiplier.
@@ -311,10 +329,23 @@ struct ModelMaterialCPU {
     uint64_t renderState = 0;
     /// @brief False when game-shader extraction did not run (map props) or did not resolve.
     bool hasRenderState = false;
+    /// @brief The same word on a load without the game's shaders (ModelLoadOptions::blendWords):
+    ///        the state alone, read from the AMAT, not what the shaders do. Empty when it was
+    ///        not asked for or the AMAT did not resolve. renderState stays unset then.
+    std::optional<uint64_t> blendWord;
     /// @brief The game's shaders cut this material (its normal prepass or its colour pass has
     ///        a `discard` after sampling a material texture, not the stipple fade;
     ///        GameMaterial::prepassTextureCutout / colourDiscard). Only with hasRenderState.
     bool shaderDiscards = false;
+    /// @brief The picked colour pixel shader writes 2 x texture x vertex colour
+    ///        (GameMaterial::colourTimesTwo). Particle sprites take it. Only with hasRenderState.
+    bool colourTimesTwo = false;
+    /// @brief The picked colour pixel shader samples the scene behind the surface (AMAT texture
+    ///        role 36; extract::samples_scene): a screen distortion. On a particle cloud its
+    ///        vertex colour is not a colour (AMAT 2329257: x brightness, y how much of the
+    ///        scene shows through, z the offset strength, w opacity), so the previews and the
+    ///        export do not draw its sprites as coloured ones. Only with hasRenderState.
+    bool sceneDistortion = false;
     /// @brief What the material's own compiled shaders do (GameMaterial::recipe; facts only,
     ///        shader_recipe.h). Null when game-shader extraction did not run or resolve.
     std::shared_ptr<const castlemist::extract::ShaderRecipe> recipe;
@@ -415,6 +446,10 @@ struct GameMaterial {
     bool prepassTextureCutout = false;
     /// @brief The picked colour pixel shader discards after a material texture sample (2026-10-25).
     bool colourDiscard = false;
+    /// @brief The picked colour pixel shader doubles texture x vertex colour before it writes
+    ///        it (`mul r, sample, v#` then `add r.xyz, r, r`: the particle shaders of AMAT 19255
+    ///        do, 2026-12-22). Read per shader; false when the pattern is not there.
+    bool colourTimesTwo = false;
     /// @brief The AMAT (material file id) these shaders were taken from.
     uint32_t amatFile = 0;
     /// @brief Drawn with the AMAT's blended colour effect rather than its default one.
@@ -435,6 +470,16 @@ struct MorphTargetCPU {
     std::string name;          ///< Shape key name ("Jaw Width+").
     std::vector<float> delta;  ///< 3 floats per vertex, model space.
     float weight = 0;          ///< Default weight (0..1).
+    uint32_t moved = 0;        ///< A shape of the game's own file: how many vertices it moves. 0 = Castlemist made it.
+};
+
+/// @brief What a mesh is on a character someone will edit (the ripper's combined export):
+///        written as the glTF node's extras (castlemist_part, castlemist_covered_by, ...).
+struct MeshPartNote {
+    std::string part;             ///< "body chest", "face", "hair", ...
+    std::string coveredBy;        ///< What covers it in game: armour slots ("Coat", "Helm, Coat") or "underwear"; "" = in view.
+    std::string paintedMaterial;  ///< The material with the armour's paint on this skin ("" = none).
+    std::array<int, 2> uvTile{};  ///< Its UV-discard tile (UV1), counted from the bottom left.
 };
 
 /// @brief One drawable submesh: vertices, LOD index sets and its material slot.
@@ -465,16 +510,42 @@ struct ModelMeshCPU {
     ///        didn't name this mesh, and on meshes Castlemist makes itself
     ///        (cloth, lightning, merged ripper pieces), which set only meshName.
     std::string meshLabel;
+    std::optional<MeshPartNote> partNote;   ///< Only on a character export's bare-body and head meshes.
     /// @brief ModelMeshDataV34+.visBone (token64, tokenizeBoneName packing): the bone whose clip
     ///        visibility keys (animClipVis) show and hide this mesh; 0 when absent.
     uint64_t visBone = 0;
+    /// @brief The mesh's place in the file's own list (castlemist::model::Mesh::sourceIndex),
+    ///        the same in every view of the file; -1 for a mesh Castlemist made.
+    int sourceIndex = -1;
     /// @brief Blend shapes (exported as glTF morph targets; Blender shape keys,
     ///        Unity blendshapes). Each delta has 3 floats per vertex.
     std::vector<MorphTargetCPU> morphs;
     /// Export GVertex::uv1[0] as TEXCOORD_1 even when no material samples it
     /// (the character ripper's VRChat export puts UV-tile-discard tiles there).
     bool exportUv1 = false;
+    /// Hidden by its UV1 tile, not dropped: the bare body under worn armor in the
+    /// Character Ripper's preview. The mesh is all here; the model view skips it.
+    bool uvDiscarded = false;
 };
+
+/// @brief The mesh's vertices with its blend shapes on: each position plus every morph's
+///        delta times its weight, as a glTF viewer shows the mesh the writer makes of it
+///        (POSITION targets only: normals stay). @p weights: one per morph; null = the
+///        morphs' own default weights.
+inline std::vector<GVertex> shaped_vertices(const ModelMeshCPU& mesh, const std::vector<float>* weights = nullptr) {
+    std::vector<GVertex> out = mesh.vertices;
+    for (size_t k = 0; k < mesh.morphs.size(); ++k) {
+        const MorphTargetCPU& t = mesh.morphs[k];
+        const float w = !weights ? t.weight : k < weights->size() ? (*weights)[k] : 0.0f;
+        if (w == 0.0f || t.delta.size() != out.size() * 3) continue;   // the writer drops a mismatch too
+        const float* d = t.delta.data();
+        for (GVertex& v : out) {
+            v.px += w * d[0], v.py += w * d[1], v.pz += w * d[2];
+            d += 3;
+        }
+    }
+    return out;
+}
 
 /// @brief The mesh name to show a person: ModelMeshCPU::meshLabel while it is
 ///        still the file's name for this mesh (meshName is its cut-off form:
@@ -627,8 +698,19 @@ struct ClothPieceCPU {
     float rigidness = 0.0f;             ///< Constraint stiffness.
     float translateWeight = 0.0f;       ///< How much rig translation drags the cloth.
     std::vector<GVertex> vertices;      ///< Proxy vertices, locked prefix first.
+    /// @brief The vertices carry the file's own skin weights (`ModelClothData.groups`), every bone
+    ///        resolved: GVertex::bidx index ModelPreview::joints, bwt sum to 1. False: bidx/bwt are
+    ///        unset and a user must find its own bones (docs/research/gw2-cloth-weights.md).
+    bool hasWeights = false;
     std::vector<uint32_t> indices;      ///< Proxy triangle list.
     std::vector<ClothEdgeCPU> edges;    ///< `lod0Constraints`.
+};
+
+/// @brief One sound script a model uses, and the names of its sounds.
+struct ModelSoundGroup {
+    std::string name;                  ///< the reference's name ("rootanims"); "" for the model's own script
+    uint32_t fileId = 0;
+    std::vector<std::string> sounds;   ///< in the script's order; "" for a sound with no name
 };
 
 /// @brief Everything needed to render and describe one model.
@@ -652,12 +734,17 @@ struct ModelPreview {
     float lodOverride[2] = {0, 0};
     /// @brief `ModelFileData.soundScript`: the AMSP sound script fileId (0 = none).
     uint32_t soundScript = 0;
+    /// @brief The sounds of its own script (first), then of each script that one shares
+    ///        with others (script_shared_refs). Filled for the single-model preview
+    ///        only; empty when the script did not read.
+    std::vector<ModelSoundGroup> soundGroups;
     bool hasLodOverride = false;              ///< The MODL version has the field.
     uint32_t sourceFileId = 0;                ///< Set when the model is loaded by file ID.
 
     /// @name Skeleton (bind pose)
     /// @{
     std::vector<ModelJoint> joints;   ///< Empty when the model has no inline rig.
+    float headSize = 1.0f;            ///< What a body type made the head's bones grow by (ripper/physique.h).
     int skeletonVersion = -1;         ///< `ModelFileSkeleton` chunk version (-1 = none).
     std::string skeletonType;         ///< Resolved `ModelSkeletonDataV*` template key.
     uint32_t externalSkeletonRef = 0; ///< fileId of a referenced external rig (0 = inline/none).

@@ -9,6 +9,7 @@
 #include <set>
 #include <sstream>
 
+#include "castlemist/exportgltf/humanoid_map.h"
 #include "castlemist/ripper/face_morphs.h"
 #include "castlemist/core/write_atomic.h"
 
@@ -200,6 +201,7 @@ json avatar_manifest_json(const AvatarManifestInput& in) {
     json j;
     j["format"] = "castlemist-avatar";
     j["manifestVersion"] = kAvatarManifestVersion;
+    if (!in.kind.empty()) j["kind"] = in.kind;
     j["castlemistCommit"] = in.commit.empty() ? "unknown" : in.commit;
     j["castlemistCommitDirty"] = in.commit_dirty ? json(*in.commit_dirty) : json(nullptr);
     j["frame"] = {{"space", "gltf"}, {"up", "+Y"}, {"handedness", "right"},
@@ -339,11 +341,113 @@ json avatar_manifest_json(const AvatarManifestInput& in) {
     return j;
 }
 
+VrchatPrep model_humanoid_prep(const ModelPreview& model) {
+    VrchatPrep prep;
+    const exportgltf::HumanoidMap map = exportgltf::humanoid_map(model.joints);
+    prep.valid = map.humanoid;
+    if (!map.humanoid) return prep;
+    const size_t n = model.joints.size();
+    for (const ModelJoint& j : model.joints) {
+        VrchatJointFate f;
+        f.original = j.name;
+        f.kind = VrchatJointFate::Kind::Kept;
+        f.final_name = j.name;  // the .glb node's name (skeleton_anim_export.cpp write_skeleton)
+        prep.joints.push_back(std::move(f));
+    }
+    for (const exportgltf::HumanoidBone& b : map.bones) {
+        prep.humanoid.emplace_back(b.human, b.name);
+        if (b.human != "LeftEye" && b.human != "RightEye") continue;
+        const bool left = b.human == "LeftEye";
+        (left ? prep.left_eye : prep.right_eye) = b.name;
+        float* dst = left ? prep.left_eye_pos : prep.right_eye_pos;
+        for (int k = 0; k < 3; ++k) dst[k] = model.joints[static_cast<size_t>(b.joint)].pos[k];
+    }
+    for (const ModelJoint& j : model.joints) {
+        if (j.name.rfind("actionpoint:", 0) != 0) continue;
+        VrchatActionpoint a;
+        a.original = a.name = j.name;
+        a.in_skeleton = true;
+        if (j.parent >= 0 && static_cast<size_t>(j.parent) < n) a.parent = model.joints[static_cast<size_t>(j.parent)].name;
+        for (int k = 0; k < 3; ++k) a.pos[k] = j.pos[k];
+        joint_bind_rotation(j, a.rot);
+        prep.actionpoints.push_back(std::move(a));
+    }
+    return prep;
+}
+
+namespace {
+
+ModelHumanoidReport write_model_manifest(const ModelPreview& model, const std::string& glb_path_utf8,
+                                         const std::string& fbx_name) {
+    ModelHumanoidReport r;
+    const fs::path glb = from_u8(glb_path_utf8);
+    fs::path path = glb;
+    path.replace_extension();
+    path += ".avatar.json";
+    const exportgltf::HumanoidMap map = exportgltf::humanoid_map(model.joints);
+    if (!map.humanoid) {
+        r.note = map.reason + " No humanoid bone map was written.";
+        // A map an earlier export of another model left under this name would now lie.
+        std::error_code ec;
+        if (fs::is_regular_file(path, ec)) {
+            std::string text;
+            if (FILE* f = _wfopen(path.c_str(), L"rb")) {
+                char buf[4096];
+                for (size_t got; (got = std::fread(buf, 1, sizeof buf, f)) > 0;) text.append(buf, got);
+                std::fclose(f);
+            }
+            const json old = json::parse(text, nullptr, false);
+            auto is = [&](const char* key, const char* value) {   // whatever type the file has there
+                const auto it = old.find(key);
+                return it != old.end() && it->is_string() && it->get_ref<const std::string&>() == value;
+            };
+            if (old.is_object() && is("format", "castlemist-avatar") && is("kind", "model"))
+                fs::remove(path, ec);
+        }
+        return r;
+    }
+    const VrchatPrep prep = model_humanoid_prep(model);
+    AvatarManifestInput in;
+    in.prep = &prep;
+    in.glb = to_u8(glb.filename());
+    in.fbx = fbx_name;
+    in.scale = 1.0;
+    in.kind = "model";
+    in.commit = castlemist_build_commit();
+    in.commit_dirty = castlemist_build_dirty();
+    r.bones = prep.humanoid.size();
+    if (!write_avatar_manifest(to_u8(path), avatar_manifest_json(in), r.error)) {
+        r.note = "Humanoid rig, but the bone map could not be written: " + r.error;
+        return r;
+    }
+    r.humanoid = true;
+    r.manifest = to_u8(path);
+    r.note = "Humanoid rig: wrote the bone map " + to_u8(path.filename()) + " (" + std::to_string(r.bones) + " bones). "
+             "To use it as a Humanoid in Unity: Castlemist > Make Humanoid.";
+    return r;
+}
+
+} // namespace
+
+ModelHumanoidReport write_model_humanoid_manifest(const ModelPreview& model, const std::string& glb_path_utf8,
+                                                  const std::string& fbx_name) {
+    // The export threads that call this catch nothing, and the map is an extra: it never ends an export.
+    try {
+        return write_model_manifest(model, glb_path_utf8, fbx_name);
+    } catch (const std::exception& e) {
+        ModelHumanoidReport r;
+        r.error = e.what();
+        r.note = "The bone map could not be written: " + r.error;
+        return r;
+    }
+}
+
 bool write_avatar_manifest(const std::string& path_utf8, const json& manifest, std::string& error) {
     // The shared atomic writer (core/write_atomic.h, C2 item 3): an exclusively created temporary
     // file beside the manifest, never a fixed name, whose name falls back to a short one of its own
     // when the manifest's name leaves no room (review A11); paths past MAX_PATH work.
-    const std::string text = manifest.dump(2) + "\n";
+    // A name that is not UTF-8 is written with U+FFFD, as the exporters do.
+    const std::string text = manifest.dump(2, ' ', false, json::error_handler_t::replace) + "\n";
     return core::write_atomic(from_u8(path_utf8), text, error);
 }
 

@@ -131,6 +131,94 @@ namespace Castlemist.Avatar.Tests
             finally { Object.DestroyImmediate(go); }
         }
 
+        // ---- A plain model ("kind": "model"): Castlemist > Make Humanoid ----
+
+        void MakePlainModel()
+        {
+            File.WriteAllText(manifest, Manifest(null).Replace("\"manifestVersion\":1", "\"manifestVersion\":1,\"kind\":\"model\""));
+            AssetDatabase.ImportAsset(manifest, ImportAssetOptions.ForceSynchronousImport);
+            AssetDatabase.ImportAsset(fbx, ImportAssetOptions.ForceSynchronousImport | ImportAssetOptions.ForceUpdate);
+        }
+
+        // How many paths the first clip has curves for.
+        HashSet<string> CurvePaths() => new HashSet<string>(AssetDatabase.LoadAllAssetsAtPath(fbx).OfType<AnimationClip>()
+            .Where(c => !c.name.StartsWith("__preview")).SelectMany(AnimationUtility.GetCurveBindings).Select(b => b.path));
+
+        [Test]
+        public void PlainModel_StaysGenericUntilAsked()
+        {
+            MakePlainModel();
+            Assert.AreEqual(ModelImporterAnimationType.Generic, Importer().animationType);
+            Assert.AreEqual("", Importer().userData ?? "");
+            Assert.IsTrue(GW2ModelHumanoid.CanBeHumanoid(fbx));
+        }
+
+        [Test]
+        public void PlainModel_BecomesHumanoid_KeepsTheOtherBones_AndGoesBack()
+        {
+            MakePlainModel();
+            HashSet<string> generic = CurvePaths();
+            Assert.That(generic.Any(p => p.EndsWith("/MouthTop")), "the fixture moves an unmapped bone");
+            string report = GW2ModelHumanoid.MakeHumanoid(fbx);
+            StringAssert.Contains("Set Back to Generic", report);
+            Assert.IsTrue(BuiltAvatar().isValid && BuiltAvatar().isHuman);
+            Assert.IsTrue(GW2ModelHumanoid.IsOurs(fbx));
+            Assert.That(Importer().clipAnimations.Length > 0 && Importer().clipAnimations.All(c => c.maskType == ClipAnimationMaskType.CreateFromThisModel));
+            Assert.That(CurvePaths().Any(p => p.EndsWith("/MouthTop")), "still moves as a Humanoid");
+            string meta = Meta();
+            StringAssert.Contains(", unchanged", GW2ModelHumanoid.MakeHumanoid(fbx));
+            Assert.AreEqual(meta, Meta());
+
+            GW2ModelHumanoid.SetBackToGeneric(fbx);
+            Assert.AreEqual(ModelImporterAnimationType.Generic, Importer().animationType);
+            Assert.AreEqual(0, Importer().clipAnimations.Length, "no clip list of ours left");
+            Assert.That(CurvePaths().SetEquals(generic));
+            AssetDatabase.ImportAsset(fbx, ImportAssetOptions.ForceSynchronousImport | ImportAssetOptions.ForceUpdate);
+            Assert.AreEqual(ModelImporterAnimationType.Generic, Importer().animationType, "stays Generic");
+            Assert.IsFalse(GW2ModelHumanoid.CanBeHumanoid(fbx), "and is not announced again");
+        }
+
+        // The owner's clip settings live through both menu items; a clip the file lost is dropped.
+        [Test]
+        public void PlainModel_KeepsTheOwnersClipSettings()
+        {
+            MakePlainModel();
+            ModelImporter imp = Importer();
+            ModelImporterClipAnimation[] clips = imp.defaultClipAnimations;
+            clips[0].name = "Mine"; clips[0].loopTime = true;
+            var gone = imp.defaultClipAnimations[0];
+            gone.name = gone.takeName = "Gone";
+            imp.clipAnimations = clips.Concat(new[] { gone }).ToArray();
+            imp.SaveAndReimport();
+            GW2ModelHumanoid.MakeHumanoid(fbx);
+            Assert.That(Importer().clipAnimations.Any(c => c.name == "Mine" && c.loopTime));
+            Assert.That(Importer().clipAnimations.All(c => c.name != "Gone"));
+            GW2ModelHumanoid.SetBackToGeneric(fbx);
+            Assert.That(Importer().clipAnimations.Any(c => c.name == "Mine" && c.loopTime), "kept when set back");
+        }
+
+        [Test]
+        public void PlainModel_FailureRestoresTheClips()
+        {
+            MakePlainModel();
+            GW2AvatarImport.FaultAfterReimport = a => "forced rejection";
+            LogAssert.ignoreFailingMessages = true;
+            var e = Assert.Throws<AvatarImportException>(() => GW2ModelHumanoid.MakeHumanoid(fbx));
+            StringAssert.Contains("previous rig settings were restored", e.Message);
+            Assert.AreEqual(ModelImporterAnimationType.Generic, Importer().animationType);
+            Assert.AreEqual(0, Importer().clipAnimations.Length);
+        }
+
+        [Test]
+        public void AModelWithoutAHumanBody_IsRefused()
+        {
+            File.Delete(manifest);
+            string meta = Meta();
+            var e = Assert.Throws<AvatarImportException>(() => GW2ModelHumanoid.MakeHumanoid(fbx));
+            StringAssert.Contains("no human body", e.Message);
+            Assert.AreEqual(meta, Meta());
+        }
+
         // R14-F05: a second apply finds nothing to write: no reimport, the .meta byte-identical.
         [Test]
         public void SecondApply_ChangesNothing()

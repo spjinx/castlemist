@@ -190,6 +190,26 @@ class Export(unittest.TestCase):
         self.assertFalse(ok)
         self.assertTrue(any("missing file: textures/gen/" + name in l for l in lines), lines)
 
+        # A DDS cubemap (<sha1>_x-<role>.dds, written since 2026-10-22) is a generated map too.
+        import hashlib
+        data = b"DDS " + b"cube" * 8
+        sha = hashlib.sha1(data).hexdigest()
+
+        def add(ext):
+            def prep(dst):
+                with open(os.path.join(dst, gen, sha + "_x-reflection" + ext), "wb") as f:
+                    f.write(data)
+            return prep
+
+        def counted(j):
+            j["sharedMaterials"]["generatedMaps"]["count"] += 1
+            j["sharedMaterials"]["generatedMaps"]["bytes"] += len(data)
+        lines, ok = self.run_copy(prep=add(".dds"), edit=counted)
+        self.assertTrue(ok, lines)
+        lines, ok = self.run_copy(prep=add(".txt"), edit=counted)
+        self.assertFalse(ok)
+        self.assertTrue(any("not named by the SHA-1 of its bytes" in l for l in lines), lines)
+
         def wrong_entry_key(dst):
             p = os.path.join(dst, man["models"][0]["materials"])
             with open(p, encoding="utf-8") as f:
@@ -498,6 +518,33 @@ class Export(unittest.TestCase):
         self.assertTrue(any("unexpected property: cells[0].foliage.extra" in l for l in lines), lines)
         lines, ok = self.run_copy(edit=lambda j: j["counts"]["foliage"].__setitem__("extra", 1))
         self.assertTrue(any("unexpected property: counts.foliage.extra" in l for l in lines), lines)
+
+    def test_map_sounds_files_exist(self):
+        def prep(write_doc, write_sound, play=(0,)):
+            def run(dst):
+                os.makedirs(os.path.join(dst, "audio", "map_sounds"), exist_ok=True)
+                rel = "audio/map_sounds/901.wav"
+                if write_doc:
+                    with open(os.path.join(dst, "audio", "map_sounds.json"), "w") as f:
+                        json.dump({"scripts": {"900": {"sounds": [{"index": 0, "files": [{"fileId": 901, "path": rel},
+                                                                                        {"fileId": 902, "path": None}]}]}},
+                                   "emitters": [{"script": 900, "play": list(play)}], "weather": []}, f)
+                if write_sound:
+                    with open(os.path.join(dst, rel), "wb") as f:
+                        f.write(b"RIFF")
+            return run
+
+        def edit(j):
+            j["audio"] = {"present": False, "ambient": {}, "regions": [], "scripts": {}, "music": [], "status": "x",
+                          "mapSounds": {"file": "audio/map_sounds.json", "emitters": 1, "files": 1, "status": "likely"}}
+        lines, ok = self.run_copy(prep=prep(True, True), edit=edit)
+        self.assertTrue(ok, lines)
+        lines, ok = self.run_copy(prep=prep(True, False), edit=edit)
+        self.assertTrue(any("audio.mapSounds.file: missing file: audio/map_sounds/901.wav" in l for l in lines), lines)
+        lines, ok = self.run_copy(prep=prep(False, True), edit=edit)
+        self.assertTrue(any("audio.mapSounds.file: missing file: audio/map_sounds.json" in l for l in lines), lines)
+        lines, ok = self.run_copy(prep=prep(True, True, play=(3,)), edit=edit)
+        self.assertTrue(any("emitters[0] names a sound" in l for l in lines), lines)
 
     def test_non_finite_rejected(self):
         d = tempfile.mkdtemp(prefix="cm_vm_")

@@ -16,6 +16,7 @@ int audio_doc_kind() {
     if (!g_app || !g_app->has_loaded_entry) return 0;
     const std::vector<uint8_t>& b = g_app->current_entry().decompressed;
     if (castlemist::core::is_packfile(b, "ABIX")) return 1;
+    if (castlemist::core::is_packfile(b, "ABNK")) return 3;
     // A script is the viewer's only while the template is there to read it; without
     // one the classic preview's text says why it did not read.
     if (castlemist::core::is_packfile(b, "AMSP") && castlemist::extract::sound_script_viewer() &&

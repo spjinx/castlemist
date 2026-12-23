@@ -187,9 +187,8 @@ sun-slot rule) returning `shRed/shGreen/shBlue/shSun/shSunColor/shSunData` +
 `apply_env_uniforms()` (`game_material.cpp`) uses it when
 `g_preview_rig && !g_env_rig_active && !g_scene_mode` — i.e. exactly the case the
 game special-cases, a lone model/skin with no map. Map scenes are untouched and
-keep their `env`-chunk rig. Vectors go in **unconverted**: these uniforms are GW2
-world space (Z-up), the same space the map path already feeds `r.sunDir` in, and
-castlemist keeps GW2's Z-up throughout (`test_render_math: world_matrix_treats_z_as_up`).
+keep their `env`-chunk rig. The vectors are turned upright with the model (see "Axes and
+signs" below).
 
 `BacklightColor/BacklightDirection` are now written on **both** paths — previously
 neither was set, so any material sampling them read an unwritten cbuffer slot. The
@@ -209,6 +208,16 @@ direction; the SH fills/rims stay as the rig built them.
 Regression test `tests/test_render_preview_rig.cpp` (5 cases) asserts the evaluated
 uniforms against the **captured GPU constants**, not against themselves — plus the
 first-light-excluded-from-SH rule, unit-length directions, and scale linearity.
+
+**Axes and signs.** The rig is in game axes: up is −Z. All of it points *towards* the
+light: the shaders take `saturate(dot(N, shSun))`, `dot(float4(N,1), shRed)` and
+`saturate(dot(N, BacklightDirection))` (read off AMAT 13822 PS 83). A view that turns the
+model upright through `World` must turn the lights too: (x, y, z) → (x, −z, y),
+`game_light_to_view()` in `src/render/detail/game_light_axes.h`. The key is then in front,
+above and left; the backlight behind, above and right; the back-fill low and opposite the
+key. Until 2026-12-22 Game 1:1 and the Shader view used the numbers unturned, and the light
+came from below: the Shader view's `World` holds its home view's turn, so it is not in game
+axes either. The material preview's shapes stand up along +Z: `view_light_to_shape()`.
 
 ## Answering "can this be extracted / turned into a model viewer"
 

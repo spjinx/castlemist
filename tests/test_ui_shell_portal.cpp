@@ -4,6 +4,7 @@
 
 #include "test_framework.h"
 
+#include "castlemist/format/map_names.h"
 #include "castlemist/format/content_map_guids.h"
 #include "castlemist/format/content_schema.h"
 #include "castlemist/ui/shell_portal.h"
@@ -17,6 +18,7 @@
 #include <mutex>
 #include <thread>
 #include <algorithm>
+#include <memory>
 #include <set>
 
 namespace {
@@ -70,7 +72,8 @@ struct CntcBuilder {
         u32(p, count);
         i64(p + 4, static_cast<int64_t>(target) - static_cast<int64_t>(p + 4));
     }
-    explicit CntcBuilder(uint32_t guid_at = 56) {
+    /// @p map_size: the map object's bytes; its type (+44) and name text (+360) when they fit.
+    explicit CntcBuilder(uint32_t guid_at = 56, uint32_t map_size = 288, uint32_t map_type = 5, uint32_t name_text = 0) {
         d.assign(kEnd, 0);
         const uint8_t head[] = {'P', 'F', 5, 0, 0, 0, kChunk, 0, 'c', 'n', 't', 'c', 'M', 'a', 'i', 'n'};
         std::memcpy(d.data(), head, sizeof head);
@@ -94,7 +97,7 @@ struct CntcBuilder {
         d[refs + 8] = static_cast<uint8_t>(lo), d[refs + 9] = static_cast<uint8_t>(lo >> 8);
         d[refs + 10] = static_cast<uint8_t>(hi), d[refs + 11] = static_cast<uint8_t>(hi >> 8);
         arr(2, 1, refs);
-        // Two index entries: the map at 0, the item at 288.
+        // Two index entries: the map at 0, the item after it.
         const size_t entries = d.size();
         ensure(entries + 32);
         u32(entries, 45);
@@ -102,7 +105,7 @@ struct CntcBuilder {
         u32(entries + 8, 0);
         u32(entries + 12, 0xFFFFFFFFu);
         u32(entries + 16, 35);
-        u32(entries + 20, 288);
+        u32(entries + 20, map_size);
         u32(entries + 24, 1);
         u32(entries + 28, 0xFFFFFFFFu);
         arr(3, 2, entries);
@@ -115,16 +118,18 @@ struct CntcBuilder {
         arr(9, 1, strings);
         // Content: the map (uid 7, map id 50, GUID, file ref 0, codename 0), the item.
         const size_t content = d.size();
-        ensure(content + 576);
+        ensure(content + map_size + 288);
         u32(content + 20, 7);
         u32(content + 40, 50);
+        u32(content + 44, map_type);
+        if (map_size >= 364) u32(content + 360, name_text);
         for (int k = 0; k < 16; ++k) d[content + 56 + static_cast<size_t>(k)] = static_cast<uint8_t>(0xA0 + k);
         u32(content + 104, 0);
         u32(content + 176, 0);
         u32(content + 272, 0xFFFFFFFFu);
-        u32(content + 288 + 20, 9);
-        u32(content + 288 + 40, 1234);
-        arr(10, 576, content);
+        u32(content + map_size + 20, 9);
+        u32(content + map_size + 40, 1234);
+        arr(10, map_size + 288, content);
     }
 };
 
@@ -253,6 +258,58 @@ CM_TEST(shell_portal, content_directory_finds_a_map_by_guid) {
     }
     g[0] = 0;
     CHECK(dir.find(g) == nullptr);
+}
+
+CM_TEST(shell_portal, content_directory_reads_a_maps_type_and_name_text) {
+    const auto read = [](uint32_t map_size, uint32_t text) {
+        CntcBuilder b(56, map_size, 16, text);
+        auto dir = std::make_unique<fmt::ContentMapDirectory>();
+        dir->add_pack(b.d);
+        dir->finish();
+        return dir;
+    };
+    const auto whole = read(368, 18856);
+    CHECK_EQ(whole->maps().size(), size_t{1});
+    CHECK_EQ(whole->maps().at(0).type, 16u);
+    CHECK_EQ(whole->maps().at(0).name_text, 18856u);
+    CHECK_EQ(read(364, 18856)->maps().at(0).name_text, 18856u);   // the field ends the object
+    // Too short for the field: no name, and not the next object's bytes.
+    for (uint32_t size : {360u, 288u}) {
+        const auto cut = read(size, 18856);
+        CHECK_EQ(cut->maps().size(), size_t{1});
+        CHECK_EQ(cut->maps().at(0).type, 16u);
+        CHECK_EQ(cut->maps().at(0).name_text, 0u);
+    }
+
+    // The name itself: text 18856 (Lion's Arch) as the first text of the second file.
+    fmt::TextManifest texts;
+    texts.per_file = 18856;
+    texts.languages = {{1000, 1001}, {}};
+    const auto text_file = [](uint32_t file) {
+        std::vector<uint8_t> f;
+        if (file != 1001) return f;
+        const std::u16string s = u"Lion's Arch";
+        const uint16_t size = static_cast<uint16_t>(6 + (s.size() + 1) * 2);
+        f = {'s', 't', 'r', 's', static_cast<uint8_t>(size), static_cast<uint8_t>(size >> 8), 0, 0, 16, 0};   // raw UTF-16
+        for (char16_t c : s) f.push_back(static_cast<uint8_t>(c)), f.push_back(static_cast<uint8_t>(c >> 8));
+        f.insert(f.end(), 2, 0);
+        return f;
+    };
+    std::string why;
+    const fmt::MapNames names = fmt::name_maps(*whole, texts, 0, text_file, &why);
+    CHECK_EQ(names.maps().size(), size_t{1});
+    CHECK_EQ(names.file_name(187544), std::string("Lion's Arch"));
+    CHECK_EQ(names.by_id(50) ? names.by_id(50)->type : 0u, 16u);
+    CHECK(why.empty());
+    CHECK(fmt::name_maps(*whole, texts, 1, text_file, &why).empty());   // a language without files
+    CHECK(!why.empty());
+    // A patch moved the field: no names at all, never wrong ones.
+    why.clear();
+    CHECK(fmt::name_maps(*read(368, 18857), texts, 0, text_file, &why).empty());
+    CHECK(why.find("changed") != std::string::npos);
+    why.clear();
+    CHECK(fmt::name_maps(*read(288, 0), texts, 0, text_file, &why).empty());
+    CHECK(why.find("changed") != std::string::npos);
 }
 
 // The GUID offset comes from the pack: one past the object's end, or one so large that

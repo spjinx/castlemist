@@ -133,6 +133,8 @@ void set_map_host(MapHost host) {
     h.open = g_host.open;
     h.prompt = g_host.prompt;
     h.closed = g_host.closed;
+    h.prop_picked = g_host.prop_picked;
+    h.prop_step = g_host.prop_step;
 }
 
 void map_open(uint32_t file_id) { open_map_window(g_app ? g_app->hwnd_main : nullptr, file_id); }

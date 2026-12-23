@@ -53,6 +53,11 @@ struct MapHost {
     std::function<void(uint32_t initial)> prompt;
     /// The hosted view is gone (closed, replaced by another map, device lost).
     std::function<void()> closed;
+    /// A click in the view hit placement @p prop (index into the scene's props). True:
+    /// the prop list took it; false: its model opens in the main window (shell_map_props.h).
+    std::function<bool(uint32_t prop)> prop_picked;
+    /// N (+1), P (-1) and Esc (0: take the choice off) in the view.
+    std::function<void(int by)> prop_step;
 };
 void set_map_host(MapHost host);
 

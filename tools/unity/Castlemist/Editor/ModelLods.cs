@@ -123,6 +123,23 @@ namespace Castlemist
             return h.ToArray();
         }
 
+        /// TransitionHeights with every level kept (a placement's own distances, LodGroups.Override): a level that
+        /// starts beyond the cull distance starts just before the cull (up to 0.1% a level), so the one before it draws
+        /// as far as the prop does. Always `levels` strictly decreasing heights, the last one cullHeight.
+        public static double[] KeptHeights(double size, double[] distances, int levels, double cullHeight)
+        {
+            double[] h = TransitionHeights(size, distances, levels, cullHeight);
+            if (h.Length >= levels) return h;
+            var all = new double[levels];
+            int kept = h.Length - 1, dropped = levels - h.Length;
+            double cull = h[kept], from = Math.Max(cull, 1e-6), before = kept > 0 ? h[kept - 1] : 1.0;
+            double step = Math.Min(1e-3 * from, (before - from) / (dropped + 1));
+            for (int k = 0; k < kept; ++k) all[k] = h[k];
+            for (int k = kept; k < levels - 1; ++k) all[k] = from + step * (levels - 1 - k);
+            all[levels - 1] = cull;
+            return all;
+        }
+
         /// The LOD level of an FBX object name: k for "<base>_LOD<k>", else 0 (base = the name).
         public static int LevelOf(string name, out string baseName)
         {

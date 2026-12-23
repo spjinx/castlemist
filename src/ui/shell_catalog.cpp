@@ -1,6 +1,7 @@
 /// @file
-/// @brief The shell's catalogue (castlemist/ui/shell_catalog.h): the taxonomy as one
-///        table, the catalogue build, and the sort and filter over all rows.
+/// @brief The shell's catalogue (castlemist/ui/shell_catalog.h): the catalogue build,
+///        and the sort and filter over all rows. The taxonomy and classify() are
+///        castlemist::db's (db/entry_kind.h), shared with the command-line tools.
 
 #include "castlemist/ui/shell_catalog.h"
 
@@ -20,125 +21,115 @@
 namespace castlemist::ui::shell {
 namespace {
 
-// ---- the taxonomy, as one table ------------------------------------------------
-//
-// One row per Kind, in Kind order: its place in the tree (up to three labels), its
-// tone, whether its entries are split by size, and what the preview says of it. A
-// kind's place can be another kind's parent: Meshes holds the models the index has no
-// parts for, and is the parent of the four sorted kinds.
-//
-// The grouping follows the owner's reference browser (phase 4, package A); the labels
-// in the list's Type column come from castlemist::db's type_names.cpp. hvkC is per-model
-// collision (every hvkC is the collision_file_id of a cmaC model row) that maps place,
-// so it sits under Maps as "Model collision".
-
-struct KindDef {
-    const char* path[3];
-    Tone tone;
-    bool by_size;
-    const char* note;
-};
-
-constexpr int kKinds = static_cast<int>(Kind::Count);
-
-constexpr KindDef kDefs[kKinds] = {
-    {{"Binaries", "DLL"}, kOther, false, ""},
-    {{"Binaries", "EXE"}, kOther, false, ""},
-    {{"Bink Videos"}, kCinematics, false, ""},
-    {{"Cinematics"}, kCinematics, false, ""},
-    {{"Composite Data"}, kOther, false, ""},
-    {{"Fonts", "Bitmap", "Font table (AFNT)"}, kOther, false, ""},
-    {{"Fonts", "Bitmap", "Glyph pages"}, kOther, false,
-     "UNPROVEN: a glyph page the bitmap font table (AFNT) references; its layout is not in the template."},
-    {{"Fonts", "EOT"}, kOther, false, ""},
-    {{"Fonts", "TrueType"}, kOther, false, ""},
-    {{"Fonts", "WOFF"}, kOther, false, ""},
-    {{"Manifests", "Game Content Portal"}, kOther, false, ""},
-    {{"Manifests", "Model Collision"}, kOther, false, ""},
-    {{"Manifests", "TextPack"}, kOther, false, ""},
-    {{"Maps", "Maps (mapc)"}, kMaps, false, ""},
-    {{"Maps", "Shadows (mpsd)"}, kMaps, false, ""},
-    {{"Maps", "World map tiles (PIMG)"}, kMaps, false, ""},
-    {{"Maps", "Model collision (hvkC)"}, kMaps, false, ""},
-    {{"Maps", "Map metadata"}, kMaps, false, ""},
-    {{"Materials"}, kMaterials, false, ""},
-    {{"Models", "Animation", "Animation sequences"}, kModels, false, ""},
-    {{"Models", "Animation", "Animation sets"}, kModels, false,
-     "No meshes or bones of its own: animations for a skeleton kept elsewhere."},
-    {{"Models", "Animation", "Animations"}, kModels, false, ""},
-    {{"Models", "Animation", "Bone scales"}, kModels, false, ""},
-    {{"Models", "Animation", "Emote animations"}, kModels, false, ""},
-    {{"Models", "Animation", "Skeletons"}, kModels, false,
-     "No meshes: a skeleton of its own (and can hold animations for it)."},
-    {{"Models", "Meshes"}, kModels, false, ""},
-    {{"Models", "Meshes", "Empty"}, kModels, false,
-     "Empty: no meshes, bones, animations or materials (at most it names a rig)."},
-    {{"Models", "Meshes", "Models with animation"}, kModels, false,
-     "Has a clip besides zeropose, or uses a rig referenced by an animation set."},
-    {{"Models", "Meshes", "Models without animation"}, kModels, false, ""},
-    {{"Models", "Meshes", "Only materials"}, kModels, false,
-     "No meshes or bones of its own: it lists materials (and may name a rig)."},
-    {{"Sounds", "asndMP3"}, kAudio, false, ""},
-    {{"Sounds", "asndOgg"}, kAudio, false, ""},
-    {{"Sounds", "asnd"}, kAudio, false, ""},
-    {{"Sounds", "Audio scripts"}, kAudio, false, ""},
-    {{"Sounds", "MP3"}, kAudio, false, ""},
-    {{"Sounds", "Ogg"}, kAudio, false, ""},
-    {{"Sounds", "Packed sounds"}, kAudio, false, ""},
-    {{"Sounds", "PackedMP3"}, kAudio, false, ""},
-    {{"Sounds", "PackedOgg"}, kAudio, false, ""},
-    {{"Sounds", "Soundbank indexes"}, kAudio, false, ""},
-    {{"Sounds", "Soundbanks"}, kAudio, false, ""},
-    {{"Star fields"}, kOther, false, ""},
-    {{"Texts", "EULA"}, kText, false, ""},
-    {{"Texts", "Game Content"}, kText, false, ""},
-    {{"Texts", "Strings"}, kText, false, ""},
-    {{"Texts", "Strings", "Chinese"}, kText, false, ""},
-    {{"Texts", "Strings", "English"}, kText, false, ""},
-    {{"Texts", "Strings", "French"}, kText, false, ""},
-    {{"Texts", "Strings", "German"}, kText, false, ""},
-    {{"Texts", "Strings", "Korean"}, kText, false, ""},
-    {{"Texts", "Strings", "Spanish"}, kText, false, ""},
-    {{"Texts", "Text"}, kText, false, ""},
-    {{"Texts", "Text", "ActionScript"}, kText, false, ""},
-    {{"Texts", "Text", "CSS"}, kText, false, ""},
-    {{"Texts", "Text", "Documentation"}, kText, false, ""},
-    {{"Texts", "Text", "HTML"}, kText, false, ""},
-    {{"Texts", "Text", "JavaScript"}, kText, false, ""},
-    {{"Texts", "Text", "JSON"}, kText, false, ""},
-    {{"Texts", "Text", "Licenses"}, kText, false, ""},
-    {{"Texts", "Text", "PHP"}, kText, false, ""},
-    {{"Texts", "Text", "Plain text"}, kText, false, ""},
-    {{"Texts", "Text", "XML"}, kText, false, ""},
-    {{"Texts", "TextPack", "Passwords"}, kText, false, ""},
-    {{"Texts", "TextPack", "Variant"}, kText, false, ""},
-    {{"Texts", "TextPack", "Voices"}, kText, false, ""},
-    {{"Textures", "ATEC"}, kTextures, true, ""},
-    {{"Textures", "ATET"}, kTextures, true, ""},
-    {{"Textures", "ATTX"}, kTextures, true, ""},
-    {{"Textures", "CTEU"}, kTextures, true, ""},
-    {{"Textures", "CTEX"}, kTextures, true, ""},
-    {{"Textures", "DDS"}, kTextures, true, ""},
-    {{"Textures", "Generic Textures"}, kTextures, true, ""},
-    {{"Textures", "JPEG"}, kTextures, true, ""},
-    {{"Textures", "Map Textures"}, kTextures, true, ""},
-    {{"Textures", "Other ArenaNet"}, kTextures, true, ""},
-    {{"Textures", "PNG"}, kTextures, true, ""},
-    {{"Textures", "UI Textures"}, kTextures, true, ""},
-    {{"Textures", "WebP"}, kTextures, true, ""},
-    {{"Web browser", "Flash"}, kOther, false, ""},
-    {{"Web browser", "ICU data"}, kOther, false, ""},
-    {{"Web browser", "Resource packs"}, kOther, false, ""},
-    {{"Web browser", "V8 snapshots"}, kOther, false, ""},
-    {{"Other", "Binary"}, kOther, false, ""},
-    {{"Other", "Empty"}, kOther, false, ""},
-    {{"Other", "Unknown"}, kOther, false, ""},
+// Every category's icon, by its place in the tree. The order is that of
+// src/shell/ui/category_icons.slint.
+constexpr const char* kCategoryIcons[][2] = {
+    {"All entries", "all"},
+    {"Binaries", "binaries"},
+    {"Binaries / DLL", "dll"},
+    {"Binaries / EXE", "exe"},
+    {"Bink Videos", "video"},
+    {"Cinematics", "cinematic"},
+    {"Composite Data", "composite"},
+    {"Fonts", "fonts"},
+    {"Fonts / Bitmap", "font-bitmap"},
+    {"Fonts / Bitmap / Font table (AFNT)", "font-table"},
+    {"Fonts / Bitmap / Glyph pages", "glyph-pages"},
+    {"Fonts / EOT", "font-eot"},
+    {"Fonts / TrueType", "font-truetype"},
+    {"Fonts / WOFF", "font-woff"},
+    {"Manifests", "manifests"},
+    {"Manifests / Game Content Portal", "portal"},
+    {"Manifests / Model Collision", "collision-list"},
+    {"Manifests / TextPack", "textpack-list"},
+    {"Maps", "maps"},
+    {"Maps / Maps (mapc)", "map"},
+    {"Maps / Shadows (mpsd)", "map-shadow"},
+    {"Maps / World map tiles (PIMG)", "map-tiles"},
+    {"Maps / Model collision (hvkC)", "collision"},
+    {"Maps / Map metadata", "map-metadata"},
+    {"Materials", "materials"},
+    {"Models", "models"},
+    {"Models / Animation", "animation"},
+    {"Models / Animation / Animation sequences", "anim-sequences"},
+    {"Models / Animation / Animation sets", "anim-sets"},
+    {"Models / Animation / Animations", "anim-clip"},
+    {"Models / Animation / Bone scales", "bone-scales"},
+    {"Models / Animation / Emote animations", "emotes"},
+    {"Models / Animation / Skeletons", "skeletons"},
+    {"Models / Meshes", "meshes"},
+    {"Models / Meshes / Empty", "mesh-empty"},
+    {"Models / Meshes / Models with animation", "mesh-animated"},
+    {"Models / Meshes / Models without animation", "mesh-static"},
+    {"Models / Meshes / Only materials", "mesh-materials"},
+    {"Sounds", "sounds"},
+    {"Sounds / asndMP3", "sound-asnd-mp3"},
+    {"Sounds / asndOgg", "sound-asnd-ogg"},
+    {"Sounds / asnd", "sound-asnd"},
+    {"Sounds / Audio scripts", "sound-script"},
+    {"Sounds / MP3", "sound-mp3"},
+    {"Sounds / Ogg", "sound-ogg"},
+    {"Sounds / Packed sounds", "sound-packed"},
+    {"Sounds / PackedMP3", "sound-packed-mp3"},
+    {"Sounds / PackedOgg", "sound-packed-ogg"},
+    {"Sounds / Soundbank indexes", "sound-index"},
+    {"Sounds / Soundbanks", "soundbank"},
+    {"Star fields", "stars"},
+    {"Texts", "texts"},
+    {"Texts / EULA", "eula"},
+    {"Texts / Game Content", "game-content"},
+    {"Texts / Strings", "strings"},
+    {"Texts / Strings / Chinese", "lang-zh"},
+    {"Texts / Strings / English", "lang-en"},
+    {"Texts / Strings / French", "lang-fr"},
+    {"Texts / Strings / German", "lang-de"},
+    {"Texts / Strings / Korean", "lang-ko"},
+    {"Texts / Strings / Spanish", "lang-es"},
+    {"Texts / Text", "text"},
+    {"Texts / Text / ActionScript", "text-as"},
+    {"Texts / Text / CSS", "text-css"},
+    {"Texts / Text / Documentation", "text-doc"},
+    {"Texts / Text / HTML", "text-html"},
+    {"Texts / Text / JavaScript", "text-js"},
+    {"Texts / Text / JSON", "text-json"},
+    {"Texts / Text / Licenses", "text-license"},
+    {"Texts / Text / PHP", "text-php"},
+    {"Texts / Text / Plain text", "text-plain"},
+    {"Texts / Text / XML", "text-xml"},
+    {"Texts / TextPack", "textpack"},
+    {"Texts / TextPack / Passwords", "password"},
+    {"Texts / TextPack / Variant", "variant"},
+    {"Texts / TextPack / Voices", "voice"},
+    {"Textures", "textures"},
+    {"Textures / ATEC", "tex-atec"},
+    {"Textures / ATET", "tex-atet"},
+    {"Textures / ATTX", "tex-attx"},
+    {"Textures / CTEU", "tex-cteu"},
+    {"Textures / CTEX", "tex-ctex"},
+    {"Textures / DDS", "tex-dds"},
+    {"Textures / Generic Textures", "tex-generic"},
+    {"Textures / JPEG", "tex-jpeg"},
+    {"Textures / Map Textures", "tex-map"},
+    {"Textures / Other ArenaNet", "tex-other"},
+    {"Textures / PNG", "tex-png"},
+    {"Textures / UI Textures", "tex-ui"},
+    {"Textures / WebP", "tex-webp"},
+    {"Web browser", "web"},
+    {"Web browser / Flash", "web-flash"},
+    {"Web browser / ICU data", "web-icu"},
+    {"Web browser / Resource packs", "web-pak"},
+    {"Web browser / V8 snapshots", "web-v8"},
+    {"Other", "other"},
+    {"Other / Binary", "binary"},
+    {"Other / Empty", "empty"},
+    {"Other / Unknown", "unknown"},
+    {nullptr, "size"},   // the nodes that split a texture kind by size
 };
 
 /// The most size nodes one format gets; the rest share "Other sizes".
 constexpr size_t kMaxSizeNodes = 40;
 
-int path_depth(const KindDef& d) { return d.path[2] ? 3 : d.path[1] ? 2 : 1; }
+constexpr int kKinds = static_cast<int>(Kind::Count);
 
 std::string leaf_of_path(const std::string& path) {
     const size_t cut = path.find_last_of("/\\");
@@ -148,13 +139,6 @@ std::string leaf_of_path(const std::string& path) {
     return leaf.empty() ? path : leaf;
 }
 
-bool starts_with_ci(const std::string& s, const char* p) {
-    const size_t n = std::strlen(p);
-    if (s.size() < n) return false;
-    for (size_t i = 0; i < n; ++i)
-        if (std::tolower(static_cast<unsigned char>(s[i])) != std::tolower(static_cast<unsigned char>(p[i]))) return false;
-    return true;
-}
 
 std::string lower(std::string s) {
     for (char& ch : s) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
@@ -167,137 +151,18 @@ std::string size_label(uint32_t w, uint32_t h) {
 
 } // namespace
 
-const char* kind_label(Kind k) {
-    const int i = static_cast<int>(k);
-    if (i < 0 || i >= kKinds) return "";
-    return kDefs[i].path[path_depth(kDefs[i]) - 1];
+std::vector<const char*> category_icons() {
+    std::vector<const char*> v;
+    for (const auto& row : kCategoryIcons) v.push_back(row[1]);
+    return v;
 }
 
-std::string kind_path(Kind k) {
-    const int i = static_cast<int>(k);
-    if (i < 0 || i >= kKinds) return {};
-    std::string out;
-    for (int d = 0; d < path_depth(kDefs[i]); ++d) out += (d ? " / " : "") + std::string(kDefs[i].path[d]);
-    return out;
+uint8_t category_icon(const std::string& path) {
+    uint8_t i = 0;
+    while (kCategoryIcons[i][0] && path != kCategoryIcons[i][0]) ++i;
+    return i;
 }
 
-const char* kind_note(Kind k) {
-    const int i = static_cast<int>(k);
-    return i < 0 || i >= kKinds ? "" : kDefs[i].note;
-}
-
-Kind classify(const CatalogInput& e, bool rig_has_animation_set) {
-    const std::string& t = e.type;
-    if (t == "packfile") {
-        const std::string& c = e.container;
-        if (c == "MODL") {
-            // A file with no GEOM chunk at all is one animation's data (an ANIM chunk
-            // alone); the remaining models are filed by their indexed parts. Without
-            // meshes, inline bones take precedence, then animations, then materials.
-            if (!e.geom) return Kind::Animations;
-            if (e.fact.empty()) return Kind::Meshes;
-            auto has = [&](char part) { return e.fact.find(part) != std::string::npos; };
-            if (has('g')) return has('c') || rig_has_animation_set ? Kind::MeshAnimated : Kind::MeshStatic;
-            if (has('s')) return Kind::Skeletons;
-            // A materials-only model can carry a list of imports without a clip of its own.
-            if (has('a') && (!has('m') || !has('i'))) return Kind::AnimSets;
-            return has('m') ? Kind::MeshMaterials : Kind::MeshEmpty;
-        }
-        if (c == "ASND") {
-            // "<codec>:<format byte>"; "?" when the data is not a whole audio file.
-            const std::string codec = e.fact.substr(0, e.fact.find(':'));
-            if (codec == "mp3" || codec == "mp2" || codec == "mp1") return Kind::PackedMp3;
-            if (codec == "ogg") return Kind::PackedOgg;
-            return Kind::Packed;
-        }
-        static const std::map<std::string, Kind> by_container = {
-            {"hvkC", Kind::MapCollision}, {"bone", Kind::BoneScales}, {"anic", Kind::AnimSequences},
-            {"emoc", Kind::Emotes}, {"ABNK", Kind::Banks}, {"AMSP", Kind::AudioScripts},
-            {"ABIX", Kind::BankIndexes}, {"mapc", Kind::Map}, {"mpsd", Kind::MapShadow},
-            {"PIMG", Kind::MapTiles}, {"prlt", Kind::PortalManifest}, {"mMet", Kind::MapMetadata},
-            {"AMAT", Kind::Material}, {"CINP", Kind::Cinematic}, {"cntc", Kind::GameContent},
-            {"txtm", Kind::TextPackManifest}, {"txtv", Kind::TextPackVoices}, {"txtV", Kind::TextPackVariants},
-            {"txtp", Kind::TextPackPasswords}, {"eula", Kind::Eula}, {"cmpc", Kind::Composite},
-            {"STAR", Kind::StarField}, {"AFNT", Kind::FontTable}, {"cmaC", Kind::CollisionManifest},
-        };
-        auto it = by_container.find(c);
-        return it == by_container.end() ? Kind::Unknown : it->second;
-    }
-    if (t == "texture") {
-        static const std::map<std::string, Kind> by_magic = {
-            {"ATEX", Kind::TexGeneric}, {"ATEU", Kind::TexUi}, {"ATEP", Kind::TexMap}, {"ATEC", Kind::TexAtec},
-            {"ATET", Kind::TexAtet}, {"ATTX", Kind::TexAttx}, {"CTEX", Kind::TexCtex}, {"CTEU", Kind::TexCteu},
-        };
-        auto it = by_magic.find(e.magic);
-        return it == by_magic.end() ? Kind::TexOther : it->second;
-    }
-    if (t == "text") {
-        // db/catalog_facts.h kTextKinds.
-        static const std::map<std::string, Kind> by_fact = {
-            {"actionscript", Kind::TextActionScript}, {"css", Kind::TextCss},
-            {"documentation", Kind::TextDocumentation}, {"html", Kind::TextHtml},
-            {"javascript", Kind::TextJavaScript}, {"json", Kind::TextJson}, {"license", Kind::TextLicense},
-            {"php", Kind::TextPhp}, {"plain", Kind::TextPlain}, {"xml", Kind::TextXml},
-        };
-        auto it = by_fact.find(e.fact);
-        if (it != by_fact.end()) return it->second;
-        // An index from before the facts: the stored first four bytes split the HTML
-        // pages from the scripts, as the catalogue always did (UI1 §3.2).
-        if (e.fact.empty()) {
-            const std::string& m = e.magic;
-            if (starts_with_ci(m, "<!do") || starts_with_ci(m, "<htm") || starts_with_ci(m, "..<!")) return Kind::TextHtml;
-            if (starts_with_ci(m, "yui") || starts_with_ci(m, "var ") || starts_with_ci(m, "/*") ||
-                starts_with_ci(m, "!fun") || starts_with_ci(m, "(fun") || starts_with_ci(m, "requ") ||
-                starts_with_ci(m, "cons"))
-                return Kind::TextJavaScript;
-        }
-        return Kind::Text;
-    }
-    if (t == "strs") {
-        // db/catalog_facts.h language_code().
-        static const std::map<std::string, Kind> by_fact = {
-            {"zh", Kind::StringsZh}, {"en", Kind::StringsEn}, {"fr", Kind::StringsFr},
-            {"de", Kind::StringsDe}, {"ko", Kind::StringsKo}, {"es", Kind::StringsEs},
-        };
-        auto it = by_fact.find(e.fact);
-        return it == by_fact.end() ? Kind::Strings : it->second;
-    }
-    if (t == "asnd") return e.container == "mp3" ? Kind::RawAsndMp3 : e.container == "ogg" ? Kind::RawAsndOgg : Kind::RawAsnd;
-    if (t == "binary") return e.glyphs ? Kind::FontGlyphs : Kind::Binary;
-    static const std::map<std::string, Kind> by_type = {
-        {"dds", Kind::TexDds}, {"png", Kind::TexPng}, {"webp", Kind::TexWebp}, {"riff", Kind::TexWebp},
-        {"jpeg", Kind::TexJpeg}, {"bink", Kind::Bink}, {"mp3", Kind::Mp3}, {"ogg", Kind::Ogg},
-        {"ttf", Kind::FontTrueType}, {"woff", Kind::FontWoff}, {"eot", Kind::FontEot},
-        {"dll", Kind::Dll}, {"exe", Kind::Exe}, {"pak", Kind::Pak}, {"icu", Kind::Icu}, {"v8", Kind::V8},
-        {"swf", Kind::Flash}, {"empty", Kind::Empty},
-    };
-    auto it = by_type.find(t);
-    return it == by_type.end() ? Kind::Unknown : it->second;
-}
-
-std::string type_label(const CatalogInput& e, Kind k) {
-    if (e.type.empty()) return {};
-    const char* name = nullptr;
-    if (e.type == "packfile" && !e.container.empty()) name = castlemist::db::container_type_name(e.container);
-    if (!name) name = castlemist::db::coarse_type_name(e.type);
-    std::string out = name ? name : (e.container.empty() ? e.type : e.container);
-    switch (k) {
-    case Kind::Animations: out += " (animation)"; break;
-    case Kind::AnimSets: out += " (animation set)"; break;
-    case Kind::Skeletons: out += " (skeleton)"; break;
-    case Kind::MeshMaterials: out += " (materials only)"; break;
-    case Kind::MeshEmpty: out += " (empty)"; break;
-    case Kind::FontGlyphs: out = "Bitmap font glyphs"; break;
-    case Kind::PackedMp3: out += " (MP3)"; break;
-    case Kind::PackedOgg: out += " (Ogg)"; break;
-    default:
-        if (e.type == "texture" && !e.magic.empty()) out += " (" + e.magic + ")";
-        else if ((e.type == "text" && k != Kind::Text) || (e.type == "strs" && k != Kind::Strings))
-            out += std::string(" (") + kind_label(k) + ")";
-        break;
-    }
-    return out;
-}
 
 std::string Catalog::path_of_node(int node) const {
     if (node < 0 || static_cast<size_t>(node) >= nodes.size()) return {};
@@ -335,22 +200,7 @@ std::shared_ptr<const Catalog> build_catalog(std::vector<CatalogInput> rows,
     rows.erase(std::unique(rows.begin(), rows.end(),
                            [](const CatalogInput& a, const CatalogInput& b) { return a.base_id == b.base_id; }),
                rows.end());
-
-    std::unordered_set<uint32_t> rigs_with_animation_sets;
-    for (CatalogInput& e : rows) {
-        // Before r5, meshes lacked clip facts and an animation bank with materials
-        // could be just an import list (axm vs aixm). Keep these at the parent
-        // until rebuilt. Inline skeletons still have an unambiguous category.
-        if (clue_revision < db::kModelAnimationClueRevision && e.container == "MODL") {
-            const auto has = [&](char part) { return e.fact.find(part) != std::string::npos; };
-            if (has('g') || (has('a') && has('m') && !has('s'))) e.fact.clear();
-        }
-        // All banks that reference an external rig without a mesh or inline skeleton
-        // contribute the rig, including the materials lists that only import clips.
-        if (e.rig_file_id && e.geom && e.fact.find('a') != std::string::npos &&
-            e.fact.find('x') != std::string::npos && e.fact.find('g') == std::string::npos)
-            rigs_with_animation_sets.insert(e.rig_file_id);
-    }
+    const std::vector<Kind> kinds = db::classify_rows(rows, clue_revision);
 
     const size_t n = rows.size();
     c->base_id.resize(n);
@@ -366,20 +216,22 @@ std::shared_ptr<const Catalog> build_catalog(std::vector<CatalogInput> rows,
     auto size_key = [](const CatalogInput& e) { return (static_cast<uint64_t>(e.width) << 32) | e.height; };
     for (size_t r = 0; r < n; ++r) {
         const CatalogInput& e = rows[r];
-        const bool rig_has_animation_set = e.rig_file_id && rigs_with_animation_sets.contains(e.rig_file_id);
-        const Kind k = indexed ? classify(e, rig_has_animation_set) : Kind::Unknown;
+        // Filed with the shared taxonomy (db/entry_kind.h), as the command-line tools file them.
+        const Kind k = indexed ? kinds[r] : Kind::Unknown;
         const int ki = static_cast<int>(k);
         c->base_id[r] = e.base_id;
         c->kind[r] = static_cast<uint8_t>(k);
         ++count[ki];
-        if (indexed && kDefs[ki].by_size && e.width && e.height) ++sizes[ki][size_key(e)];
+        if (indexed && kind_def(k).by_size && e.width && e.height) ++sizes[ki][size_key(e)];
         std::string lab = type_label(e, k);
         auto [li, fresh] = label_ids.try_emplace(lab, static_cast<uint16_t>(c->labels.size()));
         if (fresh) c->labels.push_back(lab);
         c->label[r] = li->second;
         c->size[r] = e.size;
+        if (e.rig_file_id) c->rig_rows.emplace_back(e.rig_file_id, static_cast<uint32_t>(r));
         c->row_of_base.emplace(e.base_id, static_cast<uint32_t>(r));
     }
+    std::sort(c->rig_rows.begin(), c->rig_rows.end());
     // Labels ranked alphabetically, so a Type sort compares one number per row.
     std::vector<uint16_t> by_name(c->labels.size());
     for (size_t i = 0; i < by_name.size(); ++i) by_name[i] = static_cast<uint16_t>(i);
@@ -407,25 +259,26 @@ std::shared_ptr<const Catalog> build_catalog(std::vector<CatalogInput> rows,
             c->leaf_tone.push_back(tone);
             return id;
         };
-        auto add_node = [&](const std::string& label, int parent, uint8_t tone) {
+        auto add_node = [&](const std::string& label, int parent, uint8_t tone, const std::string& path = {}) {
             Node nd;
             nd.label = label;
             nd.parent = parent;
             nd.depth = parent < 0 ? 0 : c->nodes[static_cast<size_t>(parent)].depth + 1;
             nd.tone = tone;
+            nd.icon = category_icon(path);
             if (parent >= 0) c->nodes[static_cast<size_t>(parent)].has_children = true;
             c->nodes.push_back(std::move(nd));
             return static_cast<int>(c->nodes.size()) - 1;
         };
         for (int k = 0; k < kKinds; ++k) {
             if (!count[k]) continue;
-            const KindDef& def = kDefs[k];
+            const db::KindDef& def = db::kind_def(static_cast<Kind>(k));
             int node = -1;
             std::string path;
-            for (int d = 0; d < path_depth(def); ++d) {
+            for (int d = 0; d < db::kind_depth(static_cast<Kind>(k)); ++d) {
                 path += (d ? " / " : "") + std::string(def.path[d]);
                 auto it = node_at.find(path);
-                node = it != node_at.end() ? it->second : (node_at[path] = add_node(def.path[d], node, def.tone));
+                node = it != node_at.end() ? it->second : (node_at[path] = add_node(def.path[d], node, def.tone, path));
             }
             kind_leaf[k] = add_leaf(node, def.tone);
             // Sizes: only where there is more than one, the commonest kMaxSizeNodes each
@@ -510,86 +363,17 @@ std::shared_ptr<const Catalog> load_catalog_from_index(const std::function<void(
     if (!read.token.current) throw IndexChangedWhileRead();
     auto unchanged = [&] { return catalog_source_holds(read, read.archive, db::connection_state(),
                                                        db::change_token(read.connection.connection)); };
+    // The rows as the catalogue classifies them (db/entry_kind.h; the command-line
+    // census reads the same). Any SQLite failure leaves the catalogue unbuilt (the
+    // worker reports it) rather than ready with part of the archive. A stage that
+    // fails because the connection went or the file was committed to under it reports
+    // that (and is read again), not a failure of the index itself.
     std::vector<CatalogInput> rows;
-    rows.reserve(db::entry_count() + 16);
-    // Each loader streams in base-id order; any SQLite failure leaves the catalogue
-    // unbuilt (the worker reports it) rather than ready with part of the archive.
-    // A stage that fails because the connection went or the file was committed to under
-    // it reports that (and is read again), not a failure of the index itself.
-    auto must = [&](bool ok, const char* what) {
-        if (ok) return;
+    if (const char* what = db::load_catalog_inputs(rows, step)) {
         if (!unchanged()) throw IndexChangedWhileRead();
         throw std::runtime_error(std::string("the index could not be read (") + what + ")");
-    };
-
-    step("Reading entries", 0.05f);
-    must(db::load_catalog_entries([&](const db::CatalogEntryRow& r) {
-             CatalogInput e;
-             e.base_id = r.base_id;
-             e.type = r.type;
-             e.container = r.container;
-             if (e.type == "texture" || e.type == "text") e.magic = r.magic;
-             e.size = r.size > 0 ? static_cast<uint64_t>(r.size) : 0;
-             e.geom = r.geom;
-             rows.push_back(std::move(e));
-         }),
-         "entries");
-    // The rows are in base-id order and so is every stream below: a cursor that only moves
-    // forward finds each row, with a search only when a stream is out of step.
-    size_t at = 0;
-    auto find = [&](uint32_t base) -> CatalogInput* {
-        if (at >= rows.size() || rows[at].base_id > base) at = 0;
-        if (at < rows.size() && rows[at].base_id < base) {
-            if (at + 1 < rows.size() && rows[at + 1].base_id >= base) {
-                ++at;
-            } else {
-                at = static_cast<size_t>(std::lower_bound(rows.begin() + static_cast<long>(at), rows.end(), base,
-                                                          [](const CatalogInput& e, uint32_t b) { return e.base_id < b; }) -
-                                         rows.begin());
-            }
-        }
-        return at < rows.size() && rows[at].base_id == base ? &rows[at] : nullptr;
-    };
-
-    step("Reading texture sizes", 0.40f);
-    at = 0;
-    must(db::load_texture_sizes([&](uint32_t base, uint32_t w, uint32_t h) {
-             if (CatalogInput* e = find(base)) {
-                 e->width = w;
-                 e->height = h;
-             }
-         }),
-         "texture sizes");
-
+    }
     const int clue_revision = db::clue_revision_of(db::status().clue_provenance);
-    step("Reading what each entry holds", 0.55f);
-    at = 0;
-    must(db::load_entry_facts([&](uint32_t base, const char* kind, uint32_t w, uint32_t h) {
-             CatalogInput* e = find(base);
-             if (!e) return;
-             e->fact = kind ? kind : "";
-             if (w && h) {
-                 e->width = w;
-                 e->height = h;
-             }
-         }),
-         "entry facts");
-    at = 0;
-    must(db::load_model_rig_links([&](uint32_t base, uint32_t rig_file_id) {
-             if (CatalogInput* e = find(base)) e->rig_file_id = rig_file_id;
-         }),
-         "model rig links");
-    at = 0;
-    must(db::load_font_glyph_files([&](uint32_t base) {
-             if (CatalogInput* e = find(base)) e->glyphs = true;
-         }),
-         "font links");
-    at = 0;
-    must(db::load_string_languages([&](uint32_t base, int language) {
-             CatalogInput* e = find(base);
-             if (e && e->type == "strs") e->fact = db::language_code(language);
-         }),
-         "string languages");
 
     step("Reading asset paths", 0.82f);
     std::unordered_map<uint32_t, std::string> paths;
@@ -630,14 +414,14 @@ std::vector<uint32_t> sort_rows(const Catalog& c, SortColumn col, bool ascending
         break;
     }
     case SortColumn::Name: {
-        // Named rows first (real names, then guesses), by their lower-cased name;
+        // Named rows first (real names, then guesses, then folders), by their lower-cased name;
         // then the unnamed in base id order -- the classic list's tier order.
-        std::vector<std::tuple<bool, std::string, uint32_t>> named;
+        std::vector<std::tuple<int, std::string, uint32_t>> named;
         named.reserve(names.size());
         std::vector<uint8_t> has(n, 0);
         for (const auto& [row, nm] : names) {
             if (nm.text.empty() || row >= n) continue;
-            named.emplace_back(nm.guess, lower(nm.text), row);
+            named.emplace_back(nm.folder ? 2 : nm.guess ? 1 : 0, lower(nm.text), row);
             has[row] = 1;
         }
         std::sort(named.begin(), named.end());
@@ -650,6 +434,20 @@ std::vector<uint32_t> sort_rows(const Catalog& c, SortColumn col, bool ascending
     }
     if (!ascending) std::reverse(out.begin(), out.end());
     return out;
+}
+
+std::vector<uint32_t> models_of_rig(const Catalog& c, const std::vector<uint32_t>& rig_files, uint32_t except) {
+    std::vector<uint32_t> rows;
+    for (uint32_t file : rig_files) {
+        auto it = std::lower_bound(c.rig_rows.begin(), c.rig_rows.end(), std::pair<uint32_t, uint32_t>(file, 0));
+        for (; it != c.rig_rows.end() && it->first == file; ++it)
+            if (c.base_id[it->second] != except) rows.push_back(it->second);
+    }
+    std::sort(rows.begin(), rows.end());
+    rows.erase(std::unique(rows.begin(), rows.end()), rows.end());
+    std::stable_partition(rows.begin(), rows.end(), [&c](uint32_t r) { return is_mesh_kind(c.kind_of_row(r)); });
+    for (uint32_t& r : rows) r = c.base_id[r];
+    return rows;
 }
 
 bool is_id_query(const std::string& query) {
@@ -709,8 +507,10 @@ std::vector<uint32_t> filter_rows(const Catalog& c, const std::vector<uint32_t>&
                    return std::tolower(static_cast<unsigned char>(a)) == b;
                }) != s.end();
     };
+    // Not a folder's: its row may show a guess by now, and "gw2" is in every path.
+    // name_hits has the rows that show a matching folder.
     for (const auto& [row, nm] : names)
-        if (row < hit.size() && (contains(nm.text) || contains(nm.path))) hit[row] = 1;
+        if (row < hit.size() && !nm.folder && (contains(nm.text) || contains(nm.path))) hit[row] = 1;
     for (uint32_t base : name_hits)
         if (auto it = c.row_of_base.find(base); it != c.row_of_base.end()) hit[it->second] = 1;
     for (uint32_t r : order)

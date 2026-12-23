@@ -176,6 +176,23 @@ std::vector<LodViewLevelStats> lod_view_level_stats(const ModelPreview& m) {
     return out;
 }
 
+int lod_view_set_vertices(const std::vector<uint32_t>& indices, size_t vertices) {
+    std::vector<bool> used(vertices, false);
+    int n = 0;
+    for (uint32_t i : indices)
+        if (i < vertices && !used[i]) {
+            used[i] = true;
+            ++n;
+        }
+    return n;
+}
+
+int mesh_uv_sets(uint32_t fvf) {
+    int n = 0;
+    for (int i = 0; i < 8; ++i) n += (fvf & ((0x100u | 0x10000u) << i)) != 0;
+    return n;
+}
+
 bool lod_view_levels_identical(const std::vector<LodViewLevelStats>& stats) {
     if (stats.size() < 2) return false;
     for (size_t i = 1; i < stats.size(); ++i)

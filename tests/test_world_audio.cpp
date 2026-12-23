@@ -13,7 +13,10 @@
 
 #include <cmath>
 #include <cstring>
+#include <initializer_list>
+#include <set>
 #include <string>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -392,4 +395,417 @@ CM_TEST(world_audio, amsp_audio_settings_and_links) {
     CHECK_EQ(picks[1].when, std::string("night"));
     CHECK_EQ(picks[1].resolvedBy, std::string("namePair"));
     CHECK(eg::resolve_map_music(H, {}, {"WildDelta"}).empty());   // stem "wild" is under 5 letters
+}
+
+#include "castlemist/world/map_sounds.h"
+
+// The map's ambience: the map file's audi chunk where it names a script, else the map object's
+// slots 56 (surface) and 64 (underwater), each for day and night.
+CM_TEST(world_audio, map_ambience_from_the_map_object) {
+    namespace cw = castlemist::world;
+    using K = cw::MapSoundKind;
+    cw::WorldScene s;
+    // Nothing read: no ambience, nothing invented.
+    cw::MapAmbience a = cw::map_ambience(s);
+    CHECK(a.uses.empty());
+    CHECK_FALSE(a.fromAudi);
+    CHECK_EQ(a.objectDataId, uint32_t(0));
+
+    // A placeholder object first (no script), then the one that names both beds.
+    cw::MapDefObject none;
+    none.dataId = 7;
+    cw::MapDefObject o;
+    o.dataId = 1558;
+    o.ambientSurface = 499712;
+    o.ambientUnderwater = 2666519;
+    s.mapDef.objects = {none, o};
+    a = cw::map_ambience(s);
+    CHECK_EQ(a.uses.size(), size_t(4));
+    CHECK_EQ(a.objectDataId, uint32_t(1558));
+    CHECK_FALSE(a.objectsDisagree);
+    for (K k : {K::AmbientDaySurface, K::AmbientNightSurface}) {
+        const cw::MapSoundUse* u = a.find(k);
+        CHECK(u != nullptr);
+        if (!u) return;
+        CHECK_EQ(u->script, uint32_t(499712));
+        CHECK(u->source == "contentObject");
+        CHECK_EQ(u->contentObject, uint32_t(1558));
+        CHECK_EQ(u->field, uint32_t(56));
+    }
+    for (K k : {K::AmbientDayUnderwater, K::AmbientNightUnderwater}) {
+        const cw::MapSoundUse* u = a.find(k);
+        CHECK(u != nullptr);
+        if (!u) return;
+        CHECK_EQ(u->script, uint32_t(2666519));
+        CHECK_EQ(u->field, uint32_t(64));
+    }
+    CHECK(std::string(cw::map_sound_key(K::AmbientDaySurface)) == "daySurface");
+    CHECK(std::string(cw::map_sound_key(K::AmbientNightUnderwater)) == "nightUnderwater");
+
+    // Only a surface script: the underwater kinds are left out.
+    s.mapDef.objects[1].ambientUnderwater = 0;
+    a = cw::map_ambience(s);
+    CHECK_EQ(a.uses.size(), size_t(2));
+    CHECK(a.find(K::AmbientDayUnderwater) == nullptr);
+
+    // A second object with another script: the first is used, and the difference is flagged.
+    cw::MapDefObject other;
+    other.dataId = 1522;
+    other.ambientSurface = 499710;
+    s.mapDef.objects.push_back(other);
+    a = cw::map_ambience(s);
+    CHECK(a.objectsDisagree);
+    CHECK_EQ(a.find(K::AmbientDaySurface)->script, uint32_t(499712));
+
+    // A script in the map file's own audio chunk wins, and then the object fills no gap.
+    s.extras.audio.ambientNightSurface = 12;
+    a = cw::map_ambience(s);
+    CHECK(a.fromAudi);
+    CHECK_EQ(a.uses.size(), size_t(1));
+    CHECK_EQ(a.uses[0].script, uint32_t(12));
+    CHECK(a.uses[0].source == "audi");
+    CHECK(a.uses[0].kind == K::AmbientNightSurface);
+}
+
+// Each bed comes from the first map object that names one; the placeholder script is no bed.
+CM_TEST(world_audio, map_ambience_looks_through_all_map_objects) {
+    namespace cw = castlemist::world;
+    using K = cw::MapSoundKind;
+    cw::WorldScene s;
+    cw::MapDefObject first;    // lowest id: an underwater script only
+    first.dataId = 10;
+    first.ambientUnderwater = 729665;
+    cw::MapDefObject placeholder;
+    placeholder.dataId = 11;
+    placeholder.ambientSurface = cw::kPlaceholderAmbience;
+    placeholder.ambientUnderwater = cw::kPlaceholderAmbience;
+    cw::MapDefObject later;    // the surface bed
+    later.dataId = 12;
+    later.ambientSurface = 234377;
+    later.ambientUnderwater = 729665;
+    s.mapDef.objects = {first, placeholder, later};
+    const cw::MapAmbience a = cw::map_ambience(s);
+    CHECK_EQ(a.uses.size(), size_t(4));
+    CHECK_FALSE(a.objectsDisagree);
+    const cw::MapSoundUse* surface = a.find(K::AmbientDaySurface);
+    const cw::MapSoundUse* under = a.find(K::AmbientDayUnderwater);
+    CHECK(surface && under);
+    if (!surface || !under) return;
+    CHECK_EQ(surface->script, uint32_t(234377));
+    CHECK_EQ(surface->contentObject, uint32_t(12));
+    CHECK_EQ(under->script, uint32_t(729665));
+    CHECK_EQ(under->contentObject, uint32_t(10));
+    CHECK_EQ(a.objectDataId, uint32_t(12));
+
+    // Only placeholders: no ambience at all.
+    s.mapDef.objects = {placeholder};
+    CHECK(cw::map_ambience(s).uses.empty());
+}
+
+// Which sounds of a prop's script play by themselves.
+CM_TEST(world_audio, prop_sound_plan_plays_loops_and_repeats) {
+    namespace cw = castlemist::world;
+    namespace cm = castlemist::model;
+    auto sound = [](const char* name, uint8_t loopMode, float repeatMax = 0) {
+        cm::MetaSound m;
+        m.name = cm::tokenizeBoneName(name);
+        m.loopMode = loopMode;
+        m.repeatTime = {repeatMax / 2, repeatMax};
+        m.files.push_back({});
+        m.files[0].fileId = 5;
+        return m;
+    };
+    auto trigger = [](const char* name, std::initializer_list<const char*> cues) {
+        cm::SoundTrigger t;
+        t.name = cm::tokenizeBoneName(name);
+        for (const char* c : cues) { cm::SoundMarker k; k.cue = cm::tokenizeBoneName(c); t.markers.push_back(k); }
+        return t;
+    };
+    // No trigger keys (a wall torch): the loop plays, the one-shot does not.
+    cm::SoundScript torch;
+    torch.sounds = {sound("fire", 1), sound("ignite", 0), sound("creak", 0, 12)};
+    cw::PropSoundPlan p = cw::prop_sound_plan(torch, 0);
+    CHECK(p.by == "auto");
+    CHECK(p.play == (std::vector<size_t>{0, 2}));   // the loop and the repeating sound
+    CHECK_EQ(p.leftOut.size(), size_t(1));
+    CHECK_EQ(p.leftOut[0].first, size_t(1));
+    CHECK(p.leftOut[0].second.find("one-shot") != std::string::npos);
+
+    // Trigger keys: only what the prop's clip cues (zeropose when the prop has no clip of its own).
+    cm::SoundScript machine;
+    machine.sounds = {sound("hum", 1), sound("debris", 1), sound("alarm", 1)};
+    machine.triggers = {trigger("zeropose", {"hum"}), trigger("alert", {"alarm"})};
+    p = cw::prop_sound_plan(machine, 0);
+    CHECK(p.by == "clip");
+    CHECK(p.play == (std::vector<size_t>{0}));
+    CHECK_EQ(p.leftOut.size(), size_t(2));
+    p = cw::prop_sound_plan(machine, cm::tokenizeBoneName("alert"));
+    CHECK(p.play == (std::vector<size_t>{2}));
+
+    // A lamp: no zeropose, an `on` key.
+    cm::SoundScript lamp;
+    lamp.sounds = {sound("off", 0), sound("bulb", 1)};
+    lamp.triggers = {trigger("on", {"bulb"}), trigger("off", {"off"})};
+    p = cw::prop_sound_plan(lamp, 0);
+    CHECK(p.by == "on");
+    CHECK(p.play == (std::vector<size_t>{1}));
+
+    // Trigger keys, none of them the prop's: only loops no key cues.
+    cm::SoundScript door;
+    door.sounds = {sound("wind", 1), sound("slide", 1)};
+    door.triggers = {trigger("open", {"slide"})};
+    p = cw::prop_sound_plan(door, 0);
+    CHECK(p.by == "auto");
+    CHECK(p.play == (std::vector<size_t>{0}));
+
+    // Numbered keys: `on` 4 leads in, `on` 8 loops (1226352). Both are the prop's `on` key.
+    cm::SoundScript numbered;
+    numbered.sounds = {sound("turnon", 0), sound("onloop", 1), sound("offloop", 1)};
+    numbered.triggers = {trigger("on", {"turnon"}), trigger("off", {"offloop"}), trigger("on", {"onloop"})};
+    numbered.triggers[0].name |= uint64_t(4) << 60;
+    numbered.triggers[2].name |= uint64_t(8) << 60;
+    p = cw::prop_sound_plan(numbered, 0);
+    CHECK(p.by == "on");
+    CHECK(p.play == (std::vector<size_t>{1}));
+    p = cw::prop_sound_plan(numbered, cm::tokenizeBoneName("on"));   // the prop's clip, without a number
+    CHECK(p.by == "clip");
+    CHECK(p.play == (std::vector<size_t>{1}));
+    p = cw::prop_sound_plan(numbered, numbered.triggers[0].name);    // with one: that key alone
+    CHECK(p.play.empty());
+    // Cue and sound names stay exact: a sound `onloop` 8 is not the cue `onloop`.
+    numbered.sounds[1].name |= uint64_t(8) << 60;
+    CHECK(cw::prop_sound_plan(numbered, 0).play.empty());
+
+    // A cue that names a handler (1195463): the handler's code plays `fire` unless it plays already.
+    const uint64_t fire = cm::tokenizeBoneName("fire"), hfire = cm::tokenizeBoneName("hfire");
+    std::vector<uint8_t> push = {0x04, 0x02}, start, guarded;
+    for (int b = 0; b < 8; ++b) push.push_back(uint8_t(fire >> (8 * b)));
+    start = push;
+    for (uint8_t b : {0x12, 0x01, 0x00, 0x00, 0x00}) start.push_back(b);
+    guarded = push;
+    for (uint8_t b : {0x12, 0x0d, 0x00, 0x03, 0x01, 0x00, 0x00, 0x00, 0x00, 0x0b, 0x0f, 0x24, 0x00}) guarded.push_back(b);
+    guarded.insert(guarded.end(), start.begin(), start.end());
+    CHECK_EQ(cw::handler_started_sound(start), fire);
+    CHECK_EQ(cw::handler_started_sound(guarded), fire);
+    std::vector<uint8_t> stop = start;
+    stop[11] = 0x09;   // hfrlpstop
+    CHECK_EQ(cw::handler_started_sound(stop), uint64_t(0));
+    std::vector<uint8_t> other = guarded;
+    other[2] ^= 1;     // asks about another sound
+    CHECK_EQ(cw::handler_started_sound(other), uint64_t(0));
+    CHECK_EQ(cw::handler_started_sound({}), uint64_t(0));
+    cm::SoundScript brazier;
+    brazier.sounds = {sound("fire", 1)};
+    brazier.triggers = {trigger("zeropose", {"hfire"}), trigger("off", {"hstopall"})};
+    CHECK(cw::prop_sound_plan(brazier, 0).play.empty());   // the handlers' code is not known
+    CHECK(cw::prop_sound_plan(brazier, 0, {{hfire, guarded}}).play == (std::vector<size_t>{0}));
+    CHECK(cw::prop_sound_plan(brazier, 0, {{hfire, stop}}).play.empty());
+
+    // A sound without a file is never played.
+    cm::SoundScript mute;
+    mute.sounds = {sound("mute", 1)};
+    mute.sounds[0].files.clear();
+    p = cw::prop_sound_plan(mute, 0);
+    CHECK(p.play.empty());
+    CHECK_EQ(p.leftOut.size(), size_t(1));
+}
+
+namespace {
+
+/// A content pack holding 88-byte objects: (type, file slot index at 40, u64 at 48).
+castlemist::cntc::Pack sound_pack(const std::vector<std::tuple<uint32_t, uint32_t, uint64_t>>& objects) {
+    castlemist::cntc::Pack p;
+    p.file_id = 1;
+    p.file_refs = {0, 74620, 42803, 3442938, 600, 700};   // index -> file id
+    p.content.assign(objects.size() * 88, 0);
+    for (size_t i = 0; i < objects.size(); ++i) {
+        const auto& [type, fileIndex, value] = objects[i];
+        castlemist::cntc::Object o;
+        o.type = type;
+        o.begin = uint32_t(i * 88);
+        o.end = o.begin + 88;
+        o.files.emplace_back(40u, fileIndex);
+        for (int b = 0; b < 8; ++b) p.content[o.begin + 48 + b] = uint8_t(value >> (8 * b));
+        p.objects.push_back(std::move(o));
+    }
+    return p;
+}
+
+} // namespace
+
+// The content packs' prop sound objects (type 108) and weather sound objects (type 266).
+CM_TEST(world_audio, read_map_content_binds_sounds_to_props) {
+    namespace cw = castlemist::world;
+    namespace cm = castlemist::model;
+    const uint64_t rain = cm::tokenizeBoneName("rainheavy");
+    castlemist::cntc::PackSet set;
+    set.packs.push_back(sound_pack({{cw::kPropSoundType, 1, 0x1111},     // a torch of this map
+                                    {cw::kPropSoundType, 1, 0x1111},     // the same pair again: one binding
+                                    {cw::kPropSoundType, 3, 0x1111},     // a second script on the same prop
+                                    {cw::kPropSoundType, 1, 0x9999},     // a prop of another map
+                                    {cw::kPropSoundType, 3, 0x2222},
+                                    {cw::kWeatherSoundType, 2, rain},
+                                    {cw::kMapObjectType, 4, 0}}));       // the map object (file 600)
+    set.finish();
+    cw::WorldScene s;
+    s.mapFileId = 600;
+    s.models = {{72618}};
+    for (uint64_t g : {uint64_t(0x1111), uint64_t(0x2222), uint64_t(0x2222), uint64_t(0x3333)}) {
+        cw::PropInstance p;
+        p.guid = g;   // 0x2222 twice: a propInstanceArray's transforms share their base record's id
+        s.props.push_back(p);
+    }
+    cw::read_map_content(set, s, s.mapDef);
+    CHECK(s.mapDef.soundsRead);
+    CHECK(s.mapDef.source == "contentPacks");
+    CHECK_EQ(s.mapDef.propSoundObjects, size_t(5));
+    CHECK_EQ(s.mapDef.propSounds.size(), size_t(3));
+    CHECK_EQ(s.mapDef.objects.size(), size_t(1));
+    CHECK_EQ(s.mapDef.weatherSounds.size(), size_t(1));
+    CHECK_EQ(cw::weather_sound_script(s.mapDef, rain), uint32_t(42803));
+    CHECK_EQ(cw::weather_sound_script(s.mapDef, cm::tokenizeBoneName("rnrklt")), uint32_t(0));
+
+    const std::vector<cw::PropSoundEmitter> em = cw::prop_sound_emitters(s);
+    CHECK_EQ(em.size(), size_t(4));   // prop 0 twice (two scripts), props 1 and 2 once; prop 3 has none
+    if (em.size() != 4) return;
+    CHECK_EQ(em[0].prop, uint32_t(0)); CHECK_EQ(em[0].script, uint32_t(74620));
+    CHECK_EQ(em[1].prop, uint32_t(0)); CHECK_EQ(em[1].script, uint32_t(3442938));
+    CHECK_EQ(em[2].prop, uint32_t(1)); CHECK_EQ(em[2].script, uint32_t(3442938));
+    CHECK_EQ(em[3].prop, uint32_t(2));
+}
+
+#include "castlemist/exportgltf/map_sound_export.h"
+
+// audio/map_sounds.json: emitters at the props, the played sounds with their files, the reasons.
+CM_TEST(world_audio, map_sounds_json_lists_what_plays) {
+    namespace cw = castlemist::world;
+    namespace cm = castlemist::model;
+    json t;
+    t["chunks"]["AMSP"]["33"] = "TScript";
+    t["types"]["TScript"]["fields"] = json::array({arrayOf("metaSound", "TMeta")});
+    t["types"]["TMeta"]["fields"] = json::array({field("name", "qword"), arrayOf("fileName", "TFile"),
+                                                 json{{"name", "repeatTime"}, {"kind", "struct"}, {"type", "TRange"}},
+                                                 field("loopMode", "byte")});
+    t["types"]["TRange"]["fields"] = json::array({field("max", "float"), field("min", "float"), field("min", "byte")});
+    t["types"]["TFile"]["fields"] = json::array({field("fileName", "filename")});
+    // Script 74620: "fire" loops (two files), "ignite" is a one-shot, "creak" repeats every 5 to 12 s.
+    Payload p;
+    const size_t root = p.alloc(8), metas = p.alloc(3 * 26);
+    p.arr(root, 3, metas);
+    const size_t f0 = p.alloc(8), f1 = p.alloc(4), f2 = p.alloc(4);
+    p.u64(metas, cm::tokenizeBoneName("fire"));
+    p.arr(metas + 8, 2, f0);
+    p.fileAt(f0, 901); p.fileAt(f0 + 4, 902);
+    p.u8(metas + 25, 1);
+    p.u64(metas + 26, cm::tokenizeBoneName("ignite"));
+    p.arr(metas + 26 + 8, 1, f1);
+    p.fileAt(f1, 903);
+    p.u64(metas + 52, cm::tokenizeBoneName("creak"));
+    p.arr(metas + 52 + 8, 1, f2);
+    p.fileAt(f2, 904);
+    p.f32(metas + 52 + 16, 12.f);
+    p.f32(metas + 52 + 20, 5.f);
+    const std::vector<uint8_t> script = make_packfile("AMSP", 33, p.b, "AMSP");
+    auto readFile = [&](uint32_t id) { return id == 74620 || id == 42803 ? script : std::vector<uint8_t>(); };
+    std::set<uint32_t> asked;
+    auto pathOf = [&](uint32_t id) {
+        asked.insert(id);
+        return id == 904 ? std::string() : "audio/map_sounds/" + std::to_string(id) + ".mp3";   // 904 does not decode
+    };
+
+    cw::WorldScene s;
+    s.mapFileId = 600;
+    s.models = {{72618}};
+    for (int i = 0; i < 3; ++i) {
+        cw::PropInstance pr;
+        pr.guid = i < 2 ? 0x1111 + uint64_t(i) : 0x7777;
+        pr.world[0] = pr.world[5] = pr.world[10] = pr.world[15] = 1;
+        pr.world[12] = 100.f * float(i + 1); pr.world[13] = 200; pr.world[14] = -300;   // map: up is -z
+        s.props.push_back(pr);
+    }
+    s.mapDef.soundsRead = true;
+    s.mapDef.propSounds = {{0x1111, 74620}, {0x1112, 74620}, {0x7777, 555}};   // 555 is not in the archive
+    s.mapDef.weatherSounds = {{cm::tokenizeBoneName("rainheavy"), 42803}};
+    cm::Extractor::MapEnvSpawns::Block b;
+    b.kind = "global";
+    b.audio = {cm::tokenizeBoneName("rainheavy"), 0, cm::tokenizeBoneName("rnrklt")};
+    s.extras.spawns.blocks.push_back(b);
+
+    eg::MapSoundsReport rep;
+    const json j = eg::map_sounds_json(s, readFile, t, {{72618u, 74620u}}, pathOf, rep);
+    CHECK(j["format"] == "castlemist-map-sounds");
+    CHECK_EQ(rep.emitters, size_t(2));
+    CHECK_EQ(rep.silentEmitters, size_t(1));
+    CHECK_EQ(rep.weather, size_t(1));
+    CHECK_EQ(rep.weatherUnknown, size_t(1));
+    CHECK_EQ(rep.files, size_t(2));          // 901 and 902, once each though two props and the rain use them
+    CHECK_EQ(rep.filesMissing, size_t(1));   // 904
+    CHECK_FALSE(asked.count(903));           // the one-shot's file is not copied
+    CHECK_EQ(j["emitters"].size(), size_t(2));
+    const json& e0 = j["emitters"][0];
+    CHECK_EQ(e0["prop"].get<int>(), 0);
+    CHECK(e0["guid"] == "4369");
+    CHECK(e0["play"] == json({0, 2}));
+    CHECK(e0["by"] == "auto");
+    CHECK(e0["alsoModelScript"] == true);
+    CHECK(e0["map"] == json({100.0, 200.0, -300.0}));
+    CHECK_EQ(e0["unity"][0].get<float>(), 100.f * 0.0254f);
+    CHECK_EQ(e0["unity"][1].get<float>(), 300.f * 0.0254f);   // up
+    CHECK_EQ(e0["unity"][2].get<float>(), 200.f * 0.0254f);
+    const json& sc = j["scripts"]["74620"];
+    CHECK_EQ(sc["sounds"].size(), size_t(2));
+    CHECK(sc["sounds"][0]["name"] == "fire");
+    CHECK(sc["sounds"][0]["mode"] == "loop");
+    CHECK(sc["sounds"][0]["pick"] == "random");
+    CHECK(sc["sounds"][0]["files"][1]["path"] == "audio/map_sounds/902.mp3");
+    CHECK(sc["sounds"][0]["repeatTime"].is_null());
+    CHECK(sc["sounds"][1]["name"] == "creak");
+    CHECK(sc["sounds"][1]["mode"] == "repeat");
+    CHECK(sc["sounds"][1]["repeatTime"] == json({5.0, 12.0}));
+    CHECK(sc["sounds"][1]["files"][0]["path"].is_null());
+    CHECK(sc["sounds"][1]["range"].is_null());
+    CHECK_EQ(sc["leftOut"].size(), size_t(1));
+    CHECK(sc["leftOut"][0]["name"] == "ignite");
+    CHECK(j["scripts"]["555"]["read"] == false);
+    CHECK_EQ(j["weather"].size(), size_t(1));
+    CHECK(j["weather"][0]["token"] == "rainheavy");
+    CHECK(j["weather"][0]["play"] == json({0, 2}));
+    // The log names every thing left out.
+    auto logged = [&](const char* text) {
+        for (const std::string& l : rep.log)
+            if (l.find(text) != std::string::npos) return true;
+        return false;
+    };
+    CHECK(logged("2 props with a sound"));
+    CHECK(logged("1 props with a sound script stay silent"));
+    CHECK(logged("script 555: the script is not in the archive"));
+    CHECK(logged("2 x a one-shot that the script's own code plays"));   // "ignite" of the prop script and of the rain script
+    CHECK(logged("weather word 'rnrklt'"));
+    CHECK(logged("1 sound files did not read or decode"));
+
+    // A region: only the kept props count, and the others' scripts are not read.
+    std::set<uint32_t> read;
+    auto spy = [&](uint32_t id) { read.insert(id); return readFile(id); };
+    const std::set<uint32_t> kept = {1};
+    eg::MapSoundsReport part;
+    const json r = eg::map_sounds_json(s, spy, t, {}, pathOf, part, &kept);
+    CHECK_EQ(part.emitters, size_t(1));
+    CHECK_EQ(part.bindings, size_t(1));
+    CHECK_EQ(part.silentEmitters, size_t(0));
+    CHECK_EQ(part.outside, size_t(2));
+    CHECK_EQ(r["emitters"][0]["prop"].get<int>(), 1);
+    CHECK_FALSE(read.count(555));
+    CHECK_FALSE(r["scripts"].contains("555"));
+    rep.log = part.log;
+    CHECK(logged("2 sounds of props outside this export"));
+
+    // Two scripts with the same files on one prop: one plays.
+    s.mapDef.propSounds = {{0x1111, 42803}, {0x1111, 74620}};
+    eg::MapSoundsReport twice;
+    const json d = eg::map_sounds_json(s, readFile, t, {}, pathOf, twice);
+    CHECK_EQ(twice.emitters, size_t(1));
+    CHECK_EQ(twice.bindings, size_t(2));
+    CHECK_EQ(twice.repeated, size_t(2));   // fire and creak
+    CHECK_EQ(twice.silentEmitters, size_t(0));
+    CHECK_EQ(d["emitters"][0]["script"].get<int>(), 42803);
 }

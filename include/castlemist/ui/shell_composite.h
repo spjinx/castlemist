@@ -184,6 +184,13 @@ struct CompositeSource {
     virtual std::shared_ptr<ModelPreview> model(uint32_t fileId) = 0;
     /// The texture @p fileId names, decoded to RGBA8; false when it does not.
     virtual bool texture(uint32_t fileId, ModelTextureCPU& out) = 0;
+    /// The game shaders of material @p index of the model at @p modelFile, or, with
+    /// modelFile 0, of the material file @p materialBase with nothing bound. Textures it
+    /// needs that @p textures lacks are decoded and added there. Not ok when there is none.
+    virtual GameMaterial game_material(uint32_t /*modelFile*/, uint32_t /*index*/, uint32_t /*materialBase*/,
+                                       ModelPreview& /*textures*/) {
+        return {};
+    }
 };
 /// The archive at @p datPath, opened on first use.
 std::unique_ptr<CompositeSource> composite_dat_source(const std::string& datPath);

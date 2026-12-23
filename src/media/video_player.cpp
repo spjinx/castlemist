@@ -757,9 +757,9 @@ std::string track_label(uint32_t index) {
         return "All tracks";
     }
     const TrackInfo& t = g_tracks[index];
-    std::string s = "id " + std::to_string(t.id) + " — " + language_hint(t.id);
+    std::string s = language_hint(t.id) + std::string(" (track ") + std::to_string(t.id) + ")";
     if (t.frequency) {
-        s += " — " + std::to_string(t.frequency) + " Hz";
+        s += ", " + std::to_string(t.frequency) + " Hz";
         if (t.channels == 1) s += " mono";
         else if (t.channels == 2) s += " stereo";
         else if (t.channels == 6) s += " 5.1";

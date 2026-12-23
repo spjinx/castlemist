@@ -11,10 +11,12 @@
 #include "castlemist/ui/shell_image.h"
 #include "castlemist/ui/shell_viewers.h"
 
+#include <windows.h>
 #include <dxgiformat.h>
 
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -393,6 +395,61 @@ CM_TEST(shell_image, label_and_checker) {
     CHECK_NE(t[0], t[8 * 4]);
     CHECK_EQ(t[3], uint8_t(255));
     CHECK_NE(shell::image_checker_tile(8, false)[0], t[0]);
+}
+
+// -------------------------------------------------------------- background --
+
+/// HKEY_CURRENT_USER is a scratch key while this lives, so the user's own settings are
+/// neither read nor written.
+struct ScratchUserKey {
+    ScratchUserKey() : name(L"Software\\castlemist_test_" + std::to_wstring(GetCurrentProcessId())) {
+        ok = RegCreateKeyExW(HKEY_CURRENT_USER, name.c_str(), 0, nullptr, REG_OPTION_VOLATILE, KEY_ALL_ACCESS, nullptr,
+                             &key, nullptr) == ERROR_SUCCESS &&
+             RegOverridePredefKey(HKEY_CURRENT_USER, key) == ERROR_SUCCESS;
+        // write_ui_pref_*() makes a lasting key, which a volatile one cannot hold.
+        HKEY sub = nullptr;
+        ok = ok && RegCreateKeyExW(HKEY_CURRENT_USER, L"Software\\castlemist", 0, nullptr, REG_OPTION_VOLATILE,
+                                   KEY_ALL_ACCESS, nullptr, &sub, nullptr) == ERROR_SUCCESS;
+        if (sub) RegCloseKey(sub);
+    }
+    ~ScratchUserKey() {
+        RegOverridePredefKey(HKEY_CURRENT_USER, nullptr);
+        if (key) RegCloseKey(key);
+        RegDeleteTreeW(HKEY_CURRENT_USER, name.c_str());
+    }
+    ScratchUserKey(const ScratchUserKey&) = delete;
+    ScratchUserKey& operator=(const ScratchUserKey&) = delete;
+    std::wstring name;
+    HKEY key = nullptr;
+    bool ok = false;
+};
+
+CM_TEST(shell_image, background_is_kept_and_a_bad_value_is_the_checker) {
+    const shell::ImageBackground plain;
+    CHECK_EQ(plain.kind, 0);
+    const shell::ImageBackground teal{3, 0x12AB9F};
+    CHECK(shell::image_background_unpack(shell::image_background_pack(teal)) == teal);
+    // The colour stays when another background is chosen.
+    const shell::ImageBackground white{2, 0x12AB9F};
+    CHECK(shell::image_background_unpack(shell::image_background_pack(white)) == white);
+    CHECK(shell::image_background_unpack(std::nullopt) == plain);
+    CHECK(shell::image_background_unpack(0x04FF0000u) == plain);
+    CHECK(shell::image_background_unpack(0xFFFFFFFFu) == plain);
+
+    const ScratchUserKey scratch;
+    CHECK(scratch.ok);
+    if (!scratch.ok) return;
+    CHECK(shell::image_background_load() == plain);          // nothing saved yet
+    shell::image_background_save(teal);
+    CHECK(shell::image_background_load() == teal);
+    const DWORD bad = 0x77123456;
+    CHECK_EQ(RegSetKeyValueW(HKEY_CURRENT_USER, L"Software\\castlemist", L"ShellImageBackground", REG_DWORD, &bad,
+                             sizeof bad), LSTATUS{ERROR_SUCCESS});
+    CHECK(shell::image_background_load() == plain);
+    const wchar_t text[] = L"red";                           // not even a number
+    CHECK_EQ(RegSetKeyValueW(HKEY_CURRENT_USER, L"Software\\castlemist", L"ShellImageBackground", REG_SZ, text,
+                             sizeof text), LSTATUS{ERROR_SUCCESS});
+    CHECK(shell::image_background_load() == plain);
 }
 
 } // namespace

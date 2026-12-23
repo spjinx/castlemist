@@ -84,6 +84,7 @@ float3 envLight(float3 N){
     // (e.g. steep shadow-side cliffs) keep material detail instead of crushing to
     // black -- GW2's real ambient/sky term does the same.
     float3 amb = lerp(float3(0.21,0.22,0.25), float3(0.34,0.35,0.34), N.y * 0.5 + 0.5);
+    amb *= _cbpad > 0.0 ? _cbpad : 1.0;   // ambient scale (0 = unset = 1; the CPU sends >= 1e-4)
     if (uLightMode > 0.5){
         // Camera-following headlight. The key light comes from -uLightDir, a
         // camera-relative direction the CPU tilts via the "light angle" slider, so
@@ -172,8 +173,15 @@ float4 PSMain(VSOut i):SV_TARGET{
         float3 base = tex.rgb * uTint.rgb;
         float3 lit  = base * envLight(N);                // shaded as a lit surface
         float3 col  = lerp(lit, base, glow) + base * glow * 0.5;  // emissive punch on the glow
-        float  a    = saturate(max(lum, tex.a)) * uTint.a;       // alpha keying unchanged
-        return float4(tonemapGamma(col), a);
+        // uIsEffect 2 to 5: the material's own shader takes its opacity from the diffuse alpha
+        // (detail/effect_alpha.h); 3 and 5 also write colour x alpha, as that shader does for
+        // its One source blend; 4 and 5 have no lighting: the texture's colour as it is.
+        // 1: no such reading, the brightness keys the alpha as well.
+        // 6: the texture is a shape read by its green alone, and the tint is the colour.
+        float  a    = (uIsEffect > 5.5 ? tex.g : uIsEffect > 1.5 ? tex.a : saturate(max(lum, tex.a))) * uTint.a;
+        float3 o    = uIsEffect > 5.5 ? saturate(uTint.rgb) : uIsEffect > 3.5 ? saturate(base) : tonemapGamma(col);
+        if ((uIsEffect > 2.5 && uIsEffect < 3.5) || uIsEffect > 4.5) o *= a;
+        return float4(o, a);
     }
     if (uHasNormal > 0.5){
         float2 nxy = gNormal.Sample(gSamp, i.uv).xy * 2.0 - 1.0;
@@ -184,16 +192,116 @@ float4 PSMain(VSOut i):SV_TARGET{
     }
     float3 albedo = tex.rgb * uTint.rgb;
     float3 col = albedo * envLight(N);
-    return float4(tonemapGamma(col), 1.0);
+    return float4(tonemapGamma(col), uMatKind < -0.5 ? uTint.a : 1.0);   // -1: a see-through flat colour
 }
 )";
 
-// Position-only unlit shader for the skeleton overlay (bone lines + joint
+// Unlit coloured lines for the skeleton overlay (bone lines + joint
 // crosses). Reuses register(b0): only the leading uMVP of CB is read.
 inline constexpr const char* kLine = R"(
 cbuffer CB : register(b0) { row_major float4x4 uMVP; };
-float4 VSLine(float3 pos : POSITION) : SV_POSITION { return mul(float4(pos, 1.0), uMVP); }
-float4 PSLine() : SV_TARGET { return float4(0.20, 1.0, 0.35, 1.0); }
+struct LineOut { float4 pos : SV_POSITION; float3 col : COLOR; };
+LineOut VSLine(float3 pos : POSITION, float3 col : COLOR) { LineOut o; o.pos = mul(float4(pos, 1.0), uMVP); o.col = col; return o; }
+float4 PSLine(LineOut i) : SV_TARGET { return float4(i.col, 1.0); }
+)";
+
+// Glass, water and heat haze in the Full view: materials whose own shader draws a tinted copy
+// of the scene (AMAT texture role 36; glass_material.cpp). Compiled after kModel in one source,
+// so it shares kModel's CB, skinning, light and tonemap. No scene copy is made here: the pixel
+// shader gives what the surface adds (o.add) and how much of what is behind passes through
+// (o.through), and a dual-source blend puts the two together.
+inline constexpr const char* kGlass = R"(
+cbuffer Glass : register(b1) {
+    float3 uEye;       float uShine;      // uShine: the shader samples the environment cube
+    float3 uPassTint;  float uMaskTint;   // uMaskTint 1: the mask's blue says where the tint is
+    float4 uSpec;                         // highlight colour, power
+    float4 uMaskSel;                      // which mask channel is the opacity
+    float  uOpacity; float uCover; float uGlow; float uPane;  // uOpacity: see GlassOpacity
+    uint   uCoverUv; uint uMaskUv; uint uPaneUv; uint _g1;
+    float3 uGateHi; float uGateMult;
+    float3 uGateLo; float _g2;
+};
+Texture2D gMask : register(t3);
+Texture2D gGlow : register(t4);
+Texture2D gPane : register(t5);
+
+struct GlassIn  { float3 pos:POSITION; float3 nrm:NORMAL; float2 uv[8]:TEXCOORD0;
+                  uint4 bidx:BLENDINDICES; float4 bwt:BLENDWEIGHT; };
+struct GlassV   { float4 pos:SV_POSITION; float3 nrm:NORMAL; float3 wpos:TEXCOORD0;
+                  float2 uvCover:TEXCOORD1; float2 uvMask:TEXCOORD2; float2 uvPane:TEXCOORD3; };
+struct GlassOut { float4 add:SV_Target0; float4 through:SV_Target1; };
+
+GlassV VSGlass(GlassIn i){
+    GlassV o;
+    float3 p = i.pos, nn = i.nrm;
+    if (uHasSkin > 0.5){
+        float4x4 sm = i.bwt.x*boneMat(i.bidx.x) + i.bwt.y*boneMat(i.bidx.y)
+                    + i.bwt.z*boneMat(i.bidx.z) + i.bwt.w*boneMat(i.bidx.w);
+        p  = mul(float4(i.pos,1.0), sm).xyz;
+        nn = mul(float4(i.nrm,0.0), sm).xyz;
+    }
+    o.pos  = mul(float4(p,1.0), uMVP);
+    o.wpos = mul(float4(p,1.0), uModel).xyz;
+    o.nrm  = mul(float4(nn,0.0), uModel).xyz;
+    o.uvCover = i.uv[uCoverUv];
+    o.uvMask  = i.uv[uMaskUv];
+    o.uvPane  = i.uv[uPaneUv];
+    return o;
+}
+
+GlassOut PSGlass(GlassV i){
+    if (uOpacity > 3.5){
+        // AMAT 45571's pixel shader, line for line. Its blend is One / InvSrcColor.
+        float3 d = uGateMult * gMask.Sample(gSamp, i.uvMask).rgb - gDiffuse.Sample(gSamp, i.uvCover).rgb;
+        float3 c = saturate(d.r * saturate(uGateLo * saturate(1.0 - d) + d * uGateHi));
+        GlassOut g;
+        g.add = float4(c, 1.0);
+        g.through = float4(1.0 - c, 1.0);
+        return g;
+    }
+    float3 V = normalize(uEye - i.wpos);
+    float3 N = normalize(i.nrm);
+    if (dot(N, V) < 0.0) N = -N;                       // both sides of a sheet shine
+    float rim = pow(1.0 - saturate(dot(N, V)), 1.5);   // the game's own fresnel power
+
+    float4 mask = gMask.Sample(gSamp, i.uvMask);
+    float3 tint = lerp(1.0, uPassTint, uMaskTint > 0.5 ? mask.z : 1.0);
+    float3 through = tint * (1.0 - 0.3 * pow(rim, 4.0));
+    float3 add  = 0.0;
+
+    // The part its own texture covers: lead, dirt, frosting. saturate(2a), as the game does.
+    float cover = 0.0;
+    if (uCover > 0.5){
+        float4 tex = gDiffuse.Sample(gSamp, i.uvCover);
+        cover = saturate(tex.a * 2.0);
+        add   = tonemapGamma(tex.rgb * envLight(N)) * cover;
+        through *= 1.0 - cover;
+    }
+    // Shine: a plain sky-over-ground reflection by fresnel, and one highlight.
+    float3 R = reflect(-V, N);
+    float  k = uShine * rim * 0.6;
+    add   = add * (1.0 - k) + lerp(float3(0.30,0.29,0.28), float3(0.62,0.70,0.80), R.y*0.5+0.5) * k;
+    through *= 1.0 - k;
+    float3 H = normalize(V - normalize(uLightDir));
+    add += uSpec.rgb * pow(saturate(dot(N, H)), max(uSpec.w, 1.0));
+    if (uGlow > 0.0) add += gGlow.Sample(gSamp, i.uvCover).rgb * uGlow;
+
+    float o = 1.0;
+    if (uOpacity > 2.5)      o = rim;
+    else if (uOpacity > 1.5) o = cover;
+    else if (uOpacity > 0.5) o = dot(mask, uMaskSel);
+    GlassOut r;
+    if (uPane > 0.5){
+        // The game draws scene x 2 x the pane's own texture; the blend adds the two outputs up.
+        float3 k = through * 2.0 * gPane.Sample(gSamp, i.uvPane).rgb;
+        r.add = float4(saturate(k - 1.0), 1.0);
+        r.through = float4(saturate(k), 1.0);
+        return r;
+    }
+    r.add  = float4(saturate(add) * o, 1.0);
+    r.through = float4(1.0 - o + o * saturate(through), 1.0);
+    return r;
+}
 )";
 
 // Flat-colored wireframe overlay for "which submesh is this" -- drawn as a
@@ -276,6 +384,58 @@ float4 PSColorBy(VSOutCb i, uint prim : SV_PrimitiveID) : SV_TARGET {
 }
 )";
 
+// The normal views (normal_view.cpp). PSNormalMap draws the normal map of a material that has
+// no game shader to ask, at UV0 (one with a game shader runs that, edited: dxbc_patch.h); alpha
+// 1 marks a texel of a normal map, 0.5 a surface without one. PSWorldNormal turns those texels
+// into the model's own axes with the tangent frame the Full view uses. It draws every triangle
+// again and keeps the pixels whose depth is the one the texel was drawn at, so what a cutout
+// removed stays removed. Positions come already skinned, as in the light pre-pass.
+inline constexpr const char* kNormalView = R"(
+cbuffer CB : register(b0) {
+    row_major float4x4 uMVP; row_major float4x4 uModel;
+    float3 uLightDir; float uHasTex;
+    float4 _cbTint;
+    float  uHasNormal; float3 _cbFlags;
+    float  _cbExposure; float _cbLightMode; float uCutout; float _cbPad;
+};
+Texture2D    gDiffuse : register(t0);
+Texture2D    gNormal  : register(t1);
+SamplerState gSamp    : register(s0);
+struct VIn  { float3 pos:POSITION; float3 nrm:NORMAL; float3 tan:TANGENT; float3 bit:BITANGENT; float2 uv:TEXCOORD0; };
+struct VOut { float4 pos:SV_POSITION; float3 nrm:TEXCOORD0; float3 tan:TEXCOORD1; float3 bit:TEXCOORD2; float2 uv:TEXCOORD3;
+              float3 at:TEXCOORD4; };
+VOut VSNormal(VIn i){
+    VOut o;
+    o.pos = mul(float4(i.pos, 1.0), uMVP);
+    o.nrm = i.nrm; o.tan = i.tan; o.bit = i.bit; o.uv = i.uv; o.at = i.pos;
+    return o;
+}
+float4 PSNormalMap(VOut i):SV_TARGET{
+    if (uHasTex > 0.5 && uCutout > 0.5) clip(saturate(gDiffuse.Sample(gSamp, i.uv).a * 2.0) - 0.5);
+    if (uHasNormal > 0.5) return float4(gNormal.Sample(gSamp, i.uv).rgb, 1.0);
+    return float4(0.35, 0.35, 0.35, 0.5);
+}
+Texture2D        gMap   : register(t0);
+Texture2D<float> gDepth : register(t1);
+float4 PSWorldNormal(VOut i):SV_TARGET{
+    int3 px = int3(i.pos.xy, 0);
+    float4 m = gMap.Load(px);
+    clip(m.a - 0.25);
+    // The game's vertex shader rounds its positions another way than uMVP does: allow a slope's
+    // worth and half a percent of the distance (1 - z shrinks with it).
+    clip(fwidth(i.pos.z) + 0.005 * (1.0 - i.pos.z) + 0.000001 - abs(gDepth.Load(px) - i.pos.z));
+    float3 n = i.nrm;
+    if (m.a > 0.75 && dot(i.tan, i.tan) > 0.0001 && dot(i.bit, i.bit) > 0.0001) {
+        float2 xy = m.xy * 2.0 - 1.0;
+        n = xy.x * normalize(i.tan) + xy.y * normalize(i.bit) + sqrt(saturate(1.0 - dot(xy, xy))) * normalize(i.nrm);
+    }
+    // The back of a two-sided surface faces the other way. ddx x ddy is the side towards the viewer.
+    if (dot(i.nrm, cross(ddx(i.at), ddy(i.at))) < 0.0) n = -n;
+    n = normalize(n);
+    return float4(float3(n.x, n.y, -n.z) * 0.5 + 0.5, 1.0);   // GW2's +Z points down: blue is up
+}
+)";
+
 // Per-vertex-colored line shader for the Blender-style gizmo, ground grid and
 // world-axis triad. Reuses register(b0)'s leading uMVP (CB). Alpha lets faint
 // grid lines and highlighted handles share one draw.
@@ -313,6 +473,15 @@ float4 PSPart(VSOut i):SV_TARGET{
     float  a   = t.a * i.col.a * edge;
     return float4(rgb * a, a);
 }
+// For a material whose blend multiplies the source by SrcAlpha: the colour as it is. The
+// game's shader for these (AMAT 19255: 2 x texture x colour, alpha out) leaves the alpha to
+// the blend, so PSPart's own multiply counted it twice. The x2 comes in through the vertex
+// colour, only for a shader that has it.
+float4 PSPartStraight(VSOut i):SV_TARGET{
+    float4 t = tex0.Sample(samp0, i.uv);
+    float edge = 1.0 - smoothstep(0.72, 1.0, length(i.luv));
+    return float4(t.rgb * i.col.rgb, t.a * i.col.a * edge);
+}
 )";
 
 // Fullscreen blit of the game-shader output to the backbuffer.
@@ -346,6 +515,8 @@ float4 PSPost(VO i):SV_Target {
     c = pow(saturate(c), gP.z);                // gamma (invGamma in gP.z)
     return float4(c, 1);
 }
+// The scene as a refracting material reads it: alpha 0, as Game 1:1's copy has it.
+float4 PSBehind(VO i):SV_Target { return float4(gScene.Load(int3(i.pos.xy, 0)).rgb, 0); }
 )";
 
 // (1) World-normal G-buffer. Reuses CB (register b0): only uMVP + uModel are read.
@@ -363,11 +534,14 @@ cbuffer CB : register(b0) {
     float3 uLightDir; float uHasTex;
     float4 _cbTint;
     float4 _cbFlags;
-    float  _cbExposure; float _cbLightMode; float uCutout; float _cbPad;
+    float  _cbExposure; float _cbLightMode; float uCutout; float uCutoff; // uCutoff > 0: moved in the Shader view
 };
 Texture2D    gDiffuse : register(t0);
 SamplerState gSamp    : register(s0);
-struct VIn  { float3 pos:POSITION; float3 nrm:NORMAL; float2 uv:TEXCOORD0; };
+// Same inputs in the same order as kModel's VSIn: this pass reuses g_il, and D3D11
+// matches an input layout by register. Leaving tan/bit out hands `uv` the tangent,
+// and the cut-out test then drops whole areas of opaque armor and skin.
+struct VIn  { float3 pos:POSITION; float3 nrm:NORMAL; float3 tan:TANGENT; float3 bit:BITANGENT; float2 uv:TEXCOORD0; };
 struct VOut { float4 pos:SV_POSITION; float3 wn:TEXCOORD0; float2 uv:TEXCOORD1; };
 VOut VSNrm(VIn i){
     VOut o;
@@ -377,7 +551,10 @@ VOut VSNrm(VIn i){
     return o;
 }
 float4 PSNrm(VOut i):SV_TARGET{
-    if (uHasTex > 0.5 && uCutout > 0.5) clip(saturate(gDiffuse.Sample(gSamp, i.uv).a * 2.0) - 0.5);
+    if (uHasTex > 0.5 && uCutout > 0.5) {
+        float a = gDiffuse.Sample(gSamp, i.uv).a;
+        clip(uCutoff > 0.0 ? a - uCutoff : saturate(a * 2.0) - 0.5);
+    }
     return float4(normalize(i.wn) * 0.5 + 0.5, 1.0);
 }
 )";
@@ -421,7 +598,13 @@ float4 PSLight(VO i):SV_Target{
     float3 amb = float3(dot(N4, shRed), dot(N4, shGreen), dot(N4, shBlue)); // directional SH ambient
     float ndl = saturate(dot(N4, shSun));            // shSun.w = 0 => dot(n, shSun.xyz)
     float3 diff = amb + shSunColor.rgb * ndl;
-    float spec = pow(ndl, 8.0) * shSunColor.w;       // .a spec proxy (no view vec offline)
+    // .a is the sun's shine, which materials multiply by their own shine colour. encParams.yzw
+    // points at the viewer (the model view): a highlight, N.H to one power for all, as the
+    // forward variants of the same materials have it. Without it (map scenes): a broad N.L lobe.
+    float shine = pow(ndl, 8.0);
+    if (dot(encParams.yzw, encParams.yzw) > 0.0)
+        shine = ndl > 0.0 ? pow(saturate(dot(n, normalize(normalize(shSun.xyz) + encParams.yzw))), 64.0) : 0.0;
+    float spec = shine * shSunColor.w;
     // Encode into the 0..1/enc range the 8-bit buffer carries, exactly as the game's
     // light pass does. Values above 1/enc (4.0) clip -- the game's own buffer peaks at
     // ~1.28 decoded, so there is ample headroom.

@@ -13,6 +13,19 @@
 // apply_physique moves the bind. A clip that holds the authored bind pose
 // therefore plays the changed skeleton's bind pose.
 //
+// A physique's size can reach the joints under a joint (ripper/physique.h). In the game
+// those joints then live in a stretched space. The exported bones keep unit scale, so
+// the size is baked into the vertices and into each joint's place: at every sample a
+// kept joint's origin is where the game's rule puts it, and its axes turn as the clip
+// turns them. A vertex on one joint then has the shape the rule gives while every passed
+// size is even (x = y = z) or the joints under it hold their bind turn; a joint that turns
+// under an uneven size keeps the stretch of its bind pose, where the rule would shear it.
+// A vertex shared by joints the body type changes differently is exact in the bind pose only:
+// in a clip it can be off (up to about 2 inches on Norn Female's first body type).
+//
+// Where the passed sizes are even and nothing else changes on a joint, its curves are kept and
+// only its places grow; the other changed joints are keyed again at the writer's rate.
+//
 // The reference is the pose the writer gives the authored skeleton: each track
 // sampled over its bind local with only the scale's diagonal (glTF carries no
 // off-diagonal scale or shear, rebased or not). Against it the whole world
@@ -44,6 +57,7 @@ constexpr double kClipRebaseLinearTolerance = 1e-4;
 
 struct ClipRebaseReport {
     size_t clips = 0;     ///< clips that needed a joint re-expressed
+    size_t stretched = 0; ///< tracks that kept their curves, with the places made bigger or smaller
     size_t baked = 0;     ///< tracks written (rebased joints)
     /// Tracks of authored joints the new skeleton no longer has (folded or pruned), summed over
     /// clips: left in the clip, ignored by the writer. Their motion reaches the kept joints through
@@ -73,16 +87,20 @@ using JointMatrix = std::array<double, 16>;
 /// Re-expresses `model.animClips` -- authored for `authored` (the skeleton before it
 /// changed; joints matched to `model.joints` by name) -- on `model.joints`.
 /// `pre` is empty or holds one matrix per `authored` joint, applied before that joint's
-/// animated local (a physique's delta, in the joint's own frame). Only tracks whose
+/// animated local (a physique's delta, in the joint's own frame). `passed` is empty or
+/// holds, per `authored` joint, the size (x y z factors, in its own frame) it hands to the
+/// joints under it: their places are stretched by it, their axes are not. Only tracks whose
 /// joint's relation to its parent changed are re-keyed (linearly, at the writer's
 /// sample times for `fps`): those with an animated joint between them and their new
 /// parent, and -- in a clip the writer emits -- those whose new static bind local is
-/// not the local the clip wants (a constant track). Every other track is left as it
+/// not the local the clip wants (a constant track); with an uneven `passed` size also
+/// those under a joint that turns below it. Every other track is left as it
 /// was, including tracks of joints the new skeleton lacks (the writer ignores them).
 /// Then, when any relation changed, the contract is checked over every sample of
 /// every clip the writer emits.
 ClipRebaseReport rebase_clips(ModelPreview& model, const std::vector<ModelJoint>& authored,
-                              const std::vector<JointMatrix>& pre = {}, int fps = kCharacterClipFps);
+                              const std::vector<JointMatrix>& pre = {}, int fps = kCharacterClipFps,
+                              const std::vector<std::array<double, 3>>& passed = {});
 
 /// The world matrices of every joint of `model` at time `t` of clip `clip`, as the glTF
 /// writer animates them: each joint's track sampled over its bind local (only the

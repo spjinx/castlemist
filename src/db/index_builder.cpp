@@ -106,7 +106,7 @@ std::string fourcc_str(const uint8_t* b) {
 // Sniff the decompressed bytes into a coarse type + container (sniff.h): a packfile's
 // fourcc, a raw asnd's codec.
 void classify(const std::vector<uint8_t>& d, EntryResult& r) {
-    if (d.size() >= 4) r.magic = fourcc_str(d.data());
+    r.magic = payload_magic(d);
     Sniff s = sniff_payload(d);
     r.type = std::move(s.type);
     r.container = std::move(s.container);
@@ -117,22 +117,9 @@ void classify(const std::vector<uint8_t>& d, EntryResult& r) {
 
 // Walk a packfile's chunk table: fourcc + version (rd16 at chunk-data start) + variant.
 void parse_chunks(const std::vector<uint8_t>& d, const json& tpl, EntryResult& r) {
-    if (d.size() < 12) return;
-    auto rd16 = [&](size_t p) -> uint32_t { return (p + 2 <= d.size()) ? (d[p] | (d[p + 1] << 8)) : 0; };
-    auto rd32 = [&](size_t p) -> uint32_t {
-        return (p + 4 <= d.size()) ? (d[p] | (d[p + 1] << 8) | (d[p + 2] << 16) | ((uint32_t)d[p + 3] << 24)) : 0;
-    };
-    size_t pos = rd16(6); // headerSize
-    int guard = 0;
-    while (pos + 8 <= d.size() && guard++ < 4096) {
-        std::string fourcc = fourcc_str(d.data() + pos);
-        uint32_t chunk_size = rd32(pos + 4);
-        int version = (int)rd16(pos + 8);           // chunk data starts here; first field = version
-        r.chunks.push_back({fourcc, version, resolve_variant(tpl, r.container, fourcc, version), chunk_size});
-        size_t next = pos + 8 + chunk_size;
-        if (next <= pos) break;
-        pos = next;
-    }
+    // The walk is sniff.h's, so whoever asks "has it a GEOM chunk" reads what is stored here.
+    for (PayloadChunk& c : payload_chunks(d))
+        r.chunks.push_back({c.fourcc, c.version, resolve_variant(tpl, r.container, c.fourcc, c.version), c.size});
 }
 
 // Decode once on the worker. Only scalar metadata reaches the SQLite queue.
@@ -2116,7 +2103,7 @@ constexpr const char* kSniffChangedRows =
     "INSERT OR IGNORE INTO temp.suspect SELECT base_id FROM entries "
     "WHERE error LIKE 'read:%' OR type IN ('binary','riff','exe','asnd')";
 
-constexpr const char* kVerticalTabChangedRows =
+constexpr const char* kBinaryChangedRows =
     "INSERT OR IGNORE INTO temp.suspect SELECT base_id FROM entries "
     "WHERE error LIKE 'read:%' OR type = 'binary'";
 
@@ -2153,7 +2140,7 @@ bool adopt_working(Db& w, const ArchiveIdentity& id, const std::string& dat_path
             const std::string find =
                 reuse == RowReuse::Validated ? std::string(kSuspectRows) + kSniffChangedRows
                 : reuse == RowReuse::SniffOnly
-                    ? (g.parser_version == kVerticalTabParserFrom ? kVerticalTabChangedRows : kSniffChangedRows)
+                    ? (g.parser_version == kSniffOnlyParserVersion ? kSniffChangedRows : kBinaryChangedRows)
                     : std::string("INSERT OR IGNORE INTO temp.suspect SELECT base_id FROM entries WHERE error LIKE 'read:%'");
             if (!w.exec(find.c_str(), "adopt") || !w.exec(delete_rows_in("suspect").c_str(), "adopt") ||
                 !w.scalar_int("SELECT COUNT(*) FROM temp.suspect", n, "adopt") ||

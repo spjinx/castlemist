@@ -40,6 +40,11 @@ struct PieceExportResult {
 /// has none (male races have no top).
 PieceExportResult export_undergarment(const PieceContext& ctx, uint64_t token, const std::string& glb_path);
 
+/// The model file a piece is shown and exported from. A back item ships one model per race
+/// and sex and its skin tags them (cmap::back_model): that one, else the first listed.
+/// 0 when the piece lists none.
+uint32_t piece_model_file(const character::ManifestPiece& piece, const std::string& race_key);
+
 PieceExportResult export_piece(const PieceContext& ctx, const character::ManifestPiece& piece,
                                const std::string& glb_path);
 

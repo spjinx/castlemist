@@ -22,7 +22,7 @@ skill's effect models and their particle systems. Spec:
 | `Materials/<id>/<FileName>.mat` | `CastlemistMaterials.BuildModelMaterial`, per mesh material of `models/<id>/materials.json` |
 | `Materials/Particles/<id>/*.mat` | `ParticleEffects` (`Castlemist/GW2 Particle`, one per atlas rect; a folder per model, as material names repeat across models for different textures) |
 | `Effects/<id>.prefab` | the model's `.fbx` (world settings, materials remapped by the world importer's name rule), or an empty root for a particle-only model, plus `ParticleEffects.AddTo` |
-| `Skills/<id>-<slug>.prefab` | a root scaled by 0.0254 (GW2 inches → metres, the world importer's default, UNPROVEN) holding one instance of each effect prefab the skill's `skill.json` lists |
+| `Skills/<id>-<slug>.prefab` | a root scaled by 0.0254 (GW2 inches → metres, the world importer's default) holding one instance of each effect prefab the skill's `skill.json` lists |
 
 `ParticleEffects` reads the stored emitter ranges as `{min, max}`, which the client's loader
 confirms (GrCloud.cpp; `docs/research/gw2-particle-system.md`, corrected 2026-10-22).

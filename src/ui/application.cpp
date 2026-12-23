@@ -24,6 +24,7 @@
 #include "castlemist/render/gw2bgfx_view.h"
 #include "castlemist/render/world_sky.h"
 #include "castlemist/ui/application.h"
+#include "castlemist/ui/shell_emote_play.h"
 
 #include <algorithm>
 #include <chrono>
@@ -210,6 +211,16 @@ int run(HINSTANCE hInstance, int cmd_show) {
 
     apply_command_line(hwnd);
 
+    // How the GW2_*TEST hooks below that end the program leave: through WM_DESTROY and the
+    // loop's own tail, so the sound, video and graphics objects are freed as on a normal
+    // close (from upstream 52ac1a6 by Ridwan Hidayatullah).
+    auto finish_test = [&](FILE* log_file) {
+        if (log_file) std::fclose(log_file);
+        DestroyWindow(hwnd);
+        if (accel_table) DestroyAcceleratorTable(accel_table);
+        return shutdown_tail(0);
+    };
+
     // Debug: GW2_SCENE=<mftIndex> builds a synthetic coordinated scene (a grid of
     // that model at varied positions/rotations) to verify the map scene renderer.
     if (const char* sc = std::getenv("GW2_SCENE")) {
@@ -278,8 +289,7 @@ int run(HINSTANCE hInstance, int cmd_show) {
                 Sleep(400); castlemist::snd::stop();
             }
         } catch (const std::exception& ex) { if (lf) std::fprintf(lf, "exception: %s\n", ex.what()); }
-        if (lf) std::fclose(lf);
-        return 0;
+        return finish_test(lf);
     }
 
     // Debug: GW2_PARSETEST=<baseId,baseId,...> extracts each entry and dumps its
@@ -323,8 +333,7 @@ int run(HINSTANCE hInstance, int cmd_show) {
                 }
             }
         } catch (const std::exception& ex) { if (lf) std::fprintf(lf, "load exception: %s\n", ex.what()); }
-        if (lf) std::fclose(lf);
-        return 0;
+        return finish_test(lf);
     }
 
     // Debug: GW2_VIDEOTEST=<baseId,baseId,...> extracts each entry, checks it is
@@ -490,9 +499,7 @@ int run(HINSTANCE hInstance, int cmd_show) {
                 }
             }
         } catch (const std::exception& ex) { log("load exception: %s\n", ex.what()); }
-        castlemist::vid::shutdown();
-        if (lf) std::fclose(lf);
-        return 0;
+        return finish_test(lf);   // WM_DESTROY shuts the video decoder down
     }
 
     // Debug: GW2_PIMGTEST=<mftIndex> composites a PIMG atlas and writes the RGBA
@@ -581,8 +588,7 @@ int run(HINSTANCE hInstance, int cmd_show) {
                 if (f) { std::fwrite(bmp.data(), 1, bmp.size(), f); std::fclose(f); }
             }
         } catch (const std::exception& ex) { if (lf) std::fprintf(lf, "exception: %s\n", ex.what()); }
-        if (lf) std::fclose(lf);
-        return 0;
+        return finish_test(lf);
     }
 
 
@@ -627,7 +633,7 @@ int run(HINSTANCE hInstance, int cmd_show) {
                 // Debug: GW2_COLORBY=1 shoots the colour-by debug view in Shader mode with
                 // the shaders' Time pinned to 0 s: two ordinary shots first
                 // (shot_colorby_shading_a/b.bmp, which must match each other), one per mode
-                // (shot_colorby_submesh/material/island.bmp), the island mode with the LOD
+                // (shot_colorby_submesh/material/island/worldnormal.bmp), the island mode with the LOD
                 // row (shot_colorby_row_island.bmp), then off again (shot_colorby_off.bmp,
                 // which must match shot_colorby_shading_a.bmp byte for byte). Each mode's
                 // legend, as the shell asks for it (kColorByLegendRows), alone and with the
@@ -643,7 +649,7 @@ int run(HINSTANCE hInstance, int cmd_show) {
                         r::ColorBy by;
                         const char* name;
                     } modes[] = {{r::ColorBy::Submesh, "submesh"}, {r::ColorBy::Material, "material"},
-                                 {r::ColorBy::UvIsland, "island"}};
+                                 {r::ColorBy::UvIsland, "island"}, {r::ColorBy::WorldNormal, "worldnormal"}};
                     auto legend = [&](const char* name, const char* where) {
                         if (!lg) return;
                         const std::vector<r::ColorByRow> rows = r::color_by_legend(r::kColorByLegendRows);
@@ -681,9 +687,56 @@ int run(HINSTANCE hInstance, int cmd_show) {
                         if (const char* ob = std::getenv("GW2_ORBIT")) {
                             float y = 0, p = 0; sscanf(ob, "%f,%f", &y, &p); castlemist::gw2bgfxview::orbit(y, p);
                         }
+                        if (const char* zm = std::getenv("GW2_ZOOM")) castlemist::gw2bgfxview::zoom((float)atof(zm));
                         castlemist::gw2bgfxview::save_screenshot(dump_path("shot_game11.bmp").c_str());
                     }
                     std::fprintf(stderr, "GAMESHOT: %s\n", castlemist::gw2bgfxview::last_status().c_str());
+                }
+                // Debug: GW2_CONTENTSHOT=<n> on a cntc entry: presses the toolbar's "Game 1:1",
+                // then loads the first <n> referenced assets that are models, each as a click on
+                // its asset row does (load_content_asset_fid), lets the surface repaint if that
+                // asked it to, and writes shot_content_<i>_<fileId>_game11.bmp. One stderr line
+                // each says whether the surface holds a model. GW2_GAMESHOT loads the row itself
+                // and so does not show which row the view picks for a content preview.
+                if (const char* cs = std::getenv("GW2_CONTENTSHOT");
+                    cs && g_app->current_entry().kind == PreviewKind::Content && castlemist::gw2bgfxview::available() &&
+                    g_app->hwnd_model_bgfx && g_app->hwnd_mode_gw2bgfx) {
+                    namespace gv = castlemist::gw2bgfxview;
+                    auto press = [](bool on) {
+                        SendMessageW(g_app->hwnd_mode_gw2bgfx, BM_SETCHECK, on ? BST_CHECKED : BST_UNCHECKED, 0);
+                        SendMessageW(g_app->hwnd_main, WM_COMMAND, MAKEWPARAM(ID_MODE_GW2BGFX, BN_CLICKED),
+                                     reinterpret_cast<LPARAM>(g_app->hwnd_mode_gw2bgfx));
+                    };
+                    press(true);
+                    std::fprintf(stderr, "CONTENTSHOT: Game 1:1 on, no asset picked: model %d (%s)\n",
+                                 gv::has_model() ? 1 : 0, gv::last_status().c_str());
+                    const int want = std::max(1, std::atoi(cs));
+                    int shot = 0;
+                    std::vector<uint32_t> seen;
+                    for (const auto& o : g_app->current_entry().content_objects) {
+                        for (uint32_t fid : o.assets) {
+                            if (shot >= want) break;
+                            if (std::find(seen.begin(), seen.end(), fid) != seen.end()) continue;
+                            seen.push_back(fid);
+                            load_content_asset_fid(fid);
+                            if (!g_app->content_sub_loaded || g_app->content_sub.kind != PreviewKind::Model) continue;
+                            const bool visible = IsWindowVisible(g_app->hwnd_model_bgfx) != FALSE;
+                            UpdateWindow(g_app->hwnd_model_bgfx);   // the pending WM_PAINT, if there is one
+                            gv::on_resize(1000, 800);
+                            const std::string name = "shot_content_" + std::to_string(shot) + "_" +
+                                                     std::to_string(fid) + "_game11.bmp";
+                            const bool has = gv::has_model();
+                            const bool saved = gv::save_screenshot(dump_path(name.c_str()).c_str());
+                            std::fprintf(stderr, "CONTENTSHOT %d: asset fileId %u: visible %d, model %d, shot %d (%s)\n",
+                                         shot, fid, visible ? 1 : 0, has ? 1 : 0, saved ? 1 : 0,
+                                         gv::last_status().c_str());
+                            ++shot;
+                        }
+                        if (shot >= want) break;
+                    }
+                    if (shot == 0) std::fprintf(stderr, "CONTENTSHOT: no referenced asset is a model\n");
+                    press(false);
+                    castlemist::render::on_resize(1000, 800);   // the toggle relaid the window out
                 }
                 // Debug: GW2_GIZMOTEST exercises the Blender-style gizmo headlessly --
                 // draws each mode, applies a programmatic transform, and checks that
@@ -796,7 +849,7 @@ int run(HINSTANCE hInstance, int cmd_show) {
                 castlemist::render::set_mode(castlemist::render::RenderMode::GameShader);
                 castlemist::render::save_screenshot(dump_path("shot_shader.bmp").c_str());
                 // Debug: GW2_CLIPSHOT="<clip name>:<t>,<t>,..." selects that clip in both views and
-                // writes shot_clip_<name>_<t>_shader.bmp (Shader mode) and, with GW2_GAMESHOT,
+                // writes shot_clip_<name>_<t>_shader.bmp (Shader mode), _full.bmp and, with GW2_GAMESHOT,
                 // shot_clip_<name>_<t>_game11.bmp at each time in seconds: clip-driven material
                 // state (clip_material_anim.h) checked headlessly. "rest" as the time is no clip.
                 // With GW2_GAMESHOT it then checks the surface switch (R36): the clip and time
@@ -826,6 +879,9 @@ int run(HINSTANCE hInstance, int cmd_show) {
                         castlemist::render::set_anim_time(t);
                         const std::string stem = "shot_clip_" + name + "_" + tok;
                         castlemist::render::save_screenshot(dump_path((stem + "_shader.bmp").c_str()).c_str());
+                        castlemist::render::set_mode(castlemist::render::RenderMode::Full);
+                        castlemist::render::save_screenshot(dump_path((stem + "_full.bmp").c_str()).c_str());
+                        castlemist::render::set_mode(castlemist::render::RenderMode::GameShader);
                         if (game11) {
                             castlemist::gw2bgfxview::set_animation(rest ? -1 : clip);
                             castlemist::gw2bgfxview::set_anim_time(t);
@@ -1269,6 +1325,7 @@ int shutdown_tail(int exit_code) {
     // Wait here for the content-map and name-download workers owned by the app.
     finish_index_worker_on_shutdown();
     cancel_names_download();
+    stop_map_names();
     // Map window threads stop once the window's WM_DESTROY bumps the
     // generation (model workers between models); give them a moment so none
     // is still running into process teardown.
@@ -1279,11 +1336,15 @@ int shutdown_tail(int exit_code) {
     const bool setup_workers_done = setup_wizard_wait_workers(2000);
     bool shared_jobs_done = false;
     for (const auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(3000);;) {
-        shared_jobs_done = !content_map_worker_running() && !names_download_running();
+        // Nor can an emote's race body being built (shell_emote_session.cpp) be interrupted.
+        shared_jobs_done = !content_map_worker_running() && !names_download_running() && !map_names_worker_running() &&
+                           shell::emote_wait_workers(0);
         if (shared_jobs_done || std::chrono::steady_clock::now() >= until) break;
         Sleep(10);
     }
-    const bool workers_done = map_workers_done && setup_workers_done && shared_jobs_done;
+    // The entry read and the Structure tab's read use the struct template and the archive.
+    const bool reads_done = finish_entry_reads(2000);
+    const bool workers_done = map_workers_done && setup_workers_done && shared_jobs_done && reads_done;
     // A world or skybox export is cancelled (WM_CLOSE asked first) and given a
     // moment to stop. Unity worlds wait through their marker update even
     // past this deadline. An ordinary world export still inside

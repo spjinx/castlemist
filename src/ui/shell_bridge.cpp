@@ -20,6 +20,7 @@
 
 #include "castlemist/core/env.h"
 #include "castlemist/core/text.h"
+#include "castlemist/extract/pimg_paged.h"
 #include "castlemist/ui/mft_listview.h"
 #include "castlemist/ui/shell_anim.h"
 #include "castlemist/ui/shell_anim_docs.h"
@@ -29,7 +30,11 @@
 #include "castlemist/ui/shell_material.h"
 #include "castlemist/ui/shell_commands.h"
 #include "castlemist/ui/shell_image.h"
+#include "castlemist/ui/shell_content_tree.h"
+#include "castlemist/ui/shell_model_collision.h"
 #include "castlemist/ui/shell_portal.h"
+#include "castlemist/ui/shell_tables.h"
+#include "castlemist/ui/shell_font.h"
 #include "castlemist/ui/shell_web.h"
 #include "castlemist/ui/theme.h"
 
@@ -332,8 +337,16 @@ RowName row_name(uint32_t base_id, bool fetch) {
     out.text = wide_to_utf8(text);
     out.guess = tier == castlemist::mft::RowNameTier::Guess;
     out.pending = tier == castlemist::mft::RowNameTier::Pending;
-    if (tier == castlemist::mft::RowNameTier::AssetPath) out.path = wide_to_utf8(path);
+    out.folder = tier == castlemist::mft::RowNameTier::Folder;
+    if (tier == castlemist::mft::RowNameTier::AssetPath || out.folder) out.path = wide_to_utf8(path);
     return out;
+}
+
+std::string viewer_name(const RowName& n) { return n.folder ? std::string() : n.text; }
+
+std::string viewer_name_of_file(uint32_t file_id) {
+    const uint32_t base = base_of_file_id(file_id);
+    return base ? viewer_name(row_name(base, false)) : std::string();
 }
 
 std::vector<uint32_t> name_search(const std::string& text) {
@@ -361,6 +374,11 @@ FilterChoices filter_choices(int which) {
     }
     out.current = std::max(0, static_cast<int>(SendMessageW(combo, CB_GETCURSEL, 0, 0)));
     return out;
+}
+
+std::string filter_chip_value(const std::string& label, const std::string& item) {
+    const std::string prefix = label + ": ";
+    return item.starts_with(prefix) ? item.substr(prefix.size()) : item;
 }
 
 void set_filter_choice(int which, int index) {
@@ -409,10 +427,14 @@ EntryFacts current_facts() {
     f.anim_doc = anim_doc_kind();
     f.portal = portal_entry_kind();
     f.content_xml = content_xml_view();
+    f.content_tree = content_tree_view();
     f.cinematic_doc = cinematic_doc() ? (cinematic_has_movie() ? 2 : 1) : 0;
     f.composite_doc = composite_doc_open();
+    f.model_collision_doc = model_collision_doc_kind();
     f.web_doc = static_cast<int>(web_doc_kind());
+    f.font_doc = static_cast<int>(font_doc_kind());
     f.material_doc = material_doc_kind();
+    f.table_doc = table_doc_kind();
     return f;
 }
 
@@ -423,7 +445,11 @@ EntryHeader current_header() {
     char buf[160] = "";
     switch (e.kind) {
     case PreviewKind::Image:
-        std::snprintf(buf, sizeof buf, "%u x %u", e.preview_width, e.preview_height);
+        if (e.pimg_paged)  // the preview pixels are a small stand-in: the whole map's size
+            std::snprintf(buf, sizeof buf, "%lld x %lld", static_cast<long long>(e.pimg_paged->width()),
+                          static_cast<long long>(e.pimg_paged->height()));
+        else
+            std::snprintf(buf, sizeof buf, "%u x %u", e.preview_width, e.preview_height);
         h.summary = buf;
         h.kind_label = e.preview_format_label;
         break;
@@ -448,6 +474,15 @@ EntryHeader current_header() {
 bool run_legacy_command(UINT_PTR id) {
     if (!g_core || !IsWindow(g_core)) return false;
     return PostMessageW(g_core, WM_COMMAND, MAKEWPARAM(static_cast<WORD>(id), 0), 0) != FALSE;
+}
+
+std::string command_title_now(std::string_view id, std::string_view title) {
+    std::string out(title);
+    if (id != "export.map-sounds") return out;
+    static constexpr std::string_view kBoth = "(on / off)";
+    const size_t at = out.find(kBoth);
+    if (at != std::string::npos) out.replace(at, kBoth.size(), map_export_sounds() ? "(now on)" : "(now off)");
+    return out;
 }
 
 bool open_map_window_for_current() {

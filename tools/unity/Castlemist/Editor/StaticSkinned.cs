@@ -297,7 +297,7 @@ namespace Castlemist
             {
                 LOD[] ls = g.GetLODs();
                 foreach (var x in slots.Where(x => x.g == g)) ls[x.lod].renderers[x.k] = made;
-                g.SetLODs(ls);
+                LodGroups.SetLods(g, ls);
             }
             foreach (ParticleSystem p in shapes)
             {

@@ -111,31 +111,50 @@ Image render_equirect(const Radiance& r, int width, int height) {
 }
 
 bool write_png(const Image& img, const std::string& path, std::string& error) {
+    return write_png(img, std::filesystem::path(path), error);
+}
+
+bool write_png(const Image& img, const std::filesystem::path& path, std::string& error, const std::atomic<bool>* cancel,
+               std::atomic<bool>* writing) {
+    auto stopped = [&] {
+        if (!cancel || !cancel->load()) return false;
+        error = "stopped";
+        return true;
+    };
     if (img.width <= 0 || img.height <= 0 ||
         img.rgba.size() < static_cast<size_t>(img.width) * img.height * 4) {
         error = "image has no pixels";
         return false;
     }
-    std::filesystem::path parent = std::filesystem::path(path).parent_path();
+    std::filesystem::path parent = path.parent_path();
     if (!parent.empty()) {
         std::error_code ec;
         make_dirs(parent, ec);
         if (ec) {
-            error = "cannot create " + parent.string() + ": " + ec.message();
+            const auto u8 = parent.u8string();
+            error = "cannot create " + std::string(u8.begin(), u8.end()) + ": " + ec.message();
             return false;
         }
     }
     // Encoded in memory and written through long_path(), so a sky folder past
     // MAX_PATH is written too (review I4).
+    if (stopped()) return false;
     const std::vector<uint8_t> png = encode_png_pixels(img.width, img.height, 4, img.rgba);
     // write_atomic (K8a): a reader never sees a half-written PNG.
     if (png.empty()) {
         error = "failed to encode PNG";
         return false;
     }
+    if (writing) writing->store(true);
+    if (stopped()) {
+        if (writing) writing->store(false);
+        return false;
+    }
     std::string why;
-    if (!core::write_atomic(std::filesystem::path(path), png.data(), png.size(), why)) {
-        error = "failed to write PNG: " + why;
+    const bool written = core::write_atomic(path, png.data(), png.size(), why);
+    if (writing) writing->store(false);
+    if (!written) {
+        error = why;
         return false;
     }
     return true;

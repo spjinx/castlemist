@@ -15,6 +15,7 @@
 //     [-castlemistSkipModels <fileId,fileId,...>]
 //     [-castlemistDistance f] [-castlemistQuest]
 //     [-castlemistNoEnv haze,fog,ambient,post,lightvolumes,reflectionprobes,occlusion|all]
+//     [-castlemistNoPropSounds]
 //     [-castlemistExpectShader "<Poiyomi shader name>"|Standard] [-castlemistScreenshot <file.png>]
 //
 // ImportWorld runs WorldImporter.Import on the folder (scale: the manifest's
@@ -133,7 +134,7 @@ namespace Castlemist
                 ImportSummary sum = WorldImporter.Import(folder, scale, opts);
                 WorldImporter.Log(sum);
                 bool cellsOk = CheckCells(folder, opts);
-                bool shaderOk = CheckShader(folder, opts.shader);
+                bool shaderOk = CheckShader(folder, opts);
                 string shot = Arg("-castlemistScreenshot");
                 bool shotOk = shot == null || Screenshot(folder, shot);
                 code = sum.errors.Count == 0 && (sum.probeLine == null || sum.probeOk) && sum.terrainCheckOk && cellsOk && shaderOk && shotOk ? 0 : 1;
@@ -158,6 +159,7 @@ namespace Castlemist
             if ((a = Arg("-castlemistShader")) != null) o.shader = ImportOptions.ParseShader(a);
             if ((a = Arg("-castlemistSkipModels")) != null) o.skipModels = a;
             if ((a = Arg("-castlemistNoEnv")) != null) o.DisableEnv(a);
+            if (HasArg("-castlemistNoPropSounds")) o.propSounds = false;
             o.Validate();
             return o;
         }
@@ -191,7 +193,9 @@ namespace Castlemist
             Debug.Log("CELLS checked=" + n + (ok ? " OK" : " FAIL"));
 
             // Each instance's world matrix against its map-space m, independently
-            // of unity.t/r/s: world = root * C * m * C^-1 (C = frame.toUnity).
+            // of unity.t/r/s: world = root * C * m * C^-1 (C = frame.toUnity). The .fbx root's own turn and scale come
+            // off first: Unity turns the root of a model with no skinned or static mesh (cloth or particles only), and
+            // its content back. A moved root would misplace the prop, so it counts as an error.
             double maxErr = 0;
             int checkedInst = 0;
             float scale = root.transform.localScale.x;
@@ -204,6 +208,12 @@ namespace Castlemist
                     Transform t = props.Find(m.Models[i.Model].FileId + "_" + i.Prop);
                     if (t == null || i.M == null) continue;
                     Matrix4x4 got = root.transform.worldToLocalMatrix * t.localToWorldMatrix;  // map units, Unity axes
+                    var fbx = AssetDatabase.LoadAssetAtPath<GameObject>(folder + "/" + m.Models[i.Model].Fbx);
+                    if (fbx != null)
+                    {
+                        got *= Matrix4x4.TRS(Vector3.zero, fbx.transform.localRotation, fbx.transform.localScale).inverse;
+                        maxErr = Math.Max(maxErr, fbx.transform.localPosition.magnitude);
+                    }
                     for (int r = 0; r < 3; ++r)
                         for (int k = 0; k < 4; ++k)
                         {
@@ -318,17 +328,111 @@ namespace Castlemist
             return ok;
         }
 
+        /// The shader the import draws @p me with: the import's own, or the Castlemist one its route needs
+        /// (PoiyomiMaterials.BuildModelMaterial, CastlemistMaterials.ClothWave).
+        internal static Shader MaterialShader(MaterialContext ctx, MaterialsFile.MaterialEntry me)
+        {
+            if (ctx.DistortShader != null && CastlemistMaterials.IsDistort(me)) return ctx.DistortShader;
+            bool parallax = CastlemistMaterials.IsParallax(me);
+            bool routed = ctx.ParallaxShader != null && (parallax || CastlemistMaterials.IsVoid(me));
+            if (!ctx.Castlemist && !routed) return ctx.Shader;
+            Shader tess = ctx.TessellateCloth && me.ClothWind != null && !parallax ? Shader.Find(CastlemistMaterials.TessellatedShaderName) : null;
+            return tess != null ? tess : routed ? ctx.ParallaxShader : ctx.Shader;
+        }
+
+        /// What a shared .mat has to have in _Color, _Cutoff and the base colour's texture slot.
+        internal struct Look
+        {
+            public Color Color;
+            public double Cutoff;
+            public string Slot;
+            public MaterialsFile.MapRef Map;
+        }
+
+        /// White, the file's cutoff and its base colour in _MainTex. On the Castlemist shaders (@p gw2) the AMATs
+        /// listed here have values of their own, worked out from materials.json as CastlemistMaterials does; one not
+        /// listed that differs is an error, until its shader is read and it is added here.
+        internal static Look ExpectedLook(MaterialsFile.MaterialEntry me, bool gw2)
+        {
+            var look = new Look { Color = Color.white, Cutoff = me.AlphaCutoff, Slot = "_MainTex", Map = me.Map("baseColor") };
+            if (!gw2) return look;
+            if (CastlemistMaterials.IsParallax(me)) { look.Slot = "_ParallaxTex"; return look; }
+            Color rgb(string name, double k, double none) =>
+                new Color((float)(k * me.Const(name, 0, none)), (float)(k * me.Const(name, 1, none)), (float)(k * me.Const(name, 2, none)), 1f);
+            float fade = (float)me.Const("diffade", 0, 1.0);
+            switch (me.Amat)
+            {
+                case 57644: look.Color = CastlemistMaterials.IvyTint; break;
+                case 60383: case 60811: case 62574: look.Color = rgb("modxcol", 2, 0.5); break;
+                case 1946706: look.Color = rgb("color", 1, 1.0); break;
+                case 71203: look.Color = new Color(1f, 1f, 1f, fade); break;
+                case 80417:
+                    fade = (float)(me.Const("fadeadd", 0, 1.0) * me.Const("diffade", 0, 1.0));
+                    look.Color = new Color(fade, fade, fade, CastlemistMaterials.IsRampColour(me) ? 1f : fade);   // SetTweaks comes last
+                    break;
+                case 87345:   // its first extra layer is the base; _Color halves the 2x mod
+                    float half = QualitySettings.activeColorSpace == ColorSpace.Linear ? 1f / 4.594794f : 0.5f;
+                    look.Color = new Color(half, half, half, 1f);
+                    if (me.Extras.Count > 0) look.Map = me.Extras[0].Map;
+                    break;
+                case 45354:   // the dark doors: "TESTArch" is the darkness, the others are vines
+                    MaterialsFile.Color32Value dc;
+                    look.Cutoff = 1.0 / 255;
+                    if (me.LayerConstants.TryGetValue("diffuse", out dc)) look.Color = new Color((float)dc.R, (float)dc.G, (float)dc.B, (float)dc.A);
+                    else if (look.Map == null || me.Name == "TESTArch") look.Color = Color.black;
+                    break;
+            }
+            return look;
+        }
+
+        /// The names of the shaders a .mat at @p rel (its path under Materials/) may have.
+        internal static HashSet<string> FolderShaders(MaterialContext ctx, string rel)
+        {
+            int slash = rel.IndexOf('/');
+            string dir = slash > 0 ? rel.Substring(0, slash) : "", file = System.IO.Path.GetFileNameWithoutExtension(rel);
+            var ok = new HashSet<string>(StringComparer.Ordinal);
+            switch (dir)
+            {
+                case "Clouds": ok.Add("Castlemist/GW2 Cloud"); return ok;
+                case "SkyCards": ok.Add("Castlemist/GW2 Sky Card"); return ok;
+                case "ParticleFields": ok.Add("Castlemist/GW2 Particle Field"); return ok;
+                case "Particles":
+                    if (ctx.ParticleShader != null) ok.Add(ctx.ParticleShader.name);
+                    if (ctx.DistortShader != null) ok.Add(ctx.DistortShader.name);
+                    return ok;
+                case "terrain":
+                    if (file == "TerrainStandard") ok.Add(TerrainBuilder.TemplateShader);
+                    else if (file == "TerrainStandardLit") { ok.Add(TerrainBuilder.GW2TerrainShader); ok.Add(TerrainBuilder.NormalTemplateShader); }
+                    else if (file.StartsWith("GW2Tile_", StringComparison.Ordinal)) ok.Add(TerrainMeshLook.ShaderName);
+                    else ok.Add(ctx.Shader.name);
+                    return ok;
+                case "water":
+                    ok.Add(file.StartsWith("GW2_", StringComparison.Ordinal) || file.EndsWith("_gw2", StringComparison.Ordinal) ? "Castlemist/GW2 Water" : ctx.Shader.name);
+                    return ok;
+                case "":
+                    if (file == "SkyBlend") { ok.Add("Castlemist/GW2 Sky Blend"); return ok; }
+                    break;
+            }
+            // The models' own: Shared (each checked again by MaterialShader), its Tint and Blit copies, <fileId>/.
+            ok.Add(ctx.Shader.name);
+            if (ctx.ParallaxShader != null) ok.Add(ctx.ParallaxShader.name);
+            if (ctx.DistortShader != null) ok.Add(ctx.DistortShader.name);
+            if (ctx.TessellateCloth) ok.Add(CastlemistMaterials.TessellatedShaderName);
+            return ok;
+        }
+
         /// SHADER / POIYOMI_MATERIALS (Task 15c): the shader the import chose (MaterialContext.Create, run again:
         /// it is deterministic) is -castlemistExpectShader's ("Standard" for none) when given; every .mat under
-        /// Materials/ except Skybox.mat uses it; no shader the materials use has compile errors; and every used keyed materials.json
-        /// entry's shared .mat reads back what PoiyomiMaterials set from it: _MainTex (the pooled file), _Color,
+        /// Materials/ except Skybox.mat uses the shader of its folder (FolderShaders); no shader the materials use has compile errors; and every used keyed materials.json
+        /// entry's shared .mat has its own shader (MaterialShader) and look (ExpectedLook) and reads back what PoiyomiMaterials set from it: _MainTex (the pooled file), _Color,
         /// _Cutoff (Cutout and TransClipping), _Cull, the render queue, and with Poiyomi _Mode, the RenderType tag of
         /// the shader's own preset row, _MainTexPan (uvScroll on the base colour's UV), MOCHIE_PBR for a packed map
         /// and _EMISSION for emission.
-        static bool CheckShader(string folder, ShaderMode shaderMode)
+        static bool CheckShader(string folder, ImportOptions opts)
         {
             WorldManifest m = WorldManifest.Parse(System.IO.File.ReadAllText(folder + "/manifest.json"));
-            MaterialContext ctx = MaterialContext.Create(new List<string>(), shaderMode);
+            MaterialContext ctx = MaterialContext.Create(new List<string>(), opts.shader);
+            ctx.TessellateCloth = opts.tessellateCloth;
             var fails = new List<string>();
             string got = ctx.Poiyomi ? ctx.ShaderName : "Standard";
             string expect = Arg("-castlemistExpectShader");
@@ -341,7 +445,7 @@ namespace Castlemist
                 var mat = AssetDatabase.LoadAssetAtPath<Material>(mp);
                 if (mat == null) continue;
                 all.Add(mat);
-                if (mat.shader != ctx.Shader && (!ctx.Castlemist || mat.shader != ctx.ParticleShader)) fails.Add(mat.name + ": shader " + mat.shader.name);
+                if (!FolderShaders(ctx, mp.Substring(folder.Length + "/Materials/".Length)).Contains(mat.shader.name)) fails.Add(mat.name + ": shader " + mat.shader.name);
             }
             var shaders = new HashSet<Shader>(all.Select(x => x.shader));
             foreach (Shader s in shaders)
@@ -370,26 +474,29 @@ namespace Castlemist
                     ++n;
                     int mode = dark ? PoiyomiMaterials.Fade : me.Mode;
                     var bad = new List<string>();
-                    if (mat.shader != ctx.Shader && (!ctx.Castlemist || mat.shader != ctx.ParticleShader)) bad.Add("shader " + mat.shader.name);
+                    Shader wantShader = MaterialShader(ctx, me);
+                    if (mat.shader != wantShader) bad.Add("shader " + mat.shader.name + ", want " + wantShader.name);
+                    bool distort = wantShader == ctx.DistortShader, gw2 = !distort && wantShader != null && wantShader.name.StartsWith(MaterialContext.LitShader, StringComparison.Ordinal);
                     MaterialsFile.MapRef bc = me.Map("baseColor");
-                    if (bc != null)
+                    Look look = ExpectedLook(me, gw2);
+                    if (look.Map != null)
                     {
-                        string want = PoiyomiMaterials.AssetPath(modelFolder + "/" + bc.File.Replace('\\', '/'));
-                        Texture t = mat.HasProperty("_MainTex") ? mat.GetTexture("_MainTex") : null;
+                        string want = PoiyomiMaterials.AssetPath(modelFolder + "/" + look.Map.File.Replace('\\', '/'));
+                        Texture t = mat.HasProperty(look.Slot) ? mat.GetTexture(look.Slot) : null;
                         string have = t != null ? AssetDatabase.GetAssetPath(t) : "none";
-                        if (have != want) bad.Add("_MainTex " + have + ", want " + want);
+                        if (have != want) bad.Add(look.Slot + " " + have + ", want " + want);
                         else ++tex;
                     }
-                    if (mat.HasProperty("_Color") && mat.GetColor("_Color") != Color.white) bad.Add("_Color " + mat.GetColor("_Color"));
+                    if (mat.HasProperty("_Color") && mat.GetColor("_Color") != look.Color) bad.Add("_Color " + mat.GetColor("_Color") + ", want " + look.Color);
                     if (mode == PoiyomiMaterials.Cutout || mode == PoiyomiMaterials.TransClipping)
                     {
-                        if (!near(mat.GetFloat("_Cutoff"), me.AlphaCutoff)) bad.Add("_Cutoff " + mat.GetFloat("_Cutoff") + ", want " + me.AlphaCutoff);
+                        if (!near(mat.GetFloat("_Cutoff"), look.Cutoff)) bad.Add("_Cutoff " + mat.GetFloat("_Cutoff") + ", want " + look.Cutoff);
                         ++cut;
                     }
-                    float cull = me.Cull == "Off" ? 0f : 2f;
+                    float cull = me.Cull == "Off" || (gw2 && me.ClothWind != null && !CastlemistMaterials.IsParallax(me)) ? 0f : 2f;   // cloth shows both faces
                     if (mat.HasProperty("_Cull") && mat.GetFloat("_Cull") != cull) bad.Add("_Cull " + mat.GetFloat("_Cull"));   // Standard has none
                     if (cull == 0f) ++cullOff;
-                    if (mat.renderQueue != ctx.QueueFor(mode) + me.RenderQueueOffset) bad.Add("queue " + mat.renderQueue);
+                    if (mat.renderQueue != (distort ? CastlemistMaterials.DistortQueue : ctx.QueueFor(mode)) + me.RenderQueueOffset) bad.Add("queue " + mat.renderQueue);
                     if (ctx.Poiyomi)
                     {
                         if (mat.GetFloat("_Mode") != mode) bad.Add("_Mode " + mat.GetFloat("_Mode") + ", want " + mode);
@@ -635,12 +742,13 @@ namespace Castlemist
         static bool CheckLods(string folder, WorldManifest m, GameObject root, ImportOptions opts)
         {
             var fails = new List<string>();
-            int prefabs = 0, plain = 0, trees = 0, overrides = 0, levelsSum = 0;
+            int prefabs = 0, plain = 0, trees = 0, overrides = 0, levelsSum = 0, empty = 0;
             foreach (WorldManifest.ModelEntry e in m.Models)
             {
                 if (!e.Ok) continue;
                 var p = AssetDatabase.LoadAssetAtPath<GameObject>(folder + "/Prefabs/" + e.FileId + ".prefab");
                 if (p == null) continue;
+                if (e.Triangles == 0 && p.GetComponentInChildren<Renderer>(true) == null) { ++empty; continue; }   // nothing to draw in the export either
                 LODGroup lg = p.GetComponent<LODGroup>();
                 bool far = LodGroups.HasFarLevel(p, e.FarMeshes);
                 int n = ModelLods.LevelCount(e.LodLevels, far);
@@ -694,13 +802,13 @@ namespace Castlemist
                     // Override keeps the prefab's cull height and level count.
                     LOD[] own = lg.GetLODs();
                     string why = LodGroups.Problem(lg, own.Length);
-                    if (why == null) why = Heights(lg, ModelLods.TransitionHeights(lg.size, i.Lod, own.Length, own[own.Length - 1].screenRelativeTransitionHeight));
+                    if (why == null) why = Heights(lg, ModelLods.KeptHeights(lg.size, i.Lod, own.Length, own[own.Length - 1].screenRelativeTransitionHeight));
                     if (why != null) fails.Add("instance " + t.name + ": " + why);
                     ++overrides;
                 }
             }
             bool ok = fails.Count == 0;
-            Debug.Log("LODS prefabs=" + prefabs + " levels=" + levelsSum + " withoutLods=" + plain + " trees=" + trees +
+            Debug.Log("LODS prefabs=" + prefabs + " levels=" + levelsSum + " withoutLods=" + plain + " empty=" + empty + " trees=" + trees +
                       " overrides=" + overrides + (ok ? " OK" : " FAIL " + string.Join("; ", fails.Take(8))));
             return ok;
         }

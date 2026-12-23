@@ -5,11 +5,14 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <memory>
+#include <mutex>
 #include <set>
 #include <string>
 #include <unordered_map>
 #include <utility>
 
+#include "castlemist/extract/entry_extractor.h"
 #include "castlemist/ripper/atlas.h"
 #include "castlemist/ripper/character_export.h"
 #include "castlemist/ripper/dye.h"
@@ -25,29 +28,41 @@ constexpr int kAtlas = 1024;
 /// The Composite file of one archive, indexed by armor mesh fileId. Parsed on
 /// first use and kept: it is a few MB and the same for every armor model.
 struct CompositeIndex {
-    bool loaded = false;  // tried, whether or not the archive had one
     std::string dat_path;
+    uint64_t mft_offset = 0;  // a patched archive keeps its path
+    size_t entries = 0;
     std::optional<composite::Composite> comp;
     std::unordered_map<uint32_t, std::pair<const composite::CompositeFileData*, const composite::BlitRectSet*>> by_mesh;
+    /// Every part, bare body, face, hair and ears included (build_part_preview).
+    std::unordered_map<uint32_t, std::pair<const composite::CompositeFileData*, const composite::BlitRectSet*>> by_mesh_all;
 };
 
-const CompositeIndex& composite_index(Gw2Dat& dat) {
-    static CompositeIndex idx;
-    if (idx.loaded && idx.dat_path == dat.file_info.file_path) return idx;
-    idx = CompositeIndex{};
-    idx.loaded = true;
-    idx.dat_path = dat.file_info.file_path;
-    idx.comp = load_composite(dat);
-    if (!idx.comp) return idx;
-    for (const composite::CompositeRace& race : idx.comp->races)
-        for (const auto& [token, fd] : race.file_data) {
-            if (fd.type < 8) continue;  // bare body, face, hair, ears: not armor
-            const composite::BlitRectSet* set =
-                fd.blit_set < idx.comp->blit_sets.size() ? &idx.comp->blit_sets[fd.blit_set] : nullptr;
-            for (uint32_t mesh : {fd.mesh_base, fd.mesh_overlap})
-                if (mesh) idx.by_mesh.try_emplace(mesh, &fd, set);
-        }
-    return idx;
+/// Any thread. Hold it for as long as what it points at is used: another archive replaces it.
+std::shared_ptr<const CompositeIndex> composite_index(Gw2Dat& dat) {
+    static std::mutex m;
+    static std::shared_ptr<const CompositeIndex> kept;
+    std::lock_guard<std::mutex> lock(m);   // a second caller waits for the one parse
+    if (kept && kept->dat_path == dat.file_info.file_path && kept->mft_offset == dat.dat_header.mft_offset &&
+        kept->entries == dat.mft_data_list.size())
+        return kept;
+    auto idx = std::make_shared<CompositeIndex>();
+    idx->dat_path = dat.file_info.file_path;
+    idx->mft_offset = dat.dat_header.mft_offset;
+    idx->entries = dat.mft_data_list.size();
+    idx->comp = load_composite(dat);
+    if (idx->comp)
+        for (const composite::CompositeRace& race : idx->comp->races)
+            for (const auto& [token, fd] : race.file_data) {
+                const composite::BlitRectSet* set =
+                    fd.blit_set < idx->comp->blit_sets.size() ? &idx->comp->blit_sets[fd.blit_set] : nullptr;
+                for (uint32_t mesh : {fd.mesh_base, fd.mesh_overlap})
+                    if (mesh) {
+                        idx->by_mesh_all.try_emplace(mesh, &fd, set);
+                        if (fd.type >= 8) idx->by_mesh.try_emplace(mesh, &fd, set);  // bare body, face, hair, ears: not armor
+                    }
+            }
+    kept = std::move(idx);
+    return kept;
 }
 
 // A real alpha cut-out: a minority of texels below the game's 0.25 threshold
@@ -92,14 +107,16 @@ std::array<float, 3> swatch(const ModelTextureCPU& atlas, float u, float v) {
 /// piece's base texture -- to colour it where its dyedotmask's R / G / B say.
 /// The game shader does that per pixel; the reconstruction shader cannot, so
 /// the colours are baked into a copy of the detail texture, which becomes the
-/// material's diffuse on the detail's own UV set. False when @p mat isn't one.
-bool is_dyedot(const ModelMaterialCPU& mat) {
-    for (const auto& c : mat.namedConstantVectors)
-        if (c.first == "dyedot" || c.first == "dyedotb" || c.first == "dyedotc") return true;
-    return false;
-}
+/// material's diffuse on the detail's own UV set. Holographic parts (kHolographicAmat:
+/// one dot, no mask) are that colour all over; their shader works with the hue alone
+/// -- the swatch at length 1 -- squared. Some 70 other materials have one dot and no
+/// mask too, but use it their own way: they keep their texture as authored.
+constexpr uint32_t kHolographicAmat = 1709900;
+using detail::is_dyedot;
 
-bool bake_dyedot(ModelPreview& model, ModelMaterialCPU& mat, const ModelTextureCPU& atlas) {
+} // namespace
+
+bool detail::bake_dyedot(ModelPreview& model, ModelMaterialCPU& mat, const ModelTextureCPU& atlas) {
     std::array<std::optional<std::array<float, 3>>, 3> dots;
     for (const auto& [name, v] : mat.namedConstantVectors) {
         const int ch = name == "dyedot" ? 0 : name == "dyedotb" ? 1 : name == "dyedotc" ? 2 : -1;
@@ -110,21 +127,33 @@ bool bake_dyedot(ModelPreview& model, ModelMaterialCPU& mat, const ModelTextureC
     int mask = -1;
     for (const auto& ex : mat.extraTextures)
         if (ex.role == "dyedotmask" && ex.uvIndex == mat.diffuseUv) mask = ex.texIndex;
-    if (detail < 0 || mask < 0) return false;
+    const bool whole = mask < 0 && mat.materialFile == kHolographicAmat && dots[0] && !dots[1] && !dots[2];
+    if (detail < 0 || (mask < 0 && !whole)) return false;
 
     ModelTextureCPU out = model.textures[static_cast<size_t>(detail)];
-    ImageRgba m = detail::to_image(model.textures[static_cast<size_t>(mask)]);
-    if (m.w != out.width || m.h != out.height) m = resize_bilinear(m, out.width, out.height);
-    for (size_t i = 0; i + 3 < out.rgba.size(); i += 4) {
-        for (size_t ch = 0; ch < 3; ++ch) {
-            if (!dots[ch]) continue;
-            const float w = m.px[i + ch] / 255.0f;
-            if (w <= 0.0f) continue;
-            // The detail is grey around 0.66: it shades the swatch colour.
+    if (whole) {
+        std::array<float, 3> hue = *dots[0];
+        for (float& h : hue) h = std::max(h, 0.001f);
+        const float length = std::sqrt(hue[0] * hue[0] + hue[1] * hue[1] + hue[2] * hue[2]);
+        for (size_t i = 0; i + 3 < out.rgba.size(); i += 4)
             for (size_t k = 0; k < 3; ++k) {
-                const float d = out.rgba[i + k] / 255.0f;
-                const float dyed = std::min(1.0f, (*dots[ch])[k] * d * 1.5f);
-                out.rgba[i + k] = static_cast<uint8_t>(std::lround(255.0f * (d + (dyed - d) * w)));
+                const float h = hue[k] / length;
+                out.rgba[i + k] = static_cast<uint8_t>(std::lround(static_cast<float>(out.rgba[i + k]) * h * h));
+            }
+    } else {
+        ImageRgba m = detail::to_image(model.textures[static_cast<size_t>(mask)]);
+        if (m.w != out.width || m.h != out.height) m = resize_bilinear(m, out.width, out.height);
+        for (size_t i = 0; i + 3 < out.rgba.size(); i += 4) {
+            for (size_t ch = 0; ch < 3; ++ch) {
+                if (!dots[ch]) continue;
+                const float w = m.px[i + ch] / 255.0f;
+                if (w <= 0.0f) continue;
+                // The detail is grey around 0.66: it shades the swatch colour.
+                for (size_t k = 0; k < 3; ++k) {
+                    const float d = out.rgba[i + k] / 255.0f;
+                    const float dyed = std::min(1.0f, (*dots[ch])[k] * d * 1.5f);
+                    out.rgba[i + k] = static_cast<uint8_t>(std::lround(255.0f * (d + (dyed - d) * w)));
+                }
             }
         }
     }
@@ -134,6 +163,8 @@ bool bake_dyedot(ModelPreview& model, ModelMaterialCPU& mat, const ModelTextureC
     model.textures.push_back(std::move(out));
     return true;
 }
+
+namespace {
 
 bool samples_atlas(const ModelPreview& model) {
     for (const ModelMaterialCPU& mat : model.materials)
@@ -145,6 +176,29 @@ bool samples_atlas(const ModelPreview& model) {
 }
 
 } // namespace
+
+std::set<uint32_t> skin_material_files(const ModelPreview& body) {
+    std::set<uint32_t> out;
+    for (const ModelMeshCPU& mesh : body.meshes)
+        if (mesh.materialIndex < body.materials.size() && body.materials[mesh.materialIndex].materialFile)
+            out.insert(body.materials[mesh.materialIndex].materialFile);
+    return out;
+}
+
+bool is_scalp_mesh(const ModelPreview& hair, const ModelMeshCPU& mesh, const std::set<uint32_t>& skin_files,
+                   const std::vector<composite::BlitRect>& face) {
+    if (mesh.materialIndex >= hair.materials.size() || !skin_files.count(hair.materials[mesh.materialIndex].materialFile))
+        return false;
+    size_t on_face = 0;
+    for (const auto& [u, v] : detail::wrapped_uvs(mesh)) {
+        const float x = u * kAtlas, y = v * kAtlas;
+        on_face += std::any_of(face.begin(), face.end(), [&](const composite::BlitRect& r) {
+            return x >= static_cast<float>(r.x0) && x <= static_cast<float>(r.x1) && y >= static_cast<float>(r.y0) &&
+                   y <= static_cast<float>(r.y1);
+        });
+    }
+    return on_face * 2 > mesh.vertices.size();
+}
 
 std::vector<character::ManifestDye> default_preview_dyes() { return detail::undergarment_dyes(); }
 
@@ -180,22 +234,82 @@ std::vector<character::ManifestDye> preview_dyes(const std::array<DyeChoice, 4>&
     return dyes;
 }
 
-std::optional<ArmorPreviewTextures> build_armor_preview(Gw2Dat& dat, uint32_t mft_index, const ModelPreview& model,
-                                                        const std::vector<character::ManifestDye>& dyes) {
+namespace {
+
+// ArmorPreviewTextures::skin_layer, by assemble.cpp's rules: @p over where the texture is solid, @p skin through the cut
+// mask, and on the face only the texels the piece's meshes read that do not draw with the race's skin material.
+void paint_on_skin(Gw2Dat& dat, const ModelPreview& model, const composite::CompositeFileData& fd, const composite::BlitRectSet& set,
+                   const detail::BakedTextures& baked, const AtlasRegion& skin, const AtlasRegion& over, uint32_t body,
+                   ArmorPreviewTextures& out) {
+    ModelTextureCPU cut;
+    const bool masked = !skin.rects.empty() && fd.mask_cut && decode_texture_full(dat, fd.mask_cut, cut) && cut.width > 0;
+    if (over.rects.empty() && !masked) return;
+    ImageRgba layer{kAtlas, kAtlas, std::vector<uint8_t>(static_cast<size_t>(kAtlas) * kAtlas * 4, 0)};
+    std::vector<composite::BlitRect> painted = over.rects;
+    if (!over.rects.empty()) blit(layer, detail::to_image(baked.base), over, baked.scale);
+    if (masked) {
+        blit(layer, with_mask_alpha(detail::to_image(baked.base), detail::to_image(cut)), skin, baked.scale);
+        painted.insert(painted.end(), skin.rects.begin(), skin.rects.end());
+    }
+    std::optional<std::vector<uint8_t>> used;
+    for (size_t i = 0; i < painted.size(); ++i) {
+        const composite::BlitRect& r = painted[i];
+        (i < over.rects.size() ? out.solid_rects : out.skin_rects).push_back({r.x0, r.y0, r.x1, r.y1});
+        bool face = false;
+        for (const size_t slot : {kFaceSlot, kBeardSlot})
+            for (const composite::BlitRect& q : slot_rects(set, slot))
+                face = face || (q.x0 == r.x0 && q.y0 == r.y0 && q.x1 == r.x1 && q.y1 == r.y1);
+        if (!face) continue;
+        if (!used) {
+            ModelPreview own;
+            const std::shared_ptr<ModelPreview> bare = body ? load_model_by_fileid(dat, body, false) : nullptr;
+            if (bare) {
+                const std::set<uint32_t> files = skin_material_files(*bare);
+                own.materials = model.materials;
+                for (const ModelMeshCPU& mesh : model.meshes)   // a flame reads no atlas, whatever its UVs say
+                    if (mesh.materialIndex < own.materials.size() && own.materials[mesh.materialIndex].atlasDiffuseUv >= 0 &&
+                        !files.count(own.materials[mesh.materialIndex].materialFile))
+                        own.meshes.push_back(mesh);
+            }
+            used = detail::uv_coverage(own, kAtlas, kAtlas, false, true);
+        }
+        for (uint32_t y = r.y0; y < std::min<uint32_t>(r.y1, kAtlas); ++y)
+            for (uint32_t x = r.x0; x < std::min<uint32_t>(r.x1, kAtlas); ++x)
+                if (const size_t at = static_cast<size_t>(y) * kAtlas + x; !(*used)[at]) layer.px[at * 4 + 3] = 0;
+    }
+    out.skin_layer = to_texture(std::move(layer), fd.texture_base, false, false);
+}
+
+std::optional<ArmorPreviewTextures> build_preview(Gw2Dat& dat, uint32_t mft_index, const ModelPreview& model,
+                                                  const std::vector<character::ManifestDye>& dyes, bool any_part,
+                                                  const std::optional<ColorMatrix>& skin = std::nullopt, uint32_t body = 0,
+                                                  const PieceOf& of = {}) {
     if (!samples_atlas(model)) return std::nullopt;
-    const CompositeIndex& idx = composite_index(dat);
+    const std::shared_ptr<const CompositeIndex> idx = composite_index(dat);
+    const auto& by_mesh = any_part ? idx->by_mesh_all : idx->by_mesh;
     const composite::CompositeFileData* fd = nullptr;
     const composite::BlitRectSet* set = nullptr;
-    for (uint32_t file_id : get_by_file_id(dat, mft_index + 1)) {
-        auto it = idx.by_mesh.find(file_id);
-        if (it == idx.by_mesh.end()) continue;
+    const std::vector<uint32_t> file_ids = get_by_file_id(dat, mft_index + 1);
+    if (of.token && idx->comp)
+        if (const composite::CompositeRace* race = idx->comp->race(of.race))
+            if (const composite::CompositeFileData* named = idx->comp->piece(*race, of.token);
+                named && std::any_of(file_ids.begin(), file_ids.end(), [&](uint32_t f) {
+                    return f && (f == named->mesh_base || f == named->mesh_overlap);
+                })) {
+                fd = named;
+                set = fd->blit_set < idx->comp->blit_sets.size() ? &idx->comp->blit_sets[fd->blit_set] : nullptr;
+            }
+    for (uint32_t file_id : file_ids) {
+        if (fd) break;
+        auto it = by_mesh.find(file_id);
+        if (it == by_mesh.end()) continue;
         fd = it->second.first;
         set = it->second.second;
         break;
     }
     if (!fd) return std::nullopt;
 
-    std::optional<detail::BakedTextures> baked = detail::bake_part(dat, *fd, dyes);
+    std::optional<detail::BakedTextures> baked = detail::bake_part(dat, *fd, dyes, skin);
     if (!baked) return std::nullopt;
     ArmorPreviewTextures out;
     out.dyed_channels = baked->dyed;
@@ -215,14 +329,35 @@ std::optional<ArmorPreviewTextures> build_armor_preview(Gw2Dat& dat, uint32_t mf
         uvs.insert(uvs.end(), w.begin(), w.end());
     }
     AtlasRegion region = set ? region_for(*set, uvs) : AtlasRegion{};
+    // Armor by the blit set's slots, as assemble.cpp lays it out. Its UVs alone are no guide: a gauntlet's
+    // overlap mesh has a few on the coat, and boots' rects without one of them can fit another corner better.
+    bool by_slots = false;
+    AtlasRegion on_skin, over_skin;   // PieceRegions::skin and ::over
+    if (set && !region.rects.empty() && fd->token != composite::kUndergarmentTopToken &&
+        fd->token != composite::kUndergarmentBottomToken) {
+        PieceRegions slots = piece_regions(*set, fd->type, fd->hide_flags, fd->skin_flags, {}, baked->base.width,
+                                           baked->base.height, baked->scale, fd->mesh_overlap != 0);
+        by_slots = !slots.paint.rects.empty();
+        if (by_slots) {
+            region = std::move(slots.paint);
+            on_skin = std::move(slots.skin);
+            over_skin = std::move(slots.over);
+        }
+    }
     if (region.rects.empty()) {
         // Self-textured: the piece's own texture on its own UVs.
         out.diffuse = to_texture(detail::to_image(baked->base), fd->texture_base, false, cutout);
         if (baked->normal) out.normal = to_texture(detail::to_image(*baked->normal), fd->texture_normal, true, false);
         return out;
     }
-    detail::place_texture(region, detail::to_image(baked->base), baked->scale,
-                          detail::uv_coverage(model, kAtlas, kAtlas, false));
+    const bool underwear = fd->token == composite::kUndergarmentTopToken || fd->token == composite::kUndergarmentBottomToken;
+    // On a character the skin around underwear is the body's own (assemble.cpp).
+    for (const composite::BlitRect& r : any_part && underwear ? split_skin(region.rects, *set).first : region.rects)
+        out.rects.push_back({r.x0, r.y0, r.x1, r.y1});
+    if (!by_slots)
+        detail::place_texture(region, baked->painted, baked->scale,
+                              detail::uv_coverage(model, kAtlas, kAtlas, false));
+    out.anchor = {region.ax, region.ay};
     if (std::getenv("GW2_TEXDBG"))
         std::fprintf(stderr, "[armor] mesh=%u texture=%u '%s' rects=%zu anchor=(%u,%u) scale=%.2f\n", fd->mesh_base,
                      fd->texture_base, set->name.c_str(), region.rects.size(), region.ax, region.ay, baked->scale);
@@ -249,7 +384,21 @@ std::optional<ArmorPreviewTextures> build_armor_preview(Gw2Dat& dat, uint32_t mf
         blit(normal, detail::to_image(*baked->normal), footprint(*baked->normal, baked->normal_scale), baked->normal_scale);
         out.normal = to_texture(std::move(normal), fd->texture_normal, true, false);
     }
+    if (any_part) paint_on_skin(dat, model, *fd, *set, *baked, on_skin, over_skin, body, out);
     return out;
+}
+
+} // namespace
+
+std::optional<ArmorPreviewTextures> build_armor_preview(Gw2Dat& dat, uint32_t mft_index, const ModelPreview& model,
+                                                        const std::vector<character::ManifestDye>& dyes) {
+    return build_preview(dat, mft_index, model, dyes, false);
+}
+
+std::optional<ArmorPreviewTextures> build_part_preview(Gw2Dat& dat, uint32_t mft_index, const ModelPreview& model,
+                                                       const std::vector<character::ManifestDye>& dyes,
+                                                       const std::optional<ColorMatrix>& skin, uint32_t body, const PieceOf& of) {
+    return build_preview(dat, mft_index, model, dyes, true, skin, body, of);
 }
 
 void apply_armor_preview(ModelPreview& model, const ArmorPreviewTextures& tex) {
@@ -269,7 +418,7 @@ void apply_armor_preview(ModelPreview& model, const ArmorPreviewTextures& tex) {
     for (size_t mi = 0; mi < model.materials.size(); ++mi) {
         ModelMaterialCPU& mat = model.materials[mi];
         if (sprite_mats.count(static_cast<uint32_t>(mi))) continue;
-        if (mat.atlasDiffuseUv >= 0 && bake_dyedot(model, mat, tex.diffuse)) continue;
+        if (mat.atlasDiffuseUv >= 0 && detail::bake_dyedot(model, mat, tex.diffuse)) continue;
         if (mat.atlasDiffuseUv >= 0) {
             // The atlas is the base colour; whatever the area heuristic picked
             // instead (a tiling detail layer on another UV set) stays a layer.

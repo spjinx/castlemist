@@ -124,6 +124,72 @@ CM_TEST(skeleton, merge_appends_missing_joints_under_their_named_parent) {
     CHECK_EQ(body.meshes.back().vertices[0].bidx[0], 2u);
 }
 
+CM_TEST(skeleton, merge_aligned_moves_another_races_cape_onto_this_back) {
+    ModelPreview body = model_with({joint("bone:root", -1, 0, 0, 0), joint("bone:Spine03", 0, 0, 0, 9),
+                                    joint("actionpoint:CHolsterBack", 1, 0, 1, 10)}, {});
+    // A shorter race's cape: its back is 6 lower. One vertex on its own cape bone, one on the spine.
+    const ModelPreview cape = model_with({joint("bone:root", -1, 0, 0, 0), joint("bone:Spine03", 0, 0, 0, 3),
+                                          joint("actionpoint:CHolsterBack", 1, 0, 1, 4), joint("bone:Cape01", 1, 0, 2, 4),
+                                          joint("bone:Cape02", 3, 0, 2, 2)},
+                                         {vertex(0, 2, 2, 4), vertex(0, 1, 4, 1)});
+    merge_aligned(body, cape, "actionpoint:CHolsterBack");
+    CHECK_EQ(body.joints.size(), size_t{5});
+    const ModelJoint& c1 = body.joints[3];
+    const ModelJoint& c2 = body.joints[4];
+    CHECK_EQ(c1.name, std::string("bone:Cape01"));
+    CHECK_EQ(c1.parent, 1);
+    CHECK_EQ(c2.parent, 3);
+    // Geometry and the cape's own bones moved up by 6; the body's joints did not move.
+    CHECK_NEAR(c1.pos[2], 10.0f, 1e-5f);
+    CHECK_NEAR(c2.pos[2], 8.0f, 1e-5f);
+    CHECK_NEAR(c1.invWorld[14], -10.0f, 1e-5f);
+    CHECK_NEAR(body.joints[1].pos[2], 9.0f, 1e-6f);
+    const auto& verts = body.meshes.back().vertices;
+    CHECK_NEAR(verts[0].pz, 8.0f, 1e-5f);
+    CHECK_NEAR(verts[1].pz, 10.0f, 1e-5f);
+    CHECK_EQ(verts[0].bidx[0], 4u);
+    CHECK_EQ(verts[1].bidx[0], 1u);
+    // Cape01's local bind is now measured from this body's Spine03 (0,0,9); Cape02's is unchanged.
+    CHECK_NEAR(c1.localPos[1], 2.0f, 1e-5f);
+    CHECK_NEAR(c1.localPos[2], 1.0f, 1e-5f);
+    const std::array<float, 7> l1 = local_from_bind(body, 3);
+    CHECK_NEAR(l1[2], 1.0f, 1e-5f);
+}
+
+CM_TEST(skeleton, merge_aligned_turns_and_moves_but_never_resizes) {
+    ModelPreview body = model_with({joint("bone:root", -1, 0, 0, 0), joint("actionpoint:CHolsterBack", 0, 0, 1, 10)}, {});
+    // The piece's holster has a bind 20 times smaller (the Springer Kit, skin 8319: 12.5 wide became 271).
+    ModelPreview kit = model_with({joint("bone:root", -1, 0, 0, 0), joint("actionpoint:CHolsterBack", 0, 0, 1, 4),
+                                   joint("bone:Cape01", 0, 0, 2, 4)},
+                                  {vertex(0, 1, 4, 2), vertex(1, 1, 4, 2), vertex(0, 1, 2, 2)});
+    for (int k = 0; k < 16; ++k)
+        if (k % 4 != 3) kit.joints[1].invWorld[k] *= 20.0f;   // model -> bone: a bone 1/20 the size
+    merge_aligned(body, kit, "actionpoint:CHolsterBack");
+    const auto& verts = body.meshes.back().vertices;
+    CHECK_NEAR(verts[0].px, 0.0f, 1e-4f);     // the holster's place lands on the body's holster
+    CHECK_NEAR(verts[0].py, 1.0f, 1e-4f);
+    CHECK_NEAR(verts[0].pz, 10.0f, 1e-4f);
+    CHECK_NEAR(verts[1].px, 1.0f, 1e-4f);     // still 1 wide and 2 tall
+    CHECK_NEAR(verts[2].pz, 8.0f, 1e-4f);
+    CHECK_NEAR(body.joints[2].pos[2], 10.0f, 1e-4f);
+}
+
+CM_TEST(skeleton, merge_aligned_is_merge_into_when_the_cape_already_fits_or_has_no_such_joint) {
+    const ModelPreview body = model_with({joint("bone:root", -1, 0, 0, 0), joint("actionpoint:CHolsterBack", 0, 0, 1, 10)}, {});
+    const ModelPreview fits = model_with({joint("bone:root", -1, 0, 0, 0), joint("actionpoint:CHolsterBack", 0, 0, 1, 10),
+                                          joint("bone:Cape01", 0, 0, 2, 9)}, {vertex(0, 2, 9, 2)});
+    const ModelPreview none = model_with({joint("bone:root", -1, 0, 0, 0), joint("bone:Cape01", 0, 0, 2, 9)}, {vertex(0, 2, 9, 1)});
+    for (const ModelPreview* cape : {&fits, &none}) {
+        ModelPreview a = body, b = body;
+        merge_aligned(a, *cape, "actionpoint:CHolsterBack");
+        merge_into(b, *cape);
+        CHECK_EQ(a.joints.size(), b.joints.size());
+        CHECK_EQ(a.meshes.back().vertices[0].pz, b.meshes.back().vertices[0].pz);
+        CHECK_EQ(a.joints.back().pos[2], b.joints.back().pos[2]);
+        CHECK_EQ(a.joints.back().localPos[2], b.joints.back().localPos[2]);
+    }
+}
+
 CM_TEST(skeleton, merge_into_an_empty_model_takes_the_skeleton) {
     ModelPreview empty;
     ModelPreview body = model_with({joint("bone:root", -1, 0, 0, 0)}, {vertex(0, 0, 0, 0)});

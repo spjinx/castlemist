@@ -14,6 +14,8 @@
 #include <windows.h>
 
 #include <chrono>
+#include <cstdio>
+#include <iterator>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -53,6 +55,20 @@ TextTone tone_at(std::string_view text, TextLang lang, std::string_view needle) 
     for (const shell::TextToken& t : shell::text_highlight(text, lang))
         if (t.start <= at && at < t.start + t.length) return t.tone;
     return TextTone::Plain;
+}
+
+/// Every span but the punctuation as a letter for its tone and its text: "K<var> N<1>".
+std::string spans(std::string_view text, TextLang lang) {
+    static constexpr char kLetter[] = "PCSNKTAUMVHL";   // by TextTone; T a name (a tag), A an attribute
+    static_assert(sizeof(kLetter) == static_cast<size_t>(TextTone::Count) + 1);
+    std::string out;
+    for (const shell::TextToken& t : shell::text_highlight(text, lang)) {
+        if (t.tone == TextTone::Punct) continue;
+        if (!out.empty()) out += ' ';
+        out += kLetter[static_cast<int>(t.tone)];
+        out += "<" + std::string(text.substr(t.start, t.length)) + ">";
+    }
+    return out;
 }
 
 bool ascending(const std::vector<shell::TextToken>& tokens, size_t size) {
@@ -162,10 +178,10 @@ static TextLang detected_lang(std::string_view text) {
 }
 
 CM_TEST(shell_text, detects_each_language_from_what_it_looks_like) {
-    CHECK(detected_lang("<?xml version=\"1.0\"?>\n<root/>") == TextLang::Markup);
-    CHECK(detected_lang("\n  <!DOCTYPE html>\n<html><body></body></html>") == TextLang::Markup);
-    CHECK(detected_lang("<div class=\"a\">hi</div>") == TextLang::Markup);
-    CHECK(detected_lang("\xEF\xBB\xBF<html></html>") == TextLang::Markup);
+    CHECK(detected_lang("<?xml version=\"1.0\"?>\n<root/>") == TextLang::Xml);
+    CHECK(detected_lang("\n  <!DOCTYPE html>\n<html><body></body></html>") == TextLang::Html);
+    CHECK(detected_lang("<div class=\"a\">hi</div>") == TextLang::Html);
+    CHECK(detected_lang("\xEF\xBB\xBF<html></html>") == TextLang::Html);
     CHECK(detected_lang("<?php\necho 'hi';\n") == TextLang::Php);
     CHECK(detected_lang("<html><?php echo $x; ?></html>") == TextLang::Php);
     CHECK(detected_lang("{\n  \"name\": \"x\",\n  \"n\": 3\n}") == TextLang::Json);
@@ -187,20 +203,20 @@ CM_TEST(shell_text, detects_json_from_the_full_utf8_payload) {
     CHECK(doc->lang() == TextLang::Json);
 }
 
-CM_TEST(shell_text, prose_and_lists_stay_plain) {
-    CHECK(detected_lang("") == TextLang::Plain);
-    CHECK(detected_lang("   \n\n") == TextLang::Plain);
+CM_TEST(shell_text, prose_reads_as_text_a_licence_or_a_document) {
+    CHECK(detected_lang("") == TextLang::Text);
+    CHECK(detected_lang("   \n\n") == TextLang::Text);
     CHECK(detected_lang("Copyright (c) 2010 Someone. Permission is hereby granted, free of charge, to any person "
                            "obtaining a copy of this software, to deal in the Software without restriction. A function "
-                           "like this. We return to this. See the function list.") == TextLang::Plain);
+                           "like this. We return to this. See the function list.") == TextLang::License);
     // An ini file starts with '[' too, and a note may hold a colon after a semicolon.
-    CHECK(detected_lang("[settings]\nname=value\n") == TextLang::Plain);
-    CHECK(detected_lang("First; note: this is prose, not a style sheet.") == TextLang::Plain);
-    CHECK(detected_lang("1 < 2 and 3 > 2") == TextLang::Plain);
+    CHECK(detected_lang("[settings]\nname=value\n") == TextLang::Text);
+    CHECK(detected_lang("First; note: this is prose, not a style sheet.") == TextLang::Text);
+    CHECK(detected_lang("1 < 2 and 3 > 2") == TextLang::Text);
     // A Markdown change history that quotes code is documentation.
     CHECK(detected_lang("Promise Change History\n======================\n\n3.11.0\n------\n\n"
                            "* Changed the value of `this` inside `then()` callbacks; `function(){ return x; }`.\n") ==
-          TextLang::Plain);
+          TextLang::Documentation);
 }
 
 // Cases the archive's own texts showed (shell_text_dat): scripts whose object
@@ -246,35 +262,35 @@ CM_TEST(shell_text, css_groups_hold_rules_not_declarations) {
 
 CM_TEST(shell_text, markup_colours_tags_attributes_values_comments_and_entities) {
     const std::string html = "<!DOCTYPE html>\n<!-- note -->\n<div class=\"a b\" id=x disabled>Tom &amp; Jerry</div><br/>";
-    CHECK_EQ(all_of(html, TextLang::Markup, TextTone::Meta), std::string("<!DOCTYPE html>|&amp;"));
-    CHECK_EQ(first_of(html, TextLang::Markup, TextTone::Comment), std::string("<!-- note -->"));
-    CHECK_EQ(all_of(html, TextLang::Markup, TextTone::Name), std::string("div|div|br"));
-    CHECK_EQ(all_of(html, TextLang::Markup, TextTone::Attribute), std::string("class|id|disabled"));
-    CHECK_EQ(all_of(html, TextLang::Markup, TextTone::String), std::string("\"a b\"|x"));
-    CHECK(tone_at(html, TextLang::Markup, "Tom") == TextTone::Plain);
-    CHECK(ascending(shell::text_highlight(html, TextLang::Markup), html.size()));
+    CHECK_EQ(all_of(html, TextLang::Html, TextTone::Meta), std::string("<!DOCTYPE html>|&amp;"));
+    CHECK_EQ(first_of(html, TextLang::Html, TextTone::Comment), std::string("<!-- note -->"));
+    CHECK_EQ(all_of(html, TextLang::Html, TextTone::Name), std::string("div|div|br"));
+    CHECK_EQ(all_of(html, TextLang::Html, TextTone::Attribute), std::string("class|id|disabled"));
+    CHECK_EQ(all_of(html, TextLang::Html, TextTone::String), std::string("\"a b\"|x"));
+    CHECK(tone_at(html, TextLang::Html, "Tom") == TextTone::Plain);
+    CHECK(ascending(shell::text_highlight(html, TextLang::Html), html.size()));
 }
 
 CM_TEST(shell_text, markup_colours_the_script_and_style_it_embeds) {
     const std::string html = "<style>.a { color: red; }</style>\n<script type=\"text/javascript\">var n = 12; // x\n"
                              "</script>\n<p>var is text here</p>";
-    CHECK(tone_at(html, TextLang::Markup, ".a") == TextTone::Name);
-    CHECK(tone_at(html, TextLang::Markup, "color") == TextTone::Attribute);
-    CHECK(tone_at(html, TextLang::Markup, "var n") == TextTone::Keyword);
-    CHECK(tone_at(html, TextLang::Markup, "12") == TextTone::Number);
-    CHECK(tone_at(html, TextLang::Markup, "// x") == TextTone::Comment);
+    CHECK(tone_at(html, TextLang::Html, ".a") == TextTone::Name);
+    CHECK(tone_at(html, TextLang::Html, "color") == TextTone::Attribute);
+    CHECK(tone_at(html, TextLang::Html, "var n") == TextTone::Keyword);
+    CHECK(tone_at(html, TextLang::Html, "12") == TextTone::Number);
+    CHECK(tone_at(html, TextLang::Html, "// x") == TextTone::Comment);
     // After the script closes, the same word is plain text.
-    CHECK(tone_at(html, TextLang::Markup, "var is text") == TextTone::Plain);
-    CHECK(ascending(shell::text_highlight(html, TextLang::Markup), html.size()));
+    CHECK(tone_at(html, TextLang::Html, "var is text") == TextTone::Plain);
+    CHECK(ascending(shell::text_highlight(html, TextLang::Html), html.size()));
 }
 
 CM_TEST(shell_text, xml_declaration_and_cdata) {
     const std::string xml = "<?xml version=\"1.0\"?>\n<data><type Type=\"dword\">170</type><![CDATA[a < b]]></data>";
-    CHECK_EQ(first_of(xml, TextLang::Markup, TextTone::Meta), std::string("<?xml version=\"1.0\"?>"));
-    CHECK(tone_at(xml, TextLang::Markup, "Type=") == TextTone::Attribute);
-    CHECK(tone_at(xml, TextLang::Markup, "\"dword\"") == TextTone::String);
-    CHECK(tone_at(xml, TextLang::Markup, "a < b") == TextTone::String);
-    CHECK(tone_at(xml, TextLang::Markup, "170") == TextTone::Plain);
+    CHECK_EQ(first_of(xml, TextLang::Xml, TextTone::Meta), std::string("<?xml version=\"1.0\"?>"));
+    CHECK(tone_at(xml, TextLang::Xml, "Type=") == TextTone::Attribute);
+    CHECK(tone_at(xml, TextLang::Xml, "\"dword\"") == TextTone::String);
+    CHECK(tone_at(xml, TextLang::Xml, "a < b") == TextTone::String);
+    CHECK(tone_at(xml, TextLang::Xml, "170") == TextTone::Plain);
 }
 
 CM_TEST(shell_text, javascript_colours_keywords_strings_numbers_calls_and_comments) {
@@ -282,7 +298,7 @@ CM_TEST(shell_text, javascript_colours_keywords_strings_numbers_calls_and_commen
                            "  return callMe(s, `t ${n}`);\n}";
     CHECK_EQ(all_of(js, TextLang::JavaScript, TextTone::Comment), std::string("// lead|/* block\n  */"));
     CHECK_EQ(all_of(js, TextLang::JavaScript, TextTone::Keyword), std::string("function|var|return"));
-    CHECK_EQ(all_of(js, TextLang::JavaScript, TextTone::String), std::string("'it\\'s'|`t ${n}`"));
+    CHECK_EQ(all_of(js, TextLang::JavaScript, TextTone::String), std::string("'it\\'s'|`t |`"));
     CHECK_EQ(all_of(js, TextLang::JavaScript, TextTone::Number), std::string("0x1F|1.5e-3"));
     CHECK_EQ(all_of(js, TextLang::JavaScript, TextTone::Name), std::string("go|callMe"));
     CHECK(ascending(shell::text_highlight(js, TextLang::JavaScript), js.size()));
@@ -333,18 +349,26 @@ CM_TEST(shell_text, php_colours_its_blocks_and_the_markup_around_them) {
 }
 
 CM_TEST(shell_text, plain_text_has_no_colours) {
-    CHECK(shell::text_highlight("function x() { return 1; }", TextLang::Plain).empty());
+    CHECK(shell::text_highlight("function x() { return 1; } http://a.com", TextLang::Plain).empty());
+    // A plain text file only has its links.
+    CHECK_EQ(spans("Run \"game.exe\" 12 times, function x() {}. See (http://localhost:8080/a_(b)), www.a.com. Not http:// or xhttp://b.",
+                   TextLang::Text),
+             std::string("L<http://localhost:8080/a_(b)> L<www.a.com>"));
 }
 
 CM_TEST(shell_text, scanners_end_on_any_cut_off_input) {
     // Every prefix of a text of each language: the spans stay ordered and inside it.
     const std::pair<TextLang, std::string> samples[] = {
         {TextLang::Css, "@media x { .a:hover > b { color: rgb(1, 2, 3) !important; background: url( \"a\" ); /* c */ } }"},
-        {TextLang::Markup, "<!DOCTYPE a><a b='c' d=e f><!-- x --><![CDATA[y]]>&lt;<script>var a = /x/;</script><style>a{b:c}</style><?pi ?></a>"},
+        {TextLang::Html, "<!DOCTYPE a><a b='c' d=e f><!-- x --><![CDATA[y]]>&lt;<script>var a = /x/;</script><style>a{b:c}</style><?pi ?></a>"},
         {TextLang::JavaScript, "var a = `x${1}` + 'y\\'' + /re[/]/g; /* c */ // d\nfoo(0x1f, 1e+3)"},
         {TextLang::Json, "{\"a\": [1, -2.5e3, true, null, \"x\\\"y\"], \"b\": {}}"},
         {TextLang::ActionScript, "package a { public class B { function c():void { var d:Number = 1 / 2; } } }"},
-        {TextLang::Php, "<p><?php $a = \"x\"; # c\n echo $a; ?></p><?= $b ?>"},
+        {TextLang::Php, "<p a='<?= $c ?>'><?php $a = \"x $b\"; # c\n echo $a; ?></p><?= $b ?><script>a(<?php b() ?>)</script><?php <<<E\nx\nE; "},
+        {TextLang::Xml, "<?xml version='1.0'?><a:b c='d'>&#xA0;<![CDATA[y]]></a:b>"},
+        {TextLang::Documentation, "Title\n=====\n\n* a `b` [c](http://d.e) \n\n```\nx\n```\n# F\n\n    code\n1. www.g.h"},
+        {TextLang::License, "THE LICENSE\n\n   1. Definitions.\n\nText http://a.b/c.\n\nName\n----\n"},
+        {TextLang::Text, "see http://a.b/c(d) and mailto:x@y.z"},
     };
     for (const auto& [lang, text] : samples)
         for (size_t n = 0; n <= text.size(); ++n) {
@@ -784,4 +808,251 @@ CM_TEST(shell_text, a_utf8_piece_never_ends_inside_a_character) {
     CHECK_EQ(shell::utf8_piece_end(bad, 3), size_t(3));
     CHECK_EQ(shell::utf8_piece_end(std::string_view("\xE2\x82" "x", 3), 2), size_t(2));   // never empty
     CHECK_EQ(shell::utf8_piece_end(std::string_view("a\xC3" "x", 3), 2), size_t(1));
+}
+
+// ------------------------------------------------------ each language, closer --
+
+CM_TEST(shell_text, each_kind_of_file_has_its_language_and_its_name) {
+    using castlemist::core::TextKind;
+    const std::pair<TextKind, const char*> kinds[] = {
+        {TextKind::ActionScript, "ActionScript"}, {TextKind::Css, "CSS"}, {TextKind::Documentation, "Documentation"},
+        {TextKind::Html, "HTML"}, {TextKind::JavaScript, "JavaScript"}, {TextKind::Json, "JSON"},
+        {TextKind::License, "License"}, {TextKind::Php, "PHP"}, {TextKind::Plain, "Plain text"}, {TextKind::Xml, "XML"},
+    };
+    CHECK_EQ(std::size(kinds), static_cast<size_t>(TextKind::Count));
+    for (const auto& [kind, label] : kinds)
+        CHECK_EQ(std::string(shell::text_lang_label(shell::text_language(kind))), std::string(label));
+    CHECK_EQ(std::string(shell::text_lang_label(TextLang::Plain)), std::string());
+}
+
+CM_TEST(shell_text, a_text_with_nothing_to_colour_says_so) {
+    const auto none = shell::TextDocument::build(std::string_view("SUCCESS!\n"));
+    CHECK(none->lang() == TextLang::Text);
+    CHECK_FALSE(none->highlighted());
+    CHECK_FALSE(none->too_large_to_highlight());
+    CHECK(shell::TextDocument::build(std::string_view("see http://a.com\n"))->highlighted());
+}
+
+CM_TEST(shell_text, javascript_template_strings_hold_code) {
+    CHECK_EQ(spans("a = `x ${f(1) + `in ${b}`} y`; var c", TextLang::JavaScript),
+             std::string("S<`x > M<${> T<f> N<1> S<`in > M<${> M<}> S<`> M<}> S< y`> K<var>"));
+    // Braces inside the "${...}" are its own; a '`' or a "${" can follow its end at once.
+    CHECK_EQ(spans("`${ {k: 1}.k }${2}\\`${3}`;'z'", TextLang::JavaScript),
+             std::string("S<`> M<${> A<k> N<1> M<}> M<${> N<2> M<}> S<\\`> M<${> N<3> M<}> S<`> S<'z'>"));
+    // Over lines, and never closed.
+    CHECK_EQ(spans("`a\nb", TextLang::JavaScript), std::string("S<`a\nb>"));
+    CHECK_EQ(spans("`a${", TextLang::JavaScript), std::string("S<`a> M<${>"));
+    CHECK_EQ(spans("`a${b}", TextLang::JavaScript), std::string("S<`a> M<${> M<}>"));
+}
+
+CM_TEST(shell_text, javascript_words_that_are_names_are_not_keywords) {
+    CHECK_EQ(spans("Y.get('a').delete(b); e.default; x.of", TextLang::JavaScript), std::string("T<get> S<'a'> T<delete>"));
+    CHECK_EQ(spans("var from = get(1), of = set;", TextLang::JavaScript), std::string("K<var> T<get> N<1>"));
+    CHECK_EQ(spans("import a from 'b'; for (x of y) {}", TextLang::JavaScript),
+             std::string("K<import> K<from> S<'b'> K<for> K<of>"));
+    CHECK_EQ(spans("[...this.a]", TextLang::JavaScript), std::string("K<this>"));
+    // Keys of an object, also when they are keywords or quoted; not "? :", not a switch.
+    CHECK_EQ(spans("a({class: 1, 'b': c ? d : 2, default: 3})", TextLang::JavaScript),
+             std::string("T<a> A<class> N<1> A<'b'> N<2> A<default> N<3>"));
+    CHECK_EQ(spans("switch (a) { default: b }", TextLang::JavaScript), std::string("K<switch> K<default>"));
+    // "i++ / 2" divides, and a number's method is not part of it.
+    CHECK_EQ(spans("i++ / 2; j / 3", TextLang::JavaScript), std::string("N<2> N<3>"));
+    CHECK_EQ(spans("1.5.toFixed(2)", TextLang::JavaScript), std::string("N<1.5> T<toFixed> N<2>"));
+}
+
+CM_TEST(shell_text, actionscript_parameters_and_metadata) {
+    CHECK_EQ(spans("public function get size(a:int, b:Sprite = null):Number { return x as Sprite; }", TextLang::ActionScript),
+             std::string("K<public> K<function> K<get> T<size> K<int> K<null> K<Number> K<return> K<as>"));
+    CHECK_EQ(spans("[Embed(source=\"a.png\")]\nvar r:RegExp = /a+/g; /* c */", TextLang::ActionScript),
+             std::string("T<Embed> S<\"a.png\"> K<var> S</a+/g> C</* c */>"));
+}
+
+CM_TEST(shell_text, php_strings_hold_variables_and_heredocs_end_at_their_name) {
+    CHECK_EQ(spans("<?php $a = \"n $b \\$c\"; $d->class; fn($x) => 1;", TextLang::Php),
+             std::string("M<<?php> V<$a> S<\"n > V<$b> S< \\$c\"> V<$d> K<fn> V<$x> N<1>"));
+    CHECK_EQ(spans("<?php $a = <<<EOT\n $b EOTX\n  EOT;\n$c = 'x';", TextLang::Php),
+             std::string("M<<?php> V<$a> S<<<<EOT\n > V<$b> S< EOTX\n  EOT> V<$c> S<'x'>"));
+    CHECK_EQ(spans("<?php <<<'EOT'\n $b\nEOT;", TextLang::Php), std::string("M<<?php> S<<<<'EOT'\n $b\nEOT>"));
+    CHECK_EQ(spans("<?php $a <<< 2;", TextLang::Php), std::string("M<<?php> V<$a> N<2>"));
+}
+
+CM_TEST(shell_text, php_blocks_end_where_php_ends_them) {
+    // Not inside a string or a block comment; also inside a line comment.
+    CHECK_EQ(spans("<?php echo '?>'; /* ?> */ ?><b>", TextLang::Php),
+             std::string("M<<?php> K<echo> S<'?>'> C</* ?> */> M<?>> T<b>"));
+    CHECK_EQ(spans("<?php // x ?><b>", TextLang::Php), std::string("M<<?php> C<// x > M<?>> T<b>"));
+    CHECK_EQ(spans("<? echo 1 ?><?xml ?>", TextLang::Php), std::string("M<<?> K<echo> N<1> M<?>> M<<?xml ?>>"));
+}
+
+CM_TEST(shell_text, php_anywhere_in_a_page_keeps_the_page_around_it) {
+    CHECK_EQ(spans("<a href=\"x<?= $u ?>y\" <?php b() ?>>t</a>", TextLang::Php),
+             std::string("T<a> A<href> S<\"x> M<<?=> V<$u> M<?>> S<y\"> M<<?php> T<b> M<?>> T<a>"));
+    CHECK_EQ(spans("<script>var a = <?php echo '</script>' ?>;</script><i>", TextLang::Php),
+             std::string("T<script> K<var> M<<?php> K<echo> S<'</script>'> M<?>> T<script> T<i>"));
+    // The same in a page whose kind is HTML (its PHP comes late).
+    CHECK_EQ(spans("<p><?php $x ?></p>", TextLang::Html), std::string("T<p> M<<?php> V<$x> M<?>> T<p>"));
+}
+
+CM_TEST(shell_text, html_scripts_are_read_by_their_type) {
+    CHECK_EQ(spans("<script type=\"application/json\">{\"a\": 1}</script>", TextLang::Html),
+             std::string("T<script> A<type> S<\"application/json\"> A<\"a\"> N<1> T<script>"));
+    CHECK_EQ(spans("<script type='text/x-template'><b c=d>var</b></script>", TextLang::Html),
+             std::string("T<script> A<type> S<'text/x-template'> T<b> A<c> S<d> T<b> T<script>"));
+    CHECK_EQ(spans("<script type=module>var a</script>", TextLang::Html),
+             std::string("T<script> A<type> S<module> K<var> T<script>"));
+    // A quote that never closes ends with its tag.
+    CHECK_EQ(spans("<a b=\"c>d</a>", TextLang::Html), std::string("T<a> A<b> S<\"c> T<a>"));
+}
+
+CM_TEST(shell_text, css_at_rules_nested_rules_and_attribute_selectors) {
+    CHECK_EQ(spans("@media screen and (max-width: 60em){a{b:c}}", TextLang::Css),
+             std::string("K<@media> K<and> A<max-width> N<60em> T<a> A<b>"));
+    CHECK_EQ(spans("@import url(a.css);\n@font-face{src:url('b')}", TextLang::Css),
+             std::string("K<@import> T<url> S<a.css> K<@font-face> A<src> T<url> S<'b'>"));
+    CHECK_EQ(spans("a{color:red;&:hover{top:1px}left:2px}", TextLang::Css),
+             std::string("T<a> A<color> T<hover> A<top> N<1px> A<left> N<2px>"));
+    CHECK_EQ(spans("input[type=text],a[b=\"c\"]{--x:1}", TextLang::Css),
+             std::string("T<input> A<type> S<text> T<a> A<b> S<\"c\"> A<--x> N<1>"));
+}
+
+CM_TEST(shell_text, json_strings_may_hold_line_ends_and_bare_quotes) {
+    // As in the archive's largest text (base 700).
+    CHECK_EQ(spans("{\"d\":\"Use the `\"app\"` one:\n\n  \"a\": b(\"c\", 1); // x\",\"n\":[\"e\",\"f\"],\"t\":true}", TextLang::Json),
+             std::string("A<\"d\"> S<\"Use the `\"app\"` one:\n\n  \"a\": b(\"c\", 1); // x\"> A<\"n\"> S<\"e\"> S<\"f\"> A<\"t\"> K<true>"));
+    CHECK_EQ(spans("{\"a\": \"x\", // c\n \"b\": 1} /* d */", TextLang::Json),
+             std::string("A<\"a\"> S<\"x\"> C<// c> A<\"b\"> N<1> C</* d */>"));
+    CHECK_EQ(spans("{\"a\":\"b\"}\n{\"a\":\"c\"}", TextLang::Json), std::string("A<\"a\"> S<\"b\"> A<\"a\"> S<\"c\">"));
+    // A quote left out: the keys after it are keys again.
+    CHECK_EQ(spans("{\"a\": \"open,\n \"b\": \"x\",\n \"c\": 2}", TextLang::Json),
+             std::string("A<\"a\"> S<\"open,\n \"b\": \"x\"> A<\"c\"> N<2>"));
+}
+
+CM_TEST(shell_text, one_loose_piece_does_not_colour_what_follows_it) {
+    // JSON as people write it: bare keys, NaN, one value per line.
+    CHECK_EQ(spans("{a:\"x\", b:\"y\", c: 1}\n{\"k\": \"v\"}", TextLang::Json),
+             std::string("S<\"x\"> S<\"y\"> N<1> A<\"k\"> S<\"v\">"));
+    CHECK_EQ(spans("[\"a\", Infinity, \"b\", NaN, \"c\"]", TextLang::Json), std::string("S<\"a\"> S<\"b\"> S<\"c\">"));
+    CHECK_EQ(spans("\"a\"\n\"b\"", TextLang::Json), std::string("S<\"a\"> S<\"b\">"));
+    // XML elements that only share a name with HTML's; an SVG's style is still CSS.
+    CHECK_EQ(spans("<style><font size='3'/></style><script> <step id='1'/></script>", TextLang::Xml),
+             std::string("T<style> T<font> A<size> S<'3'> T<style> T<script> T<step> A<id> S<'1'> T<script>"));
+    CHECK_EQ(spans("<style>a{b:c}</style>", TextLang::Xml), std::string("T<style> T<a> A<b> T<style>"));
+    // A brace in a string or a comment opens no rule.
+    CHECK_EQ(spans(".a{content:'{';color:red}", TextLang::Css), std::string("T<.a> A<content> S<'{'> A<color>"));
+    CHECK_EQ(spans("a{b/*{*/:c}", TextLang::Css), std::string("T<a> A<b> C</*{*/>"));
+    // A PHP file that is only markup.
+    CHECK_EQ(spans("<b class=\"x\">it's</b>", TextLang::Php), std::string("T<b> A<class> S<\"x\"> T<b>"));
+    CHECK_EQ(spans("www.9 www.a.com", TextLang::Text), std::string("L<www.a.com>"));
+}
+
+CM_TEST(shell_text, documents_colour_headings_lists_code_and_links_only) {
+    CHECK_EQ(spans("App Change History\n==================\n\n3.11.0\n------\n\n* Fix `show()` in 3 views, see https://a.com/b.\n"
+                   "  function return var 12\n\n### Model\n\n1. [text](http://c.d) [Ticket #25] `open\n",
+                   TextLang::Documentation),
+             std::string("H<App Change History> H<==================> H<3.11.0> H<------> K<*> S<`show()`> L<https://a.com/b> "
+                         "H<### Model> K<1.> T<text> L<http://c.d>"));
+    // Code: fenced, over lines, and indented after an empty line, but not in a list.
+    CHECK_EQ(spans("a\n\n    code 1\n    code 2\nb\n```js\n# x\n```\nc", TextLang::Documentation),
+             std::string("S<code 1> S<code 2> S<```js> S<# x> S<```>"));
+    CHECK_EQ(spans("* a\n\n      more of a\n", TextLang::Documentation), std::string("K<*>"));
+    // A rule under nothing, and "#1", are no headings.
+    CHECK_EQ(spans("\n-----\n\n#1 is a ticket\n", TextLang::Documentation), std::string());
+}
+
+CM_TEST(shell_text, licences_colour_titles_and_links_only) {
+    CHECK_EQ(spans("\n        Apache License\n   http://www.apache.org/licenses/\n\n   TERMS AND CONDITIONS\n\n   1. Definitions.\n\n"
+                   "THE SOFTWARE IS PROVIDED \"AS IS\", WITHOUT\nWARRANTY OF ANY KIND.\n\n"
+                   "  * Neither the `name` of\n    the function new 12\n\nICU\n---\n\nlast line of a paragraph\nends here\n------\n",
+                   TextLang::License),
+             std::string("L<http://www.apache.org/licenses/> H<TERMS AND CONDITIONS> H<1. Definitions.> H<ICU> H<--->"));
+}
+
+CM_TEST(shell_text, a_view_in_the_middle_of_a_long_span_has_its_colour) {
+    // A comment and a template string over thousands of lines, seen from inside.
+    std::string js = "var a = 1; /* start\n";
+    for (int k = 0; k < 5000; ++k) js += "var not_code = 'x';\n";
+    js += "end */ var b = `t\n";
+    for (int k = 0; k < 5000; ++k) js += "return 1;\n";
+    js += "`; var c = 2;";
+    shell::TextOptions o;
+    o.detect = false;
+    o.lang = TextLang::JavaScript;
+    const auto doc = shell::TextDocument::build(std::string_view(js), o);
+    const shell::TextLayout l = shell::text_layout(*doc, 0);
+    const auto only = [&](size_t row, TextTone tone) {
+        const auto v = shell::text_row(*doc, l, row, true);
+        return v.runs.size() == 1 && v.runs[0].tone == tone;
+    };
+    CHECK(only(2500, TextTone::Comment));
+    CHECK(only(7500, TextTone::String));
+    CHECK(shell::text_row(*doc, l, l.rows.size() - 1, true).runs.size() > 3);
+}
+
+CM_TEST(shell_text, colours_change_neither_the_numbers_nor_what_is_copied) {
+    const std::string md = "Title\n=====\n\n* `a` http://b.c\n";
+    const auto doc = shell::TextDocument::build(std::string_view(md));
+    CHECK(doc->lang() == TextLang::Documentation);
+    const shell::TextLayout l = shell::text_layout(*doc, 0);
+    for (size_t i = 0; i < l.rows.size(); ++i) {
+        const auto on = shell::text_row(*doc, l, i, true), off = shell::text_row(*doc, l, i, false);
+        CHECK_EQ(row_text(on), row_text(off));
+        CHECK_EQ(on.number, off.number);
+        CHECK_EQ(on.cols, off.cols);
+    }
+    CHECK_EQ(shell::text_selection(*doc, l, 0, 0, 3, 5), std::string("Title\n=====\n\n* `a`"));
+}
+
+namespace {
+constexpr TextLang kColoured[] = {TextLang::Css,          TextLang::Html, TextLang::Xml,           TextLang::JavaScript, TextLang::Json,
+                                  TextLang::ActionScript, TextLang::Php,  TextLang::Documentation, TextLang::License,    TextLang::Text};
+} // namespace
+
+CM_TEST(shell_text, scanners_survive_any_mix_of_their_pieces) {
+    // Pieces that open, close and break off things, in 20,000 fixed random orders, each
+    // read as every language: spans in order, inside the text, never empty.
+    const std::string_view pieces[] = {
+        "<", ">", "</", "/>", "<a ", "b=", "'", "\"", "`", "${", "}", "{", "(", ")", "[", "]", "/", "*/", "/*", "//", "\\", "\n", " ",
+        "<?php ", "?>", "<?=", "<<<A\n", "\nA", "$x", "<script>", "</script>", "<style>", "</style>", "<script type=x>", "<!--", "-->",
+        "<![CDATA[", "]]>", "&amp;", "@media ", ":", ";", ",", "#", "-", "=", "---", "===", "```", "* ", "1.", "0x", "e+", "http://a", "\xC3\xA9",
+        "\xFF", "url(", "!", "get", "return", "class", "true", "    ", "+", "++", ".", "...", "<?", "|", "\t"};
+    uint32_t seed = 12345;
+    const auto next = [&](uint32_t n) {
+        seed = seed * 1664525 + 1013904223;
+        return (seed >> 8) % n;
+    };
+    size_t bad = 0;
+    for (int round = 0; round < 20000; ++round) {
+        std::string s;
+        for (uint32_t k = 1 + next(24); k > 0; --k) s += pieces[next(static_cast<uint32_t>(std::size(pieces)))];
+        for (TextLang lang : kColoured) bad += !ascending(shell::text_highlight(s, lang), s.size());
+    }
+    CHECK_EQ(bad, size_t(0));
+}
+
+CM_TEST(shell_text, every_scanner_stays_linear_on_repeated_openings) {
+    // Each piece opens something that never closes, 200,000 times on end: a scanner that
+    // looks to the end of the text from each would take minutes.
+    const std::string_view pieces[] = {
+        "<", "<a", "<a ", "<a b='", "<a b=\"c", "<!", "<!-", "<?", "<?php ", "<?=", "<?php ?>", "<script>", "<script type=x>", "<style>", "&", "&a", "'",
+        "\"", "\"a\",", "\"a", "`", "`${", "${", "{", "}", "(", "[", "[a](", "](", "/", "/[", "/*", "\\", "a:", "a{", "{a:", "a ", "a", "@a ",
+        "url(", "#", "# ", "* ", "\n", "\n\n", "a\n---\n", "``` ", "``", "`\n", "<<<A\n", "<<<A", "$", "\"$a", "http://", "www.a", "((", "http://a(", "-", "0x",
+        "1e+", ". ", " \"", ",\"", "\" ,\""};
+    double worst = 0;
+    std::string slowest;
+    for (const std::string_view piece : pieces) {
+        std::string s;
+        for (int k = 0; k < 200000; ++k) s += piece;
+        for (TextLang lang : kColoured) {
+            const auto t0 = std::chrono::steady_clock::now();
+            const auto tokens = shell::text_highlight(s, lang);
+            const double took = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+            CHECK(ascending(tokens, s.size()));
+            if (took > worst) {
+                worst = took;
+                slowest = std::string(shell::text_lang_label(lang)) + " on " + std::string(piece);
+            }
+        }
+    }
+    std::printf("    slowest: %.0f ms, %s\n", worst * 1000, slowest.c_str());
+    CHECK(worst < 2.0);
 }

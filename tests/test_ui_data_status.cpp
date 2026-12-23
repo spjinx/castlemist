@@ -57,6 +57,11 @@ CM_TEST(data_badge, stale_name_guess_clues_do_not_trigger_export_or_badge_warnin
     CHECK(data_badge({index, clues}).text == L"Data: up to date");
     CHECK(data_status_export_warning({index, clues}).empty());
 
+    // The window lists them, so its line counts them.
+    CHECK(data_status_summary({index, clues}).find(L"Only the name-guess clues are stale.") != std::wstring::npos);
+    CHECK(data_status_summary({clues, r(Freshness::Missing)}).starts_with(L"1 stale, 1 missing."));
+    CHECK(data_status_summary({index}).find(L"stale") == std::wstring::npos);
+
     index.state = Freshness::Stale;
     CHECK_EQ(data_badge({index, clues}).stale, 1);
     CHECK(data_status_export_warning({index, clues}) ==

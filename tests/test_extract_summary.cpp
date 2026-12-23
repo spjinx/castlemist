@@ -364,8 +364,29 @@ CM_TEST(amsp, other_versions_need_the_template) {
 CM_TEST(cntc, rejects_anything_that_is_not_a_cntc_packfile) {
     CHECK(parse_cntc_summary({}).empty());
     CHECK(parse_cntc_summary(packfile("MODL", "GEOM")).empty());
-    CHECK(cntc_referenced_asset_ids(packfile("MODL", "GEOM"), 100).empty());
-    CHECK(parse_cntc_objects(packfile("MODL", "GEOM"), 100).empty());
+    CHECK(cntc_referenced_asset_ids(packfile("MODL", "GEOM"), 100, {}).empty());
+    CHECK(parse_cntc_objects(packfile("MODL", "GEOM"), 100, {}).empty());
+}
+
+// Counts and pointers that lead anywhere at all: nothing outside the file is read.
+CM_TEST(cntc, wild_counts_and_pointers_stay_inside_the_file) {
+    for (const int64_t rel : {int64_t{-1}, int64_t{-5}, int64_t{-300}, INT64_MAX, INT64_MIN, int64_t{8}}) {
+        std::vector<uint8_t> d(28 + 4 + 11 * 12 + 64, 0xFF);
+        const auto put16 = [&](size_t at, uint16_t v) { std::memcpy(d.data() + at, &v, 2); };
+        std::memcpy(d.data(), "PF", 2);
+        put16(2, 5);
+        put16(6, 12);
+        std::memcpy(d.data() + 8, "cntc", 4);
+        std::memcpy(d.data() + 12, "Main", 4);
+        for (size_t i = 0; i < 11; ++i) {
+            // The content itself starts inside, so the lists are walked.
+            const int64_t to = i == 10 ? 8 : rel;
+            std::memcpy(d.data() + 28 + 4 + i * 12 + 4, &to, 8);
+        }
+        CHECK_FALSE(parse_cntc_summary(d).empty());
+        CHECK(parse_cntc_objects(d, 100, {1, 2, 3}).size() <= 100);
+        CHECK(cntc_referenced_asset_ids(d, 100, {1, 2, 3}).size() <= 100);
+    }
 }
 
 CM_TEST(cntc, summary_reports_type_and_namespace_tables_independently) {
@@ -595,7 +616,7 @@ CM_TEST(cscn, tracks_v30_through_v36_at_both_pointer_widths) {
 
 CM_TEST(cscn, rejects_invalid_timeline_arrays_without_partial_results) {
     CHECK_FALSE(parse_cscn_tracks({}));
-    CHECK_FALSE(parse_cscn_tracks(timeline(29, false)));
+    CHECK_FALSE(parse_cscn_tracks(timeline(5, false)));  // v6 to v36 have a layout
     CHECK_FALSE(parse_cscn_tracks(timeline(37, true)));
     auto d = timeline(36, true);
     d.pop_back();

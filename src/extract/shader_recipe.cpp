@@ -533,7 +533,9 @@ std::shared_ptr<const ShaderRecipe> build_uncached(const castlemist::model::Amat
     for (int c = 0; c < 3; ++c) {
         const int n = sl.output(tr, c);
         if (n < 0) continue;
-        for (const dxbc::Term& t : sl.expand(n, 256, keepWhole)) {
+        // 4096: at 256 the layered armour shaders (AMAT 2313158) ended as one capped lit term and
+        // their glow was lost. The largest sums in the archive come to a few thousand terms.
+        for (const dxbc::Term& t : sl.expand(n, 4096, keepWhole)) {
             if (t.capped) r.lighting.expansionCapped = true;
             uint32_t cls = 0;
             std::vector<int> lv;
@@ -892,6 +894,50 @@ std::shared_ptr<const ShaderRecipe> build_shader_recipe(const castlemist::model:
     std::lock_guard<std::mutex> lk(g_cacheMutex);
     auto ins = g_cache.emplace(key, r);
     return ins.first->second;
+}
+
+bool shader_doubles_texture_times_colour(const std::vector<uint8_t>& psBlob) {
+    try {
+        const dxbc::Program prog = dxbc::decodeBgfx(psBlob.data(), psBlob.size(), nullptr);
+        const auto& code = prog.code;
+        auto temp = [](const dxbc::Operand& o) { return o.type == dxbc::kOpTemp; };
+        for (size_t i = 0; i < code.size(); ++i) {
+            const dxbc::Instruction& add = code[i];
+            // add rM.xyz, rN, rN (M = N in AMAT 19255; another register in 1861600: add r2.xyz, r1, r1)
+            if (add.decl || add.opcode != dxbc::kAdd || add.ops.size() < 3) continue;
+            if (!temp(add.ops[0]) || !temp(add.ops[1]) || !temp(add.ops[2])) continue;
+            const uint32_t reg = add.ops[1].reg();
+            if (add.ops[2].reg() != reg || add.ops[1].modifier || add.ops[2].modifier) continue;
+            // the write to rN before it: mul rN, <sample result>, v#
+            for (size_t j = i; j-- > 0;) {
+                const dxbc::Instruction& mul = code[j];
+                if (mul.decl || mul.ops.empty() || !temp(mul.ops[0]) || mul.ops[0].reg() != reg) continue;
+                if (mul.opcode != dxbc::kMul || mul.ops.size() < 3) break;
+                const dxbc::Operand* in = mul.ops[1].type == dxbc::kOpInput ? &mul.ops[1] : mul.ops[2].type == dxbc::kOpInput ? &mul.ops[2] : nullptr;
+                const dxbc::Operand* tex = in == &mul.ops[1] ? &mul.ops[2] : &mul.ops[1];
+                if (!in || !temp(*tex)) break;
+                for (size_t k = j; k-- > 0;) {
+                    const dxbc::Instruction& smp = code[k];
+                    if (smp.decl || smp.ops.empty() || !temp(smp.ops[0]) || smp.ops[0].reg() != tex->reg()) continue;
+                    if (dxbc::isSample(smp.opcode)) return true;
+                    break;
+                }
+                break;
+            }
+        }
+    } catch (...) {}
+    return false;
+}
+
+bool samples_scene(const ShaderRecipe& r) {
+    // Volumes and ground decals read the same texture for a stencil id they discard by, and
+    // 3790448's sword stripe for its opacity: they are not see-through because of it.
+    for (const RecipeSampler& s : r.samplers)
+        if (s.textureIndex == 36)
+            for (size_t c = 0; c < 3; ++c)
+                for (const std::string& use : s.channels[c].uses)
+                    if (use == "lit" || use == "emission" || use == "unclassified") return true;
+    return false;
 }
 
 size_t shader_recipe_cache_size() {

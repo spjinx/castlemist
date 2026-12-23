@@ -16,8 +16,9 @@
 //     range is 0
 //   * sizes are half-sizes: scaleInitial[0] the X, [1] the Y half-size, Y = X when flags bit 0x10;
 //     scaleChange adds to them per second
-//   * flags bit 0x4: the particles ignore the emitter transform's scale (their sizes are absolute
-//     world units); without it every size is multiplied by it (Fit divides it out per instance)
+//   * flags bit 0x4: the particles ignore the scale of joint x transform (their sizes are absolute
+//     model units); without it every size is multiplied by it. Spawn offsets and speeds go through
+//     joint x transform either way (`joint`: the bone's bind-pose 3x3, exported since 2026-12-22)
 //   * flags bit 0x1000: the spin takes a random sign
 //   * emitterFlags bit 0x8: a burst, one group each time the emitter's bone turns visible;
 //     bits 0x4 / 0x2: the rate scales with the wind (spawnWindEmit over spawnWindSpeed): taken at the
@@ -415,9 +416,13 @@ namespace Castlemist
         static void Build(Transform model, Transform bone, Dictionary<string, object> e, Material mat, CloudInfo cl, string name)
         {
             var go = new GameObject(name);
-            // The emitter sits at the bone's position, in the model's axes (GW2 moves particles in
-            // model space), at the model's scale times the bone's (flags 0x4: the model's alone):
-            // sizes and speeds are model units.
+            // 2026-12-22 (castlemist's reference sim): the emitter sits at the bone's position
+            // and is turned and scaled by joint x transform: `joint` is the bone's 3x3 in the bind
+            // pose, `transform` the emitter's own matrix. Spawn offsets, velocities and
+            // accelerations go through both. Without file flags 0x4 the sizes take the scale too
+            // (the object carries it); with 0x4 the object keeps the model's scale and the spawn
+            // shape and speeds are multiplied instead, so the sizes stay. A sidecar without
+            // `joint` (older export) is read as before: the transform alone turns the emitter.
             Vector3 local = model.InverseTransformPoint(bone.position);
             // 2026-11-05: an animated / skinned effect .fbx keeps the FBX axis conversion on its root
             // (localRotation (90, 0, 0) = Conv: GW2 axes inside it) instead of baking it: the emitter
@@ -425,11 +430,17 @@ namespace Castlemist
             // second time (Scorched Aftermath's 7 m ground ring of fire stood up as a wall).
             Quaternion frame = IsGw2Frame(model) ? Quaternion.Inverse(model.localRotation) : Quaternion.identity;
             Quaternion rot = frame;
-            if (Has(e, "transform"))
+            bool absolute = Flag(e, "flags", 0x4);
+            double[] t = Has(e, "transform") ? Arr(e, "transform") : null;
+            if (t != null && t.Length < 12) t = null;
+            double[] joint = Has(e, "joint") ? Arr(e, "joint") : null;
+            if (joint != null && joint.Length < 9) joint = null;
+            double[] m = JointTimesTransform(joint, t);
+            float tScale = t != null ? MeanScale(t) : 1f, mScale = m != null ? MeanScale(m) : 1f;
+            if (m != null)
             {
-                double[] t = Arr(e, "transform");
-                local += frame * Conv(new Vector3((float)t[3], (float)t[7], (float)t[11]));
-                rot = frame * ConvRot(t);
+                local += frame * Conv(new Vector3((float)m[3], (float)m[7], (float)m[11]));
+                rot = frame * ConvRot(m);
             }
             go.transform.SetParent(model, false);
             go.transform.localPosition = local;
@@ -441,23 +452,27 @@ namespace Castlemist
                 go.transform.SetParent(bone, true);
                 // Without file flags 0x4 GW2 multiplies every size (and the spawn shape and speeds) by the
                 // emitter transform's scale, the bone's included (2026-10-25: 84108's FallingDust bone is
-                // scaled x7.91 and its dust was 1/8 size): keep the bone's scale instead of cancelling it.
-                if (!Flag(e, "flags", 0x4)) go.transform.localScale = Vector3.one;
+                // scaled x7.91 and its dust was 1/8 size). With `joint` the scale is the file's own
+                // (joint x transform, over the model's); without it, the bone's as Unity has it.
+                if (!absolute) go.transform.localScale = joint != null ? go.transform.localScale * mScale : Vector3.one * tScale;
             }
             else
             {
-                // 2026-11-02: an animated model's emitter stays in the model's axes and follows only its
-                // bone's position (a PositionConstraint on an anchor under the bone): GW2 moves particles in
-                // model space. Parented to the bone it turned with it -- Mad King Thorn's clips turn his bones
-                // ~90 degrees from the bind pose, and his head fire streamed sideways instead of up.
-                if (!Flag(e, "flags", 0x4))
+                // 2026-11-02: an animated model's emitter stays under the model and follows its bone
+                // through an anchor under the bone. 2026-12-22: the bone's turning too (a
+                // RotationConstraint beside the PositionConstraint), since the emitter's own speeds go
+                // through the joint. The cloud's drift (no flags 0x4) is set in the bind pose, so it
+                // turns with the bone as well; GW2 keeps that part in model axes. Watch Mad King
+                // Thorn's head fire: parented to the bone it once streamed sideways instead of up.
+                if (!absolute)
                 {
-                    float s = bone.lossyScale.magnitude / Mathf.Max(model.lossyScale.magnitude, 1e-6f);
+                    float s = joint != null ? mScale : tScale * bone.lossyScale.magnitude / Mathf.Max(model.lossyScale.magnitude, 1e-6f);
                     go.transform.localScale = new Vector3(s, s, s);
                 }
                 var anchor = new GameObject(AnchorPrefix + name.Substring(ObjectPrefix.Length));
                 anchor.transform.SetParent(bone, false);
                 anchor.transform.position = go.transform.position;
+                anchor.transform.rotation = go.transform.rotation;
                 GameObjectUtility.SetStaticEditorFlags(anchor, 0);
                 var pc = go.AddComponent<UnityEngine.Animations.PositionConstraint>();
                 pc.AddSource(new UnityEngine.Animations.ConstraintSource { sourceTransform = anchor.transform, weight = 1f });
@@ -465,6 +480,12 @@ namespace Castlemist
                 pc.translationOffset = Vector3.zero;
                 pc.locked = true;
                 pc.constraintActive = true;
+                var rc = go.AddComponent<UnityEngine.Animations.RotationConstraint>();
+                rc.AddSource(new UnityEngine.Animations.ConstraintSource { sourceTransform = anchor.transform, weight = 1f });
+                rc.rotationAtRest = go.transform.localEulerAngles;
+                rc.rotationOffset = Vector3.zero;
+                rc.locked = true;
+                rc.constraintActive = true;
             }
             GameObjectUtility.SetStaticEditorFlags(go, 0);
 
@@ -512,22 +533,34 @@ namespace Castlemist
             }
 
             Shape(ps, e);
-            Motion(ps, e, cl);
-            // 2026-11-06: a bone's scale (no file flag 0x4) grows the sprites (84108's dust, verified) but not how far they
-            // fly or spread: under Unity's hierarchy scaling both would grow with it. Searing Spell's sparks (bone x5) shot
-            // a 4 m column the game does not show (video 2026-11-05 178.5 s), and the reference sim measured 6-13x spreads
-            // under scaled bones. Speeds and the spawn shape are divided back by the bone's share of the scale.
-            if (!Flag(e, "flags", 0x4))
+            // 2026-12-22 (replaces the 2026-11-06 divide): the object's scale now carries joint x
+            // transform to the spawn shape and the emitter's own speeds, as the reference sim does.
+            // The cloud's velocity and acceleration:
+            //   * without flags 0x4 they stay in model axes and model units: turned back into the
+            //     emitter's frame and divided by its share of the scale;
+            //   * with flags 0x4 they go through joint x transform like the emitter's own, and
+            //     since the object keeps the model's scale, all of them and the spawn shape are
+            //     multiplied by the joint scale here. Sizes are not.
+            var drift = new CloudInfo { Velocity = cl.Velocity, Acceleration = cl.Acceleration, Drag = cl.Drag };
+            float gain = 1f;
+            if (absolute)
             {
-                float k = go.transform.lossyScale.x / Mathf.Max(model.lossyScale.x, 1e-6f);
-                if (k > 1.05f || k < 0.95f)
-                {
-                    var vo = ps.velocityOverLifetime;
-                    if (vo.enabled) vo.speedModifierMultiplier = vo.speedModifierMultiplier / k;
-                    var sh = ps.shape;
-                    sh.scale = sh.scale / k;
-                }
+                gain = mScale;
+                drift.Velocity *= mScale;
+                drift.Acceleration *= mScale;
+                var sh = ps.shape;
+                sh.scale = sh.scale * mScale;
+                sh.position = sh.position * mScale;
             }
+            else
+            {
+                float k = joint != null ? mScale : go.transform.lossyScale.magnitude / Mathf.Max(model.lossyScale.magnitude, 1e-6f);
+                if (!(k > 1e-6f)) k = 1f;
+                Quaternion toEmitter = Quaternion.Inverse(rot) * frame;
+                drift.Velocity = toEmitter * cl.Velocity / k;
+                drift.Acceleration = toEmitter * cl.Acceleration / k;
+            }
+            Motion(ps, e, drift, gain);
             ColourAndSize(ps, e, life, sx, sy, square, Stretched(e));
             Sheet(ps, e);
 
@@ -808,11 +841,14 @@ namespace Castlemist
             }
         }
 
-        static void Motion(ParticleSystem ps, Dictionary<string, object> e, CloudInfo cl)
+        /// @p cl: the cloud's drift, already in the emitter's frame and units (Build). @p gain
+        /// multiplies the emitter's own velocity and acceleration (the joint scale under flags 0x4).
+        static void Motion(ParticleSystem ps, Dictionary<string, object> e, CloudInfo cl, float gain)
         {
             Vector3 vMin, vMax, aMin, aMax;
             DirRange(e, "velocity", out vMin, out vMax);
             DirRange(e, "acceleration", out aMin, out aMax);
+            vMin *= gain; vMax *= gain; aMin *= gain; aMax *= gain;
             // 2026-11-05 (fx-parity): GrCloud / castlemist's reference sim integrate v += a dt, then
             // v *= 1 - drag dt: v(t) = v0 e^(-k t) + (a / k)(1 - e^(-k t)) (k = emitter + cloud drag; a t
             // without drag). As velocity-over-lifetime curves, the start velocity random between the axis's
@@ -1115,6 +1151,36 @@ namespace Castlemist
         static bool IsGw2Frame(Transform model)
         {
             return Quaternion.Angle(model.localRotation, Quaternion.Euler(90f, 0f, 0f)) < 1f;
+        }
+
+        /// joint (3x3 row-major, model = joint * local) times the emitter's 3x4 transform, as a 3x4
+        /// in the transform's layout. Either may be null (identity); null when both are.
+        internal static double[] JointTimesTransform(double[] joint, double[] t)
+        {
+            if (joint == null) return t;
+            var r = new double[12];
+            for (int row = 0; row < 3; ++row)
+                for (int col = 0; col < 4; ++col)
+                {
+                    double v = 0;
+                    for (int k = 0; k < 3; ++k)
+                    {
+                        double tk = t != null ? t[k * 4 + col] : (k == col ? 1.0 : 0.0);
+                        v += joint[row * 3 + k] * tk;
+                    }
+                    r[row * 4 + col] = v;
+                }
+            return r;
+        }
+
+        /// The geometric mean of the three axis lengths of a 3x4 matrix (castlemist's jointScale).
+        internal static float MeanScale(double[] m)
+        {
+            double volume = 1;
+            for (int col = 0; col < 3; ++col)
+                volume *= Math.Sqrt(m[col] * m[col] + m[4 + col] * m[4 + col] + m[8 + col] * m[8 + col]);
+            double s = Math.Pow(volume, 1.0 / 3.0);
+            return double.IsNaN(s) || double.IsInfinity(s) ? 1f : (float)s;
         }
 
         static Quaternion ConvRot(double[] t)

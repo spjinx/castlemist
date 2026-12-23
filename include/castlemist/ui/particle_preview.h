@@ -56,6 +56,8 @@ struct Blend {
     Factor src = Factor::One, dst = Factor::One;
     bool from_material = false;  ///< false: the material has no render state, so the additive stand-in
     bool exact = true;           ///< false: the state asks for something the preview does not run
+    /// 2 when the material's own pixel shader writes 2 x texture x colour (ModelMaterialCPU::colourTimesTwo).
+    float colour_gain = 1;
 };
 /// The colour blend of a bgfx render-state word (bits 12-27: the factors, 28-33:
 /// the equations). Without a state, or with no blend bits, the additive stand-in.

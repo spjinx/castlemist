@@ -863,6 +863,242 @@ CM_TEST(native_vertex, an_isolated_bad_corner_gets_a_frame_about_its_tilted_norm
     }
 }
 
+CM_TEST(native_vertex, cloth_without_tangents_gets_the_frame_of_its_uvs) {
+    // The archive's cloth (FVF 0x109: position, normal, UV0) names no tangent. Left at zero, the preview's
+    // normal-mapped shader drew hanging hair black. Here +u runs along +X and +v along -Y.
+    static const json tpl = {
+        {"chunks", {{"MODL", {{"1", "Root"}}}}},
+        {"types", {
+            {"Root", {{"fields", {arrayOf("clothData", "array_ptr", "Cloth")}}}},
+            {"Cloth", {{"fields", {{{"name", "indices"}, {"kind", "array_ptr"}, {"element", "word"}},
+                                   {{"name", "mesh"}, {"kind", "struct"}, {"type", "PackVertexType"}}}}}},
+            {"PackVertexType", {{"fields", {field("fvf", "dword"),
+                {{"name", "vertices"}, {"kind", "array_ptr"}, {"element", "byte"}}}}}}
+        }}
+    };
+    constexpr uint32_t fvf = 0x109;
+    std::vector<uint8_t> vertices;
+    const float corners[3][2] = {{0, 0}, {1, 0}, {0, 1}};
+    for (const auto& c : corners) {
+        auto v = vertex_payload(fvf, c[0]);
+        v.f32(4, c[1]);
+        v.f32(8, 0.0f);
+        v.f32(24, c[0]);
+        v.f32(28, -c[1]);
+        vertices.insert(vertices.end(), v.b.begin(), v.b.end());
+    }
+    Payload p;
+    const size_t root = p.alloc(8), cloth = p.alloc(20), indices = p.alloc(6);
+    p.arr(root, 1, cloth);
+    p.arr(cloth, 3, indices);
+    for (uint16_t i = 0; i < 3; ++i) p.u16(indices + 2u * i, i);
+    p.u32(cloth + 8, fvf);
+    p.arr(cloth + 12, uint32_t(vertices.size()), p.b.size());
+    p.b.insert(p.b.end(), vertices.begin(), vertices.end());
+
+    const auto model = Extractor(make_packfile("MODL", "MODL", 1, p.b), tpl).extract();
+    CHECK_EQ(model.clothPieces.size(), size_t{1});
+    if (model.clothPieces.empty()) return;
+    CHECK_EQ(model.clothPieces[0].verts.size(), size_t{3});
+    for (const auto& v : model.clothPieces[0].verts) {
+        CHECK_NEAR(v.nz, 1.0f, 1e-5f);
+        CHECK_NEAR(v.tx, 1.0f, 1e-5f);
+        CHECK_NEAR(v.ty, 0.0f, 1e-5f);
+        CHECK_NEAR(v.bx, 0.0f, 1e-5f);
+        CHECK_NEAR(v.by, -1.0f, 1e-5f);
+    }
+}
+
+// ---- cloth bone weights (ModelClothData.groups; docs/research/gw2-cloth-weights.md) ----
+
+namespace {
+
+struct ClothInfluence { uint64_t token; uint8_t weight; };
+
+const json& clothWeightTemplate() {
+    static const json tpl = {
+        {"chunks", {{"MODL", {{"1", "Root"}}}}},
+        {"types", {
+            {"Root", {{"fields", {arrayOf("clothData", "array_ptr", "Cloth")}}}},
+            {"Cloth", {{"fields", {{{"name", "indices"}, {"kind", "array_ptr"}, {"element", "word"}},
+                                   {{"name", "mesh"}, {"kind", "struct"}, {"type", "PackVertexType"}},
+                                   arrayOf("groups", "array_ptr", "Group")}}}},
+            {"Group", {{"fields", {arrayOf("weights", "array_ptr", "Weight")}}}},
+            {"Weight", {{"fields", {field("token", "token64"), field("weight", "byte")}}}},
+            {"PackVertexType", {{"fields", {field("fvf", "dword"),
+                {{"name", "vertices"}, {"kind", "array_ptr"}, {"element", "byte"}}}}}}
+        }}
+    };
+    return tpl;
+}
+
+// One cloth piece: a triangle fan of `xs.size()` vertices along x, and one weight group per entry of `groups`.
+// `payloadAt` (optional) receives where the payload starts in the packfile.
+std::vector<uint8_t> clothWeightFile(const std::vector<float>& xs, const std::vector<std::vector<ClothInfluence>>& groups,
+                                     size_t* payloadAt = nullptr, size_t* payloadSize = nullptr) {
+    constexpr uint32_t fvf = 0x109;
+    std::vector<uint8_t> vertices;
+    for (float x : xs) {
+        const auto v = vertex_payload(fvf, x);
+        vertices.insert(vertices.end(), v.b.begin(), v.b.end());
+    }
+    Payload p;
+    const size_t root = p.alloc(8), cloth = p.alloc(28), indices = p.alloc(6);
+    p.arr(root, 1, cloth);
+    p.arr(cloth, 3, indices);
+    for (uint16_t i = 0; i < 3; ++i) p.u16(indices + 2u * i, i);
+    p.u32(cloth + 8, fvf);
+    const size_t vb = p.alloc(vertices.size());
+    std::copy(vertices.begin(), vertices.end(), p.b.begin() + static_cast<std::ptrdiff_t>(vb));
+    p.arr(cloth + 12, uint32_t(vertices.size()), vb);
+    const size_t table = p.alloc(8 * groups.size());
+    p.arr(cloth + 20, uint32_t(groups.size()), table);
+    for (size_t g = 0; g < groups.size(); ++g) {
+        const size_t w = p.alloc(9 * groups[g].size());
+        p.arr(table + 8 * g, uint32_t(groups[g].size()), w);
+        for (size_t k = 0; k < groups[g].size(); ++k) {
+            p.u64(w + 9 * k, groups[g][k].token);
+            p.u8(w + 9 * k + 8, groups[g][k].weight);
+        }
+    }
+    auto bytes = make_packfile("MODL", "MODL", 1, p.b);
+    if (payloadAt) *payloadAt = bytes.size() - p.b.size();
+    if (payloadSize) *payloadSize = p.b.size();
+    return bytes;
+}
+
+// What every reader of a cloth piece relies on, weights or none.
+void checkClothWeightsSane(const castlemist::model::ClothPiece& cp) {
+    for (const auto& v : cp.verts) {
+        float sum = 0;
+        for (int k = 0; k < 4; ++k) {
+            CHECK(v.boneWt[k] >= 0.0f && v.boneWt[k] <= 1.0f);
+            if (cp.hasWeights && v.boneWt[k] > 0) CHECK(v.boneIdx[k] < cp.boneBindings.size());
+            sum += v.boneWt[k];
+        }
+        CHECK_NEAR(sum, 1.0f, 1e-5f);
+    }
+    if (!cp.hasWeights) CHECK(cp.boneBindings.empty());
+}
+
+} // namespace
+
+CM_TEST(native_cloth_weights, each_vertex_gets_its_groups_four_heaviest_bones) {
+    const uint64_t A = 0x11, B = 0x22, C = 0x33, D = 0x44, E = 0x55;
+    const auto model = Extractor(clothWeightFile({0, 1, 2}, {{{A, 255}},
+                                                             {{A, 128}, {B, 127}},
+                                                             {{A, 10}, {B, 20}, {C, 30}, {D, 40}, {E, 155}}}),
+                                 clothWeightTemplate()).extract();
+    CHECK_EQ(model.clothPieces.size(), size_t{1});
+    if (model.clothPieces.empty()) return;
+    const auto& cp = model.clothPieces[0];
+    CHECK(cp.hasWeights);
+    CHECK_EQ(cp.groupCount, 3u);
+    CHECK_EQ(cp.weightedVerts, 3u);
+    CHECK_EQ(cp.maxInfluences, 5u);
+    CHECK_EQ(cp.offSumVerts, 0u);
+    checkClothWeightsSane(cp);
+    auto weightOf = [&](size_t vertex, uint64_t token) {
+        float w = 0;
+        for (int k = 0; k < 4; ++k)
+            if (cp.verts[vertex].boneWt[k] > 0 && cp.boneBindings[cp.verts[vertex].boneIdx[k]] == token) w += cp.verts[vertex].boneWt[k];
+        return w;
+    };
+    CHECK_NEAR(weightOf(0, A), 1.0f, 1e-6f);
+    CHECK_NEAR(weightOf(1, A), 128.0f / 255.0f, 1e-6f);
+    CHECK_NEAR(weightOf(1, B), 127.0f / 255.0f, 1e-6f);
+    // Five bones: the lightest (A) is dropped and the other four share the whole weight.
+    CHECK_EQ(weightOf(2, A), 0.0f);
+    CHECK_NEAR(weightOf(2, E), 155.0f / 245.0f, 1e-6f);
+    CHECK_NEAR(weightOf(2, B), 20.0f / 245.0f, 1e-6f);
+    CHECK_EQ(cp.boneBindings.size(), size_t{5});
+}
+
+CM_TEST(native_cloth_weights, a_group_listing_more_than_64_bones_gives_no_weights) {
+    // No real vertex names more than 4. A damaged count must not cost a search per entry.
+    for (uint64_t bones : {uint64_t{64}, uint64_t{65}}) {
+        std::vector<ClothInfluence> many;
+        for (uint64_t i = 0; i < bones; ++i) many.push_back({0x100 + i, static_cast<uint8_t>(i < 4 ? 60 : 0)});
+        many.back().weight = 15;
+        const auto model =
+            Extractor(clothWeightFile({0, 1, 2}, {{{0x11, 255}}, many, {{0x11, 255}}}), clothWeightTemplate()).extract();
+        CHECK_EQ(model.clothPieces.size(), size_t{1});
+        if (model.clothPieces.empty()) return;
+        CHECK_EQ(model.clothPieces[0].hasWeights, bones == 64);
+        checkClothWeightsSane(model.clothPieces[0]);
+    }
+}
+
+CM_TEST(native_cloth_weights, a_vertex_past_the_last_group_copies_its_nearest_grouped_one) {
+    // Group g is vertex g. Vertex 2 (x = 0.9) has no group: it is nearest vertex 1 (x = 1).
+    const uint64_t A = 0x11, B = 0x22;
+    const auto model = Extractor(clothWeightFile({0, 1, 0.9f}, {{{A, 255}}, {{B, 255}}}), clothWeightTemplate()).extract();
+    CHECK_EQ(model.clothPieces.size(), size_t{1});
+    if (model.clothPieces.empty()) return;
+    const auto& cp = model.clothPieces[0];
+    CHECK(cp.hasWeights);
+    CHECK_EQ(cp.weightedVerts, 2u);
+    checkClothWeightsSane(cp);
+    CHECK_EQ(cp.boneBindings[cp.verts[2].boneIdx[0]], B);
+    CHECK_EQ(cp.verts[2].boneWt[0], 1.0f);
+}
+
+CM_TEST(native_cloth_weights, no_groups_too_many_groups_or_empty_groups_give_no_weights) {
+    const uint64_t A = 0x11;
+    for (const auto& groups : {std::vector<std::vector<ClothInfluence>>{},
+                               std::vector<std::vector<ClothInfluence>>{{{A, 255}}, {{A, 255}}, {{A, 255}}, {{A, 255}}},
+                               std::vector<std::vector<ClothInfluence>>{{}, {{A, 0}}, {{0, 255}}}}) {
+        const auto model = Extractor(clothWeightFile({0, 1, 2}, groups), clothWeightTemplate()).extract();
+        CHECK_EQ(model.clothPieces.size(), size_t{1});
+        if (model.clothPieces.empty()) continue;
+        CHECK(!model.clothPieces[0].hasWeights);
+        CHECK_EQ(model.clothPieces[0].verts.size(), size_t{3});
+        checkClothWeightsSane(model.clothPieces[0]);
+    }
+}
+
+CM_TEST(native_cloth_weights, a_vertex_whose_group_is_empty_rides_the_first_bone) {
+    const uint64_t A = 0x11, B = 0x22;
+    const auto model = Extractor(clothWeightFile({0, 1, 2}, {{{B, 255}}, {}, {{A, 255}}}), clothWeightTemplate()).extract();
+    CHECK_EQ(model.clothPieces.size(), size_t{1});
+    if (model.clothPieces.empty()) return;
+    const auto& cp = model.clothPieces[0];
+    CHECK(cp.hasWeights);
+    CHECK_EQ(cp.unweightedVerts, 1u);
+    checkClothWeightsSane(cp);
+    CHECK_EQ(cp.boneBindings[cp.verts[1].boneIdx[0]], B);
+}
+
+CM_TEST(native_cloth_weights, damaged_counts_and_pointers_never_crash_or_overread) {
+    // Every 4-byte word of the payload set to a huge count / a pointer out of the file, and every
+    // truncation of the file: the reader throws, drops the piece, or drops its weights. It never
+    // reads past the buffer (ASan/UBSan builds) and never hands back a weight that does not sum to 1.
+    const uint64_t A = 0x11, B = 0x22;
+    size_t at = 0, size = 0;
+    const auto good = clothWeightFile({0, 1, 2}, {{{A, 255}}, {{A, 128}, {B, 127}}, {{B, 255}}}, &at, &size);
+    size_t parsed = 0;
+    auto run = [&](const std::vector<uint8_t>& bytes) {
+        try {
+            const auto model = Extractor(bytes, clothWeightTemplate()).extract();
+            for (const auto& cp : model.clothPieces) {
+                CHECK(cp.verts.size() <= 96);  // 96 vertex bytes; a damaged FVF can shorten the stride
+                checkClothWeightsSane(cp);
+                ++parsed;
+            }
+        } catch (const std::exception&) {
+        }
+    };
+    for (const uint32_t bad : {0xFFFFFFFFu, 0x7FFFFFFFu, 0x80000000u, 0x00FFFFFFu, 0x10000u}) {
+        for (size_t o = 0; o + 4 <= size; ++o) {
+            auto bytes = good;
+            for (int k = 0; k < 4; ++k) bytes[at + o + static_cast<size_t>(k)] = uint8_t(bad >> (8 * k));
+            run(bytes);
+        }
+    }
+    for (size_t cut = 0; cut < good.size(); ++cut) run(std::vector<uint8_t>(good.begin(), good.begin() + static_cast<std::ptrdiff_t>(cut)));
+    CHECK(parsed > 0);
+}
+
 CM_TEST(native_vertex, incomplete_vertex_buffers_are_rejected) {
     for (uint32_t fvf : kVertexFormats) {
         auto p = vertex_payload(fvf, 1.0f);

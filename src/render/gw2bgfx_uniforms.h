@@ -14,6 +14,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <map>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -80,6 +81,15 @@ public:
         for (auto& kv : held_)
             if (Device::valid(kv.second.handle)) dev.destroy(kv.second.handle);
         held_.clear();
+    }
+
+    /// Gives back the handles of every name not in @p used: a part of the model went.
+    void release_unused(Device& dev, const std::set<std::string>& used) {
+        std::erase_if(held_, [&](const auto& kv) {
+            if (used.count(kv.first)) return false;
+            if (Device::valid(kv.second.handle)) dev.destroy(kv.second.handle);
+            return true;
+        });
     }
 
     size_t size() const { return held_.size(); }

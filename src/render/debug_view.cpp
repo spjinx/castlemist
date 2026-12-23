@@ -209,6 +209,8 @@ std::string text_of(const Key& k, uint32_t id, bool row) {
         return "island " + std::to_string(id) + " - mesh " + std::to_string(g_subs[k.sub].ordinal) + ", " +
                tris(is.triangles) + (is.clockwise ? ", mirrored" : "") + levels_of(k.copies, row);
     }
+    case ColorBy::NormalMap:
+    case ColorBy::WorldNormal:
     case ColorBy::Off:
         break;
     }
@@ -225,6 +227,7 @@ ColorByRow note(std::string text) {
 } // namespace
 
 bool color_by_drawable() {
+    if (normal_mode(g_color_by)) return normal_view_drawable();
     if (!ensure_shaders()) return false;
     if (g_color_by != ColorBy::UvIsland) return true;
     build_islands();
@@ -255,7 +258,7 @@ uint64_t color_by_generation() {
     uint64_t h = g_color_by_serial * kPrime + static_cast<uint64_t>(g_color_by);
     h = (h ^ (g_lod_side_by_side ? 1u : 0u)) * kPrime;
     h = (h ^ static_cast<uint64_t>(static_cast<uint32_t>(g_lod_level))) * kPrime;
-    for (const SubMesh& s : g_subs) h = (h ^ (uint64_t(s.indexStart) << 1 | (s.visible ? 1u : 0u))) * kPrime;
+    for (const SubMesh& s : g_subs) h = (h ^ (uint64_t(s.indexStart) << 1 | (s.drawn() ? 1u : 0u))) * kPrime;
     return h | 1;   // never the value for off
 }
 
@@ -264,10 +267,12 @@ std::vector<ColorByRow> color_by_legend(size_t max_rows) {
     if (g_color_by == ColorBy::Off || !g_has_model || g_subs.empty()) return out;
     if (!color_by_drawable()) {
         // "Unavailable" first: the Inspect panel elides a long row at its end.
-        out.push_back(note(g_cbyVs ? "Unavailable: the UV islands could not be built; showing shading"
+        out.push_back(note(normal_mode(g_color_by) ? "Unavailable: the normal view's shaders could not be made; showing shading"
+                           : g_cbyVs ? "Unavailable: the UV islands could not be built; showing shading"
                                    : "Unavailable: the colour-by shaders could not be made; showing shading"));
         return out;
     }
+    if (normal_mode(g_color_by)) return normal_view_legend(max_rows);
     // Every copy the draw makes (render_color_by: the same walk, the same skip), each
     // colour once with the copies it is drawn in.
     std::map<uint32_t, Key> keys;
@@ -276,7 +281,7 @@ std::vector<ColorByRow> color_by_legend(size_t max_rows) {
         ++copies;
         for (size_t i = 0; i < g_subs.size(); ++i) {
             const SubMesh& s = g_subs[i];
-            if (!s.visible || s.indexCount == 0) continue;
+            if (!s.drawn() || s.indexCount == 0) continue;
             switch (g_color_by) {
             case ColorBy::Submesh: {
                 Key& k = keys[static_cast<uint32_t>(i)];
@@ -305,6 +310,8 @@ std::vector<ColorByRow> color_by_legend(size_t max_rows) {
                 }
                 break;
             }
+            case ColorBy::NormalMap:
+            case ColorBy::WorldNormal:
             case ColorBy::Off:
                 break;
             }
@@ -353,7 +360,7 @@ void render_color_by(const Mat4& view, const Mat4& proj, const Vec3& lightDir, b
         const Mat4 mvp = mul(model, mul(view, proj));
         for (size_t i = 0; i < g_subs.size(); ++i) {
             const SubMesh& s = g_subs[i];
-            if (!s.visible || s.indexCount == 0) continue;
+            if (!s.drawn() || s.indexCount == 0) continue;
             CB cb{};
             cb.model = model;
             cb.mvp = mvp;

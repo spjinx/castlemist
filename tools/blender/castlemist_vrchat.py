@@ -19,11 +19,17 @@ What it does
         shape keys -- face details, Blink, vrc.v_* -- survive; UV sets are named UVMap
         and UVDiscard (Poiyomi UV Tile Discard) on every piece before joining
       - points the eye bones up with no roll (VRChat: Y up, Z forward)
-  * model mode joins nothing: every mesh stays as castlemist named it
+  * model mode joins nothing: every mesh stays as castlemist named it. An animated
+    model's bones are written in the rest pose, not in a frame of its first clip:
+    Unity builds a humanoid's Avatar from the pose the .fbx holds
   * names the armature "Armature"
+  * a humanoid rig (a "<name>.avatar.json" beside the .glb): the bone map goes on the
+    armature as the custom property "castlemist_humanoid" (JSON text: Unity humanoid
+    bone -> this armature's bone) and on each mapped bone as "humanoid"
   * exports .fbx for Unity (Y up, -Z forward, no leaf bones, textures embedded) and
     saves a .blend beside it for further editing
 """
+import json
 import os
 import sys
 
@@ -108,6 +114,79 @@ def eye_bones_up(arm):
     bpy.ops.object.mode_set(mode='OBJECT')
 
 
+def tag_humanoid(arm, src):
+    """The humanoid bone map of "<src stem>.avatar.json" as custom properties. Returns the bones tagged."""
+    path = os.path.splitext(src)[0] + ".avatar.json"
+    if not os.path.isfile(path):
+        return 0
+    try:
+        with open(path, encoding="utf-8") as f:
+            doc = json.load(f)
+        # 'humanoid' names GW2 joints; 'joints' says what each is called in the file.
+        to = {j["original"]: j["to"] for j in doc.get("joints", [])}
+        bones = {}
+        for human, gw2 in doc.get("humanoid", {}).items():
+            name = to.get(gw2, gw2)
+            if name in arm.data.bones:
+                bones[human] = name
+                arm.data.bones[name]["humanoid"] = human
+        if bones:
+            arm["castlemist_humanoid"] = json.dumps(bones, sort_keys=True)
+        return len(bones)
+    except (OSError, ValueError, KeyError, TypeError, AttributeError) as e:
+        print("castlemist: humanoid map not read:", e)
+        return 0
+
+
+def rest_pose(arm):
+    """Every bone at rest and no clip playing. The clips stay in the file: the FBX export bakes them all."""
+    if arm.animation_data is not None:
+        arm.animation_data.action = None
+        for track in arm.animation_data.nla_tracks:
+            track.mute = True
+    for bone in arm.pose.bones:
+        bone.matrix_basis.identity()
+    bpy.context.view_layer.update()
+
+
+def step(name):
+    """The step on show in Castlemist's window (ripper::read_blender_line)."""
+    print("CM_STEP", name, flush=True)
+
+
+def show_clip_progress():
+    """Has Blender's FBX writer say how many animations it has done. It bakes every action of every
+    animated object in one call, so its own function for one action is wrapped. Without that function
+    (another Blender version) the export runs the same and only the count is missing."""
+    total = len(bpy.data.actions) * sum(
+        1 for o in bpy.context.scene.objects if o.type in ('ARMATURE', 'MESH') and o.animation_data)
+    if not total:
+        step("fbx")
+        return
+    step("clips")
+    try:
+        from io_scene_fbx import export_fbx_bin as writer
+        one, every = writer.fbx_animations_do, writer.fbx_animations
+    except (ImportError, AttributeError):
+        return
+    done = 0
+
+    def counted_one(*args, **kwargs):
+        nonlocal done
+        r = one(*args, **kwargs)
+        done += 1
+        print("CM_COUNT", min(done, total), total, "animations", flush=True)
+        return r
+
+    def counted_every(*args, **kwargs):
+        r = every(*args, **kwargs)
+        step("fbx")   # the animations are in memory; now the file is written
+        return r
+
+    print("CM_COUNT", 0, total, "animations", flush=True)
+    writer.fbx_animations_do, writer.fbx_animations = counted_one, counted_every
+
+
 def convert(src, out, mode="character", save_blend=True):
     if mode not in ("character", "model"):
         raise SystemExit("unknown --mode " + mode + " (character or model)")
@@ -157,10 +236,14 @@ def convert(src, out, mode="character", save_blend=True):
         arm.name = arm.data.name = "Armature"
         if mode == "character":
             eye_bones_up(arm)
+        tagged = tag_humanoid(arm, src)
+        if tagged:
+            print("CASTLEMIST_HUMANOID", tagged)
 
     # Every material's images as their own files: the glTF importer leaves them
     # packed with no path, and the FBX exporter tells textures apart by path --
     # unsaved ones collapse onto one image (the body showed the armor atlas).
+    step("textures")
     tex_dir = os.path.join(os.path.dirname(out), os.path.splitext(os.path.basename(out))[0] + " Textures", "fbx")
     os.makedirs(tex_dir, exist_ok=True)
     saved = {}
@@ -183,7 +266,11 @@ def convert(src, out, mode="character", save_blend=True):
             node.image = saved[img.name]
 
     if save_blend:   # --no-blend: a Unity project would import the .blend again as a second model
+        step("blend")
         bpy.ops.wm.save_as_mainfile(filepath=os.path.splitext(out)[0] + ".blend")
+    if mode == "model" and animated:
+        rest_pose(arm)
+    show_clip_progress()
     bpy.ops.export_scene.fbx(
         filepath=out,
         use_selection=False,

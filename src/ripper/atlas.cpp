@@ -176,6 +176,9 @@ void blit(ImageRgba& atlas, const ImageRgba& tex, const AtlasRegion& region, flo
                     // Coverage adds up: hair strands outside the face's islands
                     // keep their own alpha, the face keeps its own under them.
                     dst[3] = static_cast<uint8_t>(std::max<float>(dst[3], std::clamp(s[3] + 0.5f, 0.0f, 255.0f)));
+                } else if (mode == BlitMode::Cutout) {
+                    if (s[3] + 0.5f < kSolidAlpha) continue;
+                    for (int c = 0; c < 4; ++c) dst[c] = static_cast<uint8_t>(std::clamp(s[c] + 0.5f, 0.0f, 255.0f));
                 } else if (mode == BlitMode::Add) {
                     for (int c = 0; c < 3; ++c)
                         dst[c] = static_cast<uint8_t>(std::clamp(dst[c] + s[c] + 0.5f, 0.0f, 255.0f));
@@ -195,31 +198,54 @@ std::vector<composite::BlitRect> slot_rects(const composite::BlitRectSet& set, s
     return {set.rects.begin() + static_cast<std::ptrdiff_t>(a), set.rects.begin() + static_cast<std::ptrdiff_t>(b)};
 }
 
-std::vector<size_t> armor_slots(uint8_t type) {
+const char* atlas_slot_name(size_t slot) {
+    static const char* const kNames[kSlotCount] = {
+        "coat",      "leggings", "boot overlap", "boots",      "gloves",     "glove overlap", "helm",       "aquatic helm",
+        "shoulders", "face",     "hair",         "ears/beard", "chest skin", "feet skin",     "hands skin", "legs skin"};
+    return slot < kSlotCount ? kNames[slot] : nullptr;
+}
+
+std::vector<size_t> armor_slots(uint8_t type, bool has_overlap) {
     switch (type) {
-        case 9: return {0};
-        case 12: return {1};
-        case 8: return {2, 3};
-        case 10: return {4, 5};
-        case 11: return {6};
-        case 13: return {7};
-        case 14: return {8};
+        case 9: return {kCoatSlot};
+        case 12: return {kLeggingsSlot};
+        case 8: return has_overlap ? std::vector<size_t>{kBootsOverlapSlot, kBootsSlot} : std::vector<size_t>{kBootsSlot};
+        case 10: return has_overlap ? std::vector<size_t>{kGlovesSlot, kGlovesOverlapSlot} : std::vector<size_t>{kGlovesSlot};
+        case 11: return {kHelmSlot};
+        case 13: return {kAquaticHelmSlot};
+        case 14: return {kShouldersSlot};
         default: return {};
     }
 }
 
 size_t flag_slot(int bit) {
-    if (bit >= 0 && bit <= 10) return static_cast<size_t>(bit);
-    if (bit >= 11 && bit <= 14) return static_cast<size_t>(bit + 1);
+    if (bit >= 0 && bit <= 10) return static_cast<size_t>(bit);  // kCoatSlot .. kHairSlot
+    if (bit >= 11 && bit <= 14) return kChestSkinSlot + static_cast<size_t>(bit - 11);
     if (bit == 16) return kBeardSlot;
     return kNoSlot;
 }
 
-bool is_skin_slot(size_t slot) { return slot == kFaceSlot || slot == kBeardSlot || (slot >= 12 && slot <= 15); }
+bool is_skin_slot(size_t slot) {
+    return slot == kFaceSlot || slot == kBeardSlot || (slot >= kChestSkinSlot && slot <= kLegsSkinSlot);
+}
+
+std::pair<std::vector<composite::BlitRect>, std::vector<composite::BlitRect>> split_skin(
+    const std::vector<composite::BlitRect>& rects, const composite::BlitRectSet& set) {
+    std::pair<std::vector<composite::BlitRect>, std::vector<composite::BlitRect>> out;
+    for (const composite::BlitRect& r : rects) {
+        bool skin = false;
+        for (size_t s = 0; s < set.rect_index.size() && !skin; ++s)
+            if (is_skin_slot(s))
+                for (const composite::BlitRect& q : slot_rects(set, s))
+                    skin |= q.x0 == r.x0 && q.y0 == r.y0 && q.x1 == r.x1 && q.y1 == r.y1;
+        (skin ? out.second : out.first).push_back(r);
+    }
+    return out;
+}
 
 PieceRegions piece_regions(const composite::BlitRectSet& set, uint8_t type, uint32_t hide_flags, uint32_t skin_flags,
-                           const std::vector<size_t>& lost, int tw, int th, float scale) {
-    const std::vector<size_t> own = armor_slots(type);
+                           const std::vector<size_t>& lost, int tw, int th, float scale, bool has_overlap) {
+    const std::vector<size_t> own = armor_slots(type, has_overlap);
     if (own.empty() || set.rect_index.empty() || tw <= 0 || th <= 0) return {};
     auto is_lost = [&](size_t s) { return std::find(lost.begin(), lost.end(), s) != lost.end(); };
     std::vector<size_t> named = own, paint, skin, over;
@@ -231,12 +257,12 @@ PieceRegions piece_regions(const composite::BlitRectSet& set, uint8_t type, uint
         if ((!hide && !sk) || s == kNoSlot || std::find(named.begin(), named.end(), s) != named.end()) continue;
         named.push_back(s);
         if (is_lost(s)) continue;
-        // Slots its hideFlags take: its own paint; skin over the skin by its alpha (the Mad Prince's coat is
-        // clear over the chest, which keeps his neck). Skin named by skinFlags alone: through the cut mask
-        // (his helm's face paint).
-        if (hide && is_skin_slot(s)) over.push_back(s);
+        // Slots its hideFlags take: its own paint. Skin its skinFlags name is the character's own, painted on
+        // only through the cut mask (the Mad Prince's face paint); without a mask nothing is: the texture has a
+        // stand-in there, a pink skin on most outfits (2026-12-22). Skin only hidden: over it, where the texture is solid.
+        if (sk && is_skin_slot(s)) skin.push_back(s);
+        else if (hide && is_skin_slot(s)) over.push_back(s);
         else if (hide) paint.push_back(s);
-        else if (is_skin_slot(s)) skin.push_back(s);
     }
     bool any = false;
     uint32_t ax = 0, ay = 0;
@@ -247,7 +273,7 @@ PieceRegions piece_regions(const composite::BlitRectSet& set, uint8_t type, uint
             any = true;
         }
     if (!any) return {};
-    PieceRegions out{{{}, ax, ay}, {{}, ax, ay}, {{}, ax, ay}};
+    PieceRegions out{{{}, ax, ay}, {{}, ax, ay}, {{}, ax, ay}, true};
     for (size_t s : paint) for (const composite::BlitRect& r : slot_rects(set, s)) out.paint.rects.push_back(r);
     for (size_t s : skin) for (const composite::BlitRect& r : slot_rects(set, s)) out.skin.rects.push_back(r);
     for (size_t s : over) for (const composite::BlitRect& r : slot_rects(set, s)) out.over.rects.push_back(r);
@@ -257,6 +283,29 @@ PieceRegions piece_regions(const composite::BlitRectSet& set, uint8_t type, uint
         for (const composite::BlitRect& r : g->rects)
             if (static_cast<float>(r.x1) > x1 + 0.5f || static_cast<float>(r.y1) > y1 + 0.5f) return {};
     return out;
+}
+
+void drop_lost_slots(AtlasRegion& region, const composite::BlitRectSet& set, uint8_t type,
+                     const std::vector<size_t>& lost, bool has_overlap) {
+    std::vector<composite::BlitRect> keep, gone;
+    bool own_left = false;
+    for (size_t s : armor_slots(type, has_overlap)) {
+        if (std::find(lost.begin(), lost.end(), s) != lost.end()) continue;
+        own_left = true;
+        for (const composite::BlitRect& r : slot_rects(set, s)) keep.push_back(r);
+    }
+    if (!own_left) {
+        region.rects.clear();
+        return;
+    }
+    for (size_t s : lost)
+        for (const composite::BlitRect& r : slot_rects(set, s)) gone.push_back(r);
+    auto has = [](const std::vector<composite::BlitRect>& v, const composite::BlitRect& r) {
+        return std::any_of(v.begin(), v.end(), [&](const composite::BlitRect& q) {
+            return q.x0 == r.x0 && q.y0 == r.y0 && q.x1 == r.x1 && q.y1 == r.y1;
+        });
+    };
+    std::erase_if(region.rects, [&](const composite::BlitRect& r) { return has(gone, r) && !has(keep, r); });
 }
 
 std::pair<AtlasRegion, AtlasRegion> split_face(const AtlasRegion& region, const composite::BlitRectSet& set) {

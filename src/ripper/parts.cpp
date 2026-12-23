@@ -6,6 +6,7 @@
 #include <exception>
 
 #include "castlemist/extract/entry_extractor.h"
+#include "castlemist/ripper/armor_preview.h"
 #include "castlemist/ripper/dye.h"
 
 namespace castlemist::ripper::detail {
@@ -24,9 +25,11 @@ void add_cloth_meshes(ModelPreview& m) {
     // In-game the cloth pieces ARE drawn: hair fronds, cape tails, skirt flaps
     // hang from the static mesh as simulated cloth (the frond style: a 402-vert
     // static mesh plus a 357-vert cloth piece reaching further down). Export
-    // them as ordinary meshes in their authored rest shape. They carry no skin
-    // weights (the simulation drives them), so each vertex follows the nearest
-    // vertex of the model's skinned meshes.
+    // them as ordinary meshes in their authored rest shape, on the file's own
+    // bone weights (ClothPieceCPU::hasWeights; docs/research/gw2-cloth-weights.md).
+    // A piece without them, or naming a bone the skeleton lacks, falls back to the
+    // old guess: each vertex follows the nearest vertex of the model's skinned
+    // meshes. Such a mesh is labelled kGuessedCloth so the caller can say so.
     if (m.clothPieces.empty()) return;
     std::vector<const GVertex*> skinned;
     for (const ModelMeshCPU& mesh : m.meshes)
@@ -40,8 +43,11 @@ void add_cloth_meshes(ModelPreview& m) {
         mesh.materialIndex = cp.materialIndex;
         mesh.vertexCount = static_cast<uint32_t>(cp.vertices.size());
         mesh.meshName = "cloth";
-        mesh.hasSkin = !skinned.empty();
+        mesh.hasSkin = cp.hasWeights || !skinned.empty();
+        if (!cp.hasWeights) mesh.meshLabel = kGuessedCloth;
+        mesh.hasTangents = true;  // parseCloth gives every vertex a frame
         for (GVertex& v : mesh.vertices) {
+            if (cp.hasWeights) break;  // its own bones: nothing to guess
             const GVertex* best = nullptr;
             float best_d = 0;
             for (const GVertex* s : skinned) {
@@ -58,6 +64,7 @@ void add_cloth_meshes(ModelPreview& m) {
         // Cloth proxies often carry normals opposite to their winding. The winding
         // is right (it faces out, as in game); flip the normals to match it so
         // they light correctly, and engines that cull back faces (Unity) show them.
+        // The tangents stay: they follow +u and +v whichever way the surface faces.
         long agree = 0;
         for (size_t i = 0; i + 2 < mesh.indices.size(); i += 3) {
             const GVertex* t[3];
@@ -77,12 +84,22 @@ void add_cloth_meshes(ModelPreview& m) {
         if (agree < 0)
             for (GVertex& v : mesh.vertices) {
                 v.nx = -v.nx; v.ny = -v.ny; v.nz = -v.nz;
-                v.bx = -v.bx; v.by = -v.by; v.bz = -v.bz;  // keep the tangent frame right-handed
             }
         m.totalVerts += static_cast<uint32_t>(mesh.vertices.size());
         m.totalTris += static_cast<uint32_t>(mesh.indices.size() / 3);
         m.meshes.push_back(std::move(mesh));
     }
+}
+
+size_t guessed_cloth(const ModelPreview& m) {
+    return static_cast<size_t>(std::count_if(m.meshes.begin(), m.meshes.end(),
+                                             [](const ModelMeshCPU& mesh) { return mesh.meshLabel == kGuessedCloth; }));
+}
+
+std::string guessed_cloth_warning(const std::string& part, size_t pieces) {
+    return part + ": " + std::to_string(pieces) +
+           (pieces == 1 ? " cloth piece has no bone weights of its own" : " cloth pieces have no bone weights of their own") +
+           " in the file; each point follows the nearest body point instead";
 }
 
 std::optional<ModelPreview> load_model(Gw2Dat& dat, uint32_t file_id) {
@@ -165,6 +182,12 @@ std::optional<BakedTextures> bake_part(Gw2Dat& dat, const composite::CompositeFi
         dyes[static_cast<size_t>(d.slot)] = dye_matrix(*d.shift);
         (mask_px[static_cast<size_t>(d.slot)] ? out.dyed : out.undyed)++;
     }
+    // Black dye leaves black texels, which place_texture() would take for the empty sheet around the piece.
+    out.painted = {out.base.width, out.base.height, std::vector<uint8_t>(out.base.rgba.size(), 0)};
+    for (size_t i = 0; i + 3 < out.base.rgba.size(); i += 4) {
+        const uint8_t* p = &out.base.rgba[i];
+        if (p[3] > 8 && (p[0] > 4 || p[1] > 4 || p[2] > 4)) std::fill_n(&out.painted.px[i], 4, uint8_t{255});
+    }
     bake_dyes(out.base.rgba, out.base.width, out.base.height, mask_px, dyes, rest);
     if (fd.texture_normal && !preview) {
         ModelTextureCPU n;
@@ -179,8 +202,31 @@ std::optional<BakedTextures> bake_part(Gw2Dat& dat, const composite::CompositeFi
 
 // Marks (value 1) every atlas pixel the meshes' UV triangles cover, wrapped
 // UVs; skin meshes (sampling the body's region) are skipped unless asked for.
+bool is_dyedot(const ModelMaterialCPU& mat) {
+    for (const auto& c : mat.namedConstantVectors)
+        if (c.first == "dyedot" || c.first == "dyedotb" || c.first == "dyedotc") return true;
+    return false;
+}
+
+void mark_dyedots(const ModelMaterialCPU& mat, int side, std::vector<uint8_t>& texels) {
+    for (const auto& [name, v] : mat.namedConstantVectors) {
+        if (name != "dyedot" && name != "dyedotb" && name != "dyedotc") continue;
+        const int cx = static_cast<int>(v[0] * static_cast<float>(side)), cy = static_cast<int>(v[1] * static_cast<float>(side));
+        for (int dy = -1; dy <= 1; ++dy)
+            for (int dx = -1; dx <= 1; ++dx) {
+                const int x = ((cx + dx) % side + side) % side, y = ((cy + dy) % side + side) % side;
+                texels[static_cast<size_t>(y) * static_cast<size_t>(side) + static_cast<size_t>(x)] = 1;
+            }
+    }
+}
+
 bool own_texture(const ModelPreview& m, const ModelMeshCPU& mesh) {
-    return mesh.materialIndex < m.materials.size() && m.materials[mesh.materialIndex].diffuseTex >= 0;
+    if (mesh.materialIndex >= m.materials.size()) return false;
+    const ModelMaterialCPU& mat = m.materials[mesh.materialIndex];
+    // 2026-12-21: a `diffuse` slot naming file 0 is the atlas, whatever else the material lists. Human female hair 75
+    // and 86 (male 62, 69) list masks next to it, and one of those drew as the hair's colour: white with a black band.
+    // Not a dyedot material: it reads the atlas at a few fixed points only, and draws its own detail texture.
+    return mat.diffuseTex >= 0 && (mat.atlasDiffuseUv < 0 || is_dyedot(mat));
 }
 
 std::vector<uint8_t> uv_coverage(const ModelPreview& m, int w, int h, bool skin_meshes, bool skip_own_textured) {
@@ -237,7 +283,15 @@ void place_texture(AtlasRegion& region, const ImageRgba& tex, float scale, const
     const uint32_t cx = region.ax, cy = region.ay;
     uint32_t fx = cx, fy = cy;
     fit_anchor(fx, fy, w, h);
-    const std::pair<uint32_t, uint32_t> candidates[] = {{cx, cy}, {fx, fy}, {fx, cy}, {cx, fy}, {0, 0}};
+    std::vector<std::pair<uint32_t, uint32_t>> candidates = {{cx, cy}, {fx, fy}, {fx, cy}, {cx, fy}, {0, 0}};
+    // The corner of the rects without one of them: a few stray UVs in a rect left of the piece's own
+    // (the male charr's loincloth) move the corner, and the texture landed 256 px beside its mesh.
+    for (size_t skip = 0; region.rects.size() > 1 && skip < region.rects.size(); ++skip) {
+        uint32_t x = UINT32_MAX, y = UINT32_MAX;
+        for (size_t i = 0; i < region.rects.size(); ++i)
+            if (i != skip) x = std::min(x, region.rects[i].x0), y = std::min(y, region.rects[i].y0);
+        candidates.emplace_back(x, y);
+    }
     const int n = static_cast<int>(kAtlasSize);
     // Score: of the atlas pixels the piece samples, how many land on painted texels.
     auto score = [&](uint32_t ax, uint32_t ay) {
@@ -331,3 +385,25 @@ std::vector<std::pair<float, float>> wrapped_uvs(const ModelMeshCPU& mesh) {
 }
 
 } // namespace castlemist::ripper::detail
+
+namespace castlemist::ripper {
+
+std::vector<ModelMeshCPU> cloth_meshes(const ModelPreview& model) {
+    if (model.clothPieces.empty()) return {};
+    ModelPreview m = model;
+    detail::add_cloth_meshes(m);
+    std::vector<ModelMeshCPU> out(m.meshes.begin() + static_cast<std::ptrdiff_t>(model.meshes.size()), m.meshes.end());
+    const auto head = std::find_if(model.joints.begin(), model.joints.end(), [](const ModelJoint& j) { return j.name == "bone:Head"; });
+    for (ModelMeshCPU& mesh : out) {
+        if (mesh.hasSkin || head == model.joints.end()) continue;
+        mesh.hasSkin = true;
+        for (GVertex& v : mesh.vertices) {
+            std::fill_n(v.bidx, 4, static_cast<uint32_t>(head - model.joints.begin()));
+            std::fill_n(v.bwt, 4, 0.0f);
+            v.bwt[0] = 1.0f;
+        }
+    }
+    return out;
+}
+
+} // namespace castlemist::ripper

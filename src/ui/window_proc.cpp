@@ -2,14 +2,18 @@
 /// @brief The menu bar and the three window procedures.
 
 #include "detail/app_state.h"
+#include "detail/content_links.h"
 #include "detail/index_build.h"
 #include "detail/map_window.h"
 #include "detail/model_view_input.h"
+#include "detail/posted_result.h"
 #include "detail/shell_pane_theme.h"
+#include "detail/struct_reader.h"
 #include "detail/submesh_names.h"
 #include "detail/unity_export.h"
 
 #include "castlemist/core/text.h"
+#include "castlemist/render/model_view.h"
 
 #include <algorithm>
 #include <cwchar>
@@ -19,6 +23,8 @@
 
 #include "castlemist/format/struct_template.h"
 #include "castlemist/render/gw2bgfx_view.h"
+#include "castlemist/ui/model_sounds.h"
+#include "castlemist/ui/shell_tools.h"
 #include "castlemist/ui/struct_tree.h"
 
 namespace castlemist::ui {
@@ -40,6 +46,9 @@ HMENU build_menu() {
     AppendMenuW(g_file_menu, MF_STRING, ID_FILE_EXPORT_VRCHAT_MODEL, L"Export for &VRChat (Model)...");
     AppendMenuW(g_file_menu, MF_STRING, ID_FILE_EXPORT_WORLD_MAP, L"Export &World (Map)...");
     AppendMenuW(g_file_menu, MF_STRING, ID_FILE_EXPORT_SKYBOX_MAP, L"Export S&kybox (Map)...");
+    // A map export option, on by default. Torches, waterfalls and rain keep their sound.
+    AppendMenuW(g_file_menu, MF_STRING | (map_export_sounds() ? MF_CHECKED : MF_UNCHECKED), ID_FILE_EXPORT_MAP_SOUNDS,
+                L"&Prop and Weather Sounds in Map Exports");
     AppendMenuW(g_file_menu, MF_STRING, ID_FILE_EXPORT_UNITY, L"Export to &Unity Project...");
     AppendMenuW(g_file_menu, MF_STRING, ID_FILE_UNITY_PROJECT, L"Choose Unity Pro&ject...");
     AppendMenuW(g_file_menu, MF_SEPARATOR, 0, nullptr);
@@ -57,6 +66,8 @@ HMENU build_menu() {
     AppendMenuW(tools_menu, MF_STRING, ID_TOOLS_DECODE_LINK, L"&Decode Chat Link... ([&...])");
     AppendMenuW(tools_menu, MF_STRING, ID_TOOLS_CHARACTER, L"&Character Ripper... (GW2 API)");
     AppendMenuW(tools_menu, MF_STRING, ID_TOOLS_NPC_CATALOGUE, L"&NPC catalogue...");
+    AppendMenuW(tools_menu, MF_STRING, ID_TOOLS_ARMOR_SETS, L"&Armor sets...");
+    AppendMenuW(tools_menu, MF_STRING, ID_TOOLS_CHARACTER_EDITOR, L"Character C&reation (Game 1:1)...");
     AppendMenuW(tools_menu, MF_STRING, ID_TOOLS_DOWNLOAD_NAMES, L"Download all game &names (GW2 API)");
     AppendMenuW(tools_menu, MF_STRING, ID_TOOLS_DECODE_TOKEN,
                 L"Decode &Token / Filename Bytes...");
@@ -200,23 +211,48 @@ void sync_bgfx_view() {
     if (g_app->bgfx_model_loaded) return;
 
     if (!castlemist::gw2bgfxview::initialize(g_app->hwnd_model_bgfx)) {
-        SetWindowTextW(g_app->hwnd_text_preview,
-                       L"Game 1:1 view: bgfx could not initialise on this machine.");
         g_app->bgfx_model_loaded = true; // do not retry every paint
+        g_app->game_view_error = castlemist::gw2bgfxview::last_status();
+        update_game_view_state();
         return;
     }
     if (!g_app->has_loaded_entry) return;
 
+    // The archive row to load (baseId - 1): the selected entry's, or, in the cntc content
+    // browser, the previewed asset's -- the entry itself is then the cntc file, not a model.
+    // An animation file or graph plays on a model of its own: that model's.
+    uint32_t row = g_app->anim_host_base ? g_app->anim_host_base - 1 : g_app->current_mft_index;
+    bool has_row = true;
+    if (g_app->current_entry().kind == PreviewKind::Content) {
+        const uint32_t base = g_app->content_sub_loaded && g_app->content_sub.kind == PreviewKind::Model
+                                  ? get_by_base_id(g_app->data_gw2, g_app->content_sub_fid)
+                                  : 0;
+        has_row = base != 0;
+        if (has_row) row = base - 1;
+    }
+
     std::string error;
-    // mft_index is the archive row; the view wants exactly that (baseId - 1).
-    const bool loaded = castlemist::gw2bgfxview::set_model(g_app->data_gw2, g_app->current_mft_index, error);
+    const bool loaded = has_row && castlemist::gw2bgfxview::set_model(g_app->data_gw2, row, error);
     if (!loaded) {
+        // Say why on the button and go back, rather than leave an empty pane.
         castlemist::gw2bgfxview::clear_model();
+        g_app->bgfx_model_loaded = true;
+        g_app->game_view_error = error.empty() ? "not loaded" : error;
+        update_game_view_state();
+        return;
     } else {
+        // The clips an animation file or graph plays on this model are not in its own file.
+        if (g_app->anim_host_base && g_app->current_entry().model)
+            castlemist::gw2bgfxview::set_model_clips(*g_app->current_entry().model);
         // The load cleared this view's clip: restore the selection the toolbar shows, its
         // playhead and whether it plays (R36), so switching surfaces mid-clip lands on the
         // same frame, and a clip playing in Shader keeps playing here.
         carry_anim_to_bgfx();
+        // The effects come from the preview, which has them decoded with their textures.
+        const std::shared_ptr<ModelPreview>& preview = g_app->current_entry().kind == PreviewKind::Content
+                                                           ? g_app->content_sub.model : g_app->current_entry().model;
+        castlemist::gw2bgfxview::set_show_effects(castlemist::render::show_effects());
+        if (preview) castlemist::gw2bgfxview::set_effects(*preview);
     }
     if (const int bad = loaded ? castlemist::gw2bgfxview::malformed_clip_count() : 0; bad > 0) {
         // Game 1:1 decodes the clips itself (with the imports it resolves); a
@@ -237,6 +273,38 @@ void sync_bgfx_view() {
     InvalidateRect(g_app->hwnd_model_bgfx, nullptr, FALSE);
 }
 
+void open_armor_sets(HWND owner) {
+    if (const auto& open = castlemist::ui::shell::tool_openers().armor) return open(owner);
+    MessageBoxW(owner, L"Armor sets is a window of the browser shell: start castlemist without --classic (a build with the shell).",
+                L"Armor sets", MB_OK | MB_ICONINFORMATION);
+}
+
+bool open_character_editor(HWND owner) {
+    const auto& open = castlemist::ui::shell::tool_openers().char_editor;
+    const wchar_t* why = !open ? L"The Character Creation editor is a window of the browser shell: start castlemist "
+                                 L"without --classic (a build with the shell)."
+                         : !g_app->dat_loaded ? L"Open Gw2.dat first: the editor builds characters from it."
+                         : !castlemist::gw2bgfxview::available()
+                             ? L"The Character Creation editor draws with the Game 1:1 view, which this build lacks."
+                             : nullptr;
+    if (why) {
+        MessageBoxW(owner, why, L"Character Creation", MB_OK | MB_ICONINFORMATION);
+        return false;
+    }
+    // Skins, items and chat links resolve through the content map: start it now
+    // (a background build when it has no cache); races and model files need none.
+    ensure_content_map(g_app->hwnd_main);
+    // Its window draws with Game 1:1 on a view of its own; the one device belongs to this
+    // window's, which stays as it is, on show or not.
+    if (!castlemist::gw2bgfxview::initialize(g_app->hwnd_model_bgfx)) {
+        MessageBoxW(owner, L"Game 1:1 view: bgfx could not initialise on this machine.", L"Character Creation",
+                    MB_OK | MB_ICONWARNING);
+        return false;
+    }
+    open(owner, g_app->data_gw2);
+    return true;
+}
+
 /// The "Game 1:1" surface. Deliberately spare next to ModelWndProc: no gizmo,
 /// no picking, no transform card -- this view exists to show the model the way
 /// the client would draw it, and every extra control is another thing standing
@@ -249,6 +317,7 @@ LRESULT CALLBACK BgfxWndProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) 
         sync_bgfx_view();
         castlemist::gw2bgfxview::render();
         EndPaint(hwnd, &ps);
+        sync_anim_timer();
         return 0;
     }
     case WM_ERASEBKGND:
@@ -299,11 +368,8 @@ LRESULT CALLBACK BgfxWndProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) 
         if (g_app != nullptr) g_app->bgfx_dragging = false;
         return 0;
     case WM_RBUTTONDOWN:
-        // Right-click flips the model 180 deg about X. Characters' armour is
-        // stored in a bind-pose space whose root rotation lives in a skeleton
-        // this view does not read, so those arrive upside down; props do not.
-        // Rather than guess a rule that is wrong half the time, this is the
-        // one-click correction.
+        // Right-click flips the model 180 deg about X, for the few that are not
+        // stored standing along -Z as the rest of the archive's models are.
         if (g_app != nullptr) {
             float t[3];
             castlemist::gw2bgfxview::rotation_trim(t);
@@ -332,6 +398,7 @@ LRESULT CALLBACK ModelWndProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam)
         BeginPaint(hwnd, &ps);
         castlemist::render::render();
         EndPaint(hwnd, &ps);
+        sync_anim_timer();
         return 0;
     }
     case WM_ERASEBKGND:
@@ -675,6 +742,20 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) 
         SendMessageW(g_app->hwnd_light_angle, TBM_SETRANGE, TRUE, MAKELPARAM(0, 100));
         SendMessageW(g_app->hwnd_light_angle, TBM_SETPOS, TRUE,
                      static_cast<LPARAM>(castlemist::render::light_angle() * 100.0f));
+        // The turn and height of the game's own light, in Game 1:1 and the Shader view, and back.
+        g_app->hwnd_rig_turn =
+            CreateWindowExW(0, TRACKBAR_CLASSW, L"", WS_CHILD | TBS_HORZ | TBS_NOTICKS, 0, 0, 0, 0, hwnd,
+                            reinterpret_cast<HMENU>(ID_RIG_TURN), g_hinstance, nullptr);
+        SendMessageW(g_app->hwnd_rig_turn, TBM_SETRANGE, TRUE, MAKELPARAM(0, 360));
+        SendMessageW(g_app->hwnd_rig_turn, TBM_SETPOS, TRUE, 180);
+        g_app->hwnd_rig_height =
+            CreateWindowExW(0, TRACKBAR_CLASSW, L"", WS_CHILD | TBS_HORZ | TBS_NOTICKS, 0, 0, 0, 0, hwnd,
+                            reinterpret_cast<HMENU>(ID_RIG_HEIGHT), g_hinstance, nullptr);
+        SendMessageW(g_app->hwnd_rig_height, TBM_SETRANGE, TRUE, MAKELPARAM(0, 180));
+        SendMessageW(g_app->hwnd_rig_height, TBM_SETPOS, TRUE, 90);
+        g_app->hwnd_rig_reset =
+            CreateWindowExW(0, L"BUTTON", L"Game light", WS_CHILD, 0, 0, 0, 0, hwnd,
+                            reinterpret_cast<HMENU>(ID_RIG_RESET), g_hinstance, nullptr);
         // "GW2 rig": light a lone skin with the game's own Equipment-Preview light
         // rig (8-light studio table read out of the client, verified against a
         // capture) instead of our calibrated daylight stand-in. On by default.
@@ -705,9 +786,20 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) 
         g_app->hwnd_color_by =
             CreateWindowExW(0, L"COMBOBOX", L"", WS_CHILD | CBS_DROPDOWNLIST | WS_VSCROLL, 0, 0, 0, 0, hwnd,
                             reinterpret_cast<HMENU>(ID_COLOR_BY), g_hinstance, nullptr);
-        for (const wchar_t* item : {L"Colour: shading", L"Colour by submesh", L"Colour by material", L"Colour by UV island"})
+        for (const wchar_t* item : {L"Colour: shading", L"Colour by submesh", L"Colour by material", L"Colour by UV island",
+                                    L"Normal map", L"World normals"})
             SendMessageW(g_app->hwnd_color_by, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(item));
         SendMessageW(g_app->hwnd_color_by, CB_SETCURSEL, static_cast<WPARAM>(castlemist::render::color_by()), 0);
+        // The Shader view's alpha cutoff (set_alpha_cutoff) and the way back to the material's own.
+        g_app->hwnd_alpha_cutoff =
+            CreateWindowExW(0, TRACKBAR_CLASSW, L"", WS_CHILD | TBS_HORZ | TBS_NOTICKS, 0, 0, 0, 0, hwnd,
+                            reinterpret_cast<HMENU>(ID_ALPHA_CUTOFF), g_hinstance, nullptr);
+        SendMessageW(g_app->hwnd_alpha_cutoff, TBM_SETRANGE, TRUE, MAKELPARAM(0, 100));
+        g_app->hwnd_alpha_cutoff_reset =
+            CreateWindowExW(0, L"BUTTON", L"Own cutoff", WS_CHILD, 0, 0, 0, 0, hwnd,
+                            reinterpret_cast<HMENU>(ID_ALPHA_CUTOFF_RESET), g_hinstance, nullptr);
+        update_cutoff_state();
+        update_light_state();
         // Hover help for the main window's buttons (only "Side by side" has any yet).
         g_app->hwnd_tooltip = CreateWindowExW(WS_EX_TOPMOST, TOOLTIPS_CLASSW, nullptr,
                                               WS_POPUP | TTS_ALWAYSTIP | TTS_NOPREFIX, CW_USEDEFAULT, CW_USEDEFAULT,
@@ -732,6 +824,8 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) 
                     L"Colour by: draws each submesh, material or UV island in its own flat colour instead of "
                     L"its shading, in any display mode, to see where one ends and the next begins. A mirrored "
                     L"UV half is an island of its own. The shell's Inspect panel lists what each colour is. "
+                    L"Normal map shows each material's normal map on the model; World normals shows which way "
+                    L"each spot faces with it applied. "
                     L"Not on the Game 1:1 surface.");
         add_tooltip(g_app->hwnd_pimg_full,
                     L"Full atlas: draws every page of this paged-image atlas, including the solid-colour "
@@ -844,8 +938,14 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) 
         // DISCARD) is clipped around it -- the same trick the gizmo readout uses
         // over the model surface.
         g_app->hwnd_video_subtitle =
-            CreateWindowExW(0, L"STATIC", L"", WS_CHILD | SS_CENTER | SS_CENTERIMAGE, 0, 0, 0, 0,
+            CreateWindowExW(0, L"STATIC", L"", WS_CHILD | SS_CENTER | SS_NOPREFIX, 0, 0, 0, 0,
                             g_app->hwnd_preview, nullptr, g_hinstance, nullptr);
+        {
+            static HFONT font = CreateFontW(-20, 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+                                            OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
+                                            DEFAULT_PITCH | FF_SWISS, L"Segoe UI");
+            SendMessageW(g_app->hwnd_video_subtitle, WM_SETFONT, reinterpret_cast<WPARAM>(font), FALSE);
+        }
         // Map layer toggles (shown only for map/mapc entries).
         g_app->hwnd_layer_prop =
             CreateWindowExW(0, L"BUTTON", L"Props", WS_CHILD | BS_AUTOCHECKBOX | BS_PUSHLIKE, 0, 0, 0, 0, hwnd,
@@ -1015,6 +1115,7 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) 
             MessageBoxW(hwnd, L"Failed to initialize Direct3D 11 for the model viewer. 3D preview will be unavailable.",
                         L"castlemist", MB_ICONWARNING);
         }
+        castlemist::render::set_grid_under_feet(true);   // models open standing up (home_view)
         // The struct template (gw2_packfile.json) is no longer auto-loaded here:
         // it's a multi-megabyte JSON parse that used to run synchronously on
         // every startup whether or not the user ever opens the Structure tab or
@@ -1089,6 +1190,20 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) 
         if (g_app && reinterpret_cast<HWND>(lparam) == g_app->hwnd_light_angle) {
             int pos = static_cast<int>(SendMessageW(g_app->hwnd_light_angle, TBM_GETPOS, 0, 0));
             castlemist::render::set_light_angle(pos / 100.0f);
+            InvalidateRect(g_app->hwnd_model, nullptr, FALSE);
+            return 0;
+        }
+        // The game light's turn and height trackbars, for both views that have it.
+        if (g_app && lparam && (reinterpret_cast<HWND>(lparam) == g_app->hwnd_rig_turn ||
+                                reinterpret_cast<HWND>(lparam) == g_app->hwnd_rig_height)) {
+            apply_rig_turn();
+            return 0;
+        }
+        // Alpha cutoff trackbar: moves the Shader view's cutout, nothing else.
+        if (g_app && reinterpret_cast<HWND>(lparam) == g_app->hwnd_alpha_cutoff) {
+            castlemist::render::set_alpha_cutoff(
+                static_cast<float>(SendMessageW(g_app->hwnd_alpha_cutoff, TBM_GETPOS, 0, 0)) / 100.0f);
+            update_cutoff_state();
             InvalidateRect(g_app->hwnd_model, nullptr, FALSE);
             return 0;
         }
@@ -1234,7 +1349,7 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) 
         else on_gltf_export_done(hwnd);
         return 0;
     case WM_APP_VRCHAT_MODEL_DONE:
-        on_vrchat_model_done(hwnd, lparam);
+        on_vrchat_model_done(hwnd, wparam != 0, lparam);
         return 0;
     case WM_APP_SKYBOX_EXPORT_DONE:
         on_skybox_export_done(hwnd, lparam);
@@ -1260,11 +1375,25 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) 
     case WM_APP_ASSET_AGES_DONE:
         on_asset_ages_done(wparam, lparam);
         return 0;
+    case WM_APP_VIDEO_SUBS_DONE:
+        on_video_subtitles_done(lparam);
+        return 0;
+    case WM_APP_MAP_NAMES_DONE:
+        on_map_names_done();
+        {   // A name search on show finds the maps now.
+            wchar_t text[256] = L"";
+            GetWindowTextW(g_app->hwnd_search_edit, text, 256);
+            if (is_name_query(text)) apply_filters();
+        }
+        [[fallthrough]];
     case WM_APP_CONTENT_NAMES_DONE:
         on_content_names_for_guesses();
         castlemist::mft::redraw_visible_rows(g_app->hwnd_list);  // the main list's Name column
         refresh_content_names();
         request_entry_info_refresh();  // once per burst of batches, not per batch
+        return 0;
+    case WM_APP_STRUCT_READ:
+        apply_struct_read(std::unique_ptr<StructRead>(reinterpret_cast<StructRead*>(lparam)));
         return 0;
     case WM_APP_EXTRACT_DONE: {
         std::unique_ptr<ExtractResult> result(reinterpret_cast<ExtractResult*>(lparam));
@@ -1334,6 +1463,12 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) 
         case ID_TOOLS_NPC_CATALOGUE:
             open_npc_catalogue(hwnd);
             return 0;
+        case ID_TOOLS_ARMOR_SETS:
+            open_armor_sets(hwnd);
+            return 0;
+        case ID_TOOLS_CHARACTER_EDITOR:
+            open_character_editor(hwnd);
+            return 0;
         case ID_TOOLS_DECODE_TOKEN:
             open_token_decoder(hwnd);
             return 0;
@@ -1393,6 +1528,15 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) 
             return 0;
         case ID_FILE_EXPORT_SKYBOX_MAP:
             do_export_skybox_map(hwnd);
+            return 0;
+        case ID_FILE_EXPORT_MAP_SOUNDS:
+            set_map_export_sounds(!map_export_sounds());
+            if (g_file_menu)
+                CheckMenuItem(g_file_menu, ID_FILE_EXPORT_MAP_SOUNDS,
+                              MF_BYCOMMAND | (map_export_sounds() ? MF_CHECKED : MF_UNCHECKED));
+            SetWindowTextW(g_app->hwnd_status_label,
+                           map_export_sounds() ? L"Map exports now include prop and weather sounds."
+                                               : L"Map exports now leave prop and weather sounds out.");
             return 0;
         case ID_FILE_EXPORT_UNITY:
             do_export_unity(hwnd);
@@ -1472,10 +1616,20 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) 
         case ID_COLOR_BY:
             if (HIWORD(wparam) == CBN_SELCHANGE) {
                 const int pick = static_cast<int>(SendMessageW(g_app->hwnd_color_by, CB_GETCURSEL, 0, 0));
-                if (pick >= 0 && pick <= static_cast<int>(castlemist::render::ColorBy::UvIsland))
+                if (pick >= 0 && pick < castlemist::render::kColorByCount)
                     castlemist::render::set_color_by(static_cast<castlemist::render::ColorBy>(pick));
                 InvalidateRect(g_app->hwnd_model, nullptr, FALSE);
             }
+            return 0;
+        case ID_RIG_RESET:
+            SendMessageW(g_app->hwnd_rig_turn, TBM_SETPOS, TRUE, 180);
+            SendMessageW(g_app->hwnd_rig_height, TBM_SETPOS, TRUE, 90);
+            apply_rig_turn();
+            return 0;
+        case ID_ALPHA_CUTOFF_RESET:
+            castlemist::render::set_alpha_cutoff(-1.0f);
+            update_cutoff_state();
+            InvalidateRect(g_app->hwnd_model, nullptr, FALSE);
             return 0;
         case ID_LOD_SIDE_BY_SIDE: {
             const bool on = SendMessageW(g_app->hwnd_lod_side, BM_GETCHECK, 0, 0) == BST_CHECKED;
@@ -1696,12 +1850,7 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) 
             castlemist::vid::set_muted(SendMessageW(g_app->hwnd_video_mute, BM_GETCHECK, 0, 0) == BST_CHECKED);
             return 0;
         case ID_VIDEO_SUBS:
-            g_app->video_subs_on = SendMessageW(g_app->hwnd_video_subs, BM_GETCHECK, 0, 0) == BST_CHECKED;
-            // First time it's switched on for this movie, go find the script.
-            if (g_app->video_subs_on && !g_app->video_subs_searched && g_app->has_loaded_entry) {
-                search_video_subtitles(g_app->current_mft_index);
-            }
-            g_app->video_sub_shown = -1; // force the overlay to re-evaluate
+            g_app->video_subs.want(SendMessageW(g_app->hwnd_video_subs, BM_GETCHECK, 0, 0) == BST_CHECKED);
             update_video_ui(false);
             return 0;
         case ID_VIDEO_CLIP:
@@ -1758,18 +1907,22 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) 
         case ID_LIGHT_FOLLOW: {
             bool on = SendMessageW(g_app->hwnd_light_follow, BM_GETCHECK, 0, 0) == BST_CHECKED;
             castlemist::render::set_light_follow(on);
+            update_light_state();
             InvalidateRect(g_app->hwnd_model, nullptr, FALSE);
             return 0;
         }
         case ID_LIGHT_GW2RIG: {
             bool on = SendMessageW(g_app->hwnd_light_gw2rig, BM_GETCHECK, 0, 0) == BST_CHECKED;
             castlemist::render::set_preview_rig(on);
+            update_light_state();
             InvalidateRect(g_app->hwnd_model, nullptr, FALSE);
             return 0;
         }
         case ID_EFFECTS_TOGGLE: {
             bool on = SendMessageW(g_app->hwnd_effects_toggle, BM_GETCHECK, 0, 0) == BST_CHECKED;
             castlemist::render::set_show_effects(on);
+            castlemist::gw2bgfxview::set_show_effects(on);
+            if (g_app->hwnd_model_bgfx) InvalidateRect(g_app->hwnd_model_bgfx, nullptr, FALSE);
             // Start/stop the repaint timer so idle effects keep (or stop) animating.
             sync_anim_timer();
             InvalidateRect(g_app->hwnd_model, nullptr, FALSE);
@@ -1794,27 +1947,17 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) 
             request_data_status_refresh();
             return 0;
         }
-        if (wparam == TIMER_ANIM &&
-            (castlemist::render::is_playing() || castlemist::render::cloth_enabled() ||
-             castlemist::render::has_scrolling_materials() ||
-             (castlemist::render::has_effects() && castlemist::render::show_effects()))) {
-            InvalidateRect(g_app->hwnd_model, nullptr, FALSE);
-        }
-        // The scrub bar follows playback on whichever surface is shown.
-        if (wparam == TIMER_ANIM && (castlemist::render::is_playing() || castlemist::gw2bgfxview::is_playing()))
-            update_anim_seek_ui(false);
-        // The two surfaces are alternate modes on the same pane and only the
-        // visible one is repainted, so the bgfx view needs its own tick: it
-        // advances anim_time from the frame clock inside render(), and without a
-        // repaint that clock never runs and playback silently stalls.
-        //
-        // Gated on is_animating(), not is_playing(): this surface paints on the
-        // UI thread, so a repaint that cannot change the picture -- Play left on
-        // with the bind pose selected, or a model with clips but no rig -- still
-        // burns a frame and makes dragging and list selection feel unresponsive.
-        if (wparam == TIMER_ANIM && g_app->bgfx_view_active && g_app->hwnd_model_bgfx != nullptr &&
-            castlemist::gw2bgfxview::is_animating()) {
-            InvalidateRect(g_app->hwnd_model_bgfx, nullptr, FALSE);
+        // The two surfaces are alternate modes on the same pane, and each advances its clip
+        // from its own clock while it paints: the one on screen is repainted, and only while
+        // the next frame can differ. A repaint that cannot change the picture -- Play left on
+        // with the bind pose or a still clip, effects that are over or paused -- burns a frame
+        // on the UI thread and makes dragging and list selection feel unresponsive.
+        if (wparam == TIMER_ANIM) {
+            const HWND surface = g_app->bgfx_view_active ? g_app->hwnd_model_bgfx : g_app->hwnd_model;
+            if (surface != nullptr && view_moves_by_itself()) InvalidateRect(surface, nullptr, FALSE);
+            else sync_anim_timer();
+            // The scrub bar follows playback on whichever surface is shown.
+            if (castlemist::render::is_playing() || castlemist::gw2bgfxview::is_playing()) update_anim_seek_ui(false);
         }
         if (wparam == TIMER_AUDIO) {
             update_audio_seek_ui(false);
@@ -1861,6 +2004,7 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) 
         return 0;
     case WM_DESTROY:
         finish_index_worker_on_shutdown();
+        shell::set_model_sounds(false);   // joins its worker; off, so no late paint starts another
         // The Map window is not owned by this one, so it is not destroyed
         // with it: close it first, so its worker generation is bumped (and its
         // threads start stopping) before the message loop exits.
@@ -1869,7 +2013,8 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) 
         close_particle_browser();
         KillTimer(hwnd, TIMER_ANIM);
         KillTimer(hwnd, TIMER_AUDIO);
-        KillTimer(hwnd, TIMER_VIDEO);
+        stop_video();  // also drops the subtitle search
+        drain_posted<VideoSubtitlesResult>(hwnd, WM_APP_VIDEO_SUBS_DONE);
         castlemist::vid::shutdown();
         castlemist::snd::shutdown();
         castlemist::gfx::shutdown();
@@ -1881,6 +2026,7 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) 
         // The release-dating job reads the index and posts here: cancel it, wait briefly,
         // and free a result still queued (one still in a step is joined after the loop).
         stop_asset_ages();
+        stop_struct_reads();
         {
             // Embedded in the browser shell, the shell's loop is the one to end: it does,
             // then runs the same tail as the classic loop (shell_bridge.h, shutdown_core).

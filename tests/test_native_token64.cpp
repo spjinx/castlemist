@@ -3,8 +3,8 @@
 ///        detokenizeName64 (the cut-off key that texture roles, the sound and effect
 ///        exports and the glTF node names keep; GV3 item 3).
 ///
-/// The raw tokens are the mesh name census examples (read from the retail archive
-/// on 2026-12-15; the dat suite finds the mesh names
+/// The raw tokens are the examples of a token census,
+/// read from the retail archive on 2026-12-15; the dat suite finds the mesh names
 /// in their models again) and rustbrowser's own decoder tests (EXT1 §4.2). Data-free.
 
 #include "test_framework.h"
@@ -13,6 +13,7 @@
 
 #include <cstdint>
 #include <string>
+#include <vector>
 
 using castlemist::model::detokenizeName64;
 using castlemist::model::labelName64;
@@ -128,4 +129,44 @@ CM_TEST(token64, cut_off_key_is_the_label_up_to_its_first_space) {
         CHECK_EQ(detokenizeName64(t), cut_form(label));
         CHECK(label.empty() || label.back() != ' ');
     }
+}
+
+// A rigid detail with a null binding takes the bone of the piece it sits on (17582's food on its
+// tray), and only then: every other case keeps the stored token.
+CM_TEST(token64, null_binding_of_a_rigid_detail_takes_its_parents_bone) {
+    using castlemist::model::bindingToken;
+    using castlemist::model::Mesh;
+    const uint64_t tray = tokenizeBoneName("Tray");
+    const auto make = [](uint64_t name, uint64_t bone, float half) {
+        Mesh m;
+        m.meshToken = name;
+        m.boneBindings = {bone};
+        m.materialIndex = 3;
+        for (int k = 0; k < 3; ++k) m.minB[k] = -half, m.maxB[k] = half;
+        return m;
+    };
+    const Mesh parent = make(tray, tray, 10), food = make(tokenizeBoneName("TraySnack"), 0, 5);
+    const auto bone = [](const Mesh& m, std::vector<Mesh> rest) {
+        rest.push_back(m);
+        return bindingToken(m, 0, rest);
+    };
+    CHECK_EQ(bone(food, {parent}), tray);
+    CHECK_EQ(bone(food, {}), uint64_t(0));
+    CHECK_EQ(bone(parent, {food}), tray);   // a stored binding stays
+
+    const auto detail = [&](auto change) { Mesh m = food; change(m); return bone(m, {parent}); };
+    CHECK_EQ(detail([](Mesh& m) { m.maxB[1] = 11; }), uint64_t(0));          // reaches outside
+    CHECK_EQ(detail([](Mesh& m) { m.materialIndex = 4; }), uint64_t(0));
+    CHECK_EQ(detail([](Mesh& m) { m.fvf = 0x6; }), uint64_t(0));             // skinned
+    CHECK_EQ(detail([](Mesh& m) { m.meshToken = tokenizeBoneName("Snack"); }), uint64_t(0));
+    CHECK_EQ(detail([](Mesh& m) { m.meshToken = 0; }), uint64_t(0));
+    CHECK_EQ(detail([](Mesh& m) { m.boneBindings = {0, 0}; }), uint64_t(0));
+    const auto holder = [&](auto change) { Mesh m = parent; change(m); return bone(food, {m}); };
+    CHECK_EQ(holder([](Mesh& m) { m.flags = 0x4; }), uint64_t(0));           // a LOD stand-in
+    CHECK_EQ(holder([](Mesh& m) { m.fvf = 0x6; }), uint64_t(0));
+    CHECK_EQ(holder([](Mesh& m) { m.boneBindings = {tokenizeBoneName("Hand")}; }), uint64_t(0));
+
+    // Two pieces that both fit but name different bones: null, as stored.
+    const uint64_t shorter = tokenizeBoneName("Tra");
+    CHECK_EQ(bone(food, {parent, make(shorter, shorter, 10)}), uint64_t(0));
 }

@@ -295,6 +295,20 @@ CM_TEST(atlas, blit_over_layers_by_alpha_and_adds_coverage) {
     CHECK_EQ(int(px(3, 0)[3]), 255);  // with its coverage (a hair strand stays visible)
 }
 
+// Armor over the skin it hides: its alpha is a cut-out (128 = solid, no shine), so no skin shows through it.
+CM_TEST(atlas, blit_cutout_leaves_only_what_is_clear) {
+    ImageRgba atlas{1024, 1024, std::vector<uint8_t>(1024 * 1024 * 4, 200)};
+    const ImageRgba coat{4, 1, {30, 5, 10, 0,  30, 5, 10, 60,  30, 5, 10, 128,  30, 5, 10, 230}};
+    blit(atlas, coat, {{BlitRect{0, 0, 4, 1}}, 0, 0}, 1.0f, BlitMode::Cutout);
+    const uint8_t* p = atlas.px.data();
+    CHECK_EQ(int(p[0]), 200);   // clear: the skin
+    CHECK_EQ(int(p[4]), 200);
+    CHECK_EQ(int(p[8]), 30);    // solid: the coat alone, with its own alpha
+    CHECK_EQ(int(p[11]), 128);
+    CHECK_EQ(int(p[12]), 30);
+    CHECK_EQ(int(p[15]), 230);
+}
+
 namespace {
 /// ArmorLight as the dat has it (2026-11-02): rectIndex holds each slot's first rect, then the count.
 BlitRectSet armor_light() {
@@ -340,11 +354,17 @@ CM_TEST(atlas, piece_regions_anchor_at_every_named_slot) {
     CHECK_EQ(g.paint.ax, 256u);
     CHECK_EQ(g.paint.ay, 256u);
     CHECK_EQ(g.paint.rects.size(), size_t{3});   // slots 4, 5
-    CHECK_EQ(g.over.rects.size(), size_t{1});    // the hands skin it hides
+    CHECK_EQ(g.skin.rects.size(), size_t{1});    // the hands show the character's own skin
+    CHECK(g.over.rects.empty());
     // Boots carnieacib: type 8 (slots 2, 3).
     PieceRegions b = piece_regions(s, 8, 0x1000, 0x1000, {}, 512, 1024, 1.0f);
     CHECK_EQ(b.paint.ax, 512u);
     CHECK_EQ(b.paint.ay, 0u);
+    // Without an overlap mesh its slot is not the piece's (gloves guildlig, Asura): the texture starts at slot 4.
+    PieceRegions lone = piece_regions(s, 10, 0, 0, {}, 512, 640, 1.0f, false);
+    CHECK_EQ(lone.paint.ax, 384u);
+    CHECK_EQ(lone.paint.ay, 384u);
+    CHECK_EQ(lone.paint.rects.size(), size_t{1});
 }
 
 // The Mad Prince's coat (hideFlags 31038: slots 1-5 and 8, the four body skins) paints the leggings, boots,
@@ -354,11 +374,11 @@ CM_TEST(atlas, hide_flags_hand_slots_to_the_coat) {
     PieceRegions c = piece_regions(s, 9, 31038, 0x800, {}, 1024, 1024, 1.0f);
     CHECK_EQ(c.paint.ax, 0u);
     CHECK_EQ(c.paint.ay, 0u);
-    // slot 0 (2) + 1 (2) + 2 (1) + 3 (1) + 4 (1) + 5 (2) + 8 (1); the skin it hides goes over the skin by its
-    // alpha -- chest, feet, hands, legs (2): clear over the chest, it keeps his neck.
+    // slot 0 (2) + 1 (2) + 2 (1) + 3 (1) + 4 (1) + 5 (2) + 8 (1); the chest skinFlags name keeps his own skin,
+    // his neck, but for the cut mask; the feet, hands and legs (2) it only hides take its paint by the alpha.
     CHECK_EQ(c.paint.rects.size(), size_t{10});
-    CHECK_EQ(c.over.rects.size(), size_t{5});
-    CHECK(c.skin.rects.empty());   // skinFlags' chest is hidden too: over the skin, not through the cut mask
+    CHECK_EQ(c.over.rects.size(), size_t{4});
+    CHECK_EQ(c.skin.rects.size(), size_t{1});
     PieceRegions g = piece_regions(s, 10, 0x2000, 0x2000, {4, 5, 14}, 1024, 1024, 1.0f);
     CHECK(g.paint.rects.empty());
     CHECK(g.skin.rects.empty());
@@ -371,8 +391,27 @@ CM_TEST(atlas, piece_regions_are_empty_when_the_texture_does_not_reach) {
     PieceRegions h = piece_regions(s, 13, 0, kSkinFlagFace, {}, 64, 64, 2.0f);
     CHECK(h.paint.rects.empty());
     CHECK(h.skin.rects.empty());
+    // 2026-12-21: leggings naming the chest and legs skin (hide 0x4000, skin 0x4800) with a 512x1024 texture at
+    // 1x do not reach, whatever other pieces take: they go by their UVs (drop_lost_slots).
+    for (const std::vector<size_t>& lost : {std::vector<size_t>{}, {kFeetSkinSlot}, {kChestSkinSlot}, {kLegsSkinSlot}}) {
+        PieceRegions l = piece_regions(s, 12, 0x4000, 0x4800, lost, 512, 1024, 1.0f);
+        CHECK(!l.placed);
+        CHECK(l.paint.rects.empty() && l.skin.rects.empty() && l.over.rects.empty());
+    }
+    // Placed with every slot lost is still placed: it paints nothing.
+    PieceRegions all = piece_regions(s, 13, 0, 0, {kAquaticHelmSlot}, 512, 512, 2.0f);
+    CHECK(all.placed);
+    CHECK(all.paint.rects.empty());
     CHECK(piece_regions(BlitRectSet{}, 9, 0, 0, {}, 512, 512, 2.0f).paint.rects.empty());
     CHECK(piece_regions(s, 5, 0, 0, {}, 512, 512, 2.0f).paint.rects.empty());   // not armour
+}
+
+CM_TEST(atlas, lone_boots_and_gloves_do_not_own_the_overlap_slot) {
+    CHECK_EQ(armor_slots(8).size(), size_t{2});
+    CHECK_EQ(armor_slots(10).size(), size_t{2});
+    CHECK(armor_slots(8, false) == std::vector<size_t>{3});
+    CHECK(armor_slots(10, false) == std::vector<size_t>{4});
+    CHECK(armor_slots(9, false) == armor_slots(9));
 }
 
 CM_TEST(atlas, flag_bits_name_slots) {
@@ -382,6 +421,72 @@ CM_TEST(atlas, flag_bits_name_slots) {
     CHECK_EQ(flag_slot(14), size_t{15});   // legs skin
     CHECK_EQ(flag_slot(16), size_t{11});   // ears
     CHECK_EQ(flag_slot(15), kNoSlot);
+}
+
+// The named slots (docs/research/gw2-armor-atlas.md) are the rectIndex groups the code has always used: the
+// piece types own them, the flag bits name them, and each slot has a display name.
+CM_TEST(atlas, named_slots_match_types_and_flag_bits) {
+    CHECK(armor_slots(9) == std::vector<size_t>{kCoatSlot});
+    CHECK(armor_slots(12) == std::vector<size_t>{kLeggingsSlot});
+    CHECK(armor_slots(8) == (std::vector<size_t>{kBootsOverlapSlot, kBootsSlot}));
+    CHECK(armor_slots(10) == (std::vector<size_t>{kGlovesSlot, kGlovesOverlapSlot}));
+    CHECK(armor_slots(11) == std::vector<size_t>{kHelmSlot});
+    CHECK(armor_slots(13) == std::vector<size_t>{kAquaticHelmSlot});
+    CHECK(armor_slots(14) == std::vector<size_t>{kShouldersSlot});
+    CHECK(armor_slots(7).empty());
+    for (int bit = 0; bit <= 10; ++bit) CHECK_EQ(flag_slot(bit), static_cast<size_t>(bit));
+    CHECK_EQ(flag_slot(10), kHairSlot);
+    CHECK_EQ(flag_slot(11), kChestSkinSlot);
+    CHECK_EQ(flag_slot(12), kFeetSkinSlot);
+    CHECK_EQ(flag_slot(13), kHandsSkinSlot);
+    CHECK_EQ(flag_slot(14), kLegsSkinSlot);
+    CHECK_EQ(flag_slot(16), kBeardSlot);
+    CHECK_EQ(flag_slot(17), kNoSlot);
+    for (size_t s = 0; s < kSlotCount; ++s) {
+        CHECK(atlas_slot_name(s) != nullptr);
+        const bool skin = s == kFaceSlot || s == kBeardSlot || s >= kChestSkinSlot;
+        CHECK_EQ(is_skin_slot(s), skin);
+    }
+    // Every slot's name, in slot order (gw2-armor-atlas.md, "The 16 slots").
+    const char* const names[kSlotCount] = {"coat",       "leggings",   "boot overlap", "boots",
+                                           "gloves",     "glove overlap", "helm",      "aquatic helm",
+                                           "shoulders",  "face",       "hair",         "ears/beard",
+                                           "chest skin", "feet skin",  "hands skin",   "legs skin"};
+    for (size_t s = 0; s < kSlotCount; ++s) CHECK_EQ(std::string(atlas_slot_name(s)), std::string(names[s]));
+    CHECK_EQ(std::string(atlas_slot_name(kBootsOverlapSlot)), std::string("boot overlap"));
+    CHECK_EQ(std::string(atlas_slot_name(kGlovesOverlapSlot)), std::string("glove overlap"));
+    CHECK_EQ(std::string(atlas_slot_name(kBeardSlot)), std::string("ears/beard"));
+    CHECK_EQ(std::string(atlas_slot_name(kLegsSkinSlot)), std::string("legs skin"));
+    CHECK(atlas_slot_name(kSlotCount) == nullptr);
+    // ArmorLight has exactly kSlotCount slots: rectIndex is one entry longer.
+    CHECK_EQ(armor_light().rect_index.size(), kSlotCount + 1);
+    CHECK(!slot_rects(armor_light(), kLegsSkinSlot).empty());
+    CHECK(slot_rects(armor_light(), kSlotCount).empty());
+}
+
+// A UV-placed piece keeps its anchor and what other pieces left it: gloves whose cuff slot a coat takes keep
+// the hands; with both slots taken they are hidden and paint nothing, wherever their UVs are.
+CM_TEST(atlas, lost_slots_leave_a_uv_placed_region) {
+    const BlitRectSet s = armor_light();
+    const std::vector<BlitRect> hand = slot_rects(s, kGlovesSlot), cuff = slot_rects(s, kGlovesOverlapSlot);
+    AtlasRegion both{cuff, 256, 256};
+    both.rects.insert(both.rects.end(), hand.begin(), hand.end());
+    AtlasRegion r = both;
+    drop_lost_slots(r, s, 10, {kFeetSkinSlot});
+    CHECK_EQ(r.rects.size(), both.rects.size());
+    drop_lost_slots(r, s, 10, {kGlovesOverlapSlot, kChestSkinSlot});
+    CHECK_EQ(r.rects.size(), hand.size());
+    CHECK_EQ(r.rects.at(0).x0, hand.at(0).x0);
+    CHECK_EQ(r.ax, 256u);  // laid out as before
+    CHECK_EQ(r.ay, 256u);
+    r = both;
+    r.rects.push_back(slot_rects(s, kFaceSlot).at(0));
+    drop_lost_slots(r, s, 10, {kGlovesSlot, kGlovesOverlapSlot});
+    CHECK(r.rects.empty());
+    // Helm and hair share a rect: the hair slot taken does not take the helm's.
+    AtlasRegion helm{slot_rects(s, kHelmSlot), 0, 0};
+    drop_lost_slots(helm, s, 11, {kHairSlot});
+    CHECK_EQ(helm.rects.size(), size_t{1});
 }
 
 CM_TEST(atlas, mask_alpha_takes_the_masks_red) {
@@ -481,4 +586,55 @@ CM_TEST(atlas, placement_ignores_meshes_on_their_own_texture) {
                                               castlemist::ripper::detail::uv_coverage(face, 1024, 1024, false, true));
     CHECK_EQ(atlas_only.ax, 512u);
     CHECK_EQ(atlas_only.ay, 512u);
+}
+
+// The male charr's loincloth: a few of its UVs sit in a rect left of its own, whose corner put the texture 256 px
+// beside the mesh. The corner of the other rects fits it.
+CM_TEST(atlas, a_stray_rect_does_not_move_the_texture_off_its_mesh) {
+    ModelPreview cloth;
+    cloth.materials.resize(1);
+    cloth.meshes.push_back(uv_quad(0.64f, 0.02f, 0.98f, 0.23f, 0));    // its own rect
+    cloth.meshes.push_back(uv_quad(0.45f, 0.52f, 0.47f, 0.54f, 0));    // the strays
+    const ImageRgba tex{384, 1024, std::vector<uint8_t>(size_t{384} * 1024 * 4, 200)};
+    AtlasRegion region{{{640, 0, 1024, 256}, {384, 512, 768, 768}}, 384, 0};
+    castlemist::ripper::detail::place_texture(region, tex, 1.0f,
+                                              castlemist::ripper::detail::uv_coverage(cloth, 1024, 1024, false));
+    CHECK_EQ(region.ax, 640u);
+    CHECK_EQ(region.ay, 0u);
+}
+
+// Holographic parts: a white texture of their own and one swatch point in the
+// character atlas, no mask. Undyed they came out pure white in the Full view.
+CM_TEST(atlas, a_trim_with_one_dye_dot_takes_the_colour_of_its_swatch) {
+    ModelTextureCPU atlas, white;
+    atlas.width = atlas.height = 8;
+    atlas.rgba.assign(8 * 8 * 4, 255);
+    for (int y = 4; y < 8; ++y)
+        for (int x = 4; x < 8; ++x) {
+            uint8_t* p = &atlas.rgba[static_cast<size_t>(y * 8 + x) * 4];
+            p[0] = 120, p[1] = 0, p[2] = 0;
+        }
+    white.width = white.height = 1;
+    white.rgba = {255, 255, 255, 77};
+    ModelPreview m;
+    m.textures.push_back(white);
+    ModelMaterialCPU mat;
+    mat.diffuseTex = 0;
+    mat.namedConstantVectors.push_back({"dyedot", {0.75f, 0.75f, 0.0f, 0.0f}});
+    // Many materials have one dot and no mask, each with a shader of its own: left as authored.
+    mat.materialFile = 1171330;
+    CHECK(!castlemist::ripper::detail::bake_dyedot(m, mat, atlas));
+    CHECK_EQ(mat.diffuseTex, 0);
+    CHECK_EQ(m.textures.size(), size_t{1});
+    mat.materialFile = 1709900;   // the holographic one
+    CHECK(castlemist::ripper::detail::bake_dyedot(m, mat, atlas));
+    CHECK_EQ(mat.diffuseTex, 1);
+    CHECK_EQ(int(m.textures[1].rgba[0]), 255);
+    CHECK_EQ(int(m.textures[1].rgba[1]), 0);
+    CHECK_EQ(int(m.textures[1].rgba[3]), 77);
+    CHECK_EQ(int(m.textures[0].rgba[1]), 255);  // Shader mode still samples the authored one
+
+    // Two dots and no mask: nothing says which goes where.
+    mat.namedConstantVectors.push_back({"dyedotb", {0.1f, 0.1f, 0.0f, 0.0f}});
+    CHECK(!castlemist::ripper::detail::bake_dyedot(m, mat, atlas));
 }

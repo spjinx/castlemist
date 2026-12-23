@@ -334,17 +334,25 @@ int mapwin_start_shader_models(HWND wnd, uint64_t gen, std::shared_ptr<Gw2Dat> d
                                     keep.texTransforms = mat.texTransforms;
                                     slim->materials.push_back(std::move(keep));
                                 }
-                                for (const GameMaterial& gm : slim->gameMaterials)
+                                for (const GameMaterial& gm : slim->gameMaterials) {
+                                    const auto src = std::find_if(m->materials.begin(), m->materials.end(),
+                                                                  [&](const ModelMaterialCPU& x) { return x.index == gm.index; });
+                                    const castlemist::world::BlitSlots none;
+                                    const castlemist::world::BlitSlots& slots =
+                                        src == m->materials.end() ? none : src->blitSlots;
                                     for (const GameSamplerCPU& smp : gm.samplers) {
                                         if (smp.global != 0 || smp.gameTex < 0 ||
                                             static_cast<size_t>(smp.gameTex) >= slim->textures.size())
                                             continue;
-                                        const uint32_t id = slim->textures[static_cast<size_t>(smp.gameTex)].fileId;
-                                        if (!claims || !claims->claim(id)) continue;
-                                        auto t = decode_for_cache(*dat, id);
-                                        texBytes += t->bytes();
-                                        batch->textures.push_back(std::move(t));
+                                        const uint32_t own = slim->textures[static_cast<size_t>(smp.gameTex)].fileId;
+                                        for (uint32_t id : queue->files_of(mi, slots, own)) {
+                                            if (!claims || !claims->claim(id)) continue;
+                                            auto t = decode_for_cache(*dat, id);
+                                            texBytes += t->bytes();
+                                            batch->textures.push_back(std::move(t));
+                                        }
                                     }
+                                }
                                 out.game = std::move(slim);
                             }
                         } catch (...) {
@@ -389,8 +397,10 @@ int mapwin_start_models(HWND wnd, uint64_t gen, std::shared_ptr<Gw2Dat> dat, std
     // Workers hold the shared_ptrs, so the dat and the queue (and its scene)
     // outlive the window while any of them still runs.
     const int workers = mapwin_pool_size(std::thread::hardware_concurrency());
+    // Each material file's blend state, read once for the whole map.
+    const auto blendWords = std::make_shared<MaterialBlendWords>();
     for (int w = 0; w < workers; ++w) {
-        std::thread([wnd, gen, dat, queue, claims]() {
+        std::thread([wnd, gen, dat, queue, claims, blendWords]() {
             MapWinLiveThread live;
             try {
                 const castlemist::world::WorldScene& scene = *queue->scene;
@@ -408,9 +418,10 @@ int mapwin_start_models(HWND wnd, uint64_t gen, std::shared_ptr<Gw2Dat> dat, std
                         try {
                             // Geometry and header-only textures: the texture
                             // cache decodes each one once, capped, later.
-                            std::shared_ptr<ModelPreview> m = load_model_by_fileid(
-                                *dat, scene.models[mi].fileId,
-                                ModelLoadOptions{/*wantGame=*/false, /*decodeTextures=*/false});
+                            ModelLoadOptions opts{/*wantGame=*/false, /*decodeTextures=*/false};
+                            opts.blendWords = blendWords.get();
+                            std::shared_ptr<ModelPreview> m =
+                                load_model_by_fileid(*dat, scene.models[mi].fileId, opts);
                             if (m) {
                                 // Skinning only for a model some instance animates
                                 // with a clip it really has; the others drop their
@@ -440,11 +451,13 @@ int mapwin_start_models(HWND wnd, uint64_t gen, std::shared_ptr<Gw2Dat> dat, std
                                     if (mat.diffuseTex < 0 || mat.diffuseUv > 1 ||
                                         static_cast<size_t>(mat.diffuseTex) >= m->textures.size())
                                         continue;
-                                    const uint32_t id = m->textures[static_cast<size_t>(mat.diffuseTex)].fileId;
-                                    if (!claims || !claims->claim(id)) continue;
-                                    auto t = decode_for_cache(*dat, id);
-                                    texBytes += t->bytes();
-                                    batch->textures.push_back(std::move(t));
+                                    const uint32_t own = m->textures[static_cast<size_t>(mat.diffuseTex)].fileId;
+                                    for (uint32_t id : queue->files_of(mi, mat.blitSlots, own)) {
+                                        if (!claims || !claims->claim(id)) continue;
+                                        auto t = decode_for_cache(*dat, id);
+                                        texBytes += t->bytes();
+                                        batch->textures.push_back(std::move(t));
+                                    }
                                 }
                                 out.preview = std::move(m);
                                 out.prep = std::move(prep);

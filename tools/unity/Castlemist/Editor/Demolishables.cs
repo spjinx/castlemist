@@ -360,6 +360,31 @@ namespace Castlemist
                          "facilitators and GMs can click a demolishable prop");
         }
 
+        /// True when UdonSharp has compiled the program of Castlemist runtime script @p script. On the first import
+        /// the program assets are new and not compiled: copying a behaviour to Udon then throws "outdated script
+        /// version". True as well when the SDK's version numbers cannot be read (the copy then decides).
+        internal static bool ProgramCompiled(string script)
+        {
+            Type progT = SceneSetup.FindType("UdonSharp.UdonSharpProgramAsset");
+            if (progT == null) return false;
+            string guid = AssetDatabase.FindAssets(script + " t:MonoScript")
+                .FirstOrDefault(g => System.IO.Path.GetFileNameWithoutExtension(AssetDatabase.GUIDToAssetPath(g)) == script);
+            if (guid == null) return false;
+            string cs = AssetDatabase.GUIDToAssetPath(guid);
+            UnityEngine.Object prog = AssetDatabase.LoadAssetAtPath(cs.Substring(0, cs.Length - 3) + ".asset", progT);
+            if (prog == null) return false;
+            Type versions = SceneSetup.FindType("UdonSharp.UdonSharpProgramVersion");
+            const BindingFlags any = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance;
+            object now = versions != null && versions.IsEnum && Enum.IsDefined(versions, "CurrentVersion") ? Enum.Parse(versions, "CurrentVersion") : null;
+            foreach (string name in new[] { "ScriptVersion", "CompiledVersion" })
+            {
+                PropertyInfo p = progT.GetProperty(name, any);
+                object v = p != null ? p.GetValue(prog) : null;
+                if (now != null && v != null && Convert.ToInt64(v) < Convert.ToInt64(now)) return false;
+            }
+            return true;
+        }
+
         /// The UdonSharp assembly definition asset of Castlemist.Runtime and a program asset per
         /// runtime script, made when missing. False without UdonSharp (warned).
         public static bool EnsurePrograms(List<string> warnings)
@@ -387,7 +412,7 @@ namespace Castlemist
             }
             foreach (string script in new[] { "GW2Demolishable", "GW2StartAsPlayer", "GW2SoundPlayer", "GW2ProximityDoor", "GW2DayNight", "GW2MapLayer", "GW2Waypoints", "GW2Streamer", "GW2CellSwitcher", "GW2Festival",
                                                   "GW2GroupLink", "GW2ViewDistance", "GW2MenuTabs", "GW2MenuHint", "GW2DayNightSlider", "GW2Dialogue", "GW2HauntedDoor", "GW2HauntedDoors", "GW2MusicPlayer", "GW2GatherNode", "GW2CarvingPumpkin", "GW2DoorHandle", "GW2FloatingPlatform", "PlatformLink",
-                                                  "GW2Performance", "GW2GrassQuality", "GW2EffectBudget", "GW2PlayerTracker", "GW2PortalDoor", "GW2Banter", "GW2NpcSwap", "GW2Ambience", "GW2ZoneTravel", "GW2ZonePortal", "GW2ClockTower", "GW2RaceCourse", "GW2Chest", "GW2EventAtmosphere", "GW2Flicker", "GW2MapBrowser", "GW2GMEvents", "GW2ZoneAccess", "GW2AreaSwitch", "GW2Underwater", "GW2ShadowDistance", "GW2LightFlicker" })
+                                                  "GW2Performance", "GW2GrassQuality", "GW2EffectBudget", "GW2PlayerTracker", "GW2PortalDoor", "GW2Banter", "GW2NpcSwap", "GW2Ambience", "GW2ZoneTravel", "GW2ZonePortal", "GW2ClockTower", "GW2RaceCourse", "GW2Chest", "GW2EventAtmosphere", "GW2Flicker", "GW2MapBrowser", "GW2GMEvents", "GW2ZoneAccess", "GW2AreaSwitch", "GW2Underwater", "GW2ShadowDistance", "GW2LightFlicker", "GW2MapSounds" })
             {
                 // v0.6.1: no program asset for a script whose class is not compiled here; UdonSharp would stop on it
                 // ("program asset referencing it must have an UdonSharpBehaviour definition").

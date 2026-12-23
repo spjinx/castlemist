@@ -25,6 +25,8 @@
 #include "detail/app_state.h"
 #include "castlemist/media/audio_player.h"
 
+#include <iterator>
+#include <cstdio>
 #include <commctrl.h>
 #include <windows.h>
 
@@ -33,12 +35,13 @@
 #include <filesystem>
 #include <fstream>
 #include <functional>
-#include <regex>
-#include <sstream>
+#include <iterator>
 #include <map>
 #include <memory>
 #include <optional>
+#include <regex>
 #include <set>
+#include <sstream>
 #include <string>
 #include <vector>
 
@@ -213,6 +216,23 @@ CM_TEST(shell_catalog, meshes_inherit_animation_only_from_an_animation_sets_rig)
     CHECK(c->kind_of_row(7) == K::MeshMaterials);
 }
 
+CM_TEST(shell_catalog, models_on_one_skeleton_are_found_by_its_file) {
+    auto model = [](uint32_t base, const char* parts, uint32_t rig) {
+        auto e = fact_row(base, "packfile", "MODL", parts);
+        e.rig_file_id = rig;
+        return e;
+    };
+    const auto c = shell::build_catalog({model(9, "gxm", 101), model(2, "ax", 101), model(3, "gxm", 303), model(5, "gxm", 102),
+                                         model(4, "gxm", 101), model(7, "gs", 0)}, {}, true);
+    using V = std::vector<uint32_t>;
+    // Meshes first, then the file with only animations; without the one asked from.
+    CHECK(shell::models_of_rig(*c, {101}, 0) == V({4, 9, 2}));
+    CHECK(shell::models_of_rig(*c, {101}, 9) == V({4, 2}));
+    CHECK(shell::models_of_rig(*c, {102, 101}, 9) == V({4, 5, 2}));   // a file with two ids
+    CHECK(shell::models_of_rig(*c, {999}, 0).empty());
+    CHECK(shell::models_of_rig(*c, {}, 0).empty());
+}
+
 CM_TEST(shell_catalog, every_kind_has_a_place_and_the_odd_ones_a_note) {
     for (int k = 0; k < static_cast<int>(shell::Kind::Count); ++k) {
         const auto kind = static_cast<shell::Kind>(k);
@@ -227,7 +247,7 @@ CM_TEST(shell_catalog, every_kind_has_a_place_and_the_odd_ones_a_note) {
                           shell::Kind::MeshMaterials, shell::Kind::FontGlyphs})
         CHECK(*shell::kind_note(k));
     CHECK_FALSE(*shell::kind_note(shell::Kind::MeshStatic));
-    CHECK(std::string(shell::kind_note(shell::Kind::FontGlyphs)).find("UNPROVEN") != std::string::npos);
+    CHECK(std::string(shell::kind_note(shell::Kind::FontGlyphs)).find("UNPROVEN") == std::string::npos);
     CHECK(std::string(shell::kind_note(shell::Kind::MeshAnimated)).find("UNPROVEN") == std::string::npos);
 }
 
@@ -440,6 +460,13 @@ CM_TEST(shell_catalog, sorts_by_each_column_once_per_row) {
     CHECK_EQ(by_name[2], 2u);  // ~ apple, a guess
     CHECK_EQ(by_name[3], 1u);  // then the unnamed, by base id
 
+    // A content folder comes after the guesses, before the unnamed.
+    names[c->row_of_base.at(7)] = {"Aardvark", false, "Gw2.Common.Aardvark", true};
+    const auto with_folder = bases(*c, shell::sort_rows(*c, shell::SortColumn::Name, true, names));
+    CHECK_EQ(with_folder[2], 2u);
+    CHECK_EQ(with_folder[3], 7u);
+    CHECK_EQ(with_folder[4], 1u);
+
     const auto by_type = shell::sort_rows(*c, shell::SortColumn::Type, true, names);
     for (size_t i = 1; i < by_type.size(); ++i)
         CHECK(c->labels[c->label[by_type[i - 1]]] <= c->labels[c->label[by_type[i]]]);
@@ -469,6 +496,12 @@ CM_TEST(shell_catalog, filters_by_node_allowed_set_and_query) {
              (std::vector<uint32_t>{8, 9}));
     CHECK_EQ(bases(*c, shell::filter_rows(*c, order, node_named(*c, "Maps"), "dragon", 0, names, {}, {8, 9})),
              (std::vector<uint32_t>{8}));
+    // A folder name is found through the classic search only, never by its text or its whole
+    // name here: every one of them starts with "Gw2.".
+    names[c->row_of_base.at(6)] = {"Effect.MTX", false, "Gw2.Common.Effect.MTX", true};
+    CHECK(shell::filter_rows(*c, order, 0, "gw2", 0, names).empty());
+    CHECK(shell::filter_rows(*c, order, 0, "mtx", 0, names).empty());
+    CHECK_EQ(bases(*c, shell::filter_rows(*c, order, 0, "mtx", 0, names, {}, {6})), (std::vector<uint32_t>{6}));
     CHECK(shell::is_id_query("12 34"));
     CHECK_FALSE(shell::is_id_query("12a"));
     CHECK_FALSE(shell::is_id_query(""));
@@ -554,6 +587,17 @@ CM_TEST(shell_commands, palette_filters_by_words_best_first) {
     CHECK(shell::filter_commands("zzzz-nothing").empty());
 }
 
+// An option's "(on / off)" title shows its state in the command list.
+CM_TEST(shell_commands, option_title_shows_its_state) {
+    const auto* c = shell::find_command("export.map-sounds");
+    CHECK(c != nullptr);
+    if (!c) return;
+    const std::string now = shell::command_title_now(c->id, c->title);
+    CHECK(now.find("(on / off)") == std::string::npos);
+    CHECK((now.find("(now on)") != std::string::npos) != (now.find("(now off)") != std::string::npos));
+    CHECK_EQ(shell::command_title_now("file.open", "Open"), std::string("Open"));
+}
+
 CM_TEST(shell_commands, shortcuts_find_their_commands) {
     CHECK_EQ(std::string(shell::command_for_chord({true, false, false, "O"})->id), "file.open");
     // Ctrl+Shift+P opens the search bar on ">" (the command bar); Ctrl+K stays the palette.
@@ -601,7 +645,6 @@ CM_TEST(shell_viewers, picks_the_classic_surface_for_each_kind) {
     for (auto [kind, id] : std::vector<std::pair<::PreviewKind, std::string>>{
              {::PreviewKind::Map, "map"},
              {::PreviewKind::Audio, "audio"},
-             {::PreviewKind::Content, "content"},
              {::PreviewKind::Strs, "strings"},
              {::PreviewKind::Cinematic, "cinematic"},
              {::PreviewKind::Text, "text"},
@@ -612,6 +655,13 @@ CM_TEST(shell_viewers, picks_the_classic_surface_for_each_kind) {
         CHECK_EQ(pick(g), id);
         CHECK(shell::pick_viewer(g).host == shell::ViewerHost::LegacyPane);
     }
+    // A content pack has a card of its own (shell_content.h).
+    f = {};
+    f.loaded = true;
+    f.kind = ::PreviewKind::Content;
+    CHECK_EQ(pick(f), "content");
+    CHECK(shell::pick_viewer(f).host == shell::ViewerHost::SlintCard);
+    CHECK_EQ(shell::view_kind_of("content", f, false), 65);
 }
 
 CM_TEST(shell_viewers, actions_are_known_commands) {
@@ -693,6 +743,30 @@ CM_TEST(shell_seams, row_name_of_uses_the_lists_tiers) {
     CHECK(mft::row_name_of(s.list, 4, false, text) == mft::RowNameTier::Pending);
     CHECK(text.empty());
     CHECK(mft::row_name_of(s.list, 99, false, text) == mft::RowNameTier::Blank);
+}
+
+// The other viewers write a file's name without the list's marker, so a content folder,
+// which names no file, must not reach them.
+CM_TEST(shell_seams, viewers_skip_a_folder_name) {
+    shell::RowName n;
+    n.text = "Story";
+    n.path = "Gw2.Common.Story";
+    CHECK_EQ(shell::viewer_name(n), std::string("Story"));  // an asset path's name is kept
+    n.folder = true;
+    CHECK(shell::viewer_name(n).empty());
+    // None of them reads the row's text past that check.
+    for (const char* f : {"shell_audio.cpp", "shell_cinematic.cpp", "shell_portal.cpp", "shell_anim.cpp", "shell_content.cpp"}) {
+        std::ifstream in(std::filesystem::path(CM_SOURCE_DIR) / "src" / "shell" / f, std::ios::binary);
+        const std::string src((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+        CHECK_MSG(src.find("viewer_name_of_file(") != std::string::npos, f);
+        CHECK_MSG(src.find("row_name(") == std::string::npos, f);
+    }
+    {   // The model facts read the row for its guess mark, and take the name through the check.
+        std::ifstream in(std::filesystem::path(CM_SOURCE_DIR) / "src" / "shell" / "shell_model_facts.cpp", std::ios::binary);
+        const std::string src((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+        CHECK(src.find("viewer_name(n)") != std::string::npos);
+        CHECK(src.find("n.text") == std::string::npos);
+    }
 }
 
 CM_TEST(shell_seams, observers_see_redraws_and_filters) {
@@ -778,6 +852,8 @@ CM_TEST(shell_controls, every_classic_model_viewer_control_has_its_shell_control
         {&castlemist::ui::AppState::hwnd_lod_combo, C::Lod, "LOD list"},
         {&castlemist::ui::AppState::hwnd_lod_side, C::LodSideBySide, "Side by side"},
         {&castlemist::ui::AppState::hwnd_color_by, C::ColorBy, "Colour by"},
+        {&castlemist::ui::AppState::hwnd_alpha_cutoff, C::AlphaCutoff, "alpha cutoff slider"},
+        {&castlemist::ui::AppState::hwnd_alpha_cutoff_reset, C::AlphaCutoffReset, "Own cutoff"},
         {&castlemist::ui::AppState::hwnd_tex_fullres, C::TexFullRes, "Full-res tex"},
         {&castlemist::ui::AppState::hwnd_tex_reduced, C::TexReduced, "Reduced tex"},
         {&castlemist::ui::AppState::hwnd_uv_map_btn, C::UvMap, "UV Map"},
@@ -791,6 +867,9 @@ CM_TEST(shell_controls, every_classic_model_viewer_control_has_its_shell_control
         {&castlemist::ui::AppState::hwnd_light_gw2rig, C::LightGw2Rig, "GW2 rig"},
         {&castlemist::ui::AppState::hwnd_light_follow, C::LightFollow, "Follow cam"},
         {&castlemist::ui::AppState::hwnd_light_angle, C::LightAngle, "headlight angle"},
+        {&castlemist::ui::AppState::hwnd_rig_turn, C::RigTurn, "light turn"},
+        {&castlemist::ui::AppState::hwnd_rig_height, C::RigHeight, "light height"},
+        {&castlemist::ui::AppState::hwnd_rig_reset, C::RigReset, "Game light"},
         {&castlemist::ui::AppState::hwnd_gizmo_move, C::GizmoMove, "Move"},
         {&castlemist::ui::AppState::hwnd_gizmo_rotate, C::GizmoRotate, "Rotate"},
         {&castlemist::ui::AppState::hwnd_gizmo_scale, C::GizmoScale, "Scale"},
@@ -857,6 +936,23 @@ CM_TEST(shell_inspector, splits_the_info_pane_into_sections_of_rows) {
     CHECK_EQ(s[3].rows.size(), static_cast<size_t>(4));
     for (const shell::InfoRow& r : s[3].rows) CHECK_MSG(r.key.empty(), "a table line read as key/value");
     CHECK(s[3].rows[1].value == L"512 x 512  |  10 mip levels");
+}
+
+// A model's sound scripts: the two rows that open a file say which.
+CM_TEST(shell_inspector, a_models_sound_scripts_can_be_opened) {
+    const std::vector<shell::InfoSection> s = shell::parse_info(
+        L"--- Sounds ---\r\nSound script: file 24622, 12 sounds\r\n    bark, growl\r\n"
+        L"\r\n--- Shared sounds ---\r\nAlso uses the shared script: rootanims, file 24566, 13 sounds\r\n    step\r\n"
+        L"\r\n--- Model ---\r\nMaterials: file 9\r\n");
+    CHECK_EQ(s.size(), static_cast<size_t>(3));
+    if (s.size() != 3) return;
+    CHECK(s[0].title == L"Sounds" && s[1].title == L"Shared sounds");
+    CHECK_EQ(s[0].rows.size(), static_cast<size_t>(2));
+    CHECK_EQ(s[0].rows[0].file, 24622u);
+    CHECK_EQ(s[0].rows[1].file, 0u);
+    CHECK_EQ(s[1].rows[0].file, 24566u);
+    CHECK(s[1].rows[0].key == L"Also uses the shared script");
+    CHECK_EQ(s[2].rows[0].file, 0u);   // only the sound script rows open something
 }
 
 CM_TEST(shell_inspector, keeps_long_or_odd_lines_whole) {
@@ -1015,6 +1111,22 @@ CM_TEST(list_anchor, a_resort_keeps_the_selection_in_place) {
     CHECK_EQ(e.selected_row, 99);
     CHECK_EQ(e.scroll, int64_t{900});
     CHECK_EQ(e.selected_row * 10 - e.scroll, int64_t{90});   // on screen, in the last row
+}
+
+// Other words are another list, shown from its top; the same words, or none, keep the view.
+CM_TEST(list_anchor, a_new_search_starts_at_the_top) {
+    CHECK(anchor::new_search("", "123745"));
+    CHECK(anchor::new_search("1237", "123745"));
+    CHECK_FALSE(anchor::new_search("123745", "123745"));   // a sort, a filter, names that came
+    CHECK_FALSE(anchor::new_search("123745", ""));
+    CHECK_FALSE(anchor::new_search("", ""));
+}
+
+CM_TEST(shell_bridge, a_filter_chip_does_not_say_its_label_twice) {
+    CHECK_EQ(shell::filter_chip_value("Era", "Era: all"), std::string("all"));
+    CHECK_EQ(shell::filter_chip_value("Seen", "Seen: baseline only"), std::string("baseline only"));
+    CHECK_EQ(shell::filter_chip_value("Era", "~ Heart of Thorns era"), std::string("~ Heart of Thorns era"));
+    CHECK_EQ(shell::filter_chip_value("Content", "(any content)"), std::string("(any content)"));
 }
 
 // The list emptied, then filled again: nothing on screen to keep, and nothing selected
@@ -1179,6 +1291,23 @@ CM_TEST(shell_viewers, the_movie_view_gets_the_media_bar) {
     CHECK_EQ(shell::view_kind_of("text", f, true), 0);
 }
 
+CM_TEST(shell_viewers, a_cards_number_belongs_to_one_viewer) {
+    // Two viewers with one number would both be drawn (ui/shell.slint asks by number).
+    std::map<int, std::string> owner;
+    for (const auto& v : shell::viewers()) {
+        const std::string id = v.id;
+        const int kind = shell::view_kind_of(id, shell::EntryFacts{}, true);
+        if (kind < 40) continue;
+        // One card may serve a family of views: the cinematics, and the fonts' table and outlines.
+        const std::string name = id.rfind("cinematic.timeline", 0) == 0 ? "cinematic.timeline"
+                                 : id.rfind("font.", 0) == 0            ? "font"
+                                                                        : id;
+        const auto [it, fresh] = owner.emplace(kind, name);
+        (void)fresh;
+        CHECK_EQ(it->second, name);
+    }
+}
+
 namespace {
 
 std::string shell_source(const char* relative) {
@@ -1222,7 +1351,9 @@ CM_TEST(shell_app, every_viewer_fed_an_entry_is_closed_with_it) {
         CHECK_MSG(close.find("if (" + m + ") " + m + "->entry_opened();") != std::string::npos,
                   "close_viewers does not close " + m);
     }
-    CHECK(viewers >= 9);  // anim, pane_viewers, audio, anim_docs, portal, cinematic, composite, web, material
+    // anim, pane_viewers, audio, anim_docs, portal, content, content_tree, cinematic, composite, model_collision,
+    // web, fonts, material, tables
+    CHECK(viewers >= 14);
     // Closing them stops no sound of its own: these events are drained after a loose
     // file may have been applied, whose clip a stop or unload here would take (the
     // classic side stopped the old clip at the selection or the install).
@@ -1247,6 +1378,74 @@ struct ClassicApp {
     castlemist::ui::AppState& operator*() const { return *state; }
     castlemist::ui::AppState* operator->() const { return state.get(); }
 };
+
+/// The model toolbar's buttons in a hidden window that counts the commands it gets.
+struct ModelButtons {
+    static inline int commands = 0;
+    HWND parent = nullptr;
+    explicit ModelButtons(castlemist::ui::AppState& a) {
+        commands = 0;
+        parent = CreateWindowExW(0, L"STATIC", L"", WS_POPUP, 0, 0, 200, 50, nullptr, nullptr, nullptr, nullptr);
+        SetWindowLongPtrW(parent, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(static_cast<WNDPROC>(proc)));
+        a.hwnd_mode_full = button(BS_PUSHBUTTON);
+        a.hwnd_mode_shader = button(BS_PUSHBUTTON);
+        a.hwnd_mode_gw2bgfx = button(BS_AUTOCHECKBOX);
+        a.hwnd_gizmo_grid = button(BS_AUTOCHECKBOX);
+        a.hwnd_skel_toggle = button(BS_AUTOCHECKBOX);
+    }
+    ~ModelButtons() { DestroyWindow(parent); }
+    HWND button(DWORD style) const {
+        return CreateWindowExW(0, L"BUTTON", L"", WS_CHILD | WS_VISIBLE | style, 0, 0, 20, 20, parent, nullptr, nullptr, nullptr);
+    }
+    static LRESULT CALLBACK proc(HWND h, UINT m, WPARAM w, LPARAM l) {
+        if (m == WM_COMMAND) ++commands;
+        return DefWindowProcW(h, m, w, l);
+    }
+};
+
+} // namespace
+
+CM_TEST(shell_controls, a_click_on_the_display_mode_that_is_on_does_nothing) {
+    using C = shell::Control;
+    ClassicApp app;
+    const ModelButtons buttons(*app);
+    app->model_mode = castlemist::render::RenderMode::Full;
+    shell::control_click(C::ModeFull);
+    CHECK_EQ(ModelButtons::commands, 0);
+    shell::control_click(C::ModeShader);
+    CHECK_EQ(ModelButtons::commands, 1);
+    shell::control_click(C::ModeGame);
+    CHECK_EQ(ModelButtons::commands, 2);
+    CHECK(shell::control_state(C::ModeGame, false).checked);
+    app->bgfx_view_active = true;
+    shell::control_click(C::ModeGame);   // stays on
+    CHECK_EQ(ModelButtons::commands, 2);
+    CHECK(shell::control_state(C::ModeGame, false).checked);
+    shell::control_click(C::ModeFull);   // the way out
+    CHECK_EQ(ModelButtons::commands, 3);
+}
+
+CM_TEST(shell_controls, grid_and_skeleton_are_off_in_game_view_and_come_back) {
+    using C = shell::Control;
+    ClassicApp app;
+    const ModelButtons buttons(*app);
+    for (const C c : {C::Grid, C::Skeleton}) {
+        app->bgfx_view_active = false;
+        shell::control_click(c);
+        CHECK(shell::control_state(c, false).checked);
+        app->bgfx_view_active = true;
+        CHECK_FALSE(shell::control_state(c, false).checked);
+        CHECK_FALSE(shell::control_state(c, false).enabled);
+        const int before = ModelButtons::commands;
+        shell::control_click(c);
+        CHECK_EQ(ModelButtons::commands, before);
+        app->bgfx_view_active = false;
+        CHECK(shell::control_state(c, false).checked);
+        CHECK(shell::control_state(c, false).enabled);
+    }
+}
+
+namespace {
 
 /// MPEG-1 Layer III frames (128 kbit/s, 44.1 kHz, stereo) of silence, 1152 samples a
 /// frame: a clip the player decodes, @p frames long.
@@ -1649,4 +1848,60 @@ CM_TEST(shell_app, a_loose_file_drops_the_archive_entrys_note) {
     CHECK(clear != std::string::npos);
     CHECK(viewer != std::string::npos);
     CHECK(clear < viewer);
+}
+
+// Every category, and every group above it, has a drawing of its own, and the shell's list
+// (category_icons.slint) has them in the catalogue's order.
+CM_TEST(shell_catalog, every_category_has_its_own_icon) {
+    const std::vector<const char*> names = shell::category_icons();
+    const size_t size_icon = names.size() - 1;
+    CHECK_EQ(std::string(names[shell::category_icon("All entries")]), std::string("all"));
+    CHECK_EQ(size_t{shell::category_icon("Textures / DDS / 512x512")}, size_icon);
+    std::map<uint8_t, std::string> used;
+    for (int k = 0; k < static_cast<int>(shell::Kind::Count); ++k) {
+        const std::string whole = shell::kind_path(static_cast<shell::Kind>(k));
+        for (size_t end = whole.find(" / ");; end = whole.find(" / ", end + 3)) {
+            const std::string path = whole.substr(0, end);
+            const uint8_t icon = shell::category_icon(path);
+            if (icon == size_icon) std::printf("  no icon: %s\n", path.c_str());
+            CHECK(icon != size_icon);
+            CHECK(used.emplace(icon, path).first->second == path);
+            if (end == std::string::npos) break;
+        }
+    }
+    for (size_t i = 1; i < size_icon; ++i) {
+        if (!used.count(static_cast<uint8_t>(i))) std::printf("  no category uses: %s\n", names[i]);
+    }
+    CHECK_EQ(used.size() + 2, names.size());   // and "All entries" and the size icon
+
+    // The tree's nodes carry them.
+    const auto c = sample();
+    for (const shell::Node& node : c->nodes) {
+        std::string path = node.label;
+        for (int p = node.parent; p >= 0; p = c->nodes[static_cast<size_t>(p)].parent)
+            path = c->nodes[static_cast<size_t>(p)].label + " / " + path;
+        CHECK_EQ(std::string(names[node.icon]), std::string(names[shell::category_icon(path)]));
+    }
+    CHECK_EQ(std::string(names[c->nodes[static_cast<size_t>(node_by(*c, "Maps / Model collision (hvkC)"))].icon]), std::string("collision"));
+
+    const std::string dir = CM_SHELL_UI_DIR;
+    auto read = [](const std::string& path) {
+        std::ifstream in(path, std::ios::binary);
+        return std::string((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    };
+    const std::string list = read(dir + "/category_icons.slint");
+    size_t at = 0, listed = 0;
+    for (size_t k = list.find("@image-url("); k != std::string::npos; k = list.find("@image-url(", k + 1)) ++listed;
+    CHECK_EQ(listed, names.size());
+    std::set<std::string> drawings;
+    for (const char* name : names) {
+        at = list.find("@image-url(\"icons/" + std::string(name) + ".svg\")", at);
+        if (at == std::string::npos) std::printf("  not in order: %s\n", name);
+        CHECK(at != std::string::npos);
+        if (at == std::string::npos) return;
+        ++at;
+        const std::string svg = read(dir + "/icons/" + name + ".svg");
+        CHECK(svg.find("<svg") == 0);
+        CHECK(drawings.insert(svg).second);   // no two alike
+    }
 }

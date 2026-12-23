@@ -27,22 +27,37 @@
 
 #include "castlemist/extract/anim_view.h"
 #include "castlemist/extract/model_types.h"
+#include "castlemist/ripper/blend_tree.h"
 
 namespace castlemist::ui::shell {
 
 // ------------------------------------------------------------- clip list --
 
-/// One line of the clip list.
+struct AnimBlend;
+
+/// One line of the clip list: a clip, or the heading of a stance's clips.
 struct AnimClipRow {
-    int clip = -1;        ///< index into AnimFileView::clips
-    std::string name;     ///< the clip's name, "clip N" when it has none
+    int clip = -1;        ///< index into AnimFileView::clips; -1 = a heading
+    std::string name;     ///< the clip's name, "clip N" when it has none; a heading's stance
+    std::string direction;  ///< "Forward", "Left", ...; "" = its name has none
+    std::string speed;      ///< "5.3 m/s"; "" = the file stores none, or it is not read yet
     std::string detail;   ///< "1.53 s  46 frames  149 bones"
     std::string flags;    ///< "streamed  additive  2 variants  3 events"
     std::string tip;      ///< the token and where the clip lives
     bool loaded = false;  ///< its facts come from a blob in the file
 };
-/// The clips of @p view whose name contains @p filter (case ignored), in file order.
-std::vector<AnimClipRow> anim_clip_rows(const castlemist::extract::AnimFileView& view, const std::string& filter);
+/// @brief The clips of @p view whose name contains @p filter (case ignored), stance by
+///        stance as the proposed blend tree reads the names (ripper::blend_tags), each
+///        stance in file order under a heading of its own. A file whose clips are all of
+///        one stance has no heading.
+/// @param blend its tree's clips, for the speeds of imported clips (their own banks store
+///        them; AnimSession::build_blend reads those); null = only what @p view has.
+std::vector<AnimClipRow> anim_clip_rows(const castlemist::extract::AnimFileView& view, const std::string& filter,
+                                        const AnimBlend* blend = nullptr);
+/// "2 of 5 clips": how many of @p total clips @p rows (a filtered list's) hold.
+std::string anim_filter_summary(const std::vector<AnimClipRow>& rows, size_t total);
+/// "5.3 m/s" for a clip's stored speed in game units (inches) per second; "" for none.
+std::string anim_speed_label(float units_per_second);
 /// "3 animations of its own and the rest clip, 2055 from 78 imported banks";
 /// "No animations of its own (the rest clip only), ...".
 std::string anim_file_summary(const castlemist::extract::AnimFileView& view);
@@ -115,6 +130,8 @@ enum class AnimNodeKind {
     Note,             ///< a heading inside a state ("Variant x")
     Sequence,
     SequenceVariant,
+    Group,            ///< a group of the proposed blend tree
+    Clip,             ///< a clip in it
 };
 
 /// One line of the graph tree.
@@ -133,6 +150,7 @@ struct AnimGraphRow {
     int state = -1;
     int target_state = -1;    ///< a transition's target in the same machine, -1 = not found
     int variant = -1;         ///< a sequence variant's index
+    int clip = -1;            ///< a blend tree clip's index in AnimBlend::clips
 };
 
 struct AnimGraphOptions {
@@ -143,6 +161,26 @@ struct AnimGraphOptions {
     std::function<std::string(uint32_t fileId)> model_name;
 };
 std::vector<AnimGraphRow> anim_graph_rows(const castlemist::extract::AnimGraphView& graph, const AnimGraphOptions& options);
+
+/// @brief The proposed blend tree of a model's clips (castlemist/ripper/blend_tree.h). The
+///        game file does not store it.
+struct AnimBlend {
+    uint32_t model = 0;       ///< the model the clips are of; 0 = the entry itself
+    std::vector<castlemist::ripper::BlendClip> clips;  ///< in the file's order
+    castlemist::ripper::BlendNode tree;
+};
+/// The tree of @p view's own list of clips.
+std::shared_ptr<const AnimBlend> anim_blend_of(const castlemist::extract::AnimFileView& view);
+/// The tree's lines. @p filter shows the clips whose name or part contains it, and whole
+/// groups by name; with a '?' in it, it is a sequence's template (anim_sequence_label) and
+/// shows the clips it can play. A filter opens every group that leads to a match.
+std::vector<AnimGraphRow> anim_blend_rows(const AnimBlend& blend, const std::string& filter, const std::set<uint64_t>& expanded);
+/// The groups that are open at first: the first stance's moves.
+std::set<uint64_t> anim_blend_open(const AnimBlend& blend);
+/// "2058 clips, 1743 in groups, 315 in Other"
+/// With a @p filter, how many clips its rows lead to: "2 of 7 clips".
+std::string anim_blend_summary(const AnimBlend& blend, const std::string& filter = {});
+
 uint64_t anim_machine_key(int machine);
 uint64_t anim_state_key(int machine, int state);
 uint64_t anim_sequence_key(size_t sequence);
@@ -177,7 +215,8 @@ std::unique_ptr<AnimSource> anim_dat_source(const std::string& datPath);
 
 /// What the viewer shows. Read on the UI thread; `serial` grows with every change.
 struct AnimState {
-    int kind = 0;                 ///< 0 nothing, 1 an animation file, 2 the graph
+    int kind = 0;                 ///< 0 nothing, 1 an animation file, 2 the graph, 3 a model's own clips
+                                  ///< (the shell fills that one itself: anim_model_clips)
     uint64_t serial = 0;
     uint32_t base = 0;
     bool loading = false;         ///< the file or graph is being read
@@ -206,6 +245,8 @@ struct AnimState {
     castlemist::extract::AnimFit fit;     ///< the clip's bone tracks against the host's joints
     std::vector<castlemist::extract::AnimEvent> events;  ///< everything keyed on the clip, by time
     std::string stances;          ///< kind 2: the stance letters the graph model's clips have
+    std::shared_ptr<const AnimBlend> blend;  ///< build_blend(): the clips as a proposed blend tree
+    bool blend_busy = false;      ///< it is being built
 };
 
 /// @brief Loads what the animation viewer shows, one worker thread behind the UI.
@@ -243,6 +284,13 @@ public:
     /// of @p machine (-1 = the picked or remembered model). @p loops prefers the
     /// looping part of a clip family; @p variant picks a seqn variant for the events.
     void play_sequence(uint64_t sequence, int machine, bool loops, char stance, int variant);
+    /// The proposed blend tree: of the file's own list of clips (kind 1), or of the picked
+    /// model's, else of the one on show, else of one that can play @p sequence (0 = any;
+    /// kind 2, the model then goes on show). A newer call replaces an older one. The
+    /// speeds of imported clips follow, one bank at a time.
+    void build_blend(uint64_t sequence);
+    /// Play clip @p index of state().blend on its model.
+    void play_blend_clip(int index);
     /// Show the clips on model @p fileId; 0 = back to the automatic choice.
     void pick_host(uint32_t fileId);
     /// No clip: back to the bind pose.
@@ -282,11 +330,23 @@ struct AnimEntry {
 };
 AnimEntry anim_entry();
 
+/// @brief The clips of the model on show, when it has meshes and at least one clip that is
+///        not the rest clip: clip i is item i + 1 of the clip chooser (Control::AnimClip).
+///        Null for any other entry. An animation file (anim_entry_kind) has a viewer of its own.
+std::shared_ptr<const castlemist::extract::AnimFileView> anim_model_clips();
+/// The same for @p model (pure).
+std::shared_ptr<const castlemist::extract::AnimFileView> anim_model_clips(const ModelPreview& model);
+
+/// "12 clips, 3 from other files" for a model's own list.
+std::string anim_model_clips_summary(const castlemist::extract::AnimFileView& view);
+/// The model with meshes on show (an identity to compare, never to follow) and how many clips
+/// it carries; null for an animation file or any other entry. Cheap: read every 100 ms.
+const void* anim_model_on_show(size_t* clips);
+
 /// Shows @p host (a copy, its clips included) in the 3D view in place of the entry's
-/// own preview; the entry's bytes stay current. Null = nothing to do. The D3D11 view is made
-/// the active one: the "Game 1:1" view loads an entry by its own row, which an
-/// animation file's host is not.
-void anim_show_host(const std::shared_ptr<ModelPreview>& host);
+/// own preview; the entry's bytes stay current. Null = nothing to do. @p host_file is its
+/// fileId, which "Game 1:1" loads it by; 0: the host is the entry's own rig.
+void anim_show_host(const std::shared_ptr<ModelPreview>& host, uint32_t host_file);
 /// Replaces the clips of the model on show by @p carrier's and selects the first
 /// (paused at 0); null = no clip, the bind pose. False when no model is on show.
 bool anim_set_clips(const ModelPreview* carrier);

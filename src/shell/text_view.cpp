@@ -56,6 +56,15 @@ public:
         row.runs = std::make_shared<slint::VectorModel<TextRun>>(std::move(runs));
         row.cols = v.cols;
         row.heading = v.heading;
+        std::vector<TextMark> marks;
+        for (const cm::TextRowMark& m : cm::text_row_marks(*doc_, *layout_, i, *matches_, current_, from_, to_)) {
+            TextMark mark{};
+            mark.col = m.col;
+            mark.cols = m.cols;
+            mark.current = m.current;
+            marks.push_back(mark);
+        }
+        row.marks = std::make_shared<slint::VectorModel<TextMark>>(std::move(marks));
         count.runs = v.runs.size();
         return row;
     }
@@ -76,9 +85,31 @@ public:
         notify_reset();
     }
 
+    /// The search's matches. A step to another match makes only the rows of the two again.
+    void set_matches(const std::shared_ptr<const std::vector<cm::TextMatch>>& matches, int current) {
+        if (matches == matches_ && current == current_) return;
+        const bool same = matches == matches_;
+        const bool none = matches_->empty() && matches->empty();
+        const int before = std::exchange(current_, current);
+        matches_ = matches;
+        if (none) return;
+        if (!same) {
+            notify_reset();
+            return;
+        }
+        for (const int m : {before, current}) {
+            if (m < 0) continue;
+            const cm::TextMatch& at = (*matches_)[static_cast<size_t>(m)];
+            const size_t last = cm::text_position(*doc_, *layout_, at.end).first;
+            for (size_t r = cm::text_position(*doc_, *layout_, at.start).first; r <= last; ++r) notify_row_changed(r);
+        }
+    }
+
 private:
     std::shared_ptr<const cm::TextDocument> doc_;
     std::shared_ptr<const cm::TextLayout> layout_;
+    std::shared_ptr<const std::vector<cm::TextMatch>> matches_ = std::make_shared<const std::vector<cm::TextMatch>>();
+    int current_ = -1;
     bool highlight_ = true;
     int from_ = 0, to_ = 1 << 30;
     bool windowed_ = false;   ///< set_window() was called: until then every column
@@ -91,6 +122,8 @@ void TextHub::bind(Binding b) {
     slots_.emplace_back();
     states_->push_back(slots_[0].state);
     binding_.set_states(states_);
+    finds_->push_back(TextFind{});
+    binding_.set_finds(finds_);
     std::weak_ptr<TextHub> weak = weak_from_this();
     binding_.on_layout([weak](int slot, int cols) {
         if (auto h = weak.lock()) h->relayout(slot, cols);
@@ -141,12 +174,35 @@ void TextHub::bind(Binding b) {
         if (!s.doc || !s.layout) return 0;
         return cm::text_position(*s.doc, *s.layout, static_cast<uint32_t>(std::max(offset, 0))).second;
     });
+    binding_.on_find([weak](int slot, slint::SharedString needle, bool match_case, bool whole_word, int from) {
+        auto h = weak.lock();
+        if (!h) return;
+        cm::TextSearchOptions o;
+        o.match_case = match_case;
+        o.whole_word = whole_word;
+        // A pasted line can end in a carriage return, which the text never holds.
+        std::string text(needle.data(), needle.size());
+        text.resize(std::min(text.size(), text.find('\r')));
+        h->find(slot, std::move(text), o, from);
+    });
+    binding_.on_find_step([weak](int slot, int dir, int from) {
+        auto h = weak.lock();
+        if (!h || !h->valid(slot)) return;
+        h->slots_[slot].find.step(dir, static_cast<uint32_t>(std::max(from, 0)));
+        h->push_find(slot);
+    });
+    searcher_ = std::make_unique<cm::TextSearchWorker>([weak](int slot, uint64_t gen, cm::TextSearchResult r) {
+        slint::invoke_from_event_loop([weak, slot, gen, r = std::move(r)]() mutable {
+            if (auto h = weak.lock()) h->land_find(slot, gen, std::move(r));
+        });
+    });
     worker_ = std::thread([this] { run(); });
 }
 
 int TextHub::add() {
     slots_.emplace_back();
     states_->push_back(slots_.back().state);
+    finds_->push_back(TextFind{});
     return static_cast<int>(slots_.size()) - 1;
 }
 
@@ -232,6 +288,54 @@ void TextHub::clear(int slot, const std::string& status) {
     st.serial = ++serial_;
     s.state = st;
     push(slot);
+    scan(slot, s.find.set_document(nullptr, true));
+}
+
+// ---- the search ----
+
+// Slint: the bar's text or switches changed.
+void TextHub::find(int slot, std::string needle, const cm::TextSearchOptions& options, int from) {
+    if (down_ || !valid(slot)) return;
+    scan(slot, slots_[slot].find.set_query(std::move(needle), options, from));
+}
+
+// Runs what the finder asked for, if anything, and shows where it stands.
+void TextHub::scan(int slot, std::optional<cm::TextFinder::Request> request) {
+    if (down_) return;
+    if (request) searcher_->submit(slot, std::move(*request));
+    else if (!slots_[slot].find.busy()) searcher_->cancel(slot);
+    push_find(slot);
+}
+
+void TextHub::land_find(int slot, uint64_t gen, cm::TextSearchResult r) {
+    if (down_ || !valid(slot)) return;
+    if (slots_[slot].find.land(gen, std::move(r))) push_find(slot);
+}
+
+void TextHub::push_find(int slot) {
+    Slot& s = slots_[slot];
+    if (s.rows) s.rows->set_matches(s.find.matches(), s.find.current());
+    TextFind f{};
+    f.status = ss(s.find.status());
+    f.count = static_cast<int>(s.find.matches()->size());
+    const auto old = finds_->row_data(static_cast<size_t>(slot));
+    if (old) {
+        f.serial = old->serial;
+        f.row = old->row;
+        f.col = old->col;
+        f.end_col = old->end_col;
+    }
+    if (s.find.reveal_serial() != s.find_shown && s.find.current() >= 0 && s.doc && s.layout) {
+        const cm::TextMatch& m = (*s.find.matches())[static_cast<size_t>(s.find.current())];
+        const auto [row, col] = cm::text_position(*s.doc, *s.layout, m.start);
+        const auto [end_row, end_col] = cm::text_position(*s.doc, *s.layout, m.end);
+        f.row = static_cast<int>(row);
+        f.col = col;
+        // A match that goes on in the next row: to this row's end.
+        f.end_col = end_row == row ? end_col : cm::text_position(*s.doc, *s.layout, s.layout->rows[row].end - 1).second + 1;
+        f.serial = s.find_shown = s.find.reveal_serial();
+    }
+    if (!old || !(*old == f)) finds_->set_row_data(static_cast<size_t>(slot), f);
 }
 
 // Slint: the pane's width in columns changed (or wrap was switched).
@@ -403,6 +507,7 @@ void TextHub::land(Result r) {
     }
     s.doc = r.doc;
     s.layout = r.layout;
+    auto search = s.find.set_document(s.doc, r.new_text);
     s.timing.work_ms = r.work_ms;
     s.timing.wait_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - r.done).count();
     const cm::TextDocument& d = *s.doc;
@@ -414,13 +519,15 @@ void TextHub::land(Result r) {
     st.number_cols = d.line_numbers() ? digits(d.line_count()) : 0;
     st.language = ss(cm::text_lang_label(d.lang()));
     st.can_highlight = d.highlighted();
-    st.too_large = d.lang() != cm::TextLang::Plain && d.too_large_to_highlight();
+    st.too_large = d.too_large_to_highlight();
     st.note = ss(d.note());
     st.status = ss(d.text().empty() ? "Empty text" : "");
     st.serial = r.new_text ? ++serial_ : s.state.serial;
     st.layout_serial = s.state.layout_serial + 1;   // the view remaps its selection
     s.state = st;
     push(r.slot);
+    if (r.new_text) scan(r.slot, std::move(search));
+    else push_find(r.slot);
     // The pane changed width while this was being made.
     if (s.want_cols != s.layout->wrap_cols) {
         Job job;
@@ -447,6 +554,7 @@ void TextHub::shutdown() {
     }
     cv_.notify_all();
     if (worker_.joinable()) worker_.join();
+    if (searcher_) searcher_->stop();
 }
 
 TextHub::RowStats TextHub::row_stats() { return g_row_stats; }
@@ -455,7 +563,7 @@ bool TextHub::settled() const {
     std::lock_guard<std::mutex> lock(m_);
     if (!jobs_.empty() || in_hand_ > 0) return false;
     for (const Slot& s : slots_)
-        if (s.busy) return false;
+        if (s.busy || s.find.busy()) return false;
     return true;
 }
 

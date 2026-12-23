@@ -212,8 +212,7 @@ private:
             for (size_t i = 0; i < f.ownClips && i < f.clips.size() && i < 8; ++i)
                 log << "    own clip " << f.clips[i].name << (f.clips[i].token == cm::kAnimRestClipToken ? " (the rest clip)" : "") << "\n";
             log << "  as the picker would say it: \"" << cm::anim_self_host_label(f, false, [this](uint32_t id) {
-                const uint32_t b = cm::base_of_file_id(id);
-                const std::string name = b ? cm::row_name(b, false).text : std::string();
+                const std::string name = cm::viewer_name_of_file(id);
                 return name.empty() ? "Model file " + std::to_string(id) : name + "  (file " + std::to_string(id) + ")";
             }) << "\", summary \"" << cm::anim_file_summary(f) << "\"\n";
         } catch (const std::exception& e) {
@@ -299,8 +298,10 @@ private:
             const std::string want = env("CASTLEMIST_SHELL_TOUR_ANIM_NAME");
             int row = -1;
             for (size_t i = 0; i < rows.size() && row < 0; ++i)
-                if (want.empty() ? rows[i].flags.find("event") != std::string::npos : rows[i].name == want) row = static_cast<int>(i);
-            if (row < 0 && !rows.empty()) row = 0;
+                if (rows[i].clip < 0) continue;  // a stance's heading
+                else if (want.empty() ? rows[i].flags.find("event") != std::string::npos : rows[i].name == want) row = static_cast<int>(i);
+            for (size_t i = 0; i < rows.size() && row < 0; ++i)
+                if (rows[i].clip >= 0) row = static_cast<int>(i);
             if (row < 0) {
                 log << "  no clip to play\n";
                 return done();

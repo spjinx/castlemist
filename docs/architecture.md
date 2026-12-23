@@ -116,6 +116,7 @@ The dispatcher plus one file per format family, sharing `src/extract/internal.h`
 | `content_store.cpp` | the cntc `PackContent` datastore |
 | `pf_summary.cpp` | eula, ABIX, text-pack manifests |
 | `cinematic.cpp` | CINP/CSCN subtitles and referenced movies |
+| `movie_subtitles.cpp` | which subtitle lines a Bink movie shows, and when |
 
 Detection order matters: cheap magic checks first, structural packfile checks
 next, and the "looks like text" heuristic last, because it accepts almost
@@ -191,7 +192,8 @@ diffed without reading pipeline code.
 `map_window_prompt`): the Map window, a separate top-level window with its own
 `WorldView`, worker threads and input handling. Its fly-camera and walk-delta
 maths are plain functions in `detail/map_window.h` so the `ui` suite can test
-them without a window.
+them without a window. Its prop list (tree, filter, placement order, pictures) is
+`src/ui/shell_map_props.cpp`; the shell shows it (`src/shell/shell_map_props.cpp`).
 
 `AppState` is one struct because the window has one selected entry. The header
 also holds the control-id table, which a unit test checks for collisions —

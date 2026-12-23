@@ -8,6 +8,7 @@
 #include <cctype>
 #include <cmath>
 #include <cstdio>
+#include <map>
 
 namespace castlemist::ui::shell {
 namespace {
@@ -61,12 +62,43 @@ std::string token_label(uint64_t tok) {
 
 // ------------------------------------------------------------- clip list --
 
-std::vector<AnimClipRow> anim_clip_rows(const ex::AnimFileView& view, const std::string& filter) {
+namespace {
+
+constexpr double kMetresPerUnit = 0.0254;  // one game unit is one inch (gw2-world-frame.md 1.3)
+
+std::vector<castlemist::ripper::BlendClip> blend_clips(const ex::AnimFileView& view) {
+    std::vector<castlemist::ripper::BlendClip> clips;
+    clips.reserve(view.clips.size());
+    for (const ex::AnimClipInfo& c : view.clips) clips.push_back({c.token, c.name, c.duration, c.moveSpeed});
+    return clips;
+}
+
+} // namespace
+
+std::string anim_speed_label(float units_per_second) {
+    const double metres = units_per_second * kMetresPerUnit;
+    return metres >= 0.05 ? fmt("%.1f m/s", metres) : std::string();  // never "0.0 m/s"
+}
+
+std::shared_ptr<const AnimBlend> anim_blend_of(const ex::AnimFileView& view) {
+    auto blend = std::make_shared<AnimBlend>();
+    blend->clips = blend_clips(view);
+    blend->tree = castlemist::ripper::propose_blend_tree(blend->clips);
+    return blend;
+}
+
+std::vector<AnimClipRow> anim_clip_rows(const ex::AnimFileView& view, const std::string& filter, const AnimBlend* blend) {
     std::vector<AnimClipRow> out;
     const std::string f = lower(filter);
+    if (blend && blend->clips.size() != view.clips.size()) blend = nullptr;  // another file's
+    const std::vector<castlemist::ripper::BlendTag> tags = castlemist::ripper::blend_tags(blend_clips(view));
+    std::map<std::pair<int, std::string>, std::vector<AnimClipRow>> stances;
+    for (const castlemist::ripper::BlendTag& t : tags) stances[{t.order, t.stance}];
     for (size_t i = 0; i < view.clips.size(); ++i) {
         const ex::AnimClipInfo& c = view.clips[i];
         AnimClipRow r;
+        r.direction = tags[i].direction;
+        r.speed = anim_speed_label(c.moveSpeed > 0 || !blend ? c.moveSpeed : blend->clips[i].speed);
         r.clip = static_cast<int>(i);
         r.name = !c.name.empty() ? c.name : "clip " + std::to_string(i + 1);
         if (!contains(r.name, f)) continue;
@@ -84,15 +116,67 @@ std::vector<AnimClipRow> anim_clip_rows(const ex::AnimFileView& view, const std:
         else if (!c.decoded && c.fullFileId) add(r.flags, "streamed");
         if (c.additive) add(r.flags, "additive");
         if (c.variantCount) add(r.flags, count(c.variantCount, "variant", "variants"));
-        if (c.moveSpeed != 0.0f) add(r.flags, "move speed " + fmt("%g", c.moveSpeed));
         if (!c.events.empty()) add(r.flags, count(c.events.size(), "event", "events"));
         r.tip = c.token ? "Token " + hex64(c.token) : std::string("No token: an animation-only file's clip");
         if (c.fullFileId) r.tip += ", full clip in file " + std::to_string(c.fullFileId);
         if (c.ownIndex < 0) r.tip += ", declared by bank " + std::to_string(c.bankFileId);
         if (c.malformed) r.tip += ". " + c.error;
-        out.push_back(std::move(r));
+        stances[{tags[i].order, tags[i].stance}].push_back(std::move(r));
+    }
+    for (auto& [stance, rows] : stances) {
+        if (rows.empty()) continue;
+        if (stances.size() > 1) {
+            AnimClipRow h;
+            h.name = stance.second;
+            h.detail = count(rows.size(), "clip", "clips");
+            out.push_back(std::move(h));
+        }
+        out.insert(out.end(), std::make_move_iterator(rows.begin()), std::make_move_iterator(rows.end()));
     }
     return out;
+}
+
+std::shared_ptr<const ex::AnimFileView> anim_model_clips(const ModelPreview& model) {
+    if (model.meshes.empty()) return nullptr;
+    auto view = std::make_shared<ex::AnimFileView>();
+    view->isModel = view->hasAnim = view->hasBank = view->hasGeometry = true;
+    view->hasSkeleton = !model.joints.empty() && !model.externalSkeletonRef;
+    view->externalSkeleton = model.externalSkeletonRef;
+    bool moves = false;
+    for (size_t i = 0; i < model.animClips.size(); ++i) {
+        const castlemist::granny::Anim& a = model.animClips[i];
+        ex::AnimClipInfo c;
+        c.token = i < model.animClipTokens.size() ? model.animClipTokens[i] : 0;
+        if (c.token) c.name = token_label(c.token);
+        if (c.name.empty()) c.name = a.name;
+        c.grannyName = a.name;
+        c.bankFileId = i < model.animClipBank.size() ? model.animClipBank[i] : 0;
+        c.ownIndex = c.bankFileId ? -1 : static_cast<int>(i);
+        c.duration = a.duration;
+        c.moveSpeed = i < model.animClipMoveSpeed.size() ? model.animClipMoveSpeed[i] : 0.0f;
+        moves |= c.token != kAnimRestClipToken;
+        if (c.bankFileId) {
+            if (std::find(view->imports.begin(), view->imports.end(), c.bankFileId) == view->imports.end()) view->imports.push_back(c.bankFileId);
+        } else {
+            ++view->ownClips;
+        }
+        view->clips.push_back(std::move(c));
+    }
+    if (!moves) return nullptr;
+    return view;
+}
+
+std::string anim_filter_summary(const std::vector<AnimClipRow>& rows, size_t total) {
+    size_t n = 0;
+    for (const AnimClipRow& r : rows) n += r.clip >= 0;
+    return std::to_string(n) + " of " + count(total, "clip", "clips");
+}
+
+std::string anim_model_clips_summary(const ex::AnimFileView& view) {
+    std::string s = count(view.clips.size(), "clip", "clips");
+    const size_t other = view.clips.size() - static_cast<size_t>(view.ownClips);
+    if (other) s += ", " + std::to_string(other) + " from other files";
+    return s;
 }
 
 size_t anim_own_animations(const ex::AnimFileView& view) {
@@ -381,6 +465,159 @@ std::string anim_stances(const std::vector<uint64_t>& tokens) {
     for (int i = 0; i < 26; ++i)
         if (has[i] && i != 'u' - 'a') s += static_cast<char>('a' + i);
     return s;
+}
+
+// ------------------------------------------------------ proposed blend tree --
+
+namespace {
+
+namespace rp = castlemist::ripper;
+
+/// A group's key: its names from the top, hashed.
+uint64_t group_key(uint64_t parent, const std::string& name) {
+    uint64_t h = parent ? parent : 1469598103934665603ull;
+    for (unsigned char c : name) h = (h ^ c) * 1099511628211ull;
+    h = (h ^ 0x1F) * 1099511628211ull;
+    return (uint64_t(4) << 56) | (h & 0x00FFFFFFFFFFFFFFull);
+}
+
+struct BlendFacts {
+    size_t clips = 0;
+    float slowest = 0, fastest = 0;  ///< 0 = no clip has a speed
+};
+BlendFacts blend_facts(const rp::BlendNode& n, const std::vector<rp::BlendClip>& clips) {
+    BlendFacts f;
+    if (n.clip >= 0) {
+        f.clips = 1;
+        f.slowest = f.fastest = clips[static_cast<size_t>(n.clip)].speed;
+        return f;
+    }
+    for (const rp::BlendNode& c : n.children) {
+        const BlendFacts g = blend_facts(c, clips);
+        f.clips += g.clips;
+        if (g.fastest <= 0) continue;
+        f.slowest = f.fastest > 0 ? std::min(f.slowest, g.slowest) : g.slowest;
+        f.fastest = std::max(f.fastest, g.fastest);
+    }
+    return f;
+}
+
+struct BlendRows {
+    const AnimBlend& blend;
+    const std::set<uint64_t>& expanded;
+    std::string filter;  // lowered
+    std::vector<AnimGraphRow> out;
+
+    bool matches(const rp::BlendNode& n) const {
+        if (filter.find('?') == std::string::npos) return contains(n.name, filter) || contains(n.part, filter);
+        const std::string name = lower(n.name);
+        for (size_t i = 0; i < filter.size(); ++i)
+            if (filter[i] != '?' && (i >= name.size() || name[i] != filter[i])) return false;
+        return true;
+    }
+    bool any(const rp::BlendNode& n) const {
+        if (n.clip >= 0) return matches(n);
+        for (const rp::BlendNode& c : n.children)
+            if (any(c) || (c.clip < 0 && matches(c))) return true;
+        return false;
+    }
+
+    /// The clips list() shows or keeps under a closed group.
+    size_t clips_in(const rp::BlendNode& parent, bool all) const {
+        size_t found = 0;
+        for (const rp::BlendNode& n : parent.children) {
+            const bool own = all || matches(n);
+            if (n.clip >= 0) found += own;
+            else if (own || any(n)) found += clips_in(n, all || !any(n));
+        }
+        return found;
+    }
+
+    void list(const rp::BlendNode& parent, uint64_t parent_key, int depth, bool all) {
+        for (const rp::BlendNode& n : parent.children) {
+            const bool own = all || filter.empty() || matches(n);
+            if (n.clip >= 0) {
+                if (own) clip(n, parent_key, depth);
+                continue;
+            }
+            const bool inside = !filter.empty() && !all && any(n);
+            if (!own && !inside) continue;
+            AnimGraphRow r;
+            r.key = group_key(parent_key, n.name);
+            r.depth = depth;
+            r.kind = AnimNodeKind::Group;
+            r.text = n.name;
+            const BlendFacts f = blend_facts(n, blend.clips);
+            add(r.detail, n.part);
+            add(r.detail, count(f.clips, "clip", "clips"));
+            if (f.fastest > 0)
+                add(r.detail, f.slowest == f.fastest ? anim_speed_label(f.fastest)
+                                                       : fmt("%.1f", f.slowest * kMetresPerUnit) + "-" + anim_speed_label(f.fastest));
+            add(r.detail, n.rule);
+            r.expandable = true;
+            r.expanded = inside || expanded.count(r.key) != 0;
+            const bool open = r.expanded;
+            const uint64_t key = r.key;
+            out.push_back(std::move(r));
+            // A group that matches by its own name shows all it has.
+            if (open) list(n, key, depth + 1, own && !inside);
+        }
+    }
+
+    void clip(const rp::BlendNode& n, uint64_t parent_key, int depth) {
+        const rp::BlendClip& c = blend.clips[static_cast<size_t>(n.clip)];
+        AnimGraphRow r;
+        r.key = group_key(parent_key, "#" + std::to_string(n.clip));
+        r.depth = depth;
+        r.kind = AnimNodeKind::Clip;
+        r.text = n.name;
+        add(r.detail, n.part);
+        if (c.seconds > 0) add(r.detail, fmt("%.2f s", c.seconds));
+        add(r.detail, anim_speed_label(c.speed));
+        r.playable = true;
+        r.clip = n.clip;
+        out.push_back(std::move(r));
+    }
+};
+
+} // namespace
+
+std::vector<AnimGraphRow> anim_blend_rows(const AnimBlend& blend, const std::string& filter, const std::set<uint64_t>& expanded) {
+    BlendRows rows{blend, expanded, lower(filter), {}};
+    rows.list(blend.tree, 0, 0, false);
+    return std::move(rows.out);
+}
+
+std::set<uint64_t> anim_blend_open(const AnimBlend& blend) {
+    std::set<uint64_t> open;
+    const rp::BlendNode* at = &blend.tree;
+    uint64_t key = 0;
+    const auto moving = [](const rp::BlendNode& n) -> const rp::BlendNode* {
+        for (const rp::BlendNode& c : n.children)
+            if (c.clip < 0 && c.name == "Moving") return &c;
+        return nullptr;
+    };
+    if (!moving(*at) && !at->children.empty() && at->children.front().clip < 0) {
+        at = &at->children.front();
+        open.insert(key = group_key(0, at->name));
+    }
+    if (const rp::BlendNode* m = moving(*at)) {
+        open.insert(key = group_key(key, m->name));
+        for (const rp::BlendNode& gait : m->children)
+            if (gait.clip < 0) open.insert(group_key(key, gait.name));
+    }
+    return open;
+}
+
+std::string anim_blend_summary(const AnimBlend& blend, const std::string& filter) {
+    if (!filter.empty())
+        return std::to_string(BlendRows{blend, {}, lower(filter), {}}.clips_in(blend.tree, false)) + " of " +
+               count(blend.clips.size(), "clip", "clips");
+    size_t other = 0;
+    for (const rp::BlendNode& n : blend.tree.children)
+        if (n.clip < 0 && n.name == rp::kBlendOther) other += blend_facts(n, blend.clips).clips;
+    return count(blend.clips.size(), "clip", "clips") + ", " + std::to_string(blend.clips.size() - other) + " in groups, " +
+           std::to_string(other) + " in Other";
 }
 
 std::vector<AnimGraphRow> anim_graph_rows(const ex::AnimGraphView& graph, const AnimGraphOptions& o) {

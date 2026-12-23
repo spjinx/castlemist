@@ -119,6 +119,33 @@ CM_TEST(model_load, production_decode_keeps_order_and_reports_the_bad_clip) {
 CM_TEST(model_load, options_default_decode_everything) {
     ModelLoadOptions o;
     CHECK(o.wantGame && o.decodeTextures);
+    CHECK(!o.blendShapes);   // maps, worlds and the character ripper take none
+}
+
+CM_TEST(model_load, blend_shapes_by_name_at_rest) {
+    castlemist::model::Mesh mesh;
+    mesh.vertices.resize(3);
+    auto shape = [&](const char* name, uint32_t index, float x) {
+        castlemist::model::MorphTargetRaw t;
+        t.token = castlemist::model::tokenizeBoneName(name);
+        t.positions.push_back({index, {x, 0, 0}});
+        mesh.morphTargets.push_back(t);
+    };
+    shape("blow", 0, 1);
+    shape("still", 1, 0);     // moves nothing: left out
+    shape("blow", 2, 3);      // the token lost its digit
+    shape("", 1, 5);
+    shape("outside", 3, 9);
+    const std::vector<MorphTargetCPU> got = castlemist::extract::game_blend_shapes(mesh);
+    CHECK_EQ(got.size(), size_t{3});
+    CHECK_EQ(got[0].name, std::string("blow"));
+    CHECK_EQ(got[1].name, std::string("blow 2"));
+    CHECK_EQ(got[2].name, std::string("shape"));
+    CHECK(got[1].delta == (std::vector<float>{0, 0, 0, 0, 0, 0, 3, 0, 0}));
+    for (const MorphTargetCPU& t : got) {
+        CHECK_EQ(t.weight, 0.0f);
+        CHECK_EQ(t.moved, 1u);
+    }
 }
 
 #include <chrono>

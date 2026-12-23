@@ -163,9 +163,13 @@ created `BGFX_SAMPLER_MIN_ANISOTROPIC | BGFX_SAMPLER_MAG_ANISOTROPIC`.
 Two smaller things settled in the same pass, both already true of the D3D path
 and now of the bgfx one:
 
-- **The full/reduced pair applies here too.** Most textures ship as two adjacent
-  MFT rows, reduced at baseId B-1 and full at B, same format and exactly double
-  the dimensions; which member a material's fileId names is not consistent. See
+- **The full/reduced pair applies here too.** Most textures ship twice: file F
+  reduced and file F+1 full, same format, same picture and exactly double the
+  dimensions; which member a material's fileId names is not consistent. The two
+  rows are often next to each other in the MFT but need not be (2026-12 archive:
+  74177 / 74178 sit three rows apart, 2192177 / 2192178 161 rows apart, and the
+  row before 2192178 is an unrelated DXT5 of half its size). `texture_entry`
+  pairs by file id, format, size and pixels, never by row order. See
   the full/reduced entry in [[castlemist-app]] for the original measurement. The
   1:1 surface took the row verbatim, which is why the same model could come out
   softer there than in "Full" / "Shader".
@@ -189,3 +193,100 @@ wrong for them was not chased.
 
 See also: [[gw2-bgfx-vendored-version]], [[gw2-cmp-img-symbol-map]],
 [[gw2-atex-atep-decode]], [[gw2-render-asset-pipeline]].
+
+## Amendment 2026-12-22: what the archive's DDS files are (not taken)
+
+Upstream castlemist 5028893 (Ridwan Hidayatullah, MIT) decodes block-compressed DDS
+model textures to RGBA on the CPU. Before porting it, every "DDS " entry of the archive
+was read (18,069 entries, revision `cmrev1:823656:1129292:38e3a3ad...`; "used" = named
+as a texture by at least one model in the index).
+
+| Kind | Entries | Used by models | CPU pixels today |
+|---|---:|---:|---|
+| 2D, 32-bit with alpha (A8R8G8B8) | 2,691 | 674 | yes |
+| 2D, 32-bit without alpha (X8R8G8B8) | 931 | 457 | yes, opaque |
+| 2D, 16-bit V8U8 | 13 | 6 | yes |
+| 2D, 8-bit luminance | 503 | 0 | no |
+| 2D, 16-bit with alpha | 5 | 0 | no |
+| 2D, fourcc 114 (one float channel) | 43 | 0 | no |
+| Cube, 32-bit | 13,857 | 30 | first face |
+| Cube, DXT1 | 23 | 22 | no |
+| Cube, DXT5 | 3 | 2 | no |
+| **2D, block compressed (DXT / BC)** | **0** | **0** | |
+
+**There is no 2D block-compressed DDS in the archive.** The only block-compressed DDS
+files are 26 cube maps, which the Game 1:1 view hands to bgfx as they are and which a
+flat CPU texture cannot stand in for. So a CPU decoder for BC DDS would have nothing to
+decode: not ported. (Block-compressed textures are ATEX files, and those already
+decode on the CPU.) All 1,137 2D DDS files that models use decode today.
+
+Two facts from the same pass:
+
+- **X8 padding is real.** 99 of the 931 X8 files store a fourth byte below 255
+  (2478888: 7 to 201). Reading it as alpha would make them see-through. None of the
+  457 that models use do, so the X8 rule matters for the texture viewer and for any
+  later pairing more than for today's models. Pinned by
+  `dat.dds_x8_padding_is_not_alpha_and_real_alpha_is_kept`.
+- **DDS files come in reduced / full pairs too, and nothing pairs them.** By file id
+  and size alone (F and F+1, exactly double), the index shows 1,497 such DDS pairs;
+  1,097 of the reduced members are used, by 46,761 models. Example: the jade lamp
+  3005990 binds 2478887 (256 x 256, nine mips); 2478888 is 512 x 512 with one mip.
+  `texture_entry` only pairs ATEX files, so models load the reduced DDS in every view.
+  Not changed here: the pixels of the two members were not compared, and the full copy
+  has no mip chain of its own. ~~Open.~~ Closed by the next section.
+
+## DDS pairs: the full copy is used (2026-12-22)
+
+**Proof.** All 1,497 candidates (DDS at file F, DDS of exactly double size at F+1) were
+compared pixel by pixel: the larger one box-halved against the smaller one, alpha
+included, X8 padding read as opaque.
+
+| What the two files are | Pairs | Same picture | Grid difference |
+|---|---:|---:|---|
+| F stores a mip chain, F+1 only its top level | 1,380 | 1,380 | 0 to 12.3 |
+| Both store only the top level | 114 | 0 | 77 and up |
+| The chain is on the larger file | 2 | 0 (one redrawn, one unrelated) | 9.7 and 37 |
+| Cube maps | 1 | 0 | 190 |
+
+"Grid difference" is `same_picture`'s measure (mean difference per channel over up to
+16 x 16 cell means, 0 to 255); its limit is 24, as for ATEX. The largest real one is
+3004940 (12.2, per-pixel mean 12.1 in RGB); the largest alpha difference of a real
+pair is 14.7.
+
+**Rule.** The full copy is the reduced file's source with the mips taken off. So a DDS
+pair is: both plain 32-bit 2D files with the same pixel flags and masks, consecutive
+file ids, exactly double size, **the reduced file has a mip chain and the full file has
+none**, and `same_picture` on top. Two header reads and one cached picture check; no
+list is shipped. The 114 single-level neighbours are interface pictures (3240740 ...);
+no model uses them.
+
+Of the 1,380, 1,374 are 32-bit and 6 are V8U8 (1601536 ...). The V8U8 pairs are left
+alone: Game 1:1 hands that layout to bgfx as stored, so the full copy would have no
+mips at all. 1,101 of the 1,374 reduced files are used, by 46,886 models.
+
+**Where it applies.** `texture_entry` decides, so everything that asked it already
+follows: the model viewer and its Full-res switch, Game 1:1, the look baker
+(`decode_texture_full`), the map export, and `gw2dat_cli texture` (which now also
+decodes a plain DDS and reports `fullSibling` / `reducedSibling` for it).
+
+**Mips.** The full file stores one level. Game 1:1 box-halves it down to 1 x 1 at
+upload, and `decode_texture_capped` builds its chain as for every texture.
+
+**Cost** (debug build, 2026-12-22):
+
+| Case | Before | After |
+|---|---|---|
+| Model 2601951 (13 pairs), Game 1:1 load | 2.5 s, 527 MiB | 2.8 s, 561 MiB |
+| Model 2601980 (9 pairs) | 1.7 s, 449 MiB | 2.3 s, 507 MiB |
+| Model 3098764 (7 pairs, 512 to 1024) | 1.95 s, 450 MiB | 2.4 s, 485 MiB |
+| Jade lamp 3005990 (2 pairs) | 1.30 s, 381 MiB | 1.35 s, 387 MiB |
+
+(MiB = peak commit of the test process.)
+
+**Maps keep the reduced file.** The map viewer asks for the reduced member, and a DDS
+with a mip chain is answered from its own header, so a map loads the same textures in
+the same time (the 2,866 textures of map 3043972, the map with the most pairs, 84:
+two runs each, 120 and 112 s before, 122 and 112 s after, the same 2,076 MiB of mips).
+The map export asks for the full member, capped at 512 px: the same map's textures
+went from 3,220 to 3,255 MiB of mips (+1.1%), in the same time within run-to-run
+noise (195 and 168 s before, 166 and 181 s after).

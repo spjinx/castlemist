@@ -81,4 +81,58 @@ bool resample_pitch(Pcm& pcm, double ratio, size_t ceiling) {
     return true;
 }
 
+void trim_start(Pcm& pcm, double seconds) {
+    if (!pcm.channels || !pcm.sampleRate || !(seconds > 0.0)) return;
+    const size_t frames = pcm.samples.size() / pcm.channels;
+    if (frames < 2) return;
+    const double want = seconds * static_cast<double>(pcm.sampleRate);
+    // Past the end: around the clip again (a loop's start offset may be any place in it).
+    const size_t skip = want >= static_cast<double>(frames)
+                            ? static_cast<size_t>(std::fmod(want, static_cast<double>(frames)))
+                            : static_cast<size_t>(want);
+    if (!skip || skip >= frames) return;
+    pcm.samples.erase(pcm.samples.begin(), pcm.samples.begin() + static_cast<std::ptrdiff_t>(skip * pcm.channels));
+}
+
+unsigned repeat(Pcm& pcm, unsigned times, size_t ceiling) {
+    if (!pcm.channels) return 0;
+    pcm.samples.resize(pcm.samples.size() - pcm.samples.size() % pcm.channels);
+    const size_t one = pcm.samples.size();
+    if (!one) return 0;
+    ceiling = std::min(ceiling, kMaxDecodedSamples);
+    const size_t fit = std::max<size_t>(1, ceiling / one);
+    const unsigned n = static_cast<unsigned>(std::min<size_t>(std::max(1u, times), fit));
+    if (n < 2) return 1;
+    pcm.samples.reserve(one * n);
+    for (unsigned k = 1; k < n; ++k) pcm.samples.insert(pcm.samples.end(), pcm.samples.begin(), pcm.samples.begin() + static_cast<std::ptrdiff_t>(one));
+    return n;
+}
+
+void apply_fades(Pcm& pcm, double inSeconds, double outSeconds) {
+    if (!pcm.channels || !pcm.sampleRate) return;
+    const size_t frames = pcm.samples.size() / pcm.channels;
+    if (!frames) return;
+    const auto span = [&](double seconds) -> size_t {
+        if (!(seconds > 0.0)) return 0;
+        const double f = seconds * static_cast<double>(pcm.sampleRate);
+        return f >= static_cast<double>(frames / 2) ? frames / 2 : static_cast<size_t>(f);
+    };
+    const size_t in = span(inSeconds), out = span(outSeconds);
+    for (size_t f = 0; f < in; ++f) {
+        const float g = static_cast<float>(f) / static_cast<float>(in);
+        for (unsigned c = 0; c < pcm.channels; ++c) {
+            int16_t& v = pcm.samples[f * pcm.channels + c];
+            v = static_cast<int16_t>(static_cast<float>(v) * g);
+        }
+    }
+    for (size_t f = 0; f < out; ++f) {
+        const float g = static_cast<float>(f) / static_cast<float>(out);
+        const size_t at = frames - 1 - f;
+        for (unsigned c = 0; c < pcm.channels; ++c) {
+            int16_t& v = pcm.samples[at * pcm.channels + c];
+            v = static_cast<int16_t>(static_cast<float>(v) * g);
+        }
+    }
+}
+
 } // namespace castlemist::snd

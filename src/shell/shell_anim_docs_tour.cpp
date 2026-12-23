@@ -5,7 +5,8 @@
 /// CASTLEMIST_SHELL_TOUR_ANIMDOCS=<dir>: once the archive and its index are open, opens
 /// the anic file on its sequence cards and picks a sequence; plays its first variant in
 /// the animation graph's 3D view and turns back to the cards; opens the emote file and
-/// picks an emote; opens a bone scale file, then two bone scale files in a row as
+/// picks an emote, plays its first variant on the card and turns to the Hex tab and
+/// back (the 3D view has to be gone); opens a bone scale file, then two bone scale files in a row as
 /// loose files (File > Open file; written to <dir> and deleted after); opens an
 /// animation set (the animation viewer's clip list). Writes a PNG of each view into <dir> with tour.txt (what was
 /// opened and what the cards listed), and closes the application. Driven from timers,
@@ -126,6 +127,9 @@ private:
             o.bmp_path = (dir / "view.bmp").string();
             // Only the 3D views have a readback to paste; the cards are Slint.
             if ((app.view_kind == 6 || app.view_kind == 7) && cm::save_model_view(o.bmp_path, o.screen)) overlays.push_back(o);
+            // And the emote card's own.
+            castlemist::ui::ModelSurface* emote = app.anim_docs->emote_player().surface();
+            if (app.view_kind == 51 && emote && emote->save_frame(o.bmp_path, o.screen)) overlays.push_back(o);
             const bool ok = save_window_png(app.top, (dir / name).string(), overlays);
             log << "shot " << name << (ok ? " ok" : " FAILED") << ", viewer " << app.viewer_id << ", view kind "
                 << app.view_kind << (overlays.empty() ? "" : ", 3D view pasted") << "\n";
@@ -268,6 +272,31 @@ private:
                 log << "    model " << r.file_label << " [" << r.kind << "] " << r.parts << " | blend " << r.blend << " | start "
                     << r.start << "\n";
             wide_shot("11-emoc-emotes.png", done);
+        });
+        // ---- 3b. a variant on its model, on the card; then another tab ----
+        steps.push_back([this](auto done) {
+            log << "play variant 0 on the card\n";
+            app.anim_docs->play_emote_row(0);
+            wait_until([this] { return app.anim_docs->emote_player().settled(); }, done, 120000);
+        });
+        steps.push_back([this](auto done) {
+            wait_ms(500, [this, done] {
+                EmotePlayer& player = app.anim_docs->emote_player();
+                if (const cm::EmotePlay* p = player.state().play.get())
+                    log << "  " << (p->message.empty() ? p->label + ", " + p->clip_names : "ERROR \"" + p->message + "\"") << " "
+                        << p->note << "\n";
+                log << "  " << (player.playing() ? "playing" : "NOT playing") << " at " << player.elapsed() << " s, 3D view "
+                    << (player.surface() && IsWindowVisible(player.surface()->window()) ? "on show" : "HIDDEN") << "\n";
+                wide_shot("11b-emoc-playing.png", done);
+            });
+        });
+        steps.push_back([this](auto done) {
+            app.run_command("view.tab-hex");
+            wait_ms(500, [this, done] {
+                log << "  on the Hex tab the 3D view is " << (app.anim_docs->emote_player().surface() ? "STILL THERE" : "gone") << "\n";
+                app.run_command("view.tab-preview");
+                wait_ms(300, done);
+            });
         });
         // ---- 4. a bone scale file ----
         steps.push_back([this](auto done) {

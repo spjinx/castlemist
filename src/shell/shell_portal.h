@@ -38,6 +38,8 @@ public:
     /// The classic pane applied an entry and the shell picked view kind @p kind.
     void entry_applied(uint32_t base, int kind);
     void shutdown();
+    /// Map names came (castlemist/ui/shell_map_names.h): the maps show them.
+    void names_changed();
 
     // ---- what the PortalView callbacks do (also driven by the tour) ----
     void set_filter(const std::string& text);

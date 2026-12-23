@@ -143,3 +143,14 @@ CM_TEST(reversed_twins, requires_matching_skinning_at_each_corner) {
     std::vector<uint16_t> b = idx;
     CHECK_EQ(r::partitionReversedTwins(b, p, otherBone), size_t(0));
 }
+
+// The Shader view keeps 32-bit indices for its merged vertex buffer.
+CM_TEST(reversed_twins, pairs_with_32_bit_indices) {
+    const std::vector<Pos> at = {{0, 0, 0}, {1, 0, 0}, {0, 1, 0}};
+    std::vector<uint32_t> idx = {70000, 70001, 70002, 5, 6, 7, 80000, 80002, 80001};
+    const auto pos = [&](uint32_t i) {
+        return i >= 80000 ? at[i - 80000] : i >= 70000 ? at[i - 70000] : Pos{float(i), 9, float(i * i)};
+    };
+    CHECK_EQ(r::partitionReversedTwins(idx, pos), size_t(6));
+    CHECK_EQ(idx[6], uint32_t(5));  // the lone triangle goes last
+}

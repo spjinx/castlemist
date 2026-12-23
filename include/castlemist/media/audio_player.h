@@ -93,7 +93,21 @@ double position_seconds();
 /// preview seek bar (click/drag).
 bool seek(double seconds);
 
-/// Release the device on shutdown.
+/// The most voices play_voice() keeps at once.
+constexpr size_t kMaxVoices = 8;
+
+/// Starts @p pcm beside the clip above and the other voices: a short sound that plays once, on a
+/// device of its own (Windows mixes them). Past kMaxVoices the oldest gives way. On the thread
+/// that owns the player. False if @p pcm is not fit_for_playback() or the device did not open.
+bool play_voice(Pcm&& pcm);
+
+/// How many voices are still sounding.
+size_t voices_playing();
+
+/// Stops every voice. The clip of play() goes on.
+void stop_voices();
+
+/// Release the devices on shutdown.
 void shutdown();
 
 } // namespace castlemist::snd

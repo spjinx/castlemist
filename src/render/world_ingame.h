@@ -14,6 +14,7 @@
 #include "castlemist/extract/model_types.h"
 #include "castlemist/native/gw2model.hpp"
 #include "castlemist/render/world_view.h"
+#include "castlemist/world/world_scene.h"
 
 #include "detail/math.h"
 
@@ -23,9 +24,10 @@ namespace castlemist::render {
 /// first 72 bytes of a GVertex, field for field, so game_input_layout's
 /// offsets and the light pre-pass's layout read it unchanged with this
 /// stride. TEXCOORD0 is the page UV, TEXCOORD1 the ground UV
-/// (gw2-world-materials.md §1.5, PROVEN per AMAT); TEXCOORD2 repeats the
-/// ground UV for the AMATs that give the first ground texture a third set
-/// (197591, 1151160; what the client writes there is UNPROVEN).
+/// (gw2-world-materials.md §1.5, PROVEN per AMAT); TEXCOORD2 is the ground
+/// UV of the third set, for the AMATs that give the first ground texture a
+/// set of its own (197591, 1151160 and three more). Each set repeats as
+/// often as the chunk's `tiling` byte of that set says (§1.6).
 struct GameTerrainVtx {
     float px, py, pz;
     float nx, ny, nz;
@@ -33,7 +35,7 @@ struct GameTerrainVtx {
     float bx, by, bz;      ///< along increasing t (south)
     float u0, v0;          ///< TEXCOORD0: page UV
     float u1, v1;          ///< TEXCOORD1: ground UV
-    float u2, v2;          ///< TEXCOORD2: ground UV again
+    float u2, v2;          ///< TEXCOORD2: ground UV of the third set
 };
 static_assert(sizeof(GameTerrainVtx) == 72, "GameTerrainVtx is GVertex's first 72 bytes");
 static_assert(offsetof(GVertex, u) == offsetof(GameTerrainVtx, u0) &&
@@ -48,12 +50,22 @@ static_assert(offsetof(GVertex, u) == offsetof(GameTerrainVtx, u0) &&
 /// @p pos and @p nrm 3 floats per sample (map space). The chunk coordinate is
 /// s = i/(n-1) east, t = j/(n-1) south; TEXCOORD0 = @p pickerOffset +
 /// @p pickerScale * (s, t) (the chunk's sub-rect of its page, PROVEN,
-/// gw2-world-frame.md §4.3), TEXCOORD1 = TEXCOORD2 = (s, t) * @p groundRepeats
-/// (UNPROVEN, gw2-world-materials.md §1.6). Tangent and bitangent: the unit
+/// gw2-world-frame.md §4.3), TEXCOORD1 = ground_uv(s, t, @p groundRepeats),
+/// TEXCOORD2 = ground_uv(s, t, @p groundRepeats2) (world/terrain_blend.h; a
+/// negative @p groundRepeats2 means "as @p groundRepeats"). Tangent and bitangent: the unit
 /// position differences along +s and +t (central inside, one-sided at the
 /// edges). Empty when @p n < 2 or the arrays are short.
 std::vector<GameTerrainVtx> game_terrain_vertices(int n, const std::vector<float>& pos, const std::vector<float>& nrm,
-                                                  const float pickerOffset[2], float pickerScale, float groundRepeats);
+                                                  const float pickerOffset[2], float pickerScale, float groundRepeats,
+                                                  float groundRepeats2 = -1.0f);
+
+/// Whether the terrain texture of role @p r is sampled clamped: the blend and modx
+/// pages. A page covers 4x4 chunks once and does not tile, so at its edge a wrapping
+/// sampler mixes in the page's far side (a line one page texel wide, a cross where four
+/// pages meet). The ground textures tile and wrap.
+inline bool game_terrain_role_clamps(castlemist::world::TerrainTexRole r) {
+    return r == castlemist::world::TerrainTexRole::Blend || r == castlemist::world::TerrainTexRole::Modx;
+}
 
 /// One env haze slot as the fog reads it (Extractor::MapHaze's fields, colours
 /// RGBA 0..1 as parsed from the stored B, G, R, A bytes).

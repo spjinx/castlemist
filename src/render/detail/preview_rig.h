@@ -64,8 +64,7 @@ struct PreviewRigUniforms {
 
 /// The client's light-direction convention (HdPaperDoll.cpp ~line 465):
 ///     dir = -(cos(az)cos(el), sin(az)cos(el), sin(el))
-/// GW2 world space, Z-up -- the same space castlemist already feeds the map rig's
-/// sunDir in, so these go into g_game_vals unconverted.
+/// GW2 world space: up is -Z. The views turn it as they turn the model (game_light_axes.h).
 inline void preview_light_dir(float azDeg, float elDeg, float out[3]) {
     const float kDeg2Rad = 0.017453292f;
     float A = elDeg * kDeg2Rad, B = azDeg * kDeg2Rad;

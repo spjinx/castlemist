@@ -16,10 +16,27 @@ Click a file under **Materials** in the tree. The viewer has three parts:
 ![A material file: its texture slots and the shaders each effect uses](../../assets/v060/materials.png)
 
 **Used by** lists each model once. Click a model number to open the full model,
-or **Preview** to see just the parts that use this material. If the model has a
-diffuse texture for those parts, a cube shows a sample of it. The texture comes
-from the model, so it can change when you pick another one. Open the model in
-**Shader** mode to see game shading.
+or **Preview** to see just the parts that use this material.
+
+Pick what the preview shows:
+
+| Choice | Shows |
+| --- | --- |
+| **Model** | the model's parts that use the material |
+| **Sphere**, **Box**, **Flat** | the material on a plain shape |
+
+Castlemist keeps your choice until you close it. The line under the picture says
+how it was drawn:
+
+- **Drawn with the game shader**: the game's own shader drew it.
+- **Simple look: color texture only**: just the main texture, with plain light.
+  **Model** always looks like this. Open the model in **Shader** mode to see it
+  with the game shader.
+
+The textures come from the model, so the picture can change when you pick
+another one. If no model uses the material, you see a picture only when the
+material needs no textures.
+
 If the list asks for an index, choose **Build index** with the struct template
 loaded. The list checks each model's default set of materials.
 
